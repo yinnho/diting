@@ -1128,3 +1128,29 @@ async fn busy_freeze_burst_throttles_without_cutting_tasks() {
         "the burst overran its budget: {ms}ms for {n} tasks"
     );
 }
+
+/// #66 witness regression (2026-11-29): the freeze exemption read its
+/// witnesses with `as_u64()` over v8's f64-valued JSON numbers — always
+/// None, so both witnesses silently zeroed and the exemption never fired
+/// on a live taobao boot. A nonzero backlog must read nonzero.
+#[tokio::test]
+async fn test_realm_macrotask_backlog_reads_nonzero() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    // Flood the queue with more than 50 pending macrotasks; without
+    // pumping they stay queued, so the witness sees the depth.
+    // Each payload burns ~1ms, so draining the 400-deep flood costs
+    // ~400ms of task time — far beyond the 50ms pump below — guaranteeing
+    // a live backlog at measurement time regardless of host speed.
+    rt.evaluate(
+        "for (let i = 0; i < 400; i++) setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1); }, 0);",
+    )
+    .unwrap();
+    // The wheel delivers the timers into the macrotask queue on the first
+    // passes; the drain chews a few but cannot finish inside 50ms.
+    let _ = rt.run_event_loop_bounded(50).await;
+    let backlog = rt.realm_macrotask_backlog();
+    assert!(
+        backlog > 0,
+        "witness must read a nonzero backlog, got {backlog}"
+    );
+}

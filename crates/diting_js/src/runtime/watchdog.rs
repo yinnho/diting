@@ -787,6 +787,30 @@ impl super::JsRuntime {
         self.v8_active_ns.get()
     }
 
+    /// The realm's macrotask backlog depth (#66 work-conservation witness):
+    /// the trampoline's queue length, 0 when the realm predates the
+    /// diagnostic or the eval fails. One eval per busy-window check — the
+    /// freeze decision itself is a 30s-cadence event, so the cost is noise.
+    pub fn realm_macrotask_backlog(&mut self) -> u64 {
+        // v8 numbers surface as f64 JSON — as_u64() on a float is always
+        // None, which silently zeroed the witness on its first live
+        // measurement (2026-11-29) and the exemption never fired.
+        self.evaluate("globalThis.__MT_STATE ? __MT_STATE().qlen : 0")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as u64
+    }
+
+    /// In-flight fetch count — the loading half of the #66 witness. A page
+    /// with network in flight is loading, and real browsers never throttle
+    /// loading; a pure CPU burner never touches the wire.
+    pub fn realm_inflight_fetches(&mut self) -> u64 {
+        self.evaluate("(typeof __inflightFetches !== 'undefined') ? __inflightFetches.size : 0")
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as u64
+    }
+
     /// Queue a console entry from the Rust side (level, message), tagged
     /// with the current page URL like op_console does. The busy freeze uses
     /// this so session_console shows why a realm stopped pumping.

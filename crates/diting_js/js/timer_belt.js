@@ -262,6 +262,22 @@ let _mtHead = 0;   // consume cursor: shift() memmoves the whole backing store, 
 const _mtQLen = () => _mtQueue.length - _mtHead;
 const _mtCompact = () => { if (_mtHead && _mtHead >= _mtQueue.length - _mtHead) { _mtQueue.splice(0, _mtHead); _mtHead = 0; } };
 let _mtDefers = 0;
+// delivery-economics instrumentation: where a drain iteration's time goes.
+// _mtTaskMs sums inside payload execution, _mtYieldMs inside the op yields —
+// the 2026-11-28 buyertrade lockstep probe needs the split to tell expensive
+// page tasks from expensive delivery windows. Source tags count what pushed
+// the queue (timers vs channel vs fetch-local), so a storm names its owner.
+let _mtTaskMs = 0;
+let _mtTaskMax = 0;
+let _mtYieldMs = 0;
+const _mtSrcCounts = {};
+// Slow-task identity ring: the 2026-11-29 buyertrade probe found ONE
+// payload holding the isolate 92s (taskMax) while every primitive
+// benchmarked fast — so the freeze is specific work, not a uniform tax.
+// A payload's own source names the wrapper family; wrappers that close
+// over page handlers (timers, the wheel) carry `_dtag` with the page
+// handler's source so the ring blames the right code.
+const _mtSlowRing = [];
 let _mtBeats = 0;      // every drain-loop iteration
 let _mtItems = 0;      // every payload executed (cursor read)
 let _mtRearms = 0;     // every arm of a fresh chain
@@ -285,16 +301,38 @@ const _mtDrain = async () => {
     _mtItems++;
     _mtStale = 0;
     const _fn = _mtQueue[_mtHead++];
+    const _t0 = Date.now();
     try { _fn(); }
     catch (e) { globalThis.__diting_reportUncaughtError(e); }
-    finally { _mtDepth--; }
+    finally {
+      _mtDepth--;
+      const _dt = Date.now() - _t0;
+      _mtTaskMs += _dt;
+      if (_dt > _mtTaskMax) _mtTaskMax = _dt;
+      if (_dt > 500) {
+        let _tag;
+        try { _tag = _fn._dtag || String(_fn).slice(0, 240); } catch (_) { _tag = '?'; }
+        _mtSlowRing.push([_dt, _tag]);
+        if (_mtSlowRing.length > 12) _mtSlowRing.shift();
+      }
+    }
     _mtBeats++;
     await Promise.resolve();
     // A host waiting on a result (an eval) gets a real loop pass between
     // tasks — Chrome's task boundary — so a result this task settled is seen
     // before the next queued task runs, a page wall included.
+    // Op completions (fetch settlements, the wheel's own wakes) enter the
+    // isolate only at these yields — the 64-item batch made boot storms
+    // flush every completion in multi-second lockstep bursts (buyertrade
+    // 2026-11-28: even locally-synthesized neuter responses read 77.9s).
+    // A deep queue is exactly the case that needs fast delivery, so the
+    // interval adapts: 8 under backlog, 64 when shallow. hostWait keeps
+    // the per-task boundary as before.
+    const _deep = _mtQLen() > 64;
+    const _yt0 = Date.now();
     if (_mtHostWait > 0 && _mtQLen() > 0) { tick = 0; await _OPS.op_sleep(0); }
-    else if ((++tick & 63) === 0) await _OPS.op_sleep(0);
+    else if ((++tick & (_deep ? 7 : 63)) === 0) await _OPS.op_sleep(0);
+    _mtYieldMs += Date.now() - _yt0;
   }
 };
 let _mtHostWait = 0;
@@ -462,6 +500,8 @@ globalThis.__diting_mt_dump = () => JSON.stringify({
 globalThis.__MT_STATE = () => ({
   depth: _mtDepth, armed: _mtArmed, qlen: _mtQLen(), defers: _mtDefers,
   beats: _mtBeats, items: _mtItems, rearms: _mtRearms,
+  taskMs: _mtTaskMs, taskMax: _mtTaskMax, yieldMs: _mtYieldMs,
+  slow: _mtSlowRing.slice(-6),
   gen: _mtGen, stale: _mtStale, lag: Date.now() - _mtLastBeat,
   wheel: {
     heap: _timerHeap.length,
@@ -497,13 +537,15 @@ globalThis.setTimeout = (fn, delay = 0, ...args) => {
     // The cleared check must live INSIDE the delivered payload: the
     // trampoline runs it one event-loop turn after this callback, and a
     // clearTimeout that lands in that window must still win.
-    _runAsMacrotask(() => {
+    const _toPayload = () => {
       if (_clearedTimers.has(id)) return;
       const prev = _timerNesting;
       _timerNesting = level;
       try { handler(...args); } catch(e) { globalThis.__diting_reportUncaughtError(e); }
       finally { _timerNesting = prev; }
-    });
+    };
+    try { _toPayload._dtag = 'timeout:' + String(handler).slice(0, 180); } catch (_) {}
+    _runAsMacrotask(_toPayload);
   });
   return id;
 };
@@ -520,7 +562,7 @@ globalThis.setInterval = (fn, delay = 0, ...args) => {
   const tick = () => {
     if (!_intervals.has(id)) return;
     fires++;
-    _runAsMacrotask(() => {
+    const _ivPayload = () => {
       // Same one-turn window as setTimeout: clearInterval called after
       // this payload queued but before it ran must still suppress the
       // tick (the string-handler interval test catches exactly this).
@@ -529,7 +571,9 @@ globalThis.setInterval = (fn, delay = 0, ...args) => {
       _timerNesting = fires;
       try { handler(...args); } catch(e) { globalThis.__diting_reportUncaughtError(e); }
       finally { _timerNesting = prev; }
-    });
+    };
+    try { _ivPayload._dtag = 'interval:' + String(handler).slice(0, 180); } catch (_) {}
+    _runAsMacrotask(_ivPayload);
     if (!_intervals.has(id)) return;
     // An interval's self-chain keeps counting as nested, so its cadence
     // floors at the nesting limit after the first few fires — matching how

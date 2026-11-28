@@ -218,6 +218,26 @@ impl Page {
             elapsed.as_secs()
         );
         if hot {
+            // Work-conservation exemption (2026-11-29 buyertrade probe): a
+            // boot storm's macrotask backlog sits hundreds deep while a
+            // self-chaining burner's queue never exceeds a handful — the
+            // burner consumes each item as fast as it re-feeds. Freezing a
+            // realm with real queued work stretches its storm ~4x in wall
+            // time (measured: median delivery 374ms frozen vs 159ms exempt,
+            // over-5s completions 65 vs 16 on the same page), and the
+            // stretch itself feeds the next window's duty — a metastable
+            // amplifier. Real browsers never throttle a foreground page
+            // that is still chewing through loading work; neither do we.
+            // A queue-flooding burner can evade, but the nesting clamp
+            // floors its re-feed at 4ms and the watchdog still bounds each
+            // task — the exemption costs at most one hot core, never a
+            // wedge.
+            if self.realm_has_deep_backlog() {
+                tracing::warn!(
+                    "#66: {duty_pct}% duty but macrotask backlog is deep — real work, not a burner; exempting"
+                );
+                return false;
+            }
             if !self.busy_frozen {
                 // A fresh trip starts the probe meter empty: the first
                 // command accrues its window out of the frozen slices that
@@ -244,6 +264,19 @@ impl Page {
             }
         }
         hot
+    }
+
+    /// The #66 exemption witness: true when the realm's macrotask queue is
+    /// deep enough that only real delivery work explains it. One eval per
+    /// window check (30s cadence) — negligible against the freeze itself.
+    fn realm_has_deep_backlog(&mut self) -> bool {
+        let Some(js) = &mut self.js else { return false };
+        // Queue depth alone misses a storm that is KEEPING UP with its
+        // queue — measured live: taobao's boot ran 99% duty with the queue
+        // shallow at the decision instant because the drain was chewing
+        // fine, and the freeze still tripped. The loading half of the
+        // witness is what no burner fakes: network in flight.
+        js.realm_macrotask_backlog() > 20 || js.realm_inflight_fetches() > 0
     }
 
     /// Whether the busy window (#66) is throttling this realm's idle pump.
