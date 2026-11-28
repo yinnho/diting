@@ -311,7 +311,7 @@ const _mtDrain = async () => {
       if (_dt > _mtTaskMax) _mtTaskMax = _dt;
       if (_dt > 500) {
         let _tag;
-        try { _tag = _fn._dtag || String(_fn).slice(0, 240); } catch (_) { _tag = '?'; }
+        try { _tag = _fn._dtag || String(_fn).slice(0, 4000); } catch (_) { _tag = '?'; }
         _mtSlowRing.push([_dt, _tag]);
         if (_mtSlowRing.length > 12) _mtSlowRing.shift();
       }
@@ -544,7 +544,7 @@ globalThis.setTimeout = (fn, delay = 0, ...args) => {
       try { handler(...args); } catch(e) { globalThis.__diting_reportUncaughtError(e); }
       finally { _timerNesting = prev; }
     };
-    try { _toPayload._dtag = 'timeout:' + String(handler).slice(0, 180); } catch (_) {}
+    try { _toPayload._dtag = 'timeout:' + String(handler).slice(0, 4000); } catch (_) {}
     _runAsMacrotask(_toPayload);
   });
   return id;
@@ -572,7 +572,7 @@ globalThis.setInterval = (fn, delay = 0, ...args) => {
       try { handler(...args); } catch(e) { globalThis.__diting_reportUncaughtError(e); }
       finally { _timerNesting = prev; }
     };
-    try { _ivPayload._dtag = 'interval:' + String(handler).slice(0, 180); } catch (_) {}
+    try { _ivPayload._dtag = 'interval:' + String(handler).slice(0, 4000); } catch (_) {}
     _runAsMacrotask(_ivPayload);
     if (!_intervals.has(id)) return;
     // An interval's self-chain keeps counting as nested, so its cadence
