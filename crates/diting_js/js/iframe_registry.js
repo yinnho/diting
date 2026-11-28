@@ -95,9 +95,13 @@ function _registerIframe(iframeEl) {
 // an inserted subtree, in tree order, so numeric window indexing matches.
 function _registerIframesIn(node) {
   if (!node || typeof node.querySelectorAll !== 'function') return;
+  // Leaf fast path: no element children means no descendant iframes — only
+  // the root self-check matters (the dominant insertion shape).
+  const elKids = _domParse("element_children", node._nid) || [];
+  const inner = elKids.length ? node.querySelectorAll('iframe') : [];
   const frames = node.nodeType === 1 && node.tagName === 'IFRAME'
-    ? [node, ...node.querySelectorAll('iframe')]
-    : [...node.querySelectorAll('iframe')];
+    ? [node, ...inner]
+    : [...inner];
   for (const f of frames) {
     _registerIframe(f);
     // Insertion doesn't just create the browsing context — an iframe that

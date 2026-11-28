@@ -191,15 +191,27 @@ function _namedScanIn(root) {
   if (!root) return;
   _namedTrack(root);
   // The document (nodeType 9) scans globally; an element scans its subtree.
+  // Leaf fast path: without element children there are no descendants to
+  // scan — the 6-arm selector parse+exec is wasted on the dominant leaf
+  // insertion shape. The document always scans (its element children are
+  // the page itself, but a cheap gate keeps the posture uniform).
   if ((root.nodeType === 1 || root.nodeType === 9) && typeof root.querySelectorAll === 'function') {
-    const els = root.querySelectorAll('[id], form[name], iframe[name], embed[name], object[name], img[name]');
-    for (let i = 0; i < els.length; i++) _namedTrack(els[i]);
+    const elKids = _domParse("element_children", root._nid) || [];
+    if (elKids.length || root.nodeType === 9) {
+      const els = root.querySelectorAll('[id], form[name], iframe[name], embed[name], object[name], img[name]');
+      for (let i = 0; i < els.length; i++) _namedTrack(els[i]);
+    }
   }
 }
 function _namedUnscanIn(root) { // removal: walk live children (root may be detached)
   if (!root) return;
   _namedUntrack(root);
   if (root.nodeType === 1) {
+    // Leaf fast path: no element children means no descendant bearers —
+    // childNodes is itself a bridge crossing the recursion would pay per
+    // level just to discover the empty bottom.
+    const elKids = _domParse("element_children", root._nid) || [];
+    if (!elKids.length) return;
     const kids = root.childNodes || [];
     for (let i = 0; i < kids.length; i++) {
       if (kids[i] && kids[i].nodeType === 1) _namedUnscanIn(kids[i]);
