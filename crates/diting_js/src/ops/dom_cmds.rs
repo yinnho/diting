@@ -517,7 +517,7 @@ pub(crate) fn dom_cmd_attr_state(
 /// name on the tags either named-access registry cares about (superset of
 /// both — tracking a non-bearer no-ops, missing one breaks window/doc
 /// named resolution).
-fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
+fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId, moved_conn: bool) -> String {
     let conn = dom
         .shadow_including_root(parent)
         .map(|r| {
@@ -525,19 +525,33 @@ fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    scan_families(dom, root, conn)
+    scan_families(dom, root, conn, moved_conn)
+}
+
+/// Shadow-including document connectivity of a node — the pre-mutation
+/// verdict the move semantics need: re-inserting an already-connected node
+/// is a spec remove+insert pair, so its subtree's custom elements must
+/// disconnect before they reconnect.
+fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
+    dom.shadow_including_root(nid)
+        .map(|r| {
+            dom.with_node(r, |n| matches!(n.data, NodeData::Document))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 /// Shared family walk behind the insertion/standalone scans. The bearer
 /// predicate (any non-empty id, or a non-empty name on the union of both
 /// registries' tags) is a superset of what either named-access registry can
 /// consume — tracking a non-bearer no-ops, missing one breaks resolution.
-fn scan_families(dom: &DomTree, root: NodeId, conn: bool) -> String {
+fn scan_families(dom: &DomTree, root: NodeId, conn: bool, moved_conn: bool) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
     let mut iframes: Vec<i32> = Vec::new();
     let mut named: Vec<serde_json::Value> = Vec::new();
+    let mut elements: Vec<i32> = Vec::new();
     let mut walk = vec![root];
     walk.extend(dom.descendants(root));
     for nid in walk {
@@ -547,6 +561,7 @@ fn scan_families(dom: &DomTree, root: NodeId, conn: bool) -> String {
         let NodeData::Element { name, attrs, .. } = &node.data else {
             continue;
         };
+        elements.push(nid.index() as i32);
         let tag = name.local.as_str();
         match tag {
             "script" => scripts.push(nid.index() as i32),
@@ -596,6 +611,8 @@ fn scan_families(dom: &DomTree, root: NodeId, conn: bool) -> String {
         "y": styles,
         "f": iframes,
         "n": named,
+        "e": elements,
+        "mc": moved_conn,
     }))
     .unwrap_or("{}".into())
 }
@@ -697,20 +714,22 @@ pub(crate) fn dom_cmd_mutate(
                 (Some(p), Some(c)) => (p, c),
                 _ => return Ok("false".into()),
             };
+            let moved_conn = shadow_conn(dom, child);
             dom.append_child(parent, child);
-            scan_insertion(dom, parent, child)
+            scan_insertion(dom, parent, child, moved_conn)
         }
         "insert_before_scan" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
                 (Some(n), Some(r)) => (n, r),
                 _ => return Ok("false".into()),
             };
+            let moved_conn = shadow_conn(dom, new_node);
             dom.insert_before(ref_node, new_node);
             let parent = dom
                 .get_node(ref_node)
                 .and_then(|n| n.parent)
                 .unwrap_or(ref_node);
-            scan_insertion(dom, parent, new_node)
+            scan_insertion(dom, parent, new_node, moved_conn)
         }
         "remove_child" => {
             let child = match parse_nid(&arg1) {
@@ -754,7 +773,7 @@ pub(crate) fn dom_cmd_mutate(
                         .unwrap_or(false)
                 })
                 .unwrap_or(false);
-            scan_families(dom, nid, conn)
+            scan_families(dom, nid, conn, false)
         }
         "insert_before" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {

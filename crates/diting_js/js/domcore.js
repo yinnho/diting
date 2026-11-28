@@ -142,6 +142,12 @@ class Node {
     }
     // Insertion into the document instantiates browsing contexts for any
     // iframes in the inserted subtree (window[N] / window.length).
+    if (scanOk && scanOk.mc) {
+      __disconnectMovedElements(scanOk);
+      // A move is remove+insert: bearers leaving the document must lose
+      // their window names, bearers re-landing inside re-register below.
+      _namedUnscanScanned(scanOk.n);
+    }
     if (scanOk && scan.c) _registerIframesIn(c, scanOk);
     _namedScanIn(c, scanOk);
     __prepareInsertedSubtree(c, scanOk);
@@ -195,6 +201,10 @@ class Node {
       globalThis.__notifyMutation('childList', this._nid, [newChild._nid], [oldChild._nid],
         null, null, newChild.previousSibling ? newChild.previousSibling._nid : null, newChild.nextSibling ? newChild.nextSibling._nid : null);
     }
+    if (inScanOk && inScanOk.mc) {
+      __disconnectMovedElements(inScanOk);
+      _namedUnscanScanned(inScanOk.n);
+    }
     if (inScanOk && inScan.c) _registerIframesIn(newChild, inScanOk);
     _namedScanIn(newChild, inScanOk);
     __prepareInsertedSubtree(newChild, inScanOk);
@@ -223,6 +233,10 @@ class Node {
     if (!_batchInsert && globalThis.__mutationObservers?.length) {
       globalThis.__notifyMutation('childList', this._nid, [n._nid], [],
         null, null, n.previousSibling ? n.previousSibling._nid : null, n.nextSibling ? n.nextSibling._nid : null);
+    }
+    if (scanOk && scanOk.mc) {
+      __disconnectMovedElements(scanOk);
+      _namedUnscanScanned(scanOk.n);
     }
     if (scanOk && scan.c) _registerIframesIn(n, scanOk);
     _namedScanIn(n, scanOk);
@@ -750,17 +764,18 @@ class Element extends Node {
     // querySelectorAll per family.
     const scan = _domParse("scan_subtree", this._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
-    if (_nodeInDocument(this)) _namedScanIn(this, scanOk);
+    const inDoc = _nodeInDocument(this);
+    if (inDoc) _namedScanIn(this, scanOk);
     // Detached markup upgrades too (Chrome: constructor + attribute
     // reactions at innerHTML time, connectedCallback waits for insertion).
-    else __upgradeCustomElementsIn(this, false);
-    if (_nodeInDocument(this)) {
+    else __upgradeCustomElementsIn(this, false, scanOk);
+    if (inDoc) {
       _registerIframesIn(this, scanOk);
       // Custom elements instanced by the markup upgrade as it enters the
       // document — scripts among the new children stay inert (the
       // already-started flag), elements do not (Chrome upgrades innerHTML
       // custom elements synchronously).
-      __upgradeCustomElementsIn(this, false);
+      __upgradeCustomElementsIn(this, false, scanOk);
       // Stylesheets arriving through innerHTML-connected markup load like
       // any other (the replaced children are new nodes — scripts among them
       // stay inert per the already-started flag, sheets do not).

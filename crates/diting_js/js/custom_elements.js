@@ -37,9 +37,29 @@ function __customRegistry() {
 let __ceUpgradeTarget = null;
 // attributeChangedCallback capture/dispatch lives in the ce_attr platform
 // module (define/_upgradeElement/writers call in via the __diting_ce* faces).
-function __upgradeCustomElementsIn(root, includeRoot) {
+function __upgradeCustomElementsIn(root, includeRoot, scan) {
   const reg = __customRegistry();
   if (!reg || !reg.size || !root) return;
+  // Scan path: the insertion op already walked the subtree preorder — the
+  // element list rides the same crossing, so the per-level childNodes
+  // reads the queue walk below pays are unnecessary. Children a constructor
+  // appends mid-upgrade arrive through their own insertion hook.
+  if (scan && Array.isArray(scan.e)) {
+    for (const nid of scan.e) {
+      if (!includeRoot && +nid === root._nid) continue;
+      const el = _wrapEl(+nid);
+      if (!el) continue;
+      const cls = reg.get(el.localName);
+      if (!cls) continue;
+      if (!el.__customUpgraded) {
+        customElements._upgradeElement(el, cls);
+      } else if (!el.__customConnected && typeof el.connectedCallback === 'function' && el.isConnected) {
+        el.__customConnected = true;
+        try { el.connectedCallback(); } catch (e) {}
+      }
+    }
+    return;
+  }
   const queue = [];
   if (includeRoot) {
     queue.push(root);
@@ -65,6 +85,24 @@ function __upgradeCustomElementsIn(root, includeRoot) {
     } else if (!el.__customConnected && typeof el.connectedCallback === 'function' && el.isConnected) {
       el.__customConnected = true;
       try { el.connectedCallback(); } catch (e) {}
+    }
+  }
+}
+// A move within or out of the document is a spec remove+insert pair: the
+// subtree's connected elements disconnect BEFORE the insertion side
+// reconnects them. The scan's mc flag is the pre-move connectivity verdict
+// the Rust op captured before mutating — without it the move was atomic
+// and the removal reactions never ran at all.
+function __disconnectMovedElements(scan) {
+  if (!scan || !scan.mc || !Array.isArray(scan.e)) return;
+  const reg = __customRegistry();
+  if (!reg || !reg.size) return;
+  for (const nid of scan.e) {
+    const el = _wrapEl(+nid);
+    if (!el || !el.__customConnected) continue;
+    el.__customConnected = false;
+    if (typeof el.disconnectedCallback === 'function') {
+      try { el.disconnectedCallback(); } catch (e) {}
     }
   }
 }
@@ -307,6 +345,7 @@ globalThis.customElements = new CustomElementRegistry();
   const a = (n, get, set) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { get, set, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   a('__ceUpgradeTarget', () => __ceUpgradeTarget, (v) => { __ceUpgradeTarget = v; });
   d('__disconnectCustomElementsIn', __disconnectCustomElementsIn);
+  d('__disconnectMovedElements', __disconnectMovedElements);
   d('__upgradeCustomElementsIn', __upgradeCustomElementsIn);
 }
 // @@EXPORTS-END

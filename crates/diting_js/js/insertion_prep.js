@@ -23,7 +23,7 @@ function __prepareInsertedSubtree(root, scan) {
   if (!scanOk) return;
   const conn = !!scan.c;
   if (!conn) return;
-  __upgradeCustomElementsIn(root, true);
+  __upgradeCustomElementsIn(root, true, scan);
   const scripts = [];
   const seen = new Set();
   // Preorder nids straight from the scan — root included — tree order,
