@@ -508,6 +508,83 @@ pub(crate) fn dom_cmd_attr_state(
     })
 }
 
+/// Preorder scan of a freshly inserted subtree: the insertion pipeline's
+/// whole bookkeeping surface in one payload. `c` is the shadow-including
+/// connectivity verdict of the parent chain (the inserted node's own
+/// connectivity after insertion); the family lists are preorder nids —
+/// tree order, which is the order scripts must prepare in and iframes
+/// register in. `n` carries elements bearing a non-empty id, or a non-empty
+/// name on the tags either named-access registry cares about (superset of
+/// both — tracking a non-bearer no-ops, missing one breaks window/doc
+/// named resolution).
+fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
+    let conn = dom
+        .shadow_including_root(parent)
+        .map(|r| {
+            dom.with_node(r, |n| matches!(n.data, NodeData::Document))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let mut scripts: Vec<i32> = Vec::new();
+    let mut links: Vec<i32> = Vec::new();
+    let mut styles: Vec<i32> = Vec::new();
+    let mut iframes: Vec<i32> = Vec::new();
+    let mut named: Vec<i32> = Vec::new();
+    let mut walk = vec![root];
+    walk.extend(dom.descendants(root));
+    for nid in walk {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        let NodeData::Element { name, attrs, .. } = &node.data else {
+            continue;
+        };
+        let tag = name.local.as_str();
+        // HTML tag names in the tree are lowercase; the pipeline compares
+        // uppercase on the JS side, the scan matches case-insensitively here.
+        match tag {
+            "script" => scripts.push(nid.index() as i32),
+            "link" => links.push(nid.index() as i32),
+            "style" => styles.push(nid.index() as i32),
+            "iframe" => iframes.push(nid.index() as i32),
+            _ => {}
+        }
+        let mut bearer = false;
+        let mut has_id = false;
+        let mut has_name = false;
+        for a in attrs.iter() {
+            let an = a.name.local.as_str();
+            if an == "id" && !a.value.is_empty() {
+                has_id = true;
+            } else if an == "name" && !a.value.is_empty() {
+                has_name = true;
+            }
+        }
+        if has_id {
+            bearer = true;
+        } else if has_name {
+            // Superset of the window registry (form/iframe/embed/object/img)
+            // and the document registry (applet/embed/form/iframe/img/object).
+            bearer = matches!(
+                tag,
+                "form" | "iframe" | "embed" | "object" | "img" | "applet"
+            );
+        }
+        if bearer {
+            named.push(nid.index() as i32);
+        }
+    }
+    serde_json::to_string(&serde_json::json!({
+        "c": conn,
+        "s": scripts,
+        "l": links,
+        "y": styles,
+        "f": iframes,
+        "n": named,
+    }))
+    .unwrap_or("{}".into())
+}
+
 /// `op_dom` family: serialization and tree mutation (innerHTML, append/insert/remove, document.write).
 pub(crate) fn dom_cmd_mutate(
     gs: &JsState,
@@ -532,6 +609,34 @@ pub(crate) fn dom_cmd_mutate(
             };
             dom.append_child(parent, child);
             "true".into()
+        }
+        // Insertion with the bookkeeping scan folded into the same crossing:
+        // one preorder walk in Rust categorizes everything the JS insertion
+        // pipeline used to pay a scoped querySelectorAll per family for
+        // (scripts/links/styles/iframes/named bearers), plus the
+        // shadow-including connectivity verdict the sub-preps re-walked the
+        // parent chain per call for. Leaf subtrees scan in nanoseconds, so
+        // the element_children probe gates the JS side used to need are
+        // unnecessary here — the walk itself is the fast path.
+        "append_child_scan" => {
+            let (parent, child) = match (parse_nid(&arg1), parse_nid(&arg2)) {
+                (Some(p), Some(c)) => (p, c),
+                _ => return Ok("false".into()),
+            };
+            dom.append_child(parent, child);
+            scan_insertion(dom, parent, child)
+        }
+        "insert_before_scan" => {
+            let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
+                (Some(n), Some(r)) => (n, r),
+                _ => return Ok("false".into()),
+            };
+            dom.insert_before(ref_node, new_node);
+            let parent = dom
+                .get_node(ref_node)
+                .and_then(|n| n.parent)
+                .unwrap_or(ref_node);
+            scan_insertion(dom, parent, new_node)
         }
         "remove_child" => {
             let child = match parse_nid(&arg1) {

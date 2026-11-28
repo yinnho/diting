@@ -11,34 +11,47 @@
 // __prepareInitialStylesheets is ALSO called by an injected bare
 // identifier (scripts.rs) — analyzer-blind, pinned in exports-extra so
 // its d() publish survives the move.
-function __prepareInsertedSubtree(root) {
+function __prepareInsertedSubtree(root, scan) {
   if (!root) return;
   // Connectedness is a parentNode chain walk per read — measure it once
   // here and pass the verdict down, instead of letting every sub-prep
-  // re-walk the same chain (three walks per insertion before the bridge-tax
-  // pass, at multi-microsecond cost each on a freshly attached node).
-  const conn = !!root.isConnected;
+  // re-walk the same chain. The Rust insertion scan already computed it
+  // host-including on the parent chain when present.
+  const scanOk = scan && Array.isArray(scan.s);
+  const conn = scanOk ? !!scan.c : !!root.isConnected;
   if (!conn) return;
   __upgradeCustomElementsIn(root, true);
   const scripts = [];
   const seen = new Set();
-  if (root.nodeType === 1 && root.tagName === 'SCRIPT') {
-    scripts.push(root);
-    seen.add(root._nid);
-  }
-  // Leaf fast path: a node with no element children cannot carry
-  // descendant scripts/styles/links — skip the subtree scans and keep only
-  // the root self-checks above. element_children is one small op versus
-  // three scoped selector scans it replaces on the leaf path (the dominant
-  // shape of framework insertions: create leaf, fill, attach).
-  const elKids = _domParse("element_children", root._nid) || [];
-  if (elKids.length) {
-    const ids = _domParse("query_selector_all_scoped", root._nid, "script") || [];
-    for (const nid of ids) {
+  if (scanOk) {
+    // Preorder nids straight from the scan — root included — in the same
+    // tree order the legacy self-check-plus-scoped-query produced.
+    for (const nid of scan.s) {
       const script = _wrapEl(+nid);
       if (script && !seen.has(script._nid)) {
         scripts.push(script);
         seen.add(script._nid);
+      }
+    }
+  } else {
+    if (root.nodeType === 1 && root.tagName === 'SCRIPT') {
+      scripts.push(root);
+      seen.add(root._nid);
+    }
+    // Leaf fast path: a node with no element children cannot carry
+    // descendant scripts/styles/links — skip the subtree scans and keep only
+    // the root self-checks above. element_children is one small op versus
+    // three scoped selector scans it replaces on the leaf path (the dominant
+    // shape of framework insertions: create leaf, fill, attach).
+    const elKids = _domParse("element_children", root._nid) || [];
+    if (elKids.length) {
+      const ids = _domParse("query_selector_all_scoped", root._nid, "script") || [];
+      for (const nid of ids) {
+        const script = _wrapEl(+nid);
+        if (script && !seen.has(script._nid)) {
+          scripts.push(script);
+          seen.add(script._nid);
+        }
       }
     }
   }
@@ -47,9 +60,15 @@ function __prepareInsertedSubtree(root) {
   // the sub-preps would run their isConnected walk and element_children
   // probe just to no-op, which is the dominant insertion shape paying pure
   // tax. Non-leaf subtrees still take the full scan.
-  const tag = root.nodeType === 1 ? (root.tagName || '').toUpperCase() : '';
-  if (elKids.length || tag === 'LINK') __prepareInsertedStylesheetLinksIn(root, conn);
-  if (elKids.length || tag === 'STYLE') __prepareInsertedStylesIn(root, conn);
+  if (scanOk) {
+    if (scan.l.length) __prepareInsertedStylesheetLinksIn(root, conn, scan.l);
+    if (scan.y.length) __prepareInsertedStylesIn(root, conn, scan.y);
+  } else {
+    const tag = root.nodeType === 1 ? (root.tagName || '').toUpperCase() : '';
+    const elKids2 = _domParse("element_children", root._nid) || [];
+    if (elKids2.length || tag === 'LINK') __prepareInsertedStylesheetLinksIn(root, conn);
+    if (elKids2.length || tag === 'STYLE') __prepareInsertedStylesIn(root, conn);
+  }
   // Elements entering the document start their CSS animations.
   _scheduleAnimationCheck(root, true);
 }
@@ -64,22 +83,30 @@ function __prepareInsertedSubtree(root) {
 // @import-based theming) would otherwise hang forever on a pending promise.
 // Firing happens only on connection, mirroring the <link> path's per-element
 // guard; a text mutation of an already-connected <style> does not re-fire.
-function __prepareInsertedStylesIn(root, connKnown) {
+function __prepareInsertedStylesIn(root, connKnown, scanList) {
   if (!root || !(connKnown || root.isConnected)) return;
   const styles = [];
   const seen = new Set();
-  if (root.nodeType === 1 && (root.tagName || '').toUpperCase() === 'STYLE') {
-    styles.push(root);
-    seen.add(root._nid);
-  }
-  // Same leaf fast path as the script scan in __prepareInsertedSubtree.
-  const elKids = _domParse("element_children", root._nid) || [];
-  if (elKids.length) {
-    const ids = _domParse("query_selector_all_scoped", root._nid, "style") || [];
-    for (const nid of ids) {
+  if (Array.isArray(scanList)) {
+    for (const nid of scanList) {
       if (seen.has(+nid)) continue;
       const el = _wrapEl(+nid);
       if (el) { styles.push(el); seen.add(+nid); }
+    }
+  } else {
+    if (root.nodeType === 1 && (root.tagName || '').toUpperCase() === 'STYLE') {
+      styles.push(root);
+      seen.add(root._nid);
+    }
+    // Same leaf fast path as the script scan in __prepareInsertedSubtree.
+    const elKids = _domParse("element_children", root._nid) || [];
+    if (elKids.length) {
+      const ids = _domParse("query_selector_all_scoped", root._nid, "style") || [];
+      for (const nid of ids) {
+        if (seen.has(+nid)) continue;
+        const el = _wrapEl(+nid);
+        if (el) { styles.push(el); seen.add(+nid); }
+      }
     }
   }
   for (const el of styles) {
@@ -104,19 +131,27 @@ function __fireLinkLoadEvent(link, type) {
   // dynamic-script load path, #121).
   try { link.dispatchEvent(new Event(type)); } catch (e) {}
 }
-function __prepareInsertedStylesheetLinksIn(root, connKnown) {
+function __prepareInsertedStylesheetLinksIn(root, connKnown, scanList) {
   if (!root || !(connKnown || root.isConnected)) return;
   const links = [];
   const seen = new Set();
-  if (root.nodeType === 1 && root.tagName === 'LINK') { links.push(root); seen.add(root._nid); }
-  // Same leaf fast path as the script scan above.
-  const elKids = _domParse("element_children", root._nid) || [];
-  if (elKids.length) {
-    const ids = _domParse("query_selector_all_scoped", root._nid, "link") || [];
-    for (const nid of ids) {
+  if (Array.isArray(scanList)) {
+    for (const nid of scanList) {
       if (seen.has(+nid)) continue;
       const link = _wrapEl(+nid);
       if (link) { links.push(link); seen.add(+nid); }
+    }
+  } else {
+    if (root.nodeType === 1 && root.tagName === 'LINK') { links.push(root); seen.add(root._nid); }
+    // Same leaf fast path as the script scan above.
+    const elKids = _domParse("element_children", root._nid) || [];
+    if (elKids.length) {
+      const ids = _domParse("query_selector_all_scoped", root._nid, "link") || [];
+      for (const nid of ids) {
+        if (seen.has(+nid)) continue;
+        const link = _wrapEl(+nid);
+        if (link) { links.push(link); seen.add(+nid); }
+      }
     }
   }
   // Re-insertion restarts a sheet's load in a browser (usually from cache),

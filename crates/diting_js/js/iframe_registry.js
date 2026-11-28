@@ -93,15 +93,23 @@ function _registerIframe(iframeEl) {
 // captures `e = self.length`, appends fixture markup containing an iframe,
 // then reads `self[e]` to get that iframe's window. Register iframes found in
 // an inserted subtree, in tree order, so numeric window indexing matches.
-function _registerIframesIn(node) {
+function _registerIframesIn(node, scan) {
   if (!node || typeof node.querySelectorAll !== 'function') return;
-  // Leaf fast path: no element children means no descendant iframes — only
-  // the root self-check matters (the dominant insertion shape).
-  const elKids = _domParse("element_children", node._nid) || [];
-  const inner = elKids.length ? node.querySelectorAll('iframe') : [];
-  const frames = node.nodeType === 1 && node.tagName === 'IFRAME'
-    ? [node, ...inner]
-    : [...inner];
+  let frames;
+  if (scan && Array.isArray(scan.f)) {
+    // The Rust scan already covers root-and-descendants in preorder — no
+    // self-check, no querySelectorAll, just wrap the nids it found.
+    frames = [];
+    for (const nid of scan.f) { const f = _wrapEl(+nid); if (f) frames.push(f); }
+  } else {
+    // Leaf fast path: no element children means no descendant iframes — only
+    // the root self-check matters (the dominant insertion shape).
+    const elKids = _domParse("element_children", node._nid) || [];
+    const inner = elKids.length ? node.querySelectorAll('iframe') : [];
+    frames = node.nodeType === 1 && node.tagName === 'IFRAME'
+      ? [node, ...inner]
+      : [...inner];
+  }
   for (const f of frames) {
     _registerIframe(f);
     // Insertion doesn't just create the browsing context — an iframe that

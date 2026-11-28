@@ -187,8 +187,20 @@ function _namedLookup(name) {
 function _namedBoot() {
   if (!_namedScanned) globalThis.document;
 }
-function _namedScanIn(root) {
+function _namedScanIn(root, scan) {
   if (!root) return;
+  if (scan && Array.isArray(scan.n)) {
+    // The Rust scan lists exactly the bearing elements (id, or name on the
+    // registry tags) across root-and-subtree — tracking a bearer that turns
+    // out nameless no-ops inside _namedTrack, matching the legacy walk.
+    for (const nid of scan.n) { const el = _wrapEl(+nid); if (el) _namedTrack(el); }
+    // No root self-check: the scan's bearer predicate (any id, or a name on
+    // the union of both registries' tags) is a superset of everything
+    // _namedNames/_docNames can produce, so an uncovered root would no-op
+    // inside _namedTrack anyway — calling it would re-pay the attribute
+    // reads this path exists to skip.
+    return;
+  }
   _namedTrack(root);
   // The document (nodeType 9) scans globally; an element scans its subtree.
   // Leaf fast path: without element children there are no descendants to

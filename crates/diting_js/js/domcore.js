@@ -126,16 +126,25 @@ class Node {
         }
       }
     }
-    _dom("append_child", this._nid, c._nid);
+    // The mutation and the whole bookkeeping scan ride ONE crossing: Rust
+    // walks the inserted subtree once (preorder) and returns the script /
+    // link / style / iframe / named-bearer nids plus the shadow-including
+    // connectivity verdict. The pipeline below used to pay a scoped
+    // querySelectorAll per family plus an isConnected chain walk per
+    // sub-prep — that per-insertion tax is what the scan op exists to
+    // erase. scan is null-proofed: a missing/empty payload falls back to
+    // the legacy per-family scans so semantics never depend on the op.
+    const scan = _domParse("append_child_scan", this._nid, c._nid);
+    const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     if (!_batchInsert && globalThis.__mutationObservers?.length) {
       globalThis.__notifyMutation('childList', this._nid, [c._nid], [],
         null, null, c.previousSibling ? c.previousSibling._nid : null, c.nextSibling ? c.nextSibling._nid : null);
     }
     // Insertion into the document instantiates browsing contexts for any
     // iframes in the inserted subtree (window[N] / window.length).
-    if (__inDocShadowIncl(this)) _registerIframesIn(c);
-    _namedScanIn(c);
-    __prepareInsertedSubtree(c);
+    if (scanOk ? scan.c : __inDocShadowIncl(this)) _registerIframesIn(c, scanOk);
+    _namedScanIn(c, scanOk);
+    __prepareInsertedSubtree(c, scanOk);
     return c;
   }
   removeChild(c, _batchRemove) {
@@ -199,16 +208,17 @@ class Node {
         }
       }
     }
-    _dom("insert_before", n._nid, ref._nid);
+    const scan = _domParse("insert_before_scan", n._nid, ref._nid);
+    const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     // Same reporting as appendChild: where a node is inserted does not decide
     // whether an observer sees it.
     if (!_batchInsert && globalThis.__mutationObservers?.length) {
       globalThis.__notifyMutation('childList', this._nid, [n._nid], [],
         null, null, n.previousSibling ? n.previousSibling._nid : null, n.nextSibling ? n.nextSibling._nid : null);
     }
-    if (__inDocShadowIncl(this)) _registerIframesIn(n);
-    _namedScanIn(n);
-    __prepareInsertedSubtree(n);
+    if (scanOk ? scan.c : __inDocShadowIncl(this)) _registerIframesIn(n, scanOk);
+    _namedScanIn(n, scanOk);
+    __prepareInsertedSubtree(n, scanOk);
     return n;
   }
   // Self-containment short-circuits to true (spec: "a node contains
