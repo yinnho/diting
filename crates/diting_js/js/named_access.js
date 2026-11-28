@@ -168,7 +168,10 @@ function _namedLookup(name) {
     // first named miss pays one full scan. Later inserts/removals/attr
     // writes all go through the hooks, which keep the registry current.
     _namedScanned = true;
-    try { _namedScanIn(globalThis.document); } catch (e) {}
+    try {
+      const scan = _domParse("scan_subtree", globalThis.document._nid);
+      _namedScanIn(globalThis.document, scan);
+    } catch (e) {}
     el = pick();
   }
   return unbox(el);
@@ -189,31 +192,13 @@ function _namedBoot() {
 }
 function _namedScanIn(root, scan) {
   if (!root) return;
-  if (scan && Array.isArray(scan.n)) {
-    // The Rust scan lists exactly the bearing elements (id, or name on the
-    // registry tags) across root-and-subtree — tracking a bearer that turns
-    // out nameless no-ops inside _namedTrack, matching the legacy walk.
-    for (const entry of scan.n) { const el = _wrapEl(+entry[0]); if (el) _namedTrack(el); }
-    // No root self-check: the scan's bearer predicate (any id, or a name on
-    // the union of both registries' tags) is a superset of everything
-    // _namedNames/_docNames can produce, so an uncovered root would no-op
-    // inside _namedTrack anyway — calling it would re-pay the attribute
-    // reads this path exists to skip.
-    return;
-  }
-  _namedTrack(root);
-  // The document (nodeType 9) scans globally; an element scans its subtree.
-  // Leaf fast path: without element children there are no descendants to
-  // scan — the 6-arm selector parse+exec is wasted on the dominant leaf
-  // insertion shape. The document always scans (its element children are
-  // the page itself, but a cheap gate keeps the posture uniform).
-  if ((root.nodeType === 1 || root.nodeType === 9) && typeof root.querySelectorAll === 'function') {
-    const elKids = _domParse("element_children", root._nid) || [];
-    if (elKids.length || root.nodeType === 9) {
-      const els = root.querySelectorAll('[id], form[name], iframe[name], embed[name], object[name], img[name]');
-      for (let i = 0; i < els.length; i++) _namedTrack(els[i]);
-    }
-  }
+  // Scan-only (刀 hygiene): the Rust scan lists exactly the bearing
+  // elements (id, or name on the union of both registries' tags) across
+  // root-and-subtree — the six-arm querySelectorAll this replaces parsed
+  // and executed per insertion. Callers without a scan must produce one
+  // (scan_subtree) rather than fall back to selector plumbing.
+  if (!scan || !Array.isArray(scan.n)) return;
+  for (const entry of scan.n) { const el = _wrapEl(+entry[0]); if (el) _namedTrack(el); }
 }
 // Scan-driven untrack: the Rust removal scan reports bearers as
 // [nid, tag, id, name] with raw attr values, so the exact registry name

@@ -351,19 +351,6 @@ Object.setPrototypeOf(_IframeDocument.prototype, Document.prototype);
 Object.setPrototypeOf(globalThis.Window.prototype, EventTarget.prototype);
 Object.setPrototypeOf(_IframeWindow.prototype, globalThis.Window.prototype);
 
-// Shadow-including "is this node in a document": `_nodeInDocument` stops at a
-// ShadowRoot (its parentNode is null), which is right for window-named
-// elements but wrong for browsing contexts — an iframe inside a connected
-// host's shadow tree is inserted into the document and loads.
-function __inDocShadowIncl(node) {
-  let cur = node;
-  for (let steps = 0; cur && steps < 200; steps++) {
-    if (cur.nodeType === 9) return true;
-    cur = cur.parentNode || (cur.nodeType === 11 ? cur._host : null);
-  }
-  return false;
-}
-
 // An iframe with nothing to navigate to (no src, src="about:blank", no
 // srcdoc) is created on its initial about:blank document, and Chrome fires its
 // load event synchronously inside every insertion — listeners attached before
@@ -387,7 +374,6 @@ function __iframeBlankLoad(f) {
   d('_IframeDocument', _IframeDocument);
   d('_IframeWindow', _IframeWindow);
   d('__iframeBlankLoad', __iframeBlankLoad);
-  d('__inDocShadowIncl', __inDocShadowIncl);
 }
 // @@EXPORTS-END
 }).call(globalThis); // @@SCOPE-END

@@ -112,9 +112,9 @@ class Node {
         globalThis.__notifyMutation('childList', this._nid, kids.map(k => k._nid), [],
           null, null, k0.previousSibling ? k0.previousSibling._nid : null, k1.nextSibling ? k1.nextSibling._nid : null);
       }
-      if (__inDocShadowIncl(this)) for (const k of kids) _registerIframesIn(k);
-      // (#48) fragment children entering the document become window-named.
-      if (_nodeInDocument(this)) for (const k of kids) _namedScanIn(k);
+      // No post-loop registration: each kid's own appendChild above ran the
+      // full scan-driven pipeline (iframes, named, prep) — the repeat scans
+      // this file used to do here were idempotent duplicates.
       return c;
     }
     // A Document takes at most one element child (DOM standard's document
@@ -132,8 +132,8 @@ class Node {
     // connectivity verdict. The pipeline below used to pay a scoped
     // querySelectorAll per family plus an isConnected chain walk per
     // sub-prep — that per-insertion tax is what the scan op exists to
-    // erase. scan is null-proofed: a missing/empty payload falls back to
-    // the legacy per-family scans so semantics never depend on the op.
+    // erase. A null scan means the op — and therefore the mutation itself —
+    // failed, so every pipeline consumer below treats it as skip.
     const scan = _domParse("append_child_scan", this._nid, c._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     if (!_batchInsert && globalThis.__mutationObservers?.length) {
@@ -142,7 +142,7 @@ class Node {
     }
     // Insertion into the document instantiates browsing contexts for any
     // iframes in the inserted subtree (window[N] / window.length).
-    if (scanOk ? scan.c : __inDocShadowIncl(this)) _registerIframesIn(c, scanOk);
+    if (scanOk && scan.c) _registerIframesIn(c, scanOk);
     _namedScanIn(c, scanOk);
     __prepareInsertedSubtree(c, scanOk);
     return c;
@@ -195,7 +195,7 @@ class Node {
       globalThis.__notifyMutation('childList', this._nid, [newChild._nid], [oldChild._nid],
         null, null, newChild.previousSibling ? newChild.previousSibling._nid : null, newChild.nextSibling ? newChild.nextSibling._nid : null);
     }
-    if (inScanOk ? inScan.c : __inDocShadowIncl(this)) _registerIframesIn(newChild, inScanOk);
+    if (inScanOk && inScan.c) _registerIframesIn(newChild, inScanOk);
     _namedScanIn(newChild, inScanOk);
     __prepareInsertedSubtree(newChild, inScanOk);
     return oldChild;
@@ -224,7 +224,7 @@ class Node {
       globalThis.__notifyMutation('childList', this._nid, [n._nid], [],
         null, null, n.previousSibling ? n.previousSibling._nid : null, n.nextSibling ? n.nextSibling._nid : null);
     }
-    if (scanOk ? scan.c : __inDocShadowIncl(this)) _registerIframesIn(n, scanOk);
+    if (scanOk && scan.c) _registerIframesIn(n, scanOk);
     _namedScanIn(n, scanOk);
     __prepareInsertedSubtree(n, scanOk);
     return n;
@@ -3813,7 +3813,10 @@ Object.defineProperty(globalThis, 'document', {
       // the hooks and keep the registry current.
       if (!_namedScanned) {
         _namedScanned = true;
-        try { _namedScanIn(_documentInstance); } catch (e) {}
+        try {
+          const scan = _domParse("scan_subtree", _documentInstance._nid);
+          _namedScanIn(_documentInstance, scan);
+        } catch (e) {}
       }
     } catch (e) {
       return null; // ops unavailable during snapshot construction
