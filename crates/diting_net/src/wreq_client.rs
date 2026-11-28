@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::RwLock;
@@ -249,6 +249,11 @@ pub struct StealthHttpClient {
     /// a page's real third-party stack needs stealth TLS with the blocklist
     /// off (obscura#995: the stealth path used to check unconditionally).
     pub block_trackers: bool,
+    /// Per-host connect-failure circuit breaker (host_gate.rs): a hard-
+    /// refusing edge fast-fails instead of re-paying the connect window
+    /// for every one of the page's own retries. std Mutex, never held
+    /// across an await — the critical sections are table lookups.
+    pub host_gate: Mutex<crate::host_gate::HostGate>,
 }
 
 impl StealthHttpClient {
@@ -395,6 +400,7 @@ impl StealthHttpClient {
             lang_pinned: AtomicBool::new(std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some()),
             allow_private_network: allow_flag,
             block_trackers: crate::blocklist::block_trackers_from_env(),
+            host_gate: Mutex::new(crate::host_gate::HostGate::new()),
         }
     }
 
@@ -556,6 +562,13 @@ impl StealthHttpClient {
         if self.block_trackers {
             if let Some(host) = current_url.host_str() {
                 if crate::blocklist::is_blocked(host) {
+                    if crate::neuter::tracker_neuter_enabled() {
+                        tracing::debug!("Neutered tracker: {}", current_url);
+                        return Ok(crate::neuter::neutered_tracker_response(
+                            &current_url,
+                            resource_type,
+                        ));
+                    }
                     tracing::debug!("Blocked tracker: {}", current_url);
                     return Ok(Response {
                         status: 0,
@@ -592,6 +605,29 @@ impl StealthHttpClient {
         let mut content_type = content_type;
 
         for _ in 0..20 {
+            // Circuit breaker before any work: a host that keeps refusing
+            // the connect fast-fails with its own refusal shape. The page
+            // sees the identical network error it would have seen anyway —
+            // what it stops paying is the connect window per retry, which
+            // is what starved live requests in the mmstat storm.
+            if crate::host_gate::breaker_enabled() {
+                let key = crate::host_gate::gate_key(&current_url);
+                let refusal = self
+                    .host_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check(&key);
+                if let Some(kind) = refusal {
+                    tracing::debug!(%current_url, "fast-failed: host circuit open");
+                    return Err(NetError::Transport {
+                        kind,
+                        message: format!(
+                            "{}: fast-failed — host connect-failure circuit open (repeated transport refusals)",
+                            current_url
+                        ),
+                    });
+                }
+            }
             let (route_client, via_proxy) = self.select_client(&current_url).await;
             let mut req = route_client.request(method.clone(), current_url.as_str());
 
@@ -849,6 +885,13 @@ impl StealthHttpClient {
             let resp = match resp {
                 Ok(resp) => {
                     crate::progress::mark_response_started();
+                    if crate::host_gate::breaker_enabled() {
+                        let key = crate::host_gate::gate_key(&current_url);
+                        self.host_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_success(&key);
+                    }
                     resp
                 }
                 Err(e) => {
@@ -870,6 +913,20 @@ impl StealthHttpClient {
                         continue;
                     }
                     let kind = crate::classify_transport(&e);
+                    if crate::host_gate::breaker_enabled() {
+                        let key = crate::host_gate::gate_key(&current_url);
+                        let closed = self
+                            .host_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure(&key, kind.clone());
+                        if closed {
+                            tracing::warn!(
+                                host = %key,
+                                "connect-failure circuit closed — host fast-fails for the backoff window"
+                            );
+                        }
+                    }
                     return Err(match (&self.proxy_url, unreachable) {
                         (Some(proxy), true) => NetError::Transport {
                             kind,

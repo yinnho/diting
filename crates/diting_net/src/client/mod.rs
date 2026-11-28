@@ -908,6 +908,10 @@ impl HttpClient {
         if self.block_trackers {
             if let Some(host) = url.host_str() {
                 if crate::blocklist::is_blocked(host) {
+                    if crate::neuter::tracker_neuter_enabled() {
+                        tracing::debug!("Neutered tracker: {}", url);
+                        return Ok(crate::neuter::neutered_tracker_response(url, resource_type));
+                    }
                     tracing::debug!("Blocked tracker: {}", url);
                     return Ok(Response {
                         status: 0,

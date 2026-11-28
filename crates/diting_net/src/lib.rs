@@ -4,6 +4,8 @@ pub mod client;
 pub mod cookies;
 pub mod encoding;
 pub mod failure;
+pub mod host_gate;
+pub mod neuter;
 pub mod port;
 pub mod progress;
 pub mod site;

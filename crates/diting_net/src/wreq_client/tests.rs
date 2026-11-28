@@ -226,9 +226,11 @@ fn stealth_client_block_trackers_defaults_on_env_releases() {
 }
 
 // Live probe for the obscura#995 gate: with the default field on, a PGL
-// host never leaves the process (empty status-0 response, no request);
-// with the env release the same host gets a real response. Skipped in
-// CI — hits the network. Run explicitly:
+// host never leaves the process (synthesized neutered response, no
+// request — 200-empty since the 2026-11-28 neuter; the retry-storm shape
+// documented at neutered_tracker_response); with the env release the same
+// host gets a real response. Skipped in CI — hits the network. Run
+// explicitly:
 //   cargo test --features stealth probe_blocklist_gate_live -- --ignored
 #[tokio::test]
 #[ignore = "live network (obscura#995 probe); run explicitly with --ignored"]
@@ -242,8 +244,15 @@ async fn probe_blocklist_gate_live() {
     let blocked = StealthHttpClient::new(Arc::new(CookieJar::new()))
         .fetch(&url)
         .await
-        .expect("a blocked tracker returns an empty 0 response, not an error");
-    assert_eq!(blocked.status, 0, "default stealth must block PGL hosts");
+        .expect("a blocked tracker returns a synthesized response, not an error");
+    assert_eq!(
+        blocked.status, 200,
+        "default stealth neuters PGL hosts (empty 200, nothing transmitted)"
+    );
+    assert!(
+        blocked.body.is_empty(),
+        "the neutered document/body shape is empty — nothing executed"
+    );
 
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
     std::env::set_var("DITING_BLOCK_TRACKERS", "0");
@@ -933,4 +942,87 @@ fn only_chrome145_sends_the_h2_grease_setting() {
             "{p:?} has no capture showing the GREASE setting"
         );
     }
+}
+
+// host_gate end-to-end: real connect refusals to a dead port close the
+// gate after the threshold, and later requests fast-fail with the circuit
+// marker instead of paying another connect window. The 2026-11-28 mmstat
+// storm shape — one hard-refusing edge must not re-cost a connect attempt
+// per page retry forever.
+#[tokio::test]
+async fn connect_failures_close_the_gate_and_later_requests_fast_fail() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
+    client
+        .allow_private_network
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+
+    let transport_message = |result: Result<crate::Response, crate::NetError>| match result {
+        Err(crate::NetError::Transport { message, .. }) => message,
+        other => panic!("expected a transport failure, got {:?}", other.is_ok()),
+    };
+
+    for attempt in 0..3 {
+        let message = transport_message(client.fetch(&url).await);
+        assert!(
+            !message.contains("circuit open"),
+            "attempt {attempt} must be a real connect, not a fast-fail"
+        );
+    }
+    assert!(
+        client
+            .host_gate
+            .lock()
+            .unwrap()
+            .is_open(&format!("127.0.0.1:{port}")),
+        "three refusals must close the gate"
+    );
+
+    let message = transport_message(client.fetch(&url).await);
+    assert!(
+        message.contains("circuit open"),
+        "the fourth request must fast-fail without a connect attempt, got: {message}"
+    );
+}
+
+// The neuter contract itself: blocked trackers resolve as empty successes
+// (retry loops terminate), image pixels carry a decodable 1x1 GIF, the
+// CORS header mirrors what the real endpoints answer so the walk's check
+// doesn't re-fail the fetch.
+#[tokio::test]
+async fn blocked_tracker_neuters_to_empty_success_without_network() {
+    let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
+    let url = Url::parse("https://www.google-analytics.com/analytics.js").unwrap();
+    let resp = client
+        .fetch_script(&url, None)
+        .await
+        .expect("neutered trackers resolve, not error");
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.is_empty(), "empty script is a valid no-op");
+    assert_eq!(
+        resp.headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("*"),
+        "the real endpoints answer ACAO:* — the neuter must match or the CORS check re-fails it"
+    );
+}
+
+#[test]
+fn neutered_image_pixel_is_a_decodable_gif() {
+    let url = Url::parse("https://mmstat.com/v.gif").unwrap();
+    let resp = crate::neuter::neutered_tracker_response(&url, crate::ResourceType::Image);
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body.len(), 43);
+    assert_eq!(
+        &resp.body[..6],
+        b"GIF89a",
+        "a real pixel decodes, onload fires"
+    );
 }
