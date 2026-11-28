@@ -1,0 +1,428 @@
+//! DOM 变更 pipeline 行为契约套件(三次搬家路线图 Phase 0 工件)。
+//!
+//! 这些测试是搬迁的准绳:每个 phase 前后它们必须全绿,meaning 是
+//! "行为未变"而非"实现未变"。契约按 spec 语义命名,不绑定任何具体
+//! 实现(scan/不 scan、JS/Rust 分布都不应影响结果)。
+//!
+//! 来源:2026-11 扫描迁移+卫生大扫除+移动语义修复期间的活体 probe
+//! 固化,覆盖 insertion/removal/move/innerHTML/fragment/shadow/CE
+//! 六个家族。
+
+use super::common::setup_runtime;
+
+/// 叶子 script 插入即执行一次;深子树中的 script 随子树插入执行。
+/// 这是 insertion pipeline 最基本的契约:扫描实现与否,执行语义不变。
+#[test]
+fn contract_script_execution_leaf_and_subtree() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                window.__leaf = 0;
+                const s = document.createElement('script');
+                s.textContent = 'window.__leaf = 1';
+                document.body.appendChild(s);
+                const leafR = window.__leaf;
+                window.__sub = 0;
+                const w = document.createElement('div');
+                w.appendChild(document.createElement('span'));
+                const s2 = document.createElement('script');
+                s2.textContent = 'window.__sub = 1';
+                w.appendChild(s2);
+                document.body.appendChild(w);
+                return leafR + '/' + window.__sub;
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("1/1"),
+        "leaf and deep-subtree scripts execute on insertion"
+    );
+}
+
+/// 分离树中的 script 不得执行;attach 时执行且仅执行一次。
+/// 移动(re-append)不得重执行(already-started 语义)。
+#[test]
+fn contract_script_detached_inert_attach_once_move_inert() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                window.__ds = 0;
+                const w = document.createElement('div');
+                const s = document.createElement('script');
+                s.textContent = 'window.__ds++';
+                w.appendChild(s);
+                const afterDetached = window.__ds;
+                document.body.appendChild(w);
+                const afterAttach = window.__ds;
+                // move the script to another parent — no re-execution
+                const b = document.createElement('div');
+                document.body.appendChild(b);
+                b.appendChild(s);
+                return [afterDetached, afterAttach, window.__ds].join('/');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("0/1/1"),
+        "detached inert, attach executes once, move does not re-execute"
+    );
+}
+
+/// parser 构建树的 window 具名访问(bare identifier):boot 扫描契约。
+/// 具名元素经 fragment 插入文档后同样可解析。
+#[test]
+fn contract_named_access_parser_tree_and_fragment() {
+    let mut rt = setup_runtime(
+        r#"<html><body><div id="bootdiv"></div><img name="bootimg" src="x"></body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const f = document.createDocumentFragment();
+                const d = document.createElement('div');
+                d.id = 'fragdiv';
+                f.appendChild(d);
+                document.body.appendChild(f);
+                return [typeof bootdiv, typeof bootimg, typeof fragdiv].join('/');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("object/object/object"));
+}
+
+/// 深层具名元素随子树移除而注销:stale nid 不得别名到回收后再发行的
+/// 任何元素(2026-11 innerHTML 深泄漏修复的契约化)。
+#[test]
+fn contract_named_deep_unregistration_on_removal() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const w = document.createElement('div');
+                const inner = document.createElement('div');
+                const img = document.createElement('img');
+                img.name = 'deepx';
+                inner.appendChild(img);
+                w.appendChild(inner);
+                document.body.appendChild(w);
+                const had = typeof deepx;
+                document.body.removeChild(w);
+                return had + '/' + typeof deepx;
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("object/undefined"));
+}
+
+/// innerHTML 设置的 markup 中深层具名元素注册;再次 innerHTML 替换后
+/// 全部注销(包括非直接子节点的承载者)。
+#[test]
+fn contract_named_innerhtml_register_and_wipe() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const w = document.createElement('div');
+                document.body.appendChild(w);
+                w.innerHTML = '<a><b><c><img name="deepimg" src="x"></c></b></a>';
+                const had = typeof deepimg;
+                w.innerHTML = '<span>replaced</span>';
+                return had + '/' + typeof deepimg;
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("object/undefined"));
+}
+
+/// 移动语义(spec remove+insert 对):
+/// - 移出文档:window 具名注销
+/// - 从分离树移入:具名注册
+/// - 文档内移动:具名存活
+#[test]
+fn contract_named_move_semantics() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const r = [];
+                // out
+                const d1 = document.createElement('div');
+                d1.id = 'mvout';
+                document.body.appendChild(d1);
+                const beforeOut = typeof mvout;
+                const det = document.createElement('div');
+                det.appendChild(d1);
+                r.push(beforeOut + '>' + typeof mvout);
+                // in
+                const det2 = document.createElement('div');
+                const d2 = document.createElement('div');
+                d2.id = 'mvin';
+                det2.appendChild(d2);
+                const beforeIn = typeof mvin;
+                document.body.appendChild(det2);
+                r.push(beforeIn + '>' + typeof mvin);
+                // within
+                const d3 = document.createElement('div');
+                d3.id = 'mvw';
+                document.body.appendChild(d3);
+                const a = document.createElement('div'), b = document.createElement('div');
+                document.body.appendChild(a);
+                document.body.appendChild(b);
+                a.appendChild(d3);
+                const mid = typeof mvw;
+                b.appendChild(d3);
+                r.push(mid + '>' + typeof mvw);
+                return r.join('|');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("object>undefined|undefined>object|object>object"),
+        "move out unregisters, move in registers, move within preserves"
+    );
+}
+
+/// custom element 全生命周期契约:
+/// - connect/disconnect 成对
+/// - 文档内移动先 disconnect 再 connect(spec remove+insert 反应对)
+/// - 升级顺序是 tree order(preorder):parent 先于 child
+#[test]
+fn contract_custom_element_lifecycle_and_move_cycle() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const log = [];
+                customElements.define('x-cpar', class extends HTMLElement {
+                    connectedCallback() { log.push('cpar+'); }
+                    disconnectedCallback() { log.push('cpar-'); }
+                });
+                customElements.define('x-ckid', class extends HTMLElement {
+                    connectedCallback() { log.push('ckid+'); }
+                    disconnectedCallback() { log.push('ckid-'); }
+                });
+                // tree order upgrade
+                const w = document.createElement('div');
+                w.innerHTML = '<x-cpar><x-ckid></x-ckid></x-cpar><x-cpar></x-cpar>';
+                document.body.appendChild(w);
+                const order = log.join(',');
+                log.length = 0;
+                // move cycle: disconnect then connect
+                const a = document.createElement('div'), b = document.createElement('div');
+                document.body.appendChild(a);
+                document.body.appendChild(b);
+                const e = document.createElement('x-cpar');
+                a.appendChild(e);
+                log.length = 0;
+                b.appendChild(e);
+                const move = log.join(',');
+                return order + '|' + move;
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("cpar+,ckid+,cpar+|cpar-,cpar+"),
+        "preorder upgrades; move fires disconnect then connect"
+    );
+}
+
+/// constructor 中 append 的自定义元素子节点经自己的插入 hook 升级;
+/// 大子树(50 实例)全部升级——扫描驱动升级的完整性契约。
+#[test]
+fn contract_custom_element_nested_constructor_and_big_subtree() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const log = [];
+                customElements.define('x-nhost', class extends HTMLElement {
+                    connectedCallback() {
+                        log.push('host');
+                        this.appendChild(document.createElement('x-nleaf'));
+                    }
+                });
+                customElements.define('x-nleaf', class extends HTMLElement {
+                    connectedCallback() { log.push('leaf'); }
+                });
+                const h = document.createElement('x-nhost');
+                document.body.appendChild(h);
+                const nested = log.join(',');
+                // big subtree via innerHTML
+                window.__big = 0;
+                customElements.define('x-many', class extends HTMLElement {
+                    connectedCallback() { window.__big++; }
+                });
+                const w = document.createElement('div');
+                let html = '';
+                for (let i = 0; i < 50; i++) html += '<div><span><x-many></x-many></span></div>';
+                w.innerHTML = html;
+                document.body.appendChild(w);
+                return nested + '|' + window.__big;
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("host,leaf|50"));
+}
+
+/// 分离元素的 innerHTML:constructor 立即跑,connectedCallback 等插入。
+#[test]
+fn contract_custom_element_detached_innerhtml_upgrade() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const log = [];
+                customElements.define('x-det1', class extends HTMLElement {
+                    constructor() { super(); log.push('ctor'); }
+                    connectedCallback() { log.push('conn'); }
+                });
+                const d = document.createElement('div');
+                d.innerHTML = '<x-det1></x-det1>';
+                const detached = log.join(',');
+                document.body.appendChild(d);
+                return detached + '|' + log.join(',');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("ctor|ctor,conn"));
+}
+
+/// fragment 多子插入保序;shadow root 中动态插入的 script 执行
+/// (Chrome: 动态 script 在 shadow 树中照常执行)。
+#[test]
+fn contract_fragment_ordering_and_shadow_script() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const p = document.createElement('div');
+                document.body.appendChild(p);
+                const ref = document.createElement('i');
+                p.appendChild(ref);
+                const f = document.createDocumentFragment();
+                const x = document.createElement('b');
+                const y = document.createElement('u');
+                f.appendChild(x);
+                f.appendChild(y);
+                p.insertBefore(f, ref);
+                const order = p.children[0].tagName + ',' + p.children[1].tagName;
+                // shadow script
+                window.__sh = 0;
+                const host = document.createElement('div');
+                document.body.appendChild(host);
+                const sr = host.attachShadow({mode: 'open'});
+                const s = document.createElement('script');
+                s.textContent = 'window.__sh++';
+                sr.appendChild(s);
+                return order + '|' + window.__sh;
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("B,U|1"));
+}
+
+/// replaceChild 产生单个合并 mutation 记录(added+removed 同一条),
+/// 不是 spec 的 remove+insert 两条——Chrome probe #272 的契约。
+#[tokio::test(flavor = "current_thread")]
+async fn contract_replacechild_single_combined_mutation_record() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const p = document.createElement('div');
+                document.body.appendChild(p);
+                const a = document.createElement('span');
+                p.appendChild(a);
+                const recs = [];
+                const mo = new MutationObserver(rs => recs.push(...rs));
+                mo.observe(p, {childList: true});
+                const b = document.createElement('em');
+                p.replaceChild(b, a);
+                await new Promise(r => setTimeout(r, 30));
+                mo.disconnect();
+                return JSON.stringify(recs.map(r => [r.type, r.addedNodes.length, r.removedNodes.length]));
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.value.unwrap(),
+        serde_json::json!(r#"[["childList",1,1]]"#),
+        "one combined record with one added and one removed node"
+    );
+}
+
+/// 性能基线(防灾难性回退的烟雾探测器,非精确回归门):
+/// release 实测叶子 append+remove 周期 ~6μs(2026-11 扫描下沉后);
+/// debug profile(cargo test 默认)实测 ~35μs——门设在 100μs,
+/// 结构回退(每族独立扫描复活、跨桥次数成倍膨胀)是 3-10 倍量级,
+/// 必然破线;噪声不会。精确回归测量走 release 活体,harness 管结构。
+#[test]
+fn contract_perf_leaf_mutation_cycle() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let us = rt
+        .evaluate(
+            r#"(() => {
+                const parent = document.createElement('div');
+                document.body.appendChild(parent);
+                const probe = document.createElement('span');
+                probe.textContent = 'x';
+                for (let i = 0; i < 500; i++) { parent.appendChild(probe); parent.removeChild(probe); }
+                const t0 = performance.now();
+                for (let i = 0; i < 2000; i++) { parent.appendChild(probe); parent.removeChild(probe); }
+                return (performance.now() - t0) / 2000;
+            })()"#,
+        )
+        .unwrap();
+    let us = us.as_f64().unwrap_or(f64::MAX) * 1000.0;
+    assert!(
+        us < 100.0,
+        "leaf append+remove cycle {us:.1}us exceeds the 100us contract ceiling (debug baseline ~35us, release ~6us)"
+    );
+}
+
+/// 子树周期 release 基线 ~9.5μs、debug 实测 ~310μs(含每轮建树的
+/// createElement 成本);门设 800μs,同样只捕结构性灾难。
+#[test]
+fn contract_perf_subtree_mutation_cycle() {
+    let mut rt = setup_runtime(r#"<html><body></body></html>"#);
+    let us = rt
+        .evaluate(
+            r#"(() => {
+                const parent = document.createElement('div');
+                document.body.appendChild(parent);
+                const mk = () => {
+                    const w = document.createElement('div');
+                    const m = document.createElement('div');
+                    const img = document.createElement('img');
+                    img.name = 'perfimg';
+                    m.appendChild(img);
+                    w.appendChild(m);
+                    const s = document.createElement('script');
+                    s.textContent = '0';
+                    w.appendChild(s);
+                    return w;
+                };
+                for (let i = 0; i < 200; i++) { const n = mk(); parent.appendChild(n); parent.removeChild(n); }
+                const t0 = performance.now();
+                for (let i = 0; i < 800; i++) { const n = mk(); parent.appendChild(n); parent.removeChild(n); }
+                return (performance.now() - t0) / 800;
+            })()"#,
+        )
+        .unwrap();
+    let us = us.as_f64().unwrap_or(f64::MAX) * 1000.0;
+    assert!(
+        us < 800.0,
+        "subtree append+remove cycle {us:.1}us exceeds the 800us contract ceiling (debug baseline ~310us, release ~9.5us)"
+    );
+}

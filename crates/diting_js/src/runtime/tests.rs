@@ -32,6 +32,11 @@ mod css_computed;
 #[cfg(test)]
 mod document;
 
+// DOM 变更 pipeline 行为契约(三次搬家 Phase 0 准绳)——契约按 spec 语义命名,
+// 任何实现搬家前后都必须全绿。
+#[cfg(test)]
+mod dom_contract;
+
 #[cfg(test)]
 mod dom_shadow;
 
