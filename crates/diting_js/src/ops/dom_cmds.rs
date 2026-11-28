@@ -525,11 +525,19 @@ fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
                 .unwrap_or(false)
         })
         .unwrap_or(false);
+    scan_families(dom, root, conn)
+}
+
+/// Shared family walk behind the insertion/standalone scans. The bearer
+/// predicate (any non-empty id, or a non-empty name on the union of both
+/// registries' tags) is a superset of what either named-access registry can
+/// consume — tracking a non-bearer no-ops, missing one breaks resolution.
+fn scan_families(dom: &DomTree, root: NodeId, conn: bool) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
     let mut iframes: Vec<i32> = Vec::new();
-    let mut named: Vec<i32> = Vec::new();
+    let mut named: Vec<serde_json::Value> = Vec::new();
     let mut walk = vec![root];
     walk.extend(dom.descendants(root));
     for nid in walk {
@@ -540,8 +548,6 @@ fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
             continue;
         };
         let tag = name.local.as_str();
-        // HTML tag names in the tree are lowercase; the pipeline compares
-        // uppercase on the JS side, the scan matches case-insensitively here.
         match tag {
             "script" => scripts.push(nid.index() as i32),
             "link" => links.push(nid.index() as i32),
@@ -549,29 +555,38 @@ fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
             "iframe" => iframes.push(nid.index() as i32),
             _ => {}
         }
-        let mut bearer = false;
+        let mut id_val = "";
+        let mut name_val = "";
         let mut has_id = false;
         let mut has_name = false;
         for a in attrs.iter() {
-            let an = a.name.local.as_str();
-            if an == "id" && !a.value.is_empty() {
-                has_id = true;
-            } else if an == "name" && !a.value.is_empty() {
-                has_name = true;
+            match a.name.local.as_str() {
+                "id" if !a.value.is_empty() => {
+                    has_id = true;
+                    id_val = a.value.as_str();
+                }
+                "name" if !a.value.is_empty() => {
+                    has_name = true;
+                    name_val = a.value.as_str();
+                }
+                _ => {}
             }
         }
-        if has_id {
-            bearer = true;
-        } else if has_name {
-            // Superset of the window registry (form/iframe/embed/object/img)
-            // and the document registry (applet/embed/form/iframe/img/object).
-            bearer = matches!(
-                tag,
-                "form" | "iframe" | "embed" | "object" | "img" | "applet"
-            );
-        }
+        let bearer = has_id
+            || (has_name
+                && matches!(
+                    tag,
+                    "form" | "iframe" | "embed" | "object" | "img" | "applet"
+                ));
         if bearer {
-            named.push(nid.index() as i32);
+            // Same quadruple shape the removal scan emits — one bearer
+            // representation across every scan consumer.
+            named.push(serde_json::json!([
+                nid.index() as i32,
+                tag,
+                id_val,
+                name_val
+            ]));
         }
     }
     serde_json::to_string(&serde_json::json!({
@@ -580,6 +595,65 @@ fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId) -> String {
         "l": links,
         "y": styles,
         "f": iframes,
+        "n": named,
+    }))
+    .unwrap_or("{}".into())
+}
+
+/// Removal-side scan: the same bearer superset but with raw attr values
+/// attached (`[nid, tag, id, name]`), so the untrack side reproduces exactly
+/// the registry names the track side computed. `e` is every element nid
+/// preorder: custom-element disconnect and the animation/transition
+/// cancellation passes iterate lists in JS instead of paying a childNodes
+/// crossing per tree level.
+fn scan_removal(dom: &DomTree, root: NodeId) -> String {
+    let mut elements: Vec<i32> = Vec::new();
+    let mut named: Vec<serde_json::Value> = Vec::new();
+    let mut walk = vec![root];
+    walk.extend(dom.descendants(root));
+    for nid in walk {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        let NodeData::Element { name, attrs, .. } = &node.data else {
+            continue;
+        };
+        elements.push(nid.index() as i32);
+        let tag = name.local.as_str();
+        let mut id_val = "";
+        let mut name_val = "";
+        let mut has_id = false;
+        let mut has_name = false;
+        for a in attrs.iter() {
+            match a.name.local.as_str() {
+                "id" if !a.value.is_empty() => {
+                    has_id = true;
+                    id_val = a.value.as_str();
+                }
+                "name" if !a.value.is_empty() => {
+                    has_name = true;
+                    name_val = a.value.as_str();
+                }
+                _ => {}
+            }
+        }
+        let bearer = has_id
+            || (has_name
+                && matches!(
+                    tag,
+                    "form" | "iframe" | "embed" | "object" | "img" | "applet"
+                ));
+        if bearer {
+            named.push(serde_json::json!([
+                nid.index() as i32,
+                tag,
+                id_val,
+                name_val
+            ]));
+        }
+    }
+    serde_json::to_string(&serde_json::json!({
+        "e": elements,
         "n": named,
     }))
     .unwrap_or("{}".into())
@@ -645,6 +719,42 @@ pub(crate) fn dom_cmd_mutate(
             };
             dom.remove_child(child);
             "true".into()
+        }
+        // Removal mirror of the insertion scan: everything the JS removal
+        // pipeline walked the subtree for, in the same crossing as the
+        // detach. `e` is every element nid (preorder) — custom-element
+        // disconnect and the animation/transition cancels iterate lists,
+        // not tree edges; `n` carries named bearers WITH their raw attr
+        // values so the untrack side computes exact registry names without
+        // a single getAttribute round-trip. The subtree's internal edges
+        // survive detachment, so scanning after the remove sees the same
+        // shape the legacy pre-removal walk did.
+        "remove_child_scan" => {
+            let child = match parse_nid(&arg1) {
+                Some(id) => id,
+                None => return Ok("false".into()),
+            };
+            dom.remove_child(child);
+            scan_removal(dom, child)
+        }
+        // Standalone subtree scan for insertion paths whose mutation is not
+        // a single append/insert (innerHTML import, parser-driven
+        // construction): same payload shape as the insertion scan. Lets
+        // every insertion pipeline caller retire its querySelectorAll
+        // fallback.
+        "scan_subtree" => {
+            let nid = match parse_nid(&arg1) {
+                Some(id) => id,
+                None => return Ok("{}".into()),
+            };
+            let conn = dom
+                .shadow_including_root(nid)
+                .map(|r| {
+                    dom.with_node(r, |n| matches!(n.data, NodeData::Document))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            scan_families(dom, nid, conn)
         }
         "insert_before" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {

@@ -499,10 +499,13 @@ function _animNodeInSubtree(el, root) {
 
 // Detachment cancels (Chrome semantics); _animTracked only ever holds
 // elements that actually animated, so the walk is trivially small.
-function _cancelAnimationsInSubtree(root) {
+function _cancelAnimationsInSubtree(root, scanSet) {
   if (!root || root.nodeType !== 1) return;
   for (const [nid, st] of Array.from(_animTracked)) {
-    if (_animNodeInSubtree(st.el, root)) _cancelAnimation(nid, st);
+    // The removal scan's element set answers membership in one lookup —
+    // the per-tracked parentNode-chain walk it replaces cost a bridge
+    // crossing per hop per tracked animation.
+    if (scanSet ? scanSet.has(nid) : _animNodeInSubtree(st.el, root)) _cancelAnimation(nid, st);
   }
 }
 
@@ -573,10 +576,10 @@ function _armTransitionEvents(el, prop, duration, delay) {
 // Detachment cancels a running transition (Chrome semantics): every
 // pending timer in the removed subtree fires transitioncancel and its
 // tracking entry goes away, exactly like animationcancel above.
-function _cancelTransitionsInSubtree(root) {
+function _cancelTransitionsInSubtree(root, scanSet) {
   if (!root || root.nodeType !== 1) return;
   for (const [nid, tr] of Array.from(_transTracked)) {
-    if (!_animNodeInSubtree(tr.el, root)) continue;
+    if (!(scanSet ? scanSet.has(nid) : _animNodeInSubtree(tr.el, root))) continue;
     for (const [prop, t] of Array.from(tr.timers)) {
       for (const k of [t.run, t.start, t.end]) if (k != null) clearTimeout(k);
       _dispatchTransitionEvent(tr.el, "transitioncancel", prop, _transElapsed(t));

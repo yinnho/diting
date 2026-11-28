@@ -193,7 +193,7 @@ function _namedScanIn(root, scan) {
     // The Rust scan lists exactly the bearing elements (id, or name on the
     // registry tags) across root-and-subtree — tracking a bearer that turns
     // out nameless no-ops inside _namedTrack, matching the legacy walk.
-    for (const nid of scan.n) { const el = _wrapEl(+nid); if (el) _namedTrack(el); }
+    for (const entry of scan.n) { const el = _wrapEl(+entry[0]); if (el) _namedTrack(el); }
     // No root self-check: the scan's bearer predicate (any id, or a name on
     // the union of both registries' tags) is a superset of everything
     // _namedNames/_docNames can produce, so an uncovered root would no-op
@@ -213,6 +213,29 @@ function _namedScanIn(root, scan) {
       const els = root.querySelectorAll('[id], form[name], iframe[name], embed[name], object[name], img[name]');
       for (let i = 0; i < els.length; i++) _namedTrack(els[i]);
     }
+  }
+}
+// Scan-driven untrack: the Rust removal scan reports bearers as
+// [nid, tag, id, name] with raw attr values, so the exact registry name
+// sets reproduce here without a single getAttribute crossing. Name sets
+// mirror _namedNames/_docNames exactly — window: any element's id plus the
+// five tagged names; document: the six tagged names plus id only alongside
+// a name. Duplicates across the halves are harmless (untrack is a delete).
+function _namedUnscanScanned(list) {
+  if (!list || !list.length) return;
+  for (const entry of list) {
+    const nid = +entry[0];
+    const t = (entry[1] || '').toUpperCase();
+    const id = entry[2] || '';
+    const name = entry[3] || '';
+    const out = [];
+    if (id) out.push(id);
+    if (name && (t === 'FORM' || t === 'IFRAME' || t === 'EMBED' || t === 'OBJECT' || t === 'IMG')) out.push(name);
+    if (name && _DOC_NAMED_TAGS[t]) {
+      out.push(name);
+      if (id && id !== name) out.push(id);
+    }
+    if (out.length) _namedUntrackBy(nid, out);
   }
 }
 function _namedUnscanIn(root) { // removal: walk live children (root may be detached)
@@ -351,6 +374,7 @@ function _docUntrackBy(nid, names) {
   a('_namedScanned', () => _namedScanned, (v) => { _namedScanned = v; });
   d('_namedTrack', _namedTrack);
   d('_namedUnscanIn', _namedUnscanIn);
+  d('_namedUnscanScanned', _namedUnscanScanned);
   d('_namedUntrack', _namedUntrack);
   d('_namedUntrackBy', _namedUntrackBy);
 }

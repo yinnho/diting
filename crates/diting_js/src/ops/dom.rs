@@ -124,6 +124,7 @@ pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, arg2:
             | "insert_before"
             | "append_child_scan"
             | "insert_before_scan"
+            | "remove_child_scan"
             | "remove_child"
             | "set_attribute"
             | "remove_attribute"

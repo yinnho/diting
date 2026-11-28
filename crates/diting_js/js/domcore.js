@@ -153,13 +153,19 @@ class Node {
     // remove steps capture them BEFORE the node leaves the tree).
     const prevNid = c.previousSibling ? c.previousSibling._nid : null;
     const nextNid = c.nextSibling ? c.nextSibling._nid : null;
-    _dom("remove_child", c._nid);
-    __disconnectCustomElementsIn(c);
+    // The detach and the removal scan ride one crossing: `e` is every
+    // element nid preorder, `n` the named bearers with raw attr values.
+    // Disconnect/untrack/cancel all iterate lists now — the childNodes
+    // crossing per tree level the legacy walkers paid is gone.
+    const scan = _domParse("remove_child_scan", c._nid);
+    const scanOk = scan && Array.isArray(scan.e) ? scan : null;
+    __disconnectCustomElementsIn(c, scanOk);
     // (#48) the removed subtree loses its window-named properties.
-    _namedUnscanIn(c);
+    if (scanOk) _namedUnscanScanned(scanOk.n); else _namedUnscanIn(c);
     // A tracked animation on a removed element must fire animationcancel.
-    _cancelAnimationsInSubtree(c);
-    _cancelTransitionsInSubtree(c);
+    const scanSet = scanOk ? new Set(scanOk.e) : null;
+    _cancelAnimationsInSubtree(c, scanSet);
+    _cancelTransitionsInSubtree(c, scanSet);
     if (!_batchRemove && globalThis.__mutationObservers?.length) {
       globalThis.__notifyMutation('childList', this._nid, [], [c._nid], null, null, prevNid, nextNid);
     }
@@ -176,10 +182,12 @@ class Node {
       this.removeChild(oldChild);
       return oldChild;
     }
-    _dom("insert_before", newChild._nid, oldChild._nid);
-    _dom("remove_child", oldChild._nid);
-    __disconnectCustomElementsIn(oldChild);
-    _namedUnscanIn(oldChild);
+    const inScan = _domParse("insert_before_scan", newChild._nid, oldChild._nid);
+    const inScanOk = inScan && Array.isArray(inScan.s) ? inScan : null;
+    const outScan = _domParse("remove_child_scan", oldChild._nid);
+    const outScanOk = outScan && Array.isArray(outScan.e) ? outScan : null;
+    __disconnectCustomElementsIn(oldChild, outScanOk);
+    if (outScanOk) _namedUnscanScanned(outScan.n); else _namedUnscanIn(oldChild);
     // A replacement is a single combined record in Chrome (added+removed in
     // one childList entry, siblings from the replacement point), not the
     // spec's remove+insert pair — #272 Chrome probe.
@@ -187,9 +195,9 @@ class Node {
       globalThis.__notifyMutation('childList', this._nid, [newChild._nid], [oldChild._nid],
         null, null, newChild.previousSibling ? newChild.previousSibling._nid : null, newChild.nextSibling ? newChild.nextSibling._nid : null);
     }
-    if (__inDocShadowIncl(this)) _registerIframesIn(newChild);
-    _namedScanIn(newChild);
-    __prepareInsertedSubtree(newChild);
+    if (inScanOk ? inScan.c : __inDocShadowIncl(this)) _registerIframesIn(newChild, inScanOk);
+    _namedScanIn(newChild, inScanOk);
+    __prepareInsertedSubtree(newChild, inScanOk);
     return oldChild;
   }
   insertBefore(n, ref, _batchInsert) {
@@ -728,27 +736,26 @@ class Element extends Node {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
     // (#48 + #16) The replaced subtree's nids die at set_inner_html and may
-    // be recycled; collect BOTH registries' names (window + document) before
-    // the op so each can drop them (a stale nid would alias a future element).
-    let oldNamed = null;
-    if (_namedEls.size || _docEls.size) {
-      const kids0 = _domParse("child_nodes", this._nid) || [];
-      for (const nid of kids0) {
-        const el = _wrapEl(+nid);
-        if (el && el.nodeType === 1) {
-          const ns = _namedNamesAll(el);
-          if (ns.length) { (oldNamed = oldNamed || []).push([el._nid, ns]); }
-        }
-      }
-    }
+    // be recycled. The pre-wipe scan lists EVERY bearer in the dying subtree
+    // with raw attr values — the legacy walk only saw direct children, so a
+    // deep bearer kept its stale nid and aliased whatever the recycler
+    // minted next. Untracking is exact now: same names the track side
+    // computed, no attribute round-trips.
+    const hasBearers = _namedEls.size || _docEls.size;
+    const preScan = hasBearers ? _domParse("scan_subtree", this._nid) : null;
     _dom("set_inner_html", this._nid, String(v ?? ""));
-    if (oldNamed) for (const pair of oldNamed) _namedUntrackBy(pair[0], pair[1]);
-    if (_nodeInDocument(this)) _namedScanIn(this);
+    if (preScan && Array.isArray(preScan.n)) _namedUnscanScanned(preScan.n);
+    // The insertion side rides the same scan op: one crossing lists every
+    // script/link/style/iframe/bearer the markup built, instead of a scoped
+    // querySelectorAll per family.
+    const scan = _domParse("scan_subtree", this._nid);
+    const scanOk = scan && Array.isArray(scan.s) ? scan : null;
+    if (_nodeInDocument(this)) _namedScanIn(this, scanOk);
     // Detached markup upgrades too (Chrome: constructor + attribute
     // reactions at innerHTML time, connectedCallback waits for insertion).
     else __upgradeCustomElementsIn(this, false);
     if (_nodeInDocument(this)) {
-      _registerIframesIn(this);
+      _registerIframesIn(this, scanOk);
       // Custom elements instanced by the markup upgrade as it enters the
       // document — scripts among the new children stay inert (the
       // already-started flag), elements do not (Chrome upgrades innerHTML
@@ -757,8 +764,8 @@ class Element extends Node {
       // Stylesheets arriving through innerHTML-connected markup load like
       // any other (the replaced children are new nodes — scripts among them
       // stay inert per the already-started flag, sheets do not).
-      __prepareInsertedStylesheetLinksIn(this);
-      __prepareInsertedStylesIn(this);
+      __prepareInsertedStylesheetLinksIn(this, true, scanOk ? scanOk.l : undefined);
+      __prepareInsertedStylesIn(this, true, scanOk ? scanOk.y : undefined);
       // Markup-level animations start when the markup enters the document.
       _scheduleAnimationCheck(this, true);
     }

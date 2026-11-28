@@ -10,7 +10,7 @@
 // adjacency keeps the exposure window empty by construction.
 const _DOM_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
-  "append_child_scan", "insert_before_scan",
+  "append_child_scan", "insert_before_scan", "remove_child_scan",
   "set_attribute", "remove_attribute",
   "set_text_content", "set_inner_html", "document_write_reset",
   // Not a tree mutation, but it lands a new stylesheet in the cascade —
@@ -48,7 +48,7 @@ const _DOM_MUTATION_COMMANDS = new Set([
   // get parentNode alone ate 79.9% of a wedged boot's CPU.
   const _TREE_EDGE_MUTATION_COMMANDS = new Set([
     "append_child", "insert_before", "remove_child",
-    "append_child_scan", "insert_before_scan",
+    "append_child_scan", "insert_before_scan", "remove_child_scan",
     "set_inner_html", "document_write", "document_write_reset",
   ]);
   const _edgeMemo = new Map();

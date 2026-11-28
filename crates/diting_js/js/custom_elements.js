@@ -72,9 +72,22 @@ function __upgradeCustomElementsIn(root, includeRoot) {
 // disconnectedCallback and drop their connection flag, so a later
 // re-insertion fires connectedCallback again (Chrome's connect/disconnect
 // cycle — move/reshuffle logic in lit-style frameworks depends on it).
-function __disconnectCustomElementsIn(root) {
+function __disconnectCustomElementsIn(root, scanOk) {
   const reg = __customRegistry();
   if (!reg || !reg.size || !root) return;
+  // Scan path: the removal op already listed every element nid preorder —
+  // iterate it instead of paying a childNodes crossing per tree level.
+  if (scanOk && Array.isArray(scanOk.e)) {
+    for (const nid of scanOk.e) {
+      const el = _wrapEl(+nid);
+      if (!el || el.nodeType !== 1 || !el.__customConnected) continue;
+      el.__customConnected = false;
+      if (typeof el.disconnectedCallback === 'function') {
+        try { el.disconnectedCallback(); } catch (e) {}
+      }
+    }
+    return;
+  }
   const queue = [root];
   for (let i = 0; i < queue.length; i++) {
     const el = queue[i];
