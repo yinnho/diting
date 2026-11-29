@@ -3,6 +3,7 @@
 use diting_dom::tree::Node as DomNode;
 use diting_dom::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootMode};
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
 use super::dom_cmds::{
@@ -215,6 +216,65 @@ pub(super) fn op_text_content(state: &OpState, nid: i32) -> String {
     tree_node(state, nid, String::new, |dom, _| {
         dom.text_content(NodeId::new(nid.max(0) as u32))
     })
+}
+
+pub(super) struct NodeIdList(Vec<i32>);
+
+impl ToV8Object for NodeIdList {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let elements = self
+            .0
+            .iter()
+            .map(|nid| v8::Integer::new(scope, *nid).into())
+            .collect::<Vec<v8::Local<v8::Value>>>();
+        Ok(v8::Array::new_with_elements(scope, &elements).into())
+    }
+}
+
+fn child_id_list(state: &OpState, nid: i32, elements_only: bool) -> NodeIdList {
+    tree_node(
+        state,
+        nid,
+        || NodeIdList(Vec::new()),
+        |dom, _| {
+            let nid = NodeId::new(nid.max(0) as u32);
+            NodeIdList(
+                dom.children(nid)
+                    .into_iter()
+                    .filter(|id| {
+                        !elements_only || dom.get_node(*id).map(|n| n.is_element()).unwrap_or(false)
+                    })
+                    .map(|id| id.index() as i32)
+                    .collect(),
+            )
+        },
+    )
+}
+
+/// Child-list reads as direct v8 arrays (Phase 5 continuation): the scan-op
+/// family already established that native object/array construction beats
+/// JSON encode + JS parse once the payload is structured. The JS face still
+/// owns wrapper identity (`_wrap` / `_wrapEl`); Rust only crosses the tree's
+/// id list without serializing it through a string.
+#[diting_op]
+#[object]
+pub(super) fn op_child_nodes(
+    state: &OpState,
+    nid: i32,
+) -> Result<NodeIdList, deno_error::JsErrorBox> {
+    Ok(child_id_list(state, nid, false))
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_element_children(
+    state: &OpState,
+    nid: i32,
+) -> Result<NodeIdList, deno_error::JsErrorBox> {
+    Ok(child_id_list(state, nid, true))
 }
 
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).

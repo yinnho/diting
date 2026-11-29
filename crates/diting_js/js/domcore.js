@@ -54,7 +54,7 @@ class Node {
   }
   get textContent() { return _OPS.op_text_content(this._nid) ?? ""; }
   set textContent(v) {
-    const oldChildren = _domParse("child_nodes", this._nid) || [];
+    const oldChildren = _OPS.op_child_nodes(this._nid) || [];
     for (const c of oldChildren) _dom("remove_child", c);
     let added = [];
     if (v != null && v !== "") {
@@ -94,7 +94,7 @@ class Node {
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
   get childNodes() {
-    const ids = _domParse("child_nodes", this._nid) || [];
+    const ids = _OPS.op_child_nodes(this._nid) || [];
     return _nodeList(ids.map(_wrap).filter(Boolean));
   }
   get firstChild() { return _wrap(_OPS.op_first_child(this._nid)); }
@@ -765,7 +765,7 @@ class Element extends Node {
     let oldChildren = [];
     let newChildren = [];
     if (globalThis.__moCount) {
-      oldChildren = _domParse("child_nodes", this._nid) || [];
+      oldChildren = _OPS.op_child_nodes(this._nid) || [];
     }
     // (#48 + #16) The registry strips the wiped subtree's membership and
     // registers the replacement inside the op itself (Phase 1) — the
@@ -799,7 +799,7 @@ class Element extends Node {
       _scheduleAnimationCheck(this, true);
     }
     if (globalThis.__moCount) {
-      newChildren = _domParse("child_nodes", this._nid) || [];
+      newChildren = _OPS.op_child_nodes(this._nid) || [];
       globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
     }
   }
@@ -861,7 +861,7 @@ class Element extends Node {
   }
   set innerText(v) { this.textContent = v === undefined ? 'undefined' : v === null ? '' : String(v); }
   get children() {
-    const ids = _domParse("element_children", this._nid) || [];
+    const ids = _OPS.op_element_children(this._nid) || [];
     return __diting_mkCollection(ids.map(_wrapEl).filter(Boolean));
   }
   get content() {
@@ -3673,7 +3673,7 @@ class DocumentFragment extends Node {
     return _nodeList(ids.map(_wrapEl).filter(Boolean));
   }
   get children() {
-    const ids = _domParse("element_children", this._nid) || [];
+    const ids = _OPS.op_element_children(this._nid) || [];
     return __diting_mkCollection(ids.map(_wrapEl).filter(Boolean));
   }
   get firstElementChild() { return this.children[0] || null; }

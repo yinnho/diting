@@ -582,6 +582,70 @@ fn leaf_data_reads_stay_live_across_mutations() {
     );
 }
 
+#[test]
+fn child_lists_read_typed_arrays_and_stay_live() {
+    let mut rt = setup_runtime(r#"<div id="c"><span id="a">x</span>tail<b id="b"></b></div>"#);
+    let result = rt
+        .evaluate(
+            r#"
+            (() => {
+                const c = document.getElementById('c');
+                const a = document.getElementById('a');
+                const b = document.getElementById('b');
+                const nodes = c.childNodes;
+                const elements = c.children;
+                const before = {
+                    nodeList: nodes instanceof NodeList,
+                    len: nodes.length,
+                    sameA: nodes[0] === a,
+                    textType: nodes[1].nodeType,
+                    sameB: nodes[2] === b,
+                    elementsLen: elements.length,
+                    elementA: elements[0] === a,
+                    elementB: elements[1] === b,
+                };
+                c.removeChild(a);
+                const afterRemove = {
+                    len: c.childNodes.length,
+                    firstIsText: c.childNodes[0].nodeType === 3,
+                    elementsLen: c.children.length,
+                };
+                c.insertBefore(a, c.firstChild);
+                c.textContent = 'reset';
+                return {
+                    before,
+                    afterRemove,
+                    restoredFirst: c.childNodes.length === 1 && c.firstChild.nodeType === 3,
+                    text: c.textContent,
+                };
+            })()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "before": {
+                "nodeList": true,
+                "len": 3,
+                "sameA": true,
+                "textType": 3,
+                "sameB": true,
+                "elementsLen": 2,
+                "elementA": true,
+                "elementB": true,
+            },
+            "afterRemove": {
+                "len": 2,
+                "firstIsText": true,
+                "elementsLen": 1,
+            },
+            "restoredFirst": true,
+            "text": "reset",
+        })
+    );
+}
+
 /// Regression for #105: `isEqualNode` compares structure, not identity.
 /// Framework diff algorithms rely on this.
 #[test]
