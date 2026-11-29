@@ -4,3 +4,11 @@
 # still fails the job.
 [profile.ci]
 retries = 2
+
+# DOM mutation-cycle contracts measure wall-clock microseconds. Under
+# nextest's process-per-test parallelism they otherwise race the whole suite
+# for CPU and can fail even when the engine is fast; reserving the scheduler
+# keeps the smoke ceiling meaningful without raising it.
+[[profile.ci.overrides]]
+filter = 'test(contract_perf_)'
+threads-required = 'num-test-threads'
