@@ -92,6 +92,60 @@ fn declarative_shadow_template_upgrades_at_parse() {
     assert_eq!(out, serde_json::json!("true|true|S|true|true|1|true"));
 }
 
+/// Custom elements inside a shadow tree connect and disconnect with their
+/// host. The insertion/removal scans must carry shadow-including element
+/// candidates; light-tree-only scans never see the CE at all.
+#[test]
+fn custom_elements_inside_shadow_connect_and_disconnect_with_host() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            globalThis.__log = [];
+            customElements.define('x-sh-ce', class extends HTMLElement {
+              connectedCallback() { globalThis.__log.push('conn'); }
+              disconnectedCallback() { globalThis.__log.push('dis'); }
+            });
+            const host = document.createElement('div');
+            const sr = host.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<x-sh-ce></x-sh-ce>';
+            document.body.appendChild(host);
+            const attached = globalThis.__log.join(',');
+            host.remove();
+            attached + '|' + globalThis.__log.join(',')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("conn|conn,dis"));
+}
+
+/// A document without a browsing context does not use the window registry.
+/// Elements created there upgrade only after adoption into the live
+/// document — Chrome truth for createHTMLDocument is `|ctor,conn`.
+#[test]
+fn custom_elements_created_in_detached_document_upgrade_after_adoption() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            globalThis.__log = [];
+            customElements.define('x-ad-ce', class extends HTMLElement {
+              constructor() { super(); globalThis.__log.push('ctor'); }
+              connectedCallback() { globalThis.__log.push('conn'); }
+              disconnectedCallback() { globalThis.__log.push('dis'); }
+            });
+            const d2 = document.implementation.createHTMLDocument('x');
+            const el = d2.createElement('x-ad-ce');
+            d2.body.appendChild(el);
+            const before = globalThis.__log.join(',');
+            document.body.appendChild(el);
+            before + '|' + globalThis.__log.join(',')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("|ctor,conn"));
+}
+
 /// Shadow-root identity contract: closed mode hides the root from the
 /// host property, getRootNode answers per scope (default stops at the
 /// ShadowRoot, composed crosses the host edge), connectivity follows the

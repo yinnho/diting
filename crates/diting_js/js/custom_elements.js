@@ -44,8 +44,9 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
   // element list rides the same crossing, so the per-level childNodes
   // reads the queue walk below pays are unnecessary. Children a constructor
   // appends mid-upgrade arrive through their own insertion hook.
-  if (scan && Array.isArray(scan.e)) {
-    for (const nid of scan.e) {
+  const scanCandidates = scan && Array.isArray(scan.ce) ? scan.ce : scan && scan.e;
+  if (scan && Array.isArray(scanCandidates)) {
+    for (const nid of scanCandidates) {
       if (!includeRoot && +nid === root._nid) continue;
       const el = _wrapEl(+nid);
       if (!el) continue;
@@ -102,10 +103,11 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
 // the Rust op captured before mutating — without it the move was atomic
 // and the removal reactions never ran at all.
 function __disconnectMovedElements(scan) {
-  if (!scan || !scan.mc || !Array.isArray(scan.e)) return;
+  const candidates = scan && Array.isArray(scan.ce) ? scan.ce : scan && scan.e;
+  if (!scan || !scan.mc || !Array.isArray(candidates)) return;
   const reg = __customRegistry();
   if (!reg || !reg.size) return;
-  for (const nid of scan.e) {
+  for (const nid of candidates) {
     const el = _wrapEl(+nid);
     if (!el || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
     _ceSetConnected(el, false);
@@ -123,8 +125,9 @@ function __disconnectCustomElementsIn(root, scanOk) {
   if (!reg || !reg.size || !root) return;
   // Scan path: the removal op already listed every element nid preorder —
   // iterate it instead of paying a childNodes crossing per tree level.
-  if (scanOk && Array.isArray(scanOk.e)) {
-    for (const nid of scanOk.e) {
+  const scanCandidates = scanOk && Array.isArray(scanOk.ce) ? scanOk.ce : scanOk && scanOk.e;
+  if (scanOk && Array.isArray(scanCandidates)) {
+    for (const nid of scanCandidates) {
       const el = _wrapEl(+nid);
       if (!el || el.nodeType !== 1 || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
       _ceSetConnected(el, false);
@@ -245,7 +248,7 @@ class CustomElementRegistry {
       // per observed attribute already present, before connectedCallback
       // (Chrome probe: ctor, acc name, acc url, conn) — the ce_attr module.
       globalThis.__diting_ceUpgradeReactions?.(el, cls);
-      if (globalThis.document?.contains?.(el)) {
+      if (el.isConnected) {
         // Mark the connection so the insertion/removal walks can cycle it —
         // the state bit is independent of the callback existing (Chrome
         // fires disconnectedCallback for connect-callback-less classes too).
@@ -347,10 +350,14 @@ globalThis.customElements = new CustomElementRegistry();
   Document.prototype.createElement = function createElement(t, options) {
     const chosen = __ceOption(options, 'createElement', 'Document', 'ElementCreationOptions');
     const el = origCreate.call(this, t);
-    if (chosen !== undefined) {
-      __diting_ceBind(el, chosen);
-      if (chosen) __ceUpgradeFrom(el, chosen, t);
-    }
+    // Chrome runs a registered custom element's constructor during
+    // createElement — the element is born upgraded, detached, so
+    // connectedCallback waits for insertion (obscura #993 lineage). The
+    // registry comes from the creation options when present, otherwise from
+    // the document doing the creating; detached documents carry null.
+    const inherited = chosen !== undefined ? chosen : __diting_ceGet(this);
+    if (chosen !== undefined || inherited !== globalThis.customElements) __diting_ceBind(el, inherited);
+    if (inherited) __ceUpgradeFrom(el, inherited, t);
     return el;
   };
   Object.defineProperty(Document.prototype.createElement, 'length', { value: 1, configurable: true });
@@ -359,10 +366,9 @@ globalThis.customElements = new CustomElementRegistry();
   Document.prototype.createElementNS = function createElementNS(ns, t, options) {
     const chosen = __ceOption(options, 'createElementNS', 'Document', 'ElementCreationOptions');
     const el = origNS.call(this, ns, t);
-    if (chosen !== undefined) {
-      __diting_ceBind(el, chosen);
-      if (chosen) __ceUpgradeFrom(el, chosen, t);
-    }
+    const inherited = chosen !== undefined ? chosen : __diting_ceGet(this);
+    if (chosen !== undefined || inherited !== globalThis.customElements) __diting_ceBind(el, inherited);
+    if (inherited && String(ns ?? '') === 'http://www.w3.org/1999/xhtml') __ceUpgradeFrom(el, inherited, t);
     return el;
   };
   Object.defineProperty(Document.prototype.createElementNS, 'length', { value: 2, configurable: true });
@@ -387,6 +393,7 @@ globalThis.customElements = new CustomElementRegistry();
   a('__ceUpgradeTarget', () => __ceUpgradeTarget, (v) => { __ceUpgradeTarget = v; });
   d('__disconnectCustomElementsIn', __disconnectCustomElementsIn);
   d('__disconnectMovedElements', __disconnectMovedElements);
+  d('__diting_ceBind', __diting_ceBind);
   d('__upgradeCustomElementsIn', __upgradeCustomElementsIn);
   d('_ceNameRegistered', _ceNameRegistered);
   d('_ceSetUpgraded', _ceSetUpgraded);

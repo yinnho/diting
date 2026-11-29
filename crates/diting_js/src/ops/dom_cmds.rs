@@ -565,6 +565,38 @@ fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
         .unwrap_or(false)
 }
 
+/// Shadow-including preorder element candidates for custom-element
+/// reactions. DOM defines the order as ordinary preorder except that an
+/// element's shadow root is traversed immediately after the element itself
+/// (therefore before its light children). The general-purpose `e` scan stays
+/// light-tree-only for named access and animation bookkeeping; CE reactions
+/// are the one consumer whose spec traversal crosses host edges.
+fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(nid) = stack.pop() {
+        if !seen.insert(nid) {
+            continue;
+        }
+        if dom
+            .get_node(nid)
+            .is_some_and(|node| matches!(node.data, NodeData::Element { .. }))
+        {
+            out.push(nid.index() as i32);
+        }
+        let mut next = Vec::new();
+        if let Some(shadow_root) = dom.shadow_root(nid) {
+            next.push(shadow_root);
+        }
+        next.extend(dom.children(nid));
+        for child in next.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
 /// Shared family walk behind the insertion/standalone scans. The bearer
 /// predicate (any non-empty id, or a non-empty name on the union of both
 /// registries' tags) is a superset of what either named-access registry can
@@ -642,6 +674,7 @@ fn scan_families(
         "f": iframes,
         "n": named,
         "e": elements,
+        "ce": shadow_including_elements(dom, root),
         "mc": moved_conn,
         "nd": nd.touched,
     }))
@@ -702,6 +735,7 @@ fn scan_removal(dom: &DomTree, root: NodeId, nd: &super::named_reg::NamedDelta) 
     }
     serde_json::to_string(&serde_json::json!({
         "e": elements,
+        "ce": shadow_including_elements(dom, root),
         "n": named,
         "nd": nd.touched,
     }))

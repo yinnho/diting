@@ -155,13 +155,8 @@ globalThis.DOMParser = class DOMParser {
       get links() { return __diting_mkCollection(this.querySelectorAll('a[href], area[href]')); },
       // No script of this document is executing — Chrome reports null here.
       get currentScript() { return null; },
-      createElement: (t) => {
-        const el = document.createElement(t);
-        const docs = globalThis.__diting_ownerDocs;
-        if (el && docs) docs.set(el, docNode);
-        return el;
-      },
-      createElementNS: (ns, t) => document.createElement(t),
+      createElement: (t, ...rest) => Document.prototype.createElement.call(docNode, t, ...rest),
+      createElementNS: (ns, t, ...rest) => Document.prototype.createElementNS.call(docNode, ns, t, ...rest),
       createTextNode: (t) => document.createTextNode(t),
       createComment: (t) => document.createComment(t),
       createDocumentFragment: () => document.createDocumentFragment(),
@@ -204,6 +199,7 @@ globalThis.DOMParser = class DOMParser {
     // rather than hoping the enumerability walk sees them.
     Object.defineProperty(docNode, '_root', { value: root, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(docNode, '_docType', { value: null, writable: true, enumerable: false, configurable: true });
+    globalThis.__diting_ceBind?.(docNode, null);
     for (const k of Object.getOwnPropertyNames(docNode)) {
       const d = Object.getOwnPropertyDescriptor(docNode, k);
       if (!d || !d.enumerable) continue;

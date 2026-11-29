@@ -8,6 +8,9 @@
   "dom_op_tables.js": [
     "_DOM_MUTATION_COMMANDS"
   ],
+  "custom_elements.js": [
+    "__diting_ceBind"
+  ],
   "shallow_clone.js": [
     "_shallowCloneNode"
   ],

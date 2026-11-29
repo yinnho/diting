@@ -3315,14 +3315,6 @@ class Document extends Node {
     // xmlns), so the HTML path must say XHTML here.
     const lower = t.toLowerCase();
     const el = _wrapEl(+_dom("create_element", lower, "http://www.w3.org/1999/xhtml")); if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
-    if (el) {
-      // Chrome runs a registered custom element's constructor during
-      // createElement — the element is born upgraded, detached, so
-      // connectedCallback waits for insertion (obscura #993 lineage).
-      const reg = (typeof customElements !== 'undefined' && customElements._registry) ? customElements._registry : null;
-      const cls = reg ? reg.get(lower) : null;
-      if (cls) customElements._upgradeElement(el, cls);
-    }
     if (el && lower === 'template') {
       el._templateContent = this.createDocumentFragment();
     }
@@ -3335,6 +3327,7 @@ class Document extends Node {
     // which lowercased the tag and hardcoded XHTML (#28).
     const name = String(t);
     const el = _wrapEl(+_dom("create_element", name, String(ns ?? "")));
+    if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
     if (el && name.toLowerCase() === 'template') {
       el._templateContent = this.createDocumentFragment();
     }
