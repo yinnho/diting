@@ -199,6 +199,11 @@ globalThis.DOMParser = class DOMParser {
     // rather than hoping the enumerability walk sees them.
     Object.defineProperty(docNode, '_root', { value: root, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(docNode, '_docType', { value: null, writable: true, enumerable: false, configurable: true });
+    // The synthetic document still gets a real tree identity: registry
+    // bindings (and every other nid-keyed document state) are Rust-side
+    // keyed by nid, so a JS-only facsimile without one would silently drop
+    // its null binding and upgrade elements before adoption.
+    Object.defineProperty(docNode, '_nid', { value: +_dom("create_document_fragment"), writable: false, enumerable: false, configurable: true });
     globalThis.__diting_ceBind?.(docNode, null);
     for (const k of Object.getOwnPropertyNames(docNode)) {
       const d = Object.getOwnPropertyDescriptor(docNode, k);

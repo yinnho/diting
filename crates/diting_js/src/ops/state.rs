@@ -136,6 +136,13 @@ pub struct JsState {
     pub(crate) ce_observed: std::cell::RefCell<
         std::collections::HashMap<u32, std::collections::HashMap<String, Vec<String>>>,
     >,
+    /// Node -> custom-element-registry association (Phase 2 刀4): the value
+    /// is the registry id, or 0 for an explicit null binding (a detached
+    /// document before adoption/initialize). Absence from the map is the
+    /// default — inherit the window registry — which keeps the map empty on
+    /// pages that never touch scoped registries. The registry objects stay
+    /// in JS; only the pure-data association lives here.
+    pub(crate) ce_node_reg: std::cell::RefCell<std::collections::HashMap<NodeId, u32>>,
     /// Dialog policy applied by `op_dialog` to subsequent window.confirm/
     /// prompt calls (alert has no answer). Default false = auto-dismiss, so
     /// dialogs can never block: the thread that would show the dialog is the
@@ -548,6 +555,7 @@ impl JsState {
             ce_state: std::cell::RefCell::new(std::collections::HashMap::new()),
             ce_next_registry: std::cell::Cell::new(1),
             ce_observed: std::cell::RefCell::new(std::collections::HashMap::new()),
+            ce_node_reg: std::cell::RefCell::new(std::collections::HashMap::new()),
             dialog_accept: false,
             dialog_prompt_text: None,
             write_stream: std::cell::RefCell::new(None),

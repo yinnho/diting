@@ -1193,6 +1193,26 @@ pub(crate) fn dom_cmd_create(
             }
             "true".into()
         }
+        // Node -> registry association (Phase 2 刀4). ce_bind writes:
+        // arg2 is the registry id, or "0" for an explicit null binding.
+        // ce_bind_query reads: -1 absent (inherit the window registry),
+        // 0 explicit null, positive = the bound registry id. Absence is
+        // the default so the map stays empty on ordinary pages.
+        "ce_bind" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                if let Ok(rid) = arg2.trim().parse::<u32>() {
+                    gs.ce_node_reg.borrow_mut().insert(nid, rid);
+                }
+            }
+            "true".into()
+        }
+        "ce_bind_query" => {
+            let out = parse_nid(&arg1)
+                .and_then(|nid| gs.ce_node_reg.borrow().get(&nid).copied())
+                .map(|rid| rid as i64)
+                .unwrap_or(-1);
+            out.to_string()
+        }
         // Upgrade-time attribute reactions, enumerated lazily at drain
         // time: one [localName, null, value, namespace] per observed
         // attribute currently present, in attribute-list order. The

@@ -180,8 +180,17 @@ function _ceSetConnected(el, conn) {
   const s = _ceGet(el._nid);
   _ceSet(el._nid, s[0], conn);
 }
+// rid -> registry object bridge. The association a node carries lives in
+// Rust as pure data (the rid); the objects never leave JS, so resolving a
+// rid back to its registry happens here. Every rid in the tree was minted
+// through this function, which is what keeps the map complete.
+const _ceRegObjects = new Map();
 function _ceRegistryId(reg) {
-  if (reg && !reg._ceRid) __def(reg, '_ceRid', +_dom("ce_registry_alloc"));
+  if (reg && !reg._ceRid) {
+    const rid = +_dom("ce_registry_alloc");
+    __def(reg, '_ceRid', rid);
+    _ceRegObjects.set(rid, reg);
+  }
   return reg && reg._ceRid;
 }
 function _ceSetUpgraded(el, reg) {
@@ -305,13 +314,24 @@ class CustomElementRegistry {
     }
   }
 }
-// Absent from the map means "the window registry". An explicit null is stored
+// Node -> registry association is Rust state keyed by nid (Phase 2 刀4):
+// absent means "the window registry", an explicit null is stored (as rid 0)
 // so initialize() can tell "not yet set" from customElements (Chrome 157).
-const _ceReg = new WeakMap();
+// The wrapper-keyed WeakMap was the same dual-object-model debt as the
+// upgrade expandos — a stale wrapper could carry a dead binding.
 function __diting_ceGet(node) {
-  return _ceReg.has(node) ? _ceReg.get(node) : globalThis.customElements;
+  const nid = node && node._nid;
+  if (nid == null) return globalThis.customElements;
+  const r = +_dom("ce_bind_query", nid);
+  if (r < 0) return globalThis.customElements;
+  if (r === 0) return null;
+  return _ceRegObjects.get(r) || null;
 }
-function __diting_ceBind(node, reg) { if (node) _ceReg.set(node, reg); }
+function __diting_ceBind(node, reg) {
+  const nid = node && node._nid;
+  if (nid == null) return;
+  _dom("ce_bind", nid, reg == null ? "0" : String(_ceRegistryId(reg)));
+}
 function __ceOption(options, fn, iface, dict) {
   if (options == null) return undefined;
   if (typeof options !== 'object') {
@@ -339,8 +359,8 @@ function __ceInitialize(reg, root) {
     const isDoc = node.nodeType === 9;
     const isShadow = typeof ShadowRoot === 'function' && node instanceof ShadowRoot;
     const isEl = node.nodeType === 1;
-    if ((isDoc || isShadow || isEl) && _ceReg.has(node) && _ceReg.get(node) === null) {
-      _ceReg.set(node, reg);
+    if ((isDoc || isShadow || isEl) && +_dom("ce_bind_query", node._nid) === 0) {
+      __diting_ceBind(node, reg);
       if (isEl) __ceUpgradeFrom(node, reg, node.localName);
     }
   };
