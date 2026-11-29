@@ -191,6 +191,12 @@ pub struct JsState {
     /// string-injected evals. Modules never touch it (spec: currentScript
     /// stays null inside module evaluation).
     pub(crate) current_script: RefCell<u32>,
+    /// MutationObserver registry: observer targets+options, the matching,
+    /// and the per-observer record queues. Registration order inside is the
+    /// spec's delivery order. JS keeps only the class face, record object
+    /// construction, and callback invocation — every option/filter/subtree
+    /// decision is native here.
+    pub(crate) mo_registry: RefCell<super::mo::MoRegistry>,
     /// HTML's per-script "already started" flag. This is native page state
     /// rather than wrapper state, because it must survive moves and clones and
     /// because fragment parsing can create nodes before a JS wrapper exists.
@@ -592,6 +598,7 @@ impl JsState {
             script_iorder: RefCell::new(std::collections::VecDeque::new()),
             script_iorder_ready: RefCell::new(HashSet::new()),
             current_script: RefCell::new(0),
+            mo_registry: RefCell::new(super::mo::MoRegistry::new()),
             already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
             blob_store: Rc::new(RefCell::new(HashMap::new())),

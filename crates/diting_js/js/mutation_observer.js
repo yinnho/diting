@@ -10,12 +10,22 @@
 // _wrap (domcore global) and __diting_mkMutationRecord (platform_bundle
 // published) resolve at runtime. Native marking migrated here (刀22).
 const _markNative = globalThis.__diting_markNative;
-globalThis.__mutationObservers = [];
+// Registry, matching, and the record queues are native (ops/mo.rs) — this
+// file keeps the author-facing face only: the class object, record object
+// construction (wrappers are page-visible), and callback invocation. The
+// moid → observer-object map is face resolution, not semantic state — the
+// same shape as CE registry objects staying in JS.
+globalThis.__moById = new Map();
+// Mirror of the live registration count, refreshed by every observe/
+// disconnect op return. A fast-path gate cache for the domcore mutation
+// sites (skip pre-mutation capture when nobody watches) — never read for
+// semantics; Rust is the only matcher.
+globalThis.__moCount = 0;
 globalThis.MutationObserver = class MutationObserver {
   constructor(callback) {
     this._callback = callback;
-    this._targets = [];
-    this._records = [];
+    this._moid = _OPS.op_mo_new();
+    globalThis.__moById.set(this._moid, this);
     __hideOwn(this);
   }
   observe(target, options) {
@@ -50,24 +60,22 @@ globalThis.MutationObserver = class MutationObserver {
     };
     if (Array.isArray(o.attributeFilter)) normalized.attributeFilter = o.attributeFilter;
     // Re-observing the same target replaces the options (never stacks a
-    // second entry — Chrome delivers one record per mutation per observer).
-    this._targets = this._targets.filter(t => t.target !== target);
-    this._targets.push({ target, options: normalized });
-    if (globalThis.__mutationObservers.indexOf(this) < 0) globalThis.__mutationObservers.push(this);
+    // second entry — Chrome delivers one record per mutation per observer);
+    // the replacement is the registry's, in Rust.
+    globalThis.__moCount = _OPS.op_mo_observe(
+      this._moid, target._nid,
+      normalized.childList, normalized.attributes, normalized.characterData,
+      normalized.subtree, normalized.attributeOldValue, normalized.characterDataOldValue,
+      Array.isArray(normalized.attributeFilter) ? normalized.attributeFilter.join(',') : '');
   }
   disconnect() {
-    this._targets = [];
     // Chrome empties the record queue on disconnect: a queued-but-undelivered
-    // record is dropped (takeRecords returns [] after), and the flush loop
-    // skips unregistered observers, so no late callback fires either.
-    this._records = [];
-    const idx = globalThis.__mutationObservers.indexOf(this);
-    if (idx >= 0) globalThis.__mutationObservers.splice(idx, 1);
+    // record is dropped, and the flush loop skips unregistered observers —
+    // both fall out of the registry dropping the entry wholesale.
+    globalThis.__moCount = _OPS.op_mo_disconnect(this._moid);
   }
   takeRecords() {
-    const r = this._records.slice();
-    this._records = [];
-    return r;
+    return __moBuildRecords(JSON.parse(_OPS.op_mo_take_records(this._moid) || '[]'));
   }
 };
 // All records queued in the same synchronous block deliver in ONE callback
@@ -76,11 +84,13 @@ globalThis.MutationObserver = class MutationObserver {
 // a callback re-arm the flush for the next checkpoint.
 globalThis.__moFlush = function () {
   globalThis.__moFlushArmed = false;
-  const list = globalThis.__mutationObservers.slice();
-  for (const obs of list) {
-    if (!obs._records.length) continue;
-    const batch = obs._records.splice(0);
-    try { obs._callback.call(obs, batch, obs); }
+  const batches = JSON.parse(_OPS.op_mo_flush_drain() || '[]');
+  const sharedCache = new Map();
+  for (const batch of batches) {
+    const obs = globalThis.__moById.get(batch.m);
+    if (!obs || !batch.r.length) continue;
+    const records = __moBuildRecords(batch.r, sharedCache);
+    try { obs._callback.call(obs, records, obs); }
     catch (e) { globalThis.__diting_reportUncaughtError(e); }
   }
 };
@@ -97,88 +107,44 @@ globalThis.WebKitMutationObserver = globalThis.MutationObserver;
 // attached per observer only when that observer asked for it — Chrome
 // leaves oldValue null for observers without attributeOldValue/
 // characterDataOldValue.
-globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNodes, attributeName, oldValue, prevNid, nextNid) {
-  if (!globalThis.__mutationObservers.length) return;
-  // Use `_wrap` (the canonical node-id → wrapper resolver) instead of a
-  // direct cache poke. The previous code referenced `globalThis._cache`,
-  // but `_cache` is a module-local Map — the lookup always returned
-  // undefined, so the function silently bailed every time. Result: no
-  // MutationObserver fired in obscura, ever, despite the call sites being
-  // wired up at appendChild / setAttribute. _wrap also lazily creates a
-  // wrapper for nodes that didn't have one yet (e.g. children parsed from
-  // `set innerHTML`), which we need for record.target/added/removed.
-  const target = _wrap(target_nid);
-  if (!target) return;
-  // Match observers FIRST and build the (allocating) records only if
-  // someone wants this mutation — under attribute storms the overwhelming
-  // majority of calls match nobody, and the record build (wrap + array
-  // map/filter) was pure waste. Semantics unchanged: one record per
-  // matching observer; observers whose options produce identical records
-  // share one object (Chrome hands both observers the very same record
-  // instance when their option sets agree — #272 probe).
-  const matched = [];
-  // Ancestor nids, collected at most once and shared by every subtree
-  // root — one parentNode walk instead of one per observed root.
-  let chain = -1;
-  for (const obs of globalThis.__mutationObservers) {
-    for (const t of obs._targets) {
-      const root = t.target;
-      if (!root) continue;
-      // Filter by type per the observer options. Default behaviour matches
-      // real MutationObserver: attribute mutations need options.attributes,
-      // characterData mutations need options.characterData, childList
-      // needs options.childList. #236: attributeFilter narrows the
-      // attribute case — a filter of ['data-allowed'] must not deliver
-      // 'data-other' records (spec: filter matches the attribute's
-      // local name; ours are unqualified names, so a direct includes).
-      const wantsType =
-        (type === 'attributes' &&
-          t.options.attributes &&
-          (!Array.isArray(t.options.attributeFilter) ||
-            t.options.attributeFilter.includes(attributeName))) ||
-        (type === 'characterData' && t.options.characterData) ||
-        (type === 'childList' && t.options.childList);
-      if (!wantsType) continue;
-      if (root._nid === target_nid) { matched.push([obs, t.options]); break; }
-      if (t.options.subtree) {
-        if (chain === -1) {
-          chain = [];
-          for (let cur = target.parentNode; cur; cur = cur.parentNode) chain.push(cur._nid);
-        }
-        let hit = false;
-        for (let i = 0; i < chain.length; i++) {
-          if (chain[i] === root._nid) { hit = true; break; }
-        }
-        if (hit) { matched.push([obs, t.options]); break; }
-      }
-    }
-  }
-  if (!matched.length) return;
-  // One record object per distinct effective oldValue: observers with the
-  // same gating share the instance (Chrome's identity sharing), observers
-  // that gated differently get their own.
-  const cache = new Map();
-  for (const [obs, opts] of matched) {
-    let eff = null;
-    if (type === 'attributes' && opts.attributeOldValue) eff = oldValue ?? null;
-    else if (type === 'characterData' && opts.characterDataOldValue) eff = oldValue ?? null;
-    let record = cache.get(eff);
-    if (!record) {
-      record = __diting_mkMutationRecord({
-        type: type, // 'childList', 'attributes', 'characterData'
-        target: target,
-        addedNodes: addedNodes ? __diting_mkNodeList(addedNodes.map(nid => _wrap(nid)).filter(Boolean)) : __diting_mkNodeList([]),
-        removedNodes: removedNodes ? __diting_mkNodeList(removedNodes.map(nid => _wrap(nid)).filter(Boolean)) : __diting_mkNodeList([]),
-        attributeName: attributeName || null,
-        oldValue: eff,
-        previousSibling: prevNid != null ? (_wrap(prevNid) || null) : null,
-        nextSibling: nextNid != null ? (_wrap(nextNid) || null) : null,
+// Record construction is the author-facing half: wrappers are page-visible
+// objects, and observers whose effective oldValue gating agrees must share
+// ONE record instance (Chrome truth) — the dedup keys on (seq, old). The
+// cache is per-build-batch: within one flush or one takeRecords call.
+globalThis.__moBuildRecords = function(payloads, cache) {
+  // The dedup cache spans EVERY observer batch of one flush: observers whose
+  // option sets agree receive the very same record instance (Chrome truth).
+  cache = cache || new Map();
+  return payloads.map(p => {
+    const key = p.seq + '|' + (p.old === null ? '\u0000' : p.old);
+    let rec = cache.get(key);
+    if (!rec) {
+      rec = __diting_mkMutationRecord({
+        type: p.type,
+        target: _wrap(p.target) || null,
+        addedNodes: __diting_mkNodeList((p.added || []).map(nid => _wrap(nid)).filter(Boolean)),
+        removedNodes: __diting_mkNodeList((p.removed || []).map(nid => _wrap(nid)).filter(Boolean)),
+        attributeName: p.attr || null,
+        oldValue: p.old === undefined ? null : p.old,
+        previousSibling: p.prev != null ? (_wrap(p.prev) || null) : null,
+        nextSibling: p.next != null ? (_wrap(p.next) || null) : null,
       });
-      cache.set(eff, record);
+      cache.set(key, rec);
     }
-    obs._records.push(record);
-  }
-  if (!globalThis.__moFlushArmed) {
+    return rec;
+  });
+};
+// The thin bridge every domcore mutation site calls: matching, filtering,
+// subtree walking, and queueing all happen in the one op crossing. What
+// comes back is only "did anyone care" — the microtask arming decision.
+globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNodes, attributeName, oldValue, prevNid, nextNid) {
+  if (!globalThis.__moCount) return;
+  const matched = _OPS.op_mo_notify(
+    type, target_nid,
+    (addedNodes || []).join(','), (removedNodes || []).join(','),
+    attributeName || '', oldValue != null, oldValue == null ? '' : String(oldValue),
+    prevNid || 0, nextNid || 0);
+  if (matched && !globalThis.__moFlushArmed) {
     globalThis.__moFlushArmed = true;
     Promise.resolve().then(globalThis.__moFlush);
   }

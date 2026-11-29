@@ -58,7 +58,7 @@ class Node {
     // Real MutationObserver fires childList for the children swap.
     // Without this React 18+ hydration mismatch detection and many polling
     // libs (intersection-driven lazy load, content sync) silently stall.
-    if (globalThis.__mutationObservers?.length) {
+    if (globalThis.__moCount) {
       globalThis.__notifyMutation('childList', this._nid, added, oldChildren);
     }
   }
@@ -111,7 +111,7 @@ class Node {
       // per-kid appends run batched (records suppressed) and only the
       // combined record below fires.
       for (const k of kids) this.appendChild(k, true);
-      if (kids.length && globalThis.__mutationObservers?.length) {
+      if (kids.length && globalThis.__moCount) {
         const k0 = kids[0], k1 = kids[kids.length - 1];
         globalThis.__notifyMutation('childList', this._nid, kids.map(k => k._nid), [],
           null, null, k0.previousSibling ? k0.previousSibling._nid : null, k1.nextSibling ? k1.nextSibling._nid : null);
@@ -140,7 +140,7 @@ class Node {
     // failed, so every pipeline consumer below treats it as skip.
     const scan = _domParse("append_child_scan", this._nid, c._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
-    if (!_batchInsert && globalThis.__mutationObservers?.length) {
+    if (!_batchInsert && globalThis.__moCount) {
       // A move is a remove+insert pair: the removal record at the old
       // parent comes first. The Rust scan captured the pre-mutation
       // removal context (the remove half is invisible post-op).
@@ -181,7 +181,7 @@ class Node {
     const scanSet = scanOk ? new Set(scanOk.e) : null;
     _cancelAnimationsInSubtree(c, scanSet);
     _cancelTransitionsInSubtree(c, scanSet);
-    if (!_batchRemove && globalThis.__mutationObservers?.length) {
+    if (!_batchRemove && globalThis.__moCount) {
       globalThis.__notifyMutation('childList', this._nid, [], [c._nid], null, null, prevNid, nextNid);
     }
     return c;
@@ -206,7 +206,7 @@ class Node {
     // A replacement is a single combined record in Chrome (added+removed in
     // one childList entry, siblings from the replacement point), not the
     // spec's remove+insert pair — #272 Chrome probe.
-    if (globalThis.__mutationObservers?.length) {
+    if (globalThis.__moCount) {
       globalThis.__notifyMutation('childList', this._nid, [newChild._nid], [oldChild._nid],
         null, null, newChild.previousSibling ? newChild.previousSibling._nid : null, newChild.nextSibling ? newChild.nextSibling._nid : null);
     }
@@ -223,7 +223,7 @@ class Node {
       const kids = Array.from(n.childNodes);
       // Same single-record unit as the append path (shared spec insert steps).
       for (const k of kids) this.insertBefore(k, ref, true);
-      if (kids.length && globalThis.__mutationObservers?.length) {
+      if (kids.length && globalThis.__moCount) {
         const k0 = kids[0], k1 = kids[kids.length - 1];
         globalThis.__notifyMutation('childList', this._nid, kids.map(k => k._nid), [],
           null, null, k0.previousSibling ? k0.previousSibling._nid : null, k1.nextSibling ? k1.nextSibling._nid : null);
@@ -243,7 +243,7 @@ class Node {
     // Same reporting as appendChild: where a node is inserted does not decide
     // whether an observer sees it. Move removal first — same scan-carried
     // pre-mutation context as the append path.
-    if (!_batchInsert && globalThis.__mutationObservers?.length) {
+    if (!_batchInsert && globalThis.__moCount) {
       if (scanOk && Array.isArray(scanOk.mv)) {
         globalThis.__notifyMutation('childList', scanOk.mv[0], [], [n._nid], null, null, scanOk.mv[1], scanOk.mv[2]);
       }
@@ -374,7 +374,7 @@ class CharacterData extends Node {
   set data(v) {
     const oldValue = _domParse("text_content", this._nid) ?? "";
     _dom("set_text_content", this._nid, String(v ?? ""));
-    if (globalThis.__mutationObservers?.length) {
+    if (globalThis.__moCount) {
       globalThis.__notifyMutation('characterData', this._nid, [], [], null, oldValue);
     }
   }
@@ -766,7 +766,7 @@ class Element extends Node {
     // logic stalls.
     let oldChildren = [];
     let newChildren = [];
-    if (globalThis.__mutationObservers?.length) {
+    if (globalThis.__moCount) {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
     // (#48 + #16) The registry strips the wiped subtree's membership and
@@ -800,7 +800,7 @@ class Element extends Node {
       // Markup-level animations start when the markup enters the document.
       _scheduleAnimationCheck(this, true);
     }
-    if (globalThis.__mutationObservers?.length) {
+    if (globalThis.__moCount) {
       newChildren = _domParse("child_nodes", this._nid) || [];
       globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
     }
@@ -1006,7 +1006,7 @@ class Element extends Node {
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     // (#48 + #16) id/name writes re-key BOTH named registries; snapshot the
     // old names before the op drops them.
-    const __moOld = globalThis.__mutationObservers?.length ? this.getAttribute(n) : undefined;
+    const __moOld = globalThis.__moCount ? this.getAttribute(n) : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
     // id/name writes re-key the named registries inside the op (Phase 1) —
     // the response carries the touched-name delta.
@@ -1042,19 +1042,19 @@ class Element extends Node {
         (this.tagName || '').toUpperCase() === 'IFRAME' && this.isConnected) {
       this._loadIframeSrc('about:srcdoc');
     }
-    if (globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
+    if (globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     // class/style writes can start or stop a CSS animation on this element,
     // and may start a transition (before/after computed-value diff).
     if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
   setAttributeNS(ns, n, v) {
     n = String(n);
-    const __moOld = globalThis.__mutationObservers?.length ? this.getAttributeNS(ns, n) : undefined;
+    const __moOld = globalThis.__moCount ? this.getAttributeNS(ns, n) : undefined;
     const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v) + "\0" + String(ns ?? "")); // exact name, no HTML folding
     if (__ar && typeof __ar === 'object' && Array.isArray(__ar.ce)) {
       globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
     }
-    if (globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
+    if (globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
@@ -1062,7 +1062,7 @@ class Element extends Node {
     n = _htmlAttrName(this, n);
     // No attribute present → no record (Chrome fires nothing when removing
     // an absent attribute).
-    const __moHad = globalThis.__mutationObservers?.length ? this.hasAttribute(n) : false;
+    const __moHad = globalThis.__moCount ? this.hasAttribute(n) : false;
     const __moOld = __moHad ? this.getAttribute(n) : undefined;
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
@@ -1071,19 +1071,19 @@ class Element extends Node {
       if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
     }
-    if (__moHad && globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
+    if (__moHad && globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
   removeAttributeNS(ns, n) {
     n = String(n);
-    const __moHad = globalThis.__mutationObservers?.length ? this.getAttributeNS(ns, n) !== null : false;
+    const __moHad = globalThis.__moCount ? this.getAttributeNS(ns, n) !== null : false;
     const __moOld = __moHad ? this.getAttributeNS(ns, n) : undefined;
     const __ar = _domAttrWrite("remove_attribute", this._nid, n + "\0" + String(ns ?? ""));
     if (__ar && typeof __ar === 'object' && Array.isArray(__ar.ce)) {
       globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
     }
-    if (__moHad && globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
+    if (__moHad && globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
@@ -3020,7 +3020,7 @@ class Element extends Node {
   append(...nodes) {
     const conv = _convertNodes(nodes);
     if (!conv.length) return;
-    if (!globalThis.__mutationObservers?.length) {
+    if (!globalThis.__moCount) {
       for (const n of conv) this.appendChild(n);
       return;
     }
@@ -3034,7 +3034,7 @@ class Element extends Node {
     const conv = _convertNodes(nodes);
     if (!conv.length) return;
     const ref = this.firstChild;
-    if (!globalThis.__mutationObservers?.length) {
+    if (!globalThis.__moCount) {
       for (const n of conv) {
         if (ref) this.insertBefore(n, ref); else this.appendChild(n);
       }
@@ -3049,7 +3049,7 @@ class Element extends Node {
   }
   replaceChildren(...nodes) {
     const converted = _convertNodes(nodes);
-    if (!globalThis.__mutationObservers?.length) {
+    if (!globalThis.__moCount) {
       let c;
       while ((c = this.firstChild)) this.removeChild(c);
       for (const n of converted) this.appendChild(n);

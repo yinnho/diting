@@ -1,0 +1,350 @@
+//! MutationObserver engine semantics in Rust: the observer registry
+//! (registration order is delivery order), per-observer optioned matching
+//! (type gating, attributeFilter, subtree chain walk — native tree side),
+//! and the record queues. What stays in JS is the author-facing face only:
+//! the MutationObserver class object, record object construction (wrappers),
+//! and callback invocation at the microtask checkpoint.
+//!
+//! Chrome truths the shapes below pin: re-observing one target replaces its
+//! options (never stacks); disconnect drops both registration and queued
+//! records; observers whose effective oldValue gating agrees share one
+//! record instance (the JS drain dedups on (seq, effold)); a mutation
+//! matching several of one observer's targets delivers ONE record.
+
+use std::cell::Cell;
+
+use diting_dom::NodeId;
+use diting_ops::diting_op;
+use diting_runtime::state::OpState;
+
+use super::SharedState;
+
+#[derive(Clone)]
+pub(crate) struct MoOptions {
+    child_list: bool,
+    attributes: bool,
+    character_data: bool,
+    subtree: bool,
+    attribute_old_value: bool,
+    character_data_old_value: bool,
+    attribute_filter: Option<Vec<String>>,
+}
+
+pub(crate) struct MoTarget {
+    nid: NodeId,
+    options: MoOptions,
+}
+
+/// One queued mutation as one observer sees it: the mutation facts plus
+/// this observer's effective oldValue. `seq` orders mutations within a
+/// drain batch and keys cross-observer record sharing in JS.
+pub(crate) struct MoRecord {
+    seq: u64,
+    kind: &'static str,
+    target: NodeId,
+    added: Vec<NodeId>,
+    removed: Vec<NodeId>,
+    attr_name: Option<String>,
+    eff_old: Option<String>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+}
+
+pub(crate) struct MoObserver {
+    targets: Vec<MoTarget>,
+    queue: Vec<MoRecord>,
+}
+
+pub(crate) struct MoRegistry {
+    /// Registration order — the spec's delivery order at the checkpoint.
+    pub(crate) observers: Vec<(u32, MoObserver)>,
+    next_id: Cell<u32>,
+    seq: Cell<u64>,
+}
+
+impl MoRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            observers: Vec::new(),
+            next_id: Cell::new(1),
+            seq: Cell::new(1),
+        }
+    }
+}
+
+fn parse_csv_nids(csv: &str) -> Vec<NodeId> {
+    csv.split(',')
+        .filter_map(|p| p.trim().parse::<u32>().ok())
+        .map(NodeId::new)
+        .collect()
+}
+
+fn record_json(r: &MoRecord) -> String {
+    let nids = |v: &[NodeId]| {
+        v.iter()
+            .map(|n| n.index().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{{\"seq\":{},\"type\":\"{}\",\"target\":{},\"added\":[{}],\"removed\":[{}],\"attr\":{},\"old\":{},\"prev\":{},\"next\":{}}}",
+        r.seq,
+        r.kind,
+        r.target.index(),
+        nids(&r.added),
+        nids(&r.removed),
+        r.attr_name
+            .as_ref()
+            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+            .unwrap_or_else(|| "null".into()),
+        r.eff_old
+            .as_ref()
+            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+            .unwrap_or_else(|| "null".into()),
+        r.prev.map(|n| n.index().to_string()).unwrap_or_else(|| "null".into()),
+        r.next.map(|n| n.index().to_string()).unwrap_or_else(|| "null".into()),
+    )
+}
+
+#[diting_op]
+pub(super) fn op_mo_new(state: &OpState) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let reg = st.mo_registry.borrow();
+    let id = reg.next_id.get();
+    reg.next_id.set(id + 1);
+    id as i32
+}
+
+/// Args after the target are the normalized options; `filter` is a csv of
+/// attribute local names (empty = no filter). Returns the live registration
+/// count so JS can mirror it as a fast-path gate cache (never read for
+/// semantics — Rust is the only matcher).
+#[diting_op]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn op_mo_observe(
+    state: &OpState,
+    moid: u32,
+    target: u32,
+    child_list: bool,
+    attributes: bool,
+    character_data: bool,
+    subtree: bool,
+    attr_old: bool,
+    cd_old: bool,
+    #[string] filter: String,
+) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let mut reg = st.mo_registry.borrow_mut();
+    let options = MoOptions {
+        child_list,
+        attributes,
+        character_data,
+        subtree,
+        attribute_old_value: attr_old,
+        character_data_old_value: cd_old,
+        attribute_filter: if filter.is_empty() {
+            None
+        } else {
+            Some(filter.split(',').map(|s| s.to_string()).collect())
+        },
+    };
+    let entry = reg
+        .observers
+        .iter_mut()
+        .find(|(id, _)| *id == moid)
+        .map(|(_, o)| o);
+    let obs = match entry {
+        Some(o) => o,
+        None => {
+            reg.observers.push((
+                moid,
+                MoObserver {
+                    targets: Vec::new(),
+                    queue: Vec::new(),
+                },
+            ));
+            &mut reg.observers.last_mut().unwrap().1
+        }
+    };
+    let nid = NodeId::new(target);
+    obs.targets.retain(|t| t.nid != nid);
+    obs.targets.push(MoTarget { nid, options });
+    reg.observers.len() as i32
+}
+
+/// Drops registration AND queued records (Chrome empties the queue on
+/// disconnect: takeRecords returns [] and no late callback fires).
+#[diting_op]
+pub(super) fn op_mo_disconnect(state: &OpState, moid: u32) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let mut reg = st.mo_registry.borrow_mut();
+    reg.observers.retain(|(id, _)| *id != moid);
+    reg.observers.len() as i32
+}
+
+/// One mutation, matched and queued for every interested observer in one
+/// crossing. Returns whether anyone matched (the JS bridge arms the
+/// microtask flush only then).
+#[diting_op]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn op_mo_notify(
+    state: &OpState,
+    #[string] kind: String,
+    target: u32,
+    #[string] added: String,
+    #[string] removed: String,
+    #[string] attr_name: String,
+    has_old: bool,
+    #[string] old_value: String,
+    prev: i32,
+    next: i32,
+) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let mut reg = st.mo_registry.borrow_mut();
+    if reg.observers.is_empty() {
+        return false;
+    }
+    let target = NodeId::new(target);
+    let added = parse_csv_nids(&added);
+    let removed = parse_csv_nids(&removed);
+    let old = if has_old { Some(old_value) } else { None };
+    let prev = (prev > 0).then(|| NodeId::new(prev as u32));
+    let next = (next > 0).then(|| NodeId::new(next as u32));
+    let kind_static: &'static str = match kind.as_str() {
+        "attributes" => "attributes",
+        "characterData" => "characterData",
+        _ => "childList",
+    };
+
+    // Ancestor nids of the mutation target, collected at most once and
+    // shared by every subtree root — one parent walk per mutation.
+    let mut chain: Option<Vec<NodeId>> = None;
+    let mut matched_any = false;
+    let seq = reg.seq.get();
+    for (_, obs) in reg.observers.iter_mut() {
+        let mut eff_old: Option<Option<String>> = None;
+        for t in &obs.targets {
+            let wants = match kind_static {
+                "attributes" => {
+                    t.options.attributes
+                        && match (&t.options.attribute_filter, attr_name.is_empty()) {
+                            (Some(f), false) => f.iter().any(|a| a == &attr_name),
+                            (Some(_), true) => false,
+                            (None, _) => true,
+                        }
+                }
+                "characterData" => t.options.character_data,
+                _ => t.options.child_list,
+            };
+            if !wants {
+                continue;
+            }
+            let direct = t.nid == target;
+            let in_subtree = if !direct && t.options.subtree {
+                if chain.is_none() {
+                    let mut v = Vec::new();
+                    if let Some(dom) = st.dom.as_ref() {
+                        let mut cur = dom.get_node(target).and_then(|n| n.parent);
+                        while let Some(p) = cur {
+                            v.push(p);
+                            cur = dom.get_node(p).and_then(|n| n.parent);
+                        }
+                    }
+                    chain = Some(v);
+                }
+                chain.as_ref().unwrap().contains(&t.nid)
+            } else {
+                false
+            };
+            if direct || in_subtree {
+                eff_old = Some(match kind_static {
+                    "attributes" if t.options.attribute_old_value => old.clone(),
+                    "characterData" if t.options.character_data_old_value => old.clone(),
+                    _ => None,
+                });
+                break;
+            }
+        }
+        if let Some(eff) = eff_old {
+            matched_any = true;
+            obs.queue.push(MoRecord {
+                seq,
+                kind: kind_static,
+                target,
+                added: added.clone(),
+                removed: removed.clone(),
+                attr_name: if attr_name.is_empty() {
+                    None
+                } else {
+                    Some(attr_name.clone())
+                },
+                eff_old: eff,
+                prev,
+                next,
+            });
+        }
+    }
+    if matched_any {
+        reg.seq.set(seq + 1);
+    }
+    matched_any
+}
+
+/// The microtask checkpoint drain: every observer's queue in registration
+/// order, as one JSON payload. JS builds the record objects (wrappers are
+/// author-facing) and invokes the callbacks.
+#[diting_op]
+#[string]
+pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let mut reg = st.mo_registry.borrow_mut();
+    let mut out = String::from("[");
+    let mut first = true;
+    for (id, obs) in reg.observers.iter_mut() {
+        if obs.queue.is_empty() {
+            continue;
+        }
+        let records = std::mem::take(&mut obs.queue);
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&format!(
+            "{{\"m\":{},\"r\":[{}]}}",
+            id,
+            records
+                .iter()
+                .map(record_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// takeRecords: synchronous drain of one observer's queue.
+#[diting_op]
+#[string]
+pub(super) fn op_mo_take_records(state: &OpState, moid: u32) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let mut reg = st.mo_registry.borrow_mut();
+    let Some((_, obs)) = reg.observers.iter_mut().find(|(id, _)| *id == moid) else {
+        return "[]".into();
+    };
+    let records = std::mem::take(&mut obs.queue);
+    format!(
+        "[{}]",
+        records
+            .iter()
+            .map(record_json)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}

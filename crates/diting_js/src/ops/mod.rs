@@ -29,6 +29,7 @@ mod ed25519;
 mod encoding;
 mod fetch_gate;
 mod fetch_walk;
+mod mo;
 mod named_reg;
 mod node_order;
 mod props;
@@ -101,6 +102,12 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         script_start::op_script_prepare(),
         script_start::op_current_script_swap(),
         script_start::op_current_script_get(),
+        mo::op_mo_new(),
+        mo::op_mo_observe(),
+        mo::op_mo_disconnect(),
+        mo::op_mo_notify(),
+        mo::op_mo_flush_drain(),
+        mo::op_mo_take_records(),
         script_start::op_script_async_clear(),
         script_start::op_script_async_cleared_q(),
         script_start::op_script_iorder_complete(),
