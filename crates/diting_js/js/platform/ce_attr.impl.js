@@ -8,8 +8,7 @@
 // never called attributeChangedCallback: not on upgrade, not for parser-created
 // elements, not on setAttribute. micro-app reads its app name and url through
 // it, so <micro-app name url> never started and the WeChat store goods pages
-// stayed blank. The machinery lives here; bootstrap keeps thin call-ins in the
-// same shape as __diting_cloneAttrNs (attributes): define() captures callback +
+// stayed blank. The machinery lives here: define() captures callback +
 // observedAttributes ONCE via __diting_ceCapture (HTML "define" steps - a
 // callback patched onto the prototype later is never called, a getter or plain
 // static field both count, errors reading them abort the define). Upgrade-time

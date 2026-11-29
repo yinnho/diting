@@ -249,7 +249,7 @@ class Node {
       const c = _wrap(+_dom("clone_node", this._nid, deep ? "true" : "false"));
       // Cloned custom elements are born upgraded (constructor + attribute
       // reactions; detached, so no connectedCallback).
-      if (c) { globalThis.__diting_cloneAttrNs?.(this, c); __upgradeCustomElementsIn(c, true); }
+      if (c) { __upgradeCustomElementsIn(c, true); }
       return c;
     }
     // Clone structurally via real DOM nodes rather than round-tripping through a
@@ -1098,7 +1098,7 @@ class Element extends Node {
     }
     return list;
   }
-  getAttributeNS(ns, n) { return _domParse("get_attribute", this._nid, String(n)); }
+  getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns ?? "") + "\0" + String(n)); }
   querySelector(s) {
     const id = +_dom("query_selector_scoped", this._nid, s);
     // Parser-order visibility (#120): if the engine's first match is a script

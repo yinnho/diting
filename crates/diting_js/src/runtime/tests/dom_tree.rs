@@ -1226,3 +1226,41 @@ async fn namednodemap_matches_chrome_truth() {
         bad.join("\n")
     );
 }
+
+/// 刀4: attribute namespaces are tree state. Parser-produced foreign
+/// attributes (xlink:href in SVG) answer getAttributeNS without any
+/// bookkeeping, cloneNode carries the namespace because the tree does,
+/// and both removal paths match their spec shapes: removeAttribute by
+/// qualified name, removeAttributeNS by (namespace, local).
+#[test]
+fn attribute_namespaces_are_tree_state() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r##"(function(){
+              const d = document.createElement('div');
+              d.innerHTML = '<svg><use xlink:href="#a" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>';
+              const use = d.querySelector('use');
+              const out = [];
+              out.push(use.getAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+              out.push(use.getAttribute('xlink:href'));
+              out.push(use.getAttributeNames().join(',').indexOf('xlink:href') >= 0);
+              const c = use.cloneNode(true);
+              out.push(c.getAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+              const e = document.createElement('div');
+              e.setAttributeNS('urn:x', 'p:k', 'v');
+              out.push(e.getAttributeNS('urn:x', 'k'));
+              out.push(e.getAttribute('p:k'));
+              const c2 = e.cloneNode();
+              out.push(c2.getAttributeNS('urn:x', 'k'));
+              e.removeAttributeNS('urn:x', 'k');
+              out.push(String(e.getAttributeNS('urn:x', 'k')));
+              e.setAttributeNS('urn:x', 'p:k', 'v2');
+              e.removeAttribute('p:k');
+              out.push(String(e.getAttributeNS('urn:x', 'k')));
+              return out.join('|');
+            })()"##,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("#a|#a|true|#a|v|v|v|null|null"));
+}

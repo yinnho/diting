@@ -400,6 +400,51 @@ pub(crate) fn dom_cmd_attr_state(
                 .and_then(|n| n.get_attribute(&arg2).map(|s| s.to_string()));
             serde_json::to_string(&val).unwrap_or("null".into())
         }
+        // Namespace reads now that the tree owns attribute namespaces
+        // (刀4): arg2 for the pair lookups is "ns\0local" with an empty ns
+        // standing for the null namespace. get_attribute_ns is the value
+        // read, attr_qname_ns the reverse (namespace, local) -> qualified
+        // name the Attr bookkeeping detaches by, attr_ns_of the forward
+        // qualified-name -> namespace the Attr object carries.
+        "get_attribute_ns" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let mut parts = arg2.split('\0');
+            let (ns, local) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let val = dom
+                .get_node(NodeId::new(nid))
+                .and_then(|n| n.get_attribute_ns(ns, local).map(|s| s.to_string()));
+            serde_json::to_string(&val).unwrap_or("null".into())
+        }
+        "attr_qname_ns" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let mut parts = arg2.split('\0');
+            let (ns, local) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let qname = dom.get_node(NodeId::new(nid)).and_then(|n| {
+                n.attrs()?
+                    .iter()
+                    .find(|a| a.name.ns.as_str() == ns && a.name.local.as_str() == local)
+                    .map(|a| match &a.name.prefix {
+                        Some(prefix) => {
+                            format!("{}:{}", prefix.as_str(), a.name.local.as_str())
+                        }
+                        None => a.name.local.as_str().to_string(),
+                    })
+            });
+            serde_json::to_string(&qname).unwrap_or("null".into())
+        }
+        "attr_ns_of" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let ns = dom.get_node(NodeId::new(nid)).and_then(|n| {
+                n.attrs()?
+                    .iter()
+                    .find(|a| a.qualified_name_eq(&arg2))
+                    .and_then(|a| {
+                        let ns = a.name.ns.as_str();
+                        (!ns.is_empty()).then(|| ns.to_string())
+                    })
+            });
+            serde_json::to_string(&ns).unwrap_or("null".into())
+        }
         "attribute_names" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let names: Vec<String> = dom

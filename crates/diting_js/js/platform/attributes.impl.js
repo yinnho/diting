@@ -1,6 +1,6 @@
 //! module: attributes
 //! layer: L2
-//! exposes: NamedNodeMap, __diting_cloneAttrNs
+//! exposes: NamedNodeMap
 //! requires-load: -
 //! requires-call: legacy:Element, legacy:Attr, legacy:DOMException, legacy:__diting_mkAttr, legacy:__diting_liftSlot
 
@@ -12,18 +12,19 @@
 // the attribute is removed - re-adding the name makes a NEW Attr. Pinned by chrome/nnm-truth-157.json (nnm-probe.js, 37 keys)
 // and diffed by namednodemap_matches_chrome_truth.
 //
-// Model: per element a Map name -> Attr (only attributes somebody asked for), a recorded namespace table for setAttributeNS, and
-// removal interception (removeAttribute / removeAttributeNS / toggleAttribute) that detaches the cached Attr. Attribute VALUES stay
-// in the DOM; the Attr reads and writes them through its ownerElement (bootstrap.js Attr.value).
+// Model: per element a Map name -> Attr (only attributes somebody asked for), and removal
+// interception (removeAttribute / removeAttributeNS / toggleAttribute) that detaches the cached
+// Attr. Attribute VALUES stay in the DOM; the Attr reads and writes them through its ownerElement
+// (bootstrap.js Attr.value). Attribute NAMESPACES are tree state too (刀4 — the old JS-side
+// namespace table was dual-model debt): the Rust attr_*_ns ops answer every namespace question
+// here, so clones and parser-produced foreign attributes need no bookkeeping at all.
 
 const XHTML = 'http://www.w3.org/1999/xhtml';
 const nodes = new WeakMap();   // element -> Map(qualified name -> Attr)
-const nsInfo = new WeakMap();  // element -> Map(qualified name -> namespaceURI)
 const maps = new WeakMap();    // element -> NamedNodeMap proxy
 const owners = new WeakMap();  // NamedNodeMap proxy -> element
 const EP = globalThis.Element.prototype;
 const origRemove = EP.removeAttribute, origRemoveNS = EP.removeAttributeNS, origToggle = EP.toggleAttribute, origSetNS = EP.setAttributeNS;
-const origGetNS = EP.getAttributeNS, origHasNS = EP.hasAttributeNS;
 const origSet = EP.setAttribute, origGet = EP.getAttribute, origNames = EP.getAttributeNames;
 
 function isHtml(el) { return el.namespaceURI === XHTML && el.ownerDocument && el.ownerDocument.contentType === 'text/html'; }
@@ -38,7 +39,7 @@ function attrOf(el, q) {
   const m = cache(el);
   let a = m.get(q);
   if (a !== undefined && a.ownerElement === el) return a;
-  const ns = (nsInfo.get(el) || new Map()).get(q) || null;
+  const ns = _domParse("attr_ns_of", el._nid, q) || null;
   const { prefix, local } = split(q);
   a = __diting_mkAttr(q, '', ns, ns === null ? null : prefix);
   if (ns !== null) __diting_liftSlot(a).localName = local;
@@ -122,15 +123,8 @@ function find(el, name) {
   return ns.indexOf(q) >= 0 ? q : (ns.indexOf(String(name)) >= 0 ? String(name) : null);
 }
 function findNS(el, ns, local) {
-  const info = nsInfo.get(el) || new Map();
-  for (const q of names(el)) {
-    const { local: l } = split(q);
-    const recorded = info.get(q) || null;
-    if (l === local && recorded === (ns === null || ns === undefined || ns === '' ? null : String(ns))) return q;
-    const a = nodes.get(el) && nodes.get(el).get(q);
-    if (a && a.localName === local && (a.namespaceURI || null) === (ns === null || ns === undefined || ns === '' ? null : String(ns))) return q;
-  }
-  return null;
+  const want = ns === null || ns === undefined ? '' : String(ns);
+  return _domParse("attr_qname_ns", el._nid, want + "\0" + String(local));
 }
 const pre = (cls, m) => "Failed to execute '" + m + "' on '" + cls + "'";
 P.method(NP, 'getNamedItem', 1, function __f(name) {
@@ -180,7 +174,6 @@ function put(el, attr, cls, method, fn) {
   if (has(el, q)) { old = attrOf(el, q); detachWithValue(el, q); }
   const v = attr.value;
   if (attr.namespaceURI) origSetNS.call(el, attr.namespaceURI, q, v); else origSet.call(el, q, v);
-  if (attr.namespaceURI) { let info = nsInfo.get(el); if (!info) { info = new Map(); nsInfo.set(el, info); } info.set(q, attr.namespaceURI); }
   __diting_liftSlot(attr).ownerElement = el;
   m.set(q, attr);
   return old;
@@ -233,38 +226,16 @@ P.method(EP, 'toggleAttribute', 1, function __f(name) {
   else if (arguments.length >= 2 && !arguments[1] && has(el, q)) detachWithValue(el, q);
   return origToggle.apply(el, arguments);
 });
-// remember the namespace of attributes created through setAttributeNS
-P.method(EP, 'setAttributeNS', 3, function __f(ns, qname, value) {
-  const el = elOk(this, __f);
-  const r = origSetNS.apply(el, arguments);
-  if (ns !== null && ns !== undefined && ns !== '') { let info = nsInfo.get(el); if (!info) { info = new Map(); nsInfo.set(el, info); } info.set(String(qname), String(ns)); }
-  return r;
-});
-
-// cloneNode copies attributes WITH their namespaces (the DOM clone only carries names/values): bootstrap's
-// cloneNode calls this before upgrading the clone, so custom-element attribute reactions see the namespace too.
-P.expose('__diting_cloneAttrNs', function (src, dst) {
-  const a = [src], b = [dst];
-  for (let i = 0; i < a.length; i++) {
-    const info = nsInfo.get(a[i]);
-    if (info && info.size) nsInfo.set(b[i], new Map(info));
-    const ka = a[i].children, kb = b[i].children;
-    if (ka && kb) for (let j = 0; j < ka.length && j < kb.length; j++) { a.push(ka[j]); b.push(kb[j]); }
-  }
-});
-if (globalThis.__diting_hide_list && typeof globalThis.__diting_hide_list.push === 'function') {
-  globalThis.__diting_hide_list.push('__diting_cloneAttrNs');
-}
-
 // namespace-aware reads must find attributes by (namespace, localName) the way Chrome does
 P.method(EP, 'getAttributeNS', 2, function __f(ns, local) {
   const el = elOk(this, __f); P.args(pre('Element', 'getAttributeNS'), arguments.length, 2, __f);
-  const q = findNS(el, ns === null ? null : String(ns), String(local));
-  return q === null ? null : origGet.call(el, q);
+  const want = ns === null || ns === undefined ? '' : String(ns);
+  return _domParse("get_attribute_ns", el._nid, want + "\0" + String(local));
 });
 P.method(EP, 'hasAttributeNS', 2, function __f(ns, local) {
   const el = elOk(this, __f); P.args(pre('Element', 'hasAttributeNS'), arguments.length, 2, __f);
-  return findNS(el, ns === null ? null : String(ns), String(local)) !== null;
+  const want = ns === null || ns === undefined ? '' : String(ns);
+  return _domParse("get_attribute_ns", el._nid, want + "\0" + String(local)) !== null;
 });
 
 P.expose('NamedNodeMap', NamedNodeMap);
