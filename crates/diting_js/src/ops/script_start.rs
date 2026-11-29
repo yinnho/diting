@@ -111,21 +111,75 @@ pub(super) fn op_script_mark_started(state: &OpState, nid: u32) -> bool {
     true
 }
 
-/// Atomically claim an executable script. A false result means the node was
-/// created inert by an HTML-string API or has already been prepared once.
+/// The spec's prepare-a-script decision tree in one atomic crossing:
+/// type triage, the empty-script-consumes-no-slot rule, and the
+/// already-started claim. JS keeps only what is genuinely author-facing —
+/// the fetch, the eval, and the load/error events. Verdict kinds:
+/// - inert: non-executable type (or not a script) — nothing happens
+/// - empty: no src and no text — preparation deferred, slot UNTOUCHED so a
+///   later src= re-enters (the webpack/jsonp chunk-injection idiom)
+/// - claimed: already started — moves and re-insertions never re-run
+/// - importmap / classic-inline / classic-src / module-inline / module-src:
+///   preparation granted, payload carries the src attr or the inline text.
+/// The classification mirror of the JS trim+lowercase: unicode whitespace
+/// trim and lowercase, matching script_prep.js byte for byte on every
+/// realistic input.
 #[diting_op]
-pub(super) fn op_script_try_start(state: &OpState, nid: u32) -> bool {
+#[string]
+pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let state = shared.borrow();
     let Some(dom) = state.dom.as_ref() else {
-        return false;
+        return r#"{"kind":"inert"}"#.into();
     };
     let node_id = NodeId::new(nid);
     if !node_is_script(dom, node_id) {
-        return false;
+        return r#"{"kind":"inert"}"#.into();
     }
-    let newly_started = state.already_started_scripts.borrow_mut().insert(node_id);
-    newly_started
+    let attr = |name: &str| {
+        dom.with_node(node_id, |n| n.get_attribute(name).map(|s| s.to_string()))
+            .flatten()
+    };
+    let script_type = attr("type").unwrap_or_default().trim().to_lowercase();
+    let src_attr = attr("src").filter(|s| !s.is_empty());
+    let code = if src_attr.is_some() {
+        String::new()
+    } else {
+        dom.text_content(node_id)
+    };
+    if script_type == "importmap" {
+        return serde_json::json!({
+            "kind": "importmap",
+            "src": src_attr,
+            "code": code,
+        })
+        .to_string();
+    }
+    let executable = script_type.is_empty()
+        || script_type == "module"
+        || script_type == "text/javascript"
+        || script_type == "application/javascript";
+    if !executable {
+        return r#"{"kind":"inert"}"#.into();
+    }
+    if src_attr.is_none() && code.is_empty() {
+        return r#"{"kind":"empty"}"#.into();
+    }
+    if !state.already_started_scripts.borrow_mut().insert(node_id) {
+        return r#"{"kind":"claimed"}"#.into();
+    }
+    let flavor = if script_type == "module" {
+        "module"
+    } else {
+        "classic"
+    };
+    let shape = if src_attr.is_some() { "src" } else { "inline" };
+    serde_json::json!({
+        "kind": format!("{}-{}", flavor, shape),
+        "src": src_attr,
+        "code": code,
+    })
+    .to_string()
 }
 
 /// Bracket a dynamic `<script src>` fetch so the settle loop can distinguish

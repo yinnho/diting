@@ -60,25 +60,28 @@ function _decodeDataScriptUrl(url) {
 }
 
 function __prepareInsertedScript(script) {
-  const scriptType = (script.getAttribute('type') || '').trim().toLowerCase();
-  const isModule = scriptType === 'module';
-  const isImportMap = scriptType === 'importmap';
-  if (isImportMap) {
-    // Import maps consume their start slot even when they contribute
-    // nothing (the error path still counts as "ran").
+  // The whole decision tree — type triage, the empty-script-consumes-no-slot
+  // rule, the already-started claim — is one atomic Rust op (the spec's
+  // prepare-a-script up to the fetch/eval steps). JS keeps what is genuinely
+  // author-facing: the fetch, the eval, the load/error events. Prepare-
+  // consumes-slot law survives moves and cloneNode() (upstream 41a8e1c), so
+  // a script inserted a second time runs no more than once.
+  const prep = JSON.parse(_OPS.op_script_prepare(script._nid) || '{}');
+  const kind = prep.kind || 'inert';
+  if (kind === 'inert' || kind === 'empty' || kind === 'claimed') return;
+  if (kind === 'importmap') {
     // Upstream 34373c3: a dynamically inserted import map registers at its
     // insertion point, using the live document base URL. External import
     // maps are not supported (matching this engine's module pipeline).
-    const src = script.getAttribute('src');
     let error = '';
-    if (src) {
+    if (prep.src) {
       error = 'External import maps are not supported';
     } else {
       const base = script.baseURI
         || globalThis.location?.href
         || 'about:blank';
       try {
-        error = _OPS.op_add_import_map(script.textContent || '', base) || '';
+        error = _OPS.op_add_import_map(prep.code || '', base) || '';
       } catch (e) {
         error = e && e.message ? e.message : String(e);
       }
@@ -91,28 +94,9 @@ function __prepareInsertedScript(script) {
     }
     return;
   }
-  if (scriptType && !isModule && scriptType !== 'text/javascript' && scriptType !== 'application/javascript') {
-    return;
-  }
-  // Prepare-consumes-slot law: op_script_try_start is authoritative and
-  // survives moves and cloneNode(), so a script inserted a second time runs
-  // no more than once (upstream 41a8e1c) — both call sites below.
-  if (isImportMap) {
-    if (!_OPS.op_script_try_start(script._nid)) return;
-  }
-  const src = script.getAttribute('src');
-  const code = src ? "" : script.textContent;
-  if (!src && !code) {
-    // An EMPTY script consumes no start slot: HTML's preparation runs when
-    // the script becomes "ready" (src set or text present), not at
-    // insertion. The engine used to consume `already-started` here, so
-    // createElement → appendChild (empty) → el.src = url never loaded —
-    // the most common dynamic-loading idiom (webpack/jsonp loaders,
-    // 抖店 chunk injection) silently no-op'd. Leaving the slot lets the
-    // src setter below re-enter preparation.
-    return;
-  }
-  if (!_OPS.op_script_try_start(script._nid)) return;
+  const isModule = kind.indexOf('module') === 0;
+  const src = prep.src || null;
+  const code = src ? "" : (prep.code || '');
   const prevNid = globalThis.__currentScriptNid;
   if (src) {
     const fullUrl = src.startsWith('http') || src.startsWith('data:')
