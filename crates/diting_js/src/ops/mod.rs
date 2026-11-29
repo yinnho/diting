@@ -102,7 +102,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         script_start::op_script_async_clear(),
         script_start::op_script_async_cleared_q(),
         script_start::op_script_iorder_complete(),
-        script_start::op_sheet_link_claim(),
+        script_start::op_sheet_prepare(),
         script_start::op_sheet_link_reset(),
         script_start::op_dyn_script_fetch_begin(),
         script_start::op_dyn_script_fetch_end(),

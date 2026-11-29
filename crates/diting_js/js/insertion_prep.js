@@ -104,25 +104,22 @@ function __prepareInsertedStylesheetLinksIn(root, connKnown, scanList) {
   for (const link of links) { delete link._sheetObj; __prepareInsertedStylesheetLink(link); }
 }
 function __prepareInsertedStylesheetLink(link) {
-  if (!link || link.nodeType !== 1 || (link.tagName || '').toUpperCase() !== 'LINK') return;
-  const relTokens = (link.getAttribute('rel') || '').toLowerCase().split(/\s+/);
-  const isSheet = relTokens.indexOf('stylesheet') >= 0;
-  // <link rel=preload>/<link rel=modulepreload> never applies a sheet — it
-  // warms the fetch and reports settle. Loader-side waits on those events
-  // are load-bearing the same way (webfont/modulepreload orchestrators
-  // inject their dependency off onload); before #259 both settle paths
-  // fired nothing, so waiters hung forever on success AND failure.
-  const isPreload = relTokens.indexOf('preload') >= 0 || relTokens.indexOf('modulepreload') >= 0;
-  if (!isSheet && !isPreload) return;
-  const raw = link.getAttribute('href');
-  if (!raw) return;
+  if (!link || link._nid === undefined || link._nid === null) return;
+  // The whole decision tree — rel-token triage, href extraction, the
+  // per-(element, URL) claim — is one atomic Rust op, mirroring
+  // op_script_prepare. <link rel=preload>/<link rel=modulepreload> never
+  // applies a sheet — it warms the fetch and reports settle. Loader-side
+  // waits on those events are load-bearing the same way (webfont/
+  // modulepreload orchestrators inject their dependency off onload);
+  // before #259 both settle paths fired nothing, so waiters hung forever
+  // on success AND failure.
+  const prep = JSON.parse(_OPS.op_sheet_prepare(link._nid) || '{}');
+  const kind = prep.kind || 'inert';
+  if (kind !== 'sheet' && kind !== 'preload') return;
+  const isSheet = kind === 'sheet';
+  const raw = prep.href || '';
   let abs;
   try { abs = new URL(raw, (globalThis.document && document.baseURI) || globalThis.location?.href || 'http://localhost/').href; } catch (e) { return; }
-  // One fetch per (element, URL); a later href change re-enters with the new
-  // URL and starts a fresh load, like the browser. The claim is Rust-side
-  // page state (insertion_prep.js used to keep it as a wrapper expando) —
-  // the dedup decision is engine bookkeeping, not author-visible state.
-  if (!_OPS.op_sheet_link_claim(link._nid, abs)) return;
   const fireLoad = () => __fireLinkLoadEvent(link, 'load');
   if (_extSheetBodies()[abs] != null) {
     // Already fetched at navigation — shells often preload the same CSS the

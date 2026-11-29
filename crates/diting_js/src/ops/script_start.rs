@@ -261,20 +261,75 @@ pub(super) fn op_script_iorder_complete(state: &OpState, nid: u32) -> String {
     out.join(",")
 }
 
-/// Atomically claim a stylesheet link's fetch URL: false when the same URL
-/// is already claimed on this element (the dedup hit — no refetch), true
-/// when newly claimed. Insertion resets ride `op_sheet_link_reset`.
+/// The sheet-link preparation decision tree in one atomic crossing,
+/// mirroring op_script_prepare: rel-token triage, href extraction, and the
+/// per-(element, URL) fetch claim. The dedup key is the RAW href — the
+/// claim is engine-internal bookkeeping rather than spec state, and per
+/// element a raw href always resolves the same way. Verdict kinds:
+/// - inert: not a link, or rel carries neither stylesheet nor preload —
+///   nothing happens
+/// - nohref: no href — nothing happens (HTML: no resource to fetch)
+/// - claimed: this element already fetched this URL — moves of the
+///   attribute write or re-insertion without reset never refetch
+/// - sheet / preload: preparation granted, payload carries the raw href;
+///   JS keeps what is author-facing — URL resolution against the live
+///   base, the fetch itself, and the load/error events.
 #[diting_op]
-pub(super) fn op_sheet_link_claim(state: &OpState, nid: u32, #[string] url: String) -> bool {
+#[string]
+pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let state = shared.borrow();
-    let mut claims = state.sheet_link_claims.borrow_mut();
-    let node = NodeId::new(nid);
-    if claims.get(&node).is_some_and(|u| *u == url) {
-        return false;
+    let Some(dom) = state.dom.as_ref() else {
+        return r#"{"kind":"inert"}"#.into();
+    };
+    let node_id = NodeId::new(nid);
+    let attrs = dom.with_node(node_id, |n| {
+        if let diting_dom::NodeData::Element { name, attrs, .. } = &n.data {
+            if name.local.as_str() == "link" {
+                return Some(
+                    attrs
+                        .iter()
+                        .map(|a| (a.name.local.as_str().to_string(), a.value.clone()))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        None
+    });
+    let Some(Some(attrs)) = attrs else {
+        return r#"{"kind":"inert"}"#.into();
+    };
+    let get = |n: &str| {
+        attrs
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let rel = get("rel").to_lowercase();
+    let tokens: Vec<&str> = rel.split_whitespace().collect();
+    let kind = if tokens.contains(&"stylesheet") {
+        "sheet"
+    } else if tokens.contains(&"preload") || tokens.contains(&"modulepreload") {
+        "preload"
+    } else {
+        "inert"
+    };
+    if kind == "inert" {
+        return r#"{"kind":"inert"}"#.into();
     }
-    claims.insert(node, url);
-    true
+    let href = get("href");
+    if href.is_empty() {
+        return r#"{"kind":"nohref"}"#.into();
+    }
+    {
+        let mut claims = state.sheet_link_claims.borrow_mut();
+        if claims.get(&node_id).is_some_and(|u| *u == href) {
+            return r#"{"kind":"claimed"}"#.into();
+        }
+        claims.insert(node_id, href.to_string());
+    }
+    serde_json::json!({ "kind": kind, "href": href }).to_string()
 }
 
 /// Reset sheet-load claims after re-insertion — a re-inserted link restarts

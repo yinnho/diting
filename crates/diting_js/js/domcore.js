@@ -1018,10 +1018,11 @@ class Element extends Node {
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     // A stylesheet link's href/rel changing while connected restarts its
     // fetch in a browser (HTML §the-link-element: "whenever an href is
-    // set, changed... run these steps"). Covers both setAttribute and the
-    // IDL `link.href = …` reflection, which funnels through here.
-    if ((n === "href" || n === "rel") &&
-        (this.tagName || '').toUpperCase() === 'LINK' && this.isConnected) {
+    // set, changed... run these steps"). The tag/connectivity triage rides
+    // the attribute op's `sh` payload bit — tree facts decided tree-side.
+    // Covers both setAttribute and the IDL `link.href = …` reflection,
+    // which funnels through here.
+    if (__ar && typeof __ar === 'object' && __ar.sh) {
       __prepareInsertedStylesheetLink(this);
     }
     // An iframe's src changing while connected starts a navigation in a

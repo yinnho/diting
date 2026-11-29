@@ -498,6 +498,7 @@ pub(crate) fn dom_cmd_attr_state(
             };
             let mut nd_out = None;
             let mut ce = None;
+            let mut sh = false;
             let mut parts = arg2.split('\0');
             if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
                 let ns = parts.next().filter(|v| !v.is_empty());
@@ -525,13 +526,29 @@ pub(crate) fn dom_cmd_attr_state(
                         nd_out = Some(nd.touched);
                     }
                 }
+                // Sheet-link reentry (HTML §the-link-element: "whenever an
+                // href is set, changed… run these steps"): an href/rel write
+                // on a connected LINK restarts its fetch — the connectivity
+                // and tag triage are tree facts, so the flag is computed
+                // here rather than re-decided in JS.
+                if (name == "href" || name == "rel") && super::dom_scan::shadow_conn(dom, node_id) {
+                    let is_link = dom
+                        .with_node(node_id, |n| {
+                            matches!(&n.data, diting_dom::NodeData::Element { name, .. } if name.local.as_str() == "link")
+                        })
+                        .unwrap_or(false);
+                    if is_link {
+                        sh = true;
+                    }
+                }
             }
-            if nd_out.is_none() && ce.is_none() {
+            if nd_out.is_none() && ce.is_none() && !sh {
                 "true".into()
             } else {
                 serde_json::to_string(&serde_json::json!({
                     "nd": nd_out,
                     "ce": ce,
+                    "sh": sh,
                 }))
                 .unwrap_or_else(|_| "true".into())
             }

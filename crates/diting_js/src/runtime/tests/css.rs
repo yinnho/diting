@@ -306,6 +306,69 @@ async fn dynamic_stylesheet_link_fires_load_and_registers_sheet() {
     assert_eq!(color, serde_json::json!("rgb(4, 5, 6)"));
 }
 
+/// href-change reentry (HTML §the-link-element "whenever an href is set,
+/// changed… run these steps"): a connected link whose href attribute is
+/// rewritten must restart its fetch and fire load again. The reentry
+/// trigger rides the set_attribute op's `sh` payload bit — the regression
+/// this locks is the decision living tree-side, since a JS-side triage
+/// reading isConnected/tagName can silently drift from the op's write path.
+#[allow(clippy::await_holding_lock)] // the env guard must span the await — that's the serialization
+#[tokio::test(flavor = "current_thread")]
+async fn stylesheet_link_href_rewrite_refetches() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for css in ["#a { color: rgb(1, 1, 1); }", "#a { color: rgb(2, 2, 2); }"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/css\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                css.len(),
+                css
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let mut rt = setup_runtime("<html><head></head><body><p id=\"a\">x</p></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{}/page", port));
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                    const link = document.createElement('link');
+                    link.rel = 'stylesheet';
+                    let loads = 0;
+                    link.addEventListener('load', () => loads++);
+                    link.href = '/one.css';
+                    document.head.appendChild(link);
+                    await new Promise(r => {
+                        const t = setInterval(() => { if (loads >= 1) { clearInterval(t); r(); } }, 5);
+                    });
+                    // Rewrite the attribute (not the IDL) — the reentry must
+                    // ride the attribute op's sh payload bit.
+                    link.setAttribute('href', '/two.css');
+                    await new Promise(r => {
+                        const t = setInterval(() => { if (loads >= 2) { clearInterval(t); r(); } }, 5);
+                    });
+                    return loads;
+                }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    assert_eq!(result.value.unwrap(), serde_json::json!(2));
+}
+
 /// The failure side of the same contract: a stylesheet link whose fetch
 /// fails fires `error` (both the on* property and listeners), never a
 /// phantom `load`.
