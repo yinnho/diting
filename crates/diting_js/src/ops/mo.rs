@@ -204,10 +204,6 @@ pub(super) fn op_mo_notify(
 ) -> bool {
     let shared = state.borrow::<SharedState>().clone();
     let st = shared.borrow();
-    let mut reg = st.mo_registry.borrow_mut();
-    if reg.observers.is_empty() {
-        return false;
-    }
     let target = NodeId::new(target);
     let added = parse_csv_nids(&added);
     let removed = parse_csv_nids(&removed);
@@ -219,7 +215,51 @@ pub(super) fn op_mo_notify(
         "characterData" => "characterData",
         _ => "childList",
     };
+    let Some(dom) = st.dom.as_ref() else {
+        return false;
+    };
+    mo_emit(
+        &st,
+        dom,
+        kind_static,
+        target,
+        &added,
+        &removed,
+        if attr_name.is_empty() {
+            None
+        } else {
+            Some(&attr_name)
+        },
+        old,
+        prev,
+        next,
+    )
+}
 
+/// The matching/queueing core, shared by the op crossing above (composite
+/// mutations the JS orchestrates — fragment inserts, whole-list swaps) and
+/// by the mutation ops themselves (ops/dom_cmds.rs), which emit inline in
+/// the same crossing as the tree change. `old` is the pre-mutation value
+/// the mutation site captured; the per-observer oldValue gating decides
+/// which queues actually carry it. Returns whether anyone matched — the
+/// caller's microtask-arming decision.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mo_emit(
+    st: &super::JsState,
+    dom: &diting_dom::DomTree,
+    kind_static: &'static str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    attr_name: Option<&str>,
+    old: Option<String>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+) -> bool {
+    let mut reg = st.mo_registry.borrow_mut();
+    if reg.observers.is_empty() {
+        return false;
+    }
     // Ancestor nids of the mutation target, collected at most once and
     // shared by every subtree root — one parent walk per mutation.
     let mut chain: Option<Vec<NodeId>> = None;
@@ -231,9 +271,9 @@ pub(super) fn op_mo_notify(
             let wants = match kind_static {
                 "attributes" => {
                     t.options.attributes
-                        && match (&t.options.attribute_filter, attr_name.is_empty()) {
-                            (Some(f), false) => f.iter().any(|a| a == &attr_name),
-                            (Some(_), true) => false,
+                        && match (&t.options.attribute_filter, attr_name) {
+                            (Some(f), Some(a)) => f.iter().any(|x| x == a),
+                            (Some(_), None) => false,
                             (None, _) => true,
                         }
                 }
@@ -247,12 +287,10 @@ pub(super) fn op_mo_notify(
             let in_subtree = if !direct && t.options.subtree {
                 if chain.is_none() {
                     let mut v = Vec::new();
-                    if let Some(dom) = st.dom.as_ref() {
-                        let mut cur = dom.get_node(target).and_then(|n| n.parent);
-                        while let Some(p) = cur {
-                            v.push(p);
-                            cur = dom.get_node(p).and_then(|n| n.parent);
-                        }
+                    let mut cur = dom.get_node(target).and_then(|n| n.parent);
+                    while let Some(p) = cur {
+                        v.push(p);
+                        cur = dom.get_node(p).and_then(|n| n.parent);
                     }
                     chain = Some(v);
                 }
@@ -275,13 +313,9 @@ pub(super) fn op_mo_notify(
                 seq,
                 kind: kind_static,
                 target,
-                added: added.clone(),
-                removed: removed.clone(),
-                attr_name: if attr_name.is_empty() {
-                    None
-                } else {
-                    Some(attr_name.clone())
-                },
+                added: added.to_vec(),
+                removed: removed.to_vec(),
+                attr_name: attr_name.map(|a| a.to_string()),
                 eff_old: eff,
                 prev,
                 next,

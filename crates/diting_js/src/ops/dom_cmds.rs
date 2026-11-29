@@ -50,6 +50,88 @@ fn ce_attr_reaction(
 /// insertion record — but the remove half happens inside the mutation op,
 /// invisible to JS, so the data must be captured before it. None when the
 /// node is parentless (a fresh insert, not a move).
+/// Batch-flag suffix on a scan op's last argument (`nid\0b`): composite
+/// mutations (fragment inserts, replaceChild, multi-node append/prepend)
+/// suppress the per-step records — the JS orchestrator emits the single
+/// combined record itself. The suppression rides the same crossing.
+fn split_batch_arg(arg: &str) -> (&str, bool) {
+    match arg.split_once('\0') {
+        Some((nid, "b")) => (nid, true),
+        _ => (arg, false),
+    }
+}
+
+/// True when any observer is registered — the mutation ops gate their
+/// pre-mutation capture on it so the unwatched fast path pays nothing.
+fn mo_watching(gs: &JsState) -> bool {
+    !gs.mo_registry.borrow().observers.is_empty()
+}
+
+/// Emit the move removal + insertion childList records of one scan-driven
+/// insertion, in the spec order (removal at the old parent first). The mv
+/// json is the pre-mutation capture move_removal_context made; insertion
+/// siblings read post-mutation — the record's neighbours are the new ones.
+fn mo_emit_insertion(
+    gs: &JsState,
+    dom: &DomTree,
+    parent: NodeId,
+    child: NodeId,
+    mv: &Option<serde_json::Value>,
+) -> bool {
+    if !mo_watching(gs) {
+        return false;
+    }
+    let mut matched = false;
+    if let Some(arr) = mv.as_ref().and_then(|v| v.as_array()) {
+        if arr.len() == 3 {
+            let old_parent = NodeId::new(arr[0].as_u64().unwrap_or(0) as u32);
+            let mv_prev = arr[1].as_u64().map(|x| NodeId::new(x as u32));
+            let mv_next = arr[2].as_u64().map(|x| NodeId::new(x as u32));
+            matched |= super::mo::mo_emit(
+                gs,
+                dom,
+                "childList",
+                old_parent,
+                &[],
+                &[child],
+                None,
+                None,
+                mv_prev,
+                mv_next,
+            );
+        }
+    }
+    let (prev, next) = dom
+        .get_node(child)
+        .map(|n| (n.prev_sibling, n.next_sibling))
+        .unwrap_or((None, None));
+    matched |= super::mo::mo_emit(
+        gs,
+        dom,
+        "childList",
+        parent,
+        &[child],
+        &[],
+        None,
+        None,
+        prev,
+        next,
+    );
+    matched
+}
+
+/// Inject the arming flag into a scan payload (`{"s":…}` shape): `mo` tells
+/// JS records were queued this crossing, so it arms the microtask flush.
+fn payload_with_mo(payload: String, matched: bool) -> String {
+    if matched && payload.starts_with('{') {
+        let mut out = payload;
+        out.insert_str(1, "\"mo\":true,");
+        out
+    } else {
+        payload
+    }
+}
+
 fn move_removal_context(dom: &DomTree, nid: NodeId) -> Option<serde_json::Value> {
     dom.get_node(nid).and_then(|n| {
         n.parent.map(|old_parent| {
@@ -499,6 +581,7 @@ pub(crate) fn dom_cmd_attr_state(
             let mut nd_out = None;
             let mut ce = None;
             let mut sh = false;
+            let mut mo_attr = false;
             let mut parts = arg2.split('\0');
             if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
                 let ns = parts.next().filter(|v| !v.is_empty());
@@ -516,6 +599,22 @@ pub(crate) fn dom_cmd_attr_state(
                     dom.update_id_index(node_id, old.as_deref(), Some(value));
                 }
                 ce = ce_attr_reaction(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
+                // MutationObserver: every setAttribute write is a record,
+                // value-changed or not (the attribute write itself is the
+                // mutation). The old value is the same capture the CE
+                // reaction above already paid for.
+                mo_attr = super::mo::mo_emit(
+                    gs,
+                    dom,
+                    "attributes",
+                    node_id,
+                    &[],
+                    &[],
+                    Some(name),
+                    old.clone(),
+                    None,
+                    None,
+                );
                 // Named registry: id/name writes re-evaluate membership for
                 // connected elements — the delta drives the JS getter layer.
                 if name == "id" || name == "name" {
@@ -542,13 +641,14 @@ pub(crate) fn dom_cmd_attr_state(
                     }
                 }
             }
-            if nd_out.is_none() && ce.is_none() && !sh {
+            if nd_out.is_none() && ce.is_none() && !sh && !mo_attr {
                 "true".into()
             } else {
                 serde_json::to_string(&serde_json::json!({
                     "nd": nd_out,
                     "ce": ce,
                     "sh": sh,
+                    "mo": mo_attr,
                 }))
                 .unwrap_or_else(|_| "true".into())
             }
@@ -698,7 +798,8 @@ pub(crate) fn dom_cmd_mutate(
         // the element_children probe gates the JS side used to need are
         // unnecessary here — the walk itself is the fast path.
         "append_child_scan" => {
-            let (parent, child) = match (parse_nid(&arg1), parse_nid(&arg2)) {
+            let (child_arg, batch) = split_batch_arg(&arg2);
+            let (parent, child) = match (parse_nid(&arg1), parse_nid(&child_arg.to_string())) {
                 (Some(p), Some(c)) => (p, c),
                 _ => return Ok("false".into()),
             };
@@ -714,7 +815,8 @@ pub(crate) fn dom_cmd_mutate(
             };
             dom.append_child(parent, child);
             nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
-            scan_insertion(
+            let mo = !batch && mo_emit_insertion(gs, dom, parent, child, &mv);
+            let payload = scan_insertion(
                 dom,
                 parent,
                 child,
@@ -722,10 +824,12 @@ pub(crate) fn dom_cmd_mutate(
                 &nd,
                 &gs.ce_state.borrow(),
                 mv,
-            )
+            );
+            payload_with_mo(payload, mo)
         }
         "insert_before_scan" => {
-            let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
+            let (ref_arg, batch) = split_batch_arg(&arg2);
+            let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&ref_arg.to_string())) {
                 (Some(n), Some(r)) => (n, r),
                 _ => return Ok("false".into()),
             };
@@ -742,7 +846,8 @@ pub(crate) fn dom_cmd_mutate(
                 .get_node(ref_node)
                 .and_then(|n| n.parent)
                 .unwrap_or(ref_node);
-            scan_insertion(
+            let mo = !batch && mo_emit_insertion(gs, dom, parent, new_node, &mv);
+            let payload = scan_insertion(
                 dom,
                 parent,
                 new_node,
@@ -750,7 +855,8 @@ pub(crate) fn dom_cmd_mutate(
                 &nd,
                 &gs.ce_state.borrow(),
                 mv,
-            )
+            );
+            payload_with_mo(payload, mo)
         }
         "remove_child" => {
             let child = match parse_nid(&arg1) {
@@ -774,15 +880,44 @@ pub(crate) fn dom_cmd_mutate(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
+            let batch = arg2 == "b";
+            // Removal record context is pre-removal: parent, neighbours.
+            let watching = mo_watching(gs);
+            let (rm_parent, rm_prev, rm_next) = if watching {
+                dom.get_node(child)
+                    .map(|n| (n.parent, n.prev_sibling, n.next_sibling))
+                    .unwrap_or((None, None, None))
+            } else {
+                (None, None, None)
+            };
             {
                 let mut reg = gs.named_reg.borrow_mut();
                 reg.ensure_primed(dom);
             }
             dom.remove_child(child);
+            let mo = watching
+                && !batch
+                && rm_parent
+                    .map(|p| {
+                        super::mo::mo_emit(
+                            gs,
+                            dom,
+                            "childList",
+                            p,
+                            &[],
+                            &[child],
+                            None,
+                            None,
+                            rm_prev,
+                            rm_next,
+                        )
+                    })
+                    .unwrap_or(false);
             // The subtree's internal edges survive detachment, so the strip
             // walks the same nodes the pre-removal tree had.
             let nd = gs.named_reg.borrow_mut().unregister_subtree(dom, child);
-            scan_removal(dom, child, &nd, &gs.ce_state.borrow())
+            let payload = scan_removal(dom, child, &nd, &gs.ce_state.borrow());
+            payload_with_mo(payload, mo)
         }
         // Standalone subtree scan for insertion paths whose mutation is not
         // a single append/insert (innerHTML import, parser-driven
@@ -859,6 +994,21 @@ pub(crate) fn dom_cmd_mutate(
                 .is_some()
                 .then(|| ce_attr_reaction(gs, dom, nid, name, old.as_deref(), None, ns))
                 .flatten();
+            // Chrome fires nothing when removing an absent attribute — the
+            // presence capture doubles as the emission gate.
+            let mo_attr = old.is_some()
+                && super::mo::mo_emit(
+                    gs,
+                    dom,
+                    "attributes",
+                    nid,
+                    &[],
+                    &[],
+                    Some(name),
+                    old.clone(),
+                    None,
+                    None,
+                );
             let mut nd_out = None;
             if name == "id" || name == "name" {
                 let mut reg = gs.named_reg.borrow_mut();
@@ -868,12 +1018,13 @@ pub(crate) fn dom_cmd_mutate(
                     nd_out = Some(nd.touched);
                 }
             }
-            if nd_out.is_none() && ce.is_none() {
+            if nd_out.is_none() && ce.is_none() && !mo_attr {
                 "true".into()
             } else {
                 serde_json::to_string(&serde_json::json!({
                     "nd": nd_out,
                     "ce": ce,
+                    "mo": mo_attr,
                 }))
                 .unwrap_or_else(|_| "true".into())
             }
@@ -970,6 +1121,20 @@ pub(crate) fn dom_cmd_mutate(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
+            // characterData record: the old value is the pre-write contents.
+            // Only character-data node kinds mutate here — element text
+            // replacement goes through child swaps, a different record type.
+            let watching = mo_watching(gs);
+            let old_text = if watching {
+                dom.get_node(nid).and_then(|n| match &n.data {
+                    NodeData::Text { contents } => Some(contents.clone()),
+                    NodeData::Comment { contents } => Some(contents.clone()),
+                    NodeData::ProcessingInstruction { data, .. } => Some(data.clone()),
+                    _ => None,
+                })
+            } else {
+                None
+            };
             dom.with_node_mut(nid, |n| match &mut n.data {
                 NodeData::Text { contents } => {
                     *contents = arg2.clone();
@@ -984,7 +1149,22 @@ pub(crate) fn dom_cmd_mutate(
             });
             // Text data feeds :empty on the parent.
             dom.note_text_change(nid);
-            "true".into()
+            let mo = watching
+                && old_text.is_some()
+                && super::mo::mo_emit(
+                    gs,
+                    dom,
+                    "characterData",
+                    nid,
+                    &[],
+                    &[],
+                    None,
+                    old_text,
+                    None,
+                    None,
+                );
+            serde_json::to_string(&serde_json::json!({ "mo": mo }))
+                .unwrap_or_else(|_| "true".into())
         }
         _ => return Err((arg1, arg2)),
     })

@@ -69,7 +69,10 @@ class Node {
   }
   set nodeValue(v) {
     const t = this.nodeType;
-    if (t === 3 || t === 8) _dom("set_text_content", this._nid, String(v ?? ""));
+    if (t === 3 || t === 8) {
+      const st = _domParse("set_text_content", this._nid, String(v ?? ""));
+      if (st && st.mo) globalThis.__moArm();
+    }
   }
   get parentNode() {
     // #225: memoized edge — see _TREE_EDGE_MUTATION_COMMANDS. Form walks
@@ -138,18 +141,13 @@ class Node {
     // sub-prep — that per-insertion tax is what the scan op exists to
     // erase. A null scan means the op — and therefore the mutation itself —
     // failed, so every pipeline consumer below treats it as skip.
-    const scan = _domParse("append_child_scan", this._nid, c._nid);
+    // childList records (move removal first, insertion second) are emitted
+    // inside the scan crossing itself; `mo` in the payload is the arming
+    // flag. Composite passes (_batchInsert) suppress emission — the
+    // orchestrator emits the single combined record instead.
+    const scan = _domParse("append_child_scan", this._nid, c._nid + (_batchInsert ? "\0b" : ""));
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
-    if (!_batchInsert && globalThis.__moCount) {
-      // A move is a remove+insert pair: the removal record at the old
-      // parent comes first. The Rust scan captured the pre-mutation
-      // removal context (the remove half is invisible post-op).
-      if (scanOk && Array.isArray(scanOk.mv)) {
-        globalThis.__notifyMutation('childList', scanOk.mv[0], [], [c._nid], null, null, scanOk.mv[1], scanOk.mv[2]);
-      }
-      globalThis.__notifyMutation('childList', this._nid, [c._nid], [],
-        null, null, c.previousSibling ? c.previousSibling._nid : null, c.nextSibling ? c.nextSibling._nid : null);
-    }
+    if (scanOk && scanOk.mo) globalThis.__moArm();
     // Insertion into the document instantiates browsing contexts for any
     // iframes in the inserted subtree (window[N] / window.length).
     if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
@@ -163,16 +161,15 @@ class Node {
   }
   removeChild(c, _batchRemove) {
     if (!c) return c;
-    // The removed node's old neighbours ride the record (DOM standard: the
-    // remove steps capture them BEFORE the node leaves the tree).
-    const prevNid = c.previousSibling ? c.previousSibling._nid : null;
-    const nextNid = c.nextSibling ? c.nextSibling._nid : null;
-    // The detach and the removal scan ride one crossing: `e` is every
-    // element nid preorder, `n` the named bearers with raw attr values.
-    // Disconnect/untrack/cancel all iterate lists now — the childNodes
-    // crossing per tree level the legacy walkers paid is gone.
-    const scan = _domParse("remove_child_scan", c._nid);
+    // The detach, the removal scan AND the childList record emission ride
+    // one crossing (the op captures the pre-removal neighbours itself —
+    // the DOM-standard capture-before-detach ordering is tree-side now).
+    // `e` is every element nid preorder, `n` the named bearers with raw
+    // attr values. Disconnect/untrack/cancel all iterate lists now — the
+    // childNodes crossing per tree level the legacy walkers paid is gone.
+    const scan = _domParse("remove_child_scan", c._nid, _batchRemove ? "b" : "");
     const scanOk = scan && Array.isArray(scan.e) ? scan : null;
+    if (scanOk && scanOk.mo) globalThis.__moArm();
     __disconnectCustomElementsIn(c, scanOk);
     // (#48) the removed subtree loses its window-named properties — the
     // registry stripped membership inside the removal crossing.
@@ -181,9 +178,6 @@ class Node {
     const scanSet = scanOk ? new Set(scanOk.e) : null;
     _cancelAnimationsInSubtree(c, scanSet);
     _cancelTransitionsInSubtree(c, scanSet);
-    if (!_batchRemove && globalThis.__moCount) {
-      globalThis.__notifyMutation('childList', this._nid, [], [c._nid], null, null, prevNid, nextNid);
-    }
     return c;
   }
   replaceChild(newChild, oldChild) {
@@ -197,9 +191,12 @@ class Node {
       this.removeChild(oldChild);
       return oldChild;
     }
-    const inScan = _domParse("insert_before_scan", newChild._nid, oldChild._nid);
+    // Both scans run batch-suppressed: a replacement is a single combined
+    // record (Chrome truth below), not the remove+insert pair the ops
+    // would each emit.
+    const inScan = _domParse("insert_before_scan", newChild._nid, oldChild._nid + "\0b");
     const inScanOk = inScan && Array.isArray(inScan.s) ? inScan : null;
-    const outScan = _domParse("remove_child_scan", oldChild._nid);
+    const outScan = _domParse("remove_child_scan", oldChild._nid, "b");
     const outScanOk = outScan && Array.isArray(outScan.e) ? outScan : null;
     __disconnectCustomElementsIn(oldChild, outScanOk);
     if (outScanOk) _namedDelta(outScanOk.nd);
@@ -238,18 +235,12 @@ class Node {
         }
       }
     }
-    const scan = _domParse("insert_before_scan", n._nid, ref._nid);
+    // Same in-crossing reporting as appendChild: where a node is inserted
+    // does not decide whether an observer sees it; move removal precedes
+    // insertion inside the op.
+    const scan = _domParse("insert_before_scan", n._nid, ref._nid + (_batchInsert ? "\0b" : ""));
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
-    // Same reporting as appendChild: where a node is inserted does not decide
-    // whether an observer sees it. Move removal first — same scan-carried
-    // pre-mutation context as the append path.
-    if (!_batchInsert && globalThis.__moCount) {
-      if (scanOk && Array.isArray(scanOk.mv)) {
-        globalThis.__notifyMutation('childList', scanOk.mv[0], [], [n._nid], null, null, scanOk.mv[1], scanOk.mv[2]);
-      }
-      globalThis.__notifyMutation('childList', this._nid, [n._nid], [],
-        null, null, n.previousSibling ? n.previousSibling._nid : null, n.nextSibling ? n.nextSibling._nid : null);
-    }
+    if (scanOk && scanOk.mo) globalThis.__moArm();
     if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
     if (scanOk && scan.c) _registerIframesIn(n, scanOk);
     if (scanOk) _namedDelta(scanOk.nd);
@@ -372,11 +363,11 @@ class CharacterData extends Node {
     return _domParse("text_content", this._nid) ?? "";
   }
   set data(v) {
-    const oldValue = _domParse("text_content", this._nid) ?? "";
-    _dom("set_text_content", this._nid, String(v ?? ""));
-    if (globalThis.__moCount) {
-      globalThis.__notifyMutation('characterData', this._nid, [], [], null, oldValue);
-    }
+    // The op captures the pre-write contents and queues the characterData
+    // record in the same crossing — the unguarded text_content read this
+    // setter used to pay per write is gone.
+    const st = _domParse("set_text_content", this._nid, String(v ?? ""));
+    if (st && st.mo) globalThis.__moArm();
   }
   get length() { return this.data.length; }
   substringData(offset, count) {
@@ -1006,14 +997,16 @@ class Element extends Node {
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     // (#48 + #16) id/name writes re-key BOTH named registries; snapshot the
     // old names before the op drops them.
-    const __moOld = globalThis.__moCount ? this.getAttribute(n) : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
     // id/name writes re-key the named registries inside the op (Phase 1) —
-    // the response carries the touched-name delta.
+    // the response carries the touched-name delta. The op also captures
+    // the pre-write value and queues the attributes record in the same
+    // crossing (`mo` arms the flush).
     const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v));
     if (__ar && typeof __ar === 'object') {
       if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
     }
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     // A stylesheet link's href/rel changing while connected restarts its
@@ -1042,48 +1035,42 @@ class Element extends Node {
         (this.tagName || '').toUpperCase() === 'IFRAME' && this.isConnected) {
       this._loadIframeSrc('about:srcdoc');
     }
-    if (globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     // class/style writes can start or stop a CSS animation on this element,
     // and may start a transition (before/after computed-value diff).
     if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
   setAttributeNS(ns, n, v) {
     n = String(n);
-    const __moOld = globalThis.__moCount ? this.getAttributeNS(ns, n) : undefined;
     const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v) + "\0" + String(ns ?? "")); // exact name, no HTML folding
-    if (__ar && typeof __ar === 'object' && Array.isArray(__ar.ce)) {
-      globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
     }
-    if (globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
   removeAttribute(n) {
     n = _htmlAttrName(this, n);
     // No attribute present → no record (Chrome fires nothing when removing
-    // an absent attribute).
-    const __moHad = globalThis.__moCount ? this.hasAttribute(n) : false;
-    const __moOld = __moHad ? this.getAttribute(n) : undefined;
+    // an absent attribute): the op's presence capture gates emission.
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
     const __ar = _domAttrWrite("remove_attribute", this._nid, n);
     if (__ar && typeof __ar === 'object') {
       if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
     }
-    if (__moHad && globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }
   removeAttributeNS(ns, n) {
     n = String(n);
-    const __moHad = globalThis.__moCount ? this.getAttributeNS(ns, n) !== null : false;
-    const __moOld = __moHad ? this.getAttributeNS(ns, n) : undefined;
     const __ar = _domAttrWrite("remove_attribute", this._nid, n + "\0" + String(ns ?? ""));
-    if (__ar && typeof __ar === 'object' && Array.isArray(__ar.ce)) {
-      globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
     }
-    if (__moHad && globalThis.__moCount) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
   }

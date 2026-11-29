@@ -95,6 +95,16 @@ globalThis.__moFlush = function () {
   }
 };
 globalThis.__moFlushArmed = false;
+// Arming factored out: the mutation ops themselves queue records inside
+// their tree crossings now (the scan/attr/text payloads carry `mo: true`
+// when anyone matched), so domcore arms through this after reading the
+// payload flag — same one-checkpoint semantics as the composite path.
+globalThis.__moArm = function () {
+  if (!globalThis.__moFlushArmed) {
+    globalThis.__moFlushArmed = true;
+    Promise.resolve().then(globalThis.__moFlush);
+  }
+};
 // (#39) Chrome exposes WebKitMutationObserver as an alias of the same
 // constructor (zone.js patches both names; it skips absent classes, but
 // `typeof WebKitMutationObserver` must be 'function'). A data prop holding
@@ -144,10 +154,7 @@ globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNode
     (addedNodes || []).join(','), (removedNodes || []).join(','),
     attributeName || '', oldValue != null, oldValue == null ? '' : String(oldValue),
     prevNid || 0, nextNid || 0);
-  if (matched && !globalThis.__moFlushArmed) {
-    globalThis.__moFlushArmed = true;
-    Promise.resolve().then(globalThis.__moFlush);
-  }
+  if (matched) globalThis.__moArm();
 };
 
 // 刀58: marking migrated from bootstrap's native-mark list.
