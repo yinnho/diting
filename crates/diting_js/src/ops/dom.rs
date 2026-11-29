@@ -32,6 +32,37 @@ pub(super) fn op_is_connected(state: &OpState, nid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// First ancestor element with a given local name in one crossing (Phase 5
+/// 刀2): the form/select owner walks this replaces paid a parentNode edge
+/// read PLUS a localName read per hop in JS — the #225 boot-wedge hot loop.
+/// Same shape as the isConnected migration: the tree walks itself.
+#[diting_op]
+pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local: String) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    let mut cur = dom
+        .get_node(NodeId::new(nid.max(0) as u32))
+        .and_then(|n| n.parent);
+    while let Some(id) = cur {
+        let step = dom.with_node(id, |n| match &n.data {
+            diting_dom::NodeData::Element { name, .. } if name.local.as_ref() == local => {
+                (true, None)
+            }
+            _ => (false, n.parent),
+        });
+        match step {
+            Some((true, _)) => return id.index() as i32,
+            Some((false, parent)) => cur = parent,
+            None => return -1,
+        }
+    }
+    -1
+}
+
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
 /// Returns the root's node id, or -2 when the host already has a shadow root
 /// (JS maps that to the spec's NotSupportedError) and -1 for any other failure

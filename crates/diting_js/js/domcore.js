@@ -1738,8 +1738,8 @@ class Element extends Node {
     // prefers. Stripping the attribute made reset() irreversible — the parsed
     // default was destroyed by the first assignment.
     v = !!v;
-    let p = this.parentNode;
-    while (p && p.localName !== 'select') p = p.parentNode;
+    const sa = _OPS.op_ancestor_local_name(this._nid, 'select');
+    const p = sa >= 0 ? _wrap(sa) : null;
     if (v && p) {
       const siblings = p.querySelectorAll('option');
       for (let i = 0; i < siblings.length; i++) {
@@ -1973,9 +1973,8 @@ class Element extends Node {
   get method() { return this.getAttribute("method") || "get"; }
   set method(v) { this.setAttribute("method", v); }
   get form() {
-    let p = this.parentNode;
-    while (p && p.localName !== 'form') p = p.parentNode;
-    return p;
+    const a = _OPS.op_ancestor_local_name(this._nid, 'form');
+    return a >= 0 ? _wrap(a) : null;
   }
   get options() {
     if (this.localName !== 'select') return [];
