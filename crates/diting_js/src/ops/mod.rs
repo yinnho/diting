@@ -180,6 +180,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
 mod console;
 mod dom;
 mod dom_cmds;
+mod dom_cmds_scan;
 mod dom_scan;
 mod dom_style;
 mod fetch_ops;

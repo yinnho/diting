@@ -24,7 +24,6 @@ pub(crate) fn scan_insertion(
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
-    mv: Option<serde_json::Value>,
 ) -> String {
     let conn = dom
         .shadow_including_root(parent)
@@ -33,7 +32,7 @@ pub(crate) fn scan_insertion(
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    scan_families(dom, root, conn, moved_conn, nd, ce_states, mv)
+    scan_families(dom, root, conn, moved_conn, nd, ce_states)
 }
 
 /// Shadow-including document connectivity of a node — the pre-mutation
@@ -147,64 +146,33 @@ pub(crate) fn scan_families(
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
-    mv: Option<serde_json::Value>,
 ) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
     let mut iframes: Vec<i32> = Vec::new();
-    let mut named: Vec<serde_json::Value> = Vec::new();
-    let mut elements: Vec<i32> = Vec::new();
     let mut walk = vec![root];
     walk.extend(dom.descendants(root));
     for nid in walk {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
-        let NodeData::Element { name, attrs, .. } = &node.data else {
+        let NodeData::Element { name, .. } = &node.data else {
             continue;
         };
-        elements.push(nid.index() as i32);
-        let tag = name.local.as_str();
-        match tag {
+        // The named-bearer quadruples and the preorder element list this
+        // walk used to serialize are dead payload: the named registry
+        // lives in Rust (Phase 1) and every insertion-side consumer of
+        // `e` retired with the reaction/mutation migrations — the removal
+        // scan carries its own list for the cancellation passes. Their
+        // per-node attr loop and json allocation were the scan's largest
+        // marshaling cost, paid per insertion for nobody.
+        match name.local.as_str() {
             "script" => scripts.push(nid.index() as i32),
             "link" => links.push(nid.index() as i32),
             "style" => styles.push(nid.index() as i32),
             "iframe" => iframes.push(nid.index() as i32),
             _ => {}
-        }
-        let mut id_val = "";
-        let mut name_val = "";
-        let mut has_id = false;
-        let mut has_name = false;
-        for a in attrs.iter() {
-            match a.name.local.as_str() {
-                "id" if !a.value.is_empty() => {
-                    has_id = true;
-                    id_val = a.value.as_str();
-                }
-                "name" if !a.value.is_empty() => {
-                    has_name = true;
-                    name_val = a.value.as_str();
-                }
-                _ => {}
-            }
-        }
-        let bearer = has_id
-            || (has_name
-                && matches!(
-                    tag,
-                    "form" | "iframe" | "embed" | "object" | "img" | "applet"
-                ));
-        if bearer {
-            // Same quadruple shape the removal scan emits — one bearer
-            // representation across every scan consumer.
-            named.push(serde_json::json!([
-                nid.index() as i32,
-                tag,
-                id_val,
-                name_val
-            ]));
         }
     }
     let ce_candidates = shadow_including_elements(dom, root);
@@ -220,18 +188,9 @@ pub(crate) fn scan_families(
         "l": links,
         "y": styles,
         "f": iframes,
-        "n": named,
-        "e": elements,
         "ce": ce,
         "dce": dce,
         "mc": moved_conn,
-        // Move removal context captured pre-mutation: [old parent, prev
-        // sibling, next sibling] of the moved node (siblings null at the
-        // ends). MutationObserver childList records for a move are a
-        // removal record at the old parent followed by the insertion
-        // record — the JS drain fires them in that order. null when the
-        // inserted node was parentless (a fresh insert, not a move).
-        "mv": mv,
         "nd": nd.touched,
     }))
     .unwrap_or("{}".into())
@@ -249,55 +208,24 @@ pub(crate) fn scan_removal(
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> String {
     let mut elements: Vec<i32> = Vec::new();
-    let mut named: Vec<serde_json::Value> = Vec::new();
     let mut walk = vec![root];
     walk.extend(dom.descendants(root));
     for nid in walk {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
-        let NodeData::Element { name, attrs, .. } = &node.data else {
+        let NodeData::Element { .. } = &node.data else {
             continue;
         };
+        // `e` is live (the cancellation passes iterate it); the named
+        // quadruples that used to ride alongside were dead — the registry
+        // untrack is Rust-internal since Phase 1.
         elements.push(nid.index() as i32);
-        let tag = name.local.as_str();
-        let mut id_val = "";
-        let mut name_val = "";
-        let mut has_id = false;
-        let mut has_name = false;
-        for a in attrs.iter() {
-            match a.name.local.as_str() {
-                "id" if !a.value.is_empty() => {
-                    has_id = true;
-                    id_val = a.value.as_str();
-                }
-                "name" if !a.value.is_empty() => {
-                    has_name = true;
-                    name_val = a.value.as_str();
-                }
-                _ => {}
-            }
-        }
-        let bearer = has_id
-            || (has_name
-                && matches!(
-                    tag,
-                    "form" | "iframe" | "embed" | "object" | "img" | "applet"
-                ));
-        if bearer {
-            named.push(serde_json::json!([
-                nid.index() as i32,
-                tag,
-                id_val,
-                name_val
-            ]));
-        }
     }
     let ce_candidates = shadow_including_elements(dom, root);
     serde_json::to_string(&serde_json::json!({
         "e": elements,
         "ce": removal_ce_reactions(dom, &ce_candidates, ce_states),
-        "n": named,
         "nd": nd.touched,
     }))
     .unwrap_or("{}".into())
