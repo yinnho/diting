@@ -106,7 +106,11 @@ class Node {
     // to the plain append path, which the tree side rejects.
     if (c.nodeType === 11 && c.nodeName === '#document-fragment' && !(c instanceof globalThis.ShadowRoot)) {
       const kids = Array.from(c.childNodes);
-      for (const k of kids) this.appendChild(k);
+      // Spec insertion steps splice the fragment's children as one unit:
+      // Chrome emits a SINGLE childList record carrying them all, so the
+      // per-kid appends run batched (records suppressed) and only the
+      // combined record below fires.
+      for (const k of kids) this.appendChild(k, true);
       if (kids.length && globalThis.__mutationObservers?.length) {
         const k0 = kids[0], k1 = kids[kids.length - 1];
         globalThis.__notifyMutation('childList', this._nid, kids.map(k => k._nid), [],
@@ -137,6 +141,12 @@ class Node {
     const scan = _domParse("append_child_scan", this._nid, c._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     if (!_batchInsert && globalThis.__mutationObservers?.length) {
+      // A move is a remove+insert pair: the removal record at the old
+      // parent comes first. The Rust scan captured the pre-mutation
+      // removal context (the remove half is invisible post-op).
+      if (scanOk && Array.isArray(scanOk.mv)) {
+        globalThis.__notifyMutation('childList', scanOk.mv[0], [], [c._nid], null, null, scanOk.mv[1], scanOk.mv[2]);
+      }
       globalThis.__notifyMutation('childList', this._nid, [c._nid], [],
         null, null, c.previousSibling ? c.previousSibling._nid : null, c.nextSibling ? c.nextSibling._nid : null);
     }
@@ -211,7 +221,13 @@ class Node {
     if (!ref) { this.appendChild(n, _batchInsert); return n; }
     if (n.nodeType === 11 && n.nodeName === '#document-fragment' && !(n instanceof globalThis.ShadowRoot)) {
       const kids = Array.from(n.childNodes);
-      for (const k of kids) this.insertBefore(k, ref);
+      // Same single-record unit as the append path (shared spec insert steps).
+      for (const k of kids) this.insertBefore(k, ref, true);
+      if (kids.length && globalThis.__mutationObservers?.length) {
+        const k0 = kids[0], k1 = kids[kids.length - 1];
+        globalThis.__notifyMutation('childList', this._nid, kids.map(k => k._nid), [],
+          null, null, k0.previousSibling ? k0.previousSibling._nid : null, k1.nextSibling ? k1.nextSibling._nid : null);
+      }
       return n;
     }
     // Same document-child constraint as appendChild (one element child).
@@ -225,8 +241,12 @@ class Node {
     const scan = _domParse("insert_before_scan", n._nid, ref._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     // Same reporting as appendChild: where a node is inserted does not decide
-    // whether an observer sees it.
+    // whether an observer sees it. Move removal first — same scan-carried
+    // pre-mutation context as the append path.
     if (!_batchInsert && globalThis.__mutationObservers?.length) {
+      if (scanOk && Array.isArray(scanOk.mv)) {
+        globalThis.__notifyMutation('childList', scanOk.mv[0], [], [n._nid], null, null, scanOk.mv[1], scanOk.mv[2]);
+      }
       globalThis.__notifyMutation('childList', this._nid, [n._nid], [],
         null, null, n.previousSibling ? n.previousSibling._nid : null, n.nextSibling ? n.nextSibling._nid : null);
     }

@@ -43,6 +43,25 @@ fn ce_attr_reaction(
     hit.then(|| serde_json::json!([nid.index() as i32, local, old, new, ns]))
 }
 
+/// Pre-mutation capture of a moved node's removal context for the
+/// mutation-observer childList records: [old parent, prev sibling, next
+/// sibling], siblings null at the ends. A move is a spec remove+insert
+/// pair and Chrome emits the removal record at the old parent before the
+/// insertion record — but the remove half happens inside the mutation op,
+/// invisible to JS, so the data must be captured before it. None when the
+/// node is parentless (a fresh insert, not a move).
+fn move_removal_context(dom: &DomTree, nid: NodeId) -> Option<serde_json::Value> {
+    dom.get_node(nid).and_then(|n| {
+        n.parent.map(|old_parent| {
+            serde_json::json!([
+                old_parent.index() as i32,
+                n.prev_sibling.map(|s| s.index() as i32),
+                n.next_sibling.map(|s| s.index() as i32),
+            ])
+        })
+    })
+}
+
 /// `op_dom` family: document-level reads: ids, title/url/referrer, base url, doctype.
 pub(crate) fn dom_cmd_document(
     gs: &JsState,
@@ -665,6 +684,7 @@ pub(crate) fn dom_cmd_mutate(
                 _ => return Ok("false".into()),
             };
             let moved_conn = shadow_conn(dom, child);
+            let mv = move_removal_context(dom, child);
             // Named registry (Phase 1): strip the moving subtree's membership
             // pre-mutation, re-evaluate post-mutation — moves, reparenting
             // into shadow trees and plain inserts all fall out of the pair.
@@ -675,7 +695,15 @@ pub(crate) fn dom_cmd_mutate(
             };
             dom.append_child(parent, child);
             nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
-            scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow())
+            scan_insertion(
+                dom,
+                parent,
+                child,
+                moved_conn,
+                &nd,
+                &gs.ce_state.borrow(),
+                mv,
+            )
         }
         "insert_before_scan" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
@@ -683,6 +711,7 @@ pub(crate) fn dom_cmd_mutate(
                 _ => return Ok("false".into()),
             };
             let moved_conn = shadow_conn(dom, new_node);
+            let mv = move_removal_context(dom, new_node);
             let mut nd = {
                 let mut reg = gs.named_reg.borrow_mut();
                 reg.ensure_primed(dom);
@@ -701,6 +730,7 @@ pub(crate) fn dom_cmd_mutate(
                 moved_conn,
                 &nd,
                 &gs.ce_state.borrow(),
+                mv,
             )
         }
         "remove_child" => {
@@ -759,6 +789,7 @@ pub(crate) fn dom_cmd_mutate(
                 false,
                 &super::named_reg::NamedDelta::default(),
                 &gs.ce_state.borrow(),
+                None,
             )
         }
         "insert_before" => {

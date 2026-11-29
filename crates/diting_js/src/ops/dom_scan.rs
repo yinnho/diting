@@ -24,6 +24,7 @@ pub(crate) fn scan_insertion(
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
+    mv: Option<serde_json::Value>,
 ) -> String {
     let conn = dom
         .shadow_including_root(parent)
@@ -32,7 +33,7 @@ pub(crate) fn scan_insertion(
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    scan_families(dom, root, conn, moved_conn, nd, ce_states)
+    scan_families(dom, root, conn, moved_conn, nd, ce_states, mv)
 }
 
 /// Shadow-including document connectivity of a node — the pre-mutation
@@ -146,6 +147,7 @@ pub(crate) fn scan_families(
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
+    mv: Option<serde_json::Value>,
 ) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
@@ -223,6 +225,13 @@ pub(crate) fn scan_families(
         "ce": ce,
         "dce": dce,
         "mc": moved_conn,
+        // Move removal context captured pre-mutation: [old parent, prev
+        // sibling, next sibling] of the moved node (siblings null at the
+        // ends). MutationObserver childList records for a move are a
+        // removal record at the old parent followed by the insertion
+        // record — the JS drain fires them in that order. null when the
+        // inserted node was parentless (a fresh insert, not a move).
+        "mv": mv,
         "nd": nd.touched,
     }))
     .unwrap_or("{}".into())

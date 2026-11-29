@@ -44,10 +44,7 @@ for k, t, e in gaps:
 # multi-name-img / shadow-excluded(2026-11-29)。
 # ce.disconnect-order-subtree 清零(2026-11-29):__customConnected 状态位
 # 曾与 connectedCallback 的存在性耦合——只定义 disconnect 半边的类永不置位。
-KNOWN = {
-    "mo.fragment-insert-records",    # fragment 插入应按调用合并单条,引擎逐节点+幻影条
-    "mo.move-records",               # move 应 removal+addition 两条,引擎缺 removal
-}
+KNOWN = set()
 current = {k for k, _, _ in gaps}
 fixed = KNOWN - current
 new = current - KNOWN
