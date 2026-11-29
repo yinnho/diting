@@ -1149,7 +1149,7 @@ class Element extends Node {
     // Native single-element match. The Rust side binds `:scope` to the element
     // being tested (Element.matches semantics) and handles detached subjects,
     // so no :scope special case and no parent-scoped rescan are needed here.
-    return _dom("matches_selector", this._nid, s) === "1";
+    return !!_OPS.op_matches_selector(this._nid, s);
   }
   closest(s) {
     // :popover-open/:modal are JS-owned element states the native selector

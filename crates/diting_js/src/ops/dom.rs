@@ -103,6 +103,21 @@ fn query_root(dom: &DomTree, nid: i32) -> NodeId {
     }
 }
 
+/// Element.matches() in one crossing: same family as closest/querySelector.
+/// The tree binds `:scope` to the tested element itself; parse errors keep
+/// the legacy string op's verdict (no match).
+#[diting_op]
+pub(super) fn op_matches_selector(state: &OpState, nid: i32, #[string] selector: String) -> bool {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return false,
+    };
+    dom.matches_selector(NodeId::new(nid.max(0) as u32), &selector)
+        .unwrap_or(false)
+}
+
 #[diting_op]
 pub(super) fn op_query_selector(state: &OpState, nid: i32, #[string] selector: String) -> i32 {
     let gs = state.borrow::<SharedState>().clone();
