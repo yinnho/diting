@@ -262,5 +262,44 @@
     return window.__ord.join(',');
   })();
 
+  // Importmap already-started slot suspense, decisive form: registration
+  // snapshots the text at insertion, so insert with key zz1, rewrite the
+  // text to key zz2, then MOVE the element. If the move re-prepares the
+  // importmap, zz2 registers and resolves; if the already-started slot was
+  // consumed at first insertion, zz2 never registers. zz1 resolves either
+  // way — the pair [zz1, zz2] is [1,1] for re-registration, [1,0] for
+  // slot-consumed.
+  out['importmap-move-reregister'] = await (async () => {
+    const s = document.createElement('script');
+    s.type = 'importmap';
+    s.textContent = JSON.stringify({ imports: { zz1: 'data:text/javascript,export default 1' } });
+    document.body.appendChild(s);
+    await ticks(4);
+    s.textContent = JSON.stringify({ imports: { zz2: 'data:text/javascript,export default 1' } });
+    const d = document.createElement('div');
+    document.body.appendChild(d);
+    d.appendChild(s);
+    await ticks(6);
+    const probe = async (key) => { try { await import(key); return 1; } catch (e) { return 0; } };
+    return [await probe('zz1'), await probe('zz2')];
+  })();
+
+  // Edge of the same question: an EMPTY importmap inserted, then filled and
+  // moved — does the empty first preparation consume the slot? Resolves zz3
+  // means empty consumed nothing (the move re-prepares), fails means the
+  // empty insertion already claimed it.
+  out['importmap-empty-then-fill-move'] = await (async () => {
+    const s = document.createElement('script');
+    s.type = 'importmap';
+    document.body.appendChild(s);
+    await ticks(3);
+    s.textContent = JSON.stringify({ imports: { zz3: 'data:text/javascript,export default 1' } });
+    const d = document.createElement('div');
+    document.body.appendChild(d);
+    d.appendChild(s);
+    await ticks(6);
+    try { await import('zz3'); return 1; } catch (e) { return 0; }
+  })();
+
   return JSON.stringify(out);
 })()

@@ -15,6 +15,11 @@
   0,
   1
  ],
+ "importmap-empty-then-fill-move": 1,
+ "importmap-move-reregister": [
+  1,
+  0
+ ],
  "inline-order-sync": "a,b|len2",
  "innerhtml-noexec": 0,
  "inorder-control-data-first": "data,http",

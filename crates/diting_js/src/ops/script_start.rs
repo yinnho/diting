@@ -147,26 +147,37 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     } else {
         dom.text_content(node_id)
     };
-    if script_type == "importmap" {
-        return serde_json::json!({
-            "kind": "importmap",
-            "src": src_attr,
-            "code": code,
-        })
-        .to_string();
-    }
-    let executable = script_type.is_empty()
+    let is_importmap = script_type == "importmap";
+    let executable = is_importmap
+        || script_type.is_empty()
         || script_type == "module"
         || script_type == "text/javascript"
         || script_type == "application/javascript";
     if !executable {
         return r#"{"kind":"inert"}"#.into();
     }
+    // The empty exemption applies to importmaps exactly as to classic
+    // scripts — Chrome truth (scriptlife importmap-empty-then-fill-move):
+    // an empty insertion claims nothing, so filling the text and moving
+    // the element still registers.
     if src_attr.is_none() && code.is_empty() {
         return r#"{"kind":"empty"}"#.into();
     }
     if !state.already_started_scripts.borrow_mut().insert(node_id) {
         return r#"{"kind":"claimed"}"#.into();
+    }
+    // … and the non-empty insertion DOES claim — Chrome truth
+    // (importmap-move-reregister = [1,0]): a moved importmap never
+    // re-registers. The claim must therefore precede the verdict, not
+    // trail it as the pre-migration JS had it (dead-code evidence: the
+    // importmap branch returned ahead of try_start).
+    if is_importmap {
+        return serde_json::json!({
+            "kind": "importmap",
+            "src": src_attr,
+            "code": code,
+        })
+        .to_string();
     }
     let flavor = if script_type == "module" {
         "module"

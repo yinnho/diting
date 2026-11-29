@@ -396,6 +396,45 @@ async fn test_dynamic_data_url_script_executes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_importmap_move_does_not_reregister() {
+    // Chrome truth (scriptlife importmap-move-reregister = [1,0]): an
+    // importmap's insertion consumes the already-started slot exactly like
+    // a classic script — moving the element never re-registers. The probe
+    // shape mirrors the contract scenario: register zz1, rewrite the text
+    // to zz2, move; zz1 resolves either way, zz2 must not. The empty
+    // exemption (importmap-empty-then-fill-move = 1) rides the same claim
+    // ordering: empty first insertion claims nothing, so the fill+move
+    // registration of zz3 must succeed.
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"async () => {
+            const s = document.createElement('script');
+            s.type = 'importmap';
+            s.textContent = JSON.stringify({ imports: { zz1: 'data:text/javascript,export default 1' } });
+            document.body.appendChild(s);
+            await new Promise(r => setTimeout(r, 10));
+            s.textContent = JSON.stringify({ imports: { zz2: 'data:text/javascript,export default 1' } });
+            const d = document.createElement('div');
+            document.body.appendChild(d);
+            d.appendChild(s);
+            await new Promise(r => setTimeout(r, 10));
+            const e = document.createElement('script');
+            e.type = 'importmap';
+            document.body.appendChild(e);
+            await new Promise(r => setTimeout(r, 10));
+            e.textContent = JSON.stringify({ imports: { zz3: 'data:text/javascript,export default 1' } });
+            d.appendChild(e);
+            await new Promise(r => setTimeout(r, 10));
+            const probe = async (key) => { try { await import(key); return 1; } catch (_) { return 0; } };
+            return [await probe('zz1'), await probe('zz2'), await probe('zz3')];
+        }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(result.value.unwrap(), serde_json::json!([1, 0, 1]));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_inorder_async_false_queue_orders_execution() {
     // The async=false lazy-loader idiom: dynamic scripts whose async IDL was
     // set false must execute in insertion order even when a later script's
