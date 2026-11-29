@@ -2,7 +2,7 @@
 //! layer: L2
 //! exposes: -
 //! requires-load: legacy:Node
-//! requires-call: legacy:DOMTokenList, legacy:document, legacy:URL, legacy:DOMException, legacy:__diting_mkCollection, legacy:TextTrack, legacy:Element
+//! requires-call: legacy:DOMTokenList, legacy:document, legacy:URL, legacy:DOMException, legacy:__diting_mkCollection, legacy:TextTrack, legacy:Element, legacy:_OPS
 
 // Behavior legs for the HTML element families (M4 knives 6-7). Member SHAPE
 // and every uniformly reflected member are generated into

@@ -2,7 +2,7 @@
 //! layer: L2
 //! exposes: NamedNodeMap
 //! requires-load: -
-//! requires-call: legacy:Element, legacy:Attr, legacy:DOMException, legacy:__diting_mkAttr, legacy:__diting_liftSlot
+//! requires-call: legacy:Element, legacy:Attr, legacy:DOMException, legacy:__diting_mkAttr, legacy:__diting_liftSlot, legacy:_domParse
 
 // NamedNodeMap + live Attr nodes (M4 knife 44). `element.attributes` built a fresh plain ARRAY of plain objects on every access
 // (no NamedNodeMap, no identity, `el.attributes !== el.attributes`, `getNamedItem` closures as own array props), and
