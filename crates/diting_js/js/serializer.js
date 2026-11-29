@@ -157,7 +157,7 @@ function _xmlBuildTree(src) {
 
     const mkEl = (qname, scope) => {
       const ns = nsFor(qname, scope);
-      const el = _wrapEl(+_dom("create_element", qname, ns));
+      const el = _wrapEl(_OPS.op_create_element(qname, ns));
       if (!el) return null;
       el._ns = ns;
       const c = qname.indexOf(":");
@@ -190,7 +190,7 @@ function _xmlBuildTree(src) {
         const parent = stack.length ? stack[stack.length - 1] : null;
         if (!parent) return null;
         const data = s.slice(i + 9, e);
-        const nid = +_dom("create_text_node", data);
+        const nid = _OPS.op_create_text_node(data);
         const cdata = new CDATASection(nid);
         _cache.set(nid, cdata); // keep the class across re-wraps (nodeType 4)
         parent.appendChild(cdata);
@@ -206,7 +206,7 @@ function _xmlBuildTree(src) {
         const piData = sp === -1 ? "" : body.slice(sp + 1);
         const parent = stack.length ? stack[stack.length - 1] : null;
         if (parent && target) {
-          const pid = +_dom("create_text_node", piData);
+          const pid = _OPS.op_create_text_node(piData);
           const pin = new ProcessingInstruction(pid, target);
           _cache.set(pid, pin);
           parent.appendChild(pin);

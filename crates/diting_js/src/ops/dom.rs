@@ -364,6 +364,71 @@ pub(super) fn op_get_attribute(
     ))
 }
 
+/// Element creation in one typed crossing: createElement is the framework
+/// boot path's hottest mint (React/vdom render loops) and the string op
+/// paid the round-trip serialization per node. Namespace mapping is exactly
+/// the legacy command's: the XHTML namespace passes verbatim, anything else
+/// (including the empty string for the null namespace) is taken as given.
+#[diting_op]
+pub(super) fn op_create_element(
+    state: &OpState,
+    #[string] name: String,
+    #[string] ns: String,
+) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    let ns = if ns == "http://www.w3.org/1999/xhtml" {
+        diting_html5ever::ns!(html)
+    } else {
+        diting_html5ever::Namespace::from(ns.as_str())
+    };
+    dom.new_node(NodeData::Element {
+        name: diting_html5ever::QualName::new(
+            None,
+            ns,
+            diting_html5ever::LocalName::from(name.as_str()),
+        ),
+        attrs: vec![],
+        template_contents: None,
+        mathml_annotation_xml_integration_point: false,
+        live_value: None,
+        live_checked: None,
+        live_indeterminate: false,
+    })
+    .index() as i32
+}
+
+/// Text-node mint in one typed crossing: framework render loops create far
+/// more text nodes than elements, and each one paid the string round trip.
+/// The legacy command is a plain NodeData::Text mint with no fixups, so the
+/// typed op is the same construction verbatim.
+#[diting_op]
+pub(super) fn op_create_text_node(state: &OpState, #[string] data: String) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.new_node(NodeData::Text { contents: data }).index() as i32
+}
+
+/// Comment mint in one typed crossing — same shape as the text op.
+#[diting_op]
+pub(super) fn op_create_comment_node(state: &OpState, #[string] data: String) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.new_node(NodeData::Comment { contents: data }).index() as i32
+}
+
 /// getElementById in one typed crossing: the tree already resolves through
 /// the id index in O(1); the string op only serialized the round trip.
 #[diting_op]

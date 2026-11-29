@@ -58,7 +58,7 @@ class Node {
     for (const c of oldChildren) _dom("remove_child", c);
     let added = [];
     if (v != null && v !== "") {
-      const tn = +_dom("create_text_node", String(v));
+      const tn = _OPS.op_create_text_node(String(v));
       _dom("append_child", this._nid, tn);
       added = [tn];
     }
@@ -403,7 +403,7 @@ class Text extends CharacterData {
     const d = this.data;
     const tail = d.substring(offset);
     this.data = d.substring(0, offset);
-    const newNid = +_dom("create_text_node", tail);
+    const newNid = _OPS.op_create_text_node(tail);
     const parent = this.parentNode;
     if (parent) {
       const ref = this.nextSibling;
@@ -547,7 +547,7 @@ class CDATASection extends Text {
   get nodeType() { return 4; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new CDATASection(+_dom("create_text_node", this.data)); }
+  cloneNode() { return new CDATASection(_OPS.op_create_text_node(this.data)); }
 }
 
 // ProcessingInstruction: nodeType 7, nodeName === target. Extends CharacterData
@@ -560,7 +560,7 @@ class ProcessingInstruction extends CharacterData {
   get nodeType() { return 7; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new ProcessingInstruction(+_dom("create_text_node", this.data), this._target); }
+  cloneNode() { return new ProcessingInstruction(_OPS.op_create_text_node(this.data), this._target); }
 }
 
 // Document character encoding (WHATWG canonical name, e.g. "UTF-8", "EUC-JP").
@@ -3338,7 +3338,7 @@ class Document extends Node {
     // second arg to the null namespace (correct for XML elements with no
     // xmlns), so the HTML path must say XHTML here.
     const lower = t.toLowerCase();
-    const el = _wrapEl(+_dom("create_element", lower, "http://www.w3.org/1999/xhtml")); if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
+    const el = _wrapEl(_OPS.op_create_element(lower, "http://www.w3.org/1999/xhtml")); if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
     if (el && lower === 'template') {
       el._templateContent = this.createDocumentFragment();
     }
@@ -3350,16 +3350,16 @@ class Document extends Node {
     // namespaceURI all read true — the old path ran it through createElement,
     // which lowercased the tag and hardcoded XHTML (#28).
     const name = String(t);
-    const el = _wrapEl(+_dom("create_element", name, String(ns ?? "")));
+    const el = _wrapEl(_OPS.op_create_element(name, String(ns ?? "")));
     if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
     if (el && name.toLowerCase() === 'template') {
       el._templateContent = this.createDocumentFragment();
     }
     return el;
   }
-  createTextNode(t) { return _wrap(+_dom("create_text_node", String(t))); }
+  createTextNode(t) { return _wrap(_OPS.op_create_text_node(String(t))); }
   createComment(t) {
-    const nid = +_dom("create_comment_node", String(t ?? ""));
+    const nid = _OPS.op_create_comment_node(String(t ?? ""));
     const n = new Comment(nid);
     _cache.set(nid, n);
     return n;
@@ -3374,7 +3374,7 @@ class Document extends Node {
     if (str.indexOf("]]>") !== -1) {
       throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
     }
-    const nid = +_dom("create_text_node", str);
+    const nid = _OPS.op_create_text_node(str);
     const n = new CDATASection(nid);
     _cache.set(nid, n);
     return n;
@@ -3390,7 +3390,7 @@ class Document extends Node {
     if (str.indexOf("?>") !== -1) {
       throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
     }
-    const nid = +_dom("create_text_node", str);
+    const nid = _OPS.op_create_text_node(str);
     const n = new ProcessingInstruction(nid, tgt);
     _cache.set(nid, n);
     return n;
@@ -3504,7 +3504,7 @@ class Document extends Node {
           throw new DOMException("The qualified name '" + name + "' contains an invalid character", "InvalidCharacterError");
         }
         const dt = new DocumentType(
-          +_dom("create_comment_node", ""),
+          _OPS.op_create_comment_node(""),
           name,
           publicId === undefined ? "" : String(publicId),
           systemId === undefined ? "" : String(systemId)

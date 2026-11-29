@@ -41,7 +41,7 @@ globalThis.HTMLElement = {
         ? globalThis.customElements._byCtor.get(nt)
         : null;
       if (name) {
-        const fresh = _wrapEl(+_dom("create_element", String(name).toLowerCase(), "http://www.w3.org/1999/xhtml"));
+        const fresh = _wrapEl(_OPS.op_create_element(String(name).toLowerCase(), "http://www.w3.org/1999/xhtml"));
         if (fresh) {
           Object.setPrototypeOf(fresh, nt.prototype);
           _ceSetUpgraded(fresh, globalThis.customElements);
