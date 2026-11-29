@@ -42,8 +42,9 @@ for k, t, e in gaps:
 # 已知gap账本(2026-11-29 首捕)——修复一个删一行,新增gap失败退出
 # named 三项已于 Phase 1(registry 迁 Rust)清零:multi-id-same /
 # multi-name-img / shadow-excluded(2026-11-29)。
+# ce.disconnect-order-subtree 清零(2026-11-29):__customConnected 状态位
+# 曾与 connectedCallback 的存在性耦合——只定义 disconnect 半边的类永不置位。
 KNOWN = {
-    "ce.disconnect-order-subtree",   # innerHTML 创建的 CE disconnect 不fire(scan-driven upgrade flag交互)
     "mo.fragment-insert-records",    # fragment 插入应按调用合并单条,引擎逐节点+幻影条
     "mo.move-records",               # move 应 removal+addition 两条,引擎缺 removal
 }

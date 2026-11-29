@@ -53,9 +53,13 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
       if (!cls) continue;
       if (!el.__customUpgraded) {
         customElements._upgradeElement(el, cls);
-      } else if (!el.__customConnected && typeof el.connectedCallback === 'function' && el.isConnected) {
+      } else if (!el.__customConnected && el.isConnected) {
+        // Connected STATE is tracked whether or not the class defines
+        // connectedCallback — the disconnect half keys off this flag.
         el.__customConnected = true;
-        try { el.connectedCallback(); } catch (e) {}
+        if (typeof el.connectedCallback === 'function') {
+          try { el.connectedCallback(); } catch (e) {}
+        }
       }
     }
     return;
@@ -82,9 +86,11 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
     if (!el.__customUpgraded) {
       // In-document: _upgradeElement fires connectedCallback itself.
       customElements._upgradeElement(el, cls);
-    } else if (!el.__customConnected && typeof el.connectedCallback === 'function' && el.isConnected) {
+    } else if (!el.__customConnected && el.isConnected) {
       el.__customConnected = true;
-      try { el.connectedCallback(); } catch (e) {}
+      if (typeof el.connectedCallback === 'function') {
+        try { el.connectedCallback(); } catch (e) {}
+      }
     }
   }
 }
@@ -209,11 +215,14 @@ class CustomElementRegistry {
       // per observed attribute already present, before connectedCallback
       // (Chrome probe: ctor, acc name, acc url, conn) — the ce_attr module.
       globalThis.__diting_ceUpgradeReactions?.(el, cls);
-      if (typeof el.connectedCallback === 'function' && globalThis.document?.contains?.(el)) {
-        // Mark the connection so the insertion/removal walks can cycle it
-        // (Chrome fires connectedCallback again on every re-insertion).
+      if (globalThis.document?.contains?.(el)) {
+        // Mark the connection so the insertion/removal walks can cycle it —
+        // the state bit is independent of the callback existing (Chrome
+        // fires disconnectedCallback for connect-callback-less classes too).
         el.__customConnected = true;
-        try { el.connectedCallback(); } catch (e) {}
+        if (typeof el.connectedCallback === 'function') {
+          try { el.connectedCallback(); } catch (e) {}
+        }
       }
     } catch (e) {}
   }
