@@ -1,0 +1,6 @@
+{
+ "ce.adopt-document": "|ctor,conn",
+ "ce.attrchanged-not-observed": "ac:data-y",
+ "ce.clone-upgrade-state": "ctor|ctor,conn",
+ "ce.shadow-connect": "conn|conn,dis"
+}
