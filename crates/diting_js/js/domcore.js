@@ -28,6 +28,13 @@ class Node {
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { const m = globalThis.__diting_ownerDocs; return (m && m.get(this)) || globalThis.document; }
+  // One typed crossing (Phase 5 刀1): the chain walk this replaced paid a
+  // parentNode edge read per hop and replicated shadow-including semantics
+  // in JS — the tree answers the same verdict in a single ancestor walk,
+  // with nothing cached on either side. Lives on Node.prototype proper:
+  // an Element-class home gets sinked (Chrome owns it on Node), and the
+  // conditional fallback below never fires.
+  get isConnected() { return _OPS.op_is_connected(this._nid); }
   // https://dom.spec.whatwg.org/#dom-node-baseuri
   get baseURI() {
     try {
@@ -2986,17 +2993,6 @@ class Element extends Node {
     };
   }
   getAnimations() { return []; }
-  get isConnected() {
-    var node = this;
-    while (node) {
-      if (node.nodeType === 9) return true;
-      // A ShadowRoot's own parentNode is null; connectivity crosses to the
-      // host (shadow-including connectivity).
-      if (node.nodeType === 11 && node.host) { node = node.host; continue; }
-      node = node.parentNode;
-    }
-    return false;
-  }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
   // The ParentNode multi-arg mutators emit ONE childList record per call in
   // Chrome (append(i, b) → single record, addedNodes [i, b], siblings around
@@ -3876,23 +3872,6 @@ if (!CharacterData.prototype.before) CharacterData.prototype.before = Element.pr
 if (!CharacterData.prototype.after) CharacterData.prototype.after = Element.prototype.after;
 if (!CharacterData.prototype.replaceWith) CharacterData.prototype.replaceWith = Element.prototype.replaceWith;
 if (!CharacterData.prototype.remove) CharacterData.prototype.remove = Element.prototype.remove;
-
-if (!('isConnected' in Node.prototype)) {
-  // 刀56: configurable like every Chrome Node member (it was installed
-  // non-configurable, which blocked the nodelevel dispatcher redefinition).
-  Object.defineProperty(Node.prototype, 'isConnected', {
-    get() {
-      let node = this;
-      while (node) {
-        if (node.nodeType === 9) return true; // Document node
-        if (node.nodeType === 11 && node.host) { node = node.host; continue; } // ShadowRoot -> host
-        node = node.parentNode;
-      }
-      return false;
-    },
-    enumerable: false, configurable: true,
-  });
-}
 
 // `labels` / `control` (obscura#835 lineage): label↔control association is a
 // two-way street, and Playwright's getByLabel() reads both directions off the

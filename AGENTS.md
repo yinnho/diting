@@ -36,3 +36,14 @@ cargo test --workspace --features screenshot   # if the rusty_v8 fetch stalls, p
   face, all targets): a new warning fails CI, fix it or scope an `#[allow]`
   with a reason at the site. Vendored crates carry `#![allow(clippy::all)]`
   at their root instead — upstream byte-shape wins (#64).
+
+## Engine binary build target
+
+The runnable engine binary is crate `diting-browser` (`cargo build -p diting-browser`
+or plain `cargo build`), NOT `-p diting` — `crates/diting` is the facade library
+and builds fine while never updating `target/debug/diting` / `target/release/diting`.
+A stale binary answers probes with correct-looking behaviour (migrations are
+behaviour-preserving), so freshness must be proven by capability, not behaviour:
+check a recently added op exists (`typeof _OPS.op_<name>`) before trusting any
+engine measurement. The bind address is the `DITING_BIND` env var; there is no
+`--port` flag.

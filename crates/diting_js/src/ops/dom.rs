@@ -1,6 +1,6 @@
 // DOM 命令 dispatch 脊柱：op_dom 分诊 + 写路径布局失效 + attachShadow — split out of the god file (ratchet, #75).
 
-use diting_dom::{AttachShadowError, NodeId, ShadowRootMode};
+use diting_dom::{AttachShadowError, NodeData, NodeId, ShadowRootMode};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
@@ -12,6 +12,25 @@ use super::dom_cmds::{
 use super::dom_style::{attr_write_is_layout_inert, style_write_is_paint_only};
 use super::dom_style::{dom_cmd_geometry, dom_cmd_scroll_style, dom_cmd_sheets};
 use super::SharedState;
+
+/// Shadow-including connectivity in one crossing (Phase 5 刀1): the JS
+/// getter used to chain-walk parentNode hop by hop — each hop a memoized
+/// edge read, making this the edge memo's hottest consumer — replicating
+/// tree semantics in JS. The tree already knows the answer; one typed op
+/// replaces the whole chain and nothing is cached anywhere.
+#[diting_op]
+pub(super) fn op_is_connected(state: &OpState, nid: i32) -> bool {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return false,
+    };
+    let nid = NodeId::new(nid.max(0) as u32);
+    dom.shadow_including_root(nid)
+        .and_then(|r| dom.with_node(r, |n| matches!(n.data, NodeData::Document)))
+        .unwrap_or(false)
+}
 
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
 /// Returns the root's node id, or -2 when the host already has a shadow root
