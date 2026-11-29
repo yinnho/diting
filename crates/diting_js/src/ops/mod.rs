@@ -99,6 +99,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         console::op_dialog(),
         script_start::op_script_mark_started(),
         script_start::op_script_prepare(),
+        script_start::op_sheet_link_claim(),
+        script_start::op_sheet_link_reset(),
         script_start::op_dyn_script_fetch_begin(),
         script_start::op_dyn_script_fetch_end(),
         storage::op_blob_register(),

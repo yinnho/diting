@@ -97,9 +97,11 @@ function __prepareInsertedStylesheetLinksIn(root, connKnown, scanList) {
     if (link) { links.push(link); seen.add(+nid); }
   }
   // Re-insertion restarts a sheet's load in a browser (usually from cache),
-  // so the per-element URL guard resets on the insertion path; the cached
-  // sheet object from the previous load dies with it.
-  for (const link of links) { delete link._sheetLoadUrl; delete link._sheetObj; __prepareInsertedStylesheetLink(link); }
+  // so the per-element URL guard resets on the insertion path — one batched
+  // crossing for the whole family; the cached sheet object from the
+  // previous load dies with it.
+  _OPS.op_sheet_link_reset(scanList.map(n => +n).join(','));
+  for (const link of links) { delete link._sheetObj; __prepareInsertedStylesheetLink(link); }
 }
 function __prepareInsertedStylesheetLink(link) {
   if (!link || link.nodeType !== 1 || (link.tagName || '').toUpperCase() !== 'LINK') return;
@@ -117,9 +119,10 @@ function __prepareInsertedStylesheetLink(link) {
   let abs;
   try { abs = new URL(raw, (globalThis.document && document.baseURI) || globalThis.location?.href || 'http://localhost/').href; } catch (e) { return; }
   // One fetch per (element, URL); a later href change re-enters with the new
-  // URL and starts a fresh load, like the browser.
-  if (link._sheetLoadUrl === abs) return;
-  link._sheetLoadUrl = abs;
+  // URL and starts a fresh load, like the browser. The claim is Rust-side
+  // page state (insertion_prep.js used to keep it as a wrapper expando) —
+  // the dedup decision is engine bookkeeping, not author-visible state.
+  if (!_OPS.op_sheet_link_claim(link._nid, abs)) return;
   const fireLoad = () => __fireLinkLoadEvent(link, 'load');
   if (_extSheetBodies()[abs] != null) {
     // Already fetched at navigation — shells often preload the same CSS the

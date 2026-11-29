@@ -164,6 +164,12 @@ pub struct JsState {
     /// evaluate batches of expressions against the same document.
     pub(crate) xpath_snapshot_cache:
         std::cell::RefCell<Option<(u64, NodeId, Rc<crate::xpath_eval::Built>)>>,
+    /// A stylesheet link's in-flight-or-completed fetch URL — HTML's
+    /// per-(element, URL) load dedup. Native page state like the script
+    /// started flags: the fetch-or-skip decision is engine bookkeeping,
+    /// not author-visible object state, and nid-keying survives wrapper
+    /// re-creation exactly like the CE tables.
+    pub(crate) sheet_link_claims: RefCell<std::collections::HashMap<NodeId, String>>,
     /// HTML's per-script "already started" flag. This is native page state
     /// rather than wrapper state, because it must survive moves and clones and
     /// because fragment parsing can create nodes before a JS wrapper exists.
@@ -560,6 +566,7 @@ impl JsState {
             dialog_prompt_text: None,
             write_stream: std::cell::RefCell::new(None),
             xpath_snapshot_cache: std::cell::RefCell::new(None),
+            sheet_link_claims: RefCell::new(std::collections::HashMap::new()),
             already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
             blob_store: Rc::new(RefCell::new(HashMap::new())),

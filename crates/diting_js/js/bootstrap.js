@@ -75,8 +75,16 @@ function __def(o, k, v) {
   Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   return v;
 }
+// The original getOwnPropertyNames captured before diting_init patches it:
+// the patch strips generated-internal names from platform instances for the
+// PAGE's view, but hiding must see every own property — a constructor-time
+// `_x` that is also in the generated list was filtered out here and never
+// made non-enumerable, leaking straight through for-in (the enum-probe
+// `_sent` regression). Engine-internal iteration always uses the unpatched
+// primitive.
+const __gopnRaw = Object.getOwnPropertyNames;
 function __hideOwn(o) {
-  const names = Object.getOwnPropertyNames(o);
+  const names = __gopnRaw(o);
   for (let i = 0; i < names.length; i++) {
     const k = names[i];
     if (k.charCodeAt(0) !== 95) continue;

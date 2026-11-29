@@ -182,6 +182,38 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     .to_string()
 }
 
+/// Atomically claim a stylesheet link's fetch URL: false when the same URL
+/// is already claimed on this element (the dedup hit — no refetch), true
+/// when newly claimed. Insertion resets ride `op_sheet_link_reset`.
+#[diting_op]
+pub(super) fn op_sheet_link_claim(state: &OpState, nid: u32, #[string] url: String) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    let mut claims = state.sheet_link_claims.borrow_mut();
+    let node = NodeId::new(nid);
+    if claims.get(&node).is_some_and(|u| *u == url) {
+        return false;
+    }
+    claims.insert(node, url);
+    true
+}
+
+/// Reset sheet-load claims after re-insertion — a re-inserted link restarts
+/// its load in a browser (usually from cache), so the per-element URL guard
+/// clears and the same href fetches again. Takes a comma-separated nid batch
+/// like `ce_query`, one crossing per inserted subtree rather than per link.
+#[diting_op]
+pub(super) fn op_sheet_link_reset(state: &OpState, #[string] nids: String) {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    let mut claims = state.sheet_link_claims.borrow_mut();
+    for part in nids.split(',') {
+        if let Ok(nid) = part.trim().parse::<u32>() {
+            claims.remove(&NodeId::new(nid));
+        }
+    }
+}
+
 /// Bracket a dynamic `<script src>` fetch so the settle loop can distinguish
 /// "a script is still loading" from ordinary background XHR/fetch activity.
 /// The page-level http_client's active_requests() counter never sees these —
