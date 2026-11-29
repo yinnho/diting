@@ -312,6 +312,62 @@ fn test_document_write_session_stays_open_until_close() {
 }
 
 #[test]
+fn document_body_is_the_live_body_or_frameset_child_of_html() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let result = rt
+        .evaluate(
+            r#"
+            var first = document.body;
+            var directBefore = first && first.tagName;
+            first.remove();
+            var afterRemove = document.body === null;
+            var nested = document.createElement('body');
+            var host = document.createElement('div');
+            host.appendChild(nested);
+            document.documentElement.appendChild(host);
+            var nestedIgnored = document.body === null;
+            var replacement = document.createElement('frameset');
+            document.documentElement.appendChild(replacement);
+            return [directBefore, afterRemove, nestedIgnored, document.body === replacement];
+            "#,
+        )
+        .unwrap();
+    assert_eq!(result, serde_json::json!(["BODY", true, true, true]));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn document_write_iframe_srcdoc_loads_through_insertion_scan() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/page");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                document.write('<div><iframe srcdoc="<body>WRITE-FRAME-42</body>"></iframe></div>');
+                document.close();
+                await new Promise(r => setTimeout(r, 60));
+                const f = document.querySelector('iframe');
+                return {
+                    exists: !!f,
+                    registered: window.length,
+                    body: f && f.contentDocument && f.contentDocument.body
+                        ? f.contentDocument.body.textContent.trim()
+                        : 'no-doc',
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["exists"], serde_json::json!(true), "{v}");
+    assert_eq!(v["registered"], serde_json::json!(1), "{v}");
+    assert_eq!(v["body"], serde_json::json!("WRITE-FRAME-42"), "{v}");
+}
+
+#[test]
 fn test_document_writeln() {
     let mut rt = setup_runtime("<html><body></body></html>");
     rt.evaluate("document.writeln('Hello')").unwrap();

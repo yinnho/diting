@@ -252,12 +252,13 @@ impl NamedRegistry {
     /// Register every connected bearer in a subtree (post-mutation state).
     pub(crate) fn register_subtree(&mut self, dom: &DomTree, root: NodeId) -> NamedDelta {
         let mut delta = NamedDelta::default();
+        if !document_order_connected(dom, root) {
+            return delta;
+        }
         let mut walk = vec![root];
         walk.extend(dom.descendants(root));
         for nid in walk {
-            if document_order_connected(dom, nid) {
-                delta.merge(self.register_node(dom, nid));
-            }
+            delta.merge(self.register_node(dom, nid));
         }
         delta
     }

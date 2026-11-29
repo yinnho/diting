@@ -3184,7 +3184,7 @@ class Document extends Node {
   get lastElementChild() { return this.documentElement || null; }
   get childElementCount() { return this.documentElement ? 1 : 0; }
   get head() { return this.querySelector("head"); }
-  get body() { return this.querySelector("body"); }
+  get body() { return _wrap(_OPS.op_document_body()); }
   // #257: cloning a document makes a NEW document — doctype + element tree
   // when deep, an empty shell when shallow. The tree is rebuilt from
   // serialization through the DOMParser face: listeners and expandos never
@@ -3591,17 +3591,10 @@ class Document extends Node {
       __def(this, '_writeAnchorScript', scriptNid);
       __def(this, '_writeAnchorNid', after._nid);
     }
-    // An iframe inserted with a src attribute loads on insertion — the src
-    // property setter only covers JS assignment, and the post-navigation
-    // scan only covers the initial parse. Written markup (which is how
-    // Playwright's setContent delivers the page) needs its own scan.
-    var iframes = this.querySelectorAll('iframe[src],iframe[srcdoc]');
-    for (var j = 0; j < iframes.length; j++) {
-      var f = iframes[j];
-      if (f.hasAttribute('srcdoc')) { f._loadIframeSrc('about:srcdoc'); continue; }
-      var s = f.getAttribute('src');
-      if (s && s !== 'about:blank') f._loadIframeSrc(s);
-    }
+    // No trailing document-wide iframe scan: every placement above already
+    // went through append/insert scanning, whose scan.f covers the inserted
+    // subtree and starts src/srcdoc navigation in tree order. The historical
+    // querySelectorAll here re-walked the whole document once per write call.
   }
   writeln(...args) {
     this.write(args.join('') + '\n');

@@ -87,6 +87,43 @@ pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector:
         .unwrap_or(-1)
 }
 
+#[diting_op]
+pub(super) fn op_document_body(state: &OpState) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    let html = dom.children(dom.document()).into_iter().find(|id| {
+        dom.with_node(*id, |n| match &n.data {
+            NodeData::Element { name, .. } => {
+                name.ns == diting_html5ever::ns!(html) && name.local.as_str() == "html"
+            }
+            _ => false,
+        })
+        .unwrap_or(false)
+    });
+    let Some(html) = html else {
+        return -1;
+    };
+    for id in dom.children(html) {
+        let hit = dom
+            .with_node(id, |n| match &n.data {
+                NodeData::Element { name, .. } => {
+                    name.ns == diting_html5ever::ns!(html)
+                        && matches!(name.local.as_str(), "body" | "frameset")
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if hit {
+            return id.index() as i32;
+        }
+    }
+    -1
+}
+
 fn tree_node<R>(
     state: &OpState,
     nid: i32,

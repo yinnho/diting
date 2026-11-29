@@ -208,7 +208,11 @@ fn append_scan_impl(
     let mut nd = {
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
-        reg.unregister_subtree(dom, child)
+        if mv.is_some() {
+            reg.unregister_subtree(dom, child)
+        } else {
+            super::named_reg::NamedDelta::default()
+        }
     };
     dom.append_child(parent, child);
     nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
@@ -230,7 +234,11 @@ fn insert_before_scan_impl(
     let mut nd = {
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
-        reg.unregister_subtree(dom, new_node)
+        if mv.is_some() {
+            reg.unregister_subtree(dom, new_node)
+        } else {
+            super::named_reg::NamedDelta::default()
+        }
     };
     dom.insert_before(ref_node, new_node);
     nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
