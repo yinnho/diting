@@ -1,0 +1,81 @@
+{
+ "ce.attrchanged-timing": [
+  1,
+  "ac:data-x:null>1,ac:data-x:1>2,ac:data-x:2>null"
+ ],
+ "ce.disconnect-order-subtree": "p-,c-",
+ "ce.move-cycle": "d,c",
+ "ce.reentrancy-order": "h+,l+,h-done",
+ "ce.upgrade-order-innerhtml": "p-ctor,p+,c-ctor,c+",
+ "mo.attr-oldvalue": [
+  [
+   "attributes",
+   "data-v",
+   "one"
+  ],
+  [
+   "attributes",
+   "data-v",
+   "two"
+  ]
+ ],
+ "mo.fragment-insert-records": [
+  [
+   "childList",
+   2,
+   0
+  ]
+ ],
+ "mo.innerhtml-records": [
+  [
+   "childList",
+   1,
+   2
+  ]
+ ],
+ "mo.move-records": [
+  [
+   "childList",
+   0,
+   1
+  ],
+  [
+   "childList",
+   1,
+   0
+  ]
+ ],
+ "mo.replacechild-record": [
+  [
+   "childList",
+   1,
+   1
+  ]
+ ],
+ "named.doc-vs-win-form": [
+  "object",
+  "doc-hit"
+ ],
+ "named.id-any-tag": [
+  "object",
+  "undefined"
+ ],
+ "named.move-out-document": [
+  "object",
+  "undefined"
+ ],
+ "named.multi-id-same": "collection:2",
+ "named.multi-name-img": "collection:2",
+ "named.shadow-excluded": "undefined",
+ "named.tag-window-vs-doc": {
+  "a": "-",
+  "div": "-",
+  "embed": "win",
+  "form": "win",
+  "iframe": "win",
+  "img": "win",
+  "input": "-",
+  "object": "win",
+  "select": "-"
+ }
+}
