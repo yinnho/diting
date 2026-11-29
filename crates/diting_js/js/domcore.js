@@ -142,14 +142,12 @@ class Node {
     }
     // Insertion into the document instantiates browsing contexts for any
     // iframes in the inserted subtree (window[N] / window.length).
-    if (scanOk && scanOk.mc) {
-      __disconnectMovedElements(scanOk);
-      // A move is remove+insert: bearers leaving the document must lose
-      // their window names, bearers re-landing inside re-register below.
-      _namedUnscanScanned(scanOk.n);
-    }
+    if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
     if (scanOk && scan.c) _registerIframesIn(c, scanOk);
-    _namedScanIn(c, scanOk);
+    // Phase 1: the Rust registry maintained membership inside the mutation
+    // crossing — nd is the touched-name delta driving getter install/
+    // uninstall and document prop re-stamping (moves included).
+    if (scanOk) _namedDelta(scanOk.nd);
     __prepareInsertedSubtree(c, scanOk);
     return c;
   }
@@ -166,8 +164,9 @@ class Node {
     const scan = _domParse("remove_child_scan", c._nid);
     const scanOk = scan && Array.isArray(scan.e) ? scan : null;
     __disconnectCustomElementsIn(c, scanOk);
-    // (#48) the removed subtree loses its window-named properties.
-    if (scanOk) _namedUnscanScanned(scanOk.n); else _namedUnscanIn(c);
+    // (#48) the removed subtree loses its window-named properties — the
+    // registry stripped membership inside the removal crossing.
+    if (scanOk) _namedDelta(scanOk.nd);
     // A tracked animation on a removed element must fire animationcancel.
     const scanSet = scanOk ? new Set(scanOk.e) : null;
     _cancelAnimationsInSubtree(c, scanSet);
@@ -193,7 +192,7 @@ class Node {
     const outScan = _domParse("remove_child_scan", oldChild._nid);
     const outScanOk = outScan && Array.isArray(outScan.e) ? outScan : null;
     __disconnectCustomElementsIn(oldChild, outScanOk);
-    if (outScanOk) _namedUnscanScanned(outScan.n); else _namedUnscanIn(oldChild);
+    if (outScanOk) _namedDelta(outScanOk.nd);
     // A replacement is a single combined record in Chrome (added+removed in
     // one childList entry, siblings from the replacement point), not the
     // spec's remove+insert pair — #272 Chrome probe.
@@ -201,12 +200,9 @@ class Node {
       globalThis.__notifyMutation('childList', this._nid, [newChild._nid], [oldChild._nid],
         null, null, newChild.previousSibling ? newChild.previousSibling._nid : null, newChild.nextSibling ? newChild.nextSibling._nid : null);
     }
-    if (inScanOk && inScanOk.mc) {
-      __disconnectMovedElements(inScanOk);
-      _namedUnscanScanned(inScanOk.n);
-    }
+    if (inScanOk && inScanOk.mc) __disconnectMovedElements(inScanOk);
     if (inScanOk && inScan.c) _registerIframesIn(newChild, inScanOk);
-    _namedScanIn(newChild, inScanOk);
+    if (inScanOk) _namedDelta(inScanOk.nd);
     __prepareInsertedSubtree(newChild, inScanOk);
     return oldChild;
   }
@@ -234,12 +230,9 @@ class Node {
       globalThis.__notifyMutation('childList', this._nid, [n._nid], [],
         null, null, n.previousSibling ? n.previousSibling._nid : null, n.nextSibling ? n.nextSibling._nid : null);
     }
-    if (scanOk && scanOk.mc) {
-      __disconnectMovedElements(scanOk);
-      _namedUnscanScanned(scanOk.n);
-    }
+    if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
     if (scanOk && scan.c) _registerIframesIn(n, scanOk);
-    _namedScanIn(n, scanOk);
+    if (scanOk) _namedDelta(scanOk.nd);
     __prepareInsertedSubtree(n, scanOk);
     return n;
   }
@@ -749,26 +742,22 @@ class Element extends Node {
     if (globalThis.__mutationObservers?.length) {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
-    // (#48 + #16) The replaced subtree's nids die at set_inner_html and may
-    // be recycled. The pre-wipe scan lists EVERY bearer in the dying subtree
-    // with raw attr values — the legacy walk only saw direct children, so a
-    // deep bearer kept its stale nid and aliased whatever the recycler
-    // minted next. Untracking is exact now: same names the track side
-    // computed, no attribute round-trips.
-    const hasBearers = _namedEls.size || _docEls.size;
-    const preScan = hasBearers ? _domParse("scan_subtree", this._nid) : null;
-    _dom("set_inner_html", this._nid, String(v ?? ""));
-    if (preScan && Array.isArray(preScan.n)) _namedUnscanScanned(preScan.n);
+    // (#48 + #16) The registry strips the wiped subtree's membership and
+    // registers the replacement inside the op itself (Phase 1) — the
+    // response carries the touched-name delta. Dead-nid aliasing cannot
+    // occur: membership is re-evaluated against live nids in Rust before
+    // the recycler can mint anything.
+    const __ndr = _domParse("set_inner_html", this._nid, String(v ?? ""));
+    if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
     // The insertion side rides the same scan op: one crossing lists every
     // script/link/style/iframe/bearer the markup built, instead of a scoped
     // querySelectorAll per family.
     const scan = _domParse("scan_subtree", this._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     const inDoc = _nodeInDocument(this);
-    if (inDoc) _namedScanIn(this, scanOk);
     // Detached markup upgrades too (Chrome: constructor + attribute
     // reactions at innerHTML time, connectedCallback waits for insertion).
-    else __upgradeCustomElementsIn(this, false, scanOk);
+    if (!inDoc) __upgradeCustomElementsIn(this, false, scanOk);
     if (inDoc) {
       _registerIframesIn(this, scanOk);
       // Custom elements instanced by the markup upgrade as it enters the
@@ -990,18 +979,18 @@ class Element extends Node {
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     // (#48 + #16) id/name writes re-key BOTH named registries; snapshot the
     // old names before the op drops them.
-    let oldNamed = null;
-    if ((n === "id" || n === "name") && (_namedEls.size || _docEls.size) && this.nodeType === 1) {
-      const ns = _namedNamesAll(this);
-      if (ns.length) oldNamed = [this._nid, ns];
-    }
     const __moOld = globalThis.__mutationObservers?.length ? this.getAttribute(n) : undefined;
     const __ceOld = this.__customUpgraded ? this.getAttribute(n) : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
-    _dom("set_attribute", this._nid, n + "\0" + String(v));
+    // id/name writes re-key the named registries inside the op (Phase 1) —
+    // the response carries the touched-name delta.
+    if (n === "id" || n === "name") {
+      const __ndr = _domParse("set_attribute", this._nid, n + "\0" + String(v));
+      if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
+    } else {
+      _dom("set_attribute", this._nid, n + "\0" + String(v));
+    }
     if (this.__customUpgraded) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, String(v), null);
-    if (oldNamed) _namedUntrackBy(oldNamed[0], oldNamed[1]);
-    if ((n === "id" || n === "name") && this.isConnected) _namedTrack(this);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     // A stylesheet link's href/rel changing while connected restarts its
     // fetch in a browser (HTML §the-link-element: "whenever an href is
@@ -1050,10 +1039,14 @@ class Element extends Node {
     const __moHad = globalThis.__mutationObservers?.length ? this.hasAttribute(n) : false;
     const __moOld = __moHad ? this.getAttribute(n) : undefined;
     const popoverPrev = (n === "popover") ? this.popover : undefined;
-    if ((n === "id" || n === "name") && _namedEls.size && this.nodeType === 1) _namedUntrack(this);
     if (n === "open") globalThis.__detailsAttr?.(this);
     const __ceOld = this.__customUpgraded ? this.getAttribute(n) : null;
-    _dom("remove_attribute", this._nid, n);
+    if (n === "id" || n === "name") {
+      const __ndr = _domParse("remove_attribute", this._nid, n);
+      if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
+    } else {
+      _dom("remove_attribute", this._nid, n);
+    }
     if (__ceOld !== null) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, null, null);
     if (__moHad && globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
@@ -3823,16 +3816,9 @@ Object.defineProperty(globalThis, 'document', {
         if (ld && !Object.prototype.hasOwnProperty.call(_documentInstance, 'location')) Object.defineProperty(_documentInstance, 'location', { get: ld.get, set: ld.set, enumerable: true, configurable: false });
       } catch (e) {}
       // First touch of `document` is also the moment the parser-built tree
-      // becomes reachable (#48): mutation hooks never saw it, so pay the
-      // one-time named-property scan here. Later changes all flow through
-      // the hooks and keep the registry current.
-      if (!_namedScanned) {
-        _namedScanned = true;
-        try {
-          const scan = _domParse("scan_subtree", _documentInstance._nid);
-          _namedScanIn(_documentInstance, scan);
-        } catch (e) {}
-      }
+      // becomes reachable (#48): prime the named-getter layer from the Rust
+      // registry. Later changes all flow through mutation deltas.
+      try { _namedBoot(); } catch (e) {}
     } catch (e) {
       return null; // ops unavailable during snapshot construction
     }

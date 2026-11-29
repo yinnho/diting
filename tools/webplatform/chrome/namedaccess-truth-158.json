@@ -1,0 +1,45 @@
+{
+ "attr-dynamic-add": [
+  "undefined",
+  "object"
+ ],
+ "attr-dynamic-remove": [
+  "object",
+  "undefined"
+ ],
+ "detached-tree-no-register": "undefined",
+ "doc-id-only": {
+  "div": "miss",
+  "img": "miss"
+ },
+ "doc-named-tags": {
+  "applet": "-",
+  "area": "-",
+  "div": "-",
+  "embed": "doc",
+  "form": "doc",
+  "iframe": "-",
+  "img": "doc",
+  "input": "-",
+  "object": "doc"
+ },
+ "iframe-multi-collection": "elements",
+ "iframe-unbox": "element",
+ "in-operator": [
+  true,
+  false
+ ],
+ "multi.collection-live": [
+  2,
+  3,
+  2
+ ],
+ "multi.collection-treeorder": "AB",
+ "multi.collection-type": {
+  "ctor": "HTMLCollection",
+  "isHTMLColl": true,
+  "item0tag": "DIV",
+  "len": 2
+ },
+ "shadow-doc-named": "undefined"
+}

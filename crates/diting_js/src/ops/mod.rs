@@ -29,6 +29,7 @@ mod ed25519;
 mod encoding;
 mod fetch_gate;
 mod fetch_walk;
+mod named_reg;
 mod node_order;
 mod props;
 mod text_geom;

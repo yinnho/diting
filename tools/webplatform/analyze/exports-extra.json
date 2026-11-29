@@ -70,8 +70,7 @@
     "__ditingLocaleArg"
   ],
   "named_access.js": [
-    "_namedBoot",
-    "_namedScanned"
+    "_namedBoot"
   ],
   "insertion_prep.js": [
     "__prepareInitialStylesheets"

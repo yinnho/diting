@@ -107,6 +107,11 @@ pub struct JsState {
     /// by the CDP layer after the console drain so the setContent tag
     /// clears the frame's lifecycle before the new load events land.
     pub pending_write_nav: std::cell::Cell<bool>,
+    /// Window/document named-access registry — the single owner of which
+    /// elements bear which names (ops/named_reg.rs; Phase 1 of the
+    /// three-migration roadmap). Mutation and attribute ops maintain it
+    /// inside the same crossing as the tree change.
+    pub(crate) named_reg: std::cell::RefCell<super::named_reg::NamedRegistry>,
     /// Dialog policy applied by `op_dialog` to subsequent window.confirm/
     /// prompt calls (alert has no answer). Default false = auto-dismiss, so
     /// dialogs can never block: the thread that would show the dialog is the
@@ -515,6 +520,7 @@ impl JsState {
             pending_binding_calls: Vec::new(),
             pending_console_calls: Vec::new(),
             pending_write_nav: std::cell::Cell::new(false),
+            named_reg: std::cell::RefCell::new(super::named_reg::NamedRegistry::default()),
             dialog_accept: false,
             dialog_prompt_text: None,
             write_stream: std::cell::RefCell::new(None),

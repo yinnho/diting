@@ -40,13 +40,12 @@ print(f"domreaction contract: {len(match)}/{len(keys)} match")
 for k, t, e in gaps:
     print(f"  GAP {k}\n    chrome: {json.dumps(t, ensure_ascii=False)[:130]}\n    engine: {json.dumps(e, ensure_ascii=False)[:130]}")
 # 已知gap账本(2026-11-29 首捕)——修复一个删一行,新增gap失败退出
+# named 三项已于 Phase 1(registry 迁 Rust)清零:multi-id-same /
+# multi-name-img / shadow-excluded(2026-11-29)。
 KNOWN = {
     "ce.disconnect-order-subtree",   # innerHTML 创建的 CE disconnect 不fire(scan-driven upgrade flag交互)
     "mo.fragment-insert-records",    # fragment 插入应按调用合并单条,引擎逐节点+幻影条
     "mo.move-records",               # move 应 removal+addition 两条,引擎缺 removal
-    "named.multi-id-same",           # 多匹配应返回 HTMLCollection,引擎返回首元素
-    "named.multi-name-img",          # 同上
-    "named.shadow-excluded",         # shadow 树元素不应进 window 具名,引擎泄漏
 }
 current = {k for k, _, _ in gaps}
 fixed = KNOWN - current

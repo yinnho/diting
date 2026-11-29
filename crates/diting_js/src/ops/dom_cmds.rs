@@ -351,7 +351,7 @@ pub(crate) fn dom_cmd_tree(
 
 /// `op_dom` family: attributes and live form/interaction state.
 pub(crate) fn dom_cmd_attr_state(
-    _gs: &JsState,
+    gs: &JsState,
     dom: &DomTree,
     cmd: &str,
     arg1: String,
@@ -386,6 +386,7 @@ pub(crate) fn dom_cmd_attr_state(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
+            let mut nd_json = String::new();
             if let Some((name, value)) = arg2.split_once('\0') {
                 // The write stamps exactly what changed (class tokens, id,
                 // attribute name): the incremental matcher re-matches only
@@ -394,8 +395,25 @@ pub(crate) fn dom_cmd_attr_state(
                 if name == "id" {
                     dom.update_id_index(node_id, old.as_deref(), Some(value));
                 }
+                // Named registry: id/name writes re-evaluate membership for
+                // connected elements — the delta drives the JS getter layer.
+                if name == "id" || name == "name" {
+                    let mut reg = gs.named_reg.borrow_mut();
+                    reg.ensure_primed(dom);
+                    let nd = reg.refresh_attr(dom, node_id);
+                    if !nd.is_empty() {
+                        nd_json = serde_json::to_string(&serde_json::json!({
+                            "nd": nd.touched
+                        }))
+                        .unwrap_or_default();
+                    }
+                }
             }
-            "true".into()
+            if nd_json.is_empty() {
+                "true".into()
+            } else {
+                nd_json
+            }
         }
         // The form-control dirty value mirrored from the bootstrap's value
         // setter (see NodeData::Element::live_value). Not an attribute on
@@ -517,7 +535,13 @@ pub(crate) fn dom_cmd_attr_state(
 /// name on the tags either named-access registry cares about (superset of
 /// both — tracking a non-bearer no-ops, missing one breaks window/doc
 /// named resolution).
-fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId, moved_conn: bool) -> String {
+fn scan_insertion(
+    dom: &DomTree,
+    parent: NodeId,
+    root: NodeId,
+    moved_conn: bool,
+    nd: &super::named_reg::NamedDelta,
+) -> String {
     let conn = dom
         .shadow_including_root(parent)
         .map(|r| {
@@ -525,7 +549,7 @@ fn scan_insertion(dom: &DomTree, parent: NodeId, root: NodeId, moved_conn: bool)
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    scan_families(dom, root, conn, moved_conn)
+    scan_families(dom, root, conn, moved_conn, nd)
 }
 
 /// Shadow-including document connectivity of a node — the pre-mutation
@@ -545,7 +569,13 @@ fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
 /// predicate (any non-empty id, or a non-empty name on the union of both
 /// registries' tags) is a superset of what either named-access registry can
 /// consume — tracking a non-bearer no-ops, missing one breaks resolution.
-fn scan_families(dom: &DomTree, root: NodeId, conn: bool, moved_conn: bool) -> String {
+fn scan_families(
+    dom: &DomTree,
+    root: NodeId,
+    conn: bool,
+    moved_conn: bool,
+    nd: &super::named_reg::NamedDelta,
+) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
@@ -613,6 +643,7 @@ fn scan_families(dom: &DomTree, root: NodeId, conn: bool, moved_conn: bool) -> S
         "n": named,
         "e": elements,
         "mc": moved_conn,
+        "nd": nd.touched,
     }))
     .unwrap_or("{}".into())
 }
@@ -623,7 +654,7 @@ fn scan_families(dom: &DomTree, root: NodeId, conn: bool, moved_conn: bool) -> S
 /// preorder: custom-element disconnect and the animation/transition
 /// cancellation passes iterate lists in JS instead of paying a childNodes
 /// crossing per tree level.
-fn scan_removal(dom: &DomTree, root: NodeId) -> String {
+fn scan_removal(dom: &DomTree, root: NodeId, nd: &super::named_reg::NamedDelta) -> String {
     let mut elements: Vec<i32> = Vec::new();
     let mut named: Vec<serde_json::Value> = Vec::new();
     let mut walk = vec![root];
@@ -672,6 +703,7 @@ fn scan_removal(dom: &DomTree, root: NodeId) -> String {
     serde_json::to_string(&serde_json::json!({
         "e": elements,
         "n": named,
+        "nd": nd.touched,
     }))
     .unwrap_or("{}".into())
 }
@@ -715,8 +747,17 @@ pub(crate) fn dom_cmd_mutate(
                 _ => return Ok("false".into()),
             };
             let moved_conn = shadow_conn(dom, child);
+            // Named registry (Phase 1): strip the moving subtree's membership
+            // pre-mutation, re-evaluate post-mutation — moves, reparenting
+            // into shadow trees and plain inserts all fall out of the pair.
+            let mut nd = {
+                let mut reg = gs.named_reg.borrow_mut();
+                reg.ensure_primed(dom);
+                reg.unregister_subtree(dom, child)
+            };
             dom.append_child(parent, child);
-            scan_insertion(dom, parent, child, moved_conn)
+            nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
+            scan_insertion(dom, parent, child, moved_conn, &nd)
         }
         "insert_before_scan" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
@@ -724,12 +765,18 @@ pub(crate) fn dom_cmd_mutate(
                 _ => return Ok("false".into()),
             };
             let moved_conn = shadow_conn(dom, new_node);
+            let mut nd = {
+                let mut reg = gs.named_reg.borrow_mut();
+                reg.ensure_primed(dom);
+                reg.unregister_subtree(dom, new_node)
+            };
             dom.insert_before(ref_node, new_node);
+            nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
             let parent = dom
                 .get_node(ref_node)
                 .and_then(|n| n.parent)
                 .unwrap_or(ref_node);
-            scan_insertion(dom, parent, new_node, moved_conn)
+            scan_insertion(dom, parent, new_node, moved_conn, &nd)
         }
         "remove_child" => {
             let child = match parse_nid(&arg1) {
@@ -753,8 +800,15 @@ pub(crate) fn dom_cmd_mutate(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
+            {
+                let mut reg = gs.named_reg.borrow_mut();
+                reg.ensure_primed(dom);
+            }
             dom.remove_child(child);
-            scan_removal(dom, child)
+            // The subtree's internal edges survive detachment, so the strip
+            // walks the same nodes the pre-removal tree had.
+            let nd = gs.named_reg.borrow_mut().unregister_subtree(dom, child);
+            scan_removal(dom, child, &nd)
         }
         // Standalone subtree scan for insertion paths whose mutation is not
         // a single append/insert (innerHTML import, parser-driven
@@ -773,7 +827,13 @@ pub(crate) fn dom_cmd_mutate(
                         .unwrap_or(false)
                 })
                 .unwrap_or(false);
-            scan_families(dom, nid, conn, false)
+            scan_families(
+                dom,
+                nid,
+                conn,
+                false,
+                &super::named_reg::NamedDelta::default(),
+            )
         }
         "insert_before" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
@@ -799,6 +859,17 @@ pub(crate) fn dom_cmd_mutate(
             // `Some("")` stands in for a present attribute whose value the
             // qualified-name read missed (namespaced): presence changed.
             dom.note_attr_change(nid, &arg2, Some(old.as_deref().unwrap_or("")), None);
+            if arg2 == "id" || arg2 == "name" {
+                let mut reg = gs.named_reg.borrow_mut();
+                reg.ensure_primed(dom);
+                let nd = reg.refresh_attr(dom, nid);
+                if !nd.is_empty() {
+                    return Ok(serde_json::to_string(&serde_json::json!({
+                        "nd": nd.touched
+                    }))
+                    .unwrap_or_else(|_| "true".into()));
+                }
+            }
             "true".into()
         }
         "set_inner_html" => {
@@ -807,6 +878,17 @@ pub(crate) fn dom_cmd_mutate(
                 None => return Ok("false".into()),
             };
             let children = dom.children(target);
+            // Named registry: strip every wiped child's subtree membership.
+            // The host keeps its own bearers — only descendants leave.
+            let mut nd = {
+                let mut reg = gs.named_reg.borrow_mut();
+                reg.ensure_primed(dom);
+                let mut d = super::named_reg::NamedDelta::default();
+                for child in &children {
+                    d.merge(reg.unregister_subtree(dom, *child));
+                }
+                d
+            };
             for child in children {
                 dom.detach(child);
             }
@@ -829,7 +911,22 @@ pub(crate) fn dom_cmd_mutate(
                     mark_script_subtree_started(gs, child);
                 }
             }
-            "true".into()
+            // Re-evaluate membership for whatever children the target holds
+            // now — replacement content registers, an empty write does not.
+            {
+                let mut reg = gs.named_reg.borrow_mut();
+                for child in dom.children(target) {
+                    nd.merge(reg.register_subtree(dom, child));
+                }
+            }
+            if nd.is_empty() {
+                "true".into()
+            } else {
+                serde_json::to_string(&serde_json::json!({
+                    "nd": nd.touched
+                }))
+                .unwrap_or_else(|_| "true".into())
+            }
         }
         // document.write() feeds the document's input stream, so the calls
         // share one parser and one tokenizer state. Returns the nodes that
@@ -1046,6 +1143,35 @@ pub(crate) fn dom_cmd_create(
         }
         // Document (preorder) tree order of two nodes: -1 if a precedes b, 1 if
         // a follows b, 0 if equal. Used by the Range boundary-point algorithms.
+        // Phase 1 named-access resolution: the registry (ops/named_reg.rs)
+        // is the single owner. Response: m = tree-ordered bearer nids,
+        // via = per-match id|name (iframe-by-name unboxes to the
+        // WindowProxy JS-side; id matches stay elements). Empty object =
+        // unknown name. Second arg "doc" selects the document registry.
+        "named_lookup" => {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            let matches = reg.lookup(dom, &arg1, arg2.trim() == "doc");
+            if matches.is_empty() {
+                return Ok("{}".into());
+            }
+            let nids: Vec<i32> = matches.iter().map(|(n, _)| n.index() as i32).collect();
+            let vias: Vec<&str> = matches.iter().map(|(_, v)| *v).collect();
+            serde_json::to_string(&serde_json::json!({ "m": nids, "via": vias }))
+                .unwrap_or("{}".into())
+        }
+        // Boot-time getter install list: every window-registry name present
+        // right now. Parser-built trees never produce deltas, so the JS
+        // layer primes its getters from this once per document.
+        "named_prime" => {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            serde_json::to_string(&serde_json::json!({
+                "w": reg.all_window_names(),
+                "d": reg.all_document_names(),
+            }))
+            .unwrap_or("{}".into())
+        }
         "compare_order" => {
             let a = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let b = NodeId::new(arg2.parse::<u32>().unwrap_or(0));

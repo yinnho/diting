@@ -601,12 +601,12 @@ async fn test_iframe_srcdoc_property_setter_navigates() {
     );
 }
 
-/// #48 fourth face (2026-10-18 sweep): named access onto an iframe yields
-/// the nested browsing context's WindowProxy, never the element — Chrome's
-/// `window.ff === frames[0]` for BOTH id and name paths (HTML spec named
-/// property access; moli's 2026-10 same-origin named-child cluster is the
-/// neighboring face). window.frames === window, so frames['n'] must land on
-/// the same object, and the winKeys invisibility contract holds for it too.
+/// #48 fourth face (2026-10-18 sweep): named access onto an iframe splits
+/// by WHICH key matched — Chrome 158 truth (namedaccess probe capture):
+/// the NAME path yields the nested browsing context's WindowProxy, while
+/// the ID path returns the element itself, even when the frame carries
+/// both attributes. window.frames === window, so frames['n'] lands on the
+/// same object, and the winKeys invisibility contract holds for it too.
 #[test]
 fn window_named_access_iframe_yields_content_window() {
     let mut rt = setup_runtime(
@@ -620,8 +620,8 @@ fn window_named_access_iframe_yields_content_window() {
         const w = el.contentWindow;
         globalThis.__out = JSON.stringify([
             window.fr === w,
-            window.ifr === w,                    // id path coerces the same way
-            window.fr === el,                    // the element itself must NOT leak through
+            window.ifr === el,                   // id path stays the element (Chrome 158 truth)
+            window.fr === el,                    // the element itself must NOT leak through the name path
             String(window.fr).slice(0, 7) === '[object',
             window.frames !== undefined && window.frames['fr'] === window.fr,
             Object.getOwnPropertyNames(window).includes('fr'),
@@ -642,7 +642,7 @@ fn window_named_access_iframe_yields_content_window() {
     assert_eq!(
         v,
         serde_json::json!([true, true, false, true, true, false, false]),
-        "iframe named access must expose the content window (id and name alike), never the element"
+        "iframe named access: name path exposes the content window; the id path stays the element (Chrome 158 truth)"
     );
 }
 

@@ -59,6 +59,10 @@ const _domStrA1 = new Set([
   "query_selector", "query_selector_all", "get_element_by_id",
   "document_node_id", "document_title", "set_document_title", "document_referrer", "document_url", "document_base_url", "document_encoding", "document_content_type", "document_referrer_policy", "history_pos", "history_total",
   "document_element", "document_doctype",
+  // Phase 1 named-access registry: the lookup arg is the property NAME
+  // (string), prime takes none — neither mutates the tree, so neither
+  // joins the epoch or edge-memo tables.
+  "named_lookup", "named_prime",
   "document_write", "document_write_reset",
   "set_css_target",
   "add_css_transition",
