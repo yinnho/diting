@@ -5,7 +5,6 @@
 //! network events/bodies, dynamic-script in-flight counts). Split from the
 //! module root (god-file ratchet); pure plumbing, no V8 entry of its own.
 use super::JsRuntime;
-#[cfg(feature = "screenshot")]
 use crate::ops::JsState;
 use diting_dom::DomTree;
 
@@ -69,7 +68,6 @@ impl JsRuntime {
     /// Read access to the shared JS state (scroll offset mirror, image byte
     /// table, viewport) for the band-paint frame paths. The closure must not
     /// re-enter the runtime (same contract as `with_dom`).
-    #[cfg(feature = "screenshot")]
     /// document.currentScript's backing slot, written by the Rust script
     /// runner around each parser script's eval. The typed face replaces
     /// string-injected `globalThis.__currentScriptNid=…` evals — two full
