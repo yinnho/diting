@@ -87,7 +87,7 @@ class Node {
     // boot; the memo turns each hit past the first into a Map lookup.
     let p = _edgeMemo.get(this._nid);
     if (p === undefined) {
-      p = +_dom("parent_node", this._nid);
+      p = _OPS.op_parent_node(this._nid);
       _edgeMemo.set(this._nid, p);
     }
     return p >= 0 ? _wrap(p) : null;

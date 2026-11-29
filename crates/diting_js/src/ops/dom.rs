@@ -36,6 +36,26 @@ pub(super) fn op_is_connected(state: &OpState, nid: i32) -> bool {
 /// Returns the root's node id, or -2 when the host already has a shadow root
 /// (JS maps that to the spec's NotSupportedError) and -1 for any other failure
 /// (missing DOM, non-element host, bad mode).
+/// Tree-edge reads in one typed crossing each (Phase 5 刀2): the string
+/// multiplexer paid arg-stringify + parse + result-alloc + JS coercion per
+/// access, which is what forced the parentNode edge memo into existence
+/// (#225). The memo stays for now — hit cost still beats any crossing —
+/// but every miss and every sibling edge now pays typed-crossing price
+/// instead of string-marshal price.
+#[diting_op]
+pub(super) fn op_parent_node(state: &OpState, nid: i32) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.get_node(NodeId::new(nid.max(0) as u32))
+        .and_then(|n| n.parent)
+        .map(|p| p.index() as i32)
+        .unwrap_or(-1)
+}
+
 #[diting_op]
 pub(super) fn op_shadow_attach(state: &OpState, host_nid: u32, #[string] mode: String) -> i32 {
     let gs = state.borrow::<SharedState>().clone();

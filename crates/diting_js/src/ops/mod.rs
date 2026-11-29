@@ -95,6 +95,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         svg::op_svg_path_point(),
         dom::op_shadow_attach(),
         dom::op_is_connected(),
+        dom::op_parent_node(),
         xpath::op_xpath_prefixes(),
         xpath::op_xpath_eval(),
         console::op_console_msg(),
