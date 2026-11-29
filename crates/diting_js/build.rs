@@ -84,6 +84,13 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // at call time through the d()-published global; consumers (domcore,
     // animation_lifecycle, cookie_gate) are all call-time. Any slot safe.
     ("dom_parse.js", include_str!("js/dom_parse.js")),
+    // Phase 6 刀2: the scan family's typed bridge — binary decoder over the
+    // four peeled scan ops plus the epoch/edge-memo side effects _domRaw
+    // performed for the retired string commands. Pure call-time consumers
+    // (domcore insertion/removal, insertion_prep); any slot after the
+    // tables works, adjacency to dom_parse keeps the ops-channel files
+    // together.
+    ("scan_bridge.js", include_str!("js/scan_bridge.js")),
     // god-file split (刀79, window identity): window/self/top/parent/frames
     // aliases + frameElement/length. Pure installs, zero reads, and no
     // location READERS exist anywhere at load — so the 刀74 belt argument

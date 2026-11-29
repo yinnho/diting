@@ -186,7 +186,7 @@ function __prepareInitialStylesheets() {
   if (!root) return;
   // One scan of the parser-built tree covers every stylesheet bearer — the
   // sub-preps used to run their own scoped querySelectorAll each.
-  const scan = _domParse("scan_subtree", root._nid);
+  const scan = _scanSubtree(root._nid);
   const scanOk = scan && Array.isArray(scan.s) ? scan : null;
   __prepareInsertedStylesIn(root, true, scanOk ? scanOk.y : []);
   __prepareInsertedStylesheetLinksIn(root, true, scanOk ? scanOk.l : []);

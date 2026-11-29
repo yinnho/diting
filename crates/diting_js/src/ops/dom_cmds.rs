@@ -702,10 +702,6 @@ pub(crate) fn dom_cmd_mutate(
         // parent chain per call for. Leaf subtrees scan in nanoseconds, so
         // the element_children probe gates the JS side used to need are
         // unnecessary here — the walk itself is the fast path.
-        "append_child_scan" => super::dom_cmds_scan::append_child_scan(gs, dom, &arg1, &arg2),
-        "insert_before_scan" => super::dom_cmds_scan::insert_before_scan(gs, dom, &arg1, &arg2),
-        "remove_child_scan" => super::dom_cmds_scan::remove_child_scan(gs, dom, &arg1, &arg2),
-        "scan_subtree" => super::dom_cmds_scan::scan_subtree(gs, dom, &arg1),
         "remove_child" => {
             let child = match parse_nid(&arg1) {
                 Some(id) => id,

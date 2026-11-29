@@ -436,7 +436,6 @@ globalThis.customElements = new CustomElementRegistry();
   d('__disconnectMovedElements', __disconnectMovedElements);
   d('__diting_ceBind', __diting_ceBind);
   d('__upgradeCustomElementsIn', __upgradeCustomElementsIn);
-  d('_ceNameRegistered', _ceNameRegistered);
   d('_ceSetUpgraded', _ceSetUpgraded);
   d('_ceUpgraded', _ceUpgraded);
 }

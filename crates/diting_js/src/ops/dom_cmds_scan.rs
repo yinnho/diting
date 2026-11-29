@@ -1,24 +1,18 @@
 // Scan-op family split out of dom_cmds.rs (god-file ratchet): the insertion/
 // removal bookkeeping scans plus the MutationObserver emission helpers they
-// share. Everything here is tree facts captured in the mutation crossing —
-// the JS pipeline consumes the payloads, never re-walks the tree.
+// share. Phase 6 刀2: the family peeled out of the op_dom string multiplexer
+// into typed ops — nid args cross as i32/bool, the payload crosses as one
+// binary buffer (layout below) instead of a serde_json string the JS side
+// re-parsed per crossing. Everything here is tree facts captured in the
+// mutation crossing — the JS pipeline consumes the payload, never re-walks.
 
 use diting_dom::{DomTree, NodeData, NodeId};
+use diting_ops::diting_op;
+use diting_runtime::state::OpState;
 
-use super::dom::parse_nid;
-use super::dom_scan::{scan_families, scan_insertion, scan_removal, shadow_conn};
-use super::JsState;
-
-/// Batch-flag suffix on a scan op's last argument (`nid\0b`): composite
-/// mutations (fragment inserts, replaceChild, multi-node append/prepend)
-/// suppress the per-step records — the JS orchestrator emits the single
-/// combined record itself. The suppression rides the same crossing.
-pub(crate) fn split_batch_arg(arg: &str) -> (&str, bool) {
-    match arg.split_once('\0') {
-        Some((nid, "b")) => (nid, true),
-        _ => (arg, false),
-    }
-}
+use super::dom_scan::{scan_families, scan_insertion, scan_removal, shadow_conn, ScanPayload};
+use super::{JsState, SharedState};
+use diting_runtime::op_glue::{EncodeError, ToV8Object};
 
 /// True when any observer is registered — the mutation ops gate their
 /// pre-mutation capture on it so the unwatched fast path pays nothing.
@@ -26,39 +20,44 @@ pub(crate) fn mo_watching(gs: &JsState) -> bool {
     !gs.mo_registry.borrow().observers.is_empty()
 }
 
+/// Pre-mutation capture of a moved node's removal context: (old parent,
+/// prev sibling, next sibling). None when parentless (fresh insert).
+fn move_removal_context(
+    dom: &DomTree,
+    nid: NodeId,
+) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+    dom.get_node(nid).and_then(|n| {
+        n.parent
+            .map(|old_parent| (old_parent, n.prev_sibling, n.next_sibling))
+    })
+}
+
 /// Emit the move removal + insertion childList records of one scan-driven
-/// insertion, in the spec order (removal at the old parent first). The mv
-/// json is the pre-mutation capture move_removal_context made; insertion
-/// siblings read post-mutation — the record's neighbours are the new ones.
-pub(crate) fn mo_emit_insertion(
+/// insertion, in the spec order (removal at the old parent first).
+fn mo_emit_insertion(
     gs: &JsState,
     dom: &DomTree,
     parent: NodeId,
     child: NodeId,
-    mv: &Option<serde_json::Value>,
+    mv: Option<(NodeId, Option<NodeId>, Option<NodeId>)>,
 ) -> bool {
     if !mo_watching(gs) {
         return false;
     }
     let mut matched = false;
-    if let Some(arr) = mv.as_ref().and_then(|v| v.as_array()) {
-        if arr.len() == 3 {
-            let old_parent = NodeId::new(arr[0].as_u64().unwrap_or(0) as u32);
-            let mv_prev = arr[1].as_u64().map(|x| NodeId::new(x as u32));
-            let mv_next = arr[2].as_u64().map(|x| NodeId::new(x as u32));
-            matched |= super::mo::mo_emit(
-                gs,
-                dom,
-                "childList",
-                old_parent,
-                &[],
-                &[child],
-                None,
-                None,
-                mv_prev,
-                mv_next,
-            );
-        }
+    if let Some((old_parent, mv_prev, mv_next)) = mv {
+        matched |= super::mo::mo_emit(
+            gs,
+            dom,
+            "childList",
+            old_parent,
+            &[],
+            &[child],
+            None,
+            None,
+            mv_prev,
+            mv_next,
+        );
     }
     let (prev, next) = dom
         .get_node(child)
@@ -79,36 +78,128 @@ pub(crate) fn mo_emit_insertion(
     matched
 }
 
-/// Inject the arming flag into a scan payload (`{"s":…}` shape): `mo` tells
-/// JS records were queued this crossing, so it arms the microtask flush.
-pub(crate) fn payload_with_mo(payload: String, matched: bool) -> String {
-    if matched && payload.starts_with('{') {
-        let mut out = payload;
-        out.insert_str(1, "\"mo\":true,");
-        out
-    } else {
-        payload
+// ---- direct v8 object construction -----------------------------------------
+//
+// Phase 6 刀2, second encoding after the benchmark spoke: the payload is
+// built as a ready JS object in the v8 heap (zero JS-side decode — the
+// binary-buffer + DataView experiment lost to native JSON.parse at scale
+// because any interpreted per-field JS decode pays what C++ parse doesn't).
+// Shape matches the legacy JSON contract exactly — consumers untouched:
+//   { c, mc, mo, s, l, y, f, e, ce: [[nid, tag]], dce: [[nid, 'd']], nd }
+
+fn set_field<'a, 'i>(
+    scope: &mut v8::PinScope<'a, 'i>,
+    obj: v8::Local<v8::Object>,
+    name: &str,
+    value: v8::Local<v8::Value>,
+) -> Result<(), EncodeError> {
+    let key = v8::String::new(scope, name).ok_or(EncodeError("key alloc"))?;
+    obj.set(scope, key.into(), value)
+        .ok_or(EncodeError("field set"))?;
+    Ok(())
+}
+
+fn nid_array<'a, 'i>(
+    scope: &mut v8::PinScope<'a, 'i>,
+    list: &[i32],
+) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+    let arr = v8::Array::new(scope, list.len() as i32);
+    for (i, nid) in list.iter().enumerate() {
+        let v: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
+        arr.set_index(scope, i as u32, v)
+            .ok_or(EncodeError("array set"))?;
+    }
+    Ok(arr.into())
+}
+
+impl ToV8Object for ScanPayload {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        // Construct each value before the set — nested scope borrows in one
+        // expression collide (the set takes scope mutably too).
+        let (cv, mcv, mov) = (
+            v8::Boolean::new(scope, self.conn).into(),
+            v8::Boolean::new(scope, self.moved_conn).into(),
+            v8::Boolean::new(scope, self.mo).into(),
+        );
+        set_field(scope, obj, "c", cv)?;
+        set_field(scope, obj, "mc", mcv)?;
+        set_field(scope, obj, "mo", mov)?;
+        let (sv, lv, yv, fv, ev) = (
+            nid_array(scope, &self.s)?,
+            nid_array(scope, &self.l)?,
+            nid_array(scope, &self.y)?,
+            nid_array(scope, &self.f)?,
+            nid_array(scope, &self.e)?,
+        );
+        set_field(scope, obj, "s", sv)?;
+        set_field(scope, obj, "l", lv)?;
+        set_field(scope, obj, "y", yv)?;
+        set_field(scope, obj, "f", fv)?;
+        set_field(scope, obj, "e", ev)?;
+        // Reaction pairs [nid, tag] — the three tag strings allocate once
+        // per crossing and share across every pair.
+        let tag_u = v8::String::new(scope, "u").ok_or(EncodeError("tag alloc"))?;
+        let tag_c = v8::String::new(scope, "c").ok_or(EncodeError("tag alloc"))?;
+        let tag_d = v8::String::new(scope, "d").ok_or(EncodeError("tag alloc"))?;
+        let ce_arr = v8::Array::new(scope, self.ce.len() as i32);
+        for (i, (nid, tag)) in self.ce.iter().enumerate() {
+            let pair = v8::Array::new(scope, 2);
+            let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
+            pair.set_index(scope, 0, nv)
+                .ok_or(EncodeError("pair set"))?;
+            let ts = match tag {
+                2 => tag_c,
+                3 => tag_d,
+                _ => tag_u,
+            };
+            pair.set_index(scope, 1, ts.into())
+                .ok_or(EncodeError("pair set"))?;
+            ce_arr
+                .set_index(scope, i as u32, pair.into())
+                .ok_or(EncodeError("array set"))?;
+        }
+        let ce_v: v8::Local<v8::Value> = ce_arr.into();
+        set_field(scope, obj, "ce", ce_v)?;
+        let dce_arr = v8::Array::new(scope, self.dce.len() as i32);
+        for (i, nid) in self.dce.iter().enumerate() {
+            let pair = v8::Array::new(scope, 2);
+            let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
+            pair.set_index(scope, 0, nv)
+                .ok_or(EncodeError("pair set"))?;
+            pair.set_index(scope, 1, tag_d.into())
+                .ok_or(EncodeError("pair set"))?;
+            dce_arr
+                .set_index(scope, i as u32, pair.into())
+                .ok_or(EncodeError("array set"))?;
+        }
+        let dce_v: v8::Local<v8::Value> = dce_arr.into();
+        set_field(scope, obj, "dce", dce_v)?;
+        let nd_arr = v8::Array::new(scope, self.nd.len() as i32);
+        for (i, name) in self.nd.iter().enumerate() {
+            let sv = v8::String::new(scope, name).ok_or(EncodeError("str alloc"))?;
+            nd_arr
+                .set_index(scope, i as u32, sv.into())
+                .ok_or(EncodeError("array set"))?;
+        }
+        let nd_v: v8::Local<v8::Value> = nd_arr.into();
+        set_field(scope, obj, "nd", nd_v)?;
+        Ok(obj.into())
     }
 }
 
-pub(crate) fn move_removal_context(dom: &DomTree, nid: NodeId) -> Option<serde_json::Value> {
-    dom.get_node(nid).and_then(|n| {
-        n.parent.map(|old_parent| {
-            serde_json::json!([
-                old_parent.index() as i32,
-                n.prev_sibling.map(|s| s.index() as i32),
-                n.next_sibling.map(|s| s.index() as i32),
-            ])
-        })
-    })
-}
+// ---- shared mutation logic -----------------------------------------------
 
-pub(crate) fn append_child_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: &str) -> String {
-    let (child_arg, batch) = split_batch_arg(arg2);
-    let (parent, child) = match (parse_nid(arg1), parse_nid(&child_arg.to_string())) {
-        (Some(p), Some(c)) => (p, c),
-        _ => return "false".into(),
-    };
+fn append_scan_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    parent: NodeId,
+    child: NodeId,
+    batch: bool,
+) -> ScanPayload {
     let moved_conn = shadow_conn(dom, child);
     let mv = move_removal_context(dom, child);
     // Named registry (Phase 1): strip the moving subtree's membership
@@ -121,17 +212,19 @@ pub(crate) fn append_child_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: &
     };
     dom.append_child(parent, child);
     nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
-    let mo = !batch && mo_emit_insertion(gs, dom, parent, child, &mv);
-    let payload = scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow());
-    payload_with_mo(payload, mo)
+    let mo = !batch && mo_emit_insertion(gs, dom, parent, child, mv);
+    let mut payload = scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow());
+    payload.mo = mo;
+    payload
 }
 
-pub(crate) fn insert_before_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: &str) -> String {
-    let (ref_arg, batch) = split_batch_arg(arg2);
-    let (new_node, ref_node) = match (parse_nid(arg1), parse_nid(&ref_arg.to_string())) {
-        (Some(n), Some(r)) => (n, r),
-        _ => return "false".into(),
-    };
+fn insert_before_scan_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    new_node: NodeId,
+    ref_node: NodeId,
+    batch: bool,
+) -> ScanPayload {
     let moved_conn = shadow_conn(dom, new_node);
     let mv = move_removal_context(dom, new_node);
     let mut nd = {
@@ -145,8 +238,8 @@ pub(crate) fn insert_before_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: 
         .get_node(ref_node)
         .and_then(|n| n.parent)
         .unwrap_or(ref_node);
-    let mo = !batch && mo_emit_insertion(gs, dom, parent, new_node, &mv);
-    let payload = scan_insertion(
+    let mo = !batch && mo_emit_insertion(gs, dom, parent, new_node, mv);
+    let mut payload = scan_insertion(
         dom,
         parent,
         new_node,
@@ -154,15 +247,11 @@ pub(crate) fn insert_before_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: 
         &nd,
         &gs.ce_state.borrow(),
     );
-    payload_with_mo(payload, mo)
+    payload.mo = mo;
+    payload
 }
 
-pub(crate) fn remove_child_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: &str) -> String {
-    let child = match parse_nid(arg1) {
-        Some(id) => id,
-        None => return "false".into(),
-    };
-    let batch = arg2 == "b";
+fn remove_scan_impl(gs: &JsState, dom: &DomTree, child: NodeId, batch: bool) -> ScanPayload {
     // Removal record context is pre-removal: parent, neighbours.
     let watching = mo_watching(gs);
     let (rm_parent, rm_prev, rm_next) = if watching {
@@ -198,33 +287,124 @@ pub(crate) fn remove_child_scan(gs: &JsState, dom: &DomTree, arg1: &str, arg2: &
     // The subtree's internal edges survive detachment, so the strip
     // walks the same nodes the pre-removal tree had.
     let nd = gs.named_reg.borrow_mut().unregister_subtree(dom, child);
-    let payload = scan_removal(dom, child, &nd, &gs.ce_state.borrow());
-    payload_with_mo(payload, mo)
+    let mut payload = scan_removal(dom, child, &nd, &gs.ce_state.borrow());
+    payload.mo = mo;
+    payload
 }
 
-/// Standalone subtree scan for insertion paths whose mutation is not
-/// a single append/insert (innerHTML import, parser-driven
-/// construction): same payload shape as the insertion scan. Lets
-/// every insertion pipeline caller retire its querySelectorAll
-/// fallback.
-pub(crate) fn scan_subtree(gs: &JsState, dom: &DomTree, arg1: &str) -> String {
-    let nid = match parse_nid(arg1) {
-        Some(id) => id,
-        None => return "{}".into(),
+// ---- typed ops -------------------------------------------------------------
+
+/// Anti-panic boundary shared with op_dom: a panic unwinding into v8's FFI
+/// frame is a process abort — degrade to the empty scan (all-empty arrays
+/// read as a no-op payload, never a throw) for that call.
+fn scan_guard(f: impl FnOnce() -> ScanPayload + std::panic::UnwindSafe) -> ScanPayload {
+    std::panic::catch_unwind(f).unwrap_or_default()
+}
+
+/// Borrow the realm's shared state + dom the way op_dom_inner does — the
+/// tree mutates through interior mutability, no clone. The returned tuple
+/// borrows `shared`, which the caller must keep alive in a local.
+macro_rules! scan_op_state {
+    ($state:expr, $shared:ident, $gs:ident, $dom:ident) => {
+        let $shared = $state.borrow::<SharedState>().clone();
+        let $gs = $shared.borrow();
+        #[cfg(feature = "screenshot")]
+        $gs.drop_layout();
+        // `return` exits the closure (yielding the empty scan), not the op —
+        // the Ok() wrap happens at the op body.
+        let $dom = match &$gs.dom {
+            Some(d) => d,
+            None => return ScanPayload::default(),
+        };
     };
-    let conn = dom
-        .shadow_including_root(nid)
-        .map(|r| {
-            dom.with_node(r, |n| matches!(n.data, NodeData::Document))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    scan_families(
-        dom,
-        nid,
-        conn,
-        false,
-        &super::named_reg::NamedDelta::default(),
-        &gs.ce_state.borrow(),
-    )
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_scan_append(
+    state: &OpState,
+    parent: i32,
+    child: i32,
+    batch: bool,
+) -> Result<ScanPayload, deno_error::JsErrorBox> {
+    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
+        scan_op_state!(state, shared, gs, dom);
+        append_scan_impl(
+            &gs,
+            dom,
+            NodeId::new(parent.max(0) as u32),
+            NodeId::new(child.max(0) as u32),
+            batch,
+        )
+    })))
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_scan_insert_before(
+    state: &OpState,
+    new_node: i32,
+    ref_node: i32,
+    batch: bool,
+) -> Result<ScanPayload, deno_error::JsErrorBox> {
+    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
+        scan_op_state!(state, shared, gs, dom);
+        insert_before_scan_impl(
+            &gs,
+            dom,
+            NodeId::new(new_node.max(0) as u32),
+            NodeId::new(ref_node.max(0) as u32),
+            batch,
+        )
+    })))
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_scan_remove(
+    state: &OpState,
+    child: i32,
+    batch: bool,
+) -> Result<ScanPayload, deno_error::JsErrorBox> {
+    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
+        scan_op_state!(state, shared, gs, dom);
+        remove_scan_impl(&gs, dom, NodeId::new(child.max(0) as u32), batch)
+    })))
+}
+
+/// Standalone subtree scan for insertion paths whose mutation is not a
+/// single append/insert (innerHTML import, parser-driven construction).
+#[diting_op]
+#[object]
+pub(super) fn op_scan_subtree(
+    state: &OpState,
+    nid: i32,
+) -> Result<ScanPayload, deno_error::JsErrorBox> {
+    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
+        let shared = state.borrow::<SharedState>().clone();
+        let gs = shared.borrow();
+        let dom = match &gs.dom {
+            Some(d) => d,
+            None => return ScanPayload::default(),
+        };
+        let nid = NodeId::new(nid.max(0) as u32);
+        let conn = dom
+            .shadow_including_root(nid)
+            .map(|r| {
+                dom.with_node(r, |n| matches!(n.data, NodeData::Document))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        // Hoist the guard out of the tail expression — closure tails drop
+        // temporaries before locals, which the borrow checker rejects.
+        let ce_states = gs.ce_state.borrow();
+        scan_families(
+            dom,
+            nid,
+            conn,
+            false,
+            &super::named_reg::NamedDelta::default(),
+            &ce_states,
+        )
+    })))
 }

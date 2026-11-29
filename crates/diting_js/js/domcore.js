@@ -145,7 +145,7 @@ class Node {
     // inside the scan crossing itself; `mo` in the payload is the arming
     // flag. Composite passes (_batchInsert) suppress emission — the
     // orchestrator emits the single combined record instead.
-    const scan = _domParse("append_child_scan", this._nid, c._nid + (_batchInsert ? "\0b" : ""));
+    const scan = _scanAppend(this._nid, c._nid, _batchInsert);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     if (scanOk && scanOk.mo) globalThis.__moArm();
     // Insertion into the document instantiates browsing contexts for any
@@ -167,7 +167,7 @@ class Node {
     // `e` is every element nid preorder, `n` the named bearers with raw
     // attr values. Disconnect/untrack/cancel all iterate lists now — the
     // childNodes crossing per tree level the legacy walkers paid is gone.
-    const scan = _domParse("remove_child_scan", c._nid, _batchRemove ? "b" : "");
+    const scan = _scanRemove(c._nid, _batchRemove);
     const scanOk = scan && Array.isArray(scan.e) ? scan : null;
     if (scanOk && scanOk.mo) globalThis.__moArm();
     __disconnectCustomElementsIn(c, scanOk);
@@ -194,9 +194,9 @@ class Node {
     // Both scans run batch-suppressed: a replacement is a single combined
     // record (Chrome truth below), not the remove+insert pair the ops
     // would each emit.
-    const inScan = _domParse("insert_before_scan", newChild._nid, oldChild._nid + "\0b");
+    const inScan = _scanInsertBefore(newChild._nid, oldChild._nid, true);
     const inScanOk = inScan && Array.isArray(inScan.s) ? inScan : null;
-    const outScan = _domParse("remove_child_scan", oldChild._nid, "b");
+    const outScan = _scanRemove(oldChild._nid, true);
     const outScanOk = outScan && Array.isArray(outScan.e) ? outScan : null;
     __disconnectCustomElementsIn(oldChild, outScanOk);
     if (outScanOk) _namedDelta(outScanOk.nd);
@@ -238,7 +238,7 @@ class Node {
     // Same in-crossing reporting as appendChild: where a node is inserted
     // does not decide whether an observer sees it; move removal precedes
     // insertion inside the op.
-    const scan = _domParse("insert_before_scan", n._nid, ref._nid + (_batchInsert ? "\0b" : ""));
+    const scan = _scanInsertBefore(n._nid, ref._nid, _batchInsert);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     if (scanOk && scanOk.mo) globalThis.__moArm();
     if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
@@ -770,7 +770,7 @@ class Element extends Node {
     // The insertion side rides the same scan op: one crossing lists every
     // script/link/style/iframe/bearer the markup built, instead of a scoped
     // querySelectorAll per family.
-    const scan = _domParse("scan_subtree", this._nid);
+    const scan = _scanSubtree(this._nid);
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     const inDoc = _nodeInDocument(this);
     // Detached markup upgrades too (Chrome: constructor + attribute

@@ -24,7 +24,7 @@ pub(crate) fn scan_insertion(
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
-) -> String {
+) -> ScanPayload {
     let conn = dom
         .shadow_including_root(parent)
         .map(|r| {
@@ -98,7 +98,7 @@ fn insertion_ce_reactions(
     conn: bool,
     moved_conn: bool,
     states: &std::collections::HashMap<NodeId, CeNodeState>,
-) -> Vec<serde_json::Value> {
+) -> Vec<(i32, u8)> {
     let mut out = Vec::new();
     for &nid in candidates {
         if !ce_candidate(dom, nid) {
@@ -109,9 +109,9 @@ fn insertion_ce_reactions(
         let connected = st.connected;
         let effectively_connected = if moved_conn { false } else { connected };
         if !upgraded {
-            out.push(serde_json::json!([nid.index() as i32, "u"]));
+            out.push((nid.index() as i32, 1));
         } else if conn && !effectively_connected {
-            out.push(serde_json::json!([nid.index() as i32, "c"]));
+            out.push((nid.index() as i32, 2));
         }
     }
     out
@@ -121,7 +121,7 @@ fn removal_ce_reactions(
     dom: &DomTree,
     candidates: &[NodeId],
     states: &std::collections::HashMap<NodeId, CeNodeState>,
-) -> Vec<serde_json::Value> {
+) -> Vec<(i32, u8)> {
     let mut out = Vec::new();
     for &nid in candidates {
         if !ce_candidate(dom, nid) {
@@ -129,7 +129,7 @@ fn removal_ce_reactions(
         }
         let st = states.get(&nid).copied().unwrap_or_default();
         if st.upgraded && st.connected {
-            out.push(serde_json::json!([nid.index() as i32, "d"]));
+            out.push((nid.index() as i32, 3));
         }
     }
     out
@@ -139,6 +139,24 @@ fn removal_ce_reactions(
 /// predicate (any non-empty id, or a non-empty name on the union of both
 /// registries' tags) is a superset of what either named-access registry can
 /// consume — tracking a non-bearer no-ops, missing one breaks resolution.
+/// The structured scan payload — the binary/typed boundary shape. nid
+/// lists are bare; ce reactions carry a tag code (1=upgrade, 2=connect,
+/// 3=disconnect); nd is the only string section (touched names).
+#[derive(Default)]
+pub(crate) struct ScanPayload {
+    pub conn: bool,
+    pub moved_conn: bool,
+    pub mo: bool,
+    pub s: Vec<i32>,
+    pub l: Vec<i32>,
+    pub y: Vec<i32>,
+    pub f: Vec<i32>,
+    pub e: Vec<i32>,
+    pub ce: Vec<(i32, u8)>,
+    pub dce: Vec<i32>,
+    pub nd: Vec<String>,
+}
+
 pub(crate) fn scan_families(
     dom: &DomTree,
     root: NodeId,
@@ -146,7 +164,7 @@ pub(crate) fn scan_families(
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
-) -> String {
+) -> ScanPayload {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
@@ -177,23 +195,28 @@ pub(crate) fn scan_families(
     }
     let ce_candidates = shadow_including_elements(dom, root);
     let ce = insertion_ce_reactions(dom, &ce_candidates, conn, moved_conn, ce_states);
+    // dce tags are constant disconnect — strip to bare nids for the wire.
     let dce = if moved_conn {
         removal_ce_reactions(dom, &ce_candidates, ce_states)
+            .into_iter()
+            .map(|(nid, _)| nid)
+            .collect()
     } else {
         Vec::new()
     };
-    serde_json::to_string(&serde_json::json!({
-        "c": conn,
-        "s": scripts,
-        "l": links,
-        "y": styles,
-        "f": iframes,
-        "ce": ce,
-        "dce": dce,
-        "mc": moved_conn,
-        "nd": nd.touched,
-    }))
-    .unwrap_or("{}".into())
+    ScanPayload {
+        conn,
+        moved_conn,
+        mo: false,
+        s: scripts,
+        l: links,
+        y: styles,
+        f: iframes,
+        e: Vec::new(),
+        ce,
+        dce,
+        nd: nd.touched.clone(),
+    }
 }
 
 /// Removal-side scan: the same bearer superset but with raw attr values
@@ -206,7 +229,7 @@ pub(crate) fn scan_removal(
     root: NodeId,
     nd: &super::named_reg::NamedDelta,
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
-) -> String {
+) -> ScanPayload {
     let mut elements: Vec<i32> = Vec::new();
     let mut walk = vec![root];
     walk.extend(dom.descendants(root));
@@ -223,10 +246,10 @@ pub(crate) fn scan_removal(
         elements.push(nid.index() as i32);
     }
     let ce_candidates = shadow_including_elements(dom, root);
-    serde_json::to_string(&serde_json::json!({
-        "e": elements,
-        "ce": removal_ce_reactions(dom, &ce_candidates, ce_states),
-        "nd": nd.touched,
-    }))
-    .unwrap_or("{}".into())
+    ScanPayload {
+        ce: removal_ce_reactions(dom, &ce_candidates, ce_states),
+        e: elements,
+        nd: nd.touched.clone(),
+        ..ScanPayload::default()
+    }
 }
