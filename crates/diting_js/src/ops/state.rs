@@ -112,6 +112,11 @@ pub struct JsState {
     /// three-migration roadmap). Mutation and attribute ops maintain it
     /// inside the same crossing as the tree change.
     pub(crate) named_reg: std::cell::RefCell<super::named_reg::NamedRegistry>,
+    /// Custom-element upgrade/connection state per nid (Phase 2 刀1):
+    /// nid -> (upgraded, connected). Owned here so the state survives the
+    /// JS wrapper cache and is keyed to the real node — expandos on
+    /// wrappers were the dual-object-model sync debt this replaces.
+    pub(crate) ce_state: std::cell::RefCell<std::collections::HashMap<NodeId, (bool, bool)>>,
     /// Dialog policy applied by `op_dialog` to subsequent window.confirm/
     /// prompt calls (alert has no answer). Default false = auto-dismiss, so
     /// dialogs can never block: the thread that would show the dialog is the
@@ -521,6 +526,7 @@ impl JsState {
             pending_console_calls: Vec::new(),
             pending_write_nav: std::cell::Cell::new(false),
             named_reg: std::cell::RefCell::new(super::named_reg::NamedRegistry::default()),
+            ce_state: std::cell::RefCell::new(std::collections::HashMap::new()),
             dialog_accept: false,
             dialog_prompt_text: None,
             write_stream: std::cell::RefCell::new(None),

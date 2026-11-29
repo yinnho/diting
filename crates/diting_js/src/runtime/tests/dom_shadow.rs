@@ -589,20 +589,27 @@ fn custom_elements_construct_via_registry_new_is_authorized() {
     let mut rt = setup_runtime("<html><body></body></html>");
     let js = r#"
         globalThis.__log = [];
+        globalThis.__attrs = [];
+        globalThis.__ctors = 0;
         const cls = class MintedEl extends HTMLElement {
-          constructor() { super(); this._made = true; }
+          static observedAttributes = ['data-x'];
+          constructor() { super(); globalThis.__ctors++; this._made = true; }
+          attributeChangedCallback(n, o, v) { globalThis.__attrs.push(n + ':' + o + '>' + v); }
           connectedCallback() { globalThis.__log.push('c'); }
         };
         customElements.define('ce-mint', cls);
         const el = new (customElements.get('ce-mint'))();
         const detachedQuiet = globalThis.__log.join('') === '';
         const wasDetached = el.isConnected === false; // read before insertion
+        el.setAttribute('data-x', '1');
         el.id = 'minted';
         document.body.appendChild(el);
         ({
           tagName: el.tagName,
           detached: wasDetached && detachedQuiet,
           fieldsRan: el._made === true,
+          ctorOnce: globalThis.__ctors === 1,
+          attrBeforeInsert: globalThis.__attrs.join(',') === 'data-x:null>1',
           instanceof: el instanceof cls,
           firedOnInsert: globalThis.__log.join('') === 'c',
           identityAfterInsert: document.getElementById('minted') === el
@@ -615,6 +622,8 @@ fn custom_elements_construct_via_registry_new_is_authorized() {
             "tagName": "CE-MINT",
             "detached": true,
             "fieldsRan": true,
+            "ctorOnce": true,
+            "attrBeforeInsert": true,
             "instanceof": true,
             "firedOnInsert": true,
             "identityAfterInsert": true

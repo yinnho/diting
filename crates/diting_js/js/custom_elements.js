@@ -51,12 +51,13 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
       if (!el) continue;
       const cls = reg.get(el.localName);
       if (!cls) continue;
-      if (!el.__customUpgraded) {
+      const st = _ceGet(el._nid);
+      if (!st[0]) {
         customElements._upgradeElement(el, cls);
-      } else if (!el.__customConnected && el.isConnected) {
+      } else if (!st[1] && el.isConnected) {
         // Connected STATE is tracked whether or not the class defines
         // connectedCallback — the disconnect half keys off this flag.
-        el.__customConnected = true;
+        _ceSet(el._nid, true, true);
         if (typeof el.connectedCallback === 'function') {
           try { el.connectedCallback(); } catch (e) {}
         }
@@ -83,11 +84,12 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
     if (el.nodeType !== 1) continue;
     const cls = reg.get(el.localName);
     if (!cls) continue;
-    if (!el.__customUpgraded) {
+    const st = _ceGet(el._nid);
+    if (!st[0]) {
       // In-document: _upgradeElement fires connectedCallback itself.
       customElements._upgradeElement(el, cls);
-    } else if (!el.__customConnected && el.isConnected) {
-      el.__customConnected = true;
+    } else if (!st[1] && el.isConnected) {
+      _ceSet(el._nid, true, true);
       if (typeof el.connectedCallback === 'function') {
         try { el.connectedCallback(); } catch (e) {}
       }
@@ -105,8 +107,8 @@ function __disconnectMovedElements(scan) {
   if (!reg || !reg.size) return;
   for (const nid of scan.e) {
     const el = _wrapEl(+nid);
-    if (!el || !el.__customConnected) continue;
-    el.__customConnected = false;
+    if (!el || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
+    _ceSetConnected(el, false);
     if (typeof el.disconnectedCallback === 'function') {
       try { el.disconnectedCallback(); } catch (e) {}
     }
@@ -124,8 +126,8 @@ function __disconnectCustomElementsIn(root, scanOk) {
   if (scanOk && Array.isArray(scanOk.e)) {
     for (const nid of scanOk.e) {
       const el = _wrapEl(+nid);
-      if (!el || el.nodeType !== 1 || !el.__customConnected) continue;
-      el.__customConnected = false;
+      if (!el || el.nodeType !== 1 || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
+      _ceSetConnected(el, false);
       if (typeof el.disconnectedCallback === 'function') {
         try { el.disconnectedCallback(); } catch (e) {}
       }
@@ -137,12 +139,40 @@ function __disconnectCustomElementsIn(root, scanOk) {
     const el = queue[i];
     const kids = el.childNodes;
     for (let j = 0; j < kids.length; j++) queue.push(kids[j]);
-    if (el.nodeType !== 1 || !el.__customConnected) continue;
-    el.__customConnected = false;
+    if (el.nodeType !== 1 || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
+    _ceSetConnected(el, false);
     if (typeof el.disconnectedCallback === 'function') {
       try { el.disconnectedCallback(); } catch (e) {}
     }
   }
+}
+
+// --- CE state channel (Phase 2 刀1) ---
+// Upgrade/connection state lives in Rust keyed by nid — never on the
+// wrapper. Expandos were the dual-object-model sync debt: a stale cached
+// wrapper could resurrect dead state onto a recycled nid. The op pair is
+// cheap because only elements whose localName matches a registered CE
+// ever query — ordinary elements never cross.
+function _ceGet(nid) {
+  const r = _domParse("ce_query", String(nid));
+  return (r && r[0]) || [false, false];
+}
+function _ceSet(nid, up, conn) {
+  _dom("ce_mark", nid, (up ? "1" : "0") + "\0" + (conn ? "1" : "0"));
+}
+function _ceNameRegistered(el) {
+  const reg = __customRegistry();
+  return !!(reg && reg.size && reg.has(el.localName));
+}
+function _ceUpgraded(el) { return _ceGet(el._nid)[0]; }
+function _ceConnected(el) { return _ceGet(el._nid)[1]; }
+function _ceSetConnected(el, conn) {
+  const s = _ceGet(el._nid);
+  _ceSet(el._nid, s[0], conn);
+}
+function _ceSetUpgraded(el) {
+  const s = _ceGet(el._nid);
+  _ceSet(el._nid, true, s[1]);
 }
 
 // --- registry class ---
@@ -191,8 +221,8 @@ class CustomElementRegistry {
     }
   }
   _upgradeElement(el, cls) {
-    if (el.__customUpgraded) return;
-    el.__customUpgraded = true;
+    if (_ceUpgraded(el)) return;
+    _ceSetUpgraded(el);
     try {
       // Swap the prototype instead of copying prototype methods onto the
       // instance: the wrapper is per-nid cached (same node, same instance
@@ -219,10 +249,12 @@ class CustomElementRegistry {
         // Mark the connection so the insertion/removal walks can cycle it —
         // the state bit is independent of the callback existing (Chrome
         // fires disconnectedCallback for connect-callback-less classes too).
-        el.__customConnected = true;
+        _ceSet(el._nid, true, true);
         if (typeof el.connectedCallback === 'function') {
           try { el.connectedCallback(); } catch (e) {}
         }
+      } else {
+        _ceSetUpgraded(el);
       }
     } catch (e) {}
   }
@@ -269,7 +301,7 @@ function __ceOption(options, fn, iface, dict) {
 function __ceUpgradeFrom(el, reg, name) {
   if (!el || !reg || !reg._registry) return;
   const cls = reg._registry.get(String(name).toLowerCase());
-  if (cls && !el.__customUpgraded) reg._upgradeElement(el, cls);
+  if (cls && !_ceUpgraded(el)) reg._upgradeElement(el, cls);
 }
 // Chrome 157 initialize: fill registries that are still null, then upgrade
 // those elements against this registry. A registry that is already set
@@ -356,6 +388,9 @@ globalThis.customElements = new CustomElementRegistry();
   d('__disconnectCustomElementsIn', __disconnectCustomElementsIn);
   d('__disconnectMovedElements', __disconnectMovedElements);
   d('__upgradeCustomElementsIn', __upgradeCustomElementsIn);
+  d('_ceNameRegistered', _ceNameRegistered);
+  d('_ceSetUpgraded', _ceSetUpgraded);
+  d('_ceUpgraded', _ceUpgraded);
 }
 // @@EXPORTS-END
 }).call(globalThis); // @@SCOPE-END

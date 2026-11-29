@@ -2,7 +2,7 @@
 //! layer: L2
 //! exposes: __diting_ceCapture, __diting_ceAttrChanged, __diting_ceUpgradeReactions
 //! requires-load: -
-//! requires-call: legacy:customElements
+//! requires-call: legacy:customElements, legacy:_ceUpgraded
 
 // Custom-element attribute reactions (2026-11-03). The registry in bootstrap.js
 // never called attributeChangedCallback: not on upgrade, not for parser-created
@@ -35,11 +35,11 @@ P.expose('__diting_ceCapture', function (cls) {
 });
 
 P.expose('__diting_ceAttrChanged', function (el, name, oldValue, newValue, ns) {
-  if (!el.__customUpgraded || !defs.size) return;
+  if (!defs.size) return;
   const ce = globalThis.customElements;
   const cls = ce && ce._registry ? ce._registry.get(el.localName) : null;
   const def = cls && Object.prototype.isPrototypeOf.call(cls.prototype, el) ? defs.get(cls) : null;
-  if (!def || !def.observed.has(name)) return;
+  if (!def || !def.observed.has(name) || !_ceUpgraded(el)) return;
   try { def.acc.call(el, name, oldValue, newValue, ns == null || ns === '' ? null : String(ns)); } catch (e) {}
 });
 

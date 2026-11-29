@@ -1722,11 +1722,11 @@ P.expose('__diting_ceCapture', function (cls) {
 });
 
 P.expose('__diting_ceAttrChanged', function (el, name, oldValue, newValue, ns) {
-  if (!el.__customUpgraded || !defs.size) return;
+  if (!defs.size) return;
   const ce = globalThis.customElements;
   const cls = ce && ce._registry ? ce._registry.get(el.localName) : null;
   const def = cls && Object.prototype.isPrototypeOf.call(cls.prototype, el) ? defs.get(cls) : null;
-  if (!def || !def.observed.has(name)) return;
+  if (!def || !def.observed.has(name) || !_ceUpgraded(el)) return;
   try { def.acc.call(el, name, oldValue, newValue, ns == null || ns === '' ? null : String(ns)); } catch (e) {}
 });
 

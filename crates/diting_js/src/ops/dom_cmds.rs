@@ -1172,6 +1172,41 @@ pub(crate) fn dom_cmd_create(
             }))
             .unwrap_or("{}".into())
         }
+        // Phase 2 刀1: custom-element state channel. ce_query takes a
+        // comma-separated nid list and returns [[upgraded, connected], …]
+        // positionally — scan-driven reaction paths batch-read state in one
+        // crossing instead of per-element expando lookups. ce_mark writes
+        // one nid's pair: arg2 is "up\0conn" as 0/1 flags.
+        "ce_query" => {
+            let states = gs.ce_state.borrow();
+            let out: Vec<[bool; 2]> = arg1
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let nid = NodeId::new(s.trim().parse::<u32>().unwrap_or(u32::MAX));
+                    let (up, conn) = states.get(&nid).copied().unwrap_or((false, false));
+                    [up, conn]
+                })
+                .collect();
+            serde_json::to_string(&out).unwrap_or("[]".into())
+        }
+        "ce_mark" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                let mut parts = arg2.split('\0');
+                let up = parts.next() == Some("1");
+                let conn = parts.next() == Some("1");
+                let mut states = gs.ce_state.borrow_mut();
+                if !up && !conn {
+                    states.remove(&nid);
+                } else {
+                    states.insert(nid, (up, conn));
+                }
+            }
+            "true".into()
+        }
+        // Node removal recycles nothing by itself, but detached subtrees
+        // lose the connection half of every CE state they hold — the scan
+        // consumer drives those transitions through ce_mark.
         "compare_order" => {
             let a = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let b = NodeId::new(arg2.parse::<u32>().unwrap_or(0));

@@ -980,7 +980,8 @@ class Element extends Node {
     // (#48 + #16) id/name writes re-key BOTH named registries; snapshot the
     // old names before the op drops them.
     const __moOld = globalThis.__mutationObservers?.length ? this.getAttribute(n) : undefined;
-    const __ceOld = this.__customUpgraded ? this.getAttribute(n) : undefined;
+    const __ceUp = _ceNameRegistered(this) && _ceUpgraded(this);
+    const __ceOld = __ceUp ? this.getAttribute(n) : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
     // id/name writes re-key the named registries inside the op (Phase 1) —
     // the response carries the touched-name delta.
@@ -990,7 +991,7 @@ class Element extends Node {
     } else {
       _dom("set_attribute", this._nid, n + "\0" + String(v));
     }
-    if (this.__customUpgraded) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, String(v), null);
+    if (__ceUp) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, String(v), null);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     // A stylesheet link's href/rel changing while connected restarts its
     // fetch in a browser (HTML §the-link-element: "whenever an href is
@@ -1025,9 +1026,10 @@ class Element extends Node {
   setAttributeNS(ns, n, v) {
     n = String(n);
     const __moOld = globalThis.__mutationObservers?.length ? this.getAttributeNS(ns, n) : undefined;
-    const __ceOld = this.__customUpgraded ? this.getAttributeNS(ns, n) : undefined;
+    const __ceUp = _ceNameRegistered(this) && _ceUpgraded(this);
+    const __ceOld = __ceUp ? this.getAttributeNS(ns, n) : undefined;
     _dom("set_attribute", this._nid, n + "\0" + String(v)); // exact name, no HTML folding
-    if (this.__customUpgraded) globalThis.__diting_ceAttrChanged?.(this, n.slice(n.indexOf(":") + 1), __ceOld, String(v), ns);
+    if (__ceUp) globalThis.__diting_ceAttrChanged?.(this, n.slice(n.indexOf(":") + 1), __ceOld, String(v), ns);
     if (globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
@@ -1040,7 +1042,7 @@ class Element extends Node {
     const __moOld = __moHad ? this.getAttribute(n) : undefined;
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
-    const __ceOld = this.__customUpgraded ? this.getAttribute(n) : null;
+    const __ceOld = _ceNameRegistered(this) && _ceUpgraded(this) ? this.getAttribute(n) : null;
     if (n === "id" || n === "name") {
       const __ndr = _domParse("remove_attribute", this._nid, n);
       if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
@@ -1056,7 +1058,7 @@ class Element extends Node {
     n = String(n);
     const __moHad = globalThis.__mutationObservers?.length ? this.getAttributeNS(ns, n) !== null : false;
     const __moOld = __moHad ? this.getAttributeNS(ns, n) : undefined;
-    const __ceOld = this.__customUpgraded ? this.getAttributeNS(ns, n) : null;
+    const __ceOld = _ceNameRegistered(this) && _ceUpgraded(this) ? this.getAttributeNS(ns, n) : null;
     _dom("remove_attribute", this._nid, n);
     if (__ceOld !== null) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, null, ns);
     if (__moHad && globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
