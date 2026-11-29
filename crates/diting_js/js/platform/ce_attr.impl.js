@@ -1,6 +1,6 @@
 //! module: ce_attr
 //! layer: L2
-//! exposes: __diting_ceCapture, __diting_ceAttrInvoke, __diting_ceUpgradeReactions
+//! exposes: __diting_ceCapture, __diting_ceAttrInvoke
 //! requires-load: -
 //! requires-call: legacy:_ceUpgraded
 
@@ -12,11 +12,12 @@
 // same shape as __diting_cloneAttrNs (attributes): define() captures callback +
 // observedAttributes ONCE via __diting_ceCapture (HTML "define" steps - a
 // callback patched onto the prototype later is never called, a getter or plain
-// static field both count, errors reading them abort the define), _upgradeElement
-// fires one reaction per observed attribute already present via
-// __diting_ceUpgradeReactions (before connectedCallback). Attribute writes now
-// produce their reaction records in the Rust attribute ops; this module's
-// remaining write-side face is only the trusted callback invocation. Chrome
+// static field both count, errors reading them abort the define). Upgrade-time
+// reactions — one per observed attribute already present, before
+// connectedCallback — are enumerated by the Rust ce_upgrade_attrs op lazily at
+// drain time (after the constructor, which can add or remove attributes);
+// attribute writes produce their reaction records in the Rust attribute ops.
+// This module's remaining face is only the trusted callback invocation. Chrome
 // fires on every set, same value included, and not for removing an absent
 // attribute — Rust owns both rules. Classes land in the map only when they
 // observe at least one name.
@@ -49,15 +50,6 @@ P.expose('__diting_ceAttrInvoke', function (el, name, oldValue, newValue, ns) {
   }
 });
 
-P.expose('__diting_ceUpgradeReactions', function (el, cls) {
-  const def = defs.get(cls);
-  if (!def) return;
-  for (const at of Array.from(el.attributes)) {
-    const n = at.localName || at.name;
-    if (def.observed.has(n)) { try { def.acc.call(el, n, null, at.value, at.namespaceURI || null); } catch (e) {} }
-  }
-});
-
 if (globalThis.__diting_hide_list && typeof globalThis.__diting_hide_list.push === 'function') {
-  globalThis.__diting_hide_list.push('__diting_ceCapture', '__diting_ceAttrInvoke', '__diting_ceUpgradeReactions');
+  globalThis.__diting_hide_list.push('__diting_ceCapture', '__diting_ceAttrInvoke');
 }

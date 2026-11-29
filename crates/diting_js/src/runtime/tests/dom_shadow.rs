@@ -958,3 +958,79 @@ fn custom_element_attribute_reaction_uses_upgrading_scoped_registry() {
         serde_json::json!("s:data-s:null>1,s:data-s:1>null,w:data-w:null>4")
     );
 }
+
+/// Upgrade-time attribute reactions follow the element's attribute-list
+/// order — not the observedAttributes declaration order — with null old
+/// values, after the constructor and before connectedCallback. Rust owns
+/// the enumeration (ce_upgrade_attrs); JS only invokes the callbacks.
+#[test]
+fn custom_element_upgrade_attribute_reactions_follow_attribute_order() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            const log = [];
+            const el = document.createElement('x-up-attrs');
+            el.setAttribute('data-a', '1');
+            el.setAttribute('data-z', '9');
+            el.setAttribute('data-b', '2');
+            document.body.appendChild(el);
+            class XUpAttrs extends HTMLElement {
+              static observedAttributes = ['data-b', 'data-a'];
+              constructor() { super(); log.push('ctor'); }
+              attributeChangedCallback(n, o, v) { log.push('ac:' + n + ':' + o + '>' + v); }
+              connectedCallback() { log.push('conn'); }
+            }
+            customElements.define('x-up-attrs', XUpAttrs);
+            log.join(',')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("ctor,ac:data-a:null>1,ac:data-b:null>2,conn")
+    );
+}
+
+/// The upgrade-time enumeration is lazy — it runs after the constructor,
+/// so constructor-authored mutations shape what fires. The element is
+/// already upgraded while its constructor runs: a constructor write to an
+/// observed attribute fires through the write path immediately, and the
+/// post-construction enumeration then covers every observed attribute
+/// still present (constructor-added ones included, always with a null
+/// old value); a constructor-removed attribute is absent from the
+/// enumeration entirely.
+#[test]
+fn custom_element_upgrade_attribute_enumeration_is_lazy() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            const log = [];
+            const el = document.createElement('x-lazy-attrs');
+            el.setAttribute('data-kept', '1');
+            el.setAttribute('data-dropped', '1');
+            document.body.appendChild(el);
+            class XLazyAttrs extends HTMLElement {
+              static observedAttributes = ['data-kept', 'data-dropped', 'data-added'];
+              constructor() {
+                super();
+                this.setAttribute('data-added', 'x');
+                this.removeAttribute('data-dropped');
+                log.push('ctor');
+              }
+              attributeChangedCallback(n, o, v) { log.push('ac:' + n + ':' + o + '>' + v); }
+              connectedCallback() { log.push('conn'); }
+            }
+            customElements.define('x-lazy-attrs', XLazyAttrs);
+            log.join(',')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!(
+            "ac:data-added:null>x,ac:data-dropped:1>null,ctor,ac:data-kept:null>1,ac:data-added:null>x,conn"
+        )
+    );
+}

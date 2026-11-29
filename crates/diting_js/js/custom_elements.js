@@ -258,8 +258,17 @@ class CustomElementRegistry {
       finally { __ceUpgradeTarget = prev; }
       // Upgrade reactions: one attributeChangedCallback(name, null, value)
       // per observed attribute already present, before connectedCallback
-      // (Chrome probe: ctor, acc name, acc url, conn) — the ce_attr module.
-      globalThis.__diting_ceUpgradeReactions?.(el, cls);
+      // (Chrome probe: ctor, acc name, acc url, conn). Rust enumerates the
+      // attribute list lazily — after the constructor, since constructor
+      // code can add or remove attributes — and hit-tests the upgrading
+      // registry's captured observed list; JS only invokes the author
+      // callbacks in order through the trusted drain face.
+      const upAttrs = _domParse("ce_upgrade_attrs", String(el._nid));
+      if (Array.isArray(upAttrs)) {
+        for (const ua of upAttrs) {
+          globalThis.__diting_ceAttrInvoke?.(el, ua[0], ua[1], ua[2], ua[3]);
+        }
+      }
       if (el.isConnected) {
         // Mark the connection so the insertion/removal walks can cycle it —
         // the state bit is independent of the callback existing (Chrome

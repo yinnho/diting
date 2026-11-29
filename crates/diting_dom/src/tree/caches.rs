@@ -75,6 +75,30 @@ impl DomTree {
         old
     }
 
+    /// The namespaced write: the namespace is DOM state and belongs on the
+    /// stored attribute (custom-element reactions, serialization and clones
+    /// all read it back), keyed by (namespace, local) like the spec's
+    /// attribute list. The invalidation stamp keys off the qualified name —
+    /// the matcher only reads class/id/style, which never carry a prefix.
+    pub fn set_attribute_ns_noted(
+        &self,
+        id: NodeId,
+        ns: &str,
+        qualified: &str,
+        value: &str,
+    ) -> Option<String> {
+        let local = qualified
+            .rsplit_once(':')
+            .map(|(_, l)| l)
+            .unwrap_or(qualified);
+        let old = self
+            .with_node(id, |n| n.get_attribute_ns(ns, local).map(str::to_string))
+            .flatten();
+        self.with_node_mut(id, |n| n.set_attribute_ns(ns, qualified, value.to_string()));
+        self.note_attr_change(id, qualified, old.as_deref(), Some(value));
+        old
+    }
+
     /// Hover/active/focus moved (tree/state.rs): only rules using those
     /// pseudo-classes re-match, document-wide (`:focus-within`, `:hover`
     /// up the chain and every descendant-combinator subject under it).
