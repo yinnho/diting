@@ -386,6 +386,63 @@ mod tree_tests {
     }
 
     #[test]
+    fn test_descendants_iter_matches_eager_order() {
+        // The lazy cursor must yield exactly the eager descendants() order —
+        // pre-order document order — on a tree with mixed depths, wide sibling
+        // runs, and leaf-only branches: query results depend on tree order.
+        let tree = crate::tree_sink::parse_html(
+            r#"<html><body><div id="a"><p>1</p><p>2<span>deep</span></p></div><div id="b"><section><article><em>x</em></article></section></div><ul><li>i1</li><li>i2</li><li>i3</li></ul></body></html>"#,
+        );
+        let doc = tree.document();
+        let eager = tree.descendants(doc);
+        let lazy: Vec<_> = tree.descendants_iter(doc).collect();
+        assert_eq!(eager, lazy, "lazy cursor must reproduce eager pre-order");
+        assert!(lazy.len() > 10, "fixture must be non-trivial");
+
+        // Scoped root: the subtree walk yields exactly the eager subtree
+        // walk and never the root itself or its siblings.
+        let a = tree.query_selector("#a").unwrap().unwrap();
+        assert_eq!(
+            tree.descendants(a),
+            tree.descendants_iter(a).collect::<Vec<_>>()
+        );
+        let li = tree.query_selector("li").unwrap().unwrap();
+        assert_eq!(
+            tree.descendants(li),
+            tree.descendants_iter(li).collect::<Vec<_>>()
+        );
+
+        // Early exit after the first item must observe the same head — the
+        // property querySelector's first-hit semantics rely on.
+        let first_lazy = tree.descendants_iter(doc).next();
+        assert_eq!(first_lazy, eager.first().copied());
+    }
+
+    #[test]
+    fn test_descendants_iter_survives_forced_cycles() {
+        // Same forced-corruption contract as the eager walk: a cyclic
+        // parent/sibling graph must terminate, not hang the engine.
+        let tree = DomTree::new();
+        let doc = tree.document();
+        let a = tree.new_node(NodeData::Text {
+            contents: "a".into(),
+        });
+        let b = tree.new_node(NodeData::Text {
+            contents: "b".into(),
+        });
+        tree.append_child(doc, a);
+        tree.append_child(doc, b);
+        tree.with_node_mut(a, |n| n.next_sibling = Some(b));
+        tree.with_node_mut(b, |n| n.next_sibling = Some(a));
+        let count = tree.descendants_iter(doc).count();
+        assert!(
+            count <= tree.node_slot_count() + 1,
+            "descendants_iter ran away: {}",
+            count
+        );
+    }
+
+    #[test]
     fn test_set_attribute_matches_qualified_name() {
         // A parsed namespaced attribute stores prefix separately from the local
         // name (xlink:href -> prefix="xlink", local="href"). set_attribute must

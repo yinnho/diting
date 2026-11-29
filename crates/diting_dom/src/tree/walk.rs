@@ -110,6 +110,36 @@ impl DomTree {
         result
     }
 
+    /// Lazy pre-order descendant walk (document order, root excluded).
+    ///
+    /// `descendants()` collects the whole subtree into a Vec up front —
+    /// right for consumers that need the full list, but a first-match
+    /// consumer (querySelector) paid the entire O(subtree) collection plus
+    /// one scratch Vec allocation per node even when the first node hit.
+    /// The cursor walks first_child/next_sibling/parent links with O(1)
+    /// memory and holds the tree borrow only for the single step being
+    /// computed, so callers can run selector matching between steps with
+    /// no borrow held across the match.
+    pub fn descendants_iter(&self, node_id: NodeId) -> DescendantsIter<'_> {
+        let (first, slots) = {
+            let inner = self.inner.borrow();
+            let first = inner
+                .nodes
+                .get(node_id.index())
+                .and_then(|n| n.as_ref())
+                .and_then(|n| n.first_child);
+            // Slot count, not len(): len() filters the whole table per call,
+            // which would re-impose the O(n) cost this cursor exists to avoid.
+            (first, inner.nodes.len())
+        };
+        DescendantsIter {
+            tree: self,
+            root: node_id,
+            next: first,
+            remaining: slots + 1,
+        }
+    }
+
     pub fn ancestors(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
         let mut result = Vec::new();
@@ -158,5 +188,55 @@ impl DomTree {
             }
         }
         false
+    }
+}
+
+/// Lazy pre-order descendant cursor — see `DomTree::descendants_iter`.
+pub struct DescendantsIter<'a> {
+    tree: &'a DomTree,
+    root: NodeId,
+    next: Option<NodeId>,
+    remaining: usize,
+}
+
+impl Iterator for DescendantsIter<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        let node = self.next?;
+        if self.remaining == 0 {
+            self.next = None;
+            return None;
+        }
+        self.remaining -= 1;
+        let inner = self.tree.inner.borrow();
+        let at = |id: NodeId| inner.nodes.get(id.index()).and_then(|n| n.as_ref());
+        // Pre-order successor: first child wins; otherwise climb toward the
+        // root until a node with a next sibling appears, stopping at the
+        // subtree root — the root itself and anything above or beside it is
+        // never yielded.
+        self.next = if let Some(first) = at(node).and_then(|n| n.first_child) {
+            Some(first)
+        } else {
+            let mut found = None;
+            let mut cur = node;
+            // The climb loops forever only on a cyclic parent chain; bound it
+            // by the slot count, same verdict as the eager walk's caps.
+            for _ in 0..=inner.nodes.len() {
+                if cur == self.root {
+                    break;
+                }
+                if let Some(sibling) = at(cur).and_then(|n| n.next_sibling) {
+                    found = Some(sibling);
+                    break;
+                }
+                match at(cur).and_then(|n| n.parent) {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            found
+        };
+        Some(node)
     }
 }

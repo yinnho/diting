@@ -77,7 +77,9 @@ impl DomTree {
         );
         self.bind_query_scope(&mut context, root);
 
-        for desc_id in self.descendants(root) {
+        // Lazy walk: a first-hit match exits without paying the eager
+        // descendants() collection for the rest of the subtree.
+        for desc_id in self.descendants_iter(root) {
             let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
             if is_element {
                 let element = DomElement::new(self, desc_id);
@@ -133,7 +135,7 @@ impl DomTree {
         self.bind_query_scope(&mut context, root);
         let mut results = Vec::new();
 
-        for desc_id in self.descendants(root) {
+        for desc_id in self.descendants_iter(root) {
             let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
             if is_element {
                 let element = DomElement::new(self, desc_id);
