@@ -213,5 +213,54 @@
     return [beforeFrag, afterFrag];
   })();
 
+  // In-order execution queue (the async=false lazy-loader idiom): the http
+  // script inserted FIRST settles later than the data: script inserted
+  // second — a loopback round trip is genuinely slower than a data: decode —
+  // yet insertion order must win. pj.js is served by probe_run.py and pushes
+  // 'http' into window.__ord. Each scenario resets __ord and waits for BOTH
+  // members to settle before yielding, so no straggler can cross into the
+  // next scenario's window (the probe's isolation law holds by draining).
+  out['inorder-http-vs-data'] = await (async () => {
+    window.__ord = [];
+    const s1 = document.createElement('script');
+    s1.async = false;
+    s1.src = 'pj.js';
+    document.body.appendChild(s1);
+    const s2 = document.createElement('script');
+    s2.async = false;
+    s2.src = 'data:text/javascript,window.__ord.push("data")';
+    document.body.appendChild(s2);
+    for (let i = 0; i < 40 && window.__ord.length < 2; i++) await tick();
+    return window.__ord.join(',');
+  })();
+
+  out['inorder-control-data-first'] = await (async () => {
+    window.__ord = [];
+    const s1 = document.createElement('script');
+    s1.async = false;
+    s1.src = 'data:text/javascript,window.__ord.push("data")';
+    document.body.appendChild(s1);
+    const s2 = document.createElement('script');
+    s2.async = false;
+    s2.src = 'pj.js';
+    document.body.appendChild(s2);
+    for (let i = 0; i < 40 && window.__ord.length < 2; i++) await tick();
+    return window.__ord.join(',');
+  })();
+
+  // Control: async never set means force-async survives, so the scripts are
+  // NOT queue members — the fast data: script executes first.
+  out['inorder-default-async-unordered'] = await (async () => {
+    window.__ord = [];
+    const s1 = document.createElement('script');
+    s1.src = 'pj.js';
+    document.body.appendChild(s1);
+    const s2 = document.createElement('script');
+    s2.src = 'data:text/javascript,window.__ord.push("data")';
+    document.body.appendChild(s2);
+    for (let i = 0; i < 40 && window.__ord.length < 2; i++) await tick();
+    return window.__ord.join(',');
+  })();
+
   return JSON.stringify(out);
 })()

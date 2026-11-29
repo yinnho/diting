@@ -5031,7 +5031,9 @@ function byId(el, id) {
 
 // ---- script.async: the "force async" flag (createElement scripts start
 // force-async; parser scripts follow the attribute; any set clears it).
-const asyncCleared = new WeakSet();
+// The flag mirror lives in Rust (op_script_async_clear) — the in-order
+// execution queue's preparation verdict reads it there; the getter asks
+// the same state so both faces can never drift.
 function parserCreated(el) {
   const idx = globalThis.__parserScriptIdx;
   return !!(idx && el._nid !== undefined && el._nid !== null && idx.has(el._nid));
@@ -5067,7 +5069,7 @@ function os(el) { let s = outState.get(el); if (!s) { s = { override: false, dfl
 const trackCache = new WeakMap();
 
 const GET = {
-  'Script.async'(el) { return el.hasAttribute('async') || (!asyncCleared.has(el) && !parserCreated(el)); },
+  'Script.async'(el) { return el.hasAttribute('async') || (!_OPS.op_script_async_cleared_q(el._nid) && !parserCreated(el)); },
   'Title.text'(el) { return nodeText.get.call(el); },
   'Script.text'(el) { return nodeText.get.call(el); },
   'Script.textContent'(el) { return nodeText.get.call(el); },
@@ -5180,7 +5182,7 @@ function setUlong(el, a, v, name, iface, fn) {
 
 const SET = {
   'Script.async'(el, v) {
-    asyncCleared.add(el);
+    _OPS.op_script_async_clear(el._nid);
     if (v) el.setAttribute('async', ''); else el.removeAttribute('async');
   },
   // DOMString conversion: null reads back 'null' (truth Title.text/Script.text)

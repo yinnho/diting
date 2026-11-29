@@ -396,6 +396,65 @@ async fn test_dynamic_data_url_script_executes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_inorder_async_false_queue_orders_execution() {
+    // The async=false lazy-loader idiom: dynamic scripts whose async IDL was
+    // set false must execute in insertion order even when a later script's
+    // fetch settles first. This test inverts completion order
+    // deterministically: the first script points at a closed port, so its
+    // transport failure plus the one retry delay settles long after the
+    // second script's data: URL has decoded. Without the queue the log is
+    // ["x2","e1"]; correct in-order semantics give ["e1","x2"] — the first
+    // member's failure completes its slot (never deadlocking the queue) and
+    // only then does the second execute.
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"async () => {
+            globalThis.__ord = [];
+            const s1 = document.createElement('script');
+            s1.src = 'http://127.0.0.1:1/never.js';
+            s1.async = false;
+            s1.addEventListener('error', () => __ord.push('e1'));
+            document.body.appendChild(s1);
+            const s2 = document.createElement('script');
+            s2.src = 'data:text/javascript,window.__ord.push("x2")';
+            s2.async = false;
+            document.body.appendChild(s2);
+            await new Promise(r => setTimeout(r, 400));
+            return __ord;
+        }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(result.value.unwrap(), serde_json::json!(["e1", "x2"]));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_default_async_dynamic_scripts_stay_unordered() {
+    // Control: async never touched means force-async is still set, so both
+    // scripts run as their fetches settle — no queue. The data: script
+    // settles first and must execute first; anything else means the queue
+    // swallowed members it has no business holding.
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"async () => {
+            globalThis.__ord = [];
+            const s1 = document.createElement('script');
+            s1.src = 'http://127.0.0.1:1/never.js';
+            s1.addEventListener('error', () => __ord.push('e1'));
+            document.body.appendChild(s1);
+            const s2 = document.createElement('script');
+            s2.src = 'data:text/javascript,window.__ord.push("x2")';
+            document.body.appendChild(s2);
+            await new Promise(r => setTimeout(r, 400));
+            return __ord;
+        }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(result.value.unwrap(), serde_json::json!(["x2", "e1"]));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_dynamic_data_url_script_invalid_base64_errors() {
     // Upstream f841205: a payload whose length % 4 === 1 can never be
     // valid base64; the decoder must throw instead of executing garbage,

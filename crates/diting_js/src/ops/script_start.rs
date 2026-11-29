@@ -174,12 +174,80 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         "classic"
     };
     let shape = if src_attr.is_some() { "src" } else { "inline" };
+    // In-order execution (the async=false lazy-loader idiom): classic
+    // scripts with no async content attribute whose force-async flag the
+    // IDL setter cleared join the per-document queue HERE — insertion into
+    // the queue is part of script preparation per spec, so it rides the
+    // same atomic op rather than a second crossing.
+    // Only external scripts join the queue — inline ones never fetch, so
+    // they execute in their insertion step regardless of force-async.
+    let inorder = flavor == "classic"
+        && src_attr.is_some()
+        && attr("async").is_none()
+        && state.script_async_cleared.borrow().contains(&node_id);
+    if inorder {
+        state.script_iorder.borrow_mut().push_back(node_id);
+    }
     serde_json::json!({
         "kind": format!("{}-{}", flavor, shape),
         "src": src_attr,
         "code": code,
+        "inorder": inorder,
     })
     .to_string()
+}
+
+/// The async IDL setter mirror: any set clears the spec's force-async flag.
+/// Content-attribute mutation stays in the JS setter; this is the part of
+/// the flag state the preparation verdict reads.
+#[diting_op]
+pub(super) fn op_script_async_clear(state: &OpState, nid: u32) {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    state
+        .script_async_cleared
+        .borrow_mut()
+        .insert(NodeId::new(nid));
+}
+
+/// Getter face of the async IDL reflection: was the IDL ever set on this
+/// element? The full reflection also weighs the content attribute and
+/// parser-createdness, both of which the JS getter has cheaper access to —
+/// this op answers only the flag mirror's half.
+#[diting_op]
+pub(super) fn op_script_async_cleared_q(state: &OpState, nid: u32) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    let flags = state.script_async_cleared.borrow();
+    flags.contains(&NodeId::new(nid))
+}
+
+/// An in-order script's fetch settled (success or failure — the slot
+/// completes either way). Marks it ready and drains the contiguous ready
+/// head of the queue, returning the now-executable nids as a comma-separated
+/// list IN EXECUTION ORDER. Bodies never cross the bridge: they live in the
+/// JS fetcher keyed by nid, the queue is pure scheduling state.
+#[diting_op]
+#[string]
+pub(super) fn op_script_iorder_complete(state: &OpState, nid: u32) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    state
+        .script_iorder_ready
+        .borrow_mut()
+        .insert(NodeId::new(nid));
+    let mut out = Vec::new();
+    loop {
+        let head = state.script_iorder.borrow().front().copied();
+        let Some(head) = head else { break };
+        if !state.script_iorder_ready.borrow().contains(&head) {
+            break;
+        }
+        state.script_iorder.borrow_mut().pop_front();
+        state.script_iorder_ready.borrow_mut().remove(&head);
+        out.push(head.index().to_string());
+    }
+    out.join(",")
 }
 
 /// Atomically claim a stylesheet link's fetch URL: false when the same URL

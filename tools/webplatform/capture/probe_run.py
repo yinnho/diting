@@ -35,6 +35,12 @@ WS_PORT = _ws.sockets[0].getsockname()[1]
 threading.Thread(target=_loop.run_forever, daemon=True).start()
 page = page.replace("__WS_PORT__", str(WS_PORT))
 d = tempfile.mkdtemp(); open(os.path.join(d, "p.html"), "w", encoding="utf8").write(page)
+# A real JS file over loopback HTTP: ordering probes (async=false in-order
+# queue semantics) need a fetch that is genuinely slower than a data: URL
+# decode. Writes to the probe's own __ord array when present so execution
+# order is observable in one timeline.
+open(os.path.join(d, "pj.js"), "w", encoding="utf8").write(
+    "window.__ord&&window.__ord.push('http');")
 class H(http.server.SimpleHTTPRequestHandler):
     def __init__(s, *a, **k): super().__init__(*a, directory=d, **k)
     def log_message(s, *a): pass

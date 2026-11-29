@@ -59,6 +59,36 @@ function _decodeDataScriptUrl(url) {
   return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
+// In-order execution queue drain (the async=false lazy-loader idiom).
+// Rust owns the queue — insertion order, readiness, the contiguous-head
+// pop (op_script_iorder_complete). JS keeps what is author-facing: the
+// bodies themselves, keyed by nid until their slot reaches the head, and
+// the eval + load/error events. A failure completes the slot exactly like
+// a success (the entry carries failed:true) so one dead script never
+// deadlocks the rest of the queue.
+const iorderBodies = new Map();
+function __drainIorder(nid) {
+  const runlist = _OPS.op_script_iorder_complete(nid) || '';
+  for (const rn of String(runlist).split(',')) {
+    if (!rn) continue;
+    const enid = +rn;
+    const entry = iorderBodies.get(enid);
+    iorderBodies.delete(enid);
+    if (!entry) continue;
+    const el = typeof _wrapEl === 'function' ? _wrapEl(enid) : null;
+    if (entry.body != null && !entry.failed) {
+      const prev = globalThis.__currentScriptNid;
+      globalThis.__currentScriptNid = enid;
+      try { (0, eval)(entry.body); }
+      catch (e) { globalThis.__diting_reportUncaughtError(e, entry.url); }
+      finally { globalThis.__currentScriptNid = prev || 0; }
+      try { el && el.dispatchEvent(new Event('load')); } catch (e) {}
+    } else {
+      try { el && el.dispatchEvent(new Event('error')); } catch (e) {}
+    }
+  }
+}
+
 function __prepareInsertedScript(script) {
   // The whole decision tree — type triage, the empty-script-consumes-no-slot
   // rule, the already-started claim — is one atomic Rust op (the spec's
@@ -189,7 +219,14 @@ function __prepareInsertedScript(script) {
               body = await fetchOnce();
             }
           }
-          if (body) {
+          if (prep.inorder) {
+            // Force-async member: execution order is the queue's, not fetch
+            // completion order. The body parks by nid; completing the slot
+            // drains the contiguous-ready head — possibly several scripts
+            // whose bodies arrived while their predecessors were in flight.
+            iorderBodies.set(script._nid, { body: body, url: fullUrl });
+            __drainIorder(script._nid);
+          } else if (body) {
             globalThis.__currentScriptNid = script._nid;
             try { (0, eval)(body); }
             catch(e) { globalThis.__diting_reportUncaughtError(e, fullUrl); }
@@ -201,13 +238,24 @@ function __prepareInsertedScript(script) {
         // first made onload fire twice. CKEditor's scriptLoader deletes its
         // pending-callback map on the first completion, so the second run
         // threw "Cannot read properties of undefined (reading 'length')"
-        // and killed the source-import editor mount (#121).
-        try { script.dispatchEvent(new Event('load')); } catch(e) {}
+        // and killed the source-import editor mount (#121). In-order members
+        // fire from the queue drain instead — their moment is the slot's,
+        // not the fetch's.
+        if (!prep.inorder) {
+          try { script.dispatchEvent(new Event('load')); } catch(e) {}
+        }
       } catch(e) {
         console.error('Dynamic script fetch error (' + fullUrl + '):', e.message);
-        // dispatchEvent fires both the onerror property handler and
-        // registered listeners (a listener-only consumer still sees failures).
-        try { script.dispatchEvent(new Event('error')); } catch(ex) {}
+        if (prep.inorder) {
+          // A failed member still completes its queue slot — Chrome fires
+          // error on it and proceeds to the next in-order script.
+          iorderBodies.set(script._nid, { failed: true, url: fullUrl });
+          __drainIorder(script._nid);
+        } else {
+          // dispatchEvent fires both the onerror property handler and
+          // registered listeners (a listener-only consumer still sees failures).
+          try { script.dispatchEvent(new Event('error')); } catch(ex) {}
+        }
       }
     })();
   } else {

@@ -170,6 +170,18 @@ pub struct JsState {
     /// not author-visible object state, and nid-keying survives wrapper
     /// re-creation exactly like the CE tables.
     pub(crate) sheet_link_claims: RefCell<std::collections::HashMap<NodeId, String>>,
+    /// Scripts whose async IDL was set (the spec's force-async flag cleared).
+    /// In-order execution applies when the async content attribute is absent
+    /// AND the flag is cleared — the `s.async = false` lazy-loader idiom.
+    pub(crate) script_async_cleared: RefCell<HashSet<NodeId>>,
+    /// The in-order execution queue: dynamically inserted classic scripts
+    /// with async=false wait here in insertion order. A script may execute
+    /// only when every predecessor has completed (fetch success OR failure —
+    /// the slot completes either way, matching the spec's "the script is
+    /// ready" path for erroring fetches).
+    pub(crate) script_iorder: RefCell<std::collections::VecDeque<NodeId>>,
+    /// In-order scripts whose fetch has settled, awaiting their turn.
+    pub(crate) script_iorder_ready: RefCell<HashSet<NodeId>>,
     /// HTML's per-script "already started" flag. This is native page state
     /// rather than wrapper state, because it must survive moves and clones and
     /// because fragment parsing can create nodes before a JS wrapper exists.
@@ -567,6 +579,9 @@ impl JsState {
             write_stream: std::cell::RefCell::new(None),
             xpath_snapshot_cache: std::cell::RefCell::new(None),
             sheet_link_claims: RefCell::new(std::collections::HashMap::new()),
+            script_async_cleared: RefCell::new(HashSet::new()),
+            script_iorder: RefCell::new(std::collections::VecDeque::new()),
+            script_iorder_ready: RefCell::new(HashSet::new()),
             already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
             blob_store: Rc::new(RefCell::new(HashMap::new())),
