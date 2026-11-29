@@ -87,6 +87,59 @@ pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector:
         .unwrap_or(-1)
 }
 
+/// querySelector/querySelectorAll in one typed crossing each (Phase 5
+/// continuation): the tree already owns the whole walk — the string op only
+/// ever serialized the root nid + selector in and the id list out (JSON for
+/// the -all shape, reparsed in JS). A negative root nid means the document
+/// root, which is exactly what the legacy unscoped `query_selector` command
+/// did; element/fragment receivers pass their own nid for the scoped walk.
+/// Parse/unsupported-selector errors keep the legacy face's verdict: no
+/// match / empty list.
+fn query_root(dom: &DomTree, nid: i32) -> NodeId {
+    if nid < 0 {
+        dom.document()
+    } else {
+        NodeId::new(nid as u32)
+    }
+}
+
+#[diting_op]
+pub(super) fn op_query_selector(state: &OpState, nid: i32, #[string] selector: String) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.query_selector_from(query_root(dom, nid), &selector)
+        .ok()
+        .flatten()
+        .map(|id| id.index() as i32)
+        .unwrap_or(-1)
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_query_selector_all(
+    state: &OpState,
+    nid: i32,
+    #[string] selector: String,
+) -> Result<NodeIdList, deno_error::JsErrorBox> {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return Ok(NodeIdList(Vec::new())),
+    };
+    Ok(NodeIdList(
+        dom.query_selector_all_from(query_root(dom, nid), &selector)
+            .unwrap_or_default()
+            .iter()
+            .map(|id| id.index() as i32)
+            .collect(),
+    ))
+}
+
 #[diting_op]
 pub(super) fn op_document_body(state: &OpState) -> i32 {
     let gs = state.borrow::<SharedState>().clone();

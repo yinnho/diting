@@ -326,7 +326,7 @@ function _animationCheckIn(root, solo) {
     const stamp = solo ? 0 : (_animInsertStamp.get(root) || 0);
     if (!solo) {
       for (const sel of ["[class]", "[style]"]) {
-        const ids = _domParse("query_selector_all_scoped", root._nid, sel) || [];
+        const ids = _OPS.op_query_selector_all(root._nid, sel) || [];
         for (const id of ids) {
           if (walk.length >= 128) break;
           const el = _wrapEl(+id);

@@ -1115,7 +1115,7 @@ class Element extends Node {
   }
   getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns ?? "") + "\0" + String(n)); }
   querySelector(s) {
-    const id = +_dom("query_selector_scoped", this._nid, s);
+    const id = _OPS.op_query_selector(this._nid, s);
     // Parser-order visibility (#120): if the engine's first match is a script
     // the parser has not reached yet, fall back to the filtered list so the
     // caller gets the first *visible* match, not null-with-phantoms.
@@ -1123,7 +1123,7 @@ class Element extends Node {
     return _wrapEl(id);
   }
   querySelectorAll(s) {
-    const ids = _parserVisibleIds(_domParse("query_selector_all_scoped", this._nid, s) || []);
+    const ids = _parserVisibleIds(_OPS.op_query_selector_all(this._nid, s) || []);
     return _nodeList(ids.map(_wrapEl).filter(Boolean));
   }
   getElementsByTagName(t) { return __diting_mkCollection(this.querySelectorAll(t)); }
@@ -3311,12 +3311,14 @@ class Document extends Node {
     return needle === "" ? null : _wrapEl(+_dom("get_element_by_id", needle));
   }
   querySelector(s) {
-    const id = +_dom("query_selector", s);
+    // -1 roots the walk at the document — what the legacy unscoped string
+    // command did; the live document's nid IS the document node anyway.
+    const id = _OPS.op_query_selector(-1, s);
     if (_parserScriptHidden(id)) return this.querySelectorAll(s)[0] || null;
     return _wrapEl(id);
   }
   querySelectorAll(s) {
-    const ids = _parserVisibleIds(_domParse("query_selector_all", s) || []);
+    const ids = _parserVisibleIds(_OPS.op_query_selector_all(-1, s) || []);
     return _nodeList(ids.map(_wrapEl).filter(Boolean));
   }
   getElementsByTagName(t) { return __diting_mkCollection(this.querySelectorAll(t)); }
@@ -3654,7 +3656,7 @@ class DocumentFragment extends Node {
   // 刀56/57: no innerHTML here — Chrome's DocumentFragment.prototype has none
   // (a plain fragment answers undefined); ShadowRoot owns its own pair below.
   querySelector(s) {
-    const id = +_dom("query_selector_scoped", this._nid, s);
+    const id = _OPS.op_query_selector(this._nid, s);
     // Parser-order visibility (#120): if the engine's first match is a script
     // the parser has not reached yet, fall back to the filtered list so the
     // caller gets the first *visible* match, not null-with-phantoms.
@@ -3662,7 +3664,7 @@ class DocumentFragment extends Node {
     return _wrapEl(id);
   }
   querySelectorAll(s) {
-    const ids = _parserVisibleIds(_domParse("query_selector_all_scoped", this._nid, s) || []);
+    const ids = _parserVisibleIds(_OPS.op_query_selector_all(this._nid, s) || []);
     return _nodeList(ids.map(_wrapEl).filter(Boolean));
   }
   get children() {

@@ -222,6 +222,81 @@ fn test_query_selector_all() {
     assert_eq!(count.as_f64().unwrap() as i64, 3);
 }
 
+/// Typed querySelector/querySelectorAll faces (Phase 5): the tree walk is
+/// unchanged, but the crossing is now `_OPS.op_query_selector*` instead of
+/// the string multiplexer — pin the edge semantics the migration must not
+/// drift on: live mutation freshness, detached-subtree scoping, fragment
+/// rooting, :scope binding, and the legacy verdict for unparsable selectors
+/// (no match, never a throw).
+#[test]
+fn query_selector_typed_path_semantics() {
+    let mut rt = setup_runtime(
+        r#"<div id="host"><span class="x">a</span></div><div id="other"><span class="x">b</span></div>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"
+            JSON.stringify((() => {
+                const host = document.getElementById('host');
+                const r = {};
+                // Freshness: a node appended after the first query appears
+                // in the next one; a removed node disappears.
+                r.before = host.querySelectorAll('.x').length;
+                const extra = document.createElement('span');
+                extra.className = 'x';
+                host.appendChild(extra);
+                r.afterAppend = host.querySelectorAll('.x').length;
+                host.removeChild(extra);
+                r.afterRemove = host.querySelectorAll('.x').length;
+                // Scoping: the host subtree never sees #other's span.
+                r.scopedText = host.querySelector('.x').textContent;
+                r.docSeesBoth = document.querySelectorAll('.x').length;
+                // Detached root: a fragment query resolves inside the
+                // fragment only, and a detached element scopes likewise.
+                const frag = document.createDocumentFragment();
+                const inner = document.createElement('div');
+                inner.innerHTML = '<p class="y">frag</p>';
+                frag.appendChild(inner);
+                r.fragHit = frag.querySelector('.y').textContent;
+                r.fragMiss = frag.querySelector('.x') === null;
+                r.detached = inner.querySelectorAll('.y').length;
+                // :scope stays bound to the receiver on the typed path.
+                r.scopeHit = host.querySelector(':scope > .x') !== null;
+                r.scopeDoc = document.querySelector(':scope') === document.documentElement;
+                // Legacy verdict on unparsable selectors: null/empty, no throw.
+                r.invalidOne = document.querySelector('###') === null;
+                r.invalidAll = document.querySelectorAll('###').length;
+                r.invalidScoped = host.querySelector('###') === null;
+                // No-match is null, and the document face does not match the
+                // document element for element-only descendant walks.
+                r.miss = document.querySelector('.zzz') === null;
+                return r;
+            })())
+        "#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "before": 1,
+            "afterAppend": 2,
+            "afterRemove": 1,
+            "scopedText": "a",
+            "docSeesBoth": 2,
+            "fragHit": "frag",
+            "fragMiss": true,
+            "detached": 1,
+            "scopeHit": true,
+            "scopeDoc": true,
+            "invalidOne": true,
+            "invalidAll": 0,
+            "invalidScoped": true,
+            "miss": true,
+        })
+    );
+}
+
 #[test]
 fn test_get_element_by_id() {
     let mut rt = setup_runtime(r#"<div id="test">Content</div>"#);
