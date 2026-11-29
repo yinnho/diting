@@ -1,2 +1,9 @@
 [target.x86_64-unknown-linux-musl]
 linker = "x86_64-linux-musl-gcc"
+
+# Incremental artifacts accumulate without bound in a workspace this size
+# (target/debug hit 61GB by 2026-11-29). Full-crate rebuilds cost seconds
+# more per iteration; the disk cost of incremental was measured in tens of
+# gigabytes. Off.
+[build]
+incremental = false
