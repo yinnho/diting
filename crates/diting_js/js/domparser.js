@@ -203,7 +203,11 @@ globalThis.DOMParser = class DOMParser {
     // bindings (and every other nid-keyed document state) are Rust-side
     // keyed by nid, so a JS-only facsimile without one would silently drop
     // its null binding and upgrade elements before adoption.
-    Object.defineProperty(docNode, '_nid', { value: +_dom("create_document_fragment"), writable: false, enumerable: false, configurable: true });
+    // A real Document node, not a fragment: DOMParser/createHTMLDocument
+    // documents are documents in spec terms — their elements' shadow-
+    // including root is a Document, so they are connected (which the CE
+    // adopt-document timing depends on reading correctly).
+    Object.defineProperty(docNode, '_nid', { value: +_dom("create_document"), writable: false, enumerable: false, configurable: true });
     globalThis.__diting_ceBind?.(docNode, null);
     for (const k of Object.getOwnPropertyNames(docNode)) {
       const d = Object.getOwnPropertyDescriptor(docNode, k);

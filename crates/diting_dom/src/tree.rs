@@ -51,6 +51,11 @@ impl Attribute {
 #[derive(Clone, Debug)]
 pub enum NodeData {
     Document,
+    /// A document fragment — `createDocumentFragment`, template contents,
+    /// shadow roots. Not a document: the shadow-including root test for
+    /// connectivity fails here, which is what keeps scripts inert inside
+    /// detached fragments and template contents.
+    DocumentFragment,
     Doctype {
         name: String,
         public_id: String,

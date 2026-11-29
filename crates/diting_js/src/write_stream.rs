@@ -129,7 +129,8 @@ impl DocumentWriteStream {
                 if retained.contains(&current) {
                     continue;
                 }
-                let container = *staging.get_or_insert_with(|| dom.new_node(NodeData::Document));
+                let container =
+                    *staging.get_or_insert_with(|| dom.new_node(NodeData::DocumentFragment));
                 let Some(copy) = dom.import_node_from(container, source, current) else {
                     continue;
                 };

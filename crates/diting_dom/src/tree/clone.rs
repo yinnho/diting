@@ -56,7 +56,7 @@ impl DomTree {
             .flatten();
 
         if let Some(source_contents) = source_contents {
-            let cloned_contents = self.new_node(NodeData::Document);
+            let cloned_contents = self.new_node(NodeData::DocumentFragment);
             self.with_node_mut(cloned_node, |node| {
                 if let NodeData::Element {
                     template_contents, ..
@@ -136,7 +136,7 @@ impl DomTree {
                 }
             };
             if let Some(src_contents) = src_contents {
-                let dest_contents = self.new_node(NodeData::Document);
+                let dest_contents = self.new_node(NodeData::DocumentFragment);
                 {
                     let mut inner = self.inner.borrow_mut();
                     if let Some(Some(node)) = inner.nodes.get_mut(new_id.index()) {

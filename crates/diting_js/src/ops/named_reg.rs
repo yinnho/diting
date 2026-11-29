@@ -126,9 +126,10 @@ fn element_id_name(node: &diting_dom::tree::Node) -> Option<(String, String, Str
 /// Document-order connectivity: the plain parent chain (no shadow host
 /// jumping) reaches THE document node. Shadow-tree elements fail this even
 /// when their host is connected — exactly the registry membership rule.
-/// The test must name the document node itself, not the NodeData variant:
-/// shadow roots are allocated as NodeData::Document too (tree/shadow.rs),
-/// so a variant test would certify every shadow tree as connected.
+/// The test names the document node itself rather than the NodeData
+/// variant: even with fragments carrying their own variant, membership is
+/// about reachability of THE document — a DOMParser document's elements
+/// are connected in spec terms yet must not join the main registry.
 fn document_order_connected(dom: &DomTree, nid: NodeId) -> bool {
     let document = dom.document();
     let mut cur = Some(nid);

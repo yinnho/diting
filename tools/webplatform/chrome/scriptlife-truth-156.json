@@ -1,0 +1,33 @@
+{
+ "async-idl-default": [
+  true,
+  false
+ ],
+ "clone-no-run": 1,
+ "currentscript-dynamic": "SCRIPT",
+ "detached-then-insert": [
+  0,
+  1,
+  1
+ ],
+ "empty-then-src": 1,
+ "fragment-script-exec": [
+  0,
+  1
+ ],
+ "inline-order-sync": "a,b|len2",
+ "innerhtml-noexec": 0,
+ "link-404-error": "error",
+ "link-data-load": "load",
+ "link-load-timing": "micro,load,task0",
+ "link-reinsert-refire": [
+  1,
+  2
+ ],
+ "move-no-rerun": 1,
+ "order-data-urls": "a1,a2,d1,d2",
+ "script-error-event": "error",
+ "script-load-event": "exec|load",
+ "style-load-event": "load",
+ "type-plain-noexec": 0
+}

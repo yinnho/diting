@@ -67,7 +67,7 @@ impl DomTree {
             }
         }
 
-        let root = self.new_node(NodeData::Document);
+        let root = self.new_node(NodeData::DocumentFragment);
         // A freshly allocated document-fragment backing node satisfies every
         // invariant below. If this ever fails, remove it so the arena does not
         // retain an unreachable allocation.
@@ -106,7 +106,7 @@ impl DomTree {
                 .get(root.index())
                 .and_then(|node| node.as_ref())
                 .is_some_and(|node| {
-                    matches!(node.data, NodeData::Document)
+                    matches!(node.data, NodeData::Document | NodeData::DocumentFragment)
                         && node.parent.is_none()
                         && node.prev_sibling.is_none()
                         && node.next_sibling.is_none()

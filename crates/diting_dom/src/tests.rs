@@ -494,9 +494,12 @@ mod tree_tests {
         let text = dest.text_content(contents);
         assert_eq!(text, "tmpl");
         assert!(
-            dest.with_node(contents, |n| n.is_document())
-                .unwrap_or(false),
-            "contents must be a Document node in the destination tree"
+            dest.with_node(contents, |n| matches!(
+                n.data,
+                crate::NodeData::DocumentFragment
+            ))
+            .unwrap_or(false),
+            "contents must be a DocumentFragment node in the destination tree"
         );
     }
 

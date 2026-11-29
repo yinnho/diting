@@ -90,7 +90,7 @@ impl TreeSink for DomTree {
         });
 
         if flags.template {
-            let template_doc = self.new_node(NodeData::Document);
+            let template_doc = self.new_node(NodeData::DocumentFragment);
             self.with_node_mut(id, |node| {
                 if let NodeData::Element {
                     template_contents, ..

@@ -55,7 +55,7 @@ const _DOM_MUTATION_COMMANDS = new Set([
 const _domStrA1 = new Set([
   "create_element", "create_text_node", "create_comment_node",
   "create_processing_instruction", "create_doctype",
-  "create_document_fragment",
+  "create_document_fragment", "create_document",
   "query_selector", "query_selector_all", "get_element_by_id",
   "document_node_id", "document_title", "set_document_title", "document_referrer", "document_url", "document_base_url", "document_encoding", "document_content_type", "document_referrer_policy", "history_pos", "history_total",
   "document_element", "document_doctype",

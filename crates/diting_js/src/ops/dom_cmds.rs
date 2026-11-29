@@ -227,6 +227,7 @@ pub(crate) fn dom_cmd_tree(
             dom.get_node(NodeId::new(nid))
                 .map(|n| match &n.data {
                     NodeData::Document => "9",
+                    NodeData::DocumentFragment => "11",
                     NodeData::Element { .. } => "1",
                     NodeData::Text { .. } => "3",
                     NodeData::Comment { .. } => "8",
@@ -242,6 +243,7 @@ pub(crate) fn dom_cmd_tree(
                 .get_node(NodeId::new(nid))
                 .map(|n| match &n.data {
                     NodeData::Document => "#document".to_string(),
+                    NodeData::DocumentFragment => "#document-fragment".to_string(),
                     NodeData::Element { name, .. } => {
                         if name.ns == diting_html5ever::ns!(html) {
                             name.local.as_str().to_ascii_uppercase()
@@ -980,7 +982,12 @@ pub(crate) fn dom_cmd_create(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "create_document_fragment" => dom.new_node(NodeData::Document).index().to_string(),
+        "create_document_fragment" => dom.new_node(NodeData::DocumentFragment).index().to_string(),
+        // DOMParser/createHTMLDocument synthesize real documents — their
+        // elements ARE connected in spec terms (the shadow-including root
+        // is a Document), unlike fragments. The CE adopt-document
+        // semantics keyed off this distinction.
+        "create_document" => dom.new_node(NodeData::Document).index().to_string(),
         "clone_node" => {
             let nid = match arg1.parse::<u32>() {
                 Ok(n) => n,

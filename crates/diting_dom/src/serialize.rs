@@ -79,7 +79,9 @@ impl DomTree {
             };
 
             match &node.data {
-                NodeData::Document => {
+                // Fragments serialize like documents: children only, no
+                // wrapper — innerHTML of a fragment is its content.
+                NodeData::Document | NodeData::DocumentFragment => {
                     for w in self.child_work(node_id) {
                         stack.push(w);
                     }

@@ -119,7 +119,7 @@ pub fn build_snapshot(tree: &DomTree, context: NodeId) -> Option<Built> {
             continue;
         };
         let snap = match &node.data {
-            NodeData::Document => {
+            NodeData::Document | NodeData::DocumentFragment => {
                 for c in tree.children(nid).into_iter().rev() {
                     stack.push((c, parent_snap));
                 }

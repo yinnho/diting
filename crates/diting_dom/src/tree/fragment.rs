@@ -55,7 +55,7 @@ impl DomTree {
 
         // Borrow released above: `new_node` takes its own mutable borrow.
         // Matches what the tree sink allocates for a parsed template.
-        let contents = self.new_node(NodeData::Document);
+        let contents = self.new_node(NodeData::DocumentFragment);
         let mut inner = self.inner.borrow_mut();
         if let Some(Some(node)) = inner.nodes.get_mut(node_id.index()) {
             if let NodeData::Element {
