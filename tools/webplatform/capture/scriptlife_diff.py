@@ -41,11 +41,12 @@ for k, t, e in gaps:
 # fragment-script-exec 清零(2026-11-29):根因是 fragment/template/shadow
 # 全共用 NodeData::Document,连接性判定把离线 fragment 认证为已连接;
 # DocumentFragment variant 入树后该探针即绿。
-# cs-module-null 入账(2026-11-29):gap 不是 currentScript 语义——引擎在
-# 页面管道里 module 元素根本不执行(独立 heisenbug:detached import() 在
-# 探针 tick 形状下永不 settle,park 住或顶层 await 却完成;cargo harness
-# 里同形状正常)。归一化形状探针已留存 /tmp 调查线索,修复后删此行。
-KNOWN = {"cs-module-null"}
+# cs-module-null 清零(2026-11-29):从未存在引擎 gap——纯页面上下文里
+# inline/动态 module 执行与 currentScript=null 全与 Chrome 一致。假象根因
+# 是 probe_run.py 把探针同时嵌进页面 HTML 又 POST 给 /eval,一探针双执行:
+# eval 轮重置预置哨兵,而相同 data: URL 模块因正确的 once-only 语义不重
+# 评估,写入"蒸发"。harness 修复(引擎模式不嵌入探针)后合同 27/27。
+KNOWN = set()
 current = {k for k, _, _ in gaps}
 new = current - KNOWN
 if new:

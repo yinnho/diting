@@ -19,9 +19,19 @@ chrome_dom = _ns["chrome_dom"]
 
 mode, probe_path, out = sys.argv[1], sys.argv[2], sys.argv[3]
 probe = open(probe_path, encoding="utf8").read().strip().rstrip(";")
-page = ("<!doctype html><meta charset=utf-8><pre id=o></pre><script>(function(){var P=(\n" + probe + "\n);"
-        "Promise.resolve(P).then(function(v){document.getElementById('o').textContent=v},"
-        "function(e){document.getElementById('o').textContent='PROBE-ERROR '+e});})();</script>")
+# The probe rides the page ONLY in chrome mode, where the harness reads the
+# DOM after load. Engine mode evaluates the probe through /eval instead —
+# and must NOT also embed it: both runs share the one realm, so the eval-run
+# re-executes the probe's sentinel resets while the page-run's data:-module
+# imports sit in the module map (correct once-only evaluation), and every
+# pre-set sentinel reads back its reset value — a fabricated "module writes
+# don't stick" failure class that cost a full investigation (the module
+# pipeline was correct in real page context all along).
+embedded = mode != "engine"
+page = ("<!doctype html><meta charset=utf-8><pre id=o></pre>" +
+        ("<script>(function(){var P=(\n" + probe + "\n);"
+         "Promise.resolve(P).then(function(v){document.getElementById('o').textContent=v},"
+         "function(e){document.getElementById('o').textContent='PROBE-ERROR '+e});})();</script>" if embedded else ""))
 # Local WebSocket echo server (binary + text), so probes can test real WebSocket frames.
 import asyncio, websockets
 _loop = asyncio.new_event_loop()
