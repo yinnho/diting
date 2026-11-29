@@ -1,7 +1,7 @@
 // DOM 命令 dispatch 脊柱：op_dom 分诊 + 写路径布局失效 + attachShadow — split out of the god file (ratchet, #75).
 
 use diting_dom::tree::Node as DomNode;
-use diting_dom::{AttachShadowError, NodeData, NodeId, ShadowRootMode};
+use diting_dom::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootMode};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
@@ -86,20 +86,32 @@ pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector:
         .unwrap_or(-1)
 }
 
-fn tree_edge(state: &OpState, nid: i32, pick: impl FnOnce(&DomNode) -> Option<NodeId>) -> i32 {
+fn tree_node<R>(
+    state: &OpState,
+    nid: i32,
+    missing: impl FnOnce() -> R,
+    read: impl FnOnce(&DomTree, &DomNode) -> R,
+) -> R {
     if nid < 0 {
-        return -1;
+        return missing();
     }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
         Some(d) => d,
-        None => return -1,
+        None => return missing(),
     };
-    dom.with_node(NodeId::new(nid as u32), |n| pick(n))
-        .flatten()
-        .map(|p| p.index() as i32)
-        .unwrap_or(-1)
+    dom.with_node(NodeId::new(nid as u32), |n| read(dom, n))
+        .unwrap_or_else(missing)
+}
+
+fn tree_edge(state: &OpState, nid: i32, pick: impl FnOnce(&DomNode) -> Option<NodeId>) -> i32 {
+    tree_node(
+        state,
+        nid,
+        || -1,
+        |_, n| pick(n).map(|p| p.index() as i32).unwrap_or(-1),
+    )
 }
 
 /// Tree-edge reads in one typed crossing each (Phase 5 刀2): the string
@@ -132,6 +144,77 @@ pub(super) fn op_next_sibling(state: &OpState, nid: i32) -> i32 {
 #[diting_op]
 pub(super) fn op_prev_sibling(state: &OpState, nid: i32) -> i32 {
     tree_edge(state, nid, |n| n.prev_sibling)
+}
+
+/// Leaf data reads in one typed crossing each (Phase 5 continuation): the
+/// string path paid command parse plus JSON encode/decode for what is often
+/// a fixed token. `_wrap` itself reads nodeType/tagName for every fresh
+/// wrapper, so these are bootstrap-hot even when page script never touches
+/// the getters directly.
+#[diting_op]
+pub(super) fn op_node_type(state: &OpState, nid: i32) -> i32 {
+    tree_node(
+        state,
+        nid,
+        || 0,
+        |_, n| match &n.data {
+            NodeData::Document => 9,
+            NodeData::DocumentFragment => 11,
+            NodeData::Element { .. } => 1,
+            NodeData::Text { .. } => 3,
+            NodeData::Comment { .. } => 8,
+            NodeData::Doctype { .. } => 10,
+            NodeData::ProcessingInstruction { .. } => 7,
+        },
+    )
+}
+
+fn dom_node_name(data: &NodeData) -> String {
+    match data {
+        NodeData::Document => "#document".to_string(),
+        NodeData::DocumentFragment => "#document-fragment".to_string(),
+        NodeData::Element { name, .. } => {
+            if name.ns == diting_html5ever::ns!(html) {
+                name.local.as_str().to_ascii_uppercase()
+            } else {
+                name.local.as_str().to_string()
+            }
+        }
+        NodeData::Text { .. } => "#text".to_string(),
+        NodeData::Comment { .. } => "#comment".to_string(),
+        NodeData::Doctype { name, .. } => name.clone(),
+        NodeData::ProcessingInstruction { target, .. } => target.clone(),
+    }
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_node_name(state: &OpState, nid: i32) -> String {
+    tree_node(state, nid, String::new, |_, n| dom_node_name(&n.data))
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_tag_name(state: &OpState, nid: i32) -> String {
+    tree_node(state, nid, String::new, |_, n| {
+        n.as_element()
+            .map(|name| {
+                if name.ns == diting_html5ever::ns!(html) {
+                    name.local.as_str().to_ascii_uppercase()
+                } else {
+                    name.local.as_str().to_string()
+                }
+            })
+            .unwrap_or_default()
+    })
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_text_content(state: &OpState, nid: i32) -> String {
+    tree_node(state, nid, String::new, |dom, _| {
+        dom.text_content(NodeId::new(nid.max(0) as u32))
+    })
 }
 
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).

@@ -25,8 +25,8 @@ class Node {
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
   constructor(nid) { this._nid = nid;  __hideOwn(this);}
-  get nodeType() { return +_dom("node_type", this._nid); }
-  get nodeName() { return _domParse("node_name", this._nid) || ""; }
+  get nodeType() { return _OPS.op_node_type(this._nid); }
+  get nodeName() { return _OPS.op_node_name(this._nid) || ""; }
   get ownerDocument() { const m = globalThis.__diting_ownerDocs; return (m && m.get(this)) || globalThis.document; }
   // One typed crossing (Phase 5 刀1): the chain walk this replaced paid a
   // parentNode edge read per hop and replicated shadow-including semantics
@@ -52,7 +52,7 @@ class Node {
       return "";
     }
   }
-  get textContent() { return _domParse("text_content", this._nid) ?? ""; }
+  get textContent() { return _OPS.op_text_content(this._nid) ?? ""; }
   set textContent(v) {
     const oldChildren = _domParse("child_nodes", this._nid) || [];
     for (const c of oldChildren) _dom("remove_child", c);
@@ -71,7 +71,7 @@ class Node {
   }
   get nodeValue() {
     const t = this.nodeType;
-    if (t === 3 || t === 8) return _domParse("text_content", this._nid) ?? "";
+    if (t === 3 || t === 8) return _OPS.op_text_content(this._nid) ?? "";
     return null;
   }
   set nodeValue(v) {
@@ -367,7 +367,7 @@ class Node {
 }
 class CharacterData extends Node {
   get data() {
-    return _domParse("text_content", this._nid) ?? "";
+    return _OPS.op_text_content(this._nid) ?? "";
   }
   set data(v) {
     // The op captures the pre-write contents and queues the characterData
@@ -718,7 +718,7 @@ class Element extends Node {
     this._style = _styleProxy(_newCssDecl(this));
     __hideOwn(this);
   }
-  get tagName() { return _domParse("tag_name", this._nid) || ""; }
+  get tagName() { return _OPS.op_tag_name(this._nid) || ""; }
   get localName() {
     // tagName is an op call and the tag never changes, so cache the localName.
     // This keeps the new <a>/<area> href getters (which read localName) and
@@ -3733,7 +3733,7 @@ Object.defineProperty(globalThis, '__diting_htmlTagMap', { value: _tagInterfaces
 const _svgTagInterfaces = new Map();
 Object.defineProperty(globalThis, '__diting_svgTagMap', { value: _svgTagInterfaces, writable: true, enumerable: false, configurable: true });
 function _elementClassFor(nid) {
-  const tag = _domParse("tag_name", nid);
+  const tag = _OPS.op_tag_name(nid);
   if (tag === "FORM" && globalThis.__diting_domNative && globalThis.__diting_domNative.HTMLFormElement) return globalThis.__diting_domNative.HTMLFormElement;
   // Lowercase tag_name means a non-HTML namespace.
   if (typeof tag === "string" && tag && tag[0] === tag[0].toLowerCase()) {
@@ -3774,13 +3774,13 @@ globalThis.HTMLDocument = HTMLDocument;
 function _wrap(nid) {
   if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
   if (_cache.has(nid)) return _cache.get(nid);
-  const t = +_dom("node_type", nid);
+  const t = _OPS.op_node_type(nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid); if (globalThis.__diting_domNative && C === globalThis.__diting_domNative.HTMLFormElement) n = new Proxy(n, _formNamedProxy); }
   else if (t === 3) n = new Text(nid);
   else if (t === 8) n = new Comment(nid);
   else if (t === 9) n = new HTMLDocument(nid);
-  else n = t === 7 ? new ProcessingInstruction(nid, _domParse("node_name", nid) || "") : new Node(nid);
+  else n = t === 7 ? new ProcessingInstruction(nid, _OPS.op_node_name(nid) || "") : new Node(nid);
   _cache.set(nid, n);
   return n;
 }

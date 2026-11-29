@@ -526,6 +526,62 @@ fn structural_edges_read_the_live_tree() {
     );
 }
 
+#[test]
+fn leaf_data_reads_stay_live_across_mutations() {
+    let mut rt = setup_runtime(r#"<div id="c"><span id="a">hi</span><b id="b">bye</b></div>"#);
+    let result = rt
+        .evaluate(
+            r#"
+            (() => {
+                const c = document.getElementById('c');
+                const a = document.getElementById('a');
+                const b = document.getElementById('b');
+                const before = {
+                    nodeType: c.nodeType,
+                    nodeName: c.nodeName,
+                    tagName: c.tagName,
+                    text: c.textContent,
+                    aValue: a.firstChild.nodeValue,
+                };
+                a.firstChild.data = 'hello';
+                b.remove();
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient');
+                const pi = document.createProcessingInstruction('xml-stylesheet', 'href="x"');
+                return {
+                    before,
+                    afterText: c.textContent,
+                    afterValue: a.firstChild.nodeValue,
+                    svgTag: svg.tagName,
+                    svgNodeName: svg.nodeName,
+                    piType: pi.nodeType,
+                    piName: pi.nodeName,
+                    formWrapped: document.createElement('form') instanceof HTMLFormElement,
+                };
+            })()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "before": {
+                "nodeType": 1,
+                "nodeName": "DIV",
+                "tagName": "DIV",
+                "text": "hibye",
+                "aValue": "hi",
+            },
+            "afterText": "hello",
+            "afterValue": "hello",
+            "svgTag": "linearGradient",
+            "svgNodeName": "linearGradient",
+            "piType": 7,
+            "piName": "xml-stylesheet",
+            "formWrapped": true,
+        })
+    );
+}
+
 /// Regression for #105: `isEqualNode` compares structure, not identity.
 /// Framework diff algorithms rely on this.
 #[test]
