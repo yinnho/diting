@@ -109,6 +109,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_ancestor_local_name(),
         dom::op_closest_selector(),
         dom::op_matches_selector(),
+        dom::op_get_attribute(),
+        dom::op_get_element_by_id(),
         dom::op_query_selector(),
         dom::op_query_selector_all(),
         dom::op_document_body(),

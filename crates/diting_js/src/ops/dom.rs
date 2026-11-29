@@ -323,6 +323,62 @@ pub(super) fn op_text_content(state: &OpState, nid: i32) -> String {
     })
 }
 
+/// Nullable string return for attribute reads: absent (null) and
+/// empty-valued ("") are different answers, and the op framework's string
+/// channel has no Option shape — the object channel constructs either side
+/// directly.
+pub(super) struct NullableStr(Option<String>);
+
+impl ToV8Object for NullableStr {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        match self.0 {
+            Some(s) => {
+                let v = v8::String::new(scope, &s).ok_or(EncodeError("str alloc"))?;
+                Ok(v.into())
+            }
+            None => Ok(v8::null(scope).into()),
+        }
+    }
+}
+
+/// Attribute value read in one typed crossing (Phase 5 continuation):
+/// getAttribute is the scraping workload's hottest read (href/src/data-*
+/// extraction) and the string op paid a JSON encode + JS-side parse per
+/// call. Exact-match only, same as the legacy command — case folding stays
+/// in the JS face's retry, so the fast path never pays for it.
+#[diting_op]
+#[object]
+pub(super) fn op_get_attribute(
+    state: &OpState,
+    nid: i32,
+    #[string] name: String,
+) -> Result<NullableStr, deno_error::JsErrorBox> {
+    Ok(tree_node(
+        state,
+        nid,
+        || NullableStr(None),
+        |_, n| NullableStr(n.get_attribute(&name).map(|s| s.to_string())),
+    ))
+}
+
+/// getElementById in one typed crossing: the tree already resolves through
+/// the id index in O(1); the string op only serialized the round trip.
+#[diting_op]
+pub(super) fn op_get_element_by_id(state: &OpState, #[string] id: String) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.get_element_by_id(&id)
+        .map(|n| n.index() as i32)
+        .unwrap_or(-1)
+}
+
 pub(super) struct NodeIdList(Vec<i32>);
 
 impl ToV8Object for NodeIdList {

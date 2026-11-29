@@ -995,8 +995,8 @@ class Element extends Node {
     // Fast path: HTML attributes are stored lowercase, so a direct hit needs no
     // case folding. Only on a miss do we lowercase (gated) and retry, so the hot
     // case (reading an existing lowercase attribute) pays zero scan.
-    let v = _domParse("get_attribute", this._nid, n);
-    if (v === null) { const ln = _htmlAttrName(this, n); if (ln !== n) v = _domParse("get_attribute", this._nid, ln); }
+    let v = _OPS.op_get_attribute(this._nid, n);
+    if (v === null) { const ln = _htmlAttrName(this, n); if (ln !== n) v = _OPS.op_get_attribute(this._nid, ln); }
     return v;
   }
   setAttribute(n, v) {
@@ -3308,7 +3308,7 @@ class Document extends Node {
     // WebIDL: the argument string-coerces (null → "null" finds
     // <div id="null">), and the empty string never matches.
     const needle = String(id);
-    return needle === "" ? null : _wrapEl(+_dom("get_element_by_id", needle));
+    return needle === "" ? null : _wrapEl(_OPS.op_get_element_by_id(needle));
   }
   querySelector(s) {
     // -1 roots the walk at the document — what the legacy unscoped string
