@@ -534,13 +534,16 @@ pub(crate) fn dom_cmd_attr_state(
 /// register in. `n` carries elements bearing a non-empty id, or a non-empty
 /// name on the tags either named-access registry cares about (superset of
 /// both — tracking a non-bearer no-ops, missing one breaks window/doc
-/// named resolution).
+/// named resolution). `ce`/`dce` are not candidate lists but ordered
+/// reaction records (`[nid, "u"|"c"|"d"]`): upgrade/connect in insertion
+/// order, with a move's disconnect half materialized before it.
 fn scan_insertion(
     dom: &DomTree,
     parent: NodeId,
     root: NodeId,
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
+    ce_states: &std::collections::HashMap<NodeId, (bool, bool)>,
 ) -> String {
     let conn = dom
         .shadow_including_root(parent)
@@ -549,7 +552,7 @@ fn scan_insertion(
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    scan_families(dom, root, conn, moved_conn, nd)
+    scan_families(dom, root, conn, moved_conn, nd, ce_states)
 }
 
 /// Shadow-including document connectivity of a node — the pre-mutation
@@ -571,7 +574,7 @@ fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
 /// (therefore before its light children). The general-purpose `e` scan stays
 /// light-tree-only for named access and animation bookkeeping; CE reactions
 /// are the one consumer whose spec traversal crosses host edges.
-fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<i32> {
+fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
@@ -583,7 +586,7 @@ fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<i32> {
             .get_node(nid)
             .is_some_and(|node| matches!(node.data, NodeData::Element { .. }))
         {
-            out.push(nid.index() as i32);
+            out.push(nid);
         }
         let mut next = Vec::new();
         if let Some(shadow_root) = dom.shadow_root(nid) {
@@ -592,6 +595,59 @@ fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<i32> {
         next.extend(dom.children(nid));
         for child in next.into_iter().rev() {
             stack.push(child);
+        }
+    }
+    out
+}
+
+fn ce_candidate(dom: &DomTree, nid: NodeId) -> bool {
+    dom.get_node(nid).is_some_and(|node| match &node.data {
+        NodeData::Element { name, .. } => name.local.contains('-'),
+        _ => false,
+    })
+}
+
+/// Insertion-side reaction sequence, already in the order JS must drain it.
+/// `u` means upgrade (the constructor side effect stays in JS), `c` means an
+/// already-upgraded element enters connectivity. A move is a remove+insert
+/// pair: its connected state is treated as already-stripped here because the
+/// `dce` disconnect half drains before these insertion reactions.
+fn insertion_ce_reactions(
+    dom: &DomTree,
+    candidates: &[NodeId],
+    conn: bool,
+    moved_conn: bool,
+    states: &std::collections::HashMap<NodeId, (bool, bool)>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for &nid in candidates {
+        if !ce_candidate(dom, nid) {
+            continue;
+        }
+        let (upgraded, connected) = states.get(&nid).copied().unwrap_or((false, false));
+        let effectively_connected = if moved_conn { false } else { connected };
+        if !upgraded {
+            out.push(serde_json::json!([nid.index() as i32, "u"]));
+        } else if conn && !effectively_connected {
+            out.push(serde_json::json!([nid.index() as i32, "c"]));
+        }
+    }
+    out
+}
+
+fn removal_ce_reactions(
+    dom: &DomTree,
+    candidates: &[NodeId],
+    states: &std::collections::HashMap<NodeId, (bool, bool)>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for &nid in candidates {
+        if !ce_candidate(dom, nid) {
+            continue;
+        }
+        let (upgraded, connected) = states.get(&nid).copied().unwrap_or((false, false));
+        if upgraded && connected {
+            out.push(serde_json::json!([nid.index() as i32, "d"]));
         }
     }
     out
@@ -607,6 +663,7 @@ fn scan_families(
     conn: bool,
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
+    ce_states: &std::collections::HashMap<NodeId, (bool, bool)>,
 ) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
@@ -666,6 +723,13 @@ fn scan_families(
             ]));
         }
     }
+    let ce_candidates = shadow_including_elements(dom, root);
+    let ce = insertion_ce_reactions(dom, &ce_candidates, conn, moved_conn, ce_states);
+    let dce = if moved_conn {
+        removal_ce_reactions(dom, &ce_candidates, ce_states)
+    } else {
+        Vec::new()
+    };
     serde_json::to_string(&serde_json::json!({
         "c": conn,
         "s": scripts,
@@ -674,7 +738,8 @@ fn scan_families(
         "f": iframes,
         "n": named,
         "e": elements,
-        "ce": shadow_including_elements(dom, root),
+        "ce": ce,
+        "dce": dce,
         "mc": moved_conn,
         "nd": nd.touched,
     }))
@@ -684,10 +749,14 @@ fn scan_families(
 /// Removal-side scan: the same bearer superset but with raw attr values
 /// attached (`[nid, tag, id, name]`), so the untrack side reproduces exactly
 /// the registry names the track side computed. `e` is every element nid
-/// preorder: custom-element disconnect and the animation/transition
-/// cancellation passes iterate lists in JS instead of paying a childNodes
-/// crossing per tree level.
-fn scan_removal(dom: &DomTree, root: NodeId, nd: &super::named_reg::NamedDelta) -> String {
+/// preorder for the animation/transition cancellation passes; `ce` is the
+/// ordered custom-element disconnect reaction list.
+fn scan_removal(
+    dom: &DomTree,
+    root: NodeId,
+    nd: &super::named_reg::NamedDelta,
+    ce_states: &std::collections::HashMap<NodeId, (bool, bool)>,
+) -> String {
     let mut elements: Vec<i32> = Vec::new();
     let mut named: Vec<serde_json::Value> = Vec::new();
     let mut walk = vec![root];
@@ -733,9 +802,10 @@ fn scan_removal(dom: &DomTree, root: NodeId, nd: &super::named_reg::NamedDelta) 
             ]));
         }
     }
+    let ce_candidates = shadow_including_elements(dom, root);
     serde_json::to_string(&serde_json::json!({
         "e": elements,
-        "ce": shadow_including_elements(dom, root),
+        "ce": removal_ce_reactions(dom, &ce_candidates, ce_states),
         "n": named,
         "nd": nd.touched,
     }))
@@ -791,7 +861,7 @@ pub(crate) fn dom_cmd_mutate(
             };
             dom.append_child(parent, child);
             nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
-            scan_insertion(dom, parent, child, moved_conn, &nd)
+            scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow())
         }
         "insert_before_scan" => {
             let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
@@ -810,7 +880,14 @@ pub(crate) fn dom_cmd_mutate(
                 .get_node(ref_node)
                 .and_then(|n| n.parent)
                 .unwrap_or(ref_node);
-            scan_insertion(dom, parent, new_node, moved_conn, &nd)
+            scan_insertion(
+                dom,
+                parent,
+                new_node,
+                moved_conn,
+                &nd,
+                &gs.ce_state.borrow(),
+            )
         }
         "remove_child" => {
             let child = match parse_nid(&arg1) {
@@ -842,7 +919,7 @@ pub(crate) fn dom_cmd_mutate(
             // The subtree's internal edges survive detachment, so the strip
             // walks the same nodes the pre-removal tree had.
             let nd = gs.named_reg.borrow_mut().unregister_subtree(dom, child);
-            scan_removal(dom, child, &nd)
+            scan_removal(dom, child, &nd, &gs.ce_state.borrow())
         }
         // Standalone subtree scan for insertion paths whose mutation is not
         // a single append/insert (innerHTML import, parser-driven
@@ -867,6 +944,7 @@ pub(crate) fn dom_cmd_mutate(
                 conn,
                 false,
                 &super::named_reg::NamedDelta::default(),
+                &gs.ce_state.borrow(),
             )
         }
         "insert_before" => {

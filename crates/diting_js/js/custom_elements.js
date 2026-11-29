@@ -44,18 +44,23 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
   // element list rides the same crossing, so the per-level childNodes
   // reads the queue walk below pays are unnecessary. Children a constructor
   // appends mid-upgrade arrive through their own insertion hook.
-  const scanCandidates = scan && Array.isArray(scan.ce) ? scan.ce : scan && scan.e;
-  if (scan && Array.isArray(scanCandidates)) {
-    for (const nid of scanCandidates) {
+  const scanReactions = scan && scan.ce;
+  if (scan && Array.isArray(scanReactions)) {
+    // Rust emits reaction records preorder as [nid, kind]: u=upgrade,
+    // c=connect for an already-upgraded element. JS remains only the v8
+    // face that resolves the author constructor and invokes callbacks.
+    for (const reaction of scanReactions) {
+      const nid = Array.isArray(reaction) ? reaction[0] : reaction;
+      const kind = Array.isArray(reaction) ? reaction[1] : null;
       if (!includeRoot && +nid === root._nid) continue;
       const el = _wrapEl(+nid);
       if (!el) continue;
       const cls = reg.get(el.localName);
       if (!cls) continue;
       const st = _ceGet(el._nid);
-      if (!st[0]) {
+      if (!st[0] && kind !== 'c') {
         customElements._upgradeElement(el, cls);
-      } else if (!st[1] && el.isConnected) {
+      } else if (st[0] && !st[1] && el.isConnected) {
         // Connected STATE is tracked whether or not the class defines
         // connectedCallback — the disconnect half keys off this flag.
         _ceSet(el._nid, true, true);
@@ -103,11 +108,12 @@ function __upgradeCustomElementsIn(root, includeRoot, scan) {
 // the Rust op captured before mutating — without it the move was atomic
 // and the removal reactions never ran at all.
 function __disconnectMovedElements(scan) {
-  const candidates = scan && Array.isArray(scan.ce) ? scan.ce : scan && scan.e;
-  if (!scan || !scan.mc || !Array.isArray(candidates)) return;
+  const reactions = scan && Array.isArray(scan.dce) ? scan.dce : scan && scan.e;
+  if (!scan || !scan.mc || !Array.isArray(reactions)) return;
   const reg = __customRegistry();
   if (!reg || !reg.size) return;
-  for (const nid of candidates) {
+  for (const reaction of reactions) {
+    const nid = Array.isArray(reaction) ? reaction[0] : reaction;
     const el = _wrapEl(+nid);
     if (!el || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
     _ceSetConnected(el, false);
@@ -125,9 +131,10 @@ function __disconnectCustomElementsIn(root, scanOk) {
   if (!reg || !reg.size || !root) return;
   // Scan path: the removal op already listed every element nid preorder —
   // iterate it instead of paying a childNodes crossing per tree level.
-  const scanCandidates = scanOk && Array.isArray(scanOk.ce) ? scanOk.ce : scanOk && scanOk.e;
-  if (scanOk && Array.isArray(scanCandidates)) {
-    for (const nid of scanCandidates) {
+  const scanReactions = scanOk && scanOk.ce;
+  if (scanOk && Array.isArray(scanReactions)) {
+    for (const reaction of scanReactions) {
+      const nid = Array.isArray(reaction) ? reaction[0] : reaction;
       const el = _wrapEl(+nid);
       if (!el || el.nodeType !== 1 || !_ceNameRegistered(el) || !_ceConnected(el)) continue;
       _ceSetConnected(el, false);

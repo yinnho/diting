@@ -836,3 +836,86 @@ fn custom_element_registry_association_matches_chrome_157() {
         })
     );
 }
+
+/// Chrome's custom-element reaction ordering contracts, now driven by the
+/// Rust scan payload rather than JS re-walking the subtree: move is a
+/// disconnect+connect pair, constructor reentrancy stays depth-first,
+/// removal is preorder, and innerHTML upgrades parent before child.
+#[test]
+fn custom_element_scan_reaction_order_matches_chrome() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            const out = [];
+            (() => {
+              const log = [];
+              customElements.define('x-rq-move', class extends HTMLElement {
+                connectedCallback() { log.push('c'); }
+                disconnectedCallback() { log.push('d'); }
+              });
+              const a = document.createElement('div'), b = document.createElement('div');
+              document.body.appendChild(a); document.body.appendChild(b);
+              const e = document.createElement('x-rq-move');
+              a.appendChild(e);
+              log.length = 0;
+              b.appendChild(e);
+              out.push(log.join(','));
+              a.remove(); b.remove();
+            })();
+            (() => {
+              const log = [];
+              customElements.define('x-rq-h', class extends HTMLElement {
+                connectedCallback() {
+                  log.push('h+');
+                  if (!this.querySelector('x-rq-l')) this.appendChild(document.createElement('x-rq-l'));
+                  log.push('h-done');
+                }
+              });
+              customElements.define('x-rq-l', class extends HTMLElement {
+                connectedCallback() { log.push('l+'); }
+              });
+              const h = document.createElement('x-rq-h');
+              document.body.appendChild(h);
+              out.push(log.join(','));
+              h.remove();
+            })();
+            (() => {
+              const log = [];
+              customElements.define('x-rq-dp', class extends HTMLElement {
+                disconnectedCallback() { log.push('p-'); }
+              });
+              customElements.define('x-rq-dc', class extends HTMLElement {
+                disconnectedCallback() { log.push('c-'); }
+              });
+              const w = document.createElement('div');
+              w.innerHTML = '<x-rq-dp><x-rq-dc></x-rq-dc></x-rq-dp>';
+              document.body.appendChild(w);
+              log.length = 0;
+              w.remove();
+              out.push(log.join(','));
+            })();
+            (() => {
+              const log = [];
+              customElements.define('x-rq-up', class extends HTMLElement {
+                constructor() { super(); log.push('p-ctor'); }
+                connectedCallback() { log.push('p+'); }
+              });
+              customElements.define('x-rq-uc', class extends HTMLElement {
+                constructor() { super(); log.push('c-ctor'); }
+                connectedCallback() { log.push('c+'); }
+              });
+              const w = document.createElement('div');
+              document.body.appendChild(w);
+              w.innerHTML = '<x-rq-up><x-rq-uc></x-rq-uc></x-rq-up>';
+              out.push(log.join(','));
+            })();
+            out.join('|')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("d,c|h+,l+,h-done|p-,c-|p-ctor,p+,c-ctor,c+")
+    );
+}
