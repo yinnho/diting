@@ -396,6 +396,32 @@ async fn test_dynamic_data_url_script_executes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_detached_dynamic_import_settles() {
+    // The fire-and-forget shape — import() inside a detached async
+    // continuation rather than the eval's own await chain. Page-real:
+    // frameworks lazy-import inside event handlers and promise chains,
+    // never at the top level of a host eval. This is also exactly the shape
+    // script_prep.js uses for <script type=module> elements.
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"async () => {
+            window.__di = 'pending';
+            (async () => {
+                try { await import('data:text/javascript;base64,' + btoa('window.__di = "ok"')); }
+                catch (e) { window.__di = 'err:' + (e && e.message || e); }
+            })();
+            for (let i = 0; i < 40 && window.__di === 'pending'; i++) {
+                await new Promise(r => setTimeout(r, 0));
+            }
+            return window.__di;
+        }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(result.value.unwrap(), serde_json::json!("ok"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_importmap_move_does_not_reregister() {
     // Chrome truth (scriptlife importmap-move-reregister = [1,0]): an
     // importmap's insertion consumes the already-started slot exactly like

@@ -4,6 +4,10 @@
   false
  ],
  "clone-no-run": 1,
+ "cs-inline-nesting-restore": "a1:A,b1:B,a2:A",
+ "cs-inorder-drained": "second",
+ "cs-module-null": "null",
+ "cs-null-in-load-event": "null",
  "currentscript-dynamic": "SCRIPT",
  "detached-then-insert": [
   0,

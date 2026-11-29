@@ -838,9 +838,18 @@ impl Page {
                         } else {
                             parser_idx.get(&script.nid).map(|i| *i as i64).unwrap_or(-1)
                         };
-                        let _ = js.execute_script("<current-script>", &format!(
-                            "globalThis.__currentScriptNid={nid};globalThis.__parserScriptCeiling={ceiling};",
-                            nid = script.nid, ceiling = ceiling));
+                        // currentScript rides the typed facade — one integer
+                        // store write instead of a full script compilation
+                        // per parser script. The parser ceiling is realm
+                        // state and stays on the eval channel.
+                        js.set_current_script(script.nid);
+                        let _ = js.execute_script(
+                            "<current-script>",
+                            &format!(
+                                "globalThis.__parserScriptCeiling={ceiling};",
+                                ceiling = ceiling
+                            ),
+                        );
                         let script_t0 = std::time::Instant::now();
                         if let Err(e) = js.execute_script_guarded(&url, &code) {
                             tracing::warn!("Script error ({}): {}", url, e);
@@ -870,8 +879,7 @@ impl Page {
                                 "slow script: {url} took {exec_ms}ms (classic budget {script_deadline_ms}ms)"
                             );
                         }
-                        let _ = js
-                            .execute_script("<current-script>", "globalThis.__currentScriptNid=0;");
+                        js.set_current_script(0);
                         // Chrome parity: an executed parser <script src> fires
                         // its element 'load' as a task. doudian's SSR bootstrap
                         // hooks `document.currentScript.previousSibling
@@ -907,11 +915,13 @@ impl Page {
                         script.inline.len(),
                         script.nid
                     );
+                    // Same split as the external path: the slot is a typed
+                    // store write, the ceiling stays realm-side.
+                    js.set_current_script(script.nid);
                     let _ = js.execute_script(
                         "<current-script>",
                         &format!(
-                            "globalThis.__currentScriptNid={nid};globalThis.__parserScriptCeiling={ceiling};",
-                            nid = script.nid,
+                            "globalThis.__parserScriptCeiling={ceiling};",
                             ceiling = if script.is_defer || script.is_async {
                                 -1
                             } else {
@@ -943,8 +953,7 @@ impl Page {
                             script.nid
                         );
                     }
-                    let _ =
-                        js.execute_script("<current-script>", "globalThis.__currentScriptNid=0;");
+                    js.set_current_script(0);
                 }
             }
         }

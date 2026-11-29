@@ -70,6 +70,17 @@ impl JsRuntime {
     /// table, viewport) for the band-paint frame paths. The closure must not
     /// re-enter the runtime (same contract as `with_dom`).
     #[cfg(feature = "screenshot")]
+    /// document.currentScript's backing slot, written by the Rust script
+    /// runner around each parser script's eval. The typed face replaces
+    /// string-injected `globalThis.__currentScriptNid=…` evals — two full
+    /// script compilations per parser script just to poke one integer.
+    /// JS-side bracketing (dynamic scripts) and the getter read it through
+    /// op_current_script_swap/get; one store, no dual state.
+    pub fn set_current_script(&self, nid: u32) {
+        let state = self.state.borrow();
+        *state.current_script.borrow_mut() = nid;
+    }
+
     pub fn with_state<R>(&self, f: impl FnOnce(&JsState) -> R) -> R {
         let state = self.state.borrow();
         f(&state)

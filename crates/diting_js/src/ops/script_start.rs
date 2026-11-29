@@ -261,6 +261,27 @@ pub(super) fn op_script_iorder_complete(state: &OpState, nid: u32) -> String {
     out.join(",")
 }
 
+/// Swap the current-script slot, returning the previous occupant — the
+/// eval bracket's exact shape (swap-in before, swap-back after), one
+/// crossing per transition. Paired with the zero-query fast op below for
+/// `document.currentScript` reads.
+#[diting_op]
+pub(super) fn op_current_script_swap(state: &OpState, nid: i32) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    let mut slot = state.current_script.borrow_mut();
+    std::mem::replace(&mut *slot, nid.max(0) as u32) as i32
+}
+
+/// document.currentScript's read face. Never adjusts the slot.
+#[diting_op]
+pub(super) fn op_current_script_get(state: &OpState) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let state = shared.borrow();
+    let slot = *state.current_script.borrow();
+    slot as i32
+}
+
 /// The sheet-link preparation decision tree in one atomic crossing,
 /// mirroring op_script_prepare: rel-token triage, href extraction, and the
 /// per-(element, URL) fetch claim. The dedup key is the RAW href — the

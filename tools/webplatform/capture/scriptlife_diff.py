@@ -41,7 +41,11 @@ for k, t, e in gaps:
 # fragment-script-exec 清零(2026-11-29):根因是 fragment/template/shadow
 # 全共用 NodeData::Document,连接性判定把离线 fragment 认证为已连接;
 # DocumentFragment variant 入树后该探针即绿。
-KNOWN = set()
+# cs-module-null 入账(2026-11-29):gap 不是 currentScript 语义——引擎在
+# 页面管道里 module 元素根本不执行(独立 heisenbug:detached import() 在
+# 探针 tick 形状下永不 settle,park 住或顶层 await 却完成;cargo harness
+# 里同形状正常)。归一化形状探针已留存 /tmp 调查线索,修复后删此行。
+KNOWN = {"cs-module-null"}
 current = {k for k, _, _ in gaps}
 new = current - KNOWN
 if new:

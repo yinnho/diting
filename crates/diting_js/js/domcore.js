@@ -3306,9 +3306,10 @@ class Document extends Node {
   get readyState() { return globalThis.__documentReadyState__ || 'complete'; }
   get currentScript() {
     // Next.js / Turbopack chunk loader reads document.currentScript.src to
-    // derive its base path. page.rs sets __currentScriptNid before each
-    // <script> body runs and clears it after, mirroring real Chrome.
-    const nid = globalThis.__currentScriptNid;
+    // derive its base path. The backing slot is Rust state — page/scripts.rs
+    // writes it through the typed facade around parser scripts, script_prep
+    // swaps through the op around dynamic evals.
+    const nid = _OPS.op_current_script_get();
     return nid ? _wrapEl(+nid) : null;
   }
   get hidden() { return false; }
@@ -3560,7 +3561,7 @@ class Document extends Node {
     // implicit open (spec: dynamic markup insertion). A parser-inserted
     // script writes at its insertion point instead: its parse is still
     // open, so this never fires for it.
-    if (!globalThis.__currentScriptNid && !this._writeStreamOpen) {
+    if (!_OPS.op_current_script_get() && !this._writeStreamOpen) {
       this.open();
     }
     // The host parses into the input stream and returns [[parent, node], …], parents first.
@@ -3571,7 +3572,7 @@ class Document extends Node {
     // behind it, not at the end of the body. The point moves along with every node placed,
     // even across calls, so a script's second call lands behind the first instead of
     // directly behind the script again.
-    var scriptNid = globalThis.__currentScriptNid || 0;
+    var scriptNid = _OPS.op_current_script_get() || 0;
     var after = null;
     if (scriptNid) {
       var anchorNid = this._writeAnchorScript === scriptNid && this._writeAnchorNid

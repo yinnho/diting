@@ -77,11 +77,10 @@ function __drainIorder(nid) {
     if (!entry) continue;
     const el = typeof _wrapEl === 'function' ? _wrapEl(enid) : null;
     if (entry.body != null && !entry.failed) {
-      const prev = globalThis.__currentScriptNid;
-      globalThis.__currentScriptNid = enid;
+      const prev = _OPS.op_current_script_swap(enid);
       try { (0, eval)(entry.body); }
       catch (e) { globalThis.__diting_reportUncaughtError(e, entry.url); }
-      finally { globalThis.__currentScriptNid = prev || 0; }
+      finally { _OPS.op_current_script_swap(prev); }
       try { el && el.dispatchEvent(new Event('load')); } catch (e) {}
     } else {
       try { el && el.dispatchEvent(new Event('error')); } catch (e) {}
@@ -127,7 +126,9 @@ function __prepareInsertedScript(script) {
   const isModule = kind.indexOf('module') === 0;
   const src = prep.src || null;
   const code = src ? "" : (prep.code || '');
-  const prevNid = globalThis.__currentScriptNid;
+  // currentScript's backing slot lives in Rust (page/scripts.rs writes it
+  // through the typed facade around parser scripts); each eval bracket below
+  // swaps through the op — one crossing per transition, no dual store.
   if (src) {
     const fullUrl = src.startsWith('http') || src.startsWith('data:')
       ? src
@@ -227,10 +228,10 @@ function __prepareInsertedScript(script) {
             iorderBodies.set(script._nid, { body: body, url: fullUrl });
             __drainIorder(script._nid);
           } else if (body) {
-            globalThis.__currentScriptNid = script._nid;
+            const prevCs = _OPS.op_current_script_swap(script._nid);
             try { (0, eval)(body); }
             catch(e) { globalThis.__diting_reportUncaughtError(e, fullUrl); }
-            finally { globalThis.__currentScriptNid = prevNid || 0; }
+            finally { _OPS.op_current_script_swap(prevCs); }
           }
         }
         // dispatchEvent alone routes the on* property handler (element
@@ -267,10 +268,10 @@ function __prepareInsertedScript(script) {
           catch(e) { globalThis.__diting_reportUncaughtError(e); }
         })();
       } else {
-        globalThis.__currentScriptNid = script._nid;
+        const prevCs = _OPS.op_current_script_swap(script._nid);
         try { (0, eval)(code); }
         catch(e) { globalThis.__diting_reportUncaughtError(e); }
-        finally { globalThis.__currentScriptNid = prevNid || 0; }
+        finally { _OPS.op_current_script_swap(prevCs); }
       }
     }
   }

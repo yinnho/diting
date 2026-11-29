@@ -301,5 +301,70 @@
     try { await import('zz3'); return 1; } catch (e) { return 0; }
   })();
 
+  // document.currentScript edge semantics. cs1: inside a script's own load
+  // event the script has finished executing, so currentScript is null.
+  out['cs-null-in-load-event'] = await (async () => {
+    const log = [];
+    const s = document.createElement('script');
+    s.src = 'data:text/javascript,void 0';
+    s.addEventListener('load', () => log.push(document.currentScript === null ? 'null' : 'script'));
+    document.body.appendChild(s);
+    for (let i = 0; i < 30 && !log.length; i++) await tick();
+    return log.join(',');
+  })();
+
+  // cs2: nesting restore — inline script A synchronously appends inline
+  // script B mid-execution; inside B the answer is B, and back in A the
+  // answer is A again (the spec's restore-to-previous step). Bodies are
+  // composed with JSON.stringify so the nesting quotes can never corrupt
+  // the generated source.
+  out['cs-inline-nesting-restore'] = await (async () => {
+    window.__csN = [];
+    window.__csProbe = (tag) => {
+      const cs = document.currentScript;
+      window.__csN.push(tag + ':' + (cs && cs.dataset ? (cs.dataset.x || 'nox') : 'null'));
+    };
+    const bBody = 'window.__csProbe("b1")';
+    const a = document.createElement('script');
+    a.dataset.x = 'A';
+    a.textContent = 'window.__csProbe("a1");' +
+      'var b=document.createElement("script");b.dataset.x="B";' +
+      'b.textContent=' + JSON.stringify(bBody) + ';' +
+      'document.body.appendChild(b);' +
+      'window.__csProbe("a2")';
+    document.body.appendChild(a);
+    await ticks(3);
+    return window.__csN.join(',');
+  })();
+
+  // cs3: module scripts never expose themselves — spec keeps currentScript
+  // null for modules.
+  out['cs-module-null'] = await (async () => {
+    window.__csM = 'unset';
+    const s = document.createElement('script');
+    s.type = 'module';
+    s.textContent = 'window.__csM = document.currentScript === null ? "null" : "script";';
+    document.body.appendChild(s);
+    for (let i = 0; i < 40 && window.__csM === 'unset'; i++) await tick();
+    return window.__csM;
+  })();
+
+  // cs4: an in-order (async=false) src script executing out of the queue
+  // drain still counts as "executing" — currentScript is itself.
+  out['cs-inorder-drained'] = await (async () => {
+    window.__csI = 'unset';
+    const s1 = document.createElement('script');
+    s1.async = false;
+    s1.src = 'pj.js';
+    document.body.appendChild(s1);
+    const s2 = document.createElement('script');
+    s2.async = false;
+    s2.dataset.x = 'second';
+    s2.src = 'data:text/javascript,window.__csI = document.currentScript && document.currentScript.dataset ? document.currentScript.dataset.x : "null"';
+    document.body.appendChild(s2);
+    for (let i = 0; i < 40 && window.__csI === 'unset'; i++) await tick();
+    return window.__csI;
+  })();
+
   return JSON.stringify(out);
 })()

@@ -416,13 +416,17 @@ fn document_write_inserts_at_the_writing_scripts_position() {
     let mut rt = setup_runtime(
         r#"<html><head><script id="writer"></script></head><body><p id="existing">x</p></body></html>"#,
     );
+    // The slot lives in Rust now — what the production runner writes through
+    // the typed facade while a script executes. Author-side globals no longer
+    // reach the read path, so the test drives the same facade the runner does.
+    let nid = rt
+        .evaluate("document.getElementById('writer')._nid")
+        .unwrap();
+    // f64-valued JSON numbers (the #66 trap): as_u64 always misses — read as_f64.
+    rt.set_current_script(nid.as_f64().unwrap_or(0.0) as u32);
     let result = rt
         .evaluate(
             r#"
-                var scriptTestSetup = true;
-                // What the production path sets while a script runs; bootstrap.js
-                // assigns __currentScriptNid around every script it prepares.
-                globalThis.__currentScriptNid = document.getElementById('writer')._nid;
                 document.write('<span id="written"></span>');
                 return JSON.stringify({
                   head: Array.from(document.head.children).map(e => e.id || e.tagName),
@@ -431,6 +435,7 @@ fn document_write_inserts_at_the_writing_scripts_position() {
                 "#,
         )
         .unwrap();
+    rt.set_current_script(0);
     assert_eq!(
         result,
         serde_json::json!(r#"{"head":["writer","written"],"body":["existing"]}"#)
@@ -482,17 +487,21 @@ fn document_write_grows_an_open_element_across_calls() {
 fn document_write_keeps_call_order_at_the_insertion_point() {
     let mut rt =
         setup_runtime(r#"<html><head><script id="writer"></script></head><body></body></html>"#);
+    // Same facade-driven shape as the position test above.
+    let nid = rt
+        .evaluate("document.getElementById('writer')._nid")
+        .unwrap();
+    rt.set_current_script(nid.as_f64().unwrap_or(0.0) as u32);
     let result = rt
         .evaluate(
             r#"
-                var scriptTestSetup = true;
-                globalThis.__currentScriptNid = document.getElementById('writer')._nid;
                 document.write('<span id="one"></span>');
                 document.write('<span id="two"></span>');
                 return Array.from(document.head.children).map(e => e.id).join(',');
                 "#,
         )
         .unwrap();
+    rt.set_current_script(0);
     assert_eq!(result, serde_json::json!("writer,one,two"));
 }
 

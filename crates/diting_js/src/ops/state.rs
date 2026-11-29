@@ -182,6 +182,15 @@ pub struct JsState {
     pub(crate) script_iorder: RefCell<std::collections::VecDeque<NodeId>>,
     /// In-order scripts whose fetch has settled, awaiting their turn.
     pub(crate) script_iorder_ready: RefCell<HashSet<NodeId>>,
+    /// document.currentScript's backing slot: the nid of the classic script
+    /// mid-execution, 0 otherwise. Single-threaded execution means one slot
+    /// serves every realm — only one script is ever mid-eval at a time. The
+    /// slot is runtime-execution state rather than tree state, but its
+    /// primary writer is the Rust script runner (page/scripts.rs), so the
+    /// store lives here behind a typed facade instead of riding
+    /// string-injected evals. Modules never touch it (spec: currentScript
+    /// stays null inside module evaluation).
+    pub(crate) current_script: RefCell<u32>,
     /// HTML's per-script "already started" flag. This is native page state
     /// rather than wrapper state, because it must survive moves and clones and
     /// because fragment parsing can create nodes before a JS wrapper exists.
@@ -582,6 +591,7 @@ impl JsState {
             script_async_cleared: RefCell::new(HashSet::new()),
             script_iorder: RefCell::new(std::collections::VecDeque::new()),
             script_iorder_ready: RefCell::new(HashSet::new()),
+            current_script: RefCell::new(0),
             already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
             blob_store: Rc::new(RefCell::new(HashMap::new())),
