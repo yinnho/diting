@@ -63,9 +63,9 @@ const _domStrA1 = new Set([
   // (string), prime takes none — neither mutates the tree, so neither
   // joins the epoch or edge-memo tables.
   "named_lookup", "named_prime",
-  // Phase 2 刀1: ce_query 的 arg1 是逗号分隔的 nid 批量串;ce_mark 的
+  // Phase 2 刀1/刀3: ce_query 的 arg1 是逗号分隔的 nid 批量串;ce_mark 的
   // arg1 是数值 nid 走默认校验。两者不碰树——不进 mutation/edge 表。
-  "ce_query",
+  "ce_query", "ce_registry_alloc",
   "document_write", "document_write_reset",
   "set_css_target",
   "add_css_transition",

@@ -44,7 +44,7 @@ globalThis.HTMLElement = {
         const fresh = _wrapEl(+_dom("create_element", String(name).toLowerCase(), "http://www.w3.org/1999/xhtml"));
         if (fresh) {
           Object.setPrototypeOf(fresh, nt.prototype);
-          _ceSetUpgraded(fresh);
+          _ceSetUpgraded(fresh, globalThis.customElements);
           return fresh;
         }
       }

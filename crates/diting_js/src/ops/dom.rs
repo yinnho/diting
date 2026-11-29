@@ -184,7 +184,7 @@ pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, arg2:
         // set. The DOM write below still happens either way.
         let attr_name = match cmd {
             "set_attribute" => arg2.split_once('\0').map(|(n, _)| n),
-            "remove_attribute" => Some(arg2),
+            "remove_attribute" => arg2.split('\0').next(),
             _ => None,
         };
         let inert = attr_name.is_some_and(|n| {

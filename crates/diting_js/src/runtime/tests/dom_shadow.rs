@@ -919,3 +919,42 @@ fn custom_element_scan_reaction_order_matches_chrome() {
         serde_json::json!("d,c|h+,l+,h-done|p-,c-|p-ctor,p+,c-ctor,c+")
     );
 }
+
+/// Scoped registries can reuse the same custom-element name with different
+/// observed-attribute lists. The attribute reaction must follow the registry
+/// whose definition upgraded the element, not the window registry or the
+/// element's tag name alone.
+#[test]
+fn custom_element_attribute_reaction_uses_upgrading_scoped_registry() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            const log = [];
+            const R = new CustomElementRegistry();
+            class S extends HTMLElement {
+              static observedAttributes = ['data-s'];
+              attributeChangedCallback(n, o, v) { log.push('s:' + n + ':' + o + '>' + v); }
+            }
+            class W extends HTMLElement {
+              static observedAttributes = ['data-w'];
+              attributeChangedCallback(n, o, v) { log.push('w:' + n + ':' + o + '>' + v); }
+            }
+            R.define('x-scoped-attr', S);
+            customElements.define('x-scoped-attr', W);
+            const el = document.createElement('x-scoped-attr', { customElementRegistry: R });
+            el.setAttribute('data-s', '1');
+            el.setAttribute('data-w', '2');
+            el.removeAttribute('data-s');
+            const win = document.createElement('x-scoped-attr');
+            win.setAttribute('data-s', '3');
+            win.setAttribute('data-w', '4');
+            log.join(',')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("s:data-s:null>1,s:data-s:1>null,w:data-w:null>4")
+    );
+}

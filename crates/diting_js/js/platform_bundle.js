@@ -1701,12 +1701,12 @@ __platform.define("ce_attr", function (exports, require, P) {
 // callback patched onto the prototype later is never called, a getter or plain
 // static field both count, errors reading them abort the define), _upgradeElement
 // fires one reaction per observed attribute already present via
-// __diting_ceUpgradeReactions (before connectedCallback), and the four Element
-// attribute writers report every write via __diting_ceAttrChanged (Chrome fires
-// on every set, same value included, and not for removing an absent attribute -
-// the callers enforce the latter). Classes land in the map only when they
-// observe at least one name, so attribute writes on everything else pay one
-// map miss.
+// __diting_ceUpgradeReactions (before connectedCallback). Attribute writes now
+// produce their reaction records in the Rust attribute ops; this module's
+// remaining write-side face is only the trusted callback invocation. Chrome
+// fires on every set, same value included, and not for removing an absent
+// attribute — Rust owns both rules. Classes land in the map only when they
+// observe at least one name.
 
 const defs = new Map();  // class -> { acc, observed:Set }
 
@@ -1719,15 +1719,21 @@ P.expose('__diting_ceCapture', function (cls) {
     if (oa !== undefined) observed = new Set(Array.from(oa, String));
   }
   if (observed && observed.size) defs.set(cls, { acc, observed });
+  return observed ? Array.from(observed) : [];
 });
 
-P.expose('__diting_ceAttrChanged', function (el, name, oldValue, newValue, ns) {
-  if (!defs.size) return;
-  const ce = globalThis.customElements;
-  const cls = ce && ce._registry ? ce._registry.get(el.localName) : null;
-  const def = cls && Object.prototype.isPrototypeOf.call(cls.prototype, el) ? defs.get(cls) : null;
-  if (!def || !def.observed.has(name) || !_ceUpgraded(el)) return;
-  try { def.acc.call(el, name, oldValue, newValue, ns == null || ns === '' ? null : String(ns)); } catch (e) {}
+// Trusted drain face for Rust-produced attribute reactions. The hit test
+// already happened in the engine against the upgrading registry's captured
+// observed list; here we only recover the author callback from the exact
+// prototype the upgrade installed and invoke it.
+P.expose('__diting_ceAttrInvoke', function (el, name, oldValue, newValue, ns) {
+  if (!defs.size || !_ceUpgraded(el)) return;
+  const proto = Object.getPrototypeOf(el);
+  for (const [cls, def] of defs) {
+    if (cls.prototype !== proto || !def.observed.has(name)) continue;
+    try { def.acc.call(el, name, oldValue, newValue, ns == null || ns === '' ? null : String(ns)); } catch (e) {}
+    return;
+  }
 });
 
 P.expose('__diting_ceUpgradeReactions', function (el, cls) {
@@ -1740,7 +1746,7 @@ P.expose('__diting_ceUpgradeReactions', function (el, cls) {
 });
 
 if (globalThis.__diting_hide_list && typeof globalThis.__diting_hide_list.push === 'function') {
-  globalThis.__diting_hide_list.push('__diting_ceCapture', '__diting_ceAttrChanged', '__diting_ceUpgradeReactions');
+  globalThis.__diting_hide_list.push('__diting_ceCapture', '__diting_ceAttrInvoke', '__diting_ceUpgradeReactions');
 }
 });
 

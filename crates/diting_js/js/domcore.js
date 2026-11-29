@@ -685,6 +685,13 @@ function _htmlAttrName(el, n) {
 // Shared memo behind the dataset getter's attrFor (see there for why).
 const _attrForMemo = new Map();
 
+// Attribute writes are hot. Their op returns the literal `true` when neither
+// a named-access delta nor a CE reaction exists, so object responses are the
+// only payload worth JSON-parsing.
+function _domAttrWrite(cmd, nid, args) {
+  const raw = _dom(cmd, nid, args);
+  return raw.length > 4 ? JSON.parse(raw) : null;
+}
 // innerText machinery lives in js/inner_text.js (god-file split, ratchet repay);
 // the getter below reads it at call time through the d()-published hidden globals.
 class Element extends Node {
@@ -980,18 +987,14 @@ class Element extends Node {
     // (#48 + #16) id/name writes re-key BOTH named registries; snapshot the
     // old names before the op drops them.
     const __moOld = globalThis.__mutationObservers?.length ? this.getAttribute(n) : undefined;
-    const __ceUp = _ceNameRegistered(this) && _ceUpgraded(this);
-    const __ceOld = __ceUp ? this.getAttribute(n) : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
     // id/name writes re-key the named registries inside the op (Phase 1) —
     // the response carries the touched-name delta.
-    if (n === "id" || n === "name") {
-      const __ndr = _domParse("set_attribute", this._nid, n + "\0" + String(v));
-      if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
-    } else {
-      _dom("set_attribute", this._nid, n + "\0" + String(v));
+    const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v));
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
     }
-    if (__ceUp) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, String(v), null);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     // A stylesheet link's href/rel changing while connected restarts its
     // fetch in a browser (HTML §the-link-element: "whenever an href is
@@ -1026,10 +1029,10 @@ class Element extends Node {
   setAttributeNS(ns, n, v) {
     n = String(n);
     const __moOld = globalThis.__mutationObservers?.length ? this.getAttributeNS(ns, n) : undefined;
-    const __ceUp = _ceNameRegistered(this) && _ceUpgraded(this);
-    const __ceOld = __ceUp ? this.getAttributeNS(ns, n) : undefined;
-    _dom("set_attribute", this._nid, n + "\0" + String(v)); // exact name, no HTML folding
-    if (__ceUp) globalThis.__diting_ceAttrChanged?.(this, n.slice(n.indexOf(":") + 1), __ceOld, String(v), ns);
+    const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v) + "\0" + String(ns ?? "")); // exact name, no HTML folding
+    if (__ar && typeof __ar === 'object' && Array.isArray(__ar.ce)) {
+      globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+    }
     if (globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
@@ -1042,14 +1045,11 @@ class Element extends Node {
     const __moOld = __moHad ? this.getAttribute(n) : undefined;
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
-    const __ceOld = _ceNameRegistered(this) && _ceUpgraded(this) ? this.getAttribute(n) : null;
-    if (n === "id" || n === "name") {
-      const __ndr = _domParse("remove_attribute", this._nid, n);
-      if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
-    } else {
-      _dom("remove_attribute", this._nid, n);
+    const __ar = _domAttrWrite("remove_attribute", this._nid, n);
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
     }
-    if (__ceOld !== null) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, null, null);
     if (__moHad && globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
@@ -1058,9 +1058,10 @@ class Element extends Node {
     n = String(n);
     const __moHad = globalThis.__mutationObservers?.length ? this.getAttributeNS(ns, n) !== null : false;
     const __moOld = __moHad ? this.getAttributeNS(ns, n) : undefined;
-    const __ceOld = _ceNameRegistered(this) && _ceUpgraded(this) ? this.getAttributeNS(ns, n) : null;
-    _dom("remove_attribute", this._nid, n);
-    if (__ceOld !== null) globalThis.__diting_ceAttrChanged?.(this, n, __ceOld, null, ns);
+    const __ar = _domAttrWrite("remove_attribute", this._nid, n + "\0" + String(ns ?? ""));
+    if (__ar && typeof __ar === 'object' && Array.isArray(__ar.ce)) {
+      globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+    }
     if (__moHad && globalThis.__mutationObservers?.length) globalThis.__notifyMutation('attributes', this._nid, [], [], n, __moOld, null, null);
     const ln = n.toLowerCase();
     if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }

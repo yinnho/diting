@@ -167,8 +167,8 @@ function _ceGet(nid) {
   const r = _domParse("ce_query", String(nid));
   return (r && r[0]) || [false, false];
 }
-function _ceSet(nid, up, conn) {
-  _dom("ce_mark", nid, (up ? "1" : "0") + "\0" + (conn ? "1" : "0"));
+function _ceSet(nid, up, conn, rid) {
+  _dom("ce_mark", nid, (up ? "1" : "0") + "\0" + (conn ? "1" : "0") + (rid ? "\0" + rid : ""));
 }
 function _ceNameRegistered(el) {
   const reg = __customRegistry();
@@ -180,9 +180,13 @@ function _ceSetConnected(el, conn) {
   const s = _ceGet(el._nid);
   _ceSet(el._nid, s[0], conn);
 }
-function _ceSetUpgraded(el) {
+function _ceRegistryId(reg) {
+  if (reg && !reg._ceRid) __def(reg, '_ceRid', +_dom("ce_registry_alloc"));
+  return reg && reg._ceRid;
+}
+function _ceSetUpgraded(el, reg) {
   const s = _ceGet(el._nid);
-  _ceSet(el._nid, true, s[1]);
+  _ceSet(el._nid, true, s[1], reg && _ceRegistryId(reg));
 }
 
 // --- registry class ---
@@ -209,7 +213,8 @@ class CustomElementRegistry {
       // attributeChangedCallback + observedAttributes are read once, here, by
       // the ce_attr platform module (a later prototype patch is never called;
       // errors reading them abort the define, as in Chrome).
-      globalThis.__diting_ceCapture?.(cls);
+      const observed = globalThis.__diting_ceCapture?.(cls) || [];
+      _dom("ce_define_observed", _ceRegistryId(this), name + "\0" + observed.join("\0"));
       this._byCtor.set(cls, name); this._defineInner(name, cls, opts);
     } finally { this._defining = false; }
   }
@@ -232,7 +237,7 @@ class CustomElementRegistry {
   }
   _upgradeElement(el, cls) {
     if (_ceUpgraded(el)) return;
-    _ceSetUpgraded(el);
+    _ceSetUpgraded(el, this);
     try {
       // Swap the prototype instead of copying prototype methods onto the
       // instance: the wrapper is per-nid cached (same node, same instance
@@ -264,7 +269,7 @@ class CustomElementRegistry {
           try { el.connectedCallback(); } catch (e) {}
         }
       } else {
-        _ceSetUpgraded(el);
+        _ceSetUpgraded(el, this);
       }
     } catch (e) {}
   }

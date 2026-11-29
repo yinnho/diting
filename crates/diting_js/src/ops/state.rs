@@ -15,6 +15,18 @@ use super::layout_run::LayoutRun;
 // pause/resume contract); re-exported here so `ops::` paths keep working.
 pub use diting_net::{InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS};
 
+/// Custom-element state owned by the engine. `registry` is the id of the
+/// registry whose definition performed the upgrade; zero means no recorded
+/// definition. Attribute reactions need that provenance because the same
+/// tag name can be defined with different observed-attribute lists in scoped
+/// registries.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CeNodeState {
+    pub upgraded: bool,
+    pub connected: bool,
+    pub registry: u32,
+}
+
 /// (epoch, subtree root, viewport w bits, viewport h bits, run) — the
 /// iframe sub-run memo key, see `JsState::iframe_layout_cache`.
 #[cfg(feature = "screenshot")]
@@ -112,11 +124,18 @@ pub struct JsState {
     /// three-migration roadmap). Mutation and attribute ops maintain it
     /// inside the same crossing as the tree change.
     pub(crate) named_reg: std::cell::RefCell<super::named_reg::NamedRegistry>,
-    /// Custom-element upgrade/connection state per nid (Phase 2 刀1):
-    /// nid -> (upgraded, connected). Owned here so the state survives the
-    /// JS wrapper cache and is keyed to the real node — expandos on
-    /// wrappers were the dual-object-model sync debt this replaces.
-    pub(crate) ce_state: std::cell::RefCell<std::collections::HashMap<NodeId, (bool, bool)>>,
+    /// Custom-element upgrade/connection state per nid (Phase 2 刀1/刀3):
+    /// owned here so the state survives the JS wrapper cache and is keyed
+    /// to the real node — expandos on wrappers were the dual-object-model
+    /// sync debt this replaces.
+    pub(crate) ce_state: std::cell::RefCell<std::collections::HashMap<NodeId, CeNodeState>>,
+    /// Next registry id and define-time observed-attribute metadata. The
+    /// constructor objects stay in JS; these are the pure data Rust needs to
+    /// decide whether an attribute write produces a reaction.
+    pub(crate) ce_next_registry: std::cell::Cell<u32>,
+    pub(crate) ce_observed: std::cell::RefCell<
+        std::collections::HashMap<u32, std::collections::HashMap<String, Vec<String>>>,
+    >,
     /// Dialog policy applied by `op_dialog` to subsequent window.confirm/
     /// prompt calls (alert has no answer). Default false = auto-dismiss, so
     /// dialogs can never block: the thread that would show the dialog is the
@@ -527,6 +546,8 @@ impl JsState {
             pending_write_nav: std::cell::Cell::new(false),
             named_reg: std::cell::RefCell::new(super::named_reg::NamedRegistry::default()),
             ce_state: std::cell::RefCell::new(std::collections::HashMap::new()),
+            ce_next_registry: std::cell::Cell::new(1),
+            ce_observed: std::cell::RefCell::new(std::collections::HashMap::new()),
             dialog_accept: false,
             dialog_prompt_text: None,
             write_stream: std::cell::RefCell::new(None),

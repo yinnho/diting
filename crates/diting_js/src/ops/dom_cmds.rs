@@ -6,7 +6,41 @@ use super::dom::{parse_nid, DomCmd};
 use super::node_order::{compare_node_order, node_child_index};
 use super::referrer::resolve_referrer_policy_from;
 use super::script_start::{mark_script_subtree_started, propagate_script_start_state};
+use super::state::CeNodeState;
 use super::JsState;
+
+/// Decide whether an attribute write is a custom-element attribute reaction.
+/// Rust owns the observed-attribute hit test and the old/new values; JS only
+/// resolves the author callback object when draining the returned record.
+fn ce_attr_reaction(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    qname: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    ns: Option<&str>,
+) -> Option<serde_json::Value> {
+    let st = gs.ce_state.borrow().get(&nid).copied()?;
+    if !st.upgraded || st.registry == 0 {
+        return None;
+    }
+    let tag = dom.with_node(nid, |node| match &node.data {
+        NodeData::Element { name, .. } => Some(name.local.to_string()),
+        _ => None,
+    })??;
+    let local = qname
+        .rsplit_once(':')
+        .map(|(_, local)| local)
+        .unwrap_or(qname);
+    let hit = gs
+        .ce_observed
+        .borrow()
+        .get(&st.registry)
+        .and_then(|defs| defs.get(&tag))
+        .is_some_and(|observed| observed.iter().any(|name| name == local));
+    hit.then(|| serde_json::json!([nid.index() as i32, local, old, new, ns]))
+}
 
 /// `op_dom` family: document-level reads: ids, title/url/referrer, base url, doctype.
 pub(crate) fn dom_cmd_document(
@@ -386,8 +420,11 @@ pub(crate) fn dom_cmd_attr_state(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
-            let mut nd_json = String::new();
-            if let Some((name, value)) = arg2.split_once('\0') {
+            let mut nd_out = None;
+            let mut ce = None;
+            let mut parts = arg2.split('\0');
+            if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+                let ns = parts.next().filter(|v| !v.is_empty());
                 // The write stamps exactly what changed (class tokens, id,
                 // attribute name): the incremental matcher re-matches only
                 // the rules that read those.
@@ -395,6 +432,7 @@ pub(crate) fn dom_cmd_attr_state(
                 if name == "id" {
                     dom.update_id_index(node_id, old.as_deref(), Some(value));
                 }
+                ce = ce_attr_reaction(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
                 // Named registry: id/name writes re-evaluate membership for
                 // connected elements — the delta drives the JS getter layer.
                 if name == "id" || name == "name" {
@@ -402,17 +440,18 @@ pub(crate) fn dom_cmd_attr_state(
                     reg.ensure_primed(dom);
                     let nd = reg.refresh_attr(dom, node_id);
                     if !nd.is_empty() {
-                        nd_json = serde_json::to_string(&serde_json::json!({
-                            "nd": nd.touched
-                        }))
-                        .unwrap_or_default();
+                        nd_out = Some(nd.touched);
                     }
                 }
             }
-            if nd_json.is_empty() {
+            if nd_out.is_none() && ce.is_none() {
                 "true".into()
             } else {
-                nd_json
+                serde_json::to_string(&serde_json::json!({
+                    "nd": nd_out,
+                    "ce": ce,
+                }))
+                .unwrap_or_else(|_| "true".into())
             }
         }
         // The form-control dirty value mirrored from the bootstrap's value
@@ -543,7 +582,7 @@ fn scan_insertion(
     root: NodeId,
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
-    ce_states: &std::collections::HashMap<NodeId, (bool, bool)>,
+    ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> String {
     let conn = dom
         .shadow_including_root(parent)
@@ -617,14 +656,16 @@ fn insertion_ce_reactions(
     candidates: &[NodeId],
     conn: bool,
     moved_conn: bool,
-    states: &std::collections::HashMap<NodeId, (bool, bool)>,
+    states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for &nid in candidates {
         if !ce_candidate(dom, nid) {
             continue;
         }
-        let (upgraded, connected) = states.get(&nid).copied().unwrap_or((false, false));
+        let st = states.get(&nid).copied().unwrap_or_default();
+        let upgraded = st.upgraded;
+        let connected = st.connected;
         let effectively_connected = if moved_conn { false } else { connected };
         if !upgraded {
             out.push(serde_json::json!([nid.index() as i32, "u"]));
@@ -638,15 +679,15 @@ fn insertion_ce_reactions(
 fn removal_ce_reactions(
     dom: &DomTree,
     candidates: &[NodeId],
-    states: &std::collections::HashMap<NodeId, (bool, bool)>,
+    states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for &nid in candidates {
         if !ce_candidate(dom, nid) {
             continue;
         }
-        let (upgraded, connected) = states.get(&nid).copied().unwrap_or((false, false));
-        if upgraded && connected {
+        let st = states.get(&nid).copied().unwrap_or_default();
+        if st.upgraded && st.connected {
             out.push(serde_json::json!([nid.index() as i32, "d"]));
         }
     }
@@ -663,7 +704,7 @@ fn scan_families(
     conn: bool,
     moved_conn: bool,
     nd: &super::named_reg::NamedDelta,
-    ce_states: &std::collections::HashMap<NodeId, (bool, bool)>,
+    ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> String {
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
@@ -755,7 +796,7 @@ fn scan_removal(
     dom: &DomTree,
     root: NodeId,
     nd: &super::named_reg::NamedDelta,
-    ce_states: &std::collections::HashMap<NodeId, (bool, bool)>,
+    ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> String {
     let mut elements: Vec<i32> = Vec::new();
     let mut named: Vec<serde_json::Value> = Vec::new();
@@ -960,29 +1001,42 @@ pub(crate) fn dom_cmd_mutate(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
+            let mut parts = arg2.split('\0');
+            let name = parts.next().unwrap_or_default();
+            let ns = parts.next().filter(|v| !v.is_empty());
             let old = dom
                 .get_node(nid)
-                .and_then(|n| n.get_attribute(&arg2).map(|s| s.to_string()));
+                .and_then(|n| n.get_attribute(name).map(|s| s.to_string()));
             dom.with_node_mut(nid, |n| {
                 if let NodeData::Element { attrs, .. } = &mut n.data {
-                    attrs.retain(|a| a.name.local.as_str() != arg2.as_str());
+                    attrs.retain(|a| a.name.local.as_str() != name);
                 }
             });
             // `Some("")` stands in for a present attribute whose value the
             // qualified-name read missed (namespaced): presence changed.
-            dom.note_attr_change(nid, &arg2, Some(old.as_deref().unwrap_or("")), None);
-            if arg2 == "id" || arg2 == "name" {
+            dom.note_attr_change(nid, name, Some(old.as_deref().unwrap_or("")), None);
+            let ce = old
+                .is_some()
+                .then(|| ce_attr_reaction(gs, dom, nid, name, old.as_deref(), None, ns))
+                .flatten();
+            let mut nd_out = None;
+            if name == "id" || name == "name" {
                 let mut reg = gs.named_reg.borrow_mut();
                 reg.ensure_primed(dom);
                 let nd = reg.refresh_attr(dom, nid);
                 if !nd.is_empty() {
-                    return Ok(serde_json::to_string(&serde_json::json!({
-                        "nd": nd.touched
-                    }))
-                    .unwrap_or_else(|_| "true".into()));
+                    nd_out = Some(nd.touched);
                 }
             }
-            "true".into()
+            if nd_out.is_none() && ce.is_none() {
+                "true".into()
+            } else {
+                serde_json::to_string(&serde_json::json!({
+                    "nd": nd_out,
+                    "ce": ce,
+                }))
+                .unwrap_or_else(|_| "true".into())
+            }
         }
         "set_inner_html" => {
             let target = match parse_nid(&arg1) {
@@ -1284,20 +1338,44 @@ pub(crate) fn dom_cmd_create(
             }))
             .unwrap_or("{}".into())
         }
+        "ce_registry_alloc" => {
+            let id = gs.ce_next_registry.get();
+            gs.ce_next_registry.set(id + 1);
+            id.to_string()
+        }
+        "ce_define_observed" => {
+            if let Ok(rid) = arg1.trim().parse::<u32>() {
+                let mut parts = arg2.split('\0');
+                if let Some(name) = parts.next() {
+                    let observed: Vec<String> = parts
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    gs.ce_observed
+                        .borrow_mut()
+                        .entry(rid)
+                        .or_default()
+                        .insert(name.to_string(), observed);
+                }
+            }
+            "true".into()
+        }
         // Phase 2 刀1: custom-element state channel. ce_query takes a
-        // comma-separated nid list and returns [[upgraded, connected], …]
+        // comma-separated nid list and returns [[upgraded, connected, registry], …]
         // positionally — scan-driven reaction paths batch-read state in one
         // crossing instead of per-element expando lookups. ce_mark writes
-        // one nid's pair: arg2 is "up\0conn" as 0/1 flags.
+        // one nid's state: arg2 is "up\0conn" as 0/1 flags plus an optional
+        // registry id; absent means preserve the upgrading registry already
+        // recorded for the node.
         "ce_query" => {
             let states = gs.ce_state.borrow();
-            let out: Vec<[bool; 2]> = arg1
+            let out: Vec<serde_json::Value> = arg1
                 .split(',')
                 .filter(|s| !s.is_empty())
                 .map(|s| {
                     let nid = NodeId::new(s.trim().parse::<u32>().unwrap_or(u32::MAX));
-                    let (up, conn) = states.get(&nid).copied().unwrap_or((false, false));
-                    [up, conn]
+                    let st = states.get(&nid).copied().unwrap_or_default();
+                    serde_json::json!([st.upgraded, st.connected, st.registry])
                 })
                 .collect();
             serde_json::to_string(&out).unwrap_or("[]".into())
@@ -1307,11 +1385,20 @@ pub(crate) fn dom_cmd_create(
                 let mut parts = arg2.split('\0');
                 let up = parts.next() == Some("1");
                 let conn = parts.next() == Some("1");
+                let rid = parts.next().and_then(|v| v.parse::<u32>().ok());
                 let mut states = gs.ce_state.borrow_mut();
                 if !up && !conn {
                     states.remove(&nid);
                 } else {
-                    states.insert(nid, (up, conn));
+                    let old = states.get(&nid).copied().unwrap_or_default();
+                    states.insert(
+                        nid,
+                        CeNodeState {
+                            upgraded: up,
+                            connected: conn,
+                            registry: rid.unwrap_or(old.registry),
+                        },
+                    );
                 }
             }
             "true".into()
