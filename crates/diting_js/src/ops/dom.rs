@@ -1,5 +1,6 @@
 // DOM 命令 dispatch 脊柱：op_dom 分诊 + 写路径布局失效 + attachShadow — split out of the god file (ratchet, #75).
 
+use diting_dom::tree::Node as DomNode;
 use diting_dom::{AttachShadowError, NodeData, NodeId, ShadowRootMode};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
@@ -85,30 +86,58 @@ pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector:
         .unwrap_or(-1)
 }
 
-/// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
-/// Returns the root's node id, or -2 when the host already has a shadow root
-/// (JS maps that to the spec's NotSupportedError) and -1 for any other failure
-/// (missing DOM, non-element host, bad mode).
-/// Tree-edge reads in one typed crossing each (Phase 5 刀2): the string
-/// multiplexer paid arg-stringify + parse + result-alloc + JS coercion per
-/// access, which is what forced the parentNode edge memo into existence
-/// (#225). The memo stays for now — hit cost still beats any crossing —
-/// but every miss and every sibling edge now pays typed-crossing price
-/// instead of string-marshal price.
-#[diting_op]
-pub(super) fn op_parent_node(state: &OpState, nid: i32) -> i32 {
+fn tree_edge(state: &OpState, nid: i32, pick: impl FnOnce(&DomNode) -> Option<NodeId>) -> i32 {
+    if nid < 0 {
+        return -1;
+    }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
         Some(d) => d,
         None => return -1,
     };
-    dom.get_node(NodeId::new(nid.max(0) as u32))
-        .and_then(|n| n.parent)
+    dom.with_node(NodeId::new(nid as u32), |n| pick(n))
+        .flatten()
         .map(|p| p.index() as i32)
         .unwrap_or(-1)
 }
 
+/// Tree-edge reads in one typed crossing each (Phase 5 刀2): the string
+/// multiplexer paid arg-stringify + parse + result-alloc + JS coercion per
+/// access, which is what forced the parentNode edge memo into existence
+/// (#225). parentNode's memo stays for now — hit cost still beats any
+/// crossing — while the uncached child/sibling edges drop the string tax
+/// directly. Fresh-binary probe: string edge reads cost ~1.7µs against
+/// ~0.36-0.46µs for this typed shape.
+#[diting_op]
+pub(super) fn op_parent_node(state: &OpState, nid: i32) -> i32 {
+    tree_edge(state, nid, |n| n.parent)
+}
+
+#[diting_op]
+pub(super) fn op_first_child(state: &OpState, nid: i32) -> i32 {
+    tree_edge(state, nid, |n| n.first_child)
+}
+
+#[diting_op]
+pub(super) fn op_last_child(state: &OpState, nid: i32) -> i32 {
+    tree_edge(state, nid, |n| n.last_child)
+}
+
+#[diting_op]
+pub(super) fn op_next_sibling(state: &OpState, nid: i32) -> i32 {
+    tree_edge(state, nid, |n| n.next_sibling)
+}
+
+#[diting_op]
+pub(super) fn op_prev_sibling(state: &OpState, nid: i32) -> i32 {
+    tree_edge(state, nid, |n| n.prev_sibling)
+}
+
+/// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
+/// Returns the root's node id, or -2 when the host already has a shadow root
+/// (JS maps that to the spec's NotSupportedError) and -1 for any other failure
+/// (missing DOM, non-element host, bad mode).
 #[diting_op]
 pub(super) fn op_shadow_attach(state: &OpState, host_nid: u32, #[string] mode: String) -> i32 {
     let gs = state.borrow::<SharedState>().clone();

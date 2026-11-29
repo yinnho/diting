@@ -466,6 +466,66 @@ fn element_prepend_inserts_at_start() {
     assert_eq!(count.as_f64().unwrap() as i64, 2);
 }
 
+#[test]
+fn structural_edges_read_the_live_tree() {
+    let mut rt = setup_runtime(r#"<div id="c"><span id="a"></span>t<b id="b"></b></div>"#);
+    let result = rt
+        .evaluate(
+            r#"
+            (() => {
+                const c = document.getElementById('c');
+                const a = document.getElementById('a');
+                const b = document.getElementById('b');
+                const text = a.nextSibling;
+                const before = [
+                    c.firstChild === a,
+                    c.lastChild === b,
+                    a.previousSibling === null,
+                    a.nextSibling === text,
+                    text && text.nodeType === 3,
+                    text && text.nextSibling === b,
+                    b.previousSibling === text,
+                    b.nextSibling === null,
+                ];
+                c.removeChild(a);
+                const detached = [
+                    c.firstChild === text,
+                    a.parentNode === null,
+                    a.nextSibling === null,
+                    a.previousSibling === null,
+                    c.lastChild === b,
+                ];
+                c.insertBefore(a, text);
+                const restored = [
+                    c.firstChild === a,
+                    a.nextSibling === text,
+                    b.previousSibling === text,
+                ];
+                const one = document.createElement('div');
+                const kid = document.createElement('i');
+                one.appendChild(kid);
+                const single = [
+                    one.firstChild === kid,
+                    one.lastChild === kid,
+                    kid.nextSibling === null,
+                    kid.previousSibling === null,
+                ];
+                return { before, detached, restored, single };
+            })()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "before": [true, true, true, true, true, true, true, true],
+            "detached": [true, true, true, true, true],
+            "restored": [true, true, true],
+            "single": [true, true, true, true],
+        })
+    );
+}
+
 /// Regression for #105: `isEqualNode` compares structure, not identity.
 /// Framework diff algorithms rely on this.
 #[test]

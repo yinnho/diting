@@ -97,10 +97,10 @@ class Node {
     const ids = _domParse("child_nodes", this._nid) || [];
     return _nodeList(ids.map(_wrap).filter(Boolean));
   }
-  get firstChild() { return _wrap(+_dom("first_child", this._nid)); }
-  get lastChild() { return _wrap(+_dom("last_child", this._nid)); }
-  get nextSibling() { return _wrap(+_dom("next_sibling", this._nid)); }
-  get previousSibling() { return _wrap(+_dom("prev_sibling", this._nid)); }
+  get firstChild() { return _wrap(_OPS.op_first_child(this._nid)); }
+  get lastChild() { return _wrap(_OPS.op_last_child(this._nid)); }
+  get nextSibling() { return _wrap(_OPS.op_next_sibling(this._nid)); }
+  get previousSibling() { return _wrap(_OPS.op_prev_sibling(this._nid)); }
   // The trailing boolean is an internal flag: Element.append/prepend/
   // replaceChildren batch their per-node inserts and emit ONE combined
   // childList record (Chrome truth: append(i, b) is a single record with
