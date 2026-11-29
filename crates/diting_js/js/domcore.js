@@ -715,8 +715,10 @@ function _domAttrWrite(cmd, nid, args) {
 class Element extends Node {
   constructor(nid) {
     super(nid);
-    this._style = _styleProxy(_newCssDecl(this));
-    __hideOwn(this);
+    // The style declaration + Proxy pair is lazy (get style() below): it
+    // costs ~1µs per element in the constructor and most elements' style is
+    // never read in parse/scrape-heavy workloads. Materialized on first
+    // access as a non-enumerable own prop — same face as before.
   }
   get tagName() { return _OPS.op_tag_name(this._nid) || ""; }
   get localName() {
@@ -989,8 +991,15 @@ class Element extends Node {
       this.setAttribute("for", String(v));
     }
   }
-  get style() { return this._style; }
-  set style(v) { this._style.cssText = v == null ? '' : String(v); if (this.getAttribute('style') === null) this.setAttribute('style', ''); }
+  get style() {
+    let s = this._style;
+    if (s === undefined) {
+      s = _styleProxy(_newCssDecl(this));
+      Object.defineProperty(this, '_style', { value: s, writable: true, enumerable: false, configurable: true });
+    }
+    return s;
+  }
+  set style(v) { this.style.cssText = v == null ? '' : String(v); if (this.getAttribute('style') === null) this.setAttribute('style', ''); }
   getAttribute(n) {
     // Fast path: HTML attributes are stored lowercase, so a direct hit needs no
     // case folding. Only on a miss do we lowercase (gated) and retry, so the hot
