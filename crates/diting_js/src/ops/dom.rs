@@ -63,6 +63,28 @@ pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local:
     -1
 }
 
+/// Element.closest() in one crossing (Phase 5 刀2): the generic selector
+/// chain-walk is the remaining parentNode consumer shape from the #225 hot
+/// ring — a memoized edge read plus a matches_selector string crossing per
+/// hop. The tree parses once and walks itself; :scope stays bound to the
+/// closest() receiver (the binding Chrome gives `:has(> :scope)`) instead of
+/// rebounding per ancestor as the emulation did. Parse/unsupported-selector
+/// errors keep the legacy op_dom face's verdict: no match.
+#[diting_op]
+pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector: String) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.closest_selector(NodeId::new(nid.max(0) as u32), &selector)
+        .ok()
+        .flatten()
+        .map(|id| id.index() as i32)
+        .unwrap_or(-1)
+}
+
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
 /// Returns the root's node id, or -2 when the host already has a shadow root
 /// (JS maps that to the spec's NotSupportedError) and -1 for any other failure

@@ -179,4 +179,45 @@ impl DomTree {
             &mut context,
         ))
     }
+
+    /// Element.closest(): the subject-or-ancestor selector walk with the
+    /// selector parsed once. `:scope` stays bound to the closest() receiver
+    /// while the candidate walk climbs — the per-candidate binding a
+    /// matches()-per-hop emulation produces is observably wrong inside
+    /// `:has()` (`el.closest(':has(> :scope)')` must find the receiver's
+    /// parent chain).
+    pub fn closest_selector(&self, nid: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
+        let selector_list = parse_selector(selector)?;
+        let mut caches = diting_selectors::context::SelectorCaches::default();
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            self.selector_quirks_mode(),
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        if self.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+            context.scope_element = Some(DomElement::new(self, nid).opaque());
+        }
+        let mut cur = Some(nid);
+        while let Some(id) = cur {
+            let Some((is_element, parent)) = self.with_node(id, |n| (n.is_element(), n.parent))
+            else {
+                return Ok(None);
+            };
+            if is_element {
+                let element = DomElement::new(self, id);
+                if diting_selectors::matching::matches_selector_list(
+                    &selector_list,
+                    element,
+                    &mut context,
+                ) {
+                    return Ok(Some(id));
+                }
+            }
+            cur = parent;
+        }
+        Ok(None)
+    }
 }

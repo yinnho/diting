@@ -1152,12 +1152,20 @@ class Element extends Node {
     return _dom("matches_selector", this._nid, s) === "1";
   }
   closest(s) {
-    let el = this;
-    while (el) {
-      if (el.nodeType === 1 && el.matches && el.matches(s)) return el;
-      el = el.parentNode;
+    // :popover-open/:modal are JS-owned element states the native selector
+    // engine cannot see; those selectors keep the matches()-per-hop path.
+    // Everything else is one typed tree-side walk (Phase 5 刀2) instead of
+    // parentNode + matches_selector crossings per ancestor.
+    if (typeof s === "string" && (s.indexOf(":popover-open") !== -1 || s.indexOf(":modal") !== -1)) {
+      let el = this;
+      while (el) {
+        if (el.nodeType === 1 && el.matches && el.matches(s)) return el;
+        el = el.parentNode;
+      }
+      return null;
     }
-    return null;
+    const nid = _OPS.op_closest_selector(this._nid, String(s));
+    return nid >= 0 ? _wrap(nid) : null;
   }
   insertAdjacentHTML(position, html) {
     // Parse in the insertion element's context so table/select content

@@ -903,6 +903,29 @@ fn test_matches_and_closest() {
         .evaluate("document.getElementById('target').closest('.nonexistent')")
         .unwrap();
     assert_eq!(no_match, serde_json::Value::Null);
+    let semantics = rt
+        .evaluate(
+            r#"
+            (() => {
+                const target = document.getElementById('target');
+                const outer = document.querySelector('.outer');
+                outer._popoverState = 'showing';
+                return [
+                    target.closest('span') === target,
+                    target.closest(':scope') === target,
+                    target.closest('div.outer > .inner') === document.querySelector('.inner'),
+                    target.closest(':has(> :scope)') === document.querySelector('.inner'),
+                    target.closest(':popover-open') === outer,
+                    target.closest('['),
+                ];
+            })()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(
+        semantics,
+        serde_json::json!([true, true, true, true, true, null])
+    );
 }
 
 #[test]

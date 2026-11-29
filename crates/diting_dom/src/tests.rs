@@ -1276,6 +1276,30 @@ mod tree_tests {
             assert!(!detached.matches_selector(d, "div em").unwrap());
         }
 
+        #[test]
+        fn closest_selector_walks_subject_then_ancestors() {
+            let tree = parse_html(
+                r#"<div id="outer" class="wrap"><section><span id="target">x</span></section></div>"#,
+            );
+            let target = tree.get_element_by_id("target").unwrap();
+            let outer = tree.get_element_by_id("outer").unwrap();
+            let section = tree.query_selector("section").unwrap().unwrap();
+
+            assert_eq!(tree.closest_selector(target, "span"), Ok(Some(target)));
+            assert_eq!(tree.closest_selector(target, ".wrap"), Ok(Some(outer)));
+            assert_eq!(
+                tree.closest_selector(target, "div > section"),
+                Ok(Some(section))
+            );
+            assert_eq!(tree.closest_selector(target, ":scope"), Ok(Some(target)));
+            assert_eq!(
+                tree.closest_selector(target, ":has(> :scope)"),
+                Ok(Some(section))
+            );
+            assert_eq!(tree.closest_selector(target, "main"), Ok(None));
+            assert!(tree.closest_selector(target, "[").is_err());
+        }
+
         /// The rule-hash must be indistinguishable from the old per-rule
         /// querySelectorAll on every selector shape compute_styles feeds it:
         /// per-rule hit sets AND per-rule specificity, rule index by rule
