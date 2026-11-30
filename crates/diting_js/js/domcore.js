@@ -1478,68 +1478,15 @@ class Element extends Node {
   // batch flag so appendChild/insertBefore stay silent, then one combined
   // notify fires; with no observers registered the notify is skipped and
   // the plain loop runs untouched (zero added cost on the hot path).
-  append(...nodes) {
-    const conv = _convertNodes(nodes);
-    if (!conv.length) return;
-    if (!globalThis.__moCount) {
-      for (const n of conv) this.appendChild(n);
-      return;
-    }
-    const prevNid = this.lastChild ? this.lastChild._nid : null;
-    for (const n of conv) this.appendChild(n, true);
-    const last = conv[conv.length - 1];
-    globalThis.__notifyMutation('childList', this._nid, conv.map(n => n._nid), [],
-      null, null, prevNid, last.nextSibling ? last.nextSibling._nid : null);
-  }
-  prepend(...nodes) {
-    const conv = _convertNodes(nodes);
-    if (!conv.length) return;
-    const ref = this.firstChild;
-    if (!globalThis.__moCount) {
-      for (const n of conv) {
-        if (ref) this.insertBefore(n, ref); else this.appendChild(n);
-      }
-      return;
-    }
-    const nextNid = ref ? ref._nid : null;
-    for (const n of conv) {
-      if (ref) this.insertBefore(n, ref, true); else this.appendChild(n, true);
-    }
-    globalThis.__notifyMutation('childList', this._nid, conv.map(n => n._nid), [],
-      null, null, conv[0].previousSibling ? conv[0].previousSibling._nid : null, nextNid);
-  }
-  replaceChildren(...nodes) {
-    const converted = _convertNodes(nodes);
-    if (!globalThis.__moCount) {
-      let c;
-      while ((c = this.firstChild)) this.removeChild(c);
-      for (const n of converted) this.appendChild(n);
-      return;
-    }
-    // A whole-list swap is one replace-all record (same shape Chrome gives
-    // textContent/innerHTML writes): added+removed in one entry, no siblings.
-    const oldNids = Array.from(this.childNodes).map(n => n._nid);
-    let c;
-    while ((c = this.firstChild)) this.removeChild(c, true);
-    for (const n of converted) this.appendChild(n, true);
-    globalThis.__notifyMutation('childList', this._nid, converted.map(n => n._nid), oldNids,
-      null, null, null, null);
-  }
+  append(...nodes) { return __ditingElAppend.call(this, ...nodes); }
+  prepend(...nodes) { return __ditingElPrepend.call(this, ...nodes); }
+  replaceChildren(...nodes) { return __ditingElReplaceChildren.call(this, ...nodes); }
 }
 
 // WHATWG "convert nodes into a node": a Node argument passes through, anything
 // else is stringified into a Text node, so e.g. append(null) inserts the text
 // "null" and append(undefined) inserts "undefined" per the (Node or DOMString)
 // union, rather than throwing.
-function _convertNodes(nodes) {
-  const out = [];
-  for (let i = 0; i < nodes.length; i++) {
-    const n = nodes[i];
-    if (n && typeof n._nid === "number") out.push(n);
-    else out.push(document.createTextNode(String(n)));
-  }
-  return out;
-}
 
 // ---- Reflected IDL attributes (WHATWG) ---------------------------------------
 // Installed ONCE on Element.prototype as shared getter/setter pairs. This is

@@ -172,6 +172,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase 7 Element E4: input/form/select/table implementation helpers.
     // Pure strict function bodies; domcore keeps the ordered Element member shells.
     ("domelforms.js", include_str!("js/domelforms.js")),
+    // Phase 7 Element E6a: multi-node mutation helpers; domcore keeps ordered shells.
+    ("domelmutation.js", include_str!("js/domelmutation.js")),
     // Phase 7 batch 8: hit-test helper machinery — pure function cluster; the
     // Document/ShadowRoot prototype methods stay in domcore with their owners.
     ("domhit.js", include_str!("js/domhit.js")),
