@@ -157,10 +157,18 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // the DOM core family bootstrap.js carried wholesale. Straight after it:
     // everything later (canvas, sweeps) needs these classes in scope.
     // Phase 5 刀17: wrapper lifetime machinery (weak cache demote/promote,
-    // FinalizationRegistry-driven slot reclamation — dormant until the v8
-    // platform pumps GC). Publishes only; consumers are all call-time.
+    // FinalizationRegistry-driven slot reclamation — live since the
+    // probe correction in 刀17c: v8 GCs fine under real heap pressure). Publishes only; consumers are all call-time.
     ("wrap_lifetime.js", include_str!("js/wrap_lifetime.js")),
     ("domcore.js", include_str!("js/domcore.js")),
+    // Phase 7: the namespace/Attr cluster drained out of domcore — after
+    // domcore.js since it patches Node/Element/Document prototypes, though
+    // every touch is call-time so any later slot would do as well.
+    ("dom_attr_ns.js", include_str!("js/dom_attr_ns.js")),
+    // Phase 7 batch 2: input conversion helpers + the shared Element
+    // reflector install — same deal as dom_attr_ns (all call-time touches).
+    ("htmlinputconv.js", include_str!("js/htmlinputconv.js")),
+    ("domreflect.js", include_str!("js/domreflect.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
     // selection mirror, Image/Audio/Option factories and the body-window
     // on* cluster. After domcore.js: its mints extend the core classes.
