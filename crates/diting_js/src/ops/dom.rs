@@ -56,7 +56,7 @@ pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local:
             _ => (false, n.parent),
         });
         match step {
-            Some((true, _)) => return id.index() as i32,
+            Some((true, _)) => return id.raw() as i32,
             Some((false, parent)) => cur = parent,
             None => return -1,
         }
@@ -82,7 +82,7 @@ pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector:
     dom.closest_selector(NodeId::new(nid.max(0) as u32), &selector)
         .ok()
         .flatten()
-        .map(|id| id.index() as i32)
+        .map(|id| id.raw() as i32)
         .unwrap_or(-1)
 }
 
@@ -128,7 +128,7 @@ pub(super) fn op_query_selector(state: &OpState, nid: i32, #[string] selector: S
     dom.query_selector_from(query_root(dom, nid), &selector)
         .ok()
         .flatten()
-        .map(|id| id.index() as i32)
+        .map(|id| id.raw() as i32)
         .unwrap_or(-1)
 }
 
@@ -149,9 +149,41 @@ pub(super) fn op_query_selector_all(
         dom.query_selector_all_from(query_root(dom, nid), &selector)
             .unwrap_or_default()
             .iter()
-            .map(|id| id.index() as i32)
+            .map(|id| id.raw() as i32)
             .collect(),
     ))
+}
+
+/// Phase 5 刀17: free a detached component's arena slots. The JS-side
+/// wrapper GC (weak cache + FinalizationRegistry) drives this: a detached
+/// tree component whose members have no live wrappers can never be reached
+/// again — new references cannot form from outside a detached component —
+/// so its slots recycle. Safety rails, all cheap:
+///   1. root must resolve (a dead/alien nid refuses),
+///   2. root must have no parent (the component root, not a member),
+///   3. root must not be the document node,
+///   4. root must not be a shadow root (host-owned lifetime).
+/// Reference liveness cannot be verified Rust-side, but connectivity can —
+/// and the single-threaded JS caller makes the decision synchronously with
+/// this call, so no re-attachment can interleave. Generation tagging makes
+/// every side table safe even if a caller bug slips past the rails.
+#[diting_op]
+pub(super) fn op_free_subtree(state: &OpState, root: i32) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else { return 0 };
+    let nid = NodeId::new(root.max(0) as u32);
+    let Some(node) = dom.get_node(nid) else {
+        return 0;
+    };
+    if node.parent.is_some() {
+        return 0;
+    }
+    if nid == dom.document() || dom.is_shadow_root(nid) {
+        return 0;
+    }
+    dom.remove(nid);
+    1
 }
 
 #[diting_op]
@@ -185,7 +217,7 @@ pub(super) fn op_document_body(state: &OpState) -> i32 {
             })
             .unwrap_or(false);
         if hit {
-            return id.index() as i32;
+            return id.raw() as i32;
         }
     }
     -1
@@ -215,7 +247,7 @@ fn tree_edge(state: &OpState, nid: i32, pick: impl FnOnce(&DomNode) -> Option<No
         state,
         nid,
         || -1,
-        |_, n| pick(n).map(|p| p.index() as i32).unwrap_or(-1),
+        |_, n| pick(n).map(|p| p.raw() as i32).unwrap_or(-1),
     )
 }
 
@@ -398,7 +430,7 @@ pub(super) fn op_create_element(
         live_checked: None,
         live_indeterminate: false,
     })
-    .index() as i32
+    .raw() as i32
 }
 
 /// Text-node mint in one typed crossing: framework render loops create far
@@ -413,7 +445,7 @@ pub(super) fn op_create_text_node(state: &OpState, #[string] data: String) -> i3
         Some(d) => d,
         None => return -1,
     };
-    dom.new_node(NodeData::Text { contents: data }).index() as i32
+    dom.new_node(NodeData::Text { contents: data }).raw() as i32
 }
 
 /// Comment mint in one typed crossing — same shape as the text op.
@@ -425,7 +457,7 @@ pub(super) fn op_create_comment_node(state: &OpState, #[string] data: String) ->
         Some(d) => d,
         None => return -1,
     };
-    dom.new_node(NodeData::Comment { contents: data }).index() as i32
+    dom.new_node(NodeData::Comment { contents: data }).raw() as i32
 }
 
 /// setAttribute in one typed crossing (Phase 5 刀11): the mutation-storm
@@ -649,7 +681,7 @@ pub(super) fn op_get_element_by_id(state: &OpState, #[string] id: String) -> i32
         None => return -1,
     };
     dom.get_element_by_id(&id)
-        .map(|n| n.index() as i32)
+        .map(|n| n.raw() as i32)
         .unwrap_or(-1)
 }
 
@@ -682,7 +714,7 @@ fn child_id_list(state: &OpState, nid: i32, elements_only: bool) -> NodeIdList {
                     .filter(|id| {
                         !elements_only || dom.get_node(*id).map(|n| n.is_element()).unwrap_or(false)
                     })
-                    .map(|id| id.index() as i32)
+                    .map(|id| id.raw() as i32)
                     .collect(),
             )
         },
@@ -1025,12 +1057,12 @@ pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: 
         let mut list = gs.css_transitions.borrow_mut();
         // A re-trigger on the same (node, property) replaces the pending
         // entry; the cap bounds a page that spams writes every frame.
-        list.retain(|tr| !(tr.nid == nid.index() && tr.property == prop));
+        list.retain(|tr| !(tr.nid == nid.raw() as usize && tr.property == prop));
         if list.len() >= 256 {
             list.remove(0);
         }
         list.push(diting_css::CssTransition {
-            nid: nid.index(),
+            nid: nid.raw() as usize,
             property: prop,
             from,
             to,

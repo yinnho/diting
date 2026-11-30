@@ -123,6 +123,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_query_selector(),
         dom::op_query_selector_all(),
         dom::op_document_body(),
+        dom::op_free_subtree(),
         xpath::op_xpath_prefixes(),
         xpath::op_xpath_eval(),
         console::op_console_msg(),

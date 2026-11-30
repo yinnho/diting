@@ -156,6 +156,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // god-file split (刀3, DOM core): Node/Element/Document/ShadowRoot/Attr —
     // the DOM core family bootstrap.js carried wholesale. Straight after it:
     // everything later (canvas, sweeps) needs these classes in scope.
+    // Phase 5 刀17: wrapper lifetime machinery (weak cache demote/promote,
+    // FinalizationRegistry-driven slot reclamation — dormant until the v8
+    // platform pumps GC). Publishes only; consumers are all call-time.
+    ("wrap_lifetime.js", include_str!("js/wrap_lifetime.js")),
     ("domcore.js", include_str!("js/domcore.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
     // selection mirror, Image/Audio/Option factories and the body-window

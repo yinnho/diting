@@ -256,7 +256,7 @@ pub(super) fn op_script_iorder_complete(state: &OpState, nid: u32) -> String {
         }
         state.script_iorder.borrow_mut().pop_front();
         state.script_iorder_ready.borrow_mut().remove(&head);
-        out.push(head.index().to_string());
+        out.push(head.raw().to_string());
     }
     out.join(",")
 }

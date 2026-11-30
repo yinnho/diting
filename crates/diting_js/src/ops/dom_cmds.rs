@@ -128,7 +128,7 @@ fn ce_attr_reaction_impl(
         .and_then(|defs| defs.get(&tag))
         .is_some_and(|observed| observed.iter().any(|name| name == local));
     hit.then(|| CeAttrRecord {
-        nid: nid.index() as i32,
+        nid: nid.raw() as i32,
         local: local.to_string(),
         old: old.map(str::to_string),
         new: new.map(str::to_string),
@@ -152,7 +152,7 @@ pub(crate) fn dom_cmd_document(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "document_node_id" => dom.document().index().to_string(),
+        "document_node_id" => dom.document().raw().to_string(),
         "document_title" => serde_json::to_string(&gs.document.title()).unwrap_or("\"\"".into()),
         "document_referrer" => {
             serde_json::to_string(&gs.document.referrer()).unwrap_or("\"\"".into())
@@ -201,7 +201,7 @@ pub(crate) fn dom_cmd_document(
                         .map(|name| name.local.as_str() == "html")
                         .unwrap_or(false)
                     {
-                        return Ok(cid.index().to_string());
+                        return Ok(cid.raw().to_string());
                     }
                 }
             }
@@ -220,7 +220,7 @@ pub(crate) fn dom_cmd_document(
                             "name": name,
                             "publicId": public_id,
                             "systemId": system_id,
-                            "nodeId": cid.index(),
+                            "nodeId": cid.raw(),
                         })
                         .to_string());
                     }
@@ -245,21 +245,21 @@ pub(crate) fn dom_cmd_tree(
             let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
             dom.next_in_subtree(root, current)
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         "next_after_subtree" => {
             let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
             dom.next_after_subtree(root, current)
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         "prev_in_subtree" => {
             let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
             dom.prev_in_subtree(root, current)
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         // Root of the local tree scope: ordinary parents only, so a shadow
@@ -267,7 +267,7 @@ pub(crate) fn dom_cmd_tree(
         "tree_scope_root" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.tree_scope_root(NodeId::new(nid))
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         // Topmost root after crossing ShadowRoot-to-host edges
@@ -275,7 +275,7 @@ pub(crate) fn dom_cmd_tree(
         "shadow_including_root" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.shadow_including_root(NodeId::new(nid))
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         // The shadow root a host carries, as "root_index|mode" (or "-1").
@@ -290,7 +290,7 @@ pub(crate) fn dom_cmd_tree(
                         Some(ShadowRootMode::Closed) => "closed",
                         _ => "open",
                     };
-                    format!("{}|{}", root.index(), mode)
+                    format!("{}|{}", root.raw(), mode)
                 }
                 None => "-1".into(),
             }
@@ -309,7 +309,7 @@ pub(crate) fn dom_cmd_tree(
                     } else {
                         "open"
                     };
-                    (host.index(), root.index(), m)
+                    (host.raw() as usize, root.raw() as usize, m)
                 })
                 .collect();
             hosts.sort();
@@ -318,7 +318,7 @@ pub(crate) fn dom_cmd_tree(
         "assigned_slot" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.assigned_slot(NodeId::new(nid))
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         "assigned_nodes" => {
@@ -647,8 +647,8 @@ pub(crate) fn dom_cmd_mutate(
                 .iter()
                 .map(|placement| {
                     [
-                        placement.parent.map_or(0, |id| id.index() as i32),
-                        placement.node.index() as i32,
+                        placement.parent.map_or(0, |id| id.raw() as i32),
+                        placement.node.raw() as i32,
                     ]
                 })
                 .collect();
@@ -793,12 +793,12 @@ pub(crate) fn dom_cmd_create(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "create_document_fragment" => dom.new_node(NodeData::DocumentFragment).index().to_string(),
+        "create_document_fragment" => dom.new_node(NodeData::DocumentFragment).raw().to_string(),
         // DOMParser/createHTMLDocument synthesize real documents — their
         // elements ARE connected in spec terms (the shadow-including root
         // is a Document), unlike fragments. The CE adopt-document
         // semantics keyed off this distinction.
-        "create_document" => dom.new_node(NodeData::Document).index().to_string(),
+        "create_document" => dom.new_node(NodeData::Document).raw().to_string(),
         "clone_node" => {
             let nid = match arg1.parse::<u32>() {
                 Ok(n) => n,
@@ -808,7 +808,7 @@ pub(crate) fn dom_cmd_create(
             match dom.clone_node(source, arg2 == "true") {
                 Some(cloned) => {
                     propagate_script_start_state(dom, source, cloned, &gs.already_started_scripts);
-                    cloned.index().to_string()
+                    cloned.raw().to_string()
                 }
                 None => "-1".into(),
             }
@@ -816,7 +816,7 @@ pub(crate) fn dom_cmd_create(
         "template_contents" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.template_contents(NodeId::new(nid))
-                .map(|id| id.index().to_string())
+                .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
         "pi_target" => {
@@ -887,7 +887,7 @@ pub(crate) fn dom_cmd_create(
             if matches.is_empty() {
                 return Ok("{}".into());
             }
-            let nids: Vec<i32> = matches.iter().map(|(n, _)| n.index() as i32).collect();
+            let nids: Vec<i32> = matches.iter().map(|(n, _)| n.raw() as i32).collect();
             let vias: Vec<&str> = matches.iter().map(|(_, v)| *v).collect();
             serde_json::to_string(&serde_json::json!({ "m": nids, "via": vias }))
                 .unwrap_or("{}".into())
@@ -1052,7 +1052,7 @@ pub(crate) fn dom_cmd_create(
             while let Some(p) = dom.get_node(cur).and_then(|x| x.parent) {
                 cur = p;
             }
-            cur.index().to_string()
+            cur.raw().to_string()
         }
         _ => return Err((arg1, arg2)),
     })

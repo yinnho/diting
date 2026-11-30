@@ -310,7 +310,17 @@ mod tree_tests {
             contents: "c".into(),
         });
         assert_ne!(b, c, "double-free handed the same slot to two live nodes");
-        assert_eq!(b, a, "first new node should reuse the freed slot");
+        // 刀17: slot reuse now carries a new generation — the recycled node
+        // shares a's SLOT but is a different NodeId, so stale references to
+        // `a` read as dead instead of aliasing it.
+        assert_eq!(
+            b.index(),
+            a.index(),
+            "first new node should reuse the freed slot"
+        );
+        assert_ne!(b, a, "the recycled slot must carry a new generation");
+        assert!(tree.get_node(a).is_none(), "stale NodeId must read as dead");
+        assert!(tree.get_node(b).is_some());
     }
 
     #[test]

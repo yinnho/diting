@@ -108,7 +108,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                     match gs
                         .ext_sheets
                         .borrow()
-                        .get(&format!("\u{0}style:{}", el.index()))
+                        .get(&format!("\u{0}style:{}", el.raw()))
                         .and_then(|v| v.strip_prefix('\u{2}'))
                     {
                         Some(edited) => css.push_str(edited),

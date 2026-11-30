@@ -8,13 +8,40 @@ use super::selector::{MatchCacheBox, MatchDirty};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
 
+// Generational arena layout (Phase 5 刀17): [7 bits generation][24 bits
+// slot]. Bit 31 therefore never sets, keeping every nid positive through the
+// i32 scan payloads and typed op args. Slots recycle through free_list as
+// before, but a freed slot's generation advances — a stale NodeId (held by
+// a JS wrapper or an unpurged side table) mismatches the live generation and
+// reads as dead instead of ALIASING the recycled node. The side-table purge
+// discipline that used to be correctness-critical (scroll_offsets, shadow
+// registry, ce_state, …) becomes optional hygiene: forgetting it leaks a
+// dead-keyed entry instead of corrupting a live node. 24 bits of slot is
+// 16.7M concurrent nodes per document; the generation wraps after 128 frees
+// of the same slot, a documented residual window that requires a stale
+// reference to survive exactly 128 recycles of one slot.
+pub(crate) const SLOT_MASK: u32 = (1 << 24) - 1;
+pub(crate) const GEN_SHIFT: u32 = 24;
+pub(crate) const GEN_MASK_U8: u8 = 0x7f;
+
 impl NodeId {
+    /// Boundary passthrough: the value is already generation-tagged (either
+    /// it came from this tree or it is garbage that generation validation
+    /// will read as dead).
     pub fn new(val: u32) -> Self {
         NodeId(val)
     }
 
+    pub(crate) fn from_slot(slot: u32, generation: u8) -> Self {
+        NodeId((((generation & GEN_MASK_U8) as u32) << GEN_SHIFT) | (slot & SLOT_MASK))
+    }
+
     pub fn index(self) -> usize {
-        self.0 as usize
+        (self.0 & SLOT_MASK) as usize
+    }
+
+    pub fn generation(self) -> u8 {
+        (self.0 >> GEN_SHIFT) as u8
     }
 
     pub fn raw(self) -> u32 {
@@ -251,6 +278,10 @@ pub struct DomTree {
 
 pub(crate) struct DomTreeInner {
     pub(crate) nodes: Vec<Option<Node>>,
+    /// Per-slot generation parallel to `nodes` — see NodeId. Bumped at free
+    /// time so the next allocation of the slot carries the new generation.
+    pub(crate) generations: Vec<u8>,
+    /// Raw SLOT numbers (not tagged NodeIds) awaiting reuse.
     pub(crate) free_list: Vec<u32>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
@@ -338,6 +369,7 @@ impl DomTree {
         DomTree {
             inner: RefCell::new(DomTreeInner {
                 nodes: vec![Some(doc_node)],
+                generations: vec![0],
                 free_list: Vec::new(),
                 document: NodeId(0),
                 id_index: HashMap::new(),
@@ -409,13 +441,15 @@ impl DomTree {
 
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
-        let id = if let Some(slot) = inner.free_list.pop() {
-            NodeId(slot)
+        let slot = if let Some(slot) = inner.free_list.pop() {
+            slot
         } else {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
-            NodeId(idx)
+            inner.generations.push(0);
+            idx
         };
+        let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
 
         if let NodeData::Element { ref attrs, .. } = data {
             if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_str() == "id") {
@@ -440,7 +474,11 @@ impl DomTree {
     }
 
     pub fn get_node(&self, id: NodeId) -> Option<Node> {
-        self.inner.borrow().nodes.get(id.index())?.clone()
+        let inner = self.inner.borrow();
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            return None;
+        }
+        inner.nodes.get(id.index())?.clone()
     }
 
     pub fn with_node<F, R>(&self, id: NodeId, f: F) -> Option<R>
@@ -448,6 +486,9 @@ impl DomTree {
         F: FnOnce(&Node) -> R,
     {
         let inner = self.inner.borrow();
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            return None;
+        }
         inner.nodes.get(id.index())?.as_ref().map(f)
     }
 
@@ -456,6 +497,9 @@ impl DomTree {
         F: FnOnce(&mut Node) -> R,
     {
         let mut inner = self.inner.borrow_mut();
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            return None;
+        }
         inner.nodes.get_mut(id.index())?.as_mut().map(f)
     }
 

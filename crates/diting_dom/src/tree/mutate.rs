@@ -363,10 +363,17 @@ impl DomTree {
         // onto the free list a second time — later handing the same NodeId to
         // two live nodes (aliasing). Double-remove and remove-after-remove are
         // reachable from the JS DOM API, so treat them as no-ops here.
+        // A free inside the incremental-match window makes slot-keyed hit
+        // vectors ambiguous (see MatchDirty::freed) — the next sync rebuilds.
+        inner.match_dirty.freed = true;
         for id in nodes_to_remove {
             if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
                 inner.nodes[id.index()] = None;
-                inner.free_list.push(id.0);
+                // free_list carries raw slots; the generation advance is what
+                // retires every outstanding reference to the freed node.
+                inner.free_list.push(id.index() as u32);
+                let g = &mut inner.generations[id.index()];
+                *g = g.wrapping_add(1) & crate::tree::GEN_MASK_U8;
                 // Slot recycle safety: the freed NodeId can come back as a
                 // different node — its scroll offset must not follow it.
                 inner.scroll_offsets.remove(&id);

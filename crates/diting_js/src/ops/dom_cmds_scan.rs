@@ -128,18 +128,20 @@ impl ToV8Object for ScanPayload {
         set_field(scope, obj, "c", cv)?;
         set_field(scope, obj, "mc", mcv)?;
         set_field(scope, obj, "mo", mov)?;
-        let (sv, lv, yv, fv, ev) = (
+        let (sv, lv, yv, fv, ev, av) = (
             nid_array(scope, &self.s)?,
             nid_array(scope, &self.l)?,
             nid_array(scope, &self.y)?,
             nid_array(scope, &self.f)?,
             nid_array(scope, &self.e)?,
+            nid_array(scope, &self.a)?,
         );
         set_field(scope, obj, "s", sv)?;
         set_field(scope, obj, "l", lv)?;
         set_field(scope, obj, "y", yv)?;
         set_field(scope, obj, "f", fv)?;
         set_field(scope, obj, "e", ev)?;
+        set_field(scope, obj, "a", av)?;
         // Reaction pairs [nid, tag] — the three tag strings allocate once
         // per crossing and share across every pair.
         let tag_u = v8::String::new(scope, "u").ok_or(EncodeError("tag alloc"))?;

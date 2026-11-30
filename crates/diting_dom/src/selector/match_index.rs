@@ -430,7 +430,7 @@ impl DomTree {
             sets
         };
 
-        if dirty.full {
+        if dirty.full || dirty.freed {
             if trace {
                 eprintln!("[match-trace] REBUILD(dirty.full) key={css_key:#x}");
             }
@@ -1293,6 +1293,13 @@ pub(crate) struct MatchDirty {
     /// the slot was freed and reused the new occupant carries its own
     /// insert stamp, so the purge never outlives its meaning.
     pub(crate) purge_roots: Vec<NodeId>,
+    /// Any slot freed in this window forces a full rebuild (刀17). The hit
+    /// vectors key on bare slots, so a free+reuse inside the window makes
+    /// them ambiguous: the purge stamp's tagged NodeId no longer resolves
+    /// (generation mismatch reads as dead — correctly), leaving the dead
+    /// occupant's hits to alias the new one. Without frees, slots are
+    /// stable across the window and the incremental passes stay exact.
+    pub(crate) freed: bool,
     /// A child list or a text node changed somewhere: structural rules
     /// re-match inside the parent zones.
     pub(crate) structure: bool,

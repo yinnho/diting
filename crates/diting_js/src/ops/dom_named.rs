@@ -88,12 +88,12 @@ pub(super) fn op_named_resolve_batch(
             let w = reg
                 .lookup(dom, name, false)
                 .iter()
-                .map(|(nid, via)| (nid.index() as i32, *via))
+                .map(|(nid, via)| (nid.raw() as i32, *via))
                 .collect();
             let d = reg
                 .lookup(dom, name, true)
                 .iter()
-                .map(|(nid, via)| (nid.index() as i32, *via))
+                .map(|(nid, via)| (nid.raw() as i32, *via))
                 .collect();
             (w, d)
         })

@@ -82,7 +82,7 @@ fn parse_csv_nids(csv: &str) -> Vec<NodeId> {
 fn record_json(r: &MoRecord) -> String {
     let nids = |v: &[NodeId]| {
         v.iter()
-            .map(|n| n.index().to_string())
+            .map(|n| n.raw().to_string())
             .collect::<Vec<_>>()
             .join(",")
     };
@@ -90,7 +90,7 @@ fn record_json(r: &MoRecord) -> String {
         "{{\"seq\":{},\"type\":\"{}\",\"target\":{},\"added\":[{}],\"removed\":[{}],\"attr\":{},\"old\":{},\"prev\":{},\"next\":{}}}",
         r.seq,
         r.kind,
-        r.target.index(),
+        r.target.raw(),
         nids(&r.added),
         nids(&r.removed),
         r.attr_name
@@ -101,8 +101,8 @@ fn record_json(r: &MoRecord) -> String {
             .as_ref()
             .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
             .unwrap_or_else(|| "null".into()),
-        r.prev.map(|n| n.index().to_string()).unwrap_or_else(|| "null".into()),
-        r.next.map(|n| n.index().to_string()).unwrap_or_else(|| "null".into()),
+        r.prev.map(|n| n.raw().to_string()).unwrap_or_else(|| "null".into()),
+        r.next.map(|n| n.raw().to_string()).unwrap_or_else(|| "null".into()),
     )
 }
 

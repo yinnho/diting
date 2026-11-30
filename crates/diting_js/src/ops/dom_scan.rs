@@ -109,9 +109,9 @@ fn insertion_ce_reactions(
         let connected = st.connected;
         let effectively_connected = if moved_conn { false } else { connected };
         if !upgraded {
-            out.push((nid.index() as i32, 1));
+            out.push((nid.raw() as i32, 1));
         } else if conn && !effectively_connected {
-            out.push((nid.index() as i32, 2));
+            out.push((nid.raw() as i32, 2));
         }
     }
     out
@@ -129,7 +129,7 @@ fn removal_ce_reactions(
         }
         let st = states.get(&nid).copied().unwrap_or_default();
         if st.upgraded && st.connected {
-            out.push((nid.index() as i32, 3));
+            out.push((nid.raw() as i32, 3));
         }
     }
     out
@@ -152,6 +152,9 @@ pub(crate) struct ScanPayload {
     pub y: Vec<i32>,
     pub f: Vec<i32>,
     pub e: Vec<i32>,
+    /// Every nid preorder (removal scans only) — the wrapper-demotion pass
+    /// needs text/comment nodes too, not just elements (刀17).
+    pub a: Vec<i32>,
     pub ce: Vec<(i32, u8)>,
     pub dce: Vec<i32>,
     pub nd: Vec<String>,
@@ -173,10 +176,12 @@ pub(crate) fn scan_families(
     // the whole subtree plus a scratch Vec per node — thousands of
     // allocations per large insertion for a walk that consumes every node
     // anyway. Order is the proven-identical preorder.
+    let mut all: Vec<i32> = Vec::new();
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
+        all.push(nid.raw() as i32);
         let NodeData::Element { name, .. } = &node.data else {
             continue;
         };
@@ -188,10 +193,10 @@ pub(crate) fn scan_families(
         // per-node attr loop and json allocation were the scan's largest
         // marshaling cost, paid per insertion for nobody.
         match name.local.as_str() {
-            "script" => scripts.push(nid.index() as i32),
-            "link" => links.push(nid.index() as i32),
-            "style" => styles.push(nid.index() as i32),
-            "iframe" => iframes.push(nid.index() as i32),
+            "script" => scripts.push(nid.raw() as i32),
+            "link" => links.push(nid.raw() as i32),
+            "style" => styles.push(nid.raw() as i32),
+            "iframe" => iframes.push(nid.raw() as i32),
             _ => {}
         }
     }
@@ -215,6 +220,7 @@ pub(crate) fn scan_families(
         y: styles,
         f: iframes,
         e: Vec::new(),
+        a: all,
         ce,
         dce,
         nd: nd.touched.clone(),
@@ -233,22 +239,25 @@ pub(crate) fn scan_removal(
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> ScanPayload {
     let mut elements: Vec<i32> = Vec::new();
+    let mut all: Vec<i32> = Vec::new();
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
+        all.push(nid.raw() as i32);
         let NodeData::Element { .. } = &node.data else {
             continue;
         };
         // `e` is live (the cancellation passes iterate it); the named
         // quadruples that used to ride alongside were dead — the registry
         // untrack is Rust-internal since Phase 1.
-        elements.push(nid.index() as i32);
+        elements.push(nid.raw() as i32);
     }
     let ce_candidates = shadow_including_elements(dom, root);
     ScanPayload {
         ce: removal_ce_reactions(dom, &ce_candidates, ce_states),
         e: elements,
+        a: all,
         nd: nd.touched.clone(),
         ..ScanPayload::default()
     }

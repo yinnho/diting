@@ -178,7 +178,7 @@ pub(crate) fn dom_cmd_geometry(
                 if i > 0 {
                     s.push(',');
                 }
-                s.push_str(&id.index().to_string());
+                s.push_str(&id.raw().to_string());
             }
             s.push(']');
             s
