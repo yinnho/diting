@@ -491,14 +491,90 @@ class Element extends Node {
     // access as a non-enumerable own prop — same face as before.
   }
   get tagName() { return _OPS.op_tag_name(this._nid) || ""; }
-  get localName() { return __ditingElGetLocalName.call(this); }
+  get localName() {
+    // tagName is an op call and the tag never changes, so cache the localName.
+    // This keeps the new <a>/<area> href getters (which read localName) and
+    // every other localName consumer off the op path. HTML lowercases; the op
+    // reports ns=html tags ALWAYS uppercased and XML-namespace tags in source
+    // case, so a lowercase first letter already means non-HTML (svg
+    // linearGradient must not fold, #28).
+    if (this._lname !== undefined) return this._lname;
+    const t = this.tagName || "";
+    const ln = t && t[0] === t[0].toLowerCase() ? t : t.toLowerCase();
+    if (ln) this._lname = ln;
+    return ln;
+  }
   get id() { return this.getAttribute("id") || ""; }
   set id(v) { this.setAttribute("id", v); }
   get className() { return this.getAttribute("class") || ""; }
   set className(v) { this.setAttribute("class", v); }
-  get namespaceURI() { return __ditingElGetNamespaceURI.call(this); }
+  get namespaceURI() {
+    // The tree carries the true per-node namespace (namespace_uri): parsed
+    // SVG children inherit theirs, create_element records what was asked.
+    // Legacy mirror: DOMParser's XML builder and old createElementNS set _ns
+    // as an own prop, where "" maps to the null namespace per spec — keep
+    // honoring it so those paths stay exact, then fall back to the tree.
+    if (this._ns !== undefined) return this._ns === "" ? null : this._ns;
+    const ns = _OPS.op_namespace_uri(this._nid);
+    if (typeof ns === "string") return ns === "" ? null : ns;
+    return "http://www.w3.org/1999/xhtml";
+  }
   get innerHTML() { return _domParse("inner_html", this._nid) ?? ""; }
-  set innerHTML(v) { return __ditingElSetInnerHTML.call(this, v); }
+  set innerHTML(v) {
+    if (this.localName === 'template') {
+      // 刀57: the fragment prototype no longer carries an innerHTML setter
+      // (Chrome truth), so parse straight through the op instead of writing
+      // `content.innerHTML` — that would now be a plain no-parse expando.
+      _dom("set_inner_html", this.content._nid, String(v ?? ""));
+      return;
+    }
+    // Capture the children that are about to be replaced so we can deliver
+    // them as `removedNodes` in the MutationObserver record. Without this,
+    // libraries that mutate via `innerHTML =` (jQuery's `.html(s)`, React
+    // `dangerouslySetInnerHTML`, vue-style content swaps) silently bypass
+    // every MutationObserver subscriber and downstream hydration / polling
+    // logic stalls.
+    let oldChildren = [];
+    let newChildren = [];
+    if (globalThis.__moCount) {
+      oldChildren = _OPS.op_child_nodes(this._nid) || [];
+    }
+    // (#48 + #16) The registry strips the wiped subtree's membership and
+    // registers the replacement inside the op itself (Phase 1) — the
+    // response carries the touched-name delta. Dead-nid aliasing cannot
+    // occur: membership is re-evaluated against live nids in Rust before
+    // the recycler can mint anything.
+    const __ndr = _domParse("set_inner_html", this._nid, String(v ?? ""));
+    if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
+    // The insertion side rides the same scan op: one crossing lists every
+    // script/link/style/iframe/bearer the markup built, instead of a scoped
+    // querySelectorAll per family.
+    const scan = _scanSubtree(this._nid);
+    const scanOk = scan && Array.isArray(scan.s) ? scan : null;
+    const inDoc = _nodeInDocument(this);
+    // Detached markup upgrades too (Chrome: constructor + attribute
+    // reactions at innerHTML time, connectedCallback waits for insertion).
+    if (!inDoc) __upgradeCustomElementsIn(this, false, scanOk);
+    if (inDoc) {
+      _registerIframesIn(this, scanOk);
+      // Custom elements instanced by the markup upgrade as it enters the
+      // document — scripts among the new children stay inert (the
+      // already-started flag), elements do not (Chrome upgrades innerHTML
+      // custom elements synchronously).
+      __upgradeCustomElementsIn(this, false, scanOk);
+      // Stylesheets arriving through innerHTML-connected markup load like
+      // any other (the replaced children are new nodes — scripts among them
+      // stay inert per the already-started flag, sheets do not).
+      __prepareInsertedStylesheetLinksIn(this, true, scanOk ? scanOk.l : undefined);
+      __prepareInsertedStylesIn(this, true, scanOk ? scanOk.y : undefined);
+      // Markup-level animations start when the markup enters the document.
+      _scheduleAnimationCheck(this, true);
+    }
+    if (globalThis.__moCount) {
+      newChildren = _OPS.op_child_nodes(this._nid) || [];
+      globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
+    }
+  }
   get outerHTML() { return _domParse("outer_html", this._nid) ?? ""; }
   // innerText approximates rendered-text semantics (obscura #828 lineage):
   // <script>/<style>/<template>/<noscript> and display:none subtrees are not
@@ -513,77 +589,519 @@ class Element extends Node {
   // element (stylesheet rules + inline style); when the style engine
   // hasn't run, the inline style attribute and the UA-default tag table
   // below stand in.
-  get innerText() { return __ditingElGetInnerText.call(this); }
+  get innerText() {
+    try {
+      // A visibility:hidden root deliberately keeps the walk (the WeChat
+      // fetch contract reads #js_content's innerText while the container is
+      // still visibility:hidden SSR-pending — v0.3.1 P1-3); only display:none
+      // / detachment are "not being rendered".
+      const rootDisp = _innerTextDisplay(this);
+      if (rootDisp === 'none') return this.textContent;
+      if (!_nodeInDocument(this)) return this.textContent;
+      // Seed the walk's context from the element's OWN declarations (批240):
+      // reading innerText on the element carrying text-transform must reflect
+      // it — a children-only walk never saw the declaration on the very
+      // element innerText was read from. Deliberately NOT walking the
+      // element itself as a node: the WeChat fetch contract reads
+      // #js_content's innerText while the container is still
+      // visibility:hidden (SSR-pending), and the container's own hiddenness
+      // must not suppress that read (v0.3.1 P1-3).
+      const cs = _itCascade(this);
+      let tt0 = cs && typeof cs['text-transform'] === 'string' ? cs['text-transform'] : null;
+      if (tt0 == null) tt0 = (this.style && this.style.textTransform) || null;
+      let ws = cs && typeof cs['white-space'] === 'string' ? cs['white-space'] : '';
+      if (!ws) ws = (this.style && this.style.whiteSpace) || '';
+      const st = { hidden: false, pre: false };
+      if (tt0) st.tt = tt0;
+      if (_IT_PRE_TAGS.has(this.localName) || ws.startsWith('pre') || ws === 'break-spaces') st.pre = true;
+      const out = [];
+      const kids = this.childNodes;
+      for (let i = 0; i < kids.length; i++) {
+        _innerTextCollect(kids[i], out, st);
+      }
+      if (!out.length) return '';
+      let s = '';
+      for (const p of out) s += p.s;
+      // Outer trim, except where a pre-formatted piece owns the edge —
+      // Chromium keeps pre spacing even at the element boundary.
+      if (!out[0].pre) s = s.replace(/^[ \t\r\n]+/, '');
+      if (!out[out.length - 1].pre) s = s.replace(/[ \t\r\n]+$/, '');
+      return s;
+    } catch (e) {
+      return this.textContent;
+    }
+  }
   set innerText(v) { this.textContent = v === undefined ? 'undefined' : v === null ? '' : String(v); }
-  get children() { return __ditingElGetChildren.call(this); }
-  get content() { return __ditingElGetContent.call(this); }
-  set content(v) { return __ditingElSetContent.call(this, v); }
+  get children() {
+    const ids = _OPS.op_element_children(this._nid) || [];
+    return __diting_mkCollection(ids.map(_wrapEl).filter(Boolean));
+  }
+  get content() {
+    // <template>.content is a DocumentFragment; <meta>.content reflects
+    // the content attribute (read/write per spec). Next.js' next/head
+    // iterates <meta> tags and sets .content during hydration, which
+    // threw with the previous getter-only stub and put React into an
+    // infinite retry loop (issue #210).
+    const tag = this.localName;
+    if (tag === 'template') {
+      // Back the fragment with the node's real template contents.
+      // The parser stores template children in a separate contents document
+      // instead of under the element, so without this the getter handed back a
+      // fabricated empty fragment and the parsed markup was unreachable.
+      // `template_contents` allocates one on demand for created templates.
+      const nid = +_dom("template_contents", this._nid);
+      if (nid >= 0) {
+        // Cache by node id so `.content` keeps a stable identity across reads —
+        // frameworks stash the fragment and compare it later.
+        if (!_cache.has(nid)) _cache.set(nid, new DocumentFragment(nid));
+        const content = _cache.get(nid);
+        content._fragmentContext = 'template';
+        return content;
+      }
+      if (!this._templateContent) __def(this, '_templateContent', document.createDocumentFragment());
+      return this._templateContent;
+    }
+    if (tag === 'meta') return this.getAttribute('content') || '';
+    return undefined;
+  }
+  set content(v) {
+    if (this.localName === 'meta') {
+      this.setAttribute('content', v == null ? '' : String(v));
+    }
+  }
   get childElementCount() { return this.children.length; }
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { const ch = this.children; return ch[ch.length-1] || null; }
   get nextElementSibling() { let s = this.nextSibling; while(s && s.nodeType !== 1) s = s.nextSibling; return s; }
   get previousElementSibling() { let s = this.previousSibling; while(s && s.nodeType !== 1) s = s.previousSibling; return s; }
-  get classList() { return __ditingElGetClassList.call(this); }
-  get relList() { return __ditingElGetRelList.call(this); }
+  get classList() {
+    if (!this._classList) __def(this, '_classList', new DOMTokenList(this, "class"));
+    return this._classList;
+  }
+  get relList() {
+    const ns = this.namespaceURI, ln = this.localName;
+    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
+               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
+    if (!ok) return undefined;
+    if (!this._relList) {
+      __def(this, '_relList', new DOMTokenList(this, "rel",
+        (ns === "http://www.w3.org/1999/xhtml" && ln === "link") ? LINK_REL_SUPPORTED : undefined));
+    }
+    return this._relList;
+  }
   // `rel` reflection — the plain-string twin of relList, same element set as
   // Chrome. webpack's CSS chunk runtime (d.f.miniCss) builds its <link> with
   // `link.rel = "stylesheet"` through this property: without reflection the
   // attribute never lands, the sheet never loads, and the chunk promise the
   // runtime parks on that link's load event never settles (tmall pc-shop
   // lazy-route white screen).
-  get rel() { return __ditingElGetRel.call(this); }
-  set rel(v) { return __ditingElSetRel.call(this, v); }
+  get rel() {
+    const ns = this.namespaceURI, ln = this.localName;
+    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
+               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
+    if (!ok) return undefined;
+    return this.getAttribute("rel") || "";
+  }
+  set rel(v) {
+    const ns = this.namespaceURI, ln = this.localName;
+    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
+               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
+    if (ok) this.setAttribute("rel", v);
+  }
   // `rev` reflection (#177) — the obsolete-but-reflected twin of rel, same
   // element set and same plain-DOMString shape as Chrome. Legacy SEO markup
   // readers walk link.rev; undefined (the pre-fix answer) breaks them.
-  get rev() { return __ditingElGetRev.call(this); }
-  set rev(v) { return __ditingElSetRev.call(this, v); }
+  get rev() {
+    const ns = this.namespaceURI, ln = this.localName;
+    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
+               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
+    if (!ok) return undefined;
+    return this.getAttribute("rev") || "";
+  }
+  set rev(v) {
+    const ns = this.namespaceURI, ln = this.localName;
+    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
+               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
+    if (ok) this.setAttribute("rev", v);
+  }
   // `scheme` reflection (#177, HTMLMetaElement.scheme) — same obsolete-
   // reflected-DOMString family as rev, mirroring the meta arm of `content`
   // above.
-  get scheme() { return __ditingElGetScheme.call(this); }
-  set scheme(v) { return __ditingElSetScheme.call(this, v); }
-  get sandbox() { return __ditingElGetSandbox.call(this); }
-  get sizes() { return __ditingElGetSizes.call(this); }
-  get htmlFor() { return __ditingElGetHtmlFor.call(this); }
-  set htmlFor(v) { return __ditingElSetHtmlFor.call(this, v); }
-  get style() { return __ditingElGetStyle.call(this); }
+  get scheme() {
+    if (this.localName !== 'meta') return undefined;
+    return this.getAttribute('scheme') || '';
+  }
+  set scheme(v) {
+    if (this.localName === 'meta') {
+      this.setAttribute('scheme', v == null ? '' : String(v));
+    }
+  }
+  get sandbox() {
+    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "iframe") return undefined;
+    if (!this._sandboxList) __def(this, '_sandboxList', new DOMTokenList(this, "sandbox", SANDBOX_SUPPORTED));
+    return this._sandboxList;
+  }
+  get sizes() {
+    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "link") return undefined;
+    if (!this._sizesList) __def(this, '_sizesList', new DOMTokenList(this, "sizes"));
+    return this._sizesList;
+  }
+  get htmlFor() {
+    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
+    const ln = this.localName;
+    if (ln === "output") {
+      if (!this._htmlForList) __def(this, '_htmlForList', new DOMTokenList(this, "for"));
+      return this._htmlForList;
+    }
+    if (ln === "label") return this.getAttribute("for") || "";
+    return undefined;
+  }
+  set htmlFor(v) {
+    if (this.namespaceURI === "http://www.w3.org/1999/xhtml" && this.localName === "label") {
+      this.setAttribute("for", String(v));
+    }
+  }
+  get style() {
+    let s = this._style;
+    if (s === undefined) {
+      s = _styleProxy(_newCssDecl(this));
+      Object.defineProperty(this, '_style', { value: s, writable: true, enumerable: false, configurable: true });
+    }
+    return s;
+  }
   set style(v) { this.style.cssText = v == null ? '' : String(v); if (this.getAttribute('style') === null) this.setAttribute('style', ''); }
-  getAttribute(n) { return __ditingElGetAttribute.call(this, n); }
-  setAttribute(n, v) { return __ditingElSetAttribute.call(this, n, v); }
-  setAttributeNS(ns, n, v) { return __ditingElSetAttributeNS.call(this, ns, n, v); }
-  removeAttribute(n) { return __ditingElRemoveAttribute.call(this, n); }
-  removeAttributeNS(ns, n) { return __ditingElRemoveAttributeNS.call(this, ns, n); }
-  getAttributeNames() { return __ditingElGetAttributeNames.call(this); }
+  getAttribute(n) {
+    // Fast path: HTML attributes are stored lowercase, so a direct hit needs no
+    // case folding. Only on a miss do we lowercase (gated) and retry, so the hot
+    // case (reading an existing lowercase attribute) pays zero scan.
+    let v = _OPS.op_get_attribute(this._nid, n);
+    if (v === null) { const ln = _htmlAttrName(this, n); if (ln !== n) v = _OPS.op_get_attribute(this._nid, ln); }
+    return v;
+  }
+  setAttribute(n, v) {
+    n = _htmlAttrName(this, n);
+    const popoverPrev = (n === "popover") ? this.popover : undefined;
+    // (#48 + #16) id/name writes re-key BOTH named registries; snapshot the
+    // old names before the op drops them.
+    if (n === "open") globalThis.__detailsAttr?.(this);
+    // id/name writes re-key the named registries inside the op (Phase 1) —
+    // the response carries the touched-name delta. The op also captures
+    // the pre-write value and queues the attributes record in the same
+    // crossing (`mo` arms the flush).
+    // Typed-op epoch side effect (scan_bridge pattern): _domRaw bumped the
+    // mutation epoch for the retired string command — getComputedStyle
+    // snapshot staleness and the animation/transition drain key off it.
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_set_attribute(this._nid, n, String(v), "");
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
+    }
+    if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
+    // A stylesheet link's href/rel changing while connected restarts its
+    // fetch in a browser (HTML §the-link-element: "whenever an href is
+    // set, changed... run these steps"). The tag/connectivity triage rides
+    // the attribute op's `sh` payload bit — tree facts decided tree-side.
+    // Covers both setAttribute and the IDL `link.href = …` reflection,
+    // which funnels through here.
+    if (__ar && typeof __ar === 'object' && __ar.sh) {
+      __prepareInsertedStylesheetLink(this);
+    }
+    // An iframe's src changing while connected starts a navigation in a
+    // browser. Framework DOM writers (React et al.) only touch the
+    // attribute, never the IDL property — the tmall sucai-selector iframe
+    // sat registered-but-never-fetched this way (#121). The IDL
+    // `iframe.src = …` setter funnels through here as well; the loading
+    // flag inside _loadIframeSrc collapses the repeat.
+    if (n === "src" &&
+        (this.tagName || '').toUpperCase() === 'IFRAME' && this.isConnected) {
+      const s = String(v);
+      if (s && s !== 'about:blank') this._loadIframeSrc(s);
+    }
+    // srcdoc present wins over src (HTML spec): setting it navigates the
+    // frame to about:srcdoc regardless of any src attribute.
+    if (n === "srcdoc" &&
+        (this.tagName || '').toUpperCase() === 'IFRAME' && this.isConnected) {
+      this._loadIframeSrc('about:srcdoc');
+    }
+    // class/style writes can start or stop a CSS animation on this element,
+    // and may start a transition (before/after computed-value diff).
+    if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
+  }
+  setAttributeNS(ns, n, v) {
+    n = String(n);
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_set_attribute(this._nid, n, String(v), String(ns ?? "")); // exact name, no HTML folding
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
+    }
+    const ln = n.toLowerCase();
+    if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
+  }
+  removeAttribute(n) {
+    n = _htmlAttrName(this, n);
+    // No attribute present → no record (Chrome fires nothing when removing
+    // an absent attribute): the op's presence capture gates emission.
+    const popoverPrev = (n === "popover") ? this.popover : undefined;
+    if (n === "open") globalThis.__detailsAttr?.(this);
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_remove_attribute(this._nid, n, false, "");
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
+    }
+    if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
+    if (n === "class" || n === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
+  }
+  removeAttributeNS(ns, n) {
+    n = String(n);
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_remove_attribute(this._nid, n, true, String(ns ?? ""));
+    if (__ar && typeof __ar === 'object') {
+      if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
+      if (__ar.mo) globalThis.__moArm();
+    }
+    const ln = n.toLowerCase();
+    if (ln === "class" || ln === "style") { _scheduleAnimationCheck(this); _scheduleTransitionCheck(this); }
+  }
+  getAttributeNames() {
+    // Chrome 61+ API; the xhs creator publish page's mount path calls it
+    // unguarded, so its absence rejects the whole component tree (#51).
+    return _domParse("attribute_names", this._nid) || [];
+  }
   hasAttribute(n) { return this.getAttribute(n) !== null; }
   hasAttributes() { return (_domParse("attribute_names", this._nid) || []).length > 0; }
-  get attributes() { return __ditingElGetAttributes.call(this); }
+  get attributes() {
+    const el = this;
+    const names = _domParse("attribute_names", el._nid) || [];
+    const list = names.map((name) => ({
+      name,
+      localName: name,
+      value: el.getAttribute(name) ?? "",
+      namespaceURI: null,
+      prefix: null,
+      specified: true,
+      ownerElement: el,
+      nodeName: name,
+      nodeValue: el.getAttribute(name) ?? "",
+      nodeType: 2,
+    }));
+    list.length = names.length;
+    list.getNamedItem = (n) => names.includes(n) ? list[names.indexOf(n)] : null;
+    list.setNamedItem = (a) => { if (a && a.name) el.setAttribute(a.name, a.value); return a; };
+    list.removeNamedItem = (n) => { const a = list.getNamedItem(n); if (a) el.removeAttribute(n); return a; };
+    list.item = (i) => list[i] || null;
+    for (let i = 0; i < names.length; i++) {
+      Object.defineProperty(list, names[i], { value: list[i], configurable: true, enumerable: false });
+    }
+    return list;
+  }
   getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns ?? "") + "\0" + String(n)); }
-  querySelector(s) { return __ditingElQuerySelector.call(this, s); }
-  querySelectorAll(s) { return __ditingElQuerySelectorAll.call(this, s); }
+  querySelector(s) {
+    const id = _OPS.op_query_selector(this._nid, s);
+    // Parser-order visibility (#120): if the engine's first match is a script
+    // the parser has not reached yet, fall back to the filtered list so the
+    // caller gets the first *visible* match, not null-with-phantoms.
+    if (_parserScriptHidden(id)) return this.querySelectorAll(s)[0] || null;
+    return _wrapEl(id);
+  }
+  querySelectorAll(s) {
+    const ids = _parserVisibleIds(_OPS.op_query_selector_all(this._nid, s) || []);
+    return _nodeList(ids.map(_wrapEl).filter(Boolean));
+  }
   getElementsByTagName(t) { return __diting_mkCollection(this.querySelectorAll(t)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
-  matches(s) { return __ditingElMatches.call(this, s); }
-  closest(s) { return __ditingElClosest.call(this, s); }
-  insertAdjacentHTML(position, html) { return __ditingElInsertAdjacentHTML.call(this, position, html); }
+  matches(s) {
+    // :popover-open is a JS-observable popover state, not understood by the
+    // native selector engine. Handle it here (and strip it from compound
+    // selectors so the rest can still be matched natively).
+    if (typeof s === "string" && s.indexOf(":popover-open") !== -1) {
+      if (this._popoverState !== "showing") return false;
+      const rest = s.replace(/:popover-open/g, "").trim();
+      if (rest === "") return true;
+      return this.matches(rest);
+    }
+    // :modal is a JS-observable dialog state (a dialog opened via showModal()),
+    // not understood by the native selector engine; handle it like :popover-open.
+    if (typeof s === "string" && s.indexOf(":modal") !== -1) {
+      if (this._dialogModal !== true) return false;
+      const rest = s.replace(/:modal/g, "").trim();
+      if (rest === "") return true;
+      return this.matches(rest);
+    }
+    // Native single-element match. The Rust side binds `:scope` to the element
+    // being tested (Element.matches semantics) and handles detached subjects,
+    // so no :scope special case and no parent-scoped rescan are needed here.
+    return !!_OPS.op_matches_selector(this._nid, s);
+  }
+  closest(s) {
+    // :popover-open/:modal are JS-owned element states the native selector
+    // engine cannot see; those selectors keep the matches()-per-hop path.
+    // Everything else is one typed tree-side walk (Phase 5 刀2) instead of
+    // parentNode + matches_selector crossings per ancestor.
+    if (typeof s === "string" && (s.indexOf(":popover-open") !== -1 || s.indexOf(":modal") !== -1)) {
+      let el = this;
+      while (el) {
+        if (el.nodeType === 1 && el.matches && el.matches(s)) return el;
+        el = el.parentNode;
+      }
+      return null;
+    }
+    const nid = _OPS.op_closest_selector(this._nid, String(s));
+    return nid >= 0 ? _wrap(nid) : null;
+  }
+  insertAdjacentHTML(position, html) {
+    // Parse in the insertion element's context so table/select content
+    // survives — a fixed <div> context makes the fragment parser drop
+    // <tr>/<td>/<option> (set_inner_html parses with the target as context).
+    const pos = String(position).toLowerCase();
+    const parent = this.parentNode;
+    const context = (pos === 'beforebegin' || pos === 'afterend') ? parent : this;
+    const tag = context && context.nodeType === 1 ? String(context.tagName || 'body').toLowerCase() : 'body';
+    const tmp = document.createElement(tag);
+    tmp.innerHTML = html;
+    // Pop firstChild repeatedly: tmp.childNodes is LIVE, so indexing it while
+    // moving nodes out skips every other node.
+    const nodes = [];
+    let child;
+    while ((child = tmp.firstChild)) nodes.push(tmp.removeChild(child));
+    switch (pos) {
+      case 'beforebegin':
+        if (parent) { for (const n of nodes) parent.insertBefore(n, this); }
+        break;
+      case 'afterbegin':
+        { const first = this.firstChild; for (const n of nodes) this.insertBefore(n, first); }
+        break;
+      case 'beforeend':
+        for (const n of nodes) this.appendChild(n);
+        break;
+      case 'afterend':
+        if (parent) { const next = this.nextSibling; for (const n of nodes) parent.insertBefore(n, next); }
+        break;
+      default:
+        // Unknown position throws SyntaxError (a silent no-op before).
+        throw new DOMException(
+          "Failed to execute 'insertAdjacentHTML' on 'Element': The value provided ('" + position + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
+          "SyntaxError"
+        );
+    }
+  }
   // insertAdjacentElement: like insertAdjacentHTML but inserts an existing
   // element node. Some site frameworks (Zhihu's column.app.js) call this and
   // crash when it's missing, aborting the page's JS (including fingerprint
   // generation that sets __zse_ck). Implemented per DOM spec.
-  insertAdjacentElement(position, element) { return __ditingElInsertAdjacentElement.call(this, position, element); }
+  insertAdjacentElement(position, element) {
+    const parent = this.parentNode;
+    switch (position) {
+      case 'beforebegin':
+        if (parent) { parent.insertBefore(element, this); return element; }
+        break;
+      case 'afterbegin':
+        { const first = this.firstChild; this.insertBefore(element, first); return element; }
+        break;
+      case 'beforeend':
+        this.appendChild(element);
+        return element;
+      case 'afterend':
+        if (parent) { const next = this.nextSibling; parent.insertBefore(element, next); return element; }
+        break;
+    }
+    return element;
+  }
   // insertAdjacentText: inserts a text node relative to this element. DDoS-Guard
   // challenge view.js (annas-archive.gl) calls this inside NodeList.forEach —
   // missing here, the TypeError aborted the whole challenge bootstrap and
   // window.DDG was never defined.
-  insertAdjacentText(position, text) { return __ditingElInsertAdjacentText.call(this, position, text); }
+  insertAdjacentText(position, text) {
+    const pos = String(position).toLowerCase();
+    const node = document.createTextNode(String(text));
+    const parent = this.parentNode;
+    switch (pos) {
+      case 'beforebegin':
+        if (parent) parent.insertBefore(node, this);
+        break;
+      case 'afterbegin':
+        this.insertBefore(node, this.firstChild);
+        break;
+      case 'beforeend':
+        this.appendChild(node);
+        break;
+      case 'afterend':
+        if (parent) parent.insertBefore(node, this.nextSibling);
+        break;
+      default:
+        throw new DOMException(
+          "Failed to execute 'insertAdjacentText' on 'Element': The value provided ('" + position + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
+          "SyntaxError"
+        );
+    }
+  }
   // addEventListener/removeEventListener/dispatchEvent resolve through the
   // prototype chain to the NATIVE EventTarget core (M3 B4): the trio here is
   // gone; everything Element-specific about a dispatch lives in host hooks
   // (js/event_hooks.js) — parent edge (incl. document → window), inline
   // content-attribute handlers, offset resolution (origin hook), click
   // activation (activationPre/Post), the animation check (registered hook).
-  _resolveInlineHandler(name) { return __ditingElResolveInlineHandler.call(this, name); }
-  click() { return __ditingElClick.call(this); }
+  _resolveInlineHandler(name) {
+    // name = 'onclick' / 'onsubmit' / etc. Compile the content attribute
+    // as a function body on first read and cache it on the instance.
+    const cache = this.__inlineHandlerCache || __def(this, '__inlineHandlerCache', {});
+    if (Object.prototype.hasOwnProperty.call(cache, name)) return cache[name];
+    const src = this.getAttribute && this.getAttribute(name);
+    if (!src) { cache[name] = null; return null; }
+    try {
+      cache[name] = new Function('event', src);
+    } catch (e) {
+      cache[name] = null;
+    }
+    return cache[name];
+  }
+  click() {
+    // Disabled form controls have no activation behaviour and dispatch no
+    // click event at all — own disabled attribute or disabled by an ancestor
+    // <fieldset disabled> (first <legend> exempt).
+    if (_isFormControlDisabled(this)) return;
+    // File chooser interception (#239): a real browser opens the native
+    // picker here and the page waits for the user's selection. The engine
+    // has no picker UI — instead the input becomes the session's PENDING
+    // CHOOSER: selector-less set_files feeds it (el.files + input/change
+    // dispatch), so off-DOM inputs whose listeners attach only on widget
+    // click (doudian's new upload bundle) become drivable. Latest click()
+    // wins; the record is page-global state, so a navigation clears it.
+    if (this.tagName === 'INPUT' && (this.getAttribute('type') || '').toLowerCase() === 'file') {
+      const prev = globalThis.__ditingFileChooser;
+      globalThis.__ditingFileChooser = { el: this, at: Date.now(), gen: prev ? prev.gen + 1 : 1 };
+    }
+    // "Click in progress" flag per spec, checked BEFORE any pre-activation
+    // step: a nested .click() on an element whose click is still running must
+    // be a full no-op, not a second state flip. This also stops a control's
+    // handler clicking its own label from bouncing the click back.
+    if (this._ditingClickInProgress) return;
+    __def(this, '_ditingClickInProgress', true);
+    try {
+      // Pre-click activation steps (HTML spec): a checkbox/radio flips BEFORE
+      // the click event dispatches, so listeners observe the new state, and
+      // the flip reverts if the event is cancelled. Radio groups uncheck
+      // same-name peers up front; a cancel restores every prior state.
+      // Checkbox activation also clears `indeterminate`; a cancel restores it
+      // along with `checked`. The rest of activation (label forwarding,
+      // anchors, submit) runs after an uncanceled dispatch.
+      const flip = _preClickFlip(this);
+      const cancelled = !this.dispatchEvent(new MouseEvent("click", {bubbles: true, cancelable: true}));
+      if (cancelled) {
+        _cancelPreClickFlip(flip);
+        return;
+      }
+      _commitPreClickFlip(flip);
+      if (flip && flip.el.checked !== flip.oldChecked) return;
+      _postClickActivation(this);
+    } finally {
+      this._ditingClickInProgress = false;
+    }
+  }
   // Focus/blur are real now (blitz#839): the tree-level focused node drives
   // :focus/:focus-within/:focus-visible matching and repaint, and the focus
   // event family fires. Chrome order for a switch old→new is blur+focusout
@@ -593,36 +1111,125 @@ class Element extends Node {
   // focus() on "focusable area" (tabindex/controls/links); we keep the old
   // engine permissiveness — anything can hold focus — because typing and
   // click targeting flow through activeElement and page scripts rely on it.
-  focus(options) { return __ditingElFocus.call(this, options); }
-  blur() { return __ditingElBlur.call(this); }
+  focus(options) {
+    if (_isFormControlDisabled(this)) return;
+    if (globalThis.__diting_focused === this) return;
+    if (globalThis.__diting_focused) _fireBlurFamily(globalThis.__diting_focused);
+    globalThis.__diting_focused = this;
+    globalThis.__diting_click_target = this;
+    _domRaw("set_focused", String(this._nid), "1");
+    // Chrome: script focus() puts the caret at the end of the value unless
+    // the control already has a recorded selection (refocus restores it).
+    if (_ns_isTextEntry(this) && _ns_selectionStart.get(this) == null) {
+      const len = String(this.value ?? '').length;
+      _ns_selectionStart.set(this, len);
+      _ns_selectionEnd.set(this, len);
+      _ns_mirrorSelection(this);
+    }
+    this.dispatchEvent(new FocusEvent("focus"));
+    this.dispatchEvent(new FocusEvent("focusin", {bubbles: true}));
+    // #215: focus() implies scrollIntoView nearest/nearest (CSSOM View
+    // §3) — the login/form flows that focus an off-screen control expect
+    // the viewport to follow. preventScroll opts out.
+    if (!(options && options.preventScroll)) {
+      try { this.scrollIntoView({block: 'nearest', inline: 'nearest'}); } catch (e) {}
+    }
+  }
+  blur() {
+    if (globalThis.__diting_focused !== this) return;
+    _fireBlurFamily(this);
+  }
 
   // --- Popover API (HTML "popover") ---------------------------------------
   // Read the popover content attribute case-insensitively. The HTML parser
   // lowercases attribute names, but runtime setAttribute("PoPoVeR", ...)
   // preserves case, and the IDL reflection matches the name ASCII-case-
   // insensitively. Returns the raw stored string, or null if absent.
-  _popoverAttrValue() { return __ditingElPopoverAttrValue.call(this); }
+  _popoverAttrValue() {
+    const v = this.getAttribute("popover");
+    if (v !== null) return v;
+    const names = _domParse("attribute_names", this._nid) || [];
+    for (let i = 0; i < names.length; i++) {
+      if (names[i].toLowerCase() === "popover") return this.getAttribute(names[i]);
+    }
+    return null;
+  }
   // The reflected (effective) popover type: null (No Popover), "auto",
   // "hint", or "manual". Empty string maps to "auto"; any non-keyword value
   // (invalid) maps to "manual".
-  get popover() { return __ditingElGetPopover.call(this); }
+  get popover() {
+    const raw = this._popoverAttrValue();
+    if (raw === null) return null;
+    const v = String(raw).toLowerCase();
+    if (v === "auto" || v === "hint" || v === "manual") return v;
+    if (v === "") return "auto";
+    return "manual";
+  }
   set popover(value) {
     if (value === null || value === undefined) { this._popoverRemoveAttr(); return; }
     this.setAttribute("popover", String(value));
   }
-  _popoverRemoveAttr() { return __ditingElPopoverRemoveAttr.call(this); }
+  _popoverRemoveAttr() {
+    if (this.getAttribute("popover") !== null) { this.removeAttribute("popover"); return; }
+    const names = _domParse("attribute_names", this._nid) || [];
+    for (let i = 0; i < names.length; i++) {
+      if (names[i].toLowerCase() === "popover") { this.removeAttribute(names[i]); return; }
+    }
+  }
   // "check popover validity". expectedToBeShowing is true for hide, false for
   // show. Throws NotSupportedError when there is no valid popover type, and
   // InvalidStateError when the element is not connected; returns false (no
   // throw) when the current state does not match expectedToBeShowing.
-  _checkPopoverValidity(expectedToBeShowing) { return __ditingElCheckPopoverValidity.call(this, expectedToBeShowing); }
-  showPopover() { return __ditingElShowPopover.call(this); }
-  hidePopover() { return __ditingElHidePopover.call(this); }
-  togglePopover(force) { return __ditingElTogglePopover.call(this, force); }
+  _checkPopoverValidity(expectedToBeShowing) {
+    if (this.popover === null) throw new DOMException("Not supported on elements that don't have a valid value for the popover attribute", "NotSupportedError");
+    const showing = this._popoverState === "showing";
+    if ((expectedToBeShowing && !showing) || (!expectedToBeShowing && showing)) return false;
+    if (!this.isConnected) throw new DOMException("Invalid on popover elements which aren't connected", "InvalidStateError");
+    return true;
+  }
+  showPopover() {
+    if (!this._checkPopoverValidity(/*expectedToBeShowing*/false)) return;
+    const beforeEvent = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
+    if (!this.dispatchEvent(beforeEvent)) return;
+    // The beforetoggle handler may have changed our type or shown us; re-check.
+    if (!this._checkPopoverValidity(/*expectedToBeShowing*/false)) return;
+    __def(this, '_popoverState', "showing");
+    const target = this;
+    setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
+  }
+  hidePopover() {
+    if (!this._checkPopoverValidity(/*expectedToBeShowing*/true)) return;
+    this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
+    __def(this, '_popoverState', "hidden");
+    const target = this;
+    setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
+  }
+  togglePopover(force) {
+    let options = force;
+    if (options && typeof options === "object") force = options.force;
+    const showing = this._popoverState === "showing";
+    if (showing && (force === undefined || force === null || force === false)) {
+      this.hidePopover();
+    } else if (force === undefined || force === null || force === true) {
+      this.showPopover();
+    }
+    return this._popoverState === "showing";
+  }
   // Called from setAttribute/removeAttribute/IDL setter when the popover
   // attribute may have changed. If the effective type changed while showing,
   // hide the popover (firing the hide events) per the HTML spec.
-  _popoverTypeMaybeChanged(prevType) { return __ditingElPopoverTypeMaybeChanged.call(this, prevType); }
+  _popoverTypeMaybeChanged(prevType) {
+    const newType = this.popover;
+    if (this._popoverState === "showing" && prevType !== newType) {
+      // Hide directly. Do not call hidePopover(): it re-validates against the
+      // popover attribute, which may now be removed (No Popover), and would
+      // throw NotSupportedError. This mirrors the spec hide with throw=false.
+      this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
+      __def(this, '_popoverState', "hidden");
+      const target = this;
+      setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
+    }
+  }
   // HTMLDialogElement members (live on Element.prototype like popover/input;
   // meaningful only when localName === 'dialog'). Modal top-layer/focus/render
   // is layout (out of scope); the open state, returnValue, and beforetoggle/
@@ -637,20 +1244,190 @@ class Element extends Node {
   set onclose(f) { __def(this, '_onclose', typeof f === 'function' ? f : null); }
   get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; }
   set closedBy(v) { this.setAttribute('closedby', String(v)); }
-  show() { return __ditingElDialogShow.call(this); }
-  showModal() { return __ditingElDialogShowModal.call(this); }
-  _dialogClose(result, fireClose) { return __ditingElDialogClose.call(this, result, fireClose); }
+  show() {
+    if (this.hasAttribute('open')) { if (this._dialogModal) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
+    const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
+    if (!this.dispatchEvent(before)) return;
+    if (this.hasAttribute('open')) return;
+    this.setAttribute('open', ''); __def(this, '_dialogModal', false);
+    const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
+  }
+  showModal() {
+    if (this.hasAttribute('open')) throw new DOMException("The dialog is already open.", "InvalidStateError");
+    if (!this.isConnected) throw new DOMException("The dialog is not connected to a document.", "InvalidStateError");
+    const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
+    if (!this.dispatchEvent(before)) return;
+    if (this.hasAttribute('open')) return;
+    this.setAttribute('open', ''); __def(this, '_dialogModal', true);
+    const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
+  }
+  _dialogClose(result, fireClose) {
+    if (!this.hasAttribute('open')) return;
+    this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
+    this.removeAttribute('open'); __def(this, '_dialogModal', false);
+    if (result !== undefined) this._returnValue = String(result);
+    const self = this;
+    setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
+    if (fireClose) setTimeout(() => { try { self.dispatchEvent(new Event('close', { bubbles: false, cancelable: false })); } catch (e) {} }, 0);
+  }
   close(result) { this._dialogClose(result, true); }
-  requestClose(result) { return __ditingElDialogRequestClose.call(this, result); }
-  attachInternals() { return __ditingElAttachInternals.call(this); }
-  get value() { return __ditingElGetValue.call(this); }
-  set value(v) { return __ditingElSetValue.call(this, v); }
+  requestClose(result) {
+    if (!this.hasAttribute('open')) return;
+    if (this._dialogCancelFiring) return; // no re-entrant cancel
+    __def(this, '_dialogCancelFiring', true);
+    let canceled = false;
+    try { const ev = new Event('cancel', { bubbles: false, cancelable: true }); this.dispatchEvent(ev); canceled = ev.defaultPrevented; }
+    finally { this._dialogCancelFiring = false; }
+    if (canceled) return;
+    this._dialogClose(result, true);
+  }
+  attachInternals() {
+    const reg = (typeof customElements !== 'undefined' && customElements._registry) ? customElements._registry : null;
+    if (!reg || !reg.get(this.localName)) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", "NotSupportedError");
+    if (this.getAttribute('is')) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to a customized built-in element.", "NotSupportedError");
+    if (this._internalsAttached) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", "NotSupportedError");
+    this._internalsAttached = true;
+    return new ElementInternals(this);
+  }
+  get value() {
+    const tag = this.localName;
+    if (tag === 'select') {
+      // Selected option wins; otherwise first option (HTML default).
+      const opts = this.querySelectorAll('option');
+      for (let i = 0; i < opts.length; i++) {
+        if (opts[i].selected) {
+          return opts[i].getAttribute('value') !== null ? opts[i].getAttribute('value') : opts[i].textContent;
+        }
+      }
+      if (opts.length) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
+      return '';
+    }
+    // File inputs never read the dirty-value store: their DOM value is the
+    // fakepath string Chrome synthesizes from the selected list.
+    if (tag === 'input' && (this.getAttribute('type') || '').toLowerCase() === 'file') {
+      const fs = _fileInputs[this._nid];
+      return fs && fs.length ? 'C:\\fakepath\\' + fs[0].name : '';
+    }
+    if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
+    if (tag === 'textarea') return this.textContent;
+    if (tag === 'option') {
+      const attr = this.getAttribute('value');
+      return attr !== null ? attr : this.textContent;
+    }
+    if (tag === 'input') {
+      const itype = (this.getAttribute('type') || '').toLowerCase();
+      if (itype === 'checkbox' || itype === 'radio') {
+        // A checkbox/radio with no value attribute defaults to "on" in a real
+        // browser, not the empty string.
+        const attr = this.getAttribute('value');
+        return attr !== null ? attr : 'on';
+      }
+      if (_NS_DATE_VALUE_TYPES.indexOf(itype) >= 0) {
+        // The attribute default runs the same value sanitization: markup
+        // like <input type=date value="not-a-date"> reads '' in Chrome.
+        return _ns_sanitizeDateValue(itype, this.getAttribute("value") || "");
+      }
+    }
+    return this.getAttribute("value") || "";
+  }
+  set value(v) {
+    const tag = this.localName;
+    // Spec: a file input's value may only be cleared — setting a non-empty
+    // string throws InvalidStateError in Chrome. The fakepath string is a
+    // read-side synthesis, never stored.
+    if (tag === 'input' && (this.getAttribute('type') || '').toLowerCase() === 'file') {
+      if (String(v) === '') delete _fileInputs[this._nid];
+      else throw new DOMException("Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.", "InvalidStateError");
+      return;
+    }
+    if (tag === 'option') {
+      this.setAttribute('value', String(v));
+      return;
+    }
+    if (tag === 'select') {
+      // Set selected on matching option, clear on others. Puppeteer's
+      // page.select(selector, value) round-trips through this setter and
+      // dispatches its own input/change events in-page afterwards, like a
+      // real browser: a programmatic value assignment never fires change
+      // itself. Dispatching here fed pages that assign inside a change
+      // handler back into that handler in an infinite loop.
+      const wanted = String(v);
+      const opts = this.querySelectorAll('option');
+      for (let i = 0; i < opts.length; i++) {
+        const attrV = opts[i].getAttribute('value');
+        const optVal = attrV !== null ? attrV : opts[i].textContent;
+        opts[i].selected = optVal === wanted;
+      }
+      // Each opts[i].selected write mirrors through the property setter;
+      // this final walk pins the select's own state once (and covers an
+      // empty option list, where no per-option write happens at all).
+      _mirrorSelectLabel(this);
+      return;
+    }
+    if (tag === 'input' && _NS_DATE_VALUE_TYPES.indexOf((this.getAttribute('type') || '').toLowerCase()) >= 0) {
+      // Value sanitization: only a complete valid string is stored, everything
+      // else stores '' (Chrome parity — and unlike Chrome's segmented editor,
+      // the rejected partial keeps composing in the draft so typing works).
+      const ty = (this.getAttribute('type') || '').toLowerCase();
+      const clean = _ns_sanitizeDateValue(ty, String(v));
+      if (clean === '') _ns_dateDraft.set(this, String(v)); else _ns_dateDraft.delete(this);
+      _formValues[this._nid] = clean;
+      // The control paints the sanitized text; the dirty store above means
+      // the attribute default stops applying, same as Chrome's value flag.
+      _domRaw("set_live_value", String(this._nid), clean);
+      // Caret follows the RAW (draft) length so the typing funnels keep
+      // appending at the composition end — this branch returns before the
+      // generic text-entry reset below.
+      const rawLen = String(v).length;
+      _ns_selectionStart.set(this, rawLen);
+      _ns_selectionEnd.set(this, rawLen);
+      _ns_mirrorSelection(this);
+      return;
+    }
+    const shown = v === null ? '' : String(v);
+    _formValues[this._nid] = shown;
+    // Dirty value stays off the value attribute. null stores ''.
+    _domRaw("set_live_value", String(this._nid), shown);
+    // Chrome: assigning value moves the selection to the end (any prior
+    // range is dropped). insertText/Backspace write through here first and
+    // then setSelectionRange their own caret, so the reset ordering works
+    // out naturally.
+    if (_ns_isTextEntry(this)) {
+      const len = shown.length;
+      _ns_selectionStart.set(this, len);
+      _ns_selectionEnd.set(this, len);
+      _ns_mirrorSelection(this);
+    }
+    // NOTE: no textarea textContent write here. Chrome's el.value=x never
+    // touches the child text (defaultValue = child text; the dirty value
+    // stays out of outerHTML/cloneNode), and paint now reads live_value.
+    // Writing textContent also poisoned form.reset(): the "default" it
+    // restored had become the dirty value itself.
+  }
   // File upload state lives in _fileInputs keyed by the stable node id — the
   // same outlives-the-wrapper pattern as _formValues. `files` is null on
   // non-file inputs and a FileList-like (length/item/indexed/iterator) on
   // file inputs.
-  get files() { return __ditingElGetFiles.call(this); }
-  set files(v) { return __ditingElSetFiles.call(this, v); }
+  get files() {
+    if (this.localName !== 'input' || this._inputType() !== 'file') return null;
+    return _makeFileList(_fileInputs[this._nid] || []);
+  }
+  set files(v) {
+    const fileType = this.localName === 'input' && this._inputType() === 'file';
+    // Text inputs throw unless null; file inputs keep the polyfill tolerance.
+    if (!fileType) {
+      if (v != null) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.");
+      return;
+    }
+    if (v == null) { delete _fileInputs[this._nid]; return; }
+    if (typeof File === 'function' && v instanceof File) { _fileInputs[this._nid] = [v]; return; }
+    if (typeof v !== 'object' || typeof v.length !== 'number') return;
+    const out = [];
+    for (let i = 0; i < v.length; i++) {
+      if (typeof File === 'function' && v[i] instanceof File) out.push(v[i]);
+    }
+    _fileInputs[this._nid] = out;
+  }
   get min() { return this.getAttribute('min') || ''; }
   set min(v) { this.setAttribute('min', v); }
   get max() { return this.getAttribute('max') || ''; }
@@ -658,25 +1435,129 @@ class Element extends Node {
   get step() { return this.getAttribute('step') || ''; }
   set step(v) { this.setAttribute('step', v); }
   _inputType() { return this.localName === 'input' ? (this.getAttribute('type') || 'text').toLowerCase() : ''; }
-  get valueAsNumber() { return __ditingElGetValueAsNumber.call(this); }
-  set valueAsNumber(n) { return __ditingElSetValueAsNumber.call(this, n); }
-  get valueAsDate() { return __ditingElGetValueAsDate.call(this); }
-  set valueAsDate(d) { return __ditingElSetValueAsDate.call(this, d); }
+  get valueAsNumber() {
+    const t = this._inputType();
+    if (!_INPUT_NUM_TYPES[t]) return NaN;
+    if (t === 'range') {
+      let minN = _inputParseNumber('range', this.getAttribute('min')); if (isNaN(minN)) minN = 0;
+      let maxN = _inputParseNumber('range', this.getAttribute('max')); if (isNaN(maxN)) maxN = 100;
+      if (maxN < minN) maxN = minN;
+      const v = _inputParseNumber('range', this.value);
+      let n = isNaN(v) ? (minN + (maxN - minN) / 2) : v;
+      if (n < minN) n = minN; if (n > maxN) n = maxN;
+      return n;
+    }
+    return _inputParseNumber(t, this.value);
+  }
+  set valueAsNumber(n) {
+    const t = this._inputType();
+    if (!_INPUT_NUM_TYPES[t]) throw new DOMException("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values.", 'InvalidStateError');
+    n = Number(n);
+    if (isNaN(n)) { this.value = ''; return; }
+    if (!isFinite(n)) throw new TypeError("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.");
+    this.value = _inputFormatNumber(t, n);
+  }
+  get valueAsDate() {
+    const t = this._inputType();
+    if (!_INPUT_DATE_TYPES[t]) return null;
+    const n = _inputParseNumber(t, this.value);
+    if (isNaN(n)) return null;
+    if (t === 'month') { const y = 1970 + Math.floor(n / 12); const mo = ((n % 12) + 12) % 12; return new Date(Date.UTC(y, mo, 1)); }
+    return new Date(n);
+  }
+  set valueAsDate(d) {
+    if (d !== null && d !== undefined && !(d instanceof Date)) throw new TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': Failed to convert value to 'object'.");
+    const t = this._inputType();
+    if (!_INPUT_DATE_TYPES[t]) throw new DOMException("Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.", 'InvalidStateError');
+    if (d == null) { this.value = ''; return; }
+    const ms = d.getTime();
+    if (isNaN(ms)) { this.value = ''; return; }
+    if (t === 'month') { this.value = _inputFormatNumber('month', (d.getUTCFullYear() - 1970) * 12 + d.getUTCMonth()); return; }
+    this.value = _inputFormatNumber(t, ms);
+  }
   stepUp(n) { this._stepBy(n === undefined ? 1 : (n | 0)); }
   stepDown(n) { this._stepBy(-(n === undefined ? 1 : (n | 0))); }
-  _stepBy(delta) { return __ditingElStepBy.call(this, delta); }
-  get checked() { return __ditingElGetChecked.call(this); }
-  set checked(v) { return __ditingElSetChecked.call(this, v); }
+  _stepBy(delta) {
+    const t = this._inputType();
+    const stepAttr = this.getAttribute('step');
+    if (!_INPUT_STEP_SCALE[t] || (stepAttr && stepAttr.trim().toLowerCase() === 'any')) {
+      throw new DOMException("Failed to execute 'stepUp' on 'HTMLInputElement': This form element does not have allowed value steps.", 'InvalidStateError');
+    }
+    const scale = _INPUT_STEP_SCALE[t];
+    let stepN = _INPUT_STEP_DEFAULT[t];
+    if (stepAttr) { const s = Number(stepAttr); if (isFinite(s) && s > 0) stepN = s; }
+    const allowed = stepN * scale;
+    const minN = _inputParseNumber(t, this.getAttribute('min'));
+    const maxN = _inputParseNumber(t, this.getAttribute('max'));
+    const stepBase = isNaN(minN) ? 0 : minN;
+    let value = this.valueAsNumber;
+    if (isNaN(value)) value = isNaN(minN) ? 0 : minN;
+    value += delta * allowed;
+    value = stepBase + Math.round((value - stepBase) / allowed) * allowed;
+    const effMin = (t === 'range' && isNaN(minN)) ? 0 : minN;
+    const effMax = (t === 'range' && isNaN(maxN)) ? 100 : maxN;
+    if (!isNaN(effMin) && value < effMin) value = effMin;
+    if (!isNaN(effMax) && value > effMax) value = effMax;
+    this.value = _inputFormatNumber(t, value);
+  }
+  get checked() {
+    if (_formChecked[this._nid] !== undefined) return _formChecked[this._nid];
+    return this.hasAttribute("checked");
+  }
+  set checked(v) {
+    _formChecked[this._nid] = !!v;
+    // Mirror the dirty checkedness into the Rust tree (NodeData::Element::
+    // live_checked) so the widget paint draws the state. Same posture as
+    // set_live_value: getAttribute/outerHTML keep showing only the parsed
+    // `checked` attribute, like Chrome.
+    _domRaw("set_live_checked", String(this._nid), v ? "1" : "0");
+  }
   // Real IDL property (not an expando): `in` checks, Object.keys enumeration,
   // and prototype introspection must all see it, and the click activation
   // steps clear/restore it as real state.
   get indeterminate() { return !!_formIndeterminate[this._nid]; }
   set indeterminate(v) { _formIndeterminate[this._nid] = !!v; _domRaw("set_live_indeterminate", String(this._nid), v ? "1" : "0"); }
-  get selected() { return __ditingElGetSelected.call(this); }
-  set selected(v) { return __ditingElSetSelected.call(this, v); }
+  get selected() {
+    if (this._selected !== undefined) return this._selected;
+    return this.hasAttribute("selected");
+  }
+  set selected(v) {
+    // Selecting an option deselects its siblings in the same select (Chrome:
+    // option.selected = true moves select.value). glama.ai's admin form sets
+    // selected on a freshly appended <option>; without sibling clearing the
+    // old default-selected option kept winning every value/selectedIndex read.
+    // Chrome's property setter never touches the `selected` ATTRIBUTE: the
+    // attribute stays the parsed default (outerHTML keeps it, and reset()
+    // restores from it); dirtiness lives only in _selected, which the getter
+    // prefers. Stripping the attribute made reset() irreversible — the parsed
+    // default was destroyed by the first assignment.
+    v = !!v;
+    const sa = _OPS.op_ancestor_local_name(this._nid, 'select');
+    const p = sa >= 0 ? _wrap(sa) : null;
+    if (v && p) {
+      const siblings = p.querySelectorAll('option');
+      for (let i = 0; i < siblings.length; i++) {
+        if (siblings[i] !== this) siblings[i]._selected = false;
+      }
+    }
+    __def(this, '_selected', v);
+    // The displayed label may have moved — recompute the owning select's
+    // mirror once, covering both this write and the sibling clears above.
+    if (p) _mirrorSelectLabel(p);
+  }
   get disabled() { return this.hasAttribute("disabled"); }
   set disabled(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); }
-  get type() { return __ditingElGetType.call(this); }
+  get type() {
+    // select and textarea report fixed IDL types, not the content attribute.
+    // jQuery's select valHook branches on type === "select-one" to decide
+    // scalar vs array .val(); "" here made every single select read as an
+    // array, so value comparisons against strings never matched.
+    if (this.localName === "select") return this.hasAttribute("multiple") ? "select-multiple" : "select-one";
+    if (this.localName === "textarea") return "textarea";
+    if (this.localName !== "input") return this.getAttribute("type") || "";
+    const raw = (this.getAttribute("type") || "text").toLowerCase();
+    return /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/.test(raw) ? raw : "text";
+  }
   set type(v) { this.setAttribute("type", v); }
   get name() { return this.getAttribute("name") || ""; }
   set name(v) { this.setAttribute("name", v); }
@@ -686,7 +1567,18 @@ class Element extends Node {
   // and what scrapers want). It uses op_url_resolve, which returns just the
   // resolved string, rather than the full-component op the decomposition
   // members use. Other elements reflect the raw attribute.
-  get href() { return __ditingElGetHref.call(this); }
+  get href() {
+    const ln = this.localName;
+    if (ln === 'a' || ln === 'area' || ln === 'link' || ln === 'base') {
+      const raw = this.getAttribute('href');
+      if (raw === null) return '';
+      // Legacy-charset document: href must reflect the encoding-override query.
+      if (!_docIsUtf8()) { const u = _elemHrefURL(this); return u ? u.href : raw; }
+      const r = _urlResolveOp(raw, _anchorBase());
+      return r !== null ? r : raw;
+    }
+    return this.getAttribute("href") || "";
+  }
   set href(v) { this.setAttribute("href", v); }
   // HTMLHyperlinkElementUtils URL-decomposition members, live on <a>/<area>.
   get protocol() { const u = (this.localName === 'a' || this.localName === 'area') ? _elemHrefURL(this) : null; return u ? u.protocol : ':'; }
@@ -708,100 +1600,671 @@ class Element extends Node {
   get hash() { const u = (this.localName === 'a' || this.localName === 'area') ? _elemHrefURL(this) : null; return u ? u.hash : ''; }
   set hash(v) { if (this.localName === 'a' || this.localName === 'area') _setElemHrefPart(this, 'hash', v); }
   get origin() { const u = (this.localName === 'a' || this.localName === 'area') ? _elemHrefURL(this) : null; return u ? u.origin : ''; }
-  get src() { return __ditingElGetSrc.call(this); }
-  set src(v) { return __ditingElSetSrc.call(this, v); }
-  get srcdoc() { return __ditingElGetSrcdoc.call(this); }
-  set srcdoc(v) { return __ditingElSetSrcdoc.call(this, v); }
-  _loadIframeSrc(url) { return __ditingElLoadIframeSrc.call(this, url); }
-  get contentDocument() { return __ditingElGetContentDocument.call(this); }
-  get contentWindow() { return __ditingElGetContentWindow.call(this); }
-  get action() { return __ditingElGetAction.call(this); }
+  get src() {
+    const raw = this.getAttribute("src");
+    // Spec: missing attribute reflects as "". An empty attribute resolves
+    // against the document base (so `<img src="">.src` returns the document
+    // URL) — don't special-case '' away before resolution.
+    if (raw === null) return '';
+    // URL-reflection attribute (HTML spec): return the resolved absolute URL,
+    // not the raw attribute string. Real browsers resolve `img.src`,
+    // `script.src`, `iframe.src` etc. against the document base. Next.js /
+    // Turbopack's webpack runtime derives its chunk base from
+    // `document.currentScript.src` via `new URL(x, base)`; a relative base
+    // throws "TypeError: Invalid scheme" and React never hydrates (all
+    // delegated event listeners are dead). Resolve like real browsers.
+    const r = _urlResolveOp(raw, _anchorBase());
+    return r !== null ? r : raw;
+  }
+  set src(v) {
+    this.setAttribute("src", v);
+    if (this.localName === 'script') {
+      // A connected script gaining its src NOW becomes ready — preparation
+      // runs at that moment (the empty-insert path above left the start
+      // slot untouched for exactly this arrival).
+      if (v && this.isConnected) {
+        try { __prepareInsertedScript(this); } catch (e) {}
+      }
+      return;
+    }
+    if (this.localName === 'iframe' && v && v !== 'about:blank') {
+      this._loadIframeSrc(v);
+    }
+    // MSE attach: setting a media element's src to a MediaSource blob URL
+    // flips the source 'open' and fires 'sourceopen' asynchronously (see
+    // the MediaSource stub near canPlayType).
+    if ((this.localName === 'video' || this.localName === 'audio')
+        && typeof v === 'string' && v.startsWith('blob:')
+        && globalThis.__mediaSources && globalThis.__mediaSources[v]) {
+      globalThis.__mediaSources[v]._attachToElement(this);
+    }
+  }
+  get srcdoc() {
+    // Reflected attribute: absent reflects as "" (HTML spec).
+    return this.getAttribute("srcdoc") ?? '';
+  }
+  set srcdoc(v) {
+    // Null/undefined removes the attribute (nullable reflected string) —
+    // the frame then falls back to src navigation like browsers.
+    if (v === null || v === undefined) { this.removeAttribute("srcdoc"); return; }
+    this.setAttribute("srcdoc", v);
+  }
+  _loadIframeSrc(url) {
+    // Loads can be kicked off from three places — the src property setter,
+    // the post-navigation scan, and the document.write insertion scan — and
+    // more than one can see the same element. The flag collapses them to
+    // one fetch.
+    if (this._iframeLoading) return;
+    this._iframeLoading = true;
+    // srcdoc wins over src (HTML §the-iframe-element): the child document
+    // comes from the attribute, the browsing context URL is about:srcdoc,
+    // and the document inherits the parent's origin (same-origin).
+    const srcdoc = this.getAttribute('srcdoc');
+    if (srcdoc !== null) {
+      const el = this;
+      try {
+        el._iframeDoc = new _IframeDocument(srcdoc, 'about:srcdoc', el);
+        el._iframeWin = new _IframeWindow(el._iframeDoc, 'about:srcdoc');
+        _registerIframe(el);
+        _runSrcdocScripts(el);
+      } catch (e) {
+        globalThis.__diting_reportUncaughtError?.(e);
+      }
+      return;
+    }
+    let fullUrl = url;
+    if (!url.includes('://')) {
+      try { fullUrl = new URL(url, _docBase()).href; } catch(e) {}
+    }
+    const el = this;
+    // credentials:'include' — an iframe load is a NAVIGATION of the child
+    // frame, not a subresource fetch: the frame's own origin's cookies ride
+    // (same-site frames like taobao's detailDescPreview get the login jar).
+    // The fetch() default 'same-origin' sends nothing cross-origin, so the
+    // server answers as a guest and its Set-Cookie mint lands on the shared
+    // domain over the login state (#203: editor page's preview iframe was
+    // silently logging the session out; forcing include — what a real
+    // browser does by navigation — held the login for hours).
+    fetch(fullUrl, {mode: 'no-cors', credentials: 'include'}).then(async resp => {
+      if (resp.ok || resp.type === 'opaque') {
+        // A binary-document frame (PDF/DOCX) must not parse as HTML: the
+        // HTML parser accepts the bytes and the frame's text face then
+        // carries binary soup into body.innerText (pdfobject.com's demo
+        // frames pushed 14k U+FFFD, tripping the benchmark's encoding-
+        // corruption gate). Browsers hand such frames to a plugin/viewer,
+        // never the HTML parser — leave the child an empty document; the
+        // /fetch embedded-document rescue owns extracting the bytes.
+        // Same-origin frames can read the header; opaque (cross-origin)
+        // responses hide it, and those stay on the old path.
+        let __ct = '';
+        try { __ct = (resp.headers.get('content-type') || '').toLowerCase(); } catch(e) {}
+        if (__ct.includes('pdf') || __ct.includes('wordprocessingml') || __ct === 'application/octet-stream') {
+          el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+          el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+          _registerIframe(el);
+          el.dispatchEvent(new Event('load'));
+          return;
+        }
+        const html = await resp.text();
+        el._iframeDoc = new _IframeDocument(html, fullUrl, el);
+        el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+      } else {
+        el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+        el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+      }
+      _registerIframe(el);
+      // Dispatch through the element so the onload property/attribute and any
+      // addEventListener('load', ...) listeners all run. Calling el.onload()
+      // directly bypasses listeners registered via addEventListener (#478).
+      el.dispatchEvent(new Event('load'));
+    }).catch(() => {
+      el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+      _registerIframe(el);
+      el.dispatchEvent(new Event('load'));
+    });
+  }
+  get contentDocument() {
+    if (this.localName !== 'iframe') return undefined;
+    // A browsing context only exists while the iframe is connected —
+    // never-connected and removed elements both read null (Chrome truth
+    // 10-18; moli ba5cd6f deleted the same synthetic surfaces).
+    if (!this.isConnected) return null;
+    if (this._iframeDoc) {
+      // A srcdoc document inherits the parent's origin: always same-origin.
+      const pageOrigin = (function(){ try { return new URL(_domParse("document_url")).origin; } catch(e) { return ''; } })();
+      const iframeOrigin = (function(url){ try { return new URL(url).origin; } catch(e) { return ''; } })(this.src);
+      if (this.hasAttribute('srcdoc') || pageOrigin === iframeOrigin || this.src === '' || this.src === 'about:blank' || !this.src.includes('://')) {
+        return this._iframeDoc;
+      }
+      return null; // Cross-origin: blocked
+    }
+    if (!this._iframeDoc) {
+      // Lazy creation before any load: derive the browsing context's URL
+      // from the src attribute when present (browsers do this at context
+      // creation), so contentWindow.location.origin and postMessage
+      // targetOrigin checks see the authored origin, not about:blank.
+      const lazyUrl = this.hasAttribute('srcdoc') ? 'about:srcdoc'
+        : ((this.src && this.src.includes('://')) ? this.src : 'about:blank');
+      __def(this, '_iframeDoc', new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', lazyUrl, this));
+      __def(this, '_iframeWin', new _IframeWindow(this._iframeDoc, lazyUrl));
+    }
+    return this._iframeDoc;
+  }
+  get contentWindow() {
+    if (this.localName !== 'iframe') return undefined;
+    if (!this.isConnected) return null; // same gate as contentDocument
+    if (!this._iframeWin) {
+      this.contentDocument; // side effect: creates _iframeDoc + _iframeWin
+    }
+    return this._iframeWin;
+  }
+  get action() {
+    const action = this.getAttribute("action") || _docBase();
+    try { return new URL(action, _docBase()).href; } catch(e) { return action; }
+  }
   set action(v) { this.setAttribute("action", v); }
   get method() { return this.getAttribute("method") || "get"; }
   set method(v) { this.setAttribute("method", v); }
-  get form() { return __ditingElGetForm.call(this); }
-  get options() { return __ditingElGetOptions.call(this); }
+  get form() {
+    const a = _OPS.op_ancestor_local_name(this._nid, 'form');
+    return a >= 0 ? _wrap(a) : null;
+  }
+  get options() {
+    if (this.localName !== 'select') return [];
+    // HTMLOptionsCollection (platform/collections.impl.js): add/remove/selectedIndex/length on the prototype.
+    return __diting_mkCollection(this.querySelectorAll('option'), 'options', this);
+  }
   // `options` only exists on HTMLSelectElement in Chrome, so assigning it on
   // any other element is a plain own-property expando there. bilibili's
   // player binds component state as `el.options = ...` during mount; with
   // only the shared-prototype getter (see the labels note at _htmlInterface)
   // that assignment threw and killed the whole player init. A select keeps
   // the readonly accessor (silent no-op assignment, spec behavior).
-  set options(v) { return __ditingElSetOptions.call(this, v); }
-  add(item, before = null) { return __ditingElAdd.call(this, item, before); }
-  get selectedIndex() { return __ditingElGetSelectedIndex.call(this); }
-  set selectedIndex(v) { return __ditingElSetSelectedIndex.call(this, v); }
+  set options(v) {
+    if (this.localName === 'select') return;
+    Object.defineProperty(this, 'options', {
+      value: v, writable: true, configurable: true, enumerable: true,
+    });
+  }
+  add(item, before = null) {
+    if (this.localName !== 'select') {
+      throw new TypeError("Illegal invocation");
+    }
+    if (!item || item.nodeType !== 1
+        || (item.localName !== 'option' && item.localName !== 'optgroup')) {
+      throw new TypeError("Failed to execute 'add' on 'HTMLSelectElement': parameter 1 is not of type 'HTMLOptionElement' or 'HTMLOptGroupElement'.");
+    }
+    if (typeof before === 'number') {
+      const reference = this.options[before] || null;
+      this.insertBefore(item, reference);
+    } else if (before == null) {
+      this.appendChild(item);
+    } else {
+      this.insertBefore(item, before);
+    }
+  }
+  get selectedIndex() {
+    const opts = this.options;
+    for (let i = 0; i < opts.length; i++) {
+      // `.selected` already falls back to the parsed attribute when the option
+      // was never dirtied; an explicit `_selected = false` must WIN over the
+      // attribute (Chrome: dirtiness beats the parsed default), so no `||`
+      // hasAttribute resurrection here — that arm undid deselection and kept
+      // the old default winning selectedIndex after select.value moved it.
+      if (opts[i].selected) return i;
+    }
+    // Only a single select implicitly selects its first option; a multiple
+    // select with nothing chosen idles at -1 like a real browser.
+    return opts.length && !this.hasAttribute('multiple') ? 0 : -1;
+  }
+  set selectedIndex(v) {
+    const opts = this.options;
+    for (let i = 0; i < opts.length; i++) {
+      // Direct _selected writes (not the property setter): the setter's
+      // sibling-clearing walk is O(n) per option, and this loop IS the
+      // batch form of that walk. The explicit mirror below covers the
+      // whole assignment.
+      opts[i]._selected = (i === v);
+    }
+    _mirrorSelectLabel(this);
+  }
   // selectedOptions: the multiple-select filtered view (spec §4.10.8).
-  get selectedOptions() { return __ditingElGetSelectedOptions.call(this); }
-  get multiple() { return __ditingElGetMultiple.call(this); }
-  set multiple(v) { return __ditingElSetMultiple.call(this, v); }
-  get size() { return __ditingElGetSize.call(this); }
-  set size(v) { return __ditingElSetSize.call(this, v); }
+  get selectedOptions() {
+    if (this.localName !== 'select') return undefined;
+    return __diting_mkCollection(Array.from(this.options).filter((o) => o.selected));
+  }
+  get multiple() {
+    if (this.localName !== 'select') return undefined;
+    return this.hasAttribute('multiple');
+  }
+  set multiple(v) {
+    if (this.localName !== 'select') return;
+    if (v) this.setAttribute('multiple', '');
+    else this.removeAttribute('multiple');
+  }
+  get size() {
+    // input.size: reflected unsigned long limited to only positive numbers,
+    // default 20 (Chrome 152 probed). Parse is the HTML non-negative
+    // integer grammar (leading ws/+ tolerated, stops at the first
+    // non-digit); 0, parse-fail and >= 2^31 all fall back to the default.
+    if (this.localName === 'input') {
+      const v = this.getAttribute('size');
+      if (v !== null) {
+        const m = /^\s*\+?(\d+)/.exec(v);
+        if (m !== null) {
+          const p = +m[1];
+          if (p >= 1 && p <= 2147483647) return p;
+        }
+      }
+      return 20;
+    }
+    if (this.localName !== 'select') return undefined;
+    const n = parseInt(this.getAttribute('size'), 10);
+    return Number.isFinite(n) && n > 0 ? n : (this.hasAttribute('multiple') ? 4 : 1);
+  }
+  set size(v) {
+    // Chrome's input.size setter THROWS IndexSizeError on a ToUint32 of 0
+    // ("which is an invalid size") instead of writing; values above
+    // 2^31-1 after the mod-2^32 wrap write the default string, smaller
+    // wrapped values write verbatim (1e10 -> "1410065408").
+    if (this.localName === 'input') {
+      const n = Number(v) >>> 0;
+      if (n === 0) {
+        throw new DOMException(
+          "Failed to set the 'size' property on 'HTMLInputElement': The value provided is 0, which is an invalid size.",
+          'IndexSizeError');
+      }
+      this.setAttribute('size', String(n > 2147483647 ? 20 : n));
+      return;
+    }
+    if (this.localName !== 'select') return;
+    if (v != null && +v > 0) this.setAttribute('size', String(+v));
+  }
   // (#36) maxLength/minLength: [ReflectNonNegative] long, missing-value
   // default -1 on both input and textarea (Chrome 152 probed — MDN's 0 is
   // stale). Getter takes the HTML signed-integer parse and falls back on
   // anything negative or above 2^31-1; the setter is ToInt32 and THROWS
   // IndexSizeError on negatives — including -1, the very value that is the
   // getter's default.
-  get maxLength() { return __ditingElGetMaxLength.call(this); }
-  set maxLength(v) { return __ditingElSetMaxLength.call(this, v); }
-  get minLength() { return __ditingElGetMinLength.call(this); }
-  set minLength(v) { return __ditingElSetMinLength.call(this, v); }
+  get maxLength() {
+    const t = this.localName;
+    if (t !== 'input' && t !== 'textarea') return undefined;
+    const v = this.getAttribute('maxlength');
+    if (v !== null) {
+      const m = /^\s*([+-]?\d+)/.exec(v);
+      if (m !== null) {
+        const p = +m[1];
+        if (p >= 0 && p <= 2147483647) return p;
+      }
+    }
+    return -1;
+  }
+  set maxLength(v) {
+    const t = this.localName;
+    if (t !== 'input' && t !== 'textarea') return;
+    const n = Number(v) | 0;
+    if (n < 0) {
+      throw new DOMException(
+        "Failed to set the 'maxLength' property on '" + this.constructor.name + "': The value provided (" + n + ") is not positive or 0.",
+        'IndexSizeError');
+    }
+    this.setAttribute('maxlength', String(n));
+  }
+  get minLength() {
+    const t = this.localName;
+    if (t !== 'input' && t !== 'textarea') return undefined;
+    const v = this.getAttribute('minlength');
+    if (v !== null) {
+      const m = /^\s*([+-]?\d+)/.exec(v);
+      if (m !== null) {
+        const p = +m[1];
+        if (p >= 0 && p <= 2147483647) return p;
+      }
+    }
+    return -1;
+  }
+  set minLength(v) {
+    const t = this.localName;
+    if (t !== 'input' && t !== 'textarea') return;
+    const n = Number(v) | 0;
+    if (n < 0) {
+      throw new DOMException(
+        "Failed to set the 'minLength' property on '" + this.constructor.name + "': The value provided (" + n + ") is not positive or 0.",
+        'IndexSizeError');
+    }
+    this.setAttribute('minlength', String(n));
+  }
   // (#36) textarea.rows/cols: [ReflectPositiveWithFallback] unsigned long —
   // same positive-parse getter as input.size (defaults 2 / 20), but the
   // setter never throws: a ToUint32 of 0 or anything above 2^31-1 writes
   // the DEFAULT string ("2"/"20"), not the number. The rows GETTER lives
   // with the table family below (duplicate object-literal keys would
   // silently overwrite each other); this is just the setter.
-  set rows(v) { return __ditingElSetRows.call(this, v); }
-  get cols() { return __ditingElGetCols.call(this); }
-  set cols(v) { return __ditingElSetCols.call(this, v); }
+  set rows(v) {
+    if (this.localName !== 'textarea') return;
+    const n = Number(v) >>> 0;
+    this.setAttribute('rows', String(n === 0 || n > 2147483647 ? 2 : n));
+  }
+  get cols() {
+    if (this.localName !== 'textarea') return undefined;
+    const v = this.getAttribute('cols');
+    if (v !== null) {
+      const m = /^\s*\+?(\d+)/.exec(v);
+      if (m !== null) {
+        const p = +m[1];
+        if (p >= 1 && p <= 2147483647) return p;
+      }
+    }
+    return 20;
+  }
+  set cols(v) {
+    if (this.localName !== 'textarea') return;
+    const n = Number(v) >>> 0;
+    this.setAttribute('cols', String(n === 0 || n > 2147483647 ? 20 : n));
+  }
   // (#36) textarea.wrap is a PLAIN [Reflect] DOMString — no keyword
   // folding: the getter returns the attribute verbatim ("" when absent,
   // "HARD" stays "HARD") and the setter is String(v) with no validation.
-  get wrap() { return __ditingElGetWrap.call(this); }
-  set wrap(v) { return __ditingElSetWrap.call(this, v); }
+  get wrap() {
+    if (this.localName !== 'textarea') return undefined;
+    return this.getAttribute('wrap') || '';
+  }
+  set wrap(v) {
+    if (this.localName !== 'textarea') return;
+    this.setAttribute('wrap', String(v));
+  }
   // ---- Table DOM API family (WHATWG §4.9) — the classes were bare interface
   // aliases, so script-built tables (Sina's TabSwitchController: insertRow /
   // insertCell; anything calling new-section accessors) threw "is not a
   // function". Shared-prototype accessors with localName guards, same shape
   // as the select family above. `rows` is spec order (thead, then each tbody
   // in tree order, then tfoot), NOT tree order.
-  get rows() { return __ditingElGetRows.call(this); }
-  get tBodies() { return __ditingElGetTBodies.call(this); }
-  get tHead() { return __ditingElGetTHead.call(this); }
-  get tFoot() { return __ditingElGetTFoot.call(this); }
-  get caption() { return __ditingElGetCaption.call(this); }
+  get rows() {
+    // (#36) textarea.rows is a reflected positive long (default 2) — it
+    // shares this key with the table rows collection, so it dispatches
+    // first; the setter next to the cols family above writes the default
+    // string instead of throwing.
+    if (this.localName === 'textarea') {
+      const v = this.getAttribute('rows');
+      if (v !== null) {
+        const m = /^\s*\+?(\d+)/.exec(v);
+        if (m !== null) {
+          const p = +m[1];
+          if (p >= 1 && p <= 2147483647) return p;
+        }
+      }
+      return 2;
+    }
+    const t = this.localName;
+    if (t === 'table') {
+      const out = [];
+      for (const name of ['thead', 'tbody', 'tfoot']) {
+        for (const s of Array.from(this.children)) {
+          if (s.localName === name) out.push(...Array.from(s.children));
+        }
+      }
+      return __diting_mkCollection(out);
+    }
+    if (t === 'thead' || t === 'tbody' || t === 'tfoot') {
+      return __diting_mkCollection(Array.from(this.children).filter((c) => c.localName === 'tr'));
+    }
+    return undefined;
+  }
+  get tBodies() {
+    if (this.localName !== 'table') return undefined;
+    return __diting_mkCollection(Array.from(this.children).filter((c) => c.localName === 'tbody'));
+  }
+  get tHead() {
+    if (this.localName !== 'table') return undefined;
+    return Array.from(this.children).find((c) => c.localName === 'thead') || null;
+  }
+  get tFoot() {
+    if (this.localName !== 'table') return undefined;
+    return Array.from(this.children).find((c) => c.localName === 'tfoot') || null;
+  }
+  get caption() {
+    if (this.localName !== 'table') return undefined;
+    return Array.from(this.children).find((c) => c.localName === 'caption') || null;
+  }
   // (刀76) caption/tHead/tFoot are rw in Chrome: the setter swaps the element in (null removes it);
   // a wrong element type is a TypeError (caption) / HierarchyRequestError (tHead, tFoot)
-  set caption(v) { return __ditingElSetCaption.call(this, v); }
-  set tHead(v) { return __ditingElSetTHead.call(this, v); }
-  set tFoot(v) { return __ditingElSetTFoot.call(this, v); }
-  createTHead() { return __ditingElCreateTHead.call(this); }
-  createTBody() { return __ditingElCreateTBody.call(this); }
-  createTFoot() { return __ditingElCreateTFoot.call(this); }
-  createCaption() { return __ditingElCreateCaption.call(this); }
+  set caption(v) {
+    if (this.localName !== 'table') return;
+    if (v !== null && !(v && v.localName === 'caption')) throw new TypeError("Failed to set the 'caption' property on 'HTMLTableElement': The provided value is not of type 'HTMLTableCaptionElement'.");
+    const old = this.caption; if (old) old.remove();
+    if (v) this.insertBefore(v, this.firstChild);
+  }
+  set tHead(v) {
+    if (this.localName !== 'table') return;
+    if (v !== null && !(v && v.localName === 'thead')) throw new DOMException("Failed to set the 'tHead' property on 'HTMLTableElement': Not a thead element.", 'HierarchyRequestError');
+    const old = this.tHead; if (old) old.remove();
+    if (v) { const ref = Array.from(this.children).find((c) => c.localName !== 'caption' && c.localName !== 'colgroup'); this.insertBefore(v, ref || null); }
+  }
+  set tFoot(v) {
+    if (this.localName !== 'table') return;
+    if (v !== null && !(v && v.localName === 'tfoot')) throw new DOMException("Failed to set the 'tFoot' property on 'HTMLTableElement': Not a tfoot element.", 'HierarchyRequestError');
+    const old = this.tFoot; if (old) old.remove();
+    if (v) this.appendChild(v);
+  }
+  createTHead() {
+    if (this.localName !== 'table') return undefined;
+    const head = this.tHead;
+    if (head) return head;
+    const created = document.createElement('thead');
+    // caption/colgroup stay ahead of the thead, matching Chrome placement.
+    const firstRowish = Array.from(this.children).find(
+      (c) => c.localName !== 'caption' && c.localName !== 'colgroup'
+    );
+    this.insertBefore(created, firstRowish || null);
+    return created;
+  }
+  createTBody() {
+    if (this.localName !== 'table') return undefined;
+    const body = document.createElement('tbody');
+    this.appendChild(body);
+    return body;
+  }
+  createTFoot() {
+    if (this.localName !== 'table') return undefined;
+    const foot = this.tFoot;
+    if (foot) return foot;
+    const created = document.createElement('tfoot');
+    this.appendChild(created);
+    return created;
+  }
+  createCaption() {
+    if (this.localName !== 'table') return undefined;
+    const cap = this.caption;
+    if (cap) return cap;
+    const created = document.createElement('caption');
+    this.insertBefore(created, this.firstChild);
+    return created;
+  }
   deleteTHead() { if (this.localName === 'table') { const h = this.tHead; if (h) h.remove(); } }
   deleteTFoot() { if (this.localName === 'table') { const f = this.tFoot; if (f) f.remove(); } }
   deleteCaption() { if (this.localName === 'table') { const c = this.caption; if (c) c.remove(); } }
-  insertRow(index) { return __ditingElInsertRow.call(this, index); }
-  deleteRow(index) { return __ditingElDeleteRow.call(this, index); }
-  get cells() { return __ditingElGetCells.call(this); }
-  get rowIndex() { return __ditingElGetRowIndex.call(this); }
-  get sectionRowIndex() { return __ditingElGetSectionRowIndex.call(this); }
-  insertCell(index) { return __ditingElInsertCell.call(this, index); }
-  deleteCell(index) { return __ditingElDeleteCell.call(this, index); }
-  get cellIndex() { return __ditingElGetCellIndex.call(this); }
+  insertRow(index) {
+    const t = this.localName;
+    const rows = t === 'table' || t === 'thead' || t === 'tbody' || t === 'tfoot'
+      ? Array.from(this.rows) : null;
+    if (!rows) return undefined;
+    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
+    const owner = t === 'table' ? 'HTMLTableElement' : 'HTMLTableSectionElement';
+    if (index < -1 || index > rows.length) {
+      throw new DOMException(
+        "Failed to execute 'insertRow' on '" + owner + "': The index provided (" + index + ") is out of range.",
+        'IndexSizeError'
+      );
+    }
+    const tr = document.createElement('tr');
+    if (index === -1 || index === rows.length) {
+      if (t === 'table') {
+        // Append into the last tbody, creating one when the table has none.
+        let body = null;
+        for (const c of this.children) { if (c.localName === 'tbody') body = c; }
+        if (!body) { body = document.createElement('tbody'); this.appendChild(body); }
+        body.appendChild(tr);
+      } else {
+        this.appendChild(tr);
+      }
+    } else {
+      const ref = rows[index];
+      // Intermediate index: the new row belongs to the section OWNING that
+      // row, never as a direct child of the table.
+      ref.parentNode.insertBefore(tr, ref);
+    }
+    return tr;
+  }
+  deleteRow(index) {
+    const t = this.localName;
+    if (t !== 'table' && t !== 'thead' && t !== 'tbody' && t !== 'tfoot') return;
+    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
+    const rows = Array.from(this.rows);
+    const row = index === -1 ? rows[rows.length - 1] : rows[index];
+    const owner = t === 'table' ? 'HTMLTableElement' : 'HTMLTableSectionElement';
+    if (!row) {
+      throw new DOMException(
+        "Failed to execute 'deleteRow' on '" + owner + "': The index provided (" + index + ") is out of range.",
+        'IndexSizeError'
+      );
+    }
+    row.remove();
+  }
+  get cells() {
+    if (this.localName !== 'tr') return undefined;
+    return __diting_mkCollection(Array.from(this.children).filter(
+      (c) => c.localName === 'td' || c.localName === 'th'
+    ));
+  }
+  get rowIndex() {
+    if (this.localName !== 'tr') return -1;
+    const table = typeof this.closest === 'function' ? this.closest('table') : null;
+    if (!table) return -1;
+    return Array.from(table.rows).indexOf(this);
+  }
+  get sectionRowIndex() {
+    if (this.localName !== 'tr') return -1;
+    if (!this.parentNode || !this.parentNode.children) return -1;
+    return Array.from(this.parentNode.children)
+      .filter((c) => c.localName === 'tr')
+      .indexOf(this);
+  }
+  insertCell(index) {
+    if (this.localName !== 'tr') return undefined;
+    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
+    const cells = Array.from(this.cells);
+    if (index < -1 || index > cells.length) {
+      throw new DOMException(
+        "Failed to execute 'insertCell' on 'HTMLTableRowElement': The index provided (" + index + ") is out of range.",
+        'IndexSizeError'
+      );
+    }
+    const cell = document.createElement('td');
+    if (index === -1 || index === cells.length) this.appendChild(cell);
+    else this.insertBefore(cell, cells[index]);
+    return cell;
+  }
+  deleteCell(index) {
+    if (this.localName !== 'tr') return;
+    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
+    const cells = Array.from(this.cells);
+    const cell = index === -1 ? cells[cells.length - 1] : cells[index];
+    if (!cell) {
+      throw new DOMException(
+        "Failed to execute 'deleteCell' on 'HTMLTableRowElement': The index provided (" + index + ") is out of range.",
+        'IndexSizeError'
+      );
+    }
+    cell.remove();
+  }
+  get cellIndex() {
+    if (this.localName !== 'td' && this.localName !== 'th') return -1;
+    if (!this.parentNode || !this.parentNode.cells) return -1;
+    return Array.from(this.parentNode.cells).indexOf(this);
+  }
   // Per the HTML spec, the submit() METHOD submits the form WITHOUT firing a
   // cancelable `submit` event — a page's submit listener cannot veto it. Only
   // requestSubmit() and user-initiated submits fire the cancelable event.
   // Conflating the two broke sites whose submit listener preventDefault()s the
   // native submit and then calls form.submit() from a callback (e.g. an
   // invisible-reCAPTCHA data-callback) to actually send the form.
-  submit(submitter) { return __ditingElSubmit.call(this, submitter); }
-  requestSubmit(submitter) { return __ditingElRequestSubmit.call(this, submitter); }
-  _navigateSubmit(submitter) { return __ditingElNavigateSubmit.call(this, submitter); }
-  reset() { return __ditingElReset.call(this); }
+  submit(submitter) {
+    this._navigateSubmit(submitter);
+  }
+  requestSubmit(submitter) {
+    // Per spec, a given submitter must be a submit button owned by this form;
+    // both checks run before the submit event fires. A missing/null submitter
+    // means "submit from the form itself".
+    if (submitter !== undefined && submitter !== null) {
+      if (!_isSubmitButton(submitter)) {
+        throw new TypeError(
+          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."
+        );
+      }
+      if (submitter.form !== this) {
+        throw new DOMException(
+          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.",
+          'NotFoundError'
+        );
+      }
+    }
+    if (!globalThis.__interactiveValidate(this, submitter)) return;
+    // the platform SubmitEvent carries the submitter; UA-originated, so trusted
+    const sev = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter === undefined ? null : submitter });
+    _eventState(sev, 'isTrusted', true);
+    const cancelled = !this.dispatchEvent(sev);
+    if (cancelled) return;
+    this._navigateSubmit(submitter);
+  }
+  _navigateSubmit(submitter) {
+    const pairs = [];
+    const fields = this.querySelectorAll('input, select, textarea');
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i];
+      const name = f.getAttribute('name');
+      if (!name) continue;
+      if (f.getAttribute('disabled') !== null) continue;
+      const tag = f.localName;
+      const type = (f.getAttribute('type') || '').toLowerCase();
+      if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
+      if (type === 'file' || type === 'reset') continue;
+      if (type === 'button') continue;
+      if (type === 'submit' || tag === 'button') {
+        if (submitter && f !== submitter) continue;
+        if (!submitter) continue; // default submit: don't include submit button value
+      }
+
+      let val;
+      if (tag === 'select') {
+        const opt = f.querySelector('option[selected]') || f.querySelector('option');
+        val = opt ? (opt.getAttribute('value') !== null ? opt.getAttribute('value') : opt.textContent) : '';
+      } else if (tag === 'textarea') {
+        val = f.value || f.textContent || '';
+      } else {
+        val = f.value !== undefined ? f.value : (f.getAttribute('value') || '');
+      }
+      const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
+      pairs.push(enc(name) + '=' + enc(val));
+    }
+
+    const action = this.getAttribute('action') || '';
+    const method = (this.getAttribute('method') || 'GET').toUpperCase();
+    const baseUrl = globalThis.location?.href || 'about:blank';
+    let targetUrl;
+    try { targetUrl = new URL(action, baseUrl).href; } catch(e) { targetUrl = action; }
+
+    const encoded = pairs.join('&');
+    if (method === 'POST') {
+      _OPS.op_navigate(targetUrl, 'POST', encoded);
+    } else {
+      const sep = targetUrl.includes('?') ? '&' : '?';
+      _OPS.op_navigate(targetUrl + (encoded ? sep + encoded : ''), 'GET', '');
+    }
+  }
+  reset() {
+    this.dispatchEvent(new Event('reset', { bubbles: true }));
+  }
   get dataset() {
     const el = this;
     if (el._dataset) return el._dataset;
@@ -878,7 +2341,17 @@ class Element extends Node {
   // No layout data (no screenshot feature, display:none, …) → old path.
   get scrollWidth() { return this._ditingScrollExtent("w") ?? this._ditingExtent("w", 100); }
   get scrollHeight() { return this._ditingScrollExtent("h") ?? this._ditingExtent("h", 20); }
-  _ditingScrollExtent(axis) { return __ditingElScrollExtent.call(this, axis); }
+  _ditingScrollExtent(axis) {
+    try {
+      if (this._nid == null) return null;
+      const raw = _domRaw("scroll_extent", String(this._nid | 0), "");
+      const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (Array.isArray(arr) && arr.length === 2 && Number.isFinite(arr[0])) {
+        return Math.max(0, Math.round(axis === "w" ? arr[0] : arr[1]));
+      }
+    } catch { /* no layout data */ }
+    return null;
+  }
   // Same taffy-layout source as getBoundingClientRect (without its
   // click-target side effect), so a script measuring a container via
   // offsetWidth (map-lib init) sees the real box instead of the 100x20 stub
@@ -886,7 +2359,30 @@ class Element extends Node {
   // offsetTop/Left are document coordinates (layout is scroll-blind), not
   // offsetParent-relative; client*/scroll* read the border box, not
   // padding/content extents.
-  _ditingExtent(axis, fallback) { return __ditingElExtent.call(this, axis, fallback); }
+  _ditingExtent(axis, fallback) {
+    if (this._isViewportRoot()) {
+      // A fabricated iframe document's html/body span the IFRAME's viewport
+      // (obscura #976), never the host page's — the element's laid-out box,
+      // not the 300x150 stub, once host layout exists.
+      if (_ditingIframeDoc(this)) {
+        const ivp = _ditingIframeViewport(this);
+        return axis === "w" ? ivp.w : ivp.h;
+      }
+      return axis === "w" ? (globalThis.innerWidth || 1280) : (globalThis.innerHeight || 720);
+    }
+    if (_ditingDisplayNone(this)) return 0;
+    // Prefer font-box for inline-styled leaf text. Layout wins for everything
+    // else, but taffy ignores named font-family — FingerprintJS/Castle probes
+    // set style.fontFamily = "'Menlo',monospace" and compare offsetWidth to the
+    // bare generic; if layout always wins, every named face matches baseline
+    // and x29/fonts stays []. _ditingFontBox only fires when style._props has
+    // font + leaf textContent (the probe shape), so page layout is untouched.
+    const m = _ditingFontBox(this);
+    if (m) return m[axis];
+    const box = _ditingLayoutBox(this);
+    if (box) return Math.round(box[axis]);
+    return fallback;
+  }
   _isViewportRoot() {
     const t = this.tagName;
     return t === 'HTML' || t === 'BODY';
@@ -899,16 +2395,39 @@ class Element extends Node {
   // scrollers keep wrapper-local offsets. Null extent (no layout data,
   // no screenshot feature) keeps the old unclamped path: any synthetic max
   // there would deadlock scroll-driven lazy loaders.
-  _rootScrollMax(axis) { return __ditingElRootScrollMax.call(this, axis); }
+  _rootScrollMax(axis) {
+    if (!this._isViewportRoot()) return null;
+    const scroller = this._rootScroller();
+    const ext = scroller._ditingScrollExtent(axis);
+    if (ext == null) return null;
+    const win = axis === 'w' ? (globalThis.innerWidth || 1280) : (globalThis.innerHeight || 720);
+    return Math.max(0, ext - win);
+  }
   // Element-scroller counterparts (sticky v2): a real scroll container
   // clamps to its own scrollable range (scroll extent minus the client
   // box) and mirrors the offset into the native tree, where the shift
   // walks read it — the sticky scrollport, the paint band, and the gBCR
   // shift lookups all key off the same stored offset. Non-containers
   // (and extent-less elements) keep the wrapper-local legacy path.
-  _isNativeScrollContainer() { return __ditingElIsNativeScrollContainer.call(this); }
-  _elemScrollMax(axis) { return __ditingElElemScrollMax.call(this, axis); }
-  _elemScrollMirror(left, top) { return __ditingElElemScrollMirror.call(this, left, top); }
+  _isNativeScrollContainer() {
+    try {
+      if (this._nid == null) return false;
+      return _domRaw('is_scroll_container', String(this._nid | 0), '') === '1';
+    } catch (e) { return false; }
+  }
+  _elemScrollMax(axis) {
+    const ext = this._ditingScrollExtent(axis);
+    if (ext == null) return null;
+    const client = this._ditingExtent(axis, 0);
+    return Math.max(0, ext - client);
+  }
+  _elemScrollMirror(left, top) {
+    try {
+      if (this._nid == null) return;
+      if (_domRaw('is_scroll_container', String(this._nid | 0), '') !== '1') return;
+      _domRaw('set_node_scroll', String(this._nid | 0), left + '\0' + top);
+    } catch (e) { /* not a container here */ }
+  }
   // The offset used to be deliberately unclamped (pre-layout-engine era:
   // any synthetic max was a guess and pinned lazy loaders dead). With real
   // extents the viewport root clamps like a real browser via
@@ -928,16 +2447,159 @@ class Element extends Node {
     return this;
   }
   get scrollTop() { return this._rootScroller()._scrollTop || 0; }
-  set scrollTop(v) { return __ditingElSetScrollTop.call(this, v); }
+  set scrollTop(v) {
+    v = +v;
+    let nv = Number.isFinite(v) && v > 0 ? v : 0;
+    const target = this._rootScroller();
+    if (target !== this) { target.scrollTop = nv; return; }
+    const max = this._rootScrollMax('h');
+    if (max != null) nv = Math.min(nv, max);
+    else if (this._isNativeScrollContainer()) {
+      // Clamp only REAL element scrollers (the same native predicate the
+      // shift walks filter with). A plain div's extent reads 0, so an
+      // ungated clamp would pin every legacy wrapper-local write to 0
+      // and kill the scroll events lazy loaders key on.
+      const emax = this._elemScrollMax('h');
+      if (emax != null) nv = Math.min(nv, emax);
+    }
+    const changed = nv !== (this._scrollTop || 0);
+    __def(this, '_scrollTop', nv);
+    // Viewport-root mirror: publish the root scroller offset to the native
+    // layout state so the CDP frame pump paints the right viewport band.
+    // The engine has ONE root scroll box (html/body share the viewport
+    // scroll), so both roots write the same offset. Element scrollers
+    // (sticky v2) mirror through _elemScrollMirror instead — gated on the
+    // same native predicate the shift walks filter with, so a wrapper can
+    // never write an offset paint would ignore.
+    if (changed && this._isViewportRoot()) {
+      try { _domRaw('set_scroll_offset', String(this._scrollLeft || 0), String(nv)); } catch (e) {}
+    }
+    if (changed && !this._isViewportRoot()) {
+      this._elemScrollMirror(String(this._scrollLeft || 0), String(nv));
+    }
+    if (changed && !this._scrollSuppress) this._fireScroll();
+  }
   get scrollLeft() { return this._rootScroller()._scrollLeft || 0; }
-  set scrollLeft(v) { return __ditingElSetScrollLeft.call(this, v); }
+  set scrollLeft(v) {
+    v = +v;
+    let nv = Number.isFinite(v) && v > 0 ? v : 0;
+    const target = this._rootScroller();
+    if (target !== this) { target.scrollLeft = nv; return; }
+    const max = this._rootScrollMax('w');
+    if (max != null) nv = Math.min(nv, max);
+    else if (this._isNativeScrollContainer()) {
+      const emax = this._elemScrollMax('w');
+      if (emax != null) nv = Math.min(nv, emax);
+    }
+    const changed = nv !== (this._scrollLeft || 0);
+    __def(this, '_scrollLeft', nv);
+    if (changed && this._isViewportRoot()) {
+      try { _domRaw('set_scroll_offset', String(nv), String(this._scrollTop || 0)); } catch (e) {}
+    }
+    if (changed && !this._isViewportRoot()) {
+      this._elemScrollMirror(String(nv), String(this._scrollTop || 0));
+    }
+    if (changed && !this._scrollSuppress) this._fireScroll();
+  }
   // Chrome hands back a DOMRect (instanceof, [object DOMRect], accessors on the prototype, no own keys); the layout paths below
   // still build plain literals, which this converts at the single exit.
   getBoundingClientRect() {
     const r = this._boundingRectLiteral();
     return new DOMRect(r.x, r.y, r.width, r.height);
   }
-  _boundingRectLiteral() { return __ditingElBoundingRectLiteral.call(this); }
+  _boundingRectLiteral() {
+    globalThis.__diting_click_target = this;
+    // Fabricated iframe documents (obscura #976): elements of a sync-created
+    // contentDocument are an orphan subtree — measured by a dedicated
+    // sub-run in the IFRAME'S OWN viewport (Chrome semantics, no coordinate
+    // stitching into the host page). Must precede the viewport-root check:
+    // the iframe doc's own html/body span the iframe's 300x150, not the
+    // host page's viewport.
+    if (this._nid != null && _ditingIframeDoc(this)) {
+      // The iframe doc's own html/body span the IFRAME's viewport — the
+      // iframe element's laid-out box on the host page (the 300x150 default
+      // stands until the host has laid it out) — the same contract the host
+      // page's viewport roots serve, one world down.
+      const ivp = _ditingIframeViewport(this);
+      if (this._isViewportRoot()) {
+        return {
+          x: 0, y: 0, width: ivp.w, height: ivp.h,
+          top: 0, right: ivp.w, bottom: ivp.h, left: 0,
+          toJSON() { return this; },
+        };
+      }
+      try {
+        const raw = _domRaw("iframe_layout_rect", String(this._nid | 0), ivp.arg);
+        const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (Array.isArray(arr) && arr.length === 4 && Number.isFinite(arr[0])) {
+          const [x, y, w, h] = arr;
+          return {
+            x, y, width: w, height: h,
+            top: y, right: x + w, bottom: y + h, left: x,
+            toJSON() { return this; },
+          };
+        }
+      } catch (e) { /* fall through */ }
+    }
+    // documentElement and body span the full viewport. Without this every
+    // hit test against them clips down to a 100x20 synthetic cell and
+    // Document.elementFromPoint can never recurse into their children.
+    if (this._isViewportRoot()) {
+      const vw = globalThis.innerWidth || 1280;
+      const vh = globalThis.innerHeight || 720;
+      return {
+        x: 0, y: 0, width: vw, height: vh,
+        top: 0, right: vw, bottom: vh, left: 0,
+        toJSON() { return this; },
+      };
+    }
+    // Real layout first: the diting_css + diting_layout pipeline computes
+    // actual geometry for this tree (memoized per tree epoch in the op
+    // layer). Falls back to the synthetic grid when the layout feature is
+    // compiled out or the element has no box (display:none subtree, etc.).
+    if (this._nid != null) {
+      try {
+        const raw = _domRaw("layout_rect", String(this._nid | 0), "");
+        const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (Array.isArray(arr) && arr.length === 4 && Number.isFinite(arr[0])) {
+          // layout_rect is document-space; CSSOM View getBoundingClientRect
+          // is viewport-relative. Subtract the root scroll so gBCR and
+          // elementFromPoint (client coords) share one world after any
+          // scroll — the click recheck feeds gBCR straight into
+          // elementFromPoint and mis-verdicts "outside the viewport" the
+          // moment scrollY != 0 (tmall publish: SKU button below the fold).
+          // Viewport roots above already answer client-space; iframe
+          // sub-worlds return before this shift.
+          let [x, y, w, h] = arr;
+          const root = globalThis.document && globalThis.document.documentElement;
+          x -= (root && root._scrollLeft) || 0;
+          y -= (root && root._scrollTop) || 0;
+          return {
+            x, y, width: w, height: h,
+            top: y, right: x + w, bottom: y + h, left: x,
+            toJSON() { return this; },
+          };
+        }
+      } catch (e) { /* fall through to synthetic */ }
+    }
+    // No layout engine, but Playwright's actionability polling needs each
+    // element to occupy a stable, distinct rect so hit-testing can pick the
+    // right one (issue #45). Synthesize a deterministic position from the
+    // node id: every nid maps to a unique cell in a 12-column grid, sized
+    // to fit a 1280x720 viewport. Stable across reads, different per node.
+    const VW = 1280, VH = 720, COLS = 12, CW = 100, CH = 20, GX = 110, GY = 30;
+    const rowsPerScreen = Math.max(1, Math.floor((VH - 10) / GY));
+    const cell = this._nid | 0;
+    const col = ((cell * 7) | 0) % COLS;
+    const row = (((cell * 13) | 0) >> 0) % rowsPerScreen;
+    const x = 10 + col * GX;
+    const y = 10 + row * GY;
+    return {
+      x, y, width: CW, height: CH,
+      top: y, right: x + CW, bottom: y + CH, left: x,
+      toJSON() { return this; },
+    };
+  }
   getClientRects() { return [this.getBoundingClientRect()]; }
   // cssom-view checkVisibility (spec): an element with no box is not
   // visible — detached, or display:none on itself or any ancestor. The
@@ -947,7 +2609,37 @@ class Element extends Node {
   // chain). Geometry (rect > 0) is deliberately NOT part of the answer —
   // Chrome's return value carries no geometry, and snapshot layers that need
   // it filter on rects themselves (issue #45).
-  checkVisibility(opts) { return __ditingElCheckVisibility.call(this, opts); }
+  checkVisibility(opts) {
+    opts = opts || {};
+    // The spec names are checkVisibilityCSS/checkOpacity; the IDL shipped
+    // visibilityProperty/opacityProperty first and Chrome answers to both
+    // (obscura#1067 / #160 — Playwright's expect(visible) passes the
+    // deprecated spellings).
+    var visOn = !!(opts.checkVisibilityCSS || opts.visibilityProperty);
+    var opOn = !!(opts.checkOpacity || opts.opacityProperty);
+    if (!this.isConnected) return false;
+    var opacity = 1;
+    for (var node = this; node && node.nodeType === 1; node = node.parentElement) {
+      var cs;
+      try { cs = getComputedStyle(node); } catch (e) { return false; }
+      if (!cs) return false;
+      var display = String(cs.getPropertyValue('display'));
+      if (display === 'none') return false;
+      if (visOn) {
+        var vis = String(cs.getPropertyValue('visibility'));
+        if (vis !== 'visible') return false;
+      }
+      // contentVisibilityAuto: the closest analog our cascade supports is
+      // content-visibility: hidden (contents skipped outright). 'auto'
+      // skip-tracking is a layout-feature we don't have; it reads as visible.
+      if (opts.contentVisibilityAuto &&
+          String(cs.getPropertyValue('content-visibility')) === 'hidden') return false;
+      var op = parseFloat(String(cs.getPropertyValue('opacity')));
+      if (Number.isFinite(op)) opacity *= op;
+    }
+    if (opOn && opacity === 0) return false;
+    return true;
+  }
   // ARIA reflection properties. Without an accessibility tree we expose the
   // raw aria-* attributes so Playwright's getByRole / getByLabel locators can
   // at least find elements that author them explicitly.
@@ -974,7 +2666,56 @@ class Element extends Node {
   // unclickable: the click recheck hit-tested a client point outside the
   // viewport and verdicted "covered_by: nothing" (tmall publish SKU button).
   // Options default per spec: block 'start', inline 'nearest'.
-  scrollIntoView(arg) { return __ditingElScrollIntoView.call(this, arg); }
+  scrollIntoView(arg) {
+    globalThis.__diting_click_target = this;
+    var opts = (arg && typeof arg === 'object') ? arg : {};
+    // scrollIntoView(false) is {block: 'end', inline: 'nearest'} per CSSOM
+    // View; anything else non-object behaves like () = start/nearest.
+    var block = opts.block || (arg === false ? 'end' : 'start');
+    var inline = opts.inline || 'nearest';
+    var doc = globalThis.document;
+    var root = doc && doc.documentElement;
+    if (!root) return;
+    // Alignment delta for one axis: where the element's edge should sit
+    // inside the container's client box. 'nearest' scrolls the smaller
+    // amount that reveals it (0 when already visible).
+    var delta = function (eStart, eSize, cStart, cSize, align) {
+      var eEnd = eStart + eSize, cEnd = cStart + cSize;
+      if (align === 'center') return eStart + eSize / 2 - (cStart + cSize / 2);
+      if (align === 'end') return eEnd - cEnd;
+      if (align === 'nearest') {
+        if (eStart < cStart) return eStart - cStart;
+        if (eEnd > cEnd) return eEnd - cEnd;
+        return 0;
+      }
+      return eStart - cStart; // 'start'
+    };
+    // Element scrollers, innermost first. Both rects are client-space, so a
+    // container's client box is its own gBCR (its border box is fixed in
+    // the viewport; scrolling moves the content inside it, not the box).
+    var node = this.parentElement;
+    while (node && node !== root) {
+      if (node._isNativeScrollContainer && node._isNativeScrollContainer()) {
+        var cr = node.getBoundingClientRect();
+        if (cr.width > 0 || cr.height > 0) {
+          var er = this.getBoundingClientRect();
+          var dt = delta(er.top, er.height, cr.top, cr.height, block);
+          if (dt) node.scrollTop = (node.scrollTop || 0) + dt;
+          var dl = delta(er.left, er.width, cr.left, cr.width, inline);
+          if (dl) node.scrollLeft = (node.scrollLeft || 0) + dl;
+        }
+      }
+      node = node.parentElement;
+    }
+    // Viewport root: the container box is [0, 0, innerWidth, innerHeight].
+    var er2 = this.getBoundingClientRect();
+    if (er2.width <= 0 && er2.height <= 0) return;
+    var vw = globalThis.innerWidth || 0, vh = globalThis.innerHeight || 0;
+    var dt2 = delta(er2.top, er2.height, 0, vh, block);
+    if (dt2) root.scrollTop = (root.scrollTop || 0) + dt2;
+    var dl2 = delta(er2.left, er2.width, 0, vw, inline);
+    if (dl2) root.scrollLeft = (root.scrollLeft || 0) + dl2;
+  }
   // scrollTo/scrollBy/scroll accept either (x, y) or a ScrollToOptions
   // object. They write through the scrollTop/scrollLeft setters, so the
   // viewport root inherits the real-extent clamp and element scrollers keep
@@ -983,10 +2724,47 @@ class Element extends Node {
   // suppress the per-axis ones here and emit a single event for the whole
   // movement, the way a real browser coalesces one scroll per scroll
   // operation rather than one per axis.
-  scrollTo(x, y) { return __ditingElScrollTo.call(this, x, y); }
+  scrollTo(x, y) {
+    let left, top;
+    if (x !== null && typeof x === 'object') { left = x.left; top = x.top; }
+    else { left = x; top = y; }
+    const root = this._rootScroller();
+    const beforeLeft = root.scrollLeft || 0;
+    const beforeTop = root.scrollTop || 0;
+    __def(this, '_scrollSuppress', true);
+    if (left !== undefined) this.scrollLeft = +left || 0;
+    if (top !== undefined) this.scrollTop = +top || 0;
+    this._scrollSuppress = false;
+    // A scroll op that translated nothing fires neither scroll nor
+    // scrollend (blitz#354's negative clause).
+    if ((root.scrollLeft || 0) !== beforeLeft || (root.scrollTop || 0) !== beforeTop) this._fireScroll();
+  }
   scroll(x, y) { this.scrollTo(x, y); }
-  scrollBy(x, y) { return __ditingElScrollBy.call(this, x, y); }
-  _fireScroll() { return __ditingElFireScroll.call(this); }
+  scrollBy(x, y) {
+    let dl, dt;
+    if (x !== null && typeof x === 'object') { dl = x.left; dt = x.top; }
+    else { dl = x; dt = y; }
+    const root = this._rootScroller();
+    const beforeLeft = root.scrollLeft || 0;
+    const beforeTop = root.scrollTop || 0;
+    __def(this, '_scrollSuppress', true);
+    this.scrollLeft = (this.scrollLeft || 0) + (+dl || 0);
+    this.scrollTop = (this.scrollTop || 0) + (+dt || 0);
+    this._scrollSuppress = false;
+    if ((root.scrollLeft || 0) !== beforeLeft || (root.scrollTop || 0) !== beforeTop) this._fireScroll();
+  }
+  _fireScroll() {
+    const self = this;
+    // scrollend (blitz#354) trails the scroll in the same tick: our scrolls
+    // are instant, so "scrolling finished" is the moment after the scroll
+    // event. Fires with bubbles: true, as the spec has it (unlike scroll,
+    // scrollend bubbles) — since the M3 native core the propagation is real,
+    // so this reaches document and window listeners up the chain.
+    setTimeout(() => {
+      try { self.dispatchEvent(new Event('scroll', { bubbles: false })); } catch (e) {}
+      try { self.dispatchEvent(new Event('scrollend', { bubbles: true })); } catch (e) {}
+    }, 0);
+  }
   animate(keyframes, options) {
     const duration = typeof options === 'number' ? options : (options?.duration || 0);
     // WAAPI animations fire the same lifecycle events as CSS animations
@@ -1015,15 +2793,68 @@ class Element extends Node {
   // batch flag so appendChild/insertBefore stay silent, then one combined
   // notify fires; with no observers registered the notify is skipped and
   // the plain loop runs untouched (zero added cost on the hot path).
-  append(...nodes) { return __ditingElAppend.call(this, ...nodes); }
-  prepend(...nodes) { return __ditingElPrepend.call(this, ...nodes); }
-  replaceChildren(...nodes) { return __ditingElReplaceChildren.call(this, ...nodes); }
+  append(...nodes) {
+    const conv = _convertNodes(nodes);
+    if (!conv.length) return;
+    if (!globalThis.__moCount) {
+      for (const n of conv) this.appendChild(n);
+      return;
+    }
+    const prevNid = this.lastChild ? this.lastChild._nid : null;
+    for (const n of conv) this.appendChild(n, true);
+    const last = conv[conv.length - 1];
+    globalThis.__notifyMutation('childList', this._nid, conv.map(n => n._nid), [],
+      null, null, prevNid, last.nextSibling ? last.nextSibling._nid : null);
+  }
+  prepend(...nodes) {
+    const conv = _convertNodes(nodes);
+    if (!conv.length) return;
+    const ref = this.firstChild;
+    if (!globalThis.__moCount) {
+      for (const n of conv) {
+        if (ref) this.insertBefore(n, ref); else this.appendChild(n);
+      }
+      return;
+    }
+    const nextNid = ref ? ref._nid : null;
+    for (const n of conv) {
+      if (ref) this.insertBefore(n, ref, true); else this.appendChild(n, true);
+    }
+    globalThis.__notifyMutation('childList', this._nid, conv.map(n => n._nid), [],
+      null, null, conv[0].previousSibling ? conv[0].previousSibling._nid : null, nextNid);
+  }
+  replaceChildren(...nodes) {
+    const converted = _convertNodes(nodes);
+    if (!globalThis.__moCount) {
+      let c;
+      while ((c = this.firstChild)) this.removeChild(c);
+      for (const n of converted) this.appendChild(n);
+      return;
+    }
+    // A whole-list swap is one replace-all record (same shape Chrome gives
+    // textContent/innerHTML writes): added+removed in one entry, no siblings.
+    const oldNids = Array.from(this.childNodes).map(n => n._nid);
+    let c;
+    while ((c = this.firstChild)) this.removeChild(c, true);
+    for (const n of converted) this.appendChild(n, true);
+    globalThis.__notifyMutation('childList', this._nid, converted.map(n => n._nid), oldNids,
+      null, null, null, null);
+  }
 }
 
 // WHATWG "convert nodes into a node": a Node argument passes through, anything
 // else is stringified into a Text node, so e.g. append(null) inserts the text
 // "null" and append(undefined) inserts "undefined" per the (Node or DOMString)
 // union, rather than throwing.
+function _convertNodes(nodes) {
+  const out = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n && typeof n._nid === "number") out.push(n);
+    else out.push(document.createTextNode(String(n)));
+  }
+  return out;
+}
 
 // ---- Reflected IDL attributes (WHATWG) ---------------------------------------
 // Installed ONCE on Element.prototype as shared getter/setter pairs. This is
@@ -1147,14 +2978,36 @@ class Document extends Node {
   // inert in a detached tree. Readability-style extractors start from
   // document.cloneNode(true); the generic Node path returned null for
   // nodeType 9 (obscura #1230-shaped boot crash).
-  cloneNode(deep) { return __ditingDocCloneNode.call(this, deep); }
-  get doctype() { return __ditingDocGetDoctype.call(this); }
+  cloneNode(deep) {
+    try {
+      const src = deep && this.documentElement ? '<!DOCTYPE html>' + this.documentElement.outerHTML : '';
+      return new DOMParser().parseFromString(src, 'text/html');
+    } catch (e) { return null; }
+  }
+  get doctype() {
+    if (this._doctype !== undefined) return this._doctype;
+    const info = _domParse("document_doctype");
+    if (info && info.name) {
+      __def(this, '_doctype', new DocumentType(info.nodeId, info.name, info.publicId || "", info.systemId || ""));
+    } else {
+      __def(this, '_doctype', null);
+    }
+    return this._doctype;
+  }
   get title() { return _domParse("document_title") ?? ""; }
   // Spec: setting document.title updates the <title> element's text, creating
   // one under <head> if missing. The op keeps the Rust-side title (used for
   // navigation responses) in sync; the DOM write keeps querySelector('title')
   // and outerHTML consistent with what the page set.
-  set title(v) { return __ditingDocSetTitle.call(this, v); }
+  set title(v) {
+    v = String(v);
+    _dom("set_document_title", v);
+    const head = this.head;
+    if (!head) return;
+    let el = head.querySelector("title");
+    if (!el) { el = this.createElement("title"); head.appendChild(el); }
+    el.textContent = v;
+  }
   get URL() { return _OPS.op_document_url_typed() ?? ""; }
   get documentURI() { return this.URL; }
   // #188-3: document.dir reflects the html element's dir (HTML §3.2.6 —
@@ -1176,8 +3029,17 @@ class Document extends Node {
   // `document.domain.split(".")`, and an undefined domain took the whole
   // script down there. The setter is the legacy relaxation: assigning the
   // same host or a parent suffix sticks, anything else is a SecurityError.
-  get domain() { return __ditingDocGetDomain.call(this); }
-  set domain(v) { return __ditingDocSetDomain.call(this, v); }
+  get domain() {
+    if (this._domainOverride !== undefined) return this._domainOverride;
+    const loc = globalThis.location;
+    return (loc && loc.hostname) || "";
+  }
+  set domain(v) {
+    v = String(v);
+    const cur = this.domain;
+    if (v === cur || (v && cur.endsWith("." + v))) __def(this, '_domainOverride', v);
+    else throw new DOMException("Illegal document.domain value \"" + v + "\"", "SecurityError");
+  }
   get location() { return globalThis.location; }
   set location(url) { _OPS.op_navigate(_resolveUrl(String(url)), 'GET', ''); }
   get defaultView() { return globalThis; }
@@ -1192,29 +3054,171 @@ class Document extends Node {
   get characterSet() { return (this._nid === undefined || this._nid === null) ? "UTF-8" : _docEncoding(); }
   get charset() { return this.characterSet; }
   get inputEncoding() { return this.characterSet; }
-  get contentType() { return __ditingDocGetContentType.call(this); }
+  get contentType() {
+    // An explicit type set by DOMParser/createDocument wins.
+    if (this._contentType) return this._contentType;
+    // `new Document()` (the WHATWG constructor, no backing node id) creates an
+    // XML document, so createCDATASection/etc. must not throw. Live documents
+    // wrapped from the tree carry a real nid and fall through to URL-derived.
+    if (this._nid === undefined || this._nid === null) return "application/xml";
+    // Chrome derives contentType from the response, not the URL: a text/plain
+    // document served from an extension-less URL reports "text/plain". The
+    // response type wins when the server delivered one.
+    const responseType = _docContentType();
+    if (responseType) return responseType;
+    const url = this.URL || "";
+    // data: URLs carry their MIME type explicitly.
+    const dm = /^data:([^,;]+)/i.exec(url);
+    if (dm) {
+      const mime = dm[1].toLowerCase();
+      if (mime === "application/xhtml+xml") return "application/xhtml+xml";
+      if (mime === "text/xml") return "text/xml";
+      if (mime === "application/xml" || mime.endsWith("+xml")) return "application/xml";
+    }
+    if (/\.xhtml(?:[?#]|$)/i.test(url)) return "application/xhtml+xml";
+    if (/\.(?:xml|svg)(?:[?#]|$)/i.test(url)) return "application/xml";
+    return "text/html";
+  }
   get readyState() { return globalThis.__documentReadyState__ || 'complete'; }
-  get currentScript() { return __ditingDocGetCurrentScript.call(this); }
+  get currentScript() {
+    // Next.js / Turbopack chunk loader reads document.currentScript.src to
+    // derive its base path. The backing slot is Rust state — page/scripts.rs
+    // writes it through the typed facade around parser scripts, script_prep
+    // swaps through the op around dynamic evals.
+    const nid = _OPS.op_current_script_get();
+    return nid ? _wrapEl(+nid) : null;
+  }
   get hidden() { return false; }
   get visibilityState() { return "visible"; }
-  getElementById(id) { return __ditingDocGetElementById.call(this, id); }
-  querySelector(s) { return __ditingDocQuerySelector.call(this, s); }
-  querySelectorAll(s) { return __ditingDocQuerySelectorAll.call(this, s); }
+  getElementById(id) {
+    // WebIDL: the argument string-coerces (null → "null" finds
+    // <div id="null">), and the empty string never matches.
+    const needle = String(id);
+    return needle === "" ? null : _wrapEl(_OPS.op_get_element_by_id(needle));
+  }
+  querySelector(s) {
+    // -1 roots the walk at the document — what the legacy unscoped string
+    // command did; the live document's nid IS the document node anyway.
+    const id = _OPS.op_query_selector(-1, s);
+    if (_parserScriptHidden(id)) return this.querySelectorAll(s)[0] || null;
+    return _wrapEl(id);
+  }
+  querySelectorAll(s) {
+    const ids = _parserVisibleIds(_OPS.op_query_selector_all(-1, s) || []);
+    return _nodeList(ids.map(_wrapEl).filter(Boolean));
+  }
   getElementsByTagName(t) { return __diting_mkCollection(this.querySelectorAll(t)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
   getElementsByName(name) { return this.querySelectorAll('[name="' + String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]'); }
-  createElement(t) { return __ditingDocCreateElement.call(this, t); }
-  createElementNS(ns, t) { return __ditingDocCreateElementNS.call(this, ns, t); }
+  createElement(t) {
+    // The namespace is passed explicitly: create_element maps an empty
+    // second arg to the null namespace (correct for XML elements with no
+    // xmlns), so the HTML path must say XHTML here.
+    const lower = t.toLowerCase();
+    const el = _wrapEl(_OPS.op_create_element(lower, "http://www.w3.org/1999/xhtml")); if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
+    if (el && lower === 'template') {
+      el._templateContent = this.createDocumentFragment();
+    }
+    return el;
+  }
+  createElementNS(ns, t) {
+    // Pass the namespace straight to the tree (create_element maps "" to the
+    // null namespace and keeps the XML tag case), so tagName/localName/
+    // namespaceURI all read true — the old path ran it through createElement,
+    // which lowercased the tag and hardcoded XHTML (#28).
+    const name = String(t);
+    const el = _wrapEl(_OPS.op_create_element(name, String(ns ?? "")));
+    if (el && this !== globalThis.document) globalThis.__diting_ownerDocs?.set(el, this);
+    if (el && name.toLowerCase() === 'template') {
+      el._templateContent = this.createDocumentFragment();
+    }
+    return el;
+  }
   createTextNode(t) { return _wrap(_OPS.op_create_text_node(String(t))); }
-  createComment(t) { return __ditingDocCreateComment.call(this, t); }
-  createCDATASection(data) { return __ditingDocCreateCDATASection.call(this, data); }
-  createProcessingInstruction(target, data) { return __ditingDocCreateProcessingInstruction.call(this, target, data); }
-  createDocumentFragment() { return __ditingDocCreateDocumentFragment.call(this); }
+  createComment(t) {
+    const nid = _OPS.op_create_comment_node(String(t ?? ""));
+    const n = new Comment(nid);
+    _cache.set(nid, n);
+    return n;
+  }
+  createCDATASection(data) {
+    // Spec: throw NotSupportedError on an HTML document, reject data
+    // containing "]]>", then return a CDATASection node.
+    if (!_isXMLDocument(this)) {
+      throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
+    }
+    const str = String(data);
+    if (str.indexOf("]]>") !== -1) {
+      throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
+    }
+    const nid = _OPS.op_create_text_node(str);
+    const n = new CDATASection(nid);
+    _cache.set(nid, n);
+    return n;
+  }
+  createProcessingInstruction(target, data) {
+    // Spec: not gated on document type. Reject targets that are not an XML
+    // Name, then reject data containing "?>", then return a PI node.
+    const tgt = String(target);
+    const str = String(data);
+    if (!_isValidPITarget(tgt)) {
+      throw new DOMException("Invalid processing instruction target", "InvalidCharacterError");
+    }
+    if (str.indexOf("?>") !== -1) {
+      throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
+    }
+    const nid = _OPS.op_create_text_node(str);
+    const n = new ProcessingInstruction(nid, tgt);
+    _cache.set(nid, n);
+    return n;
+  }
+  createDocumentFragment() {
+    const nid = +_dom("create_document_fragment");
+    const frag = new DocumentFragment(nid);
+    _cache.set(nid, frag);
+    return frag;
+  }
   // Legacy DOM Level 2 event factory. Spec returns an event of the requested
   // class with an empty type until init*Event() is called. We previously
   // returned a generic Event for every type, which broke libraries that call
   // createEvent('CustomEvent').initCustomEvent(...) — see issue #41.
-  createEvent(type) { return __ditingDocCreateEvent.call(this, type); }
+  createEvent(type) {
+    const eventType = String(type || '');
+    const normalized = eventType.toLowerCase();
+    const map = {
+      'event': Event, 'events': Event,
+      'htmlevents': Event, 'svgevents': Event,
+      'customevent': CustomEvent, 'customevents': CustomEvent,
+      'mouseevent': MouseEvent,   'mouseevents': MouseEvent,
+      'keyboardevent': KeyboardEvent, 'keyboardevents': KeyboardEvent,
+      'focusevent': FocusEvent,
+      'hashchangeevent': HashChangeEvent,
+      'inputevent': InputEvent,
+      'messageevent': MessageEvent,
+      'closeevent': CloseEvent,
+      'uievent': UIEvent, 'uievents': UIEvent,
+      'compositionevent': CompositionEvent,
+      'wheelevent': WheelEvent,
+      'pointerevent': PointerEvent,
+      'errorevent': ErrorEvent,
+      'popstateevent': PopStateEvent,
+      'animationevent': AnimationEvent,
+      'transitionevent': TransitionEvent,
+      'storageevent': StorageEvent,
+    };
+    // Chrome throws NotSupportedError for unknown interface names — silently
+    // returning a generic Event hides typos from callers ('NotARealType' would
+    // come back as an Event whose init* methods are all missing). Note
+    // 'promiserejectionevent' is intentionally absent: Chrome rejects it too.
+    const Cls = map[normalized];
+    if (!Cls) {
+      throw new DOMException(
+        `The provided event type ('${eventType}') is invalid`,
+        'NotSupportedError'
+      );
+    }
+    return new Cls('');
+  }
   createRange() { return new Range(); }
   // addEventListener/removeEventListener/dispatchEvent resolve through the
   // prototype chain to the NATIVE EventTarget core (M3 B3): the trio here
@@ -1228,8 +3232,83 @@ class Document extends Node {
   // Standards mode, so documentElement — quirks mode would be body, but we
   // never parse in quirks mode (upstream #468).
   get scrollingElement() { return this.documentElement; }
-  get implementation() { return __ditingDocGetImplementation.call(this); }
-  get styleSheets() { return __ditingDocGetStyleSheets.call(this); }
+  get implementation() {
+    // Chrome: one DOMImplementation per document (document.implementation === document.implementation); demote_own.js moves
+    // these members onto DOMImplementation.prototype after the first read.
+    if (this.__diting_impl) return this.__diting_impl;
+    const ownerDoc = this;
+    const impl = {
+      // Spec: createHTMLDocument returns a NEW detached Document. jQuery
+      // 3.x's selector feature-detect calls `body.innerHTML = '<form>'` on
+      // the result — when we returned `globalThis.document`, the real
+      // `<body>` was wiped, taking every page on the open web that ships
+      // jQuery 3.x with it. Reuse the DOMParser path to build a detached
+      // document, then optionally set the title.
+      createHTMLDocument(title) {
+        // Build head>title and body explicitly. Parsing a full skeleton string
+        // as innerHTML of <html> collapses through the fragment parser (it
+        // dropped head/body and kept only <title>), leaving doc.body null.
+        const doc = new DOMParser().parseFromString("", "text/html");
+        const root = doc.documentElement;
+        const head = document.createElement("head");
+        const titleEl = document.createElement("title");
+        if (title != null) titleEl.textContent = String(title);
+        head.appendChild(titleEl);
+        const body = document.createElement("body");
+        root.appendChild(head);
+        root.appendChild(body);
+        return doc;
+      },
+      // Real spec: createDocument(namespaceURI, qualifiedName, doctype) →
+      // an XML document with a root element of the given name. We don't
+      // have a separate XML stack, so return a minimal detached document
+      // with an element of the requested local name as documentElement.
+      createDocument(_ns, qualifiedName, _doctype) {
+        const name = (qualifiedName && String(qualifiedName)) || "root";
+        const safe = name.replace(/[^a-zA-Z0-9-]/g, "");
+        const html = qualifiedName ? `<${safe}></${safe}>` : "";
+        const doc = new DOMParser().parseFromString(html, "application/xml");
+        if (_doctype) doc._docType = _doctype;
+        return doc;
+      },
+      // createDocumentType(qualifiedName, publicId, systemId): build a detached
+      // DocumentType node. Browsers validate leniently here (only a name with
+      // ASCII whitespace or ">" is rejected, matching the WPT cases); the node's
+      // owner document is the document whose implementation was used.
+      createDocumentType(qualifiedName, publicId, systemId) {
+        const name = String(qualifiedName);
+        if (name === "" || /[\t\n\f\r >]/.test(name)) {
+          throw new DOMException("The qualified name '" + name + "' contains an invalid character", "InvalidCharacterError");
+        }
+        const dt = new DocumentType(
+          _OPS.op_create_comment_node(""),
+          name,
+          publicId === undefined ? "" : String(publicId),
+          systemId === undefined ? "" : String(systemId)
+        );
+        dt._ownerDocument = ownerDoc;
+        return dt;
+      },
+      hasFeature() { return true; },
+    };
+    Object.defineProperty(this, '__diting_impl', { value: impl, configurable: true });
+    if (typeof globalThis.__diting_demote_own === 'function') globalThis.__diting_demote_own();
+    return impl;
+  }
+  get styleSheets() {
+    // Document-order sheet list: <style> elements plus <link rel=stylesheet>
+    // whose navigation-time fetch succeeded (Chrome only lists loaded
+    // sheets). Rule content is parsed engine-side by the same parser the
+    // cascade uses, so cssRules and getComputedStyle can never disagree
+    // about what a sheet says. One truth with the per-element `sheet`
+    // property (_elementSheet), so both faces can't drift apart.
+    const out = [];
+    for (const el of this.querySelectorAll("style, link")) {
+      const sheet = _elementSheet(el);
+      if (sheet) out.push(sheet);
+    }
+    return _sheetList(out);
+  }
   // Spec collections. HTMLCollection (not NodeList): namedItem + Proxy named
   // access come free, and frameworks (react-router/Next.js form lookups) call
   // document.forms.namedItem — which used to crash hydration here.
@@ -1237,19 +3316,110 @@ class Document extends Node {
   get images() { return __diting_mkCollection(this.querySelectorAll('img')); }
   get links() { return __diting_mkCollection(this.querySelectorAll('a[href], area[href]')); }
   get scripts() { return __diting_mkCollection(this.querySelectorAll('script')); }
-  get cookie() { return __ditingDocGetCookie.call(this); }
-  set cookie(v) { return __ditingDocSetCookie.call(this, v); }
+  get cookie() {
+    __cookieGate(false);
+    return _OPS.op_get_cookies();
+  }
+  set cookie(v) {
+    __cookieGate(true);
+    if (!v) return;
+    _OPS.op_set_cookie(v);
+  }
   // Inserts into the document's input stream, which the host keeps alive across calls.
   // Parsing each call on its own would lose every construct that spans two of them — a
   // tag may be split anywhere, even mid tag-name (SAP UI5's cachebuster writes exactly
   // that way: one call for "<script", one per attribute, then ">").
   // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
-  write(...args) { return __ditingDocWrite.call(this, ...args); }
-  writeln(...args) { return __ditingDocWriteln.call(this, ...args); }
-  open() { return __ditingDocOpen.call(this); }
-  close() { return __ditingDocClose.call(this); }
+  write(...args) {
+    var html = args.join('');
+    if (!html) return;
+    var body = this.body;
+    if (!body) return;
+    // A write to a closed document erases it first — the write is an
+    // implicit open (spec: dynamic markup insertion). A parser-inserted
+    // script writes at its insertion point instead: its parse is still
+    // open, so this never fires for it.
+    if (!_OPS.op_current_script_get() && !this._writeStreamOpen) {
+      this.open();
+    }
+    // The host parses into the input stream and returns [[parent, node], …], parents first.
+    // The insertion stays here, because appendChild does more than append: it reports the
+    // mutation and runs a written script.
+    var placements = _domParse("document_write", "", html) || [];
+    // The insertion point is the position of the running script. What it writes belongs
+    // behind it, not at the end of the body. The point moves along with every node placed,
+    // even across calls, so a script's second call lands behind the first instead of
+    // directly behind the script again.
+    var scriptNid = _OPS.op_current_script_get() || 0;
+    var after = null;
+    if (scriptNid) {
+      var anchorNid = this._writeAnchorScript === scriptNid && this._writeAnchorNid
+        ? this._writeAnchorNid
+        : scriptNid;
+      var anchor = _wrap(anchorNid);
+      if (anchor && anchor.parentNode) after = anchor;
+    }
+    for (var i = 0; i < placements.length; i++) {
+      var parentNid = +placements[i][0];
+      var node = _wrap(+placements[i][1]);
+      if (!node) continue;
+      if (parentNid) {
+        var parent = _wrap(parentNid);
+        if (parent) parent.appendChild(node);
+        continue;
+      }
+      if (after) {
+        after.parentNode.insertBefore(node, after.nextSibling);
+        after = node;
+      } else {
+        body.appendChild(node);
+      }
+    }
+    if (scriptNid && after) {
+      __def(this, '_writeAnchorScript', scriptNid);
+      __def(this, '_writeAnchorNid', after._nid);
+    }
+    // No trailing document-wide iframe scan: every placement above already
+    // went through append/insert scanning, whose scan.f covers the inserted
+    // subtree and starts src/srcdoc navigation in tree order. The historical
+    // querySelectorAll here re-walked the whole document once per write call.
+  }
+  writeln(...args) {
+    this.write(args.join('') + '\n');
+  }
+  open() {
+    var body = this.body;
+    if (body) body.innerHTML = '';
+    // A new parse begins. Whatever the input stream still held is gone.
+    _dom("document_write_reset");
+    __def(this, '_writeAnchorScript', 0);
+    __def(this, '_writeAnchorNid', 0);
+    __def(this, '_writeStreamOpen', true);
+    return this;
+  }
+  close() {
+    __def(this, '_writeStreamOpen', false);
+  }
   hasFocus() { return true; }
-  execCommand(cmd, _showUI, value) { return __ditingDocExecCommand.call(this, cmd, _showUI, value); }
+  execCommand(cmd, _showUI, value) {
+    cmd = String(cmd || '').toLowerCase();
+    if (cmd !== 'inserttext' || value == null) return false;
+    const el = this.activeElement;
+    if (!el || !_ns_isTextEntry(el) || el.disabled || el.readOnly) return false;
+    const text = String(value);
+    // Chrome's beforeinput is cancelable; a page veto aborts the insert but the
+    // command still ran (answers true) — both events are trusted (#60).
+    const bi = globalThis.__diting_markTrusted(new InputEvent('beforeinput', { inputType: 'insertText', data: text, bubbles: true, cancelable: true }));
+    if (!el.dispatchEvent(bi)) return true;
+    const cur = String(el.value ?? '');
+    const s = _ns_selectionStart.get(el) ?? cur.length;
+    const e = _ns_selectionEnd.get(el) ?? cur.length;
+    el.value = cur.slice(0, s) + text + cur.slice(e);
+    const caret = s + text.length;
+    el.setSelectionRange(caret, caret);
+    el.dispatchEvent(globalThis.__diting_markTrusted(new InputEvent('input', { inputType: 'insertText', data: text, bubbles: true })));
+    return true;
+  }
 }
 
 // document.location lives on the main document instance (see the `document` getter); keep the descriptor, drop the prototype member.
@@ -1353,15 +3523,38 @@ globalThis.HTMLDocument = HTMLDocument;
 globalThis.self = globalThis;
 
 if (!Element.prototype.replaceWith) {
-  Element.prototype.replaceWith = function(...nodes) { return __ditingElReplaceWith.call(this, ...nodes); };
+  Element.prototype.replaceWith = function(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    for (const n of nodes) {
+      // WebIDL (Node or string): non-Node values stringify — jQuery 1.12's
+      // domManip feeds raw fragments through here and replaceWith(undefined)
+      // must land the text "undefined", not silently drop the node.
+      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), this);
+    }
+    parent.removeChild(this);
+  };
   _markNative(Element.prototype.replaceWith);
 }
 if (!Element.prototype.before) {
-  Element.prototype.before = function(...nodes) { return __ditingElBefore.call(this, ...nodes); };
+  Element.prototype.before = function(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    for (const n of nodes) {
+      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), this);
+    }
+  };
   _markNative(Element.prototype.before);
 }
 if (!Element.prototype.after) {
-  Element.prototype.after = function(...nodes) { return __ditingElAfter.call(this, ...nodes); };
+  Element.prototype.after = function(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const ref = this.nextSibling;
+    for (const n of nodes) {
+      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), ref);
+    }
+  };
   _markNative(Element.prototype.after);
 }
 
@@ -1570,7 +3763,38 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
 // are registered by event_hooks.js.
 Object.setPrototypeOf(Node.prototype, globalThis.EventTarget.prototype);
 
-Element.prototype.attachShadow = function attachShadow(opts) { return __ditingElAttachShadow.call(this, opts); };
+Element.prototype.attachShadow = function attachShadow(opts) {
+  var _mode = opts == null ? undefined : opts.mode;
+  if (_mode !== 'open' && _mode !== 'closed') {
+    throw new TypeError('Failed to execute attachShadow on Element: the mode value is not a valid ShadowRootMode.');
+  }
+  var _ln = (this.localName || '').toLowerCase();
+  if (!globalThis.__diting_shadowHostNames.has(_ln) && _ln.indexOf('-') === -1) {
+    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
+  }
+  if (this._shadowRoot) {
+    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
+  }
+  // Native root: the op registers a real arena node (its own child list,
+  // out of the host's light-tree links). The wrapper is cached under the
+  // root nid BEFORE anything else can wrap it — _wrap dispatches on
+  // node_type and a shadow root reads as 9/Document to it, so without this
+  // entry every later access would mint a Document wrapper instead of
+  // returning this ShadowRoot.
+  const rootNid = _OPS.op_shadow_attach(this._nid, _mode);
+  // -2 = the tree already has a root for this host (the wrapper-level
+  // `_shadowRoot` check above misses a host whose wrapper was rebuilt).
+  if (rootNid === -2) {
+    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
+  }
+  if (rootNid < 0) {
+    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
+  }
+  const shadow = new ShadowRoot(rootNid, this, opts);
+  _cache.set(rootNid, shadow);
+  __def(this, '_shadowRoot', shadow);
+  return shadow;
+};
 
 _markNative(Element.prototype.attachShadow);
 
@@ -1618,7 +3842,14 @@ if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
 // it; the missing method throws. Spec semantics: no force arg toggles, force
 // true adds, force false removes; returns the new presence.
 if (typeof Element !== 'undefined' && !Element.prototype.toggleAttribute) {
-  Element.prototype.toggleAttribute = function(name, force) { return __ditingElToggleAttribute.apply(this, arguments); };
+  Element.prototype.toggleAttribute = function(name, force) {
+    const n = String(name);
+    const present = this.hasAttribute(n);
+    const want = arguments.length < 2 ? !present : !!force;
+    if (want && !present) { this.setAttribute(n, ''); return true; }
+    if (!want && present) { this.removeAttribute(n); return false; }
+    return want;
+  };
   _markNative(Element.prototype.toggleAttribute);
 }
 
@@ -1825,31 +4056,69 @@ if (!Document.prototype.createAttributeNS) {
 
 // Element.prototype.getAttributeNode: return an Attr node or null
 if (!Element.prototype.getAttributeNode) {
-  Element.prototype.getAttributeNode = function(name) { return __ditingElGetAttributeNode.call(this, name); };
+  Element.prototype.getAttributeNode = function(name) {
+    const val = this.getAttribute(name);
+    if (val === null) return null;
+    const attr = __diting_mkAttr(name, val, null, null);
+    __diting_liftSlot(attr).ownerElement = this;
+    return attr;
+  };
   _markNative(Element.prototype.getAttributeNode);
 }
 
 // Element.prototype.getAttributeNodeNS: return a namespaced Attr node or null
 if (!Element.prototype.getAttributeNodeNS) {
-  Element.prototype.getAttributeNodeNS = function(namespaceURI, localName) { return __ditingElGetAttributeNodeNS.call(this, namespaceURI, localName); };
+  Element.prototype.getAttributeNodeNS = function(namespaceURI, localName) {
+    const val = this.getAttributeNS(namespaceURI, localName);
+    if (val === null) return null;
+    const name = String(localName || '');
+    const attr = __diting_mkAttr(name, val, namespaceURI ? String(namespaceURI) : null, null);
+    __diting_liftSlot(attr).ownerElement = this;
+    return attr;
+  };
   _markNative(Element.prototype.getAttributeNodeNS);
 }
 
 // Element.prototype.setAttributeNode: set an Attr and return the previous one
 if (!Element.prototype.setAttributeNode) {
-  Element.prototype.setAttributeNode = function(attr) { return __ditingElSetAttributeNode.call(this, attr); };
+  Element.prototype.setAttributeNode = function(attr) {
+    if (!attr || typeof attr.name !== 'string') return null;
+    const prevVal = this.getAttribute(attr.name);
+    const prevAttr = prevVal !== null ? __diting_mkAttr(attr.name, prevVal, null, null) : null;
+    if (prevAttr) __diting_liftSlot(prevAttr).ownerElement = this;
+    this.setAttribute(attr.name, attr.value);
+    __diting_liftSlot(attr).ownerElement = this;
+    return prevAttr;
+  };
   _markNative(Element.prototype.setAttributeNode);
 }
 
 // Element.prototype.setAttributeNodeNS: set a namespaced Attr and return the previous one
 if (!Element.prototype.setAttributeNodeNS) {
-  Element.prototype.setAttributeNodeNS = function(attr) { return __ditingElSetAttributeNodeNS.call(this, attr); };
+  Element.prototype.setAttributeNodeNS = function(attr) {
+    if (!attr || typeof attr.name !== 'string') return null;
+    const prevVal = this.getAttribute(attr.name);
+    const prevAttr = prevVal !== null 
+      ? __diting_mkAttr(attr.name, prevVal, attr.namespaceURI || null, attr.prefix || null) 
+      : null;
+    if (prevAttr) __diting_liftSlot(prevAttr).ownerElement = this;
+    this.setAttributeNS(attr.namespaceURI || null, attr.name, attr.value);
+    __diting_liftSlot(attr).ownerElement = this;
+    return prevAttr;
+  };
   _markNative(Element.prototype.setAttributeNodeNS);
 }
 
 // Element.prototype.removeAttributeNode: remove and return an Attr
 if (!Element.prototype.removeAttributeNode) {
-  Element.prototype.removeAttributeNode = function(attr) { return __ditingElRemoveAttributeNode.call(this, attr); };
+  Element.prototype.removeAttributeNode = function(attr) {
+    if (!attr || typeof attr.name !== 'string') return attr;
+    const val = this.getAttribute(attr.name);
+    if (val !== null) {
+      this.removeAttribute(attr.name);
+    }
+    return attr;
+  };
   _markNative(Element.prototype.removeAttributeNode);
 }
 
@@ -1931,7 +4200,6 @@ Object.defineProperty(Element.prototype, "viewBox", {
   d('ProcessingInstruction', ProcessingInstruction);
   d('Text', Text);
   d('_isValidPITarget', _isValidPITarget);
-  d('_isXMLDocument', _isXMLDocument);
 }
 // @@EXPORTS-END
 // @@DRAIN-ANCHOR god-file split drain: bootstrap queued its two Element/

@@ -160,28 +160,6 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // FinalizationRegistry-driven slot reclamation — live since the
     // probe correction in 刀17c: v8 GCs fine under real heap pressure). Publishes only; consumers are all call-time.
     ("wrap_lifetime.js", include_str!("js/wrap_lifetime.js")),
-    // Phase 7 Element E1: activation/popover/dialog implementation helpers.
-    // Pure strict function bodies; domcore keeps the ordered Element member shells.
-    ("domelactivation.js", include_str!("js/domelactivation.js")),
-    // Phase 7 Element E2: href/src/iframe navigation implementation helpers.
-    // Pure strict function bodies; domcore keeps the ordered Element member shells.
-    ("domelnav.js", include_str!("js/domelnav.js")),
-    // Phase 7 Element E3: layout/scroll/geometry implementation helpers.
-    // Pure strict function bodies; domcore keeps the ordered Element member shells.
-    ("domelgeom.js", include_str!("js/domelgeom.js")),
-    // Phase 7 Element E4: input/form/select/table implementation helpers.
-    // Pure strict function bodies; domcore keeps the ordered Element member shells.
-    ("domelforms.js", include_str!("js/domelforms.js")),
-    // Phase 7 Element E6a: multi-node mutation helpers; domcore keeps ordered shells.
-    ("domelmutation.js", include_str!("js/domelmutation.js")),
-    // Phase 7 Element E5: serialization/attribute/query/insertion helpers.
-    ("domelcoreimpl.js", include_str!("js/domelcoreimpl.js")),
-    // Phase 7 Element E6b1: non-strict post-class ChildNode/attachShadow helpers.
-    ("domelchildshadow.js", include_str!("js/domelchildshadow.js")),
-    // Phase 7 Element E6b2: non-strict toggleAttribute/attribute-node helpers.
-    ("domelattrnodes.js", include_str!("js/domelattrnodes.js")),
-    // Phase 8 P8a: Document implementation helpers; domcore keeps ordered shells.
-    ("domdocimpl.js", include_str!("js/domdocimpl.js")),
     // Phase 7 batch 8: hit-test helper machinery — pure function cluster; the
     // Document/ShadowRoot prototype methods stay in domcore with their owners.
     ("domhit.js", include_str!("js/domhit.js")),
