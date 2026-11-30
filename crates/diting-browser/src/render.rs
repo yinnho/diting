@@ -35,17 +35,20 @@ pub fn is_antispider_url(url: &str) -> bool {
 fn is_content_sufficient(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
 
-    // <noscript> with a JS-required hint → likely needs rendering.
-    if lower.contains("<noscript") && lower.contains("enable javascript") {
-        return false;
-    }
-
     // Measure text after dropping script/style/noscript/head bodies, the same
     // drop the markdown conversion applies. Measuring the raw HTML let a
     // JS-only SPA shell (17KB inline bundle, zero text nodes) pass the bar on
     // its script text, and Tier 1 then served the empty conversion result
     // (gongkaoleida class) instead of deferring to Tier 2.
     let text_only: String = strip_html_tags(&strip_non_content(html));
+
+    // <noscript> with a JS-required hint → defer ONLY when the static page
+    // itself is short (SPA shell). Full SSR articles frequently embed a
+    // Disqus/widget `<noscript>Please enable JavaScript...</noscript>` footer
+    // alongside thousands of characters of real prose and must NOT be rejected.
+    if lower.contains("<noscript") && lower.contains("enable javascript") && text_only.len() < 400 {
+        return false;
+    }
 
     // SPA framework shells: a mount point with near-empty body text. We only
     // flag it when the visible text is very short, which is the SPA signature.
@@ -93,10 +96,15 @@ pub fn strip_non_content(html: &str) -> String {
     const DROP: &[&[u8]] = &[b"<style", b"<script", b"<noscript", b"<head"];
     while i < bytes.len() {
         if b[i] == b'<' {
-            // Find the tag name end to match DROP prefixes.
-            let matched = DROP
-                .iter()
-                .any(|tag| lower.as_bytes()[i..].starts_with(tag));
+            // Require a tag-name delimiter after the tag so `<head` never
+            // swallows `<header>` or `<heading>`.
+            let matched = DROP.iter().any(|tag| {
+                lower.as_bytes()[i..].starts_with(tag)
+                    && matches!(
+                        lower.as_bytes().get(i + tag.len()),
+                        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                    )
+            });
             if matched {
                 // Skip to the matching close tag.
                 let close = find_close_tag(&lower, i);
@@ -806,6 +814,25 @@ mod tests {
             <p>This is a real page with more than enough visible text content to clearly pass the threshold for sufficiency checking.</p></body></html>"#
         );
         assert!(is_content_sufficient(&html));
+    }
+
+    #[test]
+    fn content_sufficient_keeps_ssr_article_with_disqus_noscript_and_header() {
+        let prose =
+            "This is a real server-rendered news article paragraph with substantial body text. "
+                .repeat(10);
+        let html = format!(
+            "<html><head><title>News</title></head><body><header><h1>Site</h1></header>\
+             <article><p>{prose}</p></article>\
+             <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript></body></html>"
+        );
+        assert!(is_content_sufficient(&html));
+        let stripped = strip_non_content(&html);
+        assert!(
+            stripped.contains("<header>"),
+            "strip_non_content must not swallow <header>"
+        );
+        assert!(!stripped.contains("<head>"));
     }
 
     // ---- http_fetch deferral over a loopback fixture ----

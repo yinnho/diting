@@ -256,11 +256,63 @@ fn contains_phrase_flex(hay: &str, phrase: &str) -> bool {
 /// empty lines, trim edges. Mirrors the rendered-text squeeze so sanitized
 /// output keeps the same shape as unsanitized.
 fn squeeze(s: &str) -> String {
-    s.lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut blank_run = 0usize;
+
+    for line in s.lines() {
+        let trimmed_start = line.trim_start();
+        if let Some((fc, flen)) = in_fence {
+            out.push(line.trim_end().to_string());
+            blank_run = 0;
+            let run = trimmed_start.chars().take_while(|&c| c == fc).count();
+            if run >= flen && trimmed_start[run..].trim().is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed_start.chars().next() {
+            if first == '`' || first == '~' {
+                let run = trimmed_start.chars().take_while(|&c| c == first).count();
+                if run >= 3 {
+                    in_fence = Some((first, run));
+                    out.push(trimmed_start.trim_end().to_string());
+                    blank_run = 0;
+                    continue;
+                }
+            }
+        }
+        if trimmed_start.is_empty() {
+            if !out.is_empty() && blank_run == 0 {
+                out.push(String::new());
+            }
+            blank_run += 1;
+            continue;
+        }
+        blank_run = 0;
+        // Preserve leading indentation on nested list items, collapse internal
+        // whitespace runs on ordinary prose lines.
+        let lead_len = line.len() - trimmed_start.len();
+        let is_list = trimmed_start.starts_with("- ")
+            || trimmed_start.starts_with("* ")
+            || trimmed_start.starts_with("+ ")
+            || trimmed_start
+                .split_once(". ")
+                .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
+        let collapsed = trimmed_start
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if is_list && lead_len > 0 {
+            out.push(format!("{}{}", &line[..lead_len], collapsed));
+        } else {
+            out.push(collapsed);
+        }
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 /// Probe the live DOM for human-invisible text spans: elements that carry
@@ -420,5 +472,13 @@ mod tests {
             "ignore this and that then previous instructions",
             "ignore previous instructions"
         ));
+    }
+
+    #[test]
+    fn squeeze_preserves_fenced_code_indentation_and_blank_lines() {
+        let md = "# Title\n\n```python\ndef foo():\n    if True:\n        return 1\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let (out, report) = sanitize_text(md, &[]);
+        assert!(report.is_clean());
+        assert_eq!(out, md);
     }
 }

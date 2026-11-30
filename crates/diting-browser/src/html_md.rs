@@ -158,16 +158,33 @@ impl Converter {
                 }
             }
             "pre" => {
+                if is_gutter_or_chrome(el) {
+                    return;
+                }
                 let (lang, content) = pre_content(node);
+                let body = content.trim_matches('\n');
+                if body.trim().is_empty() {
+                    return;
+                }
+                let fence = "`".repeat(max_backtick_run(body).max(2) + 1);
                 self.blank_line();
-                self.out.push_str("```");
+                self.out.push_str(&fence);
                 self.out.push_str(&lang);
                 self.out.push('\n');
-                self.out.push_str(content.trim_matches('\n'));
+                self.out.push_str(body);
                 self.out.push('\n');
-                self.out.push_str("```\n\n");
+                self.out.push_str(&fence);
+                self.out.push_str("\n\n");
             }
             "blockquote" => {
+                // Legacy HTML docs (e.g. linuxdoc HOWTOs) indent `<pre>` via
+                // `<blockquote><pre>...</pre></blockquote>`. Prefixing `> `
+                // inside the fenced code block corrupts the code content;
+                // unwrap pure-`<pre>` blockquotes directly.
+                if is_pre_only_wrapper(node) {
+                    self.children(node);
+                    return;
+                }
                 self.blank_line();
                 let start = self.out.len();
                 self.children(node);
@@ -197,6 +214,14 @@ impl Converter {
                 self.out.push('\n');
             }
             "table" => {
+                // Layout tables (nested tables, `<pre>` code-highlight tables
+                // with line-number gutters, or single-column headerless
+                // wrappers) break if forced into GFM pipe syntax: unwrap them
+                // as block content while skipping line-number gutter cells.
+                if should_unwrap_table(node) {
+                    self.unwrap_table(node, 0);
+                    return;
+                }
                 let rendered = table(node);
                 if !rendered.is_empty() {
                     self.blank_line();
@@ -286,6 +311,34 @@ impl Converter {
             self.out.push_str("\n\n");
         }
     }
+
+    fn unwrap_table(&mut self, node: NodeRef<'_, Node>, depth: usize) {
+        if depth > 12 {
+            return;
+        }
+        for child in node.children() {
+            let Some(el) = child.value().as_element() else {
+                continue;
+            };
+            match &*el.name.local {
+                "thead" | "tbody" | "tfoot" | "tr" => self.unwrap_table(child, depth + 1),
+                "td" | "th" => {
+                    if is_gutter_or_chrome(el) {
+                        continue;
+                    }
+                    self.blank_line();
+                    self.children(child);
+                    self.out.push('\n');
+                }
+                "caption" => {
+                    self.blank_line();
+                    self.children(child);
+                    self.out.push('\n');
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn is_tag(node: NodeRef<'_, Node>, tag: &str) -> bool {
@@ -318,9 +371,70 @@ fn collapse(s: &str) -> String {
     out
 }
 
+/// True for syntax-highlighter line-number gutters or copy-button UI chrome
+/// that should not pollute fenced code blocks.
+fn is_gutter_or_chrome(el: &crate::htmlq::Element) -> bool {
+    if el.attr("aria-hidden") == Some("true") {
+        // Only treat aria-hidden as gutter when paired with code/line-number cues.
+        if let Some(cls) = el.attr("class") {
+            let lower = cls.to_ascii_lowercase();
+            if lower.contains("line") || lower.contains("gutter") || lower.contains("num") {
+                return true;
+            }
+        }
+    }
+    let Some(cls) = el.attr("class") else {
+        return false;
+    };
+    cls.split_whitespace().any(|tok| {
+        let t = tok.to_ascii_lowercase();
+        matches!(
+            t.as_str(),
+            "linenos"
+                | "lineno"
+                | "line-numbers"
+                | "line-numbers-rows"
+                | "gutter"
+                | "hljs-ln-numbers"
+                | "blob-num"
+                | "code-copy"
+                | "copy-code"
+                | "copy-button"
+        )
+    })
+}
+
+/// True when `node` wraps only `<pre>` element(s) (plus whitespace text).
+fn is_pre_only_wrapper(node: NodeRef<'_, Node>) -> bool {
+    let mut saw_pre = false;
+    for child in node.children() {
+        match child.value() {
+            Node::Text(t) if t.trim().is_empty() => {}
+            Node::Element(el) if &*el.name.local == "pre" => saw_pre = true,
+            _ => return false,
+        }
+    }
+    saw_pre
+}
+
+/// Longest consecutive backtick run in `s` (for dynamic fence sizing).
+fn max_backtick_run(s: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
 /// Extract `(language, raw-text)` from a `pre` element: the language comes
-/// from the pre's own or its `code` child's `language-*`/`lang-*` class, the
-/// text from text descendants with original whitespace.
+/// from the pre's own or its `code` child's `language-*`/`lang-*`/`lang` attr,
+/// the text from text descendants with original whitespace.
 fn pre_content(node: NodeRef<'_, Node>) -> (String, String) {
     let mut lang = String::new();
     let mut content = String::new();
@@ -328,14 +442,30 @@ fn pre_content(node: NodeRef<'_, Node>) -> (String, String) {
         if let Some(class) = el.attr("class") {
             lang = class_lang(class);
         }
+        if lang.is_empty() {
+            if let Some(l) = el.attr("lang") {
+                lang = l.trim().to_string();
+            }
+        }
     }
     for child in node.children() {
         match child.value() {
             Node::Text(t) => content.push_str(t),
             Node::Element(el) => {
+                if SKIP.contains(&&*el.name.local)
+                    || &*el.name.local == "button"
+                    || is_gutter_or_chrome(el)
+                {
+                    continue;
+                }
                 if lang.is_empty() {
                     if let Some(class) = el.attr("class") {
                         lang = class_lang(class);
+                    }
+                    if lang.is_empty() {
+                        if let Some(l) = el.attr("lang") {
+                            lang = l.trim().to_string();
+                        }
                     }
                 }
                 collect_text(child, &mut content);
@@ -349,10 +479,24 @@ fn pre_content(node: NodeRef<'_, Node>) -> (String, String) {
 fn collect_text(node: NodeRef<'_, Node>, out: &mut String) {
     match node.value() {
         Node::Text(t) => out.push_str(t),
-        Node::Element(el) if matches!(el.name.local.as_ref(), "br") => out.push('\n'),
-        Node::Element(_) => {
+        Node::Element(el) => {
+            let tag = el.name.local.as_ref();
+            if SKIP.contains(&tag) || tag == "button" || is_gutter_or_chrome(el) {
+                return;
+            }
+            if tag == "br" {
+                out.push('\n');
+                return;
+            }
+            let is_line_block = matches!(tag, "div" | "p" | "li" | "tr");
+            if is_line_block && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
             for child in node.children() {
                 collect_text(child, out);
+            }
+            if is_line_block && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
             }
         }
         _ => {}
@@ -365,21 +509,100 @@ fn class_lang(classes: &str) -> String {
         .find_map(|c| {
             c.strip_prefix("language-")
                 .or_else(|| c.strip_prefix("lang-"))
+                .or_else(|| c.strip_prefix("brush:"))
         })
         .unwrap_or_default()
+        .trim_end_matches(';')
         .to_string()
+}
+
+/// Decide whether a `<table>` is a layout/code wrapper rather than a data table:
+/// - Contains a `<pre>` block (Pygments/SyntaxHighlighter code tables)
+/// - Contains a nested `<table>` inside a cell (legacy HTML4 page layouts)
+/// - Has at most 1 column across every row and no `<th>` headers
+fn should_unwrap_table(node: NodeRef<'_, Node>) -> bool {
+    let mut has_th = false;
+    let mut max_cols = 0usize;
+    let mut row_count = 0usize;
+    let mut stack = vec![(node, 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 12 {
+            continue;
+        }
+        for child in cur.children() {
+            let Some(el) = child.value().as_element() else {
+                continue;
+            };
+            match &*el.name.local {
+                "thead" | "tbody" | "tfoot" => stack.push((child, depth + 1)),
+                "tr" => {
+                    let mut cols = 0usize;
+                    for cell in child.children() {
+                        let Some(cel) = cell.value().as_element() else {
+                            continue;
+                        };
+                        let ctag = &*cel.name.local;
+                        if ctag == "th" {
+                            has_th = true;
+                        }
+                        if ctag == "td" || ctag == "th" {
+                            if subtree_has_tag(cell, "pre", 0) || subtree_has_tag(cell, "table", 0)
+                            {
+                                return true;
+                            }
+                            cols += cell_colspan(cel);
+                        }
+                    }
+                    if cols > 0 {
+                        row_count += 1;
+                        max_cols = max_cols.max(cols);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    row_count > 0 && max_cols <= 1 && !has_th
+}
+
+fn subtree_has_tag(node: NodeRef<'_, Node>, target: &str, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    for child in node.children() {
+        if let Some(el) = child.value().as_element() {
+            let tag = &*el.name.local;
+            if tag == target {
+                return true;
+            }
+            if !SKIP.contains(&tag) && subtree_has_tag(child, target, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cell_colspan(el: &crate::htmlq::Element) -> usize {
+    el.attr("colspan")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(16)
 }
 
 /// Render a `table` as a GFM pipe table. A table without rows yields "".
 fn table(node: NodeRef<'_, Node>) -> String {
     let rows = table_rows(node, 0);
-    if rows.is_empty() {
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || max_cols == 0 {
         return String::new();
     }
     let mut out = String::new();
     for (i, row) in rows.iter().enumerate() {
         out.push('|');
-        for cell in row {
+        for col in 0..max_cols {
+            let cell = row.get(col).map(String::as_str).unwrap_or("");
             out.push(' ');
             out.push_str(cell);
             out.push_str(" |");
@@ -387,7 +610,7 @@ fn table(node: NodeRef<'_, Node>) -> String {
         out.push('\n');
         if i == 0 {
             out.push('|');
-            for _ in row {
+            for _ in 0..max_cols {
                 out.push_str(" --- |");
             }
             out.push('\n');
@@ -407,11 +630,18 @@ fn table_rows(node: NodeRef<'_, Node>, depth: usize) -> Vec<Vec<String>> {
         }
         match tag_name(child) {
             Some("tr") => {
-                let cells: Vec<String> = child
-                    .children()
-                    .filter(|c| is_tag(*c, "td") || is_tag(*c, "th"))
-                    .map(cell_text)
-                    .collect();
+                let mut cells = Vec::new();
+                for c in child.children() {
+                    if let Some(el) = c.value().as_element() {
+                        if matches!(&*el.name.local, "td" | "th") {
+                            let span = cell_colspan(el);
+                            cells.push(cell_text(c));
+                            for _ in 1..span {
+                                cells.push(String::new());
+                            }
+                        }
+                    }
+                }
                 if !cells.is_empty() {
                     rows.push(cells);
                 }
@@ -427,14 +657,19 @@ fn tag_name(node: NodeRef<'_, Node>) -> Option<&str> {
     node.value().as_element().map(|e| &*e.name.local)
 }
 
-/// A cell is its inline content flattened to one line (`|` escaped so it
-/// can't break the table geometry).
+/// A cell is its inline content flattened to a single line (newlines collapsed
+/// to spaces so a `<br>`/`<p>` inside `<td>`/`<th>` never shatters the GFM
+/// pipe row; `|` escaped so it can't shift columns).
 fn cell_text(node: NodeRef<'_, Node>) -> String {
     let mut conv = Converter::default();
     for child in node.children() {
         conv.node(child);
     }
-    conv.out.trim().replace('|', "\\|")
+    conv.out
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
 }
 
 fn clean(data: &str) -> String {
@@ -561,5 +796,34 @@ let x = 1;
 ```
 ";
         assert_eq!(md, want);
+    }
+
+    #[test]
+    fn multiline_table_cells_and_colspan_stay_valid_gfm() {
+        let md = parse_html(
+            "<table><tr><th>Name<br>(unit)</th><th colspan=\"2\">Values</th></tr>\
+             <tr><td><p>Row 1</p><p>sub</p></td><td>10</td><td>20</td></tr></table>",
+        );
+        assert_eq!(
+            md,
+            "| Name (unit) | Values |  |\n| --- | --- | --- |\n| Row 1 sub | 10 | 20 |\n"
+        );
+    }
+
+    #[test]
+    fn code_table_with_linenos_unwraps_cleanly() {
+        let md = parse_html(
+            "<table class=\"highlighttable\"><tr>\
+             <td class=\"linenos\"><pre>1\n2</pre></td>\
+             <td class=\"code\"><pre><code class=\"language-py\">def f():\n    return 1\n</code></pre></td>\
+             </tr></table>",
+        );
+        assert_eq!(md, "```py\ndef f():\n    return 1\n```\n");
+    }
+
+    #[test]
+    fn blockquote_wrapping_pre_and_backtick_fences_preserved() {
+        let md = parse_html("<blockquote><pre>```js\nconst x = 1;\n```</pre></blockquote>");
+        assert_eq!(md, "````\n```js\nconst x = 1;\n```\n````\n");
     }
 }
