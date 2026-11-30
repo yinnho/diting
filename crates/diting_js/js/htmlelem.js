@@ -477,7 +477,7 @@ globalThis.SVGElement = class SVGElement extends globalThis.Element {
 
 // Real Chrome never consults the global for its internal wrappers, and
 // neither do we: internal wrapping binds the split-time classes. The three
-// hoisted vars became this hidden map; domcore's _elementClassFor/_wrap read
+// hoisted vars became this hidden map; domwrap.js's _elementClassFor/_wrap read
 // it through && guards, so pre-install calls (domcore loads first) fall to
 // `Element` exactly like the old hoisted-undefined guards did.
 Object.defineProperty(globalThis, '__diting_domNative', { value: {

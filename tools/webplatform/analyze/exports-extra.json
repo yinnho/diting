@@ -17,7 +17,7 @@
   "mirror_select.js": [
     "_mirrorSelectLabel"
   ],
-  "domcore.js": [
+  "domwrap.js": [
     "_elementClassFor"
   ],
   "crypto_subtle.js": [

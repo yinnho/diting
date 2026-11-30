@@ -1,6 +1,6 @@
 (function () { // @@SCOPE
 // Phase 5 刀17: wrapper lifetime machinery. The wrap cache lives in
-// domcore.js (hot-path closure access) and is published once as
+// domwrap.js (hot-path closure access) and is published once as
 // globalThis._cacheRef; everything here reads it at call time. Connected
 // nodes hold strong cache entries (identity stable like Chrome's wrapper
 // tracing); removal scans demote to WeakRef; the FinalizationRegistry

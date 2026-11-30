@@ -3499,49 +3499,14 @@ class DocumentType extends Node {
   get ownerDocument() { return this._ownerDocument || globalThis.document; }
 }
 
-const _cache = new Map();
-// Published once for wrap_lifetime.js (the GC machinery reads it at call
-// time); the hot paths here keep closure access.
-try { Object.defineProperty(globalThis, '_cacheRef', { value: _cache, writable: false, enumerable: false, configurable: true }); } catch (e) {}
-// (#27) per-tag interface routing: a div wraps as HTMLDivElement (its OWN
-// prototype, not Element's), an unknown tag as HTMLElement — so
-// constructor.name and instanceof read like Chrome, and a patch on
-// HTMLDivElement.prototype reaches divs but never spans. The registry is
-// filled by _htmlInterface below; until bootstrap reaches that block the
-// callers fall back to Element exactly like before.
-const _tagInterfaces = new Map();
-Object.defineProperty(globalThis, '__diting_htmlTagMap', { value: _tagInterfaces, writable: true, enumerable: false, configurable: true });
-// (#28) SVG local names → interface, keyed by the EXACT local name (Rust
-// keeps XML-namespace tags in source case), so SVG <a> and HTML <A> never
-// collide — the HTML table above is only consulted for uppercase tags.
-const _svgTagInterfaces = new Map();
-Object.defineProperty(globalThis, '__diting_svgTagMap', { value: _svgTagInterfaces, writable: true, enumerable: false, configurable: true });
-function _elementClassFor(nid) {
-  const tag = _OPS.op_tag_name(nid);
-  if (tag === "FORM" && globalThis.__diting_domNative && globalThis.__diting_domNative.HTMLFormElement) return globalThis.__diting_domNative.HTMLFormElement;
-  // Lowercase tag_name means a non-HTML namespace.
-  if (typeof tag === "string" && tag && tag[0] === tag[0].toLowerCase()) {
-    const ns = _domParse("namespace_uri", nid);
-    if (ns === "http://www.w3.org/2000/svg") {
-      return _svgTagInterfaces.get(tag) || (globalThis.__diting_domNative && globalThis.__diting_domNative.SVGElement) || Element;
-    }
-    if (ns === "http://www.w3.org/1998/Math/MathML" && globalThis.__diting_mathElementClass) return globalThis.__diting_mathElementClass();
-    return (globalThis.__diting_domNative && globalThis.__diting_domNative.HTMLElement) || Element;
-  }
-  const C = typeof tag === "string" ? _tagInterfaces.get(tag.toLowerCase()) : null;
-  if (C) return C;
-  // #184: the bootstrap-time class, never the page-mutable global — a
-  // polyfill's HTMLElement shim would otherwise swallow the nid.
-  return (globalThis.__diting_domNative && globalThis.__diting_domNative.HTMLElement) || Element;
-}
 // (#167) HTMLDocument is the document's concrete interface: Chrome's chain
 // is document → HTMLDocument.prototype → Document.prototype, with
 // `document instanceof HTMLDocument` true and constructor.name
 // "HTMLDocument". Site SDKs touch the global BY NAME — Alibaba's AWSC
 // nc-slider init dies on `ReferenceError: HTMLDocument is not defined`
 // (the punish-page slider track then stays at width 0, what 批163's
-// "SDK 未初始化" verdict actually saw). Declared before _wrap so the
-// nodeType-9 branch below can instantiate it with no TDZ window; the
+// "SDK 未初始化" verdict actually saw). domwrap.js loads after this file
+// and its nodeType-9 branch reads the published global at call time; the
 // node-less documents (DOMParser / `new Document()`, which make XML-ish
 // docs) never route through _wrap and stay plain Document.
 class HTMLDocument extends Document {
@@ -3555,67 +3520,7 @@ class HTMLDocument extends Document {
   }
 }
 globalThis.HTMLDocument = HTMLDocument;
-function _wrap(nid) {
-  if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
-  { const hit = _cacheLive(nid); if (hit) return hit; }
-  const t = _OPS.op_node_type(nid);
-  let n;
-  if (t === 1) { const C = _elementClassFor(nid); n = new C(nid); if (globalThis.__diting_domNative && C === globalThis.__diting_domNative.HTMLFormElement) n = new Proxy(n, _formNamedProxy); }
-  else if (t === 3) n = new Text(nid);
-  else if (t === 8) n = new Comment(nid);
-  else if (t === 9) n = new HTMLDocument(nid);
-  else n = t === 7 ? new ProcessingInstruction(nid, _OPS.op_node_name(nid) || "") : new Node(nid);
-  return _wrapBirth(nid, n);
-}
-function _wrapEl(nid) {
-  if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
-  { const hit = _cacheLive(nid); if (hit) return hit; }
-  const C = _elementClassFor(nid);
-  const el = new C(nid);
-  // The cache holds the form's Proxy (not the raw wrapper) so identity is
-  // stable across every lookup path.
-  const n = (globalThis.__diting_domNative && C === globalThis.__diting_domNative.HTMLFormElement) ? new Proxy(el, _formNamedProxy) : el;
-  return _wrapBirth(nid, n);
-}
-
-globalThis._wrap = _wrap;
 globalThis.self = globalThis;
-
-// `document` is a lazy accessor: at snapshot/bootstrap time there is no DOM
-// yet (ObscuraState.dom is None until Page::init_js calls set_dom after the
-// runtime constructor ran __diting_init), so the document node id cannot be
-// resolved eagerly. Resolving on first access also guarantees identity: the
-// global document IS `_wrap(documentNid)` — the same cached instance that
-// parentNode bubbling reaches. A separate `new Document(...)` here meant
-// React's delegated listeners (attached to the global `document`) lived on a
-// different object than the bubble target, so submit/click handlers never ran.
-let _documentInstance = null;
-Object.defineProperty(globalThis, 'document', {
-  configurable: true,
-  enumerable: true,
-  get() {
-    if (_documentInstance) return _documentInstance;
-    try {
-      const nid = +_dom("document_node_id"); // NaN while no DOM is attached
-      if (isNaN(nid) || nid < 0) return null;
-      _documentInstance = _wrap(nid);
-      // Chrome: Document.location is [LegacyUnforgeable] - an OWN, non-configurable accessor of the document instance
-      // (not a prototype member). The class accessor stays as the fallback for other Document wrappers.
-      try {
-        const ld = globalThis.__diting_docLocDesc || Object.getOwnPropertyDescriptor(Document.prototype, 'location');
-        if (ld && !Object.prototype.hasOwnProperty.call(_documentInstance, 'location')) Object.defineProperty(_documentInstance, 'location', { get: ld.get, set: ld.set, enumerable: true, configurable: false });
-      } catch (e) {}
-      // First touch of `document` is also the moment the parser-built tree
-      // becomes reachable (#48): prime the named-getter layer from the Rust
-      // registry. Later changes all flow through mutation deltas.
-      try { _namedBoot(); } catch (e) {}
-    } catch (e) {
-      return null; // ops unavailable during snapshot construction
-    }
-    return _documentInstance;
-  },
-  set(v) { _documentInstance = v; },
-});
 
 if (!Element.prototype.replaceWith) {
   Element.prototype.replaceWith = function(...nodes) {
@@ -4437,15 +4342,11 @@ Object.defineProperty(Element.prototype, "viewBox", {
   d('DocumentFragment', DocumentFragment);
   d('DocumentType', DocumentType);
   d('Element', Element);
+  d('HTMLDocument', HTMLDocument);
   d('Node', Node);
   d('ProcessingInstruction', ProcessingInstruction);
   d('Text', Text);
-  d('_cache', _cache);
-  d('_elementClassFor', _elementClassFor);
   d('_isValidPITarget', _isValidPITarget);
-  d('_tagInterfaces', _tagInterfaces);
-  d('_wrap', _wrap);
-  d('_wrapEl', _wrapEl);
 }
 // @@EXPORTS-END
 // @@DRAIN-ANCHOR god-file split drain: bootstrap queued its two Element/
