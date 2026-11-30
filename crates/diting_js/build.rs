@@ -178,6 +178,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("domelcoreimpl.js", include_str!("js/domelcoreimpl.js")),
     // Phase 7 Element E6b1: non-strict post-class ChildNode/attachShadow helpers.
     ("domelchildshadow.js", include_str!("js/domelchildshadow.js")),
+    // Phase 7 Element E6b2: non-strict toggleAttribute/attribute-node helpers.
+    ("domelattrnodes.js", include_str!("js/domelattrnodes.js")),
     // Phase 7 batch 8: hit-test helper machinery — pure function cluster; the
     // Document/ShadowRoot prototype methods stay in domcore with their owners.
     ("domhit.js", include_str!("js/domhit.js")),

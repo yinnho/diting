@@ -1957,14 +1957,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
 // it; the missing method throws. Spec semantics: no force arg toggles, force
 // true adds, force false removes; returns the new presence.
 if (typeof Element !== 'undefined' && !Element.prototype.toggleAttribute) {
-  Element.prototype.toggleAttribute = function(name, force) {
-    const n = String(name);
-    const present = this.hasAttribute(n);
-    const want = arguments.length < 2 ? !present : !!force;
-    if (want && !present) { this.setAttribute(n, ''); return true; }
-    if (!want && present) { this.removeAttribute(n); return false; }
-    return want;
-  };
+  Element.prototype.toggleAttribute = function(name, force) { return __ditingElToggleAttribute.apply(this, arguments); };
   _markNative(Element.prototype.toggleAttribute);
 }
 
@@ -2171,69 +2164,31 @@ if (!Document.prototype.createAttributeNS) {
 
 // Element.prototype.getAttributeNode: return an Attr node or null
 if (!Element.prototype.getAttributeNode) {
-  Element.prototype.getAttributeNode = function(name) {
-    const val = this.getAttribute(name);
-    if (val === null) return null;
-    const attr = __diting_mkAttr(name, val, null, null);
-    __diting_liftSlot(attr).ownerElement = this;
-    return attr;
-  };
+  Element.prototype.getAttributeNode = function(name) { return __ditingElGetAttributeNode.call(this, name); };
   _markNative(Element.prototype.getAttributeNode);
 }
 
 // Element.prototype.getAttributeNodeNS: return a namespaced Attr node or null
 if (!Element.prototype.getAttributeNodeNS) {
-  Element.prototype.getAttributeNodeNS = function(namespaceURI, localName) {
-    const val = this.getAttributeNS(namespaceURI, localName);
-    if (val === null) return null;
-    const name = String(localName || '');
-    const attr = __diting_mkAttr(name, val, namespaceURI ? String(namespaceURI) : null, null);
-    __diting_liftSlot(attr).ownerElement = this;
-    return attr;
-  };
+  Element.prototype.getAttributeNodeNS = function(namespaceURI, localName) { return __ditingElGetAttributeNodeNS.call(this, namespaceURI, localName); };
   _markNative(Element.prototype.getAttributeNodeNS);
 }
 
 // Element.prototype.setAttributeNode: set an Attr and return the previous one
 if (!Element.prototype.setAttributeNode) {
-  Element.prototype.setAttributeNode = function(attr) {
-    if (!attr || typeof attr.name !== 'string') return null;
-    const prevVal = this.getAttribute(attr.name);
-    const prevAttr = prevVal !== null ? __diting_mkAttr(attr.name, prevVal, null, null) : null;
-    if (prevAttr) __diting_liftSlot(prevAttr).ownerElement = this;
-    this.setAttribute(attr.name, attr.value);
-    __diting_liftSlot(attr).ownerElement = this;
-    return prevAttr;
-  };
+  Element.prototype.setAttributeNode = function(attr) { return __ditingElSetAttributeNode.call(this, attr); };
   _markNative(Element.prototype.setAttributeNode);
 }
 
 // Element.prototype.setAttributeNodeNS: set a namespaced Attr and return the previous one
 if (!Element.prototype.setAttributeNodeNS) {
-  Element.prototype.setAttributeNodeNS = function(attr) {
-    if (!attr || typeof attr.name !== 'string') return null;
-    const prevVal = this.getAttribute(attr.name);
-    const prevAttr = prevVal !== null 
-      ? __diting_mkAttr(attr.name, prevVal, attr.namespaceURI || null, attr.prefix || null) 
-      : null;
-    if (prevAttr) __diting_liftSlot(prevAttr).ownerElement = this;
-    this.setAttributeNS(attr.namespaceURI || null, attr.name, attr.value);
-    __diting_liftSlot(attr).ownerElement = this;
-    return prevAttr;
-  };
+  Element.prototype.setAttributeNodeNS = function(attr) { return __ditingElSetAttributeNodeNS.call(this, attr); };
   _markNative(Element.prototype.setAttributeNodeNS);
 }
 
 // Element.prototype.removeAttributeNode: remove and return an Attr
 if (!Element.prototype.removeAttributeNode) {
-  Element.prototype.removeAttributeNode = function(attr) {
-    if (!attr || typeof attr.name !== 'string') return attr;
-    const val = this.getAttribute(attr.name);
-    if (val !== null) {
-      this.removeAttribute(attr.name);
-    }
-    return attr;
-  };
+  Element.prototype.removeAttributeNode = function(attr) { return __ditingElRemoveAttributeNode.call(this, attr); };
   _markNative(Element.prototype.removeAttributeNode);
 }
 
