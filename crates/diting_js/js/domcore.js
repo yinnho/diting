@@ -1692,38 +1692,15 @@ globalThis.HTMLDocument = HTMLDocument;
 globalThis.self = globalThis;
 
 if (!Element.prototype.replaceWith) {
-  Element.prototype.replaceWith = function(...nodes) {
-    const parent = this.parentNode;
-    if (!parent) return;
-    for (const n of nodes) {
-      // WebIDL (Node or string): non-Node values stringify — jQuery 1.12's
-      // domManip feeds raw fragments through here and replaceWith(undefined)
-      // must land the text "undefined", not silently drop the node.
-      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), this);
-    }
-    parent.removeChild(this);
-  };
+  Element.prototype.replaceWith = function(...nodes) { return __ditingElReplaceWith.call(this, ...nodes); };
   _markNative(Element.prototype.replaceWith);
 }
 if (!Element.prototype.before) {
-  Element.prototype.before = function(...nodes) {
-    const parent = this.parentNode;
-    if (!parent) return;
-    for (const n of nodes) {
-      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), this);
-    }
-  };
+  Element.prototype.before = function(...nodes) { return __ditingElBefore.call(this, ...nodes); };
   _markNative(Element.prototype.before);
 }
 if (!Element.prototype.after) {
-  Element.prototype.after = function(...nodes) {
-    const parent = this.parentNode;
-    if (!parent) return;
-    const ref = this.nextSibling;
-    for (const n of nodes) {
-      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), ref);
-    }
-  };
+  Element.prototype.after = function(...nodes) { return __ditingElAfter.call(this, ...nodes); };
   _markNative(Element.prototype.after);
 }
 
@@ -1932,38 +1909,7 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
 // are registered by event_hooks.js.
 Object.setPrototypeOf(Node.prototype, globalThis.EventTarget.prototype);
 
-Element.prototype.attachShadow = function attachShadow(opts) {
-  var _mode = opts == null ? undefined : opts.mode;
-  if (_mode !== 'open' && _mode !== 'closed') {
-    throw new TypeError('Failed to execute attachShadow on Element: the mode value is not a valid ShadowRootMode.');
-  }
-  var _ln = (this.localName || '').toLowerCase();
-  if (!globalThis.__diting_shadowHostNames.has(_ln) && _ln.indexOf('-') === -1) {
-    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
-  }
-  if (this._shadowRoot) {
-    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
-  }
-  // Native root: the op registers a real arena node (its own child list,
-  // out of the host's light-tree links). The wrapper is cached under the
-  // root nid BEFORE anything else can wrap it — _wrap dispatches on
-  // node_type and a shadow root reads as 9/Document to it, so without this
-  // entry every later access would mint a Document wrapper instead of
-  // returning this ShadowRoot.
-  const rootNid = _OPS.op_shadow_attach(this._nid, _mode);
-  // -2 = the tree already has a root for this host (the wrapper-level
-  // `_shadowRoot` check above misses a host whose wrapper was rebuilt).
-  if (rootNid === -2) {
-    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
-  }
-  if (rootNid < 0) {
-    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
-  }
-  const shadow = new ShadowRoot(rootNid, this, opts);
-  _cache.set(rootNid, shadow);
-  __def(this, '_shadowRoot', shadow);
-  return shadow;
-};
+Element.prototype.attachShadow = function attachShadow(opts) { return __ditingElAttachShadow.call(this, opts); };
 
 _markNative(Element.prototype.attachShadow);
 
