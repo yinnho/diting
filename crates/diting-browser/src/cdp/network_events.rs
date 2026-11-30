@@ -291,6 +291,17 @@ pub(super) fn network_frames(
                 "frameId": target,
             }),
         );
+        if row.body_size > 0 {
+            send(
+                "Network.dataReceived",
+                json!({
+                    "requestId": wire_id,
+                    "timestamp": row.timestamp,
+                    "dataLength": row.body_size,
+                    "encodedDataLength": row.body_size,
+                }),
+            );
+        }
         send(
             "Network.loadingFinished",
             json!({

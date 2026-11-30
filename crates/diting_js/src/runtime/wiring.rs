@@ -249,6 +249,19 @@ impl JsRuntime {
         (state.dialog_accept, state.dialog_prompt_text.clone())
     }
 
+    /// Arm or disarm interactive CDP dialog interception on this realm.
+    pub fn set_dialog_intercept(
+        &self,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<crate::ops::DialogPause>>,
+    ) {
+        self.state.borrow_mut().dialog_intercept = tx;
+    }
+
+    /// Scope `localStorage` to a named partition (CDP BrowserContext isolation).
+    pub fn set_storage_partition(&self, partition: Option<String>) {
+        self.state.borrow_mut().storage_partition = partition;
+    }
+
     /// Wire up the interception channel without enabling interception.
     /// Use set_intercept_enabled separately. The two were entangled before
     /// and every navigation auto-enabled interception, which made

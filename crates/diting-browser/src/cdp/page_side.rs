@@ -240,5 +240,16 @@ pub(super) fn page_side_frames(
             "Page.loadEventFired",
             || json!({ "timestamp": timestamp }),
         );
+        if page.dom_front_pushed {
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |slot| slot.dom_on,
+                "DOM.documentUpdated",
+                || json!({}),
+            );
+        }
     }
 }

@@ -33,6 +33,7 @@
 //! `-32001`.
 
 mod accessibility;
+mod dialog;
 mod dom;
 pub(crate) mod emulation;
 mod envelope;
@@ -63,7 +64,7 @@ use tokio::sync::mpsc;
 
 use crate::session::{send_command, CallOnRequest, SessionCommand};
 
-use params::{boolean, invalid, kinds, optional_string, Kind};
+use params::{boolean, kinds, Kind};
 
 #[cfg(test)]
 mod tests;
@@ -132,6 +133,8 @@ struct PageSlot {
     /// `Fetch.enable` interception state — armed while any session on the
     /// page wants pauses; see [`fetch`].
     fetch: Option<fetch::FetchSlot>,
+    dialog: Option<dialog::DialogSlot>,
+    extra_headers: HashMap<String, String>,
     /// Wire ids the Fetch drainer already told as a synthetic
     /// `Network.requestWillBeSent` beside its pause: the row's own frames,
     /// emitted when the fetch lands, must not tell the request twice.
@@ -198,6 +201,9 @@ struct SessionSlot {
     fetch_on: bool,
     /// `DOM.enable` / `DOM.getDocument`: this session hears `DOM.*` events.
     dom_on: bool,
+    /// `Target.setAutoAttach({ waitForDebuggerOnStart: true })` attached this
+    /// session; cleared on `Runtime.runIfWaitingForDebugger`.
+    waiting_for_debugger: bool,
 }
 
 impl SessionSlot {
@@ -215,6 +221,7 @@ impl SessionSlot {
             network_on: false,
             fetch_on: false,
             dom_on: false,
+            waiting_for_debugger: false,
         }
     }
 
@@ -365,13 +372,14 @@ impl Hub {
             .filter(|_| self.owns(client, parent, target))
             .ok_or_else(|| Failure::Invalid("No target with given id found".to_string()))?;
         let level = self.level(parent);
-        let slot = SessionSlot::new(
+        let mut slot = SessionSlot::new(
             client,
             Attached::Page(target.to_string()),
             parent,
             auto,
             false,
         );
+        slot.waiting_for_debugger = waiting;
         let id = slot.id.clone();
         self.sessions.insert(id.clone(), slot);
         // The session is in when the page is described: it says `attached`.
@@ -635,6 +643,7 @@ async fn run_socket(
     mut inbox: mpsc::UnboundedReceiver<String>,
 ) {
     let (results_tx, mut results_rx) = mpsc::unbounded_channel::<Out>();
+    let mut dispatcher = envelope::SocketDispatcher::default();
     'outer: loop {
         tokio::select! {
             frame = inbox.recv() => {
@@ -669,13 +678,13 @@ async fn run_socket(
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(_)) => continue,
                 };
-                let hub = hub.clone();
-                let home = home.clone();
-                let results_tx = results_tx.clone();
-                tokio::spawn(async move {
-                    let out = dispatch(hub, client, home.as_deref(), &text).await;
-                    let _ = results_tx.send(out);
-                });
+                dispatcher.submit(
+                    hub.clone(),
+                    client,
+                    home.clone(),
+                    results_tx.clone(),
+                    text,
+                );
             }
         }
     }
@@ -687,6 +696,7 @@ async fn run_socket(
         let _ = outbox.send(frame);
     }
     target::close_engine(hub.clone(), engine).await;
+    diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:"));
 }
 
 async fn dispatch(hub: SharedHub, client: u64, home: Option<&str>, text: &str) -> Out {
@@ -832,12 +842,8 @@ async fn page_method(
             standing_switch(params, "ignore", false, method, CERTIFICATES)?;
             Ok(ack(id, session))
         }
-        "Page.handleJavaScriptDialog" => {
-            // Read as Chrome reads them, then: the page has no dialogs.
-            boolean(params, "accept")?;
-            optional_string(params, "promptText")?;
-            Err(invalid("No dialog is showing"))
-        }
+        "Page.handleJavaScriptDialog" => dialog::handle_dialog(hub, id, session, params).await,
+        "Runtime.runIfWaitingForDebugger" => target::run_if_waiting(hub, id, session).await,
         // Its fields are read, though nothing is done with them: the
         // engine buffers no bodies by size.
         "Network.enable" => {
@@ -973,7 +979,6 @@ const STATELESS: &[&str] = &[
     "Log.disable",
     "CSS.enable",
     "CSS.disable",
-    "Runtime.runIfWaitingForDebugger",
 ];
 
 async fn runtime_forward(
@@ -1216,7 +1221,19 @@ async fn forward(
             | "Network.setBlockedURLs"
             | "Network.setExtraHTTPHeaders"
     ) {
-        return emulation::page_run(&engine, method, &params).await;
+        let res = emulation::page_run(&engine, method, &params).await?;
+        if method == "Network.setExtraHTTPHeaders" {
+            if let Some(map) = params.get("headers").and_then(Value::as_object) {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.extra_headers = map
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect();
+                }
+            }
+        }
+        return Ok(res);
     }
     if method == "Page.getLayoutMetrics" {
         return emulation::metrics_run(&engine).await;

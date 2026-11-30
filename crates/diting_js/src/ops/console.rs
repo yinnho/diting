@@ -34,14 +34,47 @@ pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] m
 #[string]
 pub(super) fn op_dialog(state: &OpState, #[string] kind: &str, #[string] message: &str) -> String {
     let shared = state.borrow::<SharedState>().clone();
-    let mut gs = shared.borrow_mut();
-    let (accept, value) = match kind {
-        "confirm" => (gs.dialog_accept, None),
-        "prompt" => (gs.dialog_accept, gs.dialog_prompt_text.clone()),
-        // alert: nothing to answer, recorded for observability only.
-        _ => (true, None),
+    let (intercept_tx, dialog_url, fallback_accept, fallback_prompt) = {
+        let gs = shared.borrow();
+        (
+            gs.dialog_intercept.clone(),
+            gs.document.url(),
+            gs.dialog_accept,
+            gs.dialog_prompt_text.clone(),
+        )
     };
-    let dialog_url = gs.document.url();
+    let (accept, value) = if let Some(tx) = intercept_tx {
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
+        let pause = super::DialogPause {
+            kind: kind.to_string(),
+            message: message.to_string(),
+            url: dialog_url.clone(),
+            resolver: res_tx,
+        };
+        if tx.send(pause).is_ok() {
+            match res_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok((a, v)) => (a, v),
+                Err(_) => match kind {
+                    "confirm" => (fallback_accept, None),
+                    "prompt" => (fallback_accept, fallback_prompt),
+                    _ => (true, None),
+                },
+            }
+        } else {
+            match kind {
+                "confirm" => (fallback_accept, None),
+                "prompt" => (fallback_accept, fallback_prompt),
+                _ => (true, None),
+            }
+        }
+    } else {
+        match kind {
+            "confirm" => (fallback_accept, None),
+            "prompt" => (fallback_accept, fallback_prompt),
+            // alert: nothing to answer, recorded for observability only.
+            _ => (true, None),
+        }
+    };
     let mut payload = serde_json::json!({ "dialog": kind, "message": message });
     if kind == "confirm" || kind == "prompt" {
         payload["answer"] = serde_json::Value::Bool(accept);
@@ -49,7 +82,10 @@ pub(super) fn op_dialog(state: &OpState, #[string] kind: &str, #[string] message
             payload["value"] = value.clone().into();
         }
     }
-    gs.pending_console_calls
-        .push(("dialog".to_string(), payload.to_string(), dialog_url));
+    shared.borrow_mut().pending_console_calls.push((
+        "dialog".to_string(),
+        payload.to_string(),
+        dialog_url,
+    ));
     serde_json::json!({ "accept": accept, "value": value }).to_string()
 }

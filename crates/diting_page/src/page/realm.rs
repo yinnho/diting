@@ -160,6 +160,12 @@ impl Page {
             // fetches straight through while the bridge still waits.
             rt.set_intercept_enabled(true);
         }
+        if let Some(tx) = &self.dialog_tx {
+            rt.set_dialog_intercept(Some(tx.clone()));
+        }
+        if let Some(part) = &self.storage_partition {
+            rt.set_storage_partition(Some(part.clone()));
+        }
         if !self.blocked_urls.is_empty() {
             // setBlockedURLs must survive navigation like the intercept arm
             // does — the static loaders read the Page field directly, the
@@ -373,6 +379,25 @@ impl Page {
         match &self.js {
             Some(js) => js.dialog_policy(),
             None => (false, None),
+        }
+    }
+
+    /// Arm or disarm interactive CDP dialog interception; survives navigations.
+    pub fn set_dialog_intercept(
+        &mut self,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::DialogPause>>,
+    ) {
+        self.dialog_tx = tx.clone();
+        if let Some(js) = &self.js {
+            js.set_dialog_intercept(tx);
+        }
+    }
+
+    /// Scope `localStorage` to a named partition; survives navigations.
+    pub fn set_storage_partition(&mut self, partition: Option<String>) {
+        self.storage_partition = partition.clone();
+        if let Some(js) = &self.js {
+            js.set_storage_partition(partition);
         }
     }
 }

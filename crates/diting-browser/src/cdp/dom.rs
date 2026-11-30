@@ -27,6 +27,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "DOM.getFlattenedDocument"
             | "DOM.requestChildNodes"
             | "DOM.requestNode"
+            | "DOM.setFileInputFiles"
             | "DOM.querySelector"
             | "DOM.querySelectorAll"
             | "DOM.getOuterHTML"
@@ -254,6 +255,63 @@ pub(super) async fn handle(
             let val = value_of(&dom_out.outcome).map_err(words)?;
             let val = finish_dom_val(&hub, session, val).await?;
             (val, side_value(dom_out.calls, dom_out.write_nav, params))
+        }
+        "DOM.setFileInputFiles" => {
+            use base64::Engine as _;
+            let paths = texts(params, "files")?.ok_or_else(super::params::invalid_params)?;
+            let mut specs = Vec::with_capacity(paths.len());
+            for raw_path in paths {
+                let path = std::path::Path::new(raw_path);
+                let bytes = std::fs::read(path)
+                    .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                specs.push(json!({ "name": name, "content_base64": b64 }));
+            }
+            let specs_lit = serde_json::to_string(&specs).unwrap_or_else(|_| "[]".into());
+            let body = format!(
+                "\
+                if (node.tagName !== 'INPUT' || (node.getAttribute('type') || '').toLowerCase() !== 'file') {{\
+                    return {{ __err: 'Node is not a file input element' }};\
+                }}\
+                var specs = {specs_lit};\
+                var extMime = {{\
+                    jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif',\
+                    webp:'image/webp', bmp:'image/bmp', svg:'image/svg+xml', ico:'image/x-icon',\
+                    pdf:'application/pdf', json:'application/json', txt:'text/plain',\
+                    csv:'text/csv', html:'text/html', xml:'application/xml', zip:'application/zip'\
+                }};\
+                var out = [];\
+                for (var i = 0; i < specs.length; i++) {{\
+                    var s = specs[i];\
+                    var bin = atob(s.content_base64 || '');\
+                    var bytes = new Uint8Array(bin.length);\
+                    for (var j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);\
+                    var ext = String(s.name || '').split('.').pop().toLowerCase();\
+                    out.push(new File([bytes], String(s.name || 'file'), {{ type: extMime[ext] || 'application/octet-stream' }}));\
+                }}\
+                node.files = out;\
+                node.dispatchEvent(new Event('input', {{ bubbles: true }}));\
+                node.dispatchEvent(new Event('change', {{ bubbles: true }}));\
+                return {{ __next: dom.reg.backendNext }};"
+            );
+            let mut enriched = params.clone();
+            if let Some(obj) = enriched.as_object_mut() {
+                obj.insert("__ditingNodeId".into(), json!(dom_next));
+            }
+            let dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
+                .await
+                .map_err(words)?;
+            let val = value_of(&dom_out.outcome).map_err(words)?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (
+                json!({}),
+                side_value(dom_out.calls, dom_out.write_nav, params),
+            )
         }
         "DOM.requestChildNodes" => {
             let node_id = integer(params, "nodeId")?;

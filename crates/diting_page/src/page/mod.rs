@@ -269,6 +269,8 @@ pub struct Page {
     /// `InterceptedRequest` and answers with a resolution. Cleared by
     /// `set_fetch_intercept(None)`.
     intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::InterceptedRequest>>,
+    dialog_tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::DialogPause>>,
+    storage_partition: Option<String>,
     // Scripts to execute in the page's JS context BEFORE any of the page's
     // own scripts run — the CDP `Page.addScriptToEvaluateOnNewDocument`
     // contract. Includes `Runtime.addBinding` shims so puppeteer's
@@ -441,6 +443,8 @@ impl Page {
             response_body_order: std::collections::VecDeque::new(),
             blocked_urls: Vec::new(),
             intercept_tx: None,
+            dialog_tx: None,
+            storage_partition: None,
             user_preload_scripts: Vec::new(),
             preload_scripts: Vec::new(),
             deferred_blank_realm: false,

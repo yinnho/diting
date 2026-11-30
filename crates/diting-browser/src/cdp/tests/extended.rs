@@ -286,3 +286,89 @@ async fn runtime_properties_binding_compile_and_page_extras() {
     let res_tree = client.run("Page.getResourceTree", json!({}), on).await;
     assert_eq!(res_tree["frameTree"]["frame"]["id"], target);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interactive_js_dialogs_confirm_and_prompt() {
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let session = page_at(&mut client, 1, "data:text/html,<!doctype html><p>hi</p>").await;
+    let on = Some(session.as_str());
+    client.run("Page.enable", json!({}), on).await;
+
+    // Fire a confirm() without waiting for the reply yet so we can answer
+    // Page.handleJavaScriptDialog while the eval is paused in op_dialog.
+    let eval_msg = json!({
+        "id": 9001,
+        "method": "Runtime.evaluate",
+        "params": { "expression": "confirm('proceed?') + '|' + prompt('name?', 'def')", "returnByValue": true },
+        "sessionId": session,
+    });
+    client
+        .ws
+        .send(Message::Text(eval_msg.to_string()))
+        .await
+        .expect("send eval");
+
+    // 1. Wait for confirm opening and accept it.
+    loop {
+        let frame = client
+            .next_frame(Duration::from_secs(10))
+            .await
+            .expect("confirm opening");
+        if frame["method"] == "Page.javascriptDialogOpening" {
+            assert_eq!(frame["params"]["type"], "confirm");
+            assert_eq!(frame["params"]["message"], "proceed?");
+            break;
+        }
+    }
+    client
+        .ws
+        .send(Message::Text(
+            json!({
+                "id": 9002,
+                "method": "Page.handleJavaScriptDialog",
+                "params": { "accept": true },
+                "sessionId": session,
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("answer confirm");
+
+    // 2. Wait for prompt opening and answer with custom text.
+    loop {
+        let frame = client
+            .next_frame(Duration::from_secs(10))
+            .await
+            .expect("prompt opening");
+        if frame["method"] == "Page.javascriptDialogOpening" {
+            assert_eq!(frame["params"]["type"], "prompt");
+            assert_eq!(frame["params"]["message"], "name?");
+            break;
+        }
+    }
+    client
+        .ws
+        .send(Message::Text(
+            json!({
+                "id": 9003,
+                "method": "Page.handleJavaScriptDialog",
+                "params": { "accept": true, "promptText": "ada" },
+                "sessionId": session,
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("answer prompt");
+
+    // 3. Collect the Runtime.evaluate reply.
+    loop {
+        let frame = client
+            .next_frame(Duration::from_secs(10))
+            .await
+            .expect("eval reply");
+        if frame.get("id").and_then(Value::as_u64) == Some(9001) {
+            assert_eq!(frame["result"]["result"]["value"], "true|ada");
+            break;
+        }
+    }
+}

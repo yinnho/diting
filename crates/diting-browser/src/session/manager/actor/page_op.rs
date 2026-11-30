@@ -75,6 +75,14 @@ impl SessionActor {
                 self.page.inner.set_fetch_intercept(tx);
                 Ok(())
             }
+            PageOp::DialogIntercept { tx } => {
+                self.page.inner.set_dialog_intercept(tx);
+                Ok(())
+            }
+            PageOp::StoragePartition { partition } => {
+                self.page.inner.set_storage_partition(partition);
+                Ok(())
+            }
         };
         let _ = reply.send(result);
     }

@@ -151,6 +151,14 @@ pub enum PageOp {
     FetchIntercept {
         tx: Option<tokio::sync::mpsc::UnboundedSender<diting::diting_net::InterceptedRequest>>,
     },
+    /// Interactive CDP dialog interception: `Some` pauses `alert`/`confirm`/
+    /// `prompt` and forwards a `DialogPause` to the CDP bridge; `None` restores
+    /// instant policy answers.
+    DialogIntercept {
+        tx: Option<tokio::sync::mpsc::UnboundedSender<diting::diting_js::ops::DialogPause>>,
+    },
+    /// Scope `localStorage` to a CDP BrowserContext partition.
+    StoragePartition { partition: Option<String> },
 }
 
 /// CDP `Network.*` / `Storage.*` cookie operations executed against the

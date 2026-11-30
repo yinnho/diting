@@ -159,18 +159,42 @@ pub(super) fn storage_load_locked(origin: &str) {
 
 #[diting_op]
 #[string]
-pub(super) fn op_storage_read(#[string] origin: &str) -> String {
-    storage_load_locked(origin);
+pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String {
+    let partition = state
+        .borrow::<SharedState>()
+        .borrow()
+        .storage_partition
+        .clone();
+    let key = match partition {
+        Some(part) => format!("{part}::{origin}"),
+        None => {
+            storage_load_locked(origin);
+            origin.to_string()
+        }
+    };
     let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    let entries = map.get(origin);
+    let entries = map.get(&key);
     serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
 }
 
 #[diting_op]
-pub(super) fn op_storage_write(#[string] origin: &str, #[string] json: &str) {
+pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
     let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(json) else {
         return;
     };
+    let partition = state
+        .borrow::<SharedState>()
+        .borrow()
+        .storage_partition
+        .clone();
+    if let Some(part) = partition {
+        let key = format!("{part}::{origin}");
+        LOCAL_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, entries);
+        return;
+    }
     // Load-first: a write for a never-read origin must not be clobbered by
     // the on-disk copy when the reader side initializes later.
     storage_load_locked(origin);
@@ -238,6 +262,15 @@ pub(super) fn op_storage_write(#[string] origin: &str, #[string] json: &str) {
     } else {
         tracing::warn!("localStorage persist: write to {} failed", tmp.display());
     }
+}
+
+/// Drop every in-memory localStorage entry whose key begins with `prefix`
+/// (called when a CDP BrowserContext is disposed or a CDP socket closes).
+pub fn clear_storage_partition(prefix: &str) {
+    LOCAL_STORAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|k, _| !k.starts_with(prefix));
 }
 
 #[cfg(test)]

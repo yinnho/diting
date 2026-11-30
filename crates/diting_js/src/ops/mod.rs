@@ -9,9 +9,10 @@ pub(crate) use fetch_ops::{
 pub use layout_run::text_ink_extent;
 pub(crate) use state::{fetch_body_byte_limit, BlobStoreMap};
 pub use state::{
-    InterceptResolution, InterceptedRequest, JsNetworkEvent, JsState, ResourceTimingRecord,
-    SharedState, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    DialogPause, InterceptResolution, InterceptedRequest, JsNetworkEvent, JsState,
+    ResourceTimingRecord, SharedState, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
+pub use storage::clear_storage_partition;
 #[cfg(test)]
 pub(crate) use storage::reset_local_storage_for_tests;
 #[cfg(test)]

@@ -15,6 +15,15 @@ use super::layout_run::LayoutRun;
 // pause/resume contract); re-exported here so `ops::` paths keep working.
 pub use diting_net::{InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS};
 
+/// One live `window.alert`/`confirm`/`prompt` call waiting for an interactive
+/// CDP `Page.handleJavaScriptDialog` answer.
+pub struct DialogPause {
+    pub kind: String,
+    pub message: String,
+    pub url: String,
+    pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
+}
+
 /// Custom-element state owned by the engine. `registry` is the id of the
 /// registry whose definition performed the upgrade; zero means no recorded
 /// definition. Attribute reactions need that provenance because the same
@@ -153,6 +162,15 @@ pub struct JsState {
     /// Text returned by window.prompt when a dialog is accepted and this is
     /// set; unset falls back to the call's default argument (or "").
     pub dialog_prompt_text: Option<String>,
+    /// Interactive CDP dialog interception channel. When armed by a CDP session
+    /// with `Page.enable`, `op_dialog` sends a [`DialogPause`] and waits for
+    /// `Page.handleJavaScriptDialog` (bounded by a timeout so unhandled dialogs
+    /// never deadlock); when `None`, `op_dialog` answers instantly from policy.
+    pub dialog_intercept: Option<tokio::sync::mpsc::UnboundedSender<DialogPause>>,
+    /// Optional localStorage partition prefix (e.g. CDP `(client, browserContextId)`).
+    /// When `Some`, localStorage is isolated per partition in memory instead of
+    /// sharing the process-global origin map.
+    pub storage_partition: Option<String>,
     /// The document's input stream for `document.write()`, created on the
     /// first call. Why the calls share one parser is in `write_stream`.
     pub(crate) write_stream: std::cell::RefCell<Option<crate::write_stream::DocumentWriteStream>>,
@@ -600,6 +618,8 @@ impl JsState {
             ce_node_reg: std::cell::RefCell::new(std::collections::HashMap::new()),
             dialog_accept: false,
             dialog_prompt_text: None,
+            dialog_intercept: None,
+            storage_partition: None,
             write_stream: std::cell::RefCell::new(None),
             xpath_snapshot_cache: std::cell::RefCell::new(None),
             sheet_link_claims: RefCell::new(std::collections::HashMap::new()),

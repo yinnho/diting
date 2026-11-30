@@ -137,6 +137,7 @@ pub(super) async fn browser_method(
                     "Failed to find context with id {context}"
                 )));
             }
+            diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:{context}::"));
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Target.attachToTarget" => attach_target(hub.clone(), client, id, session, params).await,
@@ -399,6 +400,13 @@ async fn create_target(
             return Err(session_msg(err).into());
         }
     };
+    let _ = send_command(&engine, |reply| SessionCommand::Page {
+        op: crate::session::PageOp::StoragePartition {
+            partition: Some(format!("cdp:{client}:{context}")),
+        },
+        reply,
+    })
+    .await;
     let page = PageSlot {
         owner: client,
         target_id: new_id(),
@@ -411,6 +419,8 @@ async fn create_target(
         announced_order: std::collections::VecDeque::new(),
         doc_rows: std::collections::HashMap::new(),
         fetch: None,
+        dialog: None,
+        extra_headers: std::collections::HashMap::new(),
         // The main world is there from the start, as in Chrome: a context
         // id names it before any session turns `Runtime` on.
         next_ctx: 2,
@@ -1033,9 +1043,9 @@ pub(super) async fn page_switch(
     let lifecycle = (method == "Page.setLifecycleEventsEnabled")
         .then(|| boolean(params, "enabled"))
         .transpose()?;
-    let mut hub = hub.lock().await;
     {
-        let slot = hub
+        let mut guard = hub.lock().await;
+        let slot = guard
             .sessions
             .get_mut(session)
             .ok_or_else(|| no_session(session))?;
@@ -1045,7 +1055,75 @@ pub(super) async fn page_switch(
             _ => slot.lifecycle_on = lifecycle.unwrap_or(false),
         }
     }
+    if matches!(method, "Page.enable" | "Page.disable") {
+        super::dialog::sync_arm(&hub, session).await;
+    }
     Ok(super::ack(id, session))
+}
+
+/// `Runtime.runIfWaitingForDebugger`: clears the session's `waiting_for_debugger`
+/// flag and, if the target was created with a non-blank initial URL while
+/// `waitForDebuggerOnStart` was armed, emits the already-loaded document's
+/// lifecycle events so handshake clients waiting on `Page.lifecycleEvent(load)`
+/// observe completion immediately.
+pub(super) async fn run_if_waiting(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+) -> Result<Out, Failure> {
+    let mut out = Out::default();
+    {
+        let mut guard = hub.lock().await;
+        let was_waiting = guard
+            .sessions
+            .get_mut(session)
+            .map(|slot| std::mem::replace(&mut slot.waiting_for_debugger, false))
+            .unwrap_or(false);
+        if was_waiting {
+            let local = local_of(&guard, session);
+            if let Ok(page) = page_of(&guard, session) {
+                if !page.url.is_empty() && page.url != "about:blank" {
+                    let ts = now_secs();
+                    let loader = loader_of(page);
+                    let fid = page.target_id.clone();
+                    let is_this = |slot: &SessionSlot| slot.id == session;
+                    let page_on = |slot: &SessionSlot| is_this(slot) && slot.page_on;
+                    let life_on = |slot: &SessionSlot| is_this(slot) && slot.lifecycle_on;
+                    for name in ["init", "DOMContentLoaded", "load"] {
+                        to_sessions(
+                            &guard,
+                            &mut out,
+                            local,
+                            &fid,
+                            life_on,
+                            "Page.lifecycleEvent",
+                            || lifecycle(&fid, &loader, name, ts),
+                        );
+                    }
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        page_on,
+                        "Page.domContentEventFired",
+                        || json!({ "timestamp": ts }),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        page_on,
+                        "Page.loadEventFired",
+                        || json!({ "timestamp": ts }),
+                    );
+                }
+            }
+        }
+    }
+    out.frames.push(ok(id, Some(session), json!({})));
+    Ok(out)
 }
 
 /// `Runtime.enable`: the page's worlds are announced to this session —

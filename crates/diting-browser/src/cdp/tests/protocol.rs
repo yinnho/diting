@@ -1623,7 +1623,6 @@ async fn a_call_chrome_takes_is_taken() {
 /// command named. Not an empty ok, and not an error about the session. One
 /// leaves this list only on purpose, when it is answered.
 const NOT_ANSWERED: &[(&str, Level)] = &[
-    ("DOM.setFileInputFiles", Level::Page),
     ("DOM.highlightRect", Level::Page),
     ("DOMDebugger.getEventListeners", Level::Page),
     ("Debugger.enable", Level::Page),

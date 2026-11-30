@@ -291,6 +291,16 @@ fn drain(
                 // navigation in flight is the page's next, since it numbers
                 // when the navigation completes.
                 let page = &hub.pages[&target];
+                if !page.extra_headers.is_empty() {
+                    if let Some(hdrs) = paused["request"]["headers"].as_object_mut() {
+                        for (k, v) in &page.extra_headers {
+                            let exists = hdrs.keys().any(|ek| ek.eq_ignore_ascii_case(k));
+                            if !exists {
+                                hdrs.insert(k.clone(), json!(v));
+                            }
+                        }
+                    }
+                }
                 let network_id = if resource_type == "Document" {
                     format!("ldr{}", page.loader + 1)
                 } else {
@@ -403,14 +413,20 @@ fn drain(
 /// field is kind-checked; entries that are not objects or lack a string
 /// `urlPattern` are `-32602`, as Chrome reads them.
 fn patterns(params: &Value) -> Result<Vec<FetchPattern>, Failure> {
+    let default_all = || {
+        vec![FetchPattern {
+            url_pattern: "*".to_string(),
+            request_stage: "Request".to_string(),
+        }]
+    };
     if params.is_null() {
-        return Ok(Vec::new());
+        return Ok(default_all());
     }
     if !params.is_object() {
         return Err(super::params::invalid_params());
     }
     let Some(value) = params.get("patterns") else {
-        return Ok(Vec::new());
+        return Ok(default_all());
     };
     let Some(items) = value.as_array() else {
         return Err(super::params::invalid_params());

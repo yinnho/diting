@@ -28,11 +28,23 @@
   const origEl = Element.prototype.getClientRects;
   Object.defineProperty(Element.prototype, 'getClientRects', {
     value: function getClientRects() {
-      if (this._nid != null && this.isConnected) {
-        const lines = ask('elem_rects', this._nid);
-        if (lines && lines.length) return list(toClient(lines));
+      if (this.isConnected) {
+        for (let p = this; p && p.nodeType === 1; p = p.parentElement) {
+          if (globalThis.getComputedStyle(p).display === 'none') return list([]);
+        }
+        if (this._nid != null) {
+          const lines = ask('elem_rects', this._nid);
+          if (lines && lines.length) return list(toClient(lines));
+        }
+        return list(origEl.call(this));
       }
-      return list(origEl.call(this));
+      const fallback = origEl.call(this);
+      if (!fallback || !fallback.length) return list([]);
+      const r0 = fallback[0];
+      if (!r0 || (r0.width === 0 && r0.height === 0 && r0.x === 0 && r0.y === 0)) {
+        return list([]);
+      }
+      return list(fallback);
     },
     writable: true, configurable: true,
   });

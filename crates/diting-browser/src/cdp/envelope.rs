@@ -28,12 +28,81 @@
 //! like), and no client reads them. Chrome's parser also refuses a key
 //! written twice (`-32700`); this one keeps the last and answers the frame.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::de::{Deserializer as _, MapAccess};
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
-use super::{params, Out};
+use super::{params, Out, SharedHub};
+
+/// Per-socket command scheduler: preserves strict FIFO arrival order per
+/// `sessionId` (so pipelined `mouseMoved -> mousePressed -> mouseReleased` and
+/// `keyDown -> char -> keyUp` sequences never reorder across Tokio worker
+/// threads), while fast-laning pause-resolution and close commands so an
+/// in-flight `Fetch.requestPaused` or `Page.javascriptDialogOpening` never
+/// deadlocks.
+#[derive(Default)]
+pub(super) struct SocketDispatcher {
+    lanes: HashMap<Option<String>, mpsc::UnboundedSender<String>>,
+}
+
+impl SocketDispatcher {
+    pub(super) fn submit(
+        &mut self,
+        hub: SharedHub,
+        client: u64,
+        home: Option<String>,
+        results_tx: mpsc::UnboundedSender<Out>,
+        text: String,
+    ) {
+        let (lane, bypass) = routing_hint(&text);
+        if bypass {
+            tokio::spawn(async move {
+                let out = super::dispatch(hub, client, home.as_deref(), &text).await;
+                let _ = results_tx.send(out);
+            });
+            return;
+        }
+        let tx = self.lanes.entry(lane).or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    let out = super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
+                    if results_tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+            tx
+        });
+        let _ = tx.send(text);
+    }
+}
+
+fn routing_hint(text: &str) -> (Option<String>, bool) {
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return (None, false);
+    };
+    let session = val
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+    let bypass = matches!(
+        method,
+        "Fetch.continueRequest"
+            | "Fetch.fulfillRequest"
+            | "Fetch.failRequest"
+            | "Fetch.disable"
+            | "Page.handleJavaScriptDialog"
+            | "Target.closeTarget"
+            | "Browser.close"
+    );
+    (session, bypass)
+}
 
 /// A frame as read.
 pub(super) struct Frame {
