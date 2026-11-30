@@ -9,9 +9,9 @@
 // against Chrome 145 (receipts in SURFACE.md 刀59); unprobed corners follow
 // the SVG 1.1/2 spec and are marked GUESS in comments.
 //
-// Loads after global_surface (the shells exist) and after element_sink
-// (viewBox already lifted onto SVGSVGElement.prototype); stub_members and
-// the generated tables run later and only fill gaps.
+// Loads after global_surface (the shells exist) and htmlelem.js (viewBox
+// already lives on SVGSVGElement.prototype); stub_members and the
+// generated tables run later and only fill gaps.
 (() => {
   const mark = (fn) => { if (typeof fn === 'function') _markNative(fn); return fn; };
   // def helper: value property

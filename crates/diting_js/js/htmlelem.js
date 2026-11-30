@@ -179,13 +179,43 @@ Object.defineProperty(globalThis, '__diting_htmlInterface', {
 });
 (globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push('__diting_htmlInterface');
 
+function _resolvedHrefGet() {
+  const raw = this.getAttribute('href');
+  if (raw === null) return '';
+  if (!_docIsUtf8()) { const u = _elemHrefURL(this); return u ? u.href : raw; }
+  const r = _urlResolveOp(raw, _anchorBase());
+  return r !== null ? r : raw;
+}
+function _resolvedSrcGet() {
+  const raw = this.getAttribute('src');
+  if (raw === null) return '';
+  const r = _urlResolveOp(raw, _anchorBase());
+  return r !== null ? r : raw;
+}
+
 globalThis.HTMLDivElement = _htmlInterface('HTMLDivElement', ['div'], ['align']);
 globalThis.HTMLSpanElement = _htmlInterface('HTMLSpanElement', ['span']);
 globalThis.HTMLParagraphElement = _htmlInterface('HTMLParagraphElement', ['p'], ['align']);
 globalThis.HTMLAnchorElement = _htmlInterface('HTMLAnchorElement', ['a']);
+Object.defineProperties(globalThis.HTMLAnchorElement.prototype, {
+  href: { configurable: true, enumerable: true, get: _resolvedHrefGet, set(v) { this.setAttribute('href', v); } },
+  protocol: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.protocol : ':'; }, set(v) { _setElemHrefPart(this, 'protocol', v); } },
+  username: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.username : ''; }, set(v) { _setElemHrefPart(this, 'username', v); } },
+  password: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.password : ''; }, set(v) { _setElemHrefPart(this, 'password', v); } },
+  host: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.host : ''; }, set(v) { _setElemHrefPart(this, 'host', v); } },
+  hostname: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.hostname : ''; }, set(v) { _setElemHrefPart(this, 'hostname', v); } },
+  port: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.port : ''; }, set(v) { _setElemHrefPart(this, 'port', v); } },
+  pathname: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.pathname : ''; }, set(v) { _setElemHrefPart(this, 'pathname', v); } },
+  search: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.search : ''; }, set(v) { _setElemHrefPart(this, 'search', v); } },
+  hash: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.hash : ''; }, set(v) { _setElemHrefPart(this, 'hash', v); } },
+  origin: { configurable: true, enumerable: true, get() { const u = _elemHrefURL(this); return u ? u.origin : ''; } },
+});
 globalThis.HTMLImageElement = _htmlInterface('HTMLImageElement', ['img'], ['name']);
-globalThis.HTMLInputElement = _htmlInterface('HTMLInputElement', ['input']);
-globalThis.HTMLButtonElement = _htmlInterface('HTMLButtonElement', ['button']);
+Object.defineProperty(globalThis.HTMLImageElement.prototype, 'src', {
+  configurable: true, enumerable: true,
+  get: _resolvedSrcGet,
+  set(v) { this.setAttribute('src', v); },
+});
 // (#203) HTMLUnknownElement is its own interface in Chrome — prototype
 // below HTMLElement, '[object HTMLUnknownElement]' brand, Illegal
 // constructor. It used to be a bare alias of Element, which the brand
@@ -331,11 +361,103 @@ const _formNamedProxy = {
     return typeof k === "string" && !!(t.elements && t.elements.namedItem(k));
   },
 };
-globalThis.HTMLSelectElement = _htmlInterface('HTMLSelectElement', ['select']);
-globalThis.HTMLTextAreaElement = _htmlInterface('HTMLTextAreaElement', ['textarea']);
-globalThis.HTMLLabelElement = _htmlInterface('HTMLLabelElement', ['label']);
-globalThis.HTMLOptGroupElement = _htmlInterface('HTMLOptGroupElement', ['optgroup']);
+function _loadIframeSrc(el, url) {
+  if (el._iframeLoading) return;
+  el._iframeLoading = true;
+  const srcdoc = el.getAttribute('srcdoc');
+  if (srcdoc !== null) {
+    try {
+      el._iframeDoc = new _IframeDocument(srcdoc, 'about:srcdoc', el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, 'about:srcdoc');
+      _registerIframe(el);
+      _runSrcdocScripts(el);
+    } catch (e) {
+      globalThis.__diting_reportUncaughtError?.(e);
+    }
+    return;
+  }
+  let fullUrl = url;
+  if (!url.includes('://')) {
+    try { fullUrl = new URL(url, _docBase()).href; } catch (e) {}
+  }
+  fetch(fullUrl, { mode: 'no-cors', credentials: 'include' }).then(async resp => {
+    if (resp.ok || resp.type === 'opaque') {
+      let __ct = '';
+      try { __ct = (resp.headers.get('content-type') || '').toLowerCase(); } catch (e) {}
+      if (__ct.includes('pdf') || __ct.includes('wordprocessingml') || __ct === 'application/octet-stream') {
+        el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+        el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+        _registerIframe(el);
+        el.dispatchEvent(new Event('load'));
+        return;
+      }
+      const html = await resp.text();
+      el._iframeDoc = new _IframeDocument(html, fullUrl, el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+    } else {
+      el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+    }
+    _registerIframe(el);
+    el.dispatchEvent(new Event('load'));
+  }).catch(() => {
+    el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+    el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+    _registerIframe(el);
+    el.dispatchEvent(new Event('load'));
+  });
+}
+Object.defineProperty(globalThis, '__diting_loadIframeSrc', {
+  value: _loadIframeSrc, writable: true, enumerable: false, configurable: true,
+});
+(globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push('__diting_loadIframeSrc');
+
 globalThis.HTMLIFrameElement = _htmlInterface('HTMLIFrameElement', ['iframe']);
+Object.defineProperties(globalThis.HTMLIFrameElement.prototype, {
+  src: {
+    configurable: true, enumerable: true,
+    get: _resolvedSrcGet,
+    set(v) {
+      this.setAttribute('src', v);
+      if (v && v !== 'about:blank') _loadIframeSrc(this, v);
+    },
+  },
+  srcdoc: {
+    configurable: true, enumerable: true,
+    get() { return this.getAttribute('srcdoc') ?? ''; },
+    set(v) {
+      if (v === null || v === undefined) { this.removeAttribute('srcdoc'); return; }
+      this.setAttribute('srcdoc', v);
+    },
+  },
+  contentDocument: {
+    configurable: true, enumerable: true,
+    get() {
+      if (!this.isConnected) return null;
+      if (this._iframeDoc) {
+        const pageOrigin = (function () { try { return new URL(_domParse('document_url')).origin; } catch (e) { return ''; } })();
+        const iframeOrigin = (function (url) { try { return new URL(url).origin; } catch (e) { return ''; } })(this.src);
+        if (this.hasAttribute('srcdoc') || pageOrigin === iframeOrigin || this.src === '' || this.src === 'about:blank' || !this.src.includes('://')) {
+          return this._iframeDoc;
+        }
+        return null;
+      }
+      const lazyUrl = this.hasAttribute('srcdoc') ? 'about:srcdoc'
+        : ((this.src && this.src.includes('://')) ? this.src : 'about:blank');
+      __def(this, '_iframeDoc', new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', lazyUrl, this));
+      __def(this, '_iframeWin', new _IframeWindow(this._iframeDoc, lazyUrl));
+      return this._iframeDoc;
+    },
+  },
+  contentWindow: {
+    configurable: true, enumerable: true,
+    get() {
+      if (!this.isConnected) return null;
+      if (!this._iframeWin) this.contentDocument;
+      return this._iframeWin;
+    },
+  },
+});
 globalThis.HTMLCanvasElement = _htmlInterface('HTMLCanvasElement', ['canvas']);
 // HTMLMediaElement — Chrome's abstract layer for every media-state face
 // (paused/readyState/duration/play/…). #190: that face used to sit on
@@ -354,11 +476,40 @@ globalThis.HTMLMediaElement = class HTMLMediaElement extends globalThis.HTMLElem
     super(nid);
   }
 };
+Object.defineProperty(globalThis.HTMLMediaElement.prototype, 'src', {
+  configurable: true, enumerable: true,
+  get: _resolvedSrcGet,
+  set(v) {
+    this.setAttribute('src', v);
+    if (typeof v === 'string' && v.startsWith('blob:')
+        && globalThis.__mediaSources && globalThis.__mediaSources[v]) {
+      globalThis.__mediaSources[v]._attachToElement(this);
+    }
+  },
+});
 globalThis.HTMLVideoElement = _htmlInterface('HTMLVideoElement', ['video'], null, globalThis.HTMLMediaElement);
 globalThis.HTMLAudioElement = _htmlInterface('HTMLAudioElement', ['audio'], null, globalThis.HTMLMediaElement);
 globalThis.HTMLScriptElement = _htmlInterface('HTMLScriptElement', ['script']);
+Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'src', {
+  configurable: true, enumerable: true,
+  get: _resolvedSrcGet,
+  set(v) {
+    this.setAttribute('src', v);
+    if (v && this.isConnected) {
+      try { __prepareInsertedScript(this); } catch (e) {}
+    }
+  },
+});
 globalThis.HTMLStyleElement = _htmlInterface('HTMLStyleElement', ['style']);
+Object.defineProperty(globalThis.HTMLStyleElement.prototype, 'sheet', {
+  configurable: true, enumerable: true,
+  get() { return _elementSheet(this); },
+});
 globalThis.HTMLLinkElement = _htmlInterface('HTMLLinkElement', ['link']);
+Object.defineProperties(globalThis.HTMLLinkElement.prototype, {
+  href: { configurable: true, enumerable: true, get: _resolvedHrefGet, set(v) { this.setAttribute('href', v); } },
+  sheet: { configurable: true, enumerable: true, get() { return _elementSheet(this); } },
+});
 globalThis.HTMLMetaElement = _htmlInterface('HTMLMetaElement', ['meta']);
 globalThis.HTMLHeadElement = _htmlInterface('HTMLHeadElement', ['head']);
 globalThis.HTMLBodyElement = _htmlInterface('HTMLBodyElement', ['body'], [
@@ -425,25 +576,15 @@ HTMLSlotElement.prototype.assignedElements = function assignedElements(opts) {
 _markNative(HTMLSlotElement.prototype.assignedElements);
 _markNative(HTMLSlotElement.prototype.assignedNodes);
 
-globalThis.HTMLOptionElement = _htmlInterface('HTMLOptionElement', ['option']);
-// (#98) The .text IDL attributes Chrome exposes on script/anchor/option.
-// PDD's goods-list tracker scan reads `el.text` on every script element
-// without a src — external scripts have no children, so Chrome answers ""
-// where we answered undefined, and its `.indexOf` on that threw inside the
-// tracker inventory (2026-10-12). Getter/setter ride textContent, which is
-// the observable string for real markup (spec excludes script/style
-// descendants from option.text; those never occur inside options).
-for (const _if of [HTMLScriptElement, HTMLAnchorElement, HTMLOptionElement]) {
+// (#98) The .text IDL attributes Chrome exposes on script/anchor (option.text
+// lives in html_controls.js alongside HTMLOptionElement).
+for (const _if of [HTMLScriptElement, HTMLAnchorElement]) {
   Object.defineProperty(_if.prototype, 'text', {
     get() { return this.textContent; },
     set(v) { this.textContent = v; },
     configurable: true,
   });
 }
-globalThis.HTMLDataListElement = _htmlInterface('HTMLDataListElement', ['datalist']);
-globalThis.HTMLFieldSetElement = _htmlInterface('HTMLFieldSetElement', ['fieldset']);
-globalThis.HTMLLegendElement = _htmlInterface('HTMLLegendElement', ['legend']);
-globalThis.HTMLProgressElement = _htmlInterface('HTMLProgressElement', ['progress']);
 globalThis.HTMLDetailsElement = _htmlInterface('HTMLDetailsElement', ['details']);
 globalThis.HTMLDialogElement = _htmlInterface('HTMLDialogElement', ['dialog']);
 function _dialogClose(el, result, fireClose) {
@@ -515,51 +656,6 @@ Object.defineProperties(HTMLDialogElement.prototype, {
   },
 });
 
-
-// (#27 → 刀55) Element used to carry the whole kitchen sink of accessors
-// (everything the bootstrap reflects lived on Element.prototype), but Chrome
-// spreads them across the interfaces — `indeterminate` on
-// HTMLInputElement.prototype, `src` on HTMLImageElement.prototype, table
-// geometry on the table family. Each interface owns its level; code that
-// looks up a property ON the interface (getOwnPropertyDescriptor, for-in
-// over a direct prototype, zone.js patchProperty) finds it there. 刀55
-// inverted the old MIRROR into a MOVE: the same descriptors (same
-// getter/setter functions) are defined one level down — behavior on the
-// owning tags and bootstrap-internal reads are untouched — and then
-// element_sink.js (after the platform bundle) DELETES them from
-// Element.prototype, where Chrome has none of them (a <div> used to answer
-// .value/.rows/.href with guard-rejected ghosts).
-{
-  const _interfaceProps = {
-    HTMLAnchorElement: ['href', 'hash', 'host', 'hostname', 'origin', 'password', 'pathname', 'port', 'protocol', 'search', 'username', 'type'],
-    HTMLImageElement: ['src'],
-    HTMLInputElement: ['checked', 'indeterminate', 'value', 'files', 'form', 'type', 'size', 'maxLength', 'minLength', 'valueAsDate', 'valueAsNumber'],
-    HTMLSelectElement: ['selectedIndex', 'selectedOptions', 'options', 'value', 'form', 'type'],
-    HTMLOptionElement: ['selected', 'value', 'form'],
-    HTMLTextAreaElement: ['value', 'form', 'type', 'maxLength', 'minLength'],
-    HTMLButtonElement: ['form', 'type', 'value'],
-    HTMLLinkElement: ['sheet'],
-    HTMLStyleElement: ['sheet'],
-    HTMLLabelElement: ['htmlFor', 'form', 'control'],
-    HTMLDataListElement: ['options'],
-    HTMLIFrameElement: ['contentDocument', 'contentWindow', 'src', 'srcdoc'],
-    HTMLFieldSetElement: ['form', 'type'],
-    HTMLProgressElement: ['value'],
-    HTMLMeterElement: ['value'],
-  };
-  const _roOnly = new Set(['HTMLDataListElement.options', 'HTMLSelectElement.options']);
-  for (const [iname, props] of Object.entries(_interfaceProps)) {
-    const C = globalThis[iname];
-    if (!C || !C.prototype) continue;
-    for (const p of props) {
-      if (Object.prototype.hasOwnProperty.call(C.prototype, p)) continue;
-      const d = Object.getOwnPropertyDescriptor(globalThis.Element.prototype, p);
-      if (!d) continue;
-      if (_roOnly.has(iname + '.' + p) && d.get) Object.defineProperty(C.prototype, p, { get: d.get, enumerable: d.enumerable, configurable: d.configurable });
-      else Object.defineProperty(C.prototype, p, d);
-    }
-  }
-}
 
 // (#28 → M4 刀72) Real SVG interface chain. The #28 comment here claimed Chrome
 // routes SVG through HTMLElement; the Chrome 145 captures say otherwise: the
@@ -688,9 +784,20 @@ globalThis.SVGFEDropShadowElement = class SVGFEDropShadowElement extends globalT
   // The svg root itself.
   globalThis.__diting_svgTagMap.set("svg", globalThis.SVGSVGElement);
 
-  // SVG-owned members installed directly on their SVG prototypes (no longer
-  // bounced through Element.prototype + element_sink.js).
+  // SVG-owned members installed directly on their SVG prototypes.
+  const _svgHrefDesc = {
+    configurable: true, enumerable: true,
+    get() { return this.getAttribute("href") || ""; },
+    set(v) { this.setAttribute("href", v); },
+  };
+  const _svgTypeDesc = {
+    configurable: true, enumerable: true,
+    get() { return this.getAttribute("type") || ""; },
+    set(v) { this.setAttribute("type", v); },
+  };
   Object.defineProperties(globalThis.SVGAElement.prototype, {
+    href: _svgHrefDesc,
+    type: _svgTypeDesc,
     rel: {
       configurable: true, enumerable: true,
       get() { return this.getAttribute("rel") || ""; },
@@ -704,10 +811,20 @@ globalThis.SVGFEDropShadowElement = class SVGFEDropShadowElement extends globalT
       },
     },
   });
-  Object.defineProperty(globalThis.SVGStyleElement.prototype, 'disabled', {
-    configurable: true, enumerable: true,
-    get() { return this.hasAttribute("disabled"); },
-    set(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); },
+  for (const _C of [globalThis.SVGUseElement, globalThis.SVGImageElement, globalThis.SVGPatternElement, globalThis.SVGGradientElement]) {
+    Object.defineProperty(_C.prototype, 'href', _svgHrefDesc);
+  }
+  Object.defineProperties(globalThis.SVGStyleElement.prototype, {
+    disabled: {
+      configurable: true, enumerable: true,
+      get() { return this.hasAttribute("disabled"); },
+      set(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); },
+    },
+    type: _svgTypeDesc,
+    sheet: {
+      configurable: true, enumerable: true,
+      get() { return _elementSheet(this); },
+    },
   });
   const _viewBoxDesc = {
     configurable: true,
@@ -900,150 +1017,6 @@ _markNative(HTMLCanvasElement.prototype.getContext);
 _markNative(HTMLCanvasElement.prototype.toDataURL);
 _markNative(HTMLCanvasElement.prototype.toBlob);
 
-// selectionStart/End/Direction live on the two text-entry interfaces in
-// Chrome (刀55: they left Element.prototype with the rest of the sink).
-// Non-text inputs (checkbox/radio/button/file/…): the getters answer null
-// and the setters throw InvalidStateError — the same guard
-// setSelectionRange carries (obscura 11-04 absorption).
-const _ns_selTypeErr = function (el, method) {
-  const ty = String(el.getAttribute && el.getAttribute('type') || 'text').toLowerCase();
-  throw new DOMException(
-    "Failed to execute '" + method + "' on 'HTMLInputElement': The input element's type ('" + ty + "') does not support selection.",
-    'InvalidStateError');
-};
-for (const _C of [globalThis.HTMLInputElement, globalThis.HTMLTextAreaElement]) if (_C && !_C.prototype.selectionStart) {
-  Object.defineProperty(_C.prototype, 'selectionStart', {
-    get: function() {
-      if (!_ns_isTextEntry(this)) return null;
-      return _ns_selectionStart.get(this) ?? 0;
-    },
-    set: function(v) {
-      if (!_ns_isTextEntry(this)) _ns_selTypeErr(this, 'selectionStart');
-      const len = String(this.value == null ? '' : this.value).length;
-      const n = v == null ? 0 : Math.max(0, parseInt(v, 10) || 0);
-      _ns_selectionStart.set(this, Math.min(n, len));
-      _ns_mirrorSelection(this);
-    },
-    enumerable: true,
-    configurable: true
-  });
-}
-
-for (const _C of [globalThis.HTMLInputElement, globalThis.HTMLTextAreaElement]) if (_C && !_C.prototype.selectionEnd) {
-  Object.defineProperty(_C.prototype, 'selectionEnd', {
-    get: function() {
-      if (!_ns_isTextEntry(this)) return null;
-      return _ns_selectionEnd.get(this) ?? 0;
-    },
-    set: function(v) {
-      if (!_ns_isTextEntry(this)) _ns_selTypeErr(this, 'selectionEnd');
-      const len = String(this.value == null ? '' : this.value).length;
-      const n = v == null ? 0 : Math.max(0, parseInt(v, 10) || 0);
-      _ns_selectionEnd.set(this, Math.min(n, len));
-      _ns_mirrorSelection(this);
-    },
-    enumerable: true,
-    configurable: true
-  });
-}
-
-for (const _C of [globalThis.HTMLInputElement, globalThis.HTMLTextAreaElement]) if (_C && !_C.prototype.selectionDirection) {
-  Object.defineProperty(_C.prototype, 'selectionDirection', {
-    get: function() {
-      return _ns_selectionDir.get(this) ?? 'none';
-    },
-    set: function(v) {
-      _ns_selectionDir.set(this, v === 'forward' || v === 'backward' ? v : 'none');
-    },
-    enumerable: true,
-    configurable: true
-  });
-}
-
-// setSelectionRange - set text selection range (input/textarea, 刀55).
-// Non-text inputs throw InvalidStateError before touching anything
-// (obscura 11-04): Chrome keeps the throw even for out-of-range args.
-for (const _C of [globalThis.HTMLInputElement, globalThis.HTMLTextAreaElement]) if (_C && !_C.prototype.setSelectionRange) {
-  _C.prototype.setSelectionRange = function setSelectionRange(start, end) {
-    if (!_ns_isTextEntry(this)) _ns_selTypeErr(this, 'setSelectionRange');
-    let direction = arguments[2];
-    start = Math.max(0, parseInt(start, 10) || 0);
-    end = Math.max(0, parseInt(end, 10) || 0);
-    direction = direction === 'forward' || direction === 'backward' ? direction : 'none';
-    _ns_selectionStart.set(this, start);
-    _ns_selectionEnd.set(this, end);
-    _ns_selectionDir.set(this, direction);
-    _ns_mirrorSelection(this);
-  };
-  _markNative(_C.prototype.setSelectionRange);
-}
-
-// setRangeText - replace selection with text (input/textarea, 刀55).
-// Selection semantics pinned against real Chrome 157 (obscura #1414
-// absorption): an empty value inserts fine (no early return), 'preserve'
-// keys off the PRE-CALL selection — intersecting the replaced span selects
-// the replacement, before it stays put, strictly after it shifts by the
-// length delta.
-for (const _C of [globalThis.HTMLInputElement, globalThis.HTMLTextAreaElement]) if (_C && !_C.prototype.setRangeText) {
-  _C.prototype.setRangeText = function setRangeText(replacement) {
-    if (!_ns_isTextEntry(this)) _ns_selTypeErr(this, 'setRangeText');
-    const strVal = String(this.value ?? '');
-    const start = arguments[1] === undefined ? (this.selectionStart ?? 0) : Math.max(0, parseInt(arguments[1], 10) || 0);
-    const end = arguments[2] === undefined ? (this.selectionEnd ?? 0) : Math.max(0, parseInt(arguments[2], 10) || 0);
-    const repl = String(replacement);
-    // Snapshot the selection BEFORE `this.value =` — the value setter resets
-    // the selection WeakMaps to the new length, and 'preserve' keys off the
-    // pre-call selection.
-    const oldStart = _ns_selectionStart.get(this) ?? start;
-    const oldEnd = _ns_selectionEnd.get(this) ?? end;
-    const newValue = strVal.slice(0, start) + repl + strVal.slice(end);
-    this.value = newValue;
-    const selectMode = arguments[3] || 'preserve';
-    if (selectMode === 'select') {
-      _ns_selectionStart.set(this, start);
-      _ns_selectionEnd.set(this, start + repl.length);
-      _ns_selectionDir.set(this, 'none');
-    } else if (selectMode === 'start') {
-      _ns_selectionStart.set(this, start);
-      _ns_selectionEnd.set(this, start);
-      _ns_selectionDir.set(this, 'none');
-    } else if (selectMode === 'end') {
-      _ns_selectionStart.set(this, start + repl.length);
-      _ns_selectionEnd.set(this, start + repl.length);
-      _ns_selectionDir.set(this, 'none');
-    } else {
-      // 'preserve' (pinned on real Chrome 157): a selection intersecting the
-      // replaced span selects the replacement; one outside it stays put or
-      // shifts by the length delta.
-      if (oldStart < end && oldEnd > start) {
-        _ns_selectionStart.set(this, start);
-        _ns_selectionEnd.set(this, start + repl.length);
-      } else {
-        // strictly after the span shifts by the delta; at-or-before stays
-        const shift = (p) => (p > end ? p + repl.length - (end - start) : p);
-        _ns_selectionStart.set(this, Math.min(shift(oldStart), newValue.length));
-        _ns_selectionEnd.set(this, Math.min(shift(oldEnd), newValue.length));
-      }
-    }
-    _ns_mirrorSelection(this);
-  };
-  _markNative(_C.prototype.setRangeText);
-}
-
-// select - select all text in the element (input/textarea, 刀55)
-for (const _C of [globalThis.HTMLInputElement, globalThis.HTMLTextAreaElement]) if (_C && !_C.prototype.select) {
-  _C.prototype.select = function select() {
-    const val = this.value;
-    if (val === undefined || val === null) return;
-    const len = String(val).length;
-    _ns_selectionStart.set(this, 0);
-    _ns_selectionEnd.set(this, len);
-    _ns_selectionDir.set(this, 'none');
-    _ns_mirrorSelection(this);
-  };
-  _markNative(_C.prototype.select);
-}
-
 if (typeof Image === 'undefined') {
   // In a real browser `new Image()` is `document.createElement('img')`, i.e. a
   // full HTMLImageElement. A plain-class shim has no `.style`, so
@@ -1166,24 +1139,6 @@ if (typeof Audio === 'undefined') {
     return a;
   };
   globalThis.Audio.prototype = globalThis.HTMLAudioElement.prototype;
-}
-
-// `new Option(text, value, defaultSelected, selected)` — the legacy factory for
-// <option>. Same shape as `new Image()`: build a real element so value/selected
-// semantics above and select.add()/appendChild all work. Framework form code
-// (glama.ai admin) populates selects this way; `Option is not defined` killed
-// its hydration. option.text mirrors textContent (instance-level: parsed
-// <option> elements keep their existing surface).
-if (typeof Option === 'undefined') {
-  globalThis.Option = function Option(text, value, defaultSelected, selected) {
-    const opt = document.createElement('option');
-    if (text !== undefined && text !== null) opt.textContent = String(text);
-    if (value !== undefined && value !== null) opt.setAttribute('value', String(value));
-    if (defaultSelected) opt.setAttribute('selected', '');
-    if (selected) opt.selected = true;
-    return opt;
-  };
-  globalThis.Option.prototype = globalThis.HTMLOptionElement ? globalThis.HTMLOptionElement.prototype : (globalThis.HTMLElement ? globalThis.HTMLElement.prototype : globalThis.Element.prototype);
 }
 
 // (#37) The window-reflecting on* family on HTMLBodyElement. Chrome 152:

@@ -1672,10 +1672,10 @@ async fn htmlcollection_family_matches_chrome_truth() {
 /// historically reflected every HTML/SVG member onto Element.prototype
 /// with localName guards ("the kitchen sink"): a <div> answered .value/
 /// .rows/.href, for-in over any element exposed all of them, and Chrome
-/// has none of it. The sink moved to the interfaces that own it (the
-/// bootstrap _interfaceProps MOVE table + SVG homes in element_sink.js);
-/// this pins the graveyard shut — a new Element member Chrome doesn't
-/// have fails here, and belongs in element_sink.js's delete list instead.
+/// has none of it. Every HTML/SVG member now lives directly on the
+/// interface prototype that owns it (htmlelem.js / html_table.js /
+/// html_controls.js / platform/), and element_sink.js has been retired.
+/// This pins Element.prototype shut — any non-Chrome member fails here.
 #[tokio::test(flavor = "current_thread")]
 async fn element_prototype_members_match_chrome_truth() {
     let mut rt = setup_runtime("<html><body></body></html>");

@@ -56,3 +56,27 @@ for (const name of ['HTMLObjectElement', 'HTMLOutputElement', 'HTMLFieldSetEleme
     if (d && !Object.prototype.hasOwnProperty.call(proto, m)) Object.defineProperty(proto, m, d);
   }
 }
+
+// Form association, labelable members, and hyperlink URL decomposition for
+// interfaces minted here (object, output, meter, area): borrowed directly
+// from HTMLButtonElement / HTMLAnchorElement instead of bouncing through
+// Element.prototype.
+const _copyOwn = (dstName, srcProto, props) => {
+  const proto = globalThis[dstName] && globalThis[dstName].prototype;
+  if (!proto || !srcProto) return;
+  for (const m of props) {
+    if (Object.prototype.hasOwnProperty.call(proto, m)) continue;
+    const d = Object.getOwnPropertyDescriptor(srcProto, m);
+    if (d) Object.defineProperty(proto, m, d);
+  }
+};
+if (typeof HTMLButtonElement === 'function') {
+  _copyOwn('HTMLObjectElement', HTMLButtonElement.prototype, ['form']);
+  _copyOwn('HTMLOutputElement', HTMLButtonElement.prototype, ['form', 'labels']);
+  _copyOwn('HTMLMeterElement', HTMLButtonElement.prototype, ['labels']);
+}
+if (typeof globalThis.HTMLAnchorElement === 'function') {
+  _copyOwn('HTMLAreaElement', globalThis.HTMLAnchorElement.prototype, [
+    'href', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin',
+  ]);
+}

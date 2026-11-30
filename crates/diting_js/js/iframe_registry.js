@@ -109,9 +109,9 @@ function _registerIframesIn(node, scan) {
     // (#121's sucai-selector iframe). _loadIframeSrc's flag collapses the
     // repeat against the post-navigation scan and the write-path scan.
     // srcdoc iframes navigate on insertion the same way (and win over src).
-    if (f.hasAttribute('srcdoc')) { f._loadIframeSrc('about:srcdoc'); continue; }
+    if (f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; }
     const s = f.getAttribute('src');
-    if (s && s !== 'about:blank') f._loadIframeSrc(s); else __iframeBlankLoad(f);
+    if (s && s !== 'about:blank') globalThis.__diting_loadIframeSrc(f, s); else __iframeBlankLoad(f);
   }
 }
 
