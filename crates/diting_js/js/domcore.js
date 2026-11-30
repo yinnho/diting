@@ -28,12 +28,8 @@ class Node {
   get nodeType() { return _OPS.op_node_type(this._nid); }
   get nodeName() { return _OPS.op_node_name(this._nid) || ""; }
   get ownerDocument() { const m = globalThis.__diting_ownerDocs; return (m && m.get(this)) || globalThis.document; }
-  // One typed crossing (Phase 5 刀1): the chain walk this replaced paid a
-  // parentNode edge read per hop and replicated shadow-including semantics
-  // in JS — the tree answers the same verdict in a single ancestor walk,
-  // with nothing cached on either side. Lives on Node.prototype proper:
-  // an Element-class home gets sinked (Chrome owns it on Node), and the
-  // conditional fallback below never fires.
+  // Shadow-including connectivity verdict from the Rust DOM tree in one call.
+  // Lives on Node.prototype (per DOM spec & Chrome).
   get isConnected() { return _OPS.op_is_connected(this._nid); }
   // https://dom.spec.whatwg.org/#dom-node-baseuri
   get baseURI() {
