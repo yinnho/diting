@@ -3,7 +3,10 @@
 #[cfg(feature = "screenshot")]
 use std::collections::HashMap;
 
+#[cfg(not(feature = "screenshot"))]
 use diting_dom::DomTree;
+#[cfg(feature = "screenshot")]
+use diting_dom::{DomTree, NodeData, NodeId};
 
 #[cfg(feature = "screenshot")]
 use super::cssom_value::{self, cb_inline_for, computed_style_value};
@@ -17,6 +20,86 @@ use super::layout_run::{
 };
 use super::text_geom;
 use super::JsState;
+
+/// Native Rust hit-test over the cached layout run (`rects` + `sticky_shifts` +
+/// `local_geom` transform inverse check + `paint_order` ranking). Replaces the
+/// JS-side full-DOM `querySelectorAll('*')` + N×`getBoundingClientRect()` loop
+/// that caused multi-second stalls on heavy SPAs running grid white-screen probes.
+#[cfg(feature = "screenshot")]
+pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -> Option<Vec<i32>> {
+    let epoch = dom.epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let (sx, sy) = gs.scroll_offset;
+    let gx = x + sx;
+    let gy = y + sy;
+    let shifts = sticky_shifts(gs, dom);
+    let doc_el = dom.children(dom.document()).into_iter().find(|id| {
+        dom.with_node(*id, |n| n.as_element().is_some())
+            .unwrap_or(false)
+    });
+    let doc_body = doc_el.and_then(|html| {
+        dom.children(html).into_iter().find(|id| {
+            dom.with_node(*id, |n| match &n.data {
+                NodeData::Element { name, .. } => {
+                    name.ns == diting_html5ever::ns!(html)
+                        && (name.local.as_str() == "body" || name.local.as_str() == "frameset")
+                }
+                _ => false,
+            })
+            .unwrap_or(false)
+        })
+    });
+    let guard = gs.layout_cache.borrow();
+    let (_, (rects, order, _, _, local_geom, _, _)) =
+        guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let mut cands: Vec<NodeId> = Vec::new();
+    for (&nid, &[rx, ry, rw, rh]) in rects.iter() {
+        if Some(nid) == doc_el || Some(nid) == doc_body {
+            continue;
+        }
+        if rw == 0.0 || rh == 0.0 {
+            continue;
+        }
+        let sh = shifts.get(&nid).copied().unwrap_or([0.0, 0.0]);
+        let left = rx + sh[0] - sx;
+        let top = ry + sh[1] - sy;
+        if !(x >= left && x < left + rw && y >= top && y < top + rh) {
+            continue;
+        }
+        if let Some(([lx0, ly0, lw, lh], [a, b, c, d, e, f])) = local_geom.get(&nid).copied() {
+            if b != 0.0 || c != 0.0 {
+                let det = a * d - b * c;
+                if det != 0.0 {
+                    let tx = e + sh[0];
+                    let ty = f + sh[1];
+                    let lx = (d * (gx - tx) - c * (gy - ty)) / det;
+                    let ly = (a * (gy - ty) - b * (gx - tx)) / det;
+                    if lx < lx0 || lx >= lx0 + lw || ly < ly0 || ly >= ly0 + lh {
+                        continue;
+                    }
+                }
+            }
+        }
+        cands.push(nid);
+    }
+    if cands.len() > 1 {
+        let rank_of = |nid: NodeId| -> i32 {
+            let mut cur = Some(nid);
+            while let Some(id) = cur {
+                if let Some(pos) = order.iter().position(|&o| o == id) {
+                    return pos as i32;
+                }
+                cur = dom.get_node(id).and_then(|n| n.parent);
+            }
+            -1
+        };
+        let mut ranked: Vec<(i32, NodeId)> =
+            cands.into_iter().map(|id| (rank_of(id), id)).collect();
+        ranked.sort_by(|(ra, a), (rb, b)| rb.cmp(ra).then_with(|| b.raw().cmp(&a.raw())));
+        return Some(ranked.into_iter().map(|(_, id)| id.raw() as i32).collect());
+    }
+    Some(cands.into_iter().map(|id| id.raw() as i32).collect())
+}
 
 /// `op_dom` family: external stylesheets, resource timings, CSS rule parsing.
 pub(crate) fn dom_cmd_sheets(

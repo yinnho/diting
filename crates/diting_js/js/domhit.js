@@ -77,6 +77,12 @@ function __ditingPointArgs(name, n, x, y) {
   }
 }
 
+// Cached fallback hit table for builds without native layout (non-screenshot)
+// or fabricated _IframeDocument subtrees: avoids re-querying the entire DOM and
+// re-computing N rects on every point of a multi-point grid scan (e.g. arms /
+// aplus white-screen probes calling elementsFromPoint 100+ times back-to-back).
+var _hitCache = null;
+
 // Shared candidate walk: every non-root element whose rect contains
 // (x, y), sorted front-to-back by (paint rank, document order). Invalid
 // coordinates return null so both entry points can distinguish "miss"
@@ -88,39 +94,51 @@ function __ditingHitCandidates(x, y) {
   var w = (typeof window !== 'undefined' && window.innerWidth) || 1280;
   var h = (typeof window !== 'undefined' && window.innerHeight) || 720;
   if (x < 0 || y < 0 || x > w || y > h) return null;
-  // Containment compares client-to-client: gBCR serves client-space
-  // boxes (doc-space layout rects minus the root scroll, sticky shift
-  // included), so the raw query point is already in the right space —
-  // no scroll ride. The local_geom inverse-map below still needs the
-  // DOC-space point (layout geometry is scroll-blind), and only the
-  // main document rides the root scroll — frame content scroll is not
-  // mirrored yet, so borrowing the MAIN page's scroll would poison
-  // every in-frame hit test.
   var mainDoc = (typeof document !== 'undefined' && this === document);
+  // Native Rust fast path: scans cached layout rects + sticky shifts +
+  // transform inverse checks + paint order in one crossing (zero JS wrapper
+  // materialization for non-matching nodes).
+  if (mainDoc) {
+    var nativeIds = _OPS.op_hit_test_point(x, y);
+    if (nativeIds !== null) {
+      var out = [];
+      for (var ni = 0; ni < nativeIds.length; ni++) {
+        var el = _wrapEl(nativeIds[ni]);
+        if (el) out.push(el);
+      }
+      return out;
+    }
+  }
   var qx = x;
   var qy = y;
-  var gx = mainDoc ? x + (globalThis.scrollX || 0) : x;
-  var gy = mainDoc ? y + (globalThis.scrollY || 0) : y;
-  var all = __ditingHitUniverse(this.querySelectorAll('*'));
-  var rank = __ditingPaintRanks();
+  var sx = mainDoc ? (globalThis.scrollX || 0) : 0;
+  var sy = mainDoc ? (globalThis.scrollY || 0) : 0;
+  var gx = x + sx;
+  var gy = y + sy;
+  var epoch = _ditingEpochNow();
+  var cache = _hitCache;
+  if (!cache || cache.doc !== this || cache.epoch !== epoch || cache.sx !== sx || cache.sy !== sy || cache.w !== w || cache.h !== h) {
+    var all = __ditingHitUniverse(this.querySelectorAll('*'));
+    var docEl = this.documentElement;
+    var docBody = this.body;
+    var rank = __ditingPaintRanks();
+    var entries = [];
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (!el || !el.getBoundingClientRect) continue;
+      if (el === docEl || el === docBody) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      entries.push(r.left, r.top, r.right, r.bottom, el);
+    }
+    cache = _hitCache = { doc: this, epoch: epoch, sx: sx, sy: sy, w: w, h: h, rank: rank, entries: entries };
+  }
+  var entries = cache.entries;
+  var rank = cache.rank;
   var cands = [];
-  for (var i = 0; i < all.length; i++) {
-    var el = all[i];
-    if (!el || !el.getBoundingClientRect) continue;
-    // documentElement / body span the viewport; skip them so we pick a
-    // real descendant instead of falling back to <html>/<body>.
-    if (el === this.documentElement || el === this.body) continue;
-    var r = el.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0) continue;
-    // Half-open [left,right)×[top,bottom): Chrome / obscura #1164 exclude
-    // the right and bottom edges so adjacent boxes don't double-hit.
-    if (qx >= r.left && qx < r.right && qy >= r.top && qy < r.bottom) {
-      // Transform-tainted boxes (blitz #663 family): a rotated/skewed
-      // element's mapped bounding box swallows corners no pixel of the
-      // element covers. With local geometry available and a non-diagonal
-      // total map, inverse-map the hit point (same space the mapped
-      // rects live in) and keep only true-shape containment; diagonal
-      // maps keep the AABB path, which is exact for them.
+  for (var ei = 0; ei < entries.length; ei += 5) {
+    if (qx >= entries[ei] && qx < entries[ei + 2] && qy >= entries[ei + 1] && qy < entries[ei + 3]) {
+      var el = entries[ei + 4];
       var outside = false;
       try {
         if (el._nid !== undefined) {
@@ -145,8 +163,6 @@ function __ditingHitCandidates(x, y) {
   }
   if (!cands.length) return cands;
   cands.sort(function(a, b) {
-    // No paint table (default build / synthetic grid): document order,
-    // deepest (highest nid) wins — the pre-#738 behavior.
     if (!rank) return (b._nid | 0) - (a._nid | 0);
     return __ditingPaintRankOf(b, rank) - __ditingPaintRankOf(a, rank)
       || (b._nid | 0) - (a._nid | 0);

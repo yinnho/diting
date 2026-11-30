@@ -31,6 +31,7 @@ class _IframeDocument {
     // this stamp instead.
     this._root._isIframeDocRoot = true;
     this._root._ownerDoc = this;
+    globalThis.__diting_iframeDocCount = (globalThis.__diting_iframeDocCount || 0) + 1;
     // Keep <head> content as real nodes (not just strip it for the body
     // extract): srcdoc documents run their head scripts (see
     // _runSrcdocScripts), and title/meta land in the tree where

@@ -10,7 +10,9 @@ use super::dom_cmds::{
     dom_cmd_attr_state, dom_cmd_create, dom_cmd_document, dom_cmd_mutate, dom_cmd_tree,
 };
 #[cfg(feature = "screenshot")]
-use super::dom_style::{attr_write_is_layout_inert, style_write_is_paint_only};
+use super::dom_style::{
+    attr_write_is_layout_inert, hit_test_point_impl, style_write_is_paint_only,
+};
 use super::dom_style::{dom_cmd_geometry, dom_cmd_scroll_style, dom_cmd_sheets};
 use super::SharedState;
 
@@ -877,6 +879,48 @@ impl ToV8Object for NodeIdList {
             .map(|nid| v8::Integer::new(scope, *nid).into())
             .collect::<Vec<v8::Local<v8::Value>>>();
         Ok(v8::Array::new_with_elements(scope, &elements).into())
+    }
+}
+
+pub(super) struct NullableNodeIdList(Option<Vec<i32>>);
+
+impl ToV8Object for NullableNodeIdList {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        match self.0 {
+            Some(ids) => NodeIdList(ids).to_v8_object(scope),
+            None => Ok(v8::null(scope).into()),
+        }
+    }
+}
+
+/// Native hit-test for `document.elementFromPoint` / `elementsFromPoint`.
+/// Returns front-to-back matching element `NodeId`s when a layout run is
+/// available (`screenshot` feature), or `null` to fall back to the JS grid.
+#[diting_op]
+#[object]
+pub(super) fn op_hit_test_point(
+    state: &OpState,
+    x: f64,
+    y: f64,
+) -> Result<NullableNodeIdList, deno_error::JsErrorBox> {
+    #[cfg(feature = "screenshot")]
+    {
+        let gs = state.borrow::<SharedState>().clone();
+        let gs = gs.borrow();
+        let Some(dom) = &gs.dom else {
+            return Ok(NullableNodeIdList(None));
+        };
+        Ok(NullableNodeIdList(hit_test_point_impl(
+            &gs, dom, x as f32, y as f32,
+        )))
+    }
+    #[cfg(not(feature = "screenshot"))]
+    {
+        let _ = (state, x, y);
+        Ok(NullableNodeIdList(None))
     }
 }
 

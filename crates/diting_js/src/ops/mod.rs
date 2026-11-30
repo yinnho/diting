@@ -130,6 +130,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_get_scroll_y(),
         dom::op_set_scroll_x(),
         dom::op_set_scroll_y(),
+        dom::op_hit_test_point(),
         dom::op_query_selector(),
         dom::op_query_selector_all(),
         dom::op_document_body(),

@@ -156,6 +156,12 @@ function _ditingFontBox(el) {
 // can't do this — it answers the MAIN document for every element, including
 // iframe-doc ones.
 function _ditingIframeDoc(el) {
+  // Fast path: when no fabricated _IframeDocument exists in this realm, or
+  // the element is connected to the main document (iframe doc roots live in
+  // detached subtrees), skip the parentNode chain walk entirely.
+  if (!globalThis.__diting_iframeDocCount || (el._nid != null && _OPS.op_is_connected(el._nid))) {
+    return null;
+  }
   for (let n = el; n; n = n.parentNode) {
     if (n._isIframeDocRoot) return n._ownerDoc;
   }

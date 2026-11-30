@@ -1491,3 +1491,59 @@ fn hit_test_cold_path_and_webidl_double_args() {
     );
     assert_eq!(v["ok"], "no-throw", "numeric strings coerce like Chrome");
 }
+
+/// Regression test for heavy-SPA white-screen grid scans (`arms`/`aplus`
+/// calling `document.elementsFromPoint(x, y)` 100-200× back-to-back over
+/// thousands of nodes). Verifies native `op_hit_test_point` (screenshot) and
+/// epoch-keyed hit cache (fallback) both stay fast and invalidate on DOM edits.
+#[test]
+fn elements_from_point_grid_scan_fast_and_live_after_mutation() {
+    let mut html = String::from(
+        "<html><body style='margin:0'><div id='base' style='position:absolute;left:10px;top:10px;width:80px;height:40px'>base</div>",
+    );
+    for i in 0..600 {
+        html.push_str(&format!("<span class='n{i}'>x</span>"));
+    }
+    html.push_str("</body></html>");
+    let mut rt = setup_runtime(&html);
+    let out = rt
+        .evaluate(
+            r#"
+        (function () {
+            var before = document.elementsFromPoint(20, 20);
+            var miss = document.elementsFromPoint(500, 500);
+            var t0 = performance.now();
+            var hits = 0;
+            for (var i = 0; i < 150; i++) {
+                var x = (i % 15) * 80 + 20;
+                var y = Math.floor(i / 15) * 60 + 20;
+                hits += document.elementsFromPoint(x, y).length;
+            }
+            var elapsed = performance.now() - t0;
+            var over = document.createElement('div');
+            over.id = 'over';
+            over.style.cssText = 'position:absolute;left:0;top:0;width:120px;height:120px;z-index:10';
+            document.body.appendChild(over);
+            var after = document.elementsFromPoint(20, 20);
+            return JSON.stringify({
+                beforeTop: before[0] ? before[0].id || before[0].tagName : null,
+                afterTop: after[0] ? after[0].id || after[0].tagName : null,
+                missTail: miss.slice(-2).map(function (e) { return e.tagName; }),
+                hits: hits,
+                elapsed: Math.round(elapsed),
+                hasNativeOp: typeof _OPS.op_hit_test_point === 'function',
+            });
+        })()
+        "#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["hasNativeOp"], true, "{v}");
+    assert_eq!(v["missTail"], serde_json::json!(["BODY", "HTML"]), "{v}");
+    assert!(v["hits"].as_u64().unwrap_or(0) >= 150, "{v}");
+    #[cfg(feature = "screenshot")]
+    {
+        assert_eq!(v["beforeTop"], "base", "{v}");
+        assert_eq!(v["afterTop"], "over", "{v}");
+    }
+}

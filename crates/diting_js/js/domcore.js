@@ -2440,7 +2440,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
     var cands = __ditingHitCandidates.call(this, x, y);
     if (cands === null) return [];
     if (!cands.length) {
-      var el = this.elementFromPoint(x, y); // body fallback, as before
+      var el = this.body || this.documentElement || null;
       if (el) cands.push(el);
     }
     // Chrome ends the stack with <body> then <html> (obscura PR #848): both
