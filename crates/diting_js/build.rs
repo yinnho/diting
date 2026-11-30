@@ -171,6 +171,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("domdocurl.js", include_str!("js/domdocurl.js")),
     // Phase 7 batch 4: spec prototype patches (import/adopt/toggle/hit-test).
     ("dompatch.js", include_str!("js/dompatch.js")),
+    // Phase 7 batch 5: Element/CharacterData spec member patches.
+    ("dommembers.js", include_str!("js/dommembers.js")),
     ("htmlinputconv.js", include_str!("js/htmlinputconv.js")),
     ("domreflect.js", include_str!("js/domreflect.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
