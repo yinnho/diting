@@ -730,13 +730,6 @@ function _htmlAttrName(el, n) {
 // Shared memo behind the dataset getter's attrFor (see there for why).
 const _attrForMemo = new Map();
 
-// Attribute writes are hot. Their op returns the literal `true` when neither
-// a named-access delta nor a CE reaction exists, so object responses are the
-// only payload worth JSON-parsing.
-function _domAttrWrite(cmd, nid, args) {
-  const raw = _dom(cmd, nid, args);
-  return raw.length > 4 ? JSON.parse(raw) : null;
-}
 // innerText machinery lives in js/inner_text.js (god-file split, ratchet repay);
 // the getter below reads it at call time through the d()-published hidden globals.
 class Element extends Node {

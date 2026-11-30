@@ -232,68 +232,6 @@ pub(crate) fn dom_cmd_document(
     })
 }
 
-/// `op_dom` family: selector queries and matching.
-pub(crate) fn dom_cmd_query(
-    _gs: &JsState,
-    dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        "get_element_by_id" => dom
-            .get_element_by_id(&arg1)
-            .map(|id| id.index().to_string())
-            .unwrap_or("-1".into()),
-        "query_selector" => dom
-            .query_selector(&arg1)
-            .ok()
-            .flatten()
-            .map(|id| id.index().to_string())
-            .unwrap_or("-1".into()),
-        "query_selector_all" => {
-            let ids: Vec<i32> = dom
-                .query_selector_all(&arg1)
-                .ok()
-                .map(|ids| ids.iter().map(|id| id.index() as i32).collect())
-                .unwrap_or_default();
-            serde_json::to_string(&ids).unwrap_or("[]".into())
-        }
-        "query_selector_scoped" => {
-            let root_nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.query_selector_from(NodeId::new(root_nid), &arg2)
-                .ok()
-                .flatten()
-                .map(|id| id.index().to_string())
-                .unwrap_or("-1".into())
-        }
-        "query_selector_all_scoped" => {
-            let root_nid = arg1.parse::<u32>().unwrap_or(0);
-            let ids: Vec<i32> = dom
-                .query_selector_all_from(NodeId::new(root_nid), &arg2)
-                .ok()
-                .map(|ids| ids.iter().map(|id| id.index() as i32).collect())
-                .unwrap_or_default();
-            serde_json::to_string(&ids).unwrap_or("[]".into())
-        }
-        // Single-element match with `:scope` bound to the element itself
-        // (Element.matches semantics). "0" on a parse error, mirroring how the
-        // query ops return empty results rather than surfacing the error.
-        "matches_selector" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            if dom
-                .matches_selector(NodeId::new(nid), &arg2)
-                .unwrap_or(false)
-            {
-                "1".into()
-            } else {
-                "0".into()
-            }
-        }
-        _ => return Err((arg1, arg2)),
-    })
-}
-
 /// `op_dom` family: node identity and tree/shadow navigation.
 pub(crate) fn dom_cmd_tree(
     _gs: &JsState,
@@ -303,61 +241,6 @@ pub(crate) fn dom_cmd_tree(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "node_type" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.get_node(NodeId::new(nid))
-                .map(|n| match &n.data {
-                    NodeData::Document => "9",
-                    NodeData::DocumentFragment => "11",
-                    NodeData::Element { .. } => "1",
-                    NodeData::Text { .. } => "3",
-                    NodeData::Comment { .. } => "8",
-                    NodeData::Doctype { .. } => "10",
-                    NodeData::ProcessingInstruction { .. } => "7",
-                })
-                .unwrap_or("0")
-                .into()
-        }
-        "node_name" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let name: String = dom
-                .get_node(NodeId::new(nid))
-                .map(|n| match &n.data {
-                    NodeData::Document => "#document".to_string(),
-                    NodeData::DocumentFragment => "#document-fragment".to_string(),
-                    NodeData::Element { name, .. } => {
-                        if name.ns == diting_html5ever::ns!(html) {
-                            name.local.as_str().to_ascii_uppercase()
-                        } else {
-                            name.local.as_str().to_string()
-                        }
-                    }
-                    NodeData::Text { .. } => "#text".to_string(),
-                    NodeData::Comment { .. } => "#comment".to_string(),
-                    NodeData::Doctype { name, .. } => name.clone(),
-                    NodeData::ProcessingInstruction { target, .. } => target.clone(),
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&name).unwrap_or("\"\"".into())
-        }
-        "text_content" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            serde_json::to_string(&dom.text_content(NodeId::new(nid))).unwrap_or("\"\"".into())
-        }
-        "parent_node" | "first_child" | "last_child" | "next_sibling" | "prev_sibling" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.get_node(NodeId::new(nid))
-                .and_then(|n| match cmd {
-                    "parent_node" => n.parent,
-                    "first_child" => n.first_child,
-                    "last_child" => n.last_child,
-                    "next_sibling" => n.next_sibling,
-                    "prev_sibling" => n.prev_sibling,
-                    _ => None,
-                })
-                .map(|id| id.index().to_string())
-                .unwrap_or("-1".into())
-        }
         "next_in_subtree" => {
             let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
@@ -452,24 +335,6 @@ pub(crate) fn dom_cmd_tree(
                 None => "null".into(),
             }
         }
-        "child_nodes" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let ids: Vec<i32> = dom
-                .children(NodeId::new(nid))
-                .iter()
-                .map(|id| id.index() as i32)
-                .collect();
-            serde_json::to_string(&ids).unwrap_or("[]".into())
-        }
-        "tag_name" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let name = dom.get_node(NodeId::new(nid)).and_then(|n| n.as_element().map(|name|
-                // HTML elements read uppercase (Chrome tagName convention);
-                // XML-namespace elements keep their source case.
-                if name.ns == diting_html5ever::ns!(html) { name.local.as_str().to_ascii_uppercase() } else { name.local.as_str().to_string() }
-            )).unwrap_or_default();
-            serde_json::to_string(&name).unwrap_or("\"\"".into())
-        }
         // True per-node namespace from the tree (parsed SVG children inherit
         // theirs from the html5ever foreign-content parse; create_element
         // records what the caller passed). The JS-side namespaceURI getter
@@ -488,20 +353,13 @@ pub(crate) fn dom_cmd_tree(
 
 /// `op_dom` family: attributes and live form/interaction state.
 pub(crate) fn dom_cmd_attr_state(
-    gs: &JsState,
+    _gs: &JsState,
     dom: &DomTree,
     cmd: &str,
     arg1: String,
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "get_attribute" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let val = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| n.get_attribute(&arg2).map(|s| s.to_string()));
-            serde_json::to_string(&val).unwrap_or("null".into())
-        }
         // Namespace reads now that the tree owns attribute namespaces
         // (刀4): arg2 for the pair lookups is "ns\0local" with an empty ns
         // standing for the null namespace. get_attribute_ns is the value
@@ -571,30 +429,6 @@ pub(crate) fn dom_cmd_attr_state(
                 })
                 .unwrap_or_default();
             serde_json::to_string(&names).unwrap_or("[]".into())
-        }
-        "set_attribute" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            let mut parts = arg2.split('\0');
-            let write = if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
-                let ns = parts.next().filter(|v| !v.is_empty());
-                set_attribute_impl(gs, dom, node_id, name, value, ns)
-            } else {
-                SetAttrWrite::default()
-            };
-            if write.nd.is_none() && write.ce.is_none() && !write.sh && !write.mo {
-                "true".into()
-            } else {
-                serde_json::to_string(&serde_json::json!({
-                    "nd": write.nd,
-                    "ce": write.ce.map(|c| serde_json::json!([c.nid, c.local, c.old, c.new, c.ns])),
-                    "sh": write.sh,
-                    "mo": write.mo,
-                }))
-                .unwrap_or_else(|_| "true".into())
-            }
         }
         // The form-control dirty value mirrored from the bootstrap's value
         // setter (see NodeData::Element::live_value). Not an attribute on
@@ -724,14 +558,6 @@ pub(crate) fn dom_cmd_mutate(
             let nid = arg1.parse::<u32>().unwrap_or(0);
             serde_json::to_string(&dom.outer_html(NodeId::new(nid))).unwrap_or("\"\"".into())
         }
-        "append_child" => {
-            let (parent, child) = match (parse_nid(&arg1), parse_nid(&arg2)) {
-                (Some(p), Some(c)) => (p, c),
-                _ => return Ok("false".into()),
-            };
-            dom.append_child(parent, child);
-            "true".into()
-        }
         // Insertion with the bookkeeping scan folded into the same crossing:
         // one preorder walk in Rust categorizes everything the JS insertion
         // pipeline used to pay a scoped querySelectorAll per family for
@@ -740,14 +566,6 @@ pub(crate) fn dom_cmd_mutate(
         // parent chain per call for. Leaf subtrees scan in nanoseconds, so
         // the element_children probe gates the JS side used to need are
         // unnecessary here — the walk itself is the fast path.
-        "remove_child" => {
-            let child = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            dom.remove_child(child);
-            "true".into()
-        }
         // Removal mirror of the insertion scan: everything the JS removal
         // pipeline walked the subtree for, in the same crossing as the
         // detach. `e` is every element nid (preorder) — custom-element
@@ -757,39 +575,6 @@ pub(crate) fn dom_cmd_mutate(
         // a single getAttribute round-trip. The subtree's internal edges
         // survive detachment, so scanning after the remove sees the same
         // shape the legacy pre-removal walk did.
-        "insert_before" => {
-            let (new_node, ref_node) = match (parse_nid(&arg1), parse_nid(&arg2)) {
-                (Some(n), Some(r)) => (n, r),
-                _ => return Ok("false".into()),
-            };
-            dom.insert_before(ref_node, new_node);
-            "true".into()
-        }
-        "remove_attribute" => {
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            let mut parts = arg2.split('\0');
-            let name = parts.next().unwrap_or_default();
-            // removeAttributeNS always sends the second field (empty for a
-            // null namespace); removeAttribute never does. The two match
-            // differently: plain removal is by qualified name (ns-agnostic),
-            // NS removal by (namespace, localName).
-            let raw_ns = parts.next();
-            let ns = raw_ns.filter(|v| !v.is_empty());
-            let write = remove_attribute_impl(gs, dom, nid, name, raw_ns.is_some(), ns);
-            if write.nd.is_none() && write.ce.is_none() && !write.mo {
-                "true".into()
-            } else {
-                serde_json::to_string(&serde_json::json!({
-                    "nd": write.nd,
-                    "ce": write.ce.map(|c| serde_json::json!([c.nid, c.local, c.old, c.new, c.ns])),
-                    "mo": write.mo,
-                }))
-                .unwrap_or_else(|_| "true".into())
-            }
-        }
         "set_inner_html" => {
             let target = match parse_nid(&arg1) {
                 Some(id) => id,
@@ -876,15 +661,6 @@ pub(crate) fn dom_cmd_mutate(
             gs.pending_write_nav.set(true);
             *gs.write_stream.borrow_mut() = None;
             "true".into()
-        }
-        "set_text_content" => {
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            let mo = set_text_content_impl(gs, dom, nid, &arg2);
-            serde_json::to_string(&serde_json::json!({ "mo": mo }))
-                .unwrap_or_else(|_| "true".into())
         }
         _ => return Err((arg1, arg2)),
     })
@@ -1043,69 +819,6 @@ pub(crate) fn dom_cmd_create(
                 .map(|id| id.index().to_string())
                 .unwrap_or("-1".into())
         }
-        "create_element" => {
-            // arg2 records a namespace on the node. The HTML path passes the
-            // XHTML namespace explicitly (keeping tag_name/node_name's
-            // uppercase convention); DOMParser's XML tree builder passes the
-            // xmlns-resolved namespace, and an empty string is the null
-            // namespace — what XML semantics require for elements with no
-            // xmlns in scope. Serialization keys off this distinction: HTML
-            // void elements self-close, XML elements always keep their
-            // closing tag and text children.
-            let ns = if arg2 == "http://www.w3.org/1999/xhtml" {
-                diting_html5ever::ns!(html)
-            } else {
-                diting_html5ever::Namespace::from(arg2.as_str())
-            };
-            dom.new_node(NodeData::Element {
-                name: diting_html5ever::QualName::new(
-                    None,
-                    ns,
-                    diting_html5ever::LocalName::from(arg1.as_str()),
-                ),
-                attrs: vec![],
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
-            })
-            .index()
-            .to_string()
-        }
-        "create_text_node" => dom
-            .new_node(NodeData::Text {
-                contents: arg1.clone(),
-            })
-            .index()
-            .to_string(),
-        "create_comment_node" => dom
-            .new_node(NodeData::Comment {
-                contents: arg1.clone(),
-            })
-            .index()
-            .to_string(),
-        "create_processing_instruction" => {
-            // arg1 = target, arg2 = data
-            dom.new_node(NodeData::ProcessingInstruction {
-                target: arg1.clone(),
-                data: arg2.clone(),
-            })
-            .index()
-            .to_string()
-        }
-        "create_doctype" => {
-            // arg1 = name, arg2 = public_id. system_id stored only in the
-            // JS wrapper since neither current WPT test reads it back from
-            // the underlying tree.
-            dom.new_node(NodeData::Doctype {
-                name: arg1.clone(),
-                public_id: arg2.clone(),
-                system_id: String::new(),
-            })
-            .index()
-            .to_string()
-        }
         "pi_target" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let val = dom
@@ -1138,16 +851,6 @@ pub(crate) fn dom_cmd_create(
                 })
                 .unwrap_or_default();
             serde_json::to_string(&val).unwrap_or("\"\"".into())
-        }
-        "element_children" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let ids: Vec<i32> = dom
-                .children(NodeId::new(nid))
-                .iter()
-                .filter(|&&id| dom.get_node(id).map(|n| n.is_element()).unwrap_or(false))
-                .map(|id| id.index() as i32)
-                .collect();
-            serde_json::to_string(&ids).unwrap_or("[]".into())
         }
         "has_child_nodes" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);

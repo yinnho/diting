@@ -7,7 +7,7 @@ use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
 use super::dom_cmds::{
-    dom_cmd_attr_state, dom_cmd_create, dom_cmd_document, dom_cmd_mutate, dom_cmd_query,
+    dom_cmd_attr_state, dom_cmd_create, dom_cmd_document, dom_cmd_mutate,
     dom_cmd_tree,
 };
 #[cfg(feature = "screenshot")]
@@ -799,7 +799,6 @@ pub(super) fn op_dom_inner(state: &OpState, cmd: String, arg1: String, arg2: Str
     };
 
     dom_cmd_document(&gs, dom, &cmd, arg1, arg2)
-        .or_else(|(arg1, arg2)| dom_cmd_query(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_tree(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_attr_state(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_mutate(&gs, dom, &cmd, arg1, arg2))
@@ -853,16 +852,18 @@ pub(super) fn set_attr_layout_triage(state: &OpState, nid: NodeId, name: &str, v
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, arg2: &str) {
+pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, _arg1: &str, _arg2: &str) {
+    // The typed-migration cleanup (刀16) removed the string arms for
+    // append/insert/remove_child, set/remove_attribute and set_text_content —
+    // those command strings can no longer arrive here, and the typed ops
+    // carry their own triage (set_attr_layout_triage, which owns the
+    // paint-only/identity/inert write classification for attribute writes).
+    // Every remaining live string write is a full-layout invalidation, exactly
+    // what each of them received before the cleanup (the fancy classification
+    // only ever fired for the now-dead attribute commands).
     if matches!(
         cmd,
-        "append_child"
-            | "insert_before"
-            | "remove_child"
-            | "set_attribute"
-            | "remove_attribute"
-            | "set_text_content"
-            | "set_inner_html"
+        "set_inner_html"
             | "set_live_value"
             | "set_live_checked"
             | "set_live_indeterminate"
@@ -871,74 +872,7 @@ pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, arg2:
             | "document_write_reset"
     ) {
         let gs = state.borrow::<SharedState>().clone();
-        // Paint-only style write (#395): a timeline seek lands as
-        // set_attribute("style", …) whose changed declarations sit inside
-        // {transform, opacity} — the compositor-only set a real browser
-        // never re-layouts for; the taffy solve ignores them, so it
-        // survives and the next layout run re-collects against the cached
-        // tree (measured 109ms/frame seeks → the paint floor). The diff is
-        // per-property and value-aware (#220): a same-name rewrite of a
-        // solve-feeding property (padding, width, …) must not ride this
-        // path; runs pre-write, so the OLD attribute is still on the node.
-        //
-        // Value-identity short-circuit (#398): a style write whose full
-        // serialized string is byte-identical to what's already on the node
-        // cannot change any computed style, so no cache drops and layout_rev
-        // holds — that flat revision is what the video pump's static-frame
-        // reuse keys on. The DOM write below still happens (observers see
-        // it, exactly as Chrome fires mutation records for a redundant
-        // setAttribute); only the invalidation is skipped, the same way
-        // Chrome's style system dedupes equal declarations.
-        let mut paint_only = false;
-        let mut identity = false;
-        if cmd == "set_attribute"
-            && arg2
-                .split_once('\0')
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("style"))
-        {
-            let old = arg1.parse::<u32>().ok().map(NodeId::new).and_then(|id| {
-                gs.borrow().dom.as_ref().and_then(|d| {
-                    d.get_node(id)
-                        .and_then(|n| n.get_attribute("style").map(|s| s.to_string()))
-                })
-            });
-            let new = arg2.split_once('\0').map(|(_, v)| v);
-            identity = old.as_deref() == new;
-            paint_only = !identity && style_write_is_paint_only(old.as_deref(), new);
-        }
-        // Inert attribute writes (obscura#983): tabindex/title/role/
-        // data-*/aria-* change no computed style and no layout input on
-        // their own — a docs theme writing tabindex per heading used to pay
-        // a full re-layout per write. Escape hatch: if any loaded rule's
-        // selector references the name (`[data-x]`, `[aria-expanded]`), the
-        // write still invalidates. Everything layout, pseudo-classes, or
-        // fetch triggers read (class/id/style, width/height/colspan/…,
-        // disabled/checked/href/src/rel) is deliberately NOT in the inert
-        // set. The DOM write below still happens either way.
-        let attr_name = match cmd {
-            "set_attribute" => arg2.split_once('\0').map(|(n, _)| n),
-            "remove_attribute" => arg2.split('\0').next(),
-            _ => None,
-        };
-        let inert = attr_name.is_some_and(|n| {
-            let gs = gs.borrow();
-            let skip = attr_write_is_layout_inert(n, gs.attr_selector_names.borrow().as_ref());
-            skip
-        });
-        // class/id change which rules match, but the matched cascade often
-        // only changes paint (react-native-web flips color classes on every
-        // commit). Keep the solve; the next run reuses it when the
-        // paint-stripped cascade is unchanged and re-solves when a layout
-        // input moved. layout_rev still advances — pixels may have changed.
-        let class_or_id = attr_name
-            .is_some_and(|n| n.eq_ignore_ascii_case("class") || n.eq_ignore_ascii_case("id"));
-        if !identity && !inert {
-            if paint_only || class_or_id {
-                gs.borrow().drop_paint_only();
-            } else {
-                gs.borrow().drop_layout();
-            }
-        }
+        gs.borrow().drop_layout();
     }
 }
 
