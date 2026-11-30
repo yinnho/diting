@@ -169,6 +169,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // reflector install — same deal as dom_attr_ns (all call-time touches).
     // Phase 7 batch 3: document URL/encoding helpers — pure functions.
     ("domdocurl.js", include_str!("js/domdocurl.js")),
+    // Phase 7 batch 4: spec prototype patches (import/adopt/toggle/hit-test).
+    ("dompatch.js", include_str!("js/dompatch.js")),
     ("htmlinputconv.js", include_str!("js/htmlinputconv.js")),
     ("domreflect.js", include_str!("js/domreflect.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
