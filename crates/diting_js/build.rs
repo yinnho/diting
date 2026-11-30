@@ -160,6 +160,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // FinalizationRegistry-driven slot reclamation — live since the
     // probe correction in 刀17c: v8 GCs fine under real heap pressure). Publishes only; consumers are all call-time.
     ("wrap_lifetime.js", include_str!("js/wrap_lifetime.js")),
+    // Phase 7 Element E1: activation/popover/dialog implementation helpers.
+    // Pure strict function bodies; domcore keeps the ordered Element member shells.
+    ("domelactivation.js", include_str!("js/domelactivation.js")),
     // Phase 7 batch 8: hit-test helper machinery — pure function cluster; the
     // Document/ShadowRoot prototype methods stay in domcore with their owners.
     ("domhit.js", include_str!("js/domhit.js")),

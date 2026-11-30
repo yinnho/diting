@@ -1045,63 +1045,8 @@ class Element extends Node {
   // (js/event_hooks.js) — parent edge (incl. document → window), inline
   // content-attribute handlers, offset resolution (origin hook), click
   // activation (activationPre/Post), the animation check (registered hook).
-  _resolveInlineHandler(name) {
-    // name = 'onclick' / 'onsubmit' / etc. Compile the content attribute
-    // as a function body on first read and cache it on the instance.
-    const cache = this.__inlineHandlerCache || __def(this, '__inlineHandlerCache', {});
-    if (Object.prototype.hasOwnProperty.call(cache, name)) return cache[name];
-    const src = this.getAttribute && this.getAttribute(name);
-    if (!src) { cache[name] = null; return null; }
-    try {
-      cache[name] = new Function('event', src);
-    } catch (e) {
-      cache[name] = null;
-    }
-    return cache[name];
-  }
-  click() {
-    // Disabled form controls have no activation behaviour and dispatch no
-    // click event at all — own disabled attribute or disabled by an ancestor
-    // <fieldset disabled> (first <legend> exempt).
-    if (_isFormControlDisabled(this)) return;
-    // File chooser interception (#239): a real browser opens the native
-    // picker here and the page waits for the user's selection. The engine
-    // has no picker UI — instead the input becomes the session's PENDING
-    // CHOOSER: selector-less set_files feeds it (el.files + input/change
-    // dispatch), so off-DOM inputs whose listeners attach only on widget
-    // click (doudian's new upload bundle) become drivable. Latest click()
-    // wins; the record is page-global state, so a navigation clears it.
-    if (this.tagName === 'INPUT' && (this.getAttribute('type') || '').toLowerCase() === 'file') {
-      const prev = globalThis.__ditingFileChooser;
-      globalThis.__ditingFileChooser = { el: this, at: Date.now(), gen: prev ? prev.gen + 1 : 1 };
-    }
-    // "Click in progress" flag per spec, checked BEFORE any pre-activation
-    // step: a nested .click() on an element whose click is still running must
-    // be a full no-op, not a second state flip. This also stops a control's
-    // handler clicking its own label from bouncing the click back.
-    if (this._ditingClickInProgress) return;
-    __def(this, '_ditingClickInProgress', true);
-    try {
-      // Pre-click activation steps (HTML spec): a checkbox/radio flips BEFORE
-      // the click event dispatches, so listeners observe the new state, and
-      // the flip reverts if the event is cancelled. Radio groups uncheck
-      // same-name peers up front; a cancel restores every prior state.
-      // Checkbox activation also clears `indeterminate`; a cancel restores it
-      // along with `checked`. The rest of activation (label forwarding,
-      // anchors, submit) runs after an uncanceled dispatch.
-      const flip = _preClickFlip(this);
-      const cancelled = !this.dispatchEvent(new MouseEvent("click", {bubbles: true, cancelable: true}));
-      if (cancelled) {
-        _cancelPreClickFlip(flip);
-        return;
-      }
-      _commitPreClickFlip(flip);
-      if (flip && flip.el.checked !== flip.oldChecked) return;
-      _postClickActivation(this);
-    } finally {
-      this._ditingClickInProgress = false;
-    }
-  }
+  _resolveInlineHandler(name) { return __ditingElResolveInlineHandler.call(this, name); }
+  click() { return __ditingElClick.call(this); }
   // Focus/blur are real now (blitz#839): the tree-level focused node drives
   // :focus/:focus-within/:focus-visible matching and repaint, and the focus
   // event family fires. Chrome order for a switch old→new is blur+focusout
@@ -1111,125 +1056,36 @@ class Element extends Node {
   // focus() on "focusable area" (tabindex/controls/links); we keep the old
   // engine permissiveness — anything can hold focus — because typing and
   // click targeting flow through activeElement and page scripts rely on it.
-  focus(options) {
-    if (_isFormControlDisabled(this)) return;
-    if (globalThis.__diting_focused === this) return;
-    if (globalThis.__diting_focused) _fireBlurFamily(globalThis.__diting_focused);
-    globalThis.__diting_focused = this;
-    globalThis.__diting_click_target = this;
-    _domRaw("set_focused", String(this._nid), "1");
-    // Chrome: script focus() puts the caret at the end of the value unless
-    // the control already has a recorded selection (refocus restores it).
-    if (_ns_isTextEntry(this) && _ns_selectionStart.get(this) == null) {
-      const len = String(this.value ?? '').length;
-      _ns_selectionStart.set(this, len);
-      _ns_selectionEnd.set(this, len);
-      _ns_mirrorSelection(this);
-    }
-    this.dispatchEvent(new FocusEvent("focus"));
-    this.dispatchEvent(new FocusEvent("focusin", {bubbles: true}));
-    // #215: focus() implies scrollIntoView nearest/nearest (CSSOM View
-    // §3) — the login/form flows that focus an off-screen control expect
-    // the viewport to follow. preventScroll opts out.
-    if (!(options && options.preventScroll)) {
-      try { this.scrollIntoView({block: 'nearest', inline: 'nearest'}); } catch (e) {}
-    }
-  }
-  blur() {
-    if (globalThis.__diting_focused !== this) return;
-    _fireBlurFamily(this);
-  }
+  focus(options) { return __ditingElFocus.call(this, options); }
+  blur() { return __ditingElBlur.call(this); }
 
   // --- Popover API (HTML "popover") ---------------------------------------
   // Read the popover content attribute case-insensitively. The HTML parser
   // lowercases attribute names, but runtime setAttribute("PoPoVeR", ...)
   // preserves case, and the IDL reflection matches the name ASCII-case-
   // insensitively. Returns the raw stored string, or null if absent.
-  _popoverAttrValue() {
-    const v = this.getAttribute("popover");
-    if (v !== null) return v;
-    const names = _domParse("attribute_names", this._nid) || [];
-    for (let i = 0; i < names.length; i++) {
-      if (names[i].toLowerCase() === "popover") return this.getAttribute(names[i]);
-    }
-    return null;
-  }
+  _popoverAttrValue() { return __ditingElPopoverAttrValue.call(this); }
   // The reflected (effective) popover type: null (No Popover), "auto",
   // "hint", or "manual". Empty string maps to "auto"; any non-keyword value
   // (invalid) maps to "manual".
-  get popover() {
-    const raw = this._popoverAttrValue();
-    if (raw === null) return null;
-    const v = String(raw).toLowerCase();
-    if (v === "auto" || v === "hint" || v === "manual") return v;
-    if (v === "") return "auto";
-    return "manual";
-  }
+  get popover() { return __ditingElGetPopover.call(this); }
   set popover(value) {
     if (value === null || value === undefined) { this._popoverRemoveAttr(); return; }
     this.setAttribute("popover", String(value));
   }
-  _popoverRemoveAttr() {
-    if (this.getAttribute("popover") !== null) { this.removeAttribute("popover"); return; }
-    const names = _domParse("attribute_names", this._nid) || [];
-    for (let i = 0; i < names.length; i++) {
-      if (names[i].toLowerCase() === "popover") { this.removeAttribute(names[i]); return; }
-    }
-  }
+  _popoverRemoveAttr() { return __ditingElPopoverRemoveAttr.call(this); }
   // "check popover validity". expectedToBeShowing is true for hide, false for
   // show. Throws NotSupportedError when there is no valid popover type, and
   // InvalidStateError when the element is not connected; returns false (no
   // throw) when the current state does not match expectedToBeShowing.
-  _checkPopoverValidity(expectedToBeShowing) {
-    if (this.popover === null) throw new DOMException("Not supported on elements that don't have a valid value for the popover attribute", "NotSupportedError");
-    const showing = this._popoverState === "showing";
-    if ((expectedToBeShowing && !showing) || (!expectedToBeShowing && showing)) return false;
-    if (!this.isConnected) throw new DOMException("Invalid on popover elements which aren't connected", "InvalidStateError");
-    return true;
-  }
-  showPopover() {
-    if (!this._checkPopoverValidity(/*expectedToBeShowing*/false)) return;
-    const beforeEvent = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
-    if (!this.dispatchEvent(beforeEvent)) return;
-    // The beforetoggle handler may have changed our type or shown us; re-check.
-    if (!this._checkPopoverValidity(/*expectedToBeShowing*/false)) return;
-    __def(this, '_popoverState', "showing");
-    const target = this;
-    setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
-  }
-  hidePopover() {
-    if (!this._checkPopoverValidity(/*expectedToBeShowing*/true)) return;
-    this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-    __def(this, '_popoverState', "hidden");
-    const target = this;
-    setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
-  }
-  togglePopover(force) {
-    let options = force;
-    if (options && typeof options === "object") force = options.force;
-    const showing = this._popoverState === "showing";
-    if (showing && (force === undefined || force === null || force === false)) {
-      this.hidePopover();
-    } else if (force === undefined || force === null || force === true) {
-      this.showPopover();
-    }
-    return this._popoverState === "showing";
-  }
+  _checkPopoverValidity(expectedToBeShowing) { return __ditingElCheckPopoverValidity.call(this, expectedToBeShowing); }
+  showPopover() { return __ditingElShowPopover.call(this); }
+  hidePopover() { return __ditingElHidePopover.call(this); }
+  togglePopover(force) { return __ditingElTogglePopover.call(this, force); }
   // Called from setAttribute/removeAttribute/IDL setter when the popover
   // attribute may have changed. If the effective type changed while showing,
   // hide the popover (firing the hide events) per the HTML spec.
-  _popoverTypeMaybeChanged(prevType) {
-    const newType = this.popover;
-    if (this._popoverState === "showing" && prevType !== newType) {
-      // Hide directly. Do not call hidePopover(): it re-validates against the
-      // popover attribute, which may now be removed (No Popover), and would
-      // throw NotSupportedError. This mirrors the spec hide with throw=false.
-      this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-      __def(this, '_popoverState', "hidden");
-      const target = this;
-      setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
-    }
-  }
+  _popoverTypeMaybeChanged(prevType) { return __ditingElPopoverTypeMaybeChanged.call(this, prevType); }
   // HTMLDialogElement members (live on Element.prototype like popover/input;
   // meaningful only when localName === 'dialog'). Modal top-layer/focus/render
   // is layout (out of scope); the open state, returnValue, and beforetoggle/
@@ -1244,51 +1100,12 @@ class Element extends Node {
   set onclose(f) { __def(this, '_onclose', typeof f === 'function' ? f : null); }
   get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; }
   set closedBy(v) { this.setAttribute('closedby', String(v)); }
-  show() {
-    if (this.hasAttribute('open')) { if (this._dialogModal) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
-    const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
-    if (!this.dispatchEvent(before)) return;
-    if (this.hasAttribute('open')) return;
-    this.setAttribute('open', ''); __def(this, '_dialogModal', false);
-    const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
-  }
-  showModal() {
-    if (this.hasAttribute('open')) throw new DOMException("The dialog is already open.", "InvalidStateError");
-    if (!this.isConnected) throw new DOMException("The dialog is not connected to a document.", "InvalidStateError");
-    const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
-    if (!this.dispatchEvent(before)) return;
-    if (this.hasAttribute('open')) return;
-    this.setAttribute('open', ''); __def(this, '_dialogModal', true);
-    const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
-  }
-  _dialogClose(result, fireClose) {
-    if (!this.hasAttribute('open')) return;
-    this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-    this.removeAttribute('open'); __def(this, '_dialogModal', false);
-    if (result !== undefined) this._returnValue = String(result);
-    const self = this;
-    setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
-    if (fireClose) setTimeout(() => { try { self.dispatchEvent(new Event('close', { bubbles: false, cancelable: false })); } catch (e) {} }, 0);
-  }
+  show() { return __ditingElDialogShow.call(this); }
+  showModal() { return __ditingElDialogShowModal.call(this); }
+  _dialogClose(result, fireClose) { return __ditingElDialogClose.call(this, result, fireClose); }
   close(result) { this._dialogClose(result, true); }
-  requestClose(result) {
-    if (!this.hasAttribute('open')) return;
-    if (this._dialogCancelFiring) return; // no re-entrant cancel
-    __def(this, '_dialogCancelFiring', true);
-    let canceled = false;
-    try { const ev = new Event('cancel', { bubbles: false, cancelable: true }); this.dispatchEvent(ev); canceled = ev.defaultPrevented; }
-    finally { this._dialogCancelFiring = false; }
-    if (canceled) return;
-    this._dialogClose(result, true);
-  }
-  attachInternals() {
-    const reg = (typeof customElements !== 'undefined' && customElements._registry) ? customElements._registry : null;
-    if (!reg || !reg.get(this.localName)) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", "NotSupportedError");
-    if (this.getAttribute('is')) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to a customized built-in element.", "NotSupportedError");
-    if (this._internalsAttached) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", "NotSupportedError");
-    this._internalsAttached = true;
-    return new ElementInternals(this);
-  }
+  requestClose(result) { return __ditingElDialogRequestClose.call(this, result); }
+  attachInternals() { return __ditingElAttachInternals.call(this); }
   get value() {
     const tag = this.localName;
     if (tag === 'select') {
