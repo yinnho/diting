@@ -1161,8 +1161,8 @@ const _BODY_WINDOW_EVENT_NAMES = [
 const _BODY_WINDOW_EVENT_SET = new Set(_BODY_WINDOW_EVENT_NAMES);
 function _bodyWindowInline(name) {
   const b = globalThis.document && globalThis.document.body;
-  if (b && b.localName === 'body' && typeof b._resolveInlineHandler === 'function') {
-    return b._resolveInlineHandler(name);
+  if (b && b.localName === 'body') {
+    return globalThis.__diting_resolveInlineHandler(b, name);
   }
   return null;
 }

@@ -891,20 +891,6 @@ class Element extends Node {
   // (js/event_hooks.js) — parent edge (incl. document → window), inline
   // content-attribute handlers, offset resolution (origin hook), click
   // activation (activationPre/Post), the animation check (registered hook).
-  _resolveInlineHandler(name) {
-    // name = 'onclick' / 'onsubmit' / etc. Compile the content attribute
-    // as a function body on first read and cache it on the instance.
-    const cache = this.__inlineHandlerCache || __def(this, '__inlineHandlerCache', {});
-    if (Object.prototype.hasOwnProperty.call(cache, name)) return cache[name];
-    const src = this.getAttribute && this.getAttribute(name);
-    if (!src) { cache[name] = null; return null; }
-    try {
-      cache[name] = new Function('event', src);
-    } catch (e) {
-      cache[name] = null;
-    }
-    return cache[name];
-  }
   click() {
     // Disabled form controls have no activation behaviour and dispatch no
     // click event at all — own disabled attribute or disabled by an ancestor
@@ -1100,48 +1086,34 @@ class Element extends Node {
   get clientHeight() { return _elExtent(this, "h", 20); }
   get scrollWidth() { return _elScrollExtent(this, "w") ?? _elExtent(this, "w", 100); }
   get scrollHeight() { return _elScrollExtent(this, "h") ?? _elExtent(this, "h", 20); }
-  get scrollTop() { return _rootScroller(this)._scrollTop || 0; }
+  get scrollTop() {
+    const t = _rootScroller(this);
+    return t._nid != null ? _OPS.op_get_scroll_y(t._nid, _isViewportRoot(t)) : 0;
+  }
   set scrollTop(v) {
     v = +v;
     let nv = Number.isFinite(v) && v > 0 ? v : 0;
     const target = _rootScroller(this);
     if (target !== this) { target.scrollTop = nv; return; }
-    const max = _rootScrollMax(this, 'h');
+    const isRoot = _isViewportRoot(this);
+    const max = isRoot ? _rootScrollMax(this, 'h') : (_isNativeScrollContainer(this) ? _elemScrollMax(this, 'h') : null);
     if (max != null) nv = Math.min(nv, max);
-    else if (_isNativeScrollContainer(this)) {
-      const emax = _elemScrollMax(this, 'h');
-      if (emax != null) nv = Math.min(nv, emax);
-    }
-    const changed = nv !== (this._scrollTop || 0);
-    __def(this, '_scrollTop', nv);
-    if (changed && _isViewportRoot(this)) {
-      try { _domRaw('set_scroll_offset', String(this._scrollLeft || 0), String(nv)); } catch (e) {}
-    }
-    if (changed && !_isViewportRoot(this)) {
-      _elemScrollMirror(this, String(this._scrollLeft || 0), String(nv));
-    }
+    const changed = this._nid != null ? _OPS.op_set_scroll_y(this._nid, isRoot, nv) : false;
     if (changed && !this._scrollSuppress) _fireScroll(this);
   }
-  get scrollLeft() { return _rootScroller(this)._scrollLeft || 0; }
+  get scrollLeft() {
+    const t = _rootScroller(this);
+    return t._nid != null ? _OPS.op_get_scroll_x(t._nid, _isViewportRoot(t)) : 0;
+  }
   set scrollLeft(v) {
     v = +v;
     let nv = Number.isFinite(v) && v > 0 ? v : 0;
     const target = _rootScroller(this);
     if (target !== this) { target.scrollLeft = nv; return; }
-    const max = _rootScrollMax(this, 'w');
+    const isRoot = _isViewportRoot(this);
+    const max = isRoot ? _rootScrollMax(this, 'w') : (_isNativeScrollContainer(this) ? _elemScrollMax(this, 'w') : null);
     if (max != null) nv = Math.min(nv, max);
-    else if (_isNativeScrollContainer(this)) {
-      const emax = _elemScrollMax(this, 'w');
-      if (emax != null) nv = Math.min(nv, emax);
-    }
-    const changed = nv !== (this._scrollLeft || 0);
-    __def(this, '_scrollLeft', nv);
-    if (changed && _isViewportRoot(this)) {
-      try { _domRaw('set_scroll_offset', String(nv), String(this._scrollTop || 0)); } catch (e) {}
-    }
-    if (changed && !_isViewportRoot(this)) {
-      _elemScrollMirror(this, String(nv), String(this._scrollTop || 0));
-    }
+    const changed = this._nid != null ? _OPS.op_set_scroll_x(this._nid, isRoot, nv) : false;
     if (changed && !this._scrollSuppress) _fireScroll(this);
   }
   getBoundingClientRect() {
@@ -1169,8 +1141,9 @@ class Element extends Node {
         if (Array.isArray(arr) && arr.length === 4 && Number.isFinite(arr[0])) {
           let [x, y, w, h] = arr;
           const root = globalThis.document && globalThis.document.documentElement;
-          x -= (root && root._scrollLeft) || 0;
-          y -= (root && root._scrollTop) || 0;
+          const rnid = root && root._nid != null ? root._nid : 0;
+          x -= _OPS.op_get_scroll_x(rnid, true);
+          y -= _OPS.op_get_scroll_y(rnid, true);
           return new DOMRect(x, y, w, h);
         }
       } catch (e) { /* fall through to synthetic */ }
@@ -1492,13 +1465,23 @@ function _elemScrollMax(el, axis) {
   const client = _elExtent(el, axis, 0);
   return Math.max(0, ext - client);
 }
-function _elemScrollMirror(el, left, top) {
+function _resolveInlineHandler(el, name) {
+  const cache = el.__inlineHandlerCache || __def(el, '__inlineHandlerCache', {});
+  if (Object.prototype.hasOwnProperty.call(cache, name)) return cache[name];
+  const src = el.getAttribute && el.getAttribute(name);
+  if (!src) { cache[name] = null; return null; }
   try {
-    if (el._nid == null) return;
-    if (_domRaw('is_scroll_container', String(el._nid | 0), '') !== '1') return;
-    _domRaw('set_node_scroll', String(el._nid | 0), left + '\0' + top);
-  } catch (e) { /* not a container here */ }
+    cache[name] = new Function('event', src);
+  } catch (e) {
+    cache[name] = null;
+  }
+  return cache[name];
 }
+Object.defineProperty(globalThis, '__diting_resolveInlineHandler', {
+  value: _resolveInlineHandler, writable: true, enumerable: false, configurable: true,
+});
+(globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push('__diting_resolveInlineHandler');
+
 function _fireScroll(el) {
   setTimeout(() => {
     try { el.dispatchEvent(new Event('scroll', { bubbles: false })); } catch (e) {}

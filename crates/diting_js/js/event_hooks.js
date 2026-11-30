@@ -142,8 +142,8 @@
       // Nodes: the inline `onclick="..."` content attribute is an event
       // handler too — same precedence as Chrome (the IDL property wins,
       // the content attribute backs it up when the property is unset).
-      if (target instanceof NodeC && typeof target._resolveInlineHandler === 'function') {
-        const inline = target._resolveInlineHandler(key);
+      if (target instanceof NodeC && target.nodeType === 1) {
+        const inline = globalThis.__diting_resolveInlineHandler(target, key);
         if (typeof inline === 'function') return inline;
       }
       return undefined;

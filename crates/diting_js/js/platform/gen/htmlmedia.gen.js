@@ -23,7 +23,7 @@ function installOn(P, name, fallback) {
   const get = function () {
     const store = this.__onHandlers;
     if (store && Object.prototype.hasOwnProperty.call(store, name)) return store[name];
-    if (fallback && typeof this._resolveInlineHandler === 'function') return this._resolveInlineHandler(name);
+    if (fallback && this.nodeType === 1) return globalThis.__diting_resolveInlineHandler(this, name);
     return null;
   };
   const set = function (fn) {

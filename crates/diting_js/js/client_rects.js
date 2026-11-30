@@ -5,7 +5,8 @@
 (() => {
   const scroll = () => {
     const root = globalThis.document && globalThis.document.documentElement;
-    return [(root && root._scrollLeft) || 0, (root && root._scrollTop) || 0];
+    const nid = root && root._nid != null ? root._nid : 0;
+    return [_OPS.op_get_scroll_x(nid, true), _OPS.op_get_scroll_y(nid, true)];
   };
   const rect = (x, y, w, h) => (typeof DOMRect === 'function' ? new DOMRect(x, y, w, h) : { x, y, width: w, height: h, top: y, left: x, right: x + w, bottom: y + h });
   const ask = (cmd, nid, arg) => {

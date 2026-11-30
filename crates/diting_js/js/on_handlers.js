@@ -51,8 +51,8 @@ function _defineOnHandler(obj, name, storeKey, inlineFallback) {
       const store = this[storeKey];
       if (store && Object.prototype.hasOwnProperty.call(store, name)) return store[name];
       // No JS handler assigned: reflect the inline content attribute, if any.
-      if (inlineFallback && typeof this._resolveInlineHandler === 'function') {
-        return this._resolveInlineHandler(name);
+      if (inlineFallback && this.nodeType === 1) {
+        return globalThis.__diting_resolveInlineHandler(this, name);
       }
       return null;
     },

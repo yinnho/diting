@@ -754,6 +754,101 @@ pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate
     }
 }
 
+/// Single-source scroll offsets: viewport root lives in `SharedState::scroll_offset`
+/// (screenshot) or `DomTree::scroll_offsets`, and element scrollers live in
+/// `DomTree::scroll_offsets`. No JS `_scrollLeft`/`_scrollTop` mirror exists.
+#[diting_op]
+pub(super) fn op_get_scroll_x(state: &OpState, nid: i32, is_root: bool) -> f64 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    #[cfg(feature = "screenshot")]
+    if is_root {
+        return gs.scroll_offset.0 as f64;
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = is_root;
+    let Some(dom) = &gs.dom else {
+        return 0.0;
+    };
+    dom.node_scroll(NodeId::new(nid.max(0) as u32))[0] as f64
+}
+
+#[diting_op]
+pub(super) fn op_get_scroll_y(state: &OpState, nid: i32, is_root: bool) -> f64 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    #[cfg(feature = "screenshot")]
+    if is_root {
+        return gs.scroll_offset.1 as f64;
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = is_root;
+    let Some(dom) = &gs.dom else {
+        return 0.0;
+    };
+    dom.node_scroll(NodeId::new(nid.max(0) as u32))[1] as f64
+}
+
+#[diting_op]
+pub(super) fn op_set_scroll_x(state: &OpState, nid: i32, is_root: bool, x: f64) -> bool {
+    let nx = if x.is_finite() && x > 0.0 {
+        x as f32
+    } else {
+        0.0
+    };
+    let gs = state.borrow::<SharedState>().clone();
+    #[cfg(feature = "screenshot")]
+    if is_root {
+        let mut gs = gs.borrow_mut();
+        let changed = gs.scroll_offset.0 != nx;
+        gs.scroll_offset.0 = nx;
+        return changed;
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = is_root;
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return false;
+    };
+    let id = NodeId::new(nid.max(0) as u32);
+    let cur = dom.node_scroll(id);
+    if cur[0] == nx {
+        return false;
+    }
+    dom.set_node_scroll(id, nx, cur[1]);
+    true
+}
+
+#[diting_op]
+pub(super) fn op_set_scroll_y(state: &OpState, nid: i32, is_root: bool, y: f64) -> bool {
+    let ny = if y.is_finite() && y > 0.0 {
+        y as f32
+    } else {
+        0.0
+    };
+    let gs = state.borrow::<SharedState>().clone();
+    #[cfg(feature = "screenshot")]
+    if is_root {
+        let mut gs = gs.borrow_mut();
+        let changed = gs.scroll_offset.1 != ny;
+        gs.scroll_offset.1 = ny;
+        return changed;
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = is_root;
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return false;
+    };
+    let id = NodeId::new(nid.max(0) as u32);
+    let cur = dom.node_scroll(id);
+    if cur[1] == ny {
+        return false;
+    }
+    dom.set_node_scroll(id, cur[0], ny);
+    true
+}
+
 /// getElementById in one typed crossing: the tree already resolves through
 /// the id index in O(1); the string op only serialized the round trip.
 #[diting_op]
@@ -1024,19 +1119,6 @@ pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: 
             gs.media_type = media_type;
             gs.media_overrides.features = features;
             gs.drop_layout();
-        }
-        return Ok("ok".into());
-    }
-    // Root-scroller offset mirror from the bootstrap (viewport roots only;
-    // element-level scrolling is not mirrored). The bootstrap already clamps
-    // negatives to 0; band paint clamps to the scrollable range itself.
-    #[cfg(feature = "screenshot")]
-    if cmd == "set_scroll_offset" {
-        let gs = state.borrow::<SharedState>().clone();
-        let x = arg1.parse::<f32>().unwrap_or(0.0);
-        let y = arg2.parse::<f32>().unwrap_or(0.0);
-        if x.is_finite() && y.is_finite() {
-            gs.borrow_mut().scroll_offset = (x.max(0.0), y.max(0.0));
         }
         return Ok("ok".into());
     }

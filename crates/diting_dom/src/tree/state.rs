@@ -178,11 +178,9 @@ impl DomTree {
         self.inner.borrow_mut().selection = sel;
     }
 
-    /// Record one element-scroller's (scrollLeft, scrollTop). Write-through
-    /// from the bootstrap's scrollTop/scrollLeft setters (sticky v2); the
-    /// JS wrapper keeps its own copy for reads, so this is the paint-side
-    /// truth only. Does NOT bump the tree epoch — scroll is read-time paint
-    /// state; `scroll_gen` is the fingerprint shift-dependent caches key on.
+    /// Record one element-scroller's (scrollLeft, scrollTop). Single source of
+    /// truth for both JS scrollTop/scrollLeft reads and paint-side shifts.
+    /// Does NOT bump the tree epoch — `scroll_gen` invalidates shift caches.
     pub fn set_node_scroll(&self, id: NodeId, x: f32, y: f32) {
         let mut inner = self.inner.borrow_mut();
         let v = [x.max(0.0), y.max(0.0)];

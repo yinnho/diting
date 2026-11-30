@@ -488,25 +488,6 @@ pub(crate) fn dom_cmd_scroll_style(
                 "0".into()
             }
         }
-        // Sticky v2 write-through: record one element scroller's offset.
-        // arg1 = nid, arg2 = "left\0top"; the JS setter clamped to the
-        // scrollable range before calling. scroll_gen (not the epoch)
-        // invalidates the shift caches, so scrolling never re-lays-out.
-        #[cfg(feature = "screenshot")]
-        "set_node_scroll" => {
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("ok".into());
-            };
-            if let Some((x, y)) = arg2
-                .split_once('\0')
-                .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))
-            {
-                if x.is_finite() && y.is_finite() {
-                    dom.set_node_scroll(nid, x, y);
-                }
-            }
-            "ok".into()
-        }
         // innerText's cascade read. The walk only consults display,
         // white-space, and text-transform; the full computed-style table
         // is a hundred properties plus used geometry, and building it once
