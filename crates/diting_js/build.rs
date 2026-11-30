@@ -161,6 +161,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // probe correction in 刀17c: v8 GCs fine under real heap pressure). Publishes only; consumers are all call-time.
     ("wrap_lifetime.js", include_str!("js/wrap_lifetime.js")),
     ("domcore.js", include_str!("js/domcore.js")),
+    // Phase 7 batch 6: DOMTokenList + supported-token tables — self-contained
+    // class/data cluster; element accessors and fetch validation consume at call time.
+    ("domtokenlist.js", include_str!("js/domtokenlist.js")),
     // Phase 7: the namespace/Attr cluster drained out of domcore — after
     // domcore.js since it patches Node/Element/Document prototypes, though
     // every touch is call-time so any later slot would do as well.
