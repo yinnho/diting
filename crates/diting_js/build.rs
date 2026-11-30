@@ -167,6 +167,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("dom_attr_ns.js", include_str!("js/dom_attr_ns.js")),
     // Phase 7 batch 2: input conversion helpers + the shared Element
     // reflector install — same deal as dom_attr_ns (all call-time touches).
+    // Phase 7 batch 3: document URL/encoding helpers — pure functions.
+    ("domdocurl.js", include_str!("js/domdocurl.js")),
     ("htmlinputconv.js", include_str!("js/htmlinputconv.js")),
     ("domreflect.js", include_str!("js/domreflect.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,

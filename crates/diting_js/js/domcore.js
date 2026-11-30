@@ -590,96 +590,6 @@ class ProcessingInstruction extends CharacterData {
   cloneNode() { return new ProcessingInstruction(_OPS.op_create_text_node(this.data), this._target); }
 }
 
-// Document character encoding (WHATWG canonical name, e.g. "UTF-8", "EUC-JP").
-// Cached per runtime: the encoding is fixed for a document's lifetime and this
-// is read on every <a>/<area> URL-component access, so the UTF-8 common case
-// must reduce to a single cached-boolean read with no op call and no allocation.
-let __docEncoding;
-let __docIsUtf8;
-function _docEncoding() {
-  if (__docEncoding === undefined) {
-    const e = _domParse("document_encoding");
-    __docEncoding = (typeof e === 'string' && e) ? e : 'UTF-8';
-    __docIsUtf8 = __docEncoding.toLowerCase() === 'utf-8';
-  }
-  return __docEncoding;
-}
-function _docIsUtf8() { if (__docIsUtf8 === undefined) _docEncoding(); return __docIsUtf8; }
-// Main response's MIME type (lowercased, no parameters), e.g. "text/plain".
-// Empty when the response carried no Content-Type — callers then fall back
-// to URL sniffing. Cached per runtime like the encoding above.
-let __docContentType;
-function _docContentType() {
-  if (__docContentType === undefined) {
-    const ct = _domParse("document_content_type");
-    __docContentType = (typeof ct === 'string') ? ct : '';
-  }
-  return __docContentType;
-}
-// WHATWG "special scheme" check (these get the special-query percent-encode set).
-function _isSpecialScheme(protocol) {
-  const s = (protocol || '').replace(/:$/, '').toLowerCase();
-  return s === 'http' || s === 'https' || s === 'ws' || s === 'wss' || s === 'ftp' || s === 'file';
-}
-// Apply the WHATWG URL "encoding override": in a legacy (non-UTF-8) document
-// the query of an <a>/<area> href is percent-encoded in the document charset,
-// not UTF-8. The url op already produced a UTF-8-encoded query; recover the
-// original characters (percent-decode + UTF-8) and re-encode them through the
-// document charset. Pure-ASCII queries round-trip unchanged.
-function _applyDocQueryEncoding(u) {
-  if (!u || !u.search || u.search.length < 2) return u;
-  let decoded;
-  try { decoded = decodeURIComponent(u.search.slice(1)); } catch (e) { return u; }
-  let reencoded;
-  try { reencoded = _OPS.op_url_encode_query(decoded, _docEncoding(), _isSpecialScheme(u.protocol)); }
-  catch (e) { return u; }
-  const newSearch = '?' + reencoded;
-  if (newSearch === u.search) return u;
-  const hashIdx = u.href.indexOf('#');
-  const frag = hashIdx >= 0 ? u.href.slice(hashIdx) : '';
-  const beforeHash = hashIdx >= 0 ? u.href.slice(0, hashIdx) : u.href;
-  const qIdx = beforeHash.indexOf('?');
-  u.href = (qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash) + newSearch + frag;
-  u.search = newSearch;
-  return u;
-}
-
-// HTMLHyperlinkElementUtils helpers (the <a>/<area> URL-decomposition members).
-// The element's href attribute is parsed against the document base URL via the
-// WHATWG url op; component getters read it, setters rewrite the href attribute.
-// Base = document URL with <base href> folded in (upstream #658); identity and
-// origin checks keep using the plain document URL.
-function _docBase() { return _domParse("document_base_url") || _domParse("document_url") || "about:blank"; }
-function _anchorBase() { return _docBase(); }
-function _elemHrefURL(el) {
-  const raw = el.getAttribute('href');
-  if (raw === null || raw === undefined) return null;
-  const u = _urlParseOp(raw, _anchorBase());
-  if (u && !_docIsUtf8()) return _applyDocQueryEncoding(u);
-  return u;
-}
-function _setElemHrefPart(el, part, value) {
-  const u = _elemHrefURL(el);
-  if (!u) return;
-  const c = _urlSetOp(u.href, part, value);
-  if (c) el.setAttribute('href', c.href);
-}
-
-function _htmlAttrName(el, n) {
-  n = typeof n === "string" ? n : String(n);
-  for (let i = 0; i < n.length; i++) {
-    const c = n.charCodeAt(i);
-    if (c >= 65 && c <= 90) {
-      return el.namespaceURI === "http://www.w3.org/1999/xhtml" ? n.toLowerCase() : n;
-    }
-  }
-  return n;
-}
-// Shared memo behind the dataset getter's attrFor (see there for why).
-const _attrForMemo = new Map();
-
-// innerText machinery lives in js/inner_text.js (god-file split, ratchet repay);
-// the getter below reads it at call time through the d()-published hidden globals.
 class Element extends Node {
   constructor(nid) {
     super(nid);
@@ -4270,8 +4180,6 @@ if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint)
   d('REFERRER_POLICIES', REFERRER_POLICIES);
   d('Text', Text);
   d('_cache', _cache);
-  d('_docBase', _docBase);
-  d('_docEncoding', _docEncoding);
   d('_elementClassFor', _elementClassFor);
   d('_isValidPITarget', _isValidPITarget);
   d('_markNative', _markNative);
