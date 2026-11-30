@@ -114,6 +114,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_create_element(),
         dom::op_create_text_node(),
         dom::op_create_comment_node(),
+        dom::op_set_attribute(),
         dom::op_query_selector(),
         dom::op_query_selector_all(),
         dom::op_document_body(),

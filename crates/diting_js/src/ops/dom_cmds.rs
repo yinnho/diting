@@ -42,6 +42,133 @@ fn ce_attr_reaction(
     hit.then(|| serde_json::json!([nid.index() as i32, local, old, new, ns]))
 }
 
+/// One attribute write's structured outcome — the shared return shape of the
+/// legacy string command and the typed op (Phase 5 刀11). `ce` carries the
+/// reaction record as plain fields rather than the legacy json positional
+/// array; the string command re-packs it positionally for its own wire.
+#[derive(Default)]
+pub(crate) struct SetAttrWrite {
+    pub nd: Option<Vec<String>>,
+    pub ce: Option<CeAttrRecord>,
+    pub sh: bool,
+    pub mo: bool,
+}
+
+pub(crate) struct CeAttrRecord {
+    pub nid: i32,
+    pub local: String,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub ns: Option<String>,
+}
+
+/// The attribute-write pipeline both wires share: the mutation itself, the
+/// id index, the CE reaction hit test, the MutationObserver record and the
+/// named-registry delta, in the legacy order — the MO capture reads the same
+/// pre-write value the CE reaction captured, and the named refresh runs
+/// after the write landed.
+pub(crate) fn set_attribute_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    node_id: NodeId,
+    name: &str,
+    value: &str,
+    ns: Option<&str>,
+) -> SetAttrWrite {
+    let mut out = SetAttrWrite::default();
+    // The write stamps exactly what changed (class tokens, id, attribute
+    // name): the incremental matcher re-matches only the rules that read
+    // those. A namespaced write stores the namespace on the attribute
+    // itself — it is DOM state the tree owns (clones, serialization and
+    // custom-element upgrade enumeration all read it back).
+    let old = match ns {
+        Some(ns) => dom.set_attribute_ns_noted(node_id, ns, name, value),
+        None => dom.set_attribute_noted(node_id, name, value),
+    };
+    if name == "id" {
+        dom.update_id_index(node_id, old.as_deref(), Some(value));
+    }
+    out.ce = ce_attr_reaction_impl(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
+    // MutationObserver: every setAttribute write is a record, value-changed
+    // or not (the attribute write itself is the mutation). The old value is
+    // the same capture the CE reaction above already paid for.
+    out.mo = super::mo::mo_emit(
+        gs,
+        dom,
+        "attributes",
+        node_id,
+        &[],
+        &[],
+        Some(name),
+        old.clone(),
+        None,
+        None,
+    );
+    // Named registry: id/name writes re-evaluate membership for connected
+    // elements — the delta drives the JS getter layer.
+    if name == "id" || name == "name" {
+        let mut reg = gs.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        let nd = reg.refresh_attr(dom, node_id);
+        if !nd.is_empty() {
+            out.nd = Some(nd.touched);
+        }
+    }
+    // Sheet-link reentry (HTML §the-link-element: "whenever an href is set,
+    // changed… run these steps"): an href/rel write on a connected LINK
+    // restarts its fetch — the connectivity and tag triage are tree facts,
+    // so the flag is computed here rather than re-decided in JS.
+    if (name == "href" || name == "rel") && super::dom_scan::shadow_conn(dom, node_id) {
+        let is_link = dom
+            .with_node(node_id, |n| {
+                matches!(&n.data, diting_dom::NodeData::Element { name, .. } if name.local.as_str() == "link")
+            })
+            .unwrap_or(false);
+        if is_link {
+            out.sh = true;
+        }
+    }
+    out
+}
+
+/// The structured twin of ce_attr_reaction: same hit test, fields instead
+/// of the positional json array.
+fn ce_attr_reaction_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    qname: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    ns: Option<&str>,
+) -> Option<CeAttrRecord> {
+    let st = gs.ce_state.borrow().get(&nid).copied()?;
+    if !st.upgraded || st.registry == 0 {
+        return None;
+    }
+    let tag = dom.with_node(nid, |node| match &node.data {
+        NodeData::Element { name, .. } => Some(name.local.to_string()),
+        _ => None,
+    })??;
+    let local = qname
+        .rsplit_once(':')
+        .map(|(_, local)| local)
+        .unwrap_or(qname);
+    let hit = gs
+        .ce_observed
+        .borrow()
+        .get(&st.registry)
+        .and_then(|defs| defs.get(&tag))
+        .is_some_and(|observed| observed.iter().any(|name| name == local));
+    hit.then(|| CeAttrRecord {
+        nid: nid.index() as i32,
+        local: local.to_string(),
+        old: old.map(str::to_string),
+        new: new.map(str::to_string),
+        ns: ns.map(str::to_string),
+    })
+}
+
 /// Pre-mutation capture of a moved node's removal context for the
 /// mutation-observer childList records: [old parent, prev sibling, next
 /// sibling], siblings null at the ends. A move is a spec remove+insert
@@ -483,77 +610,21 @@ pub(crate) fn dom_cmd_attr_state(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
-            let mut nd_out = None;
-            let mut ce = None;
-            let mut sh = false;
-            let mut mo_attr = false;
             let mut parts = arg2.split('\0');
-            if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+            let write = if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
                 let ns = parts.next().filter(|v| !v.is_empty());
-                // The write stamps exactly what changed (class tokens, id,
-                // attribute name): the incremental matcher re-matches only
-                // the rules that read those. A namespaced write stores the
-                // namespace on the attribute itself — it is DOM state the
-                // tree owns (clones, serialization and custom-element
-                // upgrade enumeration all read it back).
-                let old = match ns {
-                    Some(ns) => dom.set_attribute_ns_noted(node_id, ns, name, value),
-                    None => dom.set_attribute_noted(node_id, name, value),
-                };
-                if name == "id" {
-                    dom.update_id_index(node_id, old.as_deref(), Some(value));
-                }
-                ce = ce_attr_reaction(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
-                // MutationObserver: every setAttribute write is a record,
-                // value-changed or not (the attribute write itself is the
-                // mutation). The old value is the same capture the CE
-                // reaction above already paid for.
-                mo_attr = super::mo::mo_emit(
-                    gs,
-                    dom,
-                    "attributes",
-                    node_id,
-                    &[],
-                    &[],
-                    Some(name),
-                    old.clone(),
-                    None,
-                    None,
-                );
-                // Named registry: id/name writes re-evaluate membership for
-                // connected elements — the delta drives the JS getter layer.
-                if name == "id" || name == "name" {
-                    let mut reg = gs.named_reg.borrow_mut();
-                    reg.ensure_primed(dom);
-                    let nd = reg.refresh_attr(dom, node_id);
-                    if !nd.is_empty() {
-                        nd_out = Some(nd.touched);
-                    }
-                }
-                // Sheet-link reentry (HTML §the-link-element: "whenever an
-                // href is set, changed… run these steps"): an href/rel write
-                // on a connected LINK restarts its fetch — the connectivity
-                // and tag triage are tree facts, so the flag is computed
-                // here rather than re-decided in JS.
-                if (name == "href" || name == "rel") && super::dom_scan::shadow_conn(dom, node_id) {
-                    let is_link = dom
-                        .with_node(node_id, |n| {
-                            matches!(&n.data, diting_dom::NodeData::Element { name, .. } if name.local.as_str() == "link")
-                        })
-                        .unwrap_or(false);
-                    if is_link {
-                        sh = true;
-                    }
-                }
-            }
-            if nd_out.is_none() && ce.is_none() && !sh && !mo_attr {
+                set_attribute_impl(gs, dom, node_id, name, value, ns)
+            } else {
+                SetAttrWrite::default()
+            };
+            if write.nd.is_none() && write.ce.is_none() && !write.sh && !write.mo {
                 "true".into()
             } else {
                 serde_json::to_string(&serde_json::json!({
-                    "nd": nd_out,
-                    "ce": ce,
-                    "sh": sh,
-                    "mo": mo_attr,
+                    "nd": write.nd,
+                    "ce": write.ce.map(|c| serde_json::json!([c.nid, c.local, c.old, c.new, c.ns])),
+                    "sh": write.sh,
+                    "mo": write.mo,
                 }))
                 .unwrap_or_else(|_| "true".into())
             }

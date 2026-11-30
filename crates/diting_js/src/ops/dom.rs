@@ -429,6 +429,111 @@ pub(super) fn op_create_comment_node(state: &OpState, #[string] data: String) ->
     dom.new_node(NodeData::Comment { contents: data }).index() as i32
 }
 
+/// setAttribute in one typed crossing (Phase 5 刀11): the mutation-storm
+/// workload's hottest write (classList add/remove and style writes all
+/// funnel through here — 4 ops per mutation-loop iteration in the census).
+/// The pipeline is shared verbatim with the legacy string command; only the
+/// wire changes: name/value/ns cross as separate typed strings instead of a
+/// NUL-packed positional (which also fixes the fidelity leak of values that
+/// themselves contain a NUL), and the outcome crosses as a direct v8 object
+/// instead of a serde_json string the JS side re-parsed.
+pub(crate) struct SetAttrOutcome(pub(crate) super::dom_cmds::SetAttrWrite);
+
+impl ToV8Object for SetAttrOutcome {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let w = self.0;
+        // Null-when-empty: the overwhelming write fires nothing (no observer
+        // watching, no CE upgraded, no id/name/href semantics), and the
+        // object+keystring construction measured SLOWER than the legacy
+        // string round trip it replaced (0.7 vs 0.38µs). v8 null crosses
+        // free and the JS guards already read it as the legacy "true" case.
+        if w.nd.is_none() && w.ce.is_none() && !w.sh && !w.mo {
+            return Ok(v8::null(scope).into());
+        }
+        let obj = v8::Object::new(scope);
+        // nd: array of touched names or v8 null — JS gates on Array.isArray.
+        let ndv: v8::Local<v8::Value> = match &w.nd {
+            Some(names) => {
+                let arr = v8::Array::new(scope, names.len() as i32);
+                for (i, n) in names.iter().enumerate() {
+                    let s = v8::String::new(scope, n).ok_or(EncodeError("str alloc"))?;
+                    arr.set_index(scope, i as u32, s.into())
+                        .ok_or(EncodeError("array set"))?;
+                }
+                arr.into()
+            }
+            None => v8::null(scope).into(),
+        };
+        // ce: positional [nid, local, old, new, ns] exactly as the legacy
+        // json array — old/new/ns are v8 null when absent.
+        let cev: v8::Local<v8::Value> = match &w.ce {
+            Some(rec) => {
+                let arr = v8::Array::new(scope, 5);
+                let nv: v8::Local<v8::Value> = v8::Integer::new(scope, rec.nid).into();
+                arr.set_index(scope, 0, nv)
+                    .ok_or(EncodeError("array set"))?;
+                let lv = v8::String::new(scope, &rec.local).ok_or(EncodeError("str alloc"))?;
+                arr.set_index(scope, 1, lv.into())
+                    .ok_or(EncodeError("array set"))?;
+                for (idx, opt) in [(2u32, &rec.old), (3, &rec.new), (4, &rec.ns)] {
+                    let v: v8::Local<v8::Value> = match opt {
+                        Some(s) => {
+                            let sv = v8::String::new(scope, s).ok_or(EncodeError("str alloc"))?;
+                            sv.into()
+                        }
+                        None => v8::null(scope).into(),
+                    };
+                    arr.set_index(scope, idx, v)
+                        .ok_or(EncodeError("array set"))?;
+                }
+                arr.into()
+            }
+            None => v8::null(scope).into(),
+        };
+        let shv: v8::Local<v8::Value> = v8::Boolean::new(scope, w.sh).into();
+        let mov: v8::Local<v8::Value> = v8::Boolean::new(scope, w.mo).into();
+        for (name, v) in [("nd", ndv), ("ce", cev), ("sh", shv), ("mo", mov)] {
+            let key = v8::String::new(scope, name).ok_or(EncodeError("key alloc"))?;
+            obj.set(scope, key.into(), v)
+                .ok_or(EncodeError("field set"))?;
+        }
+        Ok(obj.into())
+    }
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_set_attribute(
+    state: &OpState,
+    nid: i32,
+    #[string] name: String,
+    #[string] value: String,
+    #[string] ns: String,
+) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    set_attr_layout_triage(state, nid, &name, &value);
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => {
+            return Ok(SetAttrOutcome(super::dom_cmds::SetAttrWrite::default()));
+        }
+    };
+    let ns_opt = if ns.is_empty() {
+        None
+    } else {
+        Some(ns.as_str())
+    };
+    Ok(SetAttrOutcome(super::dom_cmds::set_attribute_impl(
+        &gs, dom, nid, &name, &value, ns_opt,
+    )))
+}
+
 /// getElementById in one typed crossing: the tree already resolves through
 /// the id index in O(1); the string op only serialized the round trip.
 #[diting_op]
@@ -606,6 +711,42 @@ pub(super) fn op_dom_inner(state: &OpState, cmd: String, arg1: String, arg2: Str
 /// this set as _DOM_MUTATION_COMMANDS for its getComputedStyle
 /// snapshot epoch, and both sides see the same op_dom traffic through
 /// the same choke point.
+/// The set_attribute arm of drop_layout_on_write, factored for the typed op
+/// (Phase 5 刀11): same decision chain — style byte-identity skips all
+/// invalidation, transform/opacity-only style writes and class/id writes
+/// drop paint but keep the solve, inert attributes skip unless a loaded
+/// selector references the name, everything else drops layout. Runs
+/// pre-write: the identity/paint diffs read the OLD attribute still on the
+/// node. The value here is the clean typed argument — the legacy packed
+/// wire's trailing NUL-namespace tail never corrupts the style compare.
+#[cfg(feature = "screenshot")]
+pub(super) fn set_attr_layout_triage(state: &OpState, nid: NodeId, name: &str, value: &str) {
+    let gs = state.borrow::<SharedState>().clone();
+    let mut paint_only = false;
+    let mut identity = false;
+    if name.eq_ignore_ascii_case("style") {
+        let old = gs.borrow().dom.as_ref().and_then(|d| {
+            d.get_node(nid)
+                .and_then(|n| n.get_attribute("style").map(|s| s.to_string()))
+        });
+        identity = old.as_deref() == Some(value);
+        paint_only = !identity && style_write_is_paint_only(old.as_deref(), Some(value));
+    }
+    let inert = {
+        let gsr = gs.borrow();
+        let names = gsr.attr_selector_names.borrow();
+        attr_write_is_layout_inert(name, names.as_ref())
+    };
+    let class_or_id = name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id");
+    if !identity && !inert {
+        if paint_only || class_or_id {
+            gs.borrow().drop_paint_only();
+        } else {
+            gs.borrow().drop_layout();
+        }
+    }
+}
+
 #[cfg(feature = "screenshot")]
 pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, arg2: &str) {
     if matches!(

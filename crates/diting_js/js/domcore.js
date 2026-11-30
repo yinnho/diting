@@ -1018,7 +1018,11 @@ class Element extends Node {
     // the response carries the touched-name delta. The op also captures
     // the pre-write value and queues the attributes record in the same
     // crossing (`mo` arms the flush).
-    const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v));
+    // Typed-op epoch side effect (scan_bridge pattern): _domRaw bumped the
+    // mutation epoch for the retired string command — getComputedStyle
+    // snapshot staleness and the animation/transition drain key off it.
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_set_attribute(this._nid, n, String(v), "");
     if (__ar && typeof __ar === 'object') {
       if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
@@ -1057,7 +1061,8 @@ class Element extends Node {
   }
   setAttributeNS(ns, n, v) {
     n = String(n);
-    const __ar = _domAttrWrite("set_attribute", this._nid, n + "\0" + String(v) + "\0" + String(ns ?? "")); // exact name, no HTML folding
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_set_attribute(this._nid, n, String(v), String(ns ?? "")); // exact name, no HTML folding
     if (__ar && typeof __ar === 'object') {
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
       if (__ar.mo) globalThis.__moArm();
