@@ -1,16 +1,7 @@
 (function () { // @@SCOPE
-// god-file split (刀89, dom op data tables): the op channel's five data
-// tables — the epoch-bump set (_DOM_MUTATION_COMMANDS), the #225 tree-edge
-// memo pair (_TREE_EDGE_MUTATION_COMMANDS + _edgeMemo), and the
-// receiver-validation id/arg tables (_domStrA1/_domNumA2). Consumers read
-// at call time through d()-published bindings (bootstrap's _domRaw/_dom
-// and domcore's parentNode getter); the Set/Map bindings are never
-// reassigned, so a value publish (not an accessor) is the correct face.
-// Slot #2, right after bootstrap: zero load-time callers exist anywhere,
-// adjacency keeps the exposure window empty by construction.
-// 刀16: append/insert/remove_child, set/remove_attribute and
-// set_text_content left the string channel entirely (typed scan/attr ops
-// bump the epoch themselves) — their entries here were dead weight.
+// DOM op data tables: epoch-bump set (_DOM_MUTATION_COMMANDS) and
+// receiver-validation arg tables (_domStrA1/_domNumA2) for the remaining
+// string-channel commands.
 const _DOM_MUTATION_COMMANDS = new Set([
   "set_inner_html", "document_write_reset",
   // Not a tree mutation, but it lands a new stylesheet in the cascade —
@@ -37,24 +28,6 @@ const _DOM_MUTATION_COMMANDS = new Set([
   // Hash changes flip :target the same way a hover move flips :hover.
   "set_css_target",
 ]);
-  // #225: tree-edge memo. The only op_dom commands that change
-  // parent/child/sibling links are these — textContent and the children
-  // swap are built from remove_child/append_child loops, and the layout
-  // engine never mutates DomStore edges. Attribute churn does NOT clear
-  // it: the doudian storm's currency is set_attribute (dataset writes),
-  // and flushing the memo per write would re-pay the op crossing the memo
-  // exists to skip. The op costs a string-marshal round-trip per access
-  // (arg stringify, Rust parse, result String alloc, JS + conversion) —
-  // get parentNode alone ate 79.9% of a wedged boot's CPU.
-  // 刀16: the child-mutation trio moved to the typed scan ops, which clear
-  // this memo inside scan_bridge.js — only the genuinely-string commands
-  // remain.
-  const _TREE_EDGE_MUTATION_COMMANDS = new Set([
-    "set_inner_html", "document_write", "document_write_reset",
-  ]);
-  const _edgeMemo = new Map();
-// 刀16: the node-minting and selector query commands that typed migration
-// removed from the string channel no longer need validation entries.
 const _domStrA1 = new Set([
   "create_document_fragment", "create_document",
   "document_node_id", "document_title", "set_document_title", "document_referrer", "document_url", "document_base_url", "document_encoding", "document_content_type", "document_referrer_policy", "history_pos", "history_total",
@@ -80,10 +53,8 @@ const _domNumA2 = new Set(["compare_order"]);
   const d = (n, v) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { value: v, writable: true, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   const a = (n, get, set) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { get, set, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   d('_DOM_MUTATION_COMMANDS', _DOM_MUTATION_COMMANDS);
-  d('_TREE_EDGE_MUTATION_COMMANDS', _TREE_EDGE_MUTATION_COMMANDS);
   d('_domNumA2', _domNumA2);
   d('_domStrA1', _domStrA1);
-  d('_edgeMemo', _edgeMemo);
 }
 // @@EXPORTS-END
 }).call(globalThis); // @@SCOPE-END

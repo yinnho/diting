@@ -11,7 +11,6 @@
 // retired string commands; scan_subtree is a pure read and pays neither.
 function _scanMutation(scan) {
   _ditingMutationEpoch++;
-  _edgeMemo.clear();
   return scan;
 }
 function _scanAppend(parentNid, childNid, batch) {

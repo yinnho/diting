@@ -109,14 +109,7 @@ class Node {
     }
   }
   get parentNode() {
-    // #225: memoized edge — see _TREE_EDGE_MUTATION_COMMANDS. Form walks
-    // (getFormItemNodeByElement up-chains) hit this millions of times per
-    // boot; the memo turns each hit past the first into a Map lookup.
-    let p = _edgeMemo.get(this._nid);
-    if (p === undefined) {
-      p = _OPS.op_parent_node(this._nid);
-      _edgeMemo.set(this._nid, p);
-    }
+    const p = _OPS.op_parent_node(this._nid);
     return p >= 0 ? _wrap(p) : null;
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }

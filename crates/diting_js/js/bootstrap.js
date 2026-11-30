@@ -25,7 +25,6 @@ let _ditingMutationEpoch = 0;
 const _ditingEpochNow = () => _ditingMutationEpoch;
 const _domRaw = (cmd, a1, a2) => {
   if (_DOM_MUTATION_COMMANDS.has(cmd)) _ditingMutationEpoch++;
-  if (_TREE_EDGE_MUTATION_COMMANDS.has(cmd)) _edgeMemo.clear();
   return _OPS.op_dom(cmd, String(a1 ?? ""), String(a2 ?? ""));
 };
 // CDP evaluate runs in this realm but outside this closure; box-model
