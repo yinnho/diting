@@ -164,20 +164,13 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase 7 batch 6: DOMTokenList + supported-token tables — self-contained
     // class/data cluster; element accessors and fetch validation consume at call time.
     ("domtokenlist.js", include_str!("js/domtokenlist.js")),
-    // Phase 7: the namespace/Attr cluster drained out of domcore — after
-    // domcore.js since it patches Node/Element/Document prototypes, though
-    // every touch is call-time so any later slot would do as well.
-    ("dom_attr_ns.js", include_str!("js/dom_attr_ns.js")),
-    // Phase 7 batch 2: input conversion helpers + the shared Element
-    // reflector install — same deal as dom_attr_ns (all call-time touches).
     // Phase 7 batch 3: document URL/encoding helpers — pure functions.
     ("domdocurl.js", include_str!("js/domdocurl.js")),
-    // Phase 7 batch 4: spec prototype patches (import/adopt/toggle/hit-test).
-    ("dompatch.js", include_str!("js/dompatch.js")),
-    // Phase 7 batch 5: Element/CharacterData spec member patches.
-    ("dommembers.js", include_str!("js/dommembers.js")),
+    // Phase 7 ratchet cleanup: pure input conversion helpers and the
+    // self-contained Attr interface. Neither file patches another file's
+    // prototype; domattr.js loads after domcore so globalThis.Node is published.
     ("htmlinputconv.js", include_str!("js/htmlinputconv.js")),
-    ("domreflect.js", include_str!("js/domreflect.js")),
+    ("domattr.js", include_str!("js/domattr.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
     // selection mirror, Image/Audio/Option factories and the body-window
     // on* cluster. After domcore.js: its mints extend the core classes.

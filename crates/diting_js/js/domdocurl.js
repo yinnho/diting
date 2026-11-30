@@ -81,6 +81,11 @@ function _setElemHrefPart(el, part, value) {
   if (c) el.setAttribute('href', c.href);
 }
 
+// HTML elements ASCII-lowercase attribute names (setAttribute('accessKey') is
+// stored as 'accesskey'). The toLowerCase is gated behind a cheap uppercase
+// charCode scan so the all-lowercase common case (href, class, id, data-*)
+// allocates nothing and never consults the namespace; only when an uppercase
+// ASCII letter is present do we check the element is HTML before folding.
 function _htmlAttrName(el, n) {
   n = typeof n === "string" ? n : String(n);
   for (let i = 0; i < n.length; i++) {

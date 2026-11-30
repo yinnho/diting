@@ -471,6 +471,17 @@ class ProcessingInstruction extends CharacterData {
   cloneNode() { return new ProcessingInstruction(_OPS.op_create_text_node(this.data), this._target); }
 }
 
+// WebIDL interface constants live on both the interface object and the interface
+// prototype object (instances inherit; idlharness checks Node.prototype).
+Object.assign(Node.prototype, {
+  ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
+  ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, PROCESSING_INSTRUCTION_NODE: 7,
+  COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
+  NOTATION_NODE: 12, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2,
+  DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8,
+  DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32,
+});
+
 class Element extends Node {
   constructor(nid) {
     super(nid);
@@ -2845,6 +2856,105 @@ function _convertNodes(nodes) {
   return out;
 }
 
+// ---- Reflected IDL attributes (WHATWG) ---------------------------------------
+// Installed ONCE on Element.prototype as shared getter/setter pairs. This is
+// data-driven so there is no per-element defineProperty: element creation and
+// the querySelector/mutation hot paths are unaffected (each access is a normal
+// prototype getter that reads the backing attribute). Covers the global content
+// attributes reflected on every element plus the ARIAMixin (aria-* + ariaXxx).
+(function installElementReflectors() {
+  const P = Element.prototype;
+  const def = (name, get, set) => {
+    if (Object.prototype.hasOwnProperty.call(P, name)) return; // never clobber an existing member
+    Object.defineProperty(P, name, { get, set, enumerable: true, configurable: true });
+  };
+  // WHATWG "rules for parsing integers"; returns a JS number or null on failure.
+  const parseIntAttr = (s) => {
+    if (s === null || s === undefined) return null;
+    const m = /^[ \t\n\f\r]*([+-]?[0-9]+)/.exec(String(s));
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    return Number.isFinite(n) ? n : null;
+  };
+  // IDL `long` conversion (ToInt32): finite, truncated, wrapped to 32-bit signed.
+  const toLong = (v) => {
+    let n = Number(v);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.trunc(n) % 4294967296;
+    if (n >= 2147483648) n -= 4294967296;
+    else if (n < -2147483648) n += 4294967296;
+    return n;
+  };
+  // DOMString reflect: get -> attribute or ""; set -> setAttribute(String(v)).
+  const reflectStr = (name, attr) => def(name,
+    function () { const v = this.getAttribute(attr); return v === null ? "" : v; },
+    function (v) { this.setAttribute(attr, String(v)); });
+  // boolean reflect: get -> hasAttribute; set -> truthy ? add("") : remove.
+  const reflectBool = (name, attr) => def(name,
+    function () { return this.hasAttribute(attr); },
+    function (v) { if (v) this.setAttribute(attr, ""); else this.removeAttribute(attr); });
+  // long reflect: get -> parse else default (static value or per-element fn);
+  // set -> setAttribute(String(ToInt32(v))).
+  const reflectLong = (name, attr, dflt) => def(name,
+    function () {
+      const r = parseIntAttr(this.getAttribute(attr));
+      if (r !== null && r >= -2147483648 && r <= 2147483647) return r;
+      return typeof dflt === "function" ? dflt.call(this) : dflt;
+    },
+    function (v) { this.setAttribute(attr, String(toLong(v))); });
+  // enumerated reflect: get -> canonical (lowercased) keyword, else missing/
+  // invalid default; set -> setAttribute(String(v)) (canonicalization on get).
+  const reflectEnum = (name, attr, keywords, missingDefault, invalidDefault) => def(name,
+    function () {
+      const v = this.getAttribute(attr);
+      if (v === null) return missingDefault;
+      const lc = String(v).toLowerCase();
+      return keywords.indexOf(lc) !== -1 ? lc : invalidDefault;
+    },
+    function (v) { this.setAttribute(attr, String(v)); });
+  // nullable DOMString reflect (ARIA): get -> attribute or null; set -> null/
+  // undefined removes, else setAttribute(String(v)).
+  const reflectNullable = (name, attr) => def(name,
+    function () { return this.getAttribute(attr); },
+    function (v) { if (v === null || v === undefined) this.removeAttribute(attr); else this.setAttribute(attr, String(v)); });
+
+  // Global content attributes reflected on every element (HTML "global attributes").
+  reflectStr("title", "title");
+  reflectStr("lang", "lang");
+  reflectStr("accessKey", "accesskey");
+  reflectStr("slot", "slot");
+  reflectEnum("dir", "dir", ["ltr", "rtl", "auto"], "", "");
+  reflectBool("autofocus", "autofocus");
+  reflectBool("hidden", "hidden");
+  // tabIndex default is element-dependent (0 for natively-focusable, else -1);
+  // reflection.js does not assert it, but match the common case anyway.
+  reflectLong("tabIndex", "tabindex", function () {
+    const ln = this.localName;
+    if (ln === "a" || ln === "area" || ln === "link") return this.hasAttribute("href") ? 0 : -1;
+    return (ln === "button" || ln === "input" || ln === "select" || ln === "textarea" || ln === "iframe") ? 0 : -1;
+  });
+
+  // ARIAMixin: aria-* content attributes reflected as nullable DOMString IDL
+  // properties (ariaAtomic <-> aria-atomic, ...).
+  const ARIA = {
+    ariaAtomic: "aria-atomic", ariaAutoComplete: "aria-autocomplete", ariaBrailleLabel: "aria-braillelabel",
+    ariaBrailleRoleDescription: "aria-brailleroledescription", ariaBusy: "aria-busy", ariaChecked: "aria-checked",
+    ariaColCount: "aria-colcount", ariaColIndex: "aria-colindex", ariaColIndexText: "aria-colindextext",
+    ariaColSpan: "aria-colspan", ariaCurrent: "aria-current", ariaDescription: "aria-description",
+    ariaDisabled: "aria-disabled", ariaExpanded: "aria-expanded", ariaHasPopup: "aria-haspopup",
+    ariaHidden: "aria-hidden", ariaInvalid: "aria-invalid", ariaKeyShortcuts: "aria-keyshortcuts",
+    ariaLabel: "aria-label", ariaLevel: "aria-level", ariaLive: "aria-live", ariaModal: "aria-modal",
+    ariaMultiLine: "aria-multiline", ariaMultiSelectable: "aria-multiselectable", ariaOrientation: "aria-orientation",
+    ariaPlaceholder: "aria-placeholder", ariaPosInSet: "aria-posinset", ariaPressed: "aria-pressed",
+    ariaReadOnly: "aria-readonly", ariaRelevant: "aria-relevant", ariaRequired: "aria-required",
+    ariaRoleDescription: "aria-roledescription", ariaRowCount: "aria-rowcount", ariaRowIndex: "aria-rowindex",
+    ariaRowIndexText: "aria-rowindextext", ariaRowSpan: "aria-rowspan", ariaSelected: "aria-selected",
+    ariaSetSize: "aria-setsize", ariaSort: "aria-sort", ariaValueMax: "aria-valuemax",
+    ariaValueMin: "aria-valuemin", ariaValueNow: "aria-valuenow", ariaValueText: "aria-valuetext",
+  };
+  for (const prop in ARIA) reflectNullable(prop, ARIA[prop]);
+})();
+
 class Document extends Node {
   get documentElement() { return _wrapEl(+_dom("document_element")); }
   // ParentNode face (#250): document.children is the HTMLCollection holding
@@ -3507,6 +3617,111 @@ Object.defineProperty(globalThis, 'document', {
   set(v) { _documentInstance = v; },
 });
 
+if (!Element.prototype.replaceWith) {
+  Element.prototype.replaceWith = function(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    for (const n of nodes) {
+      // WebIDL (Node or string): non-Node values stringify — jQuery 1.12's
+      // domManip feeds raw fragments through here and replaceWith(undefined)
+      // must land the text "undefined", not silently drop the node.
+      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), this);
+    }
+    parent.removeChild(this);
+  };
+  _markNative(Element.prototype.replaceWith);
+}
+if (!Element.prototype.before) {
+  Element.prototype.before = function(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    for (const n of nodes) {
+      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), this);
+    }
+  };
+  _markNative(Element.prototype.before);
+}
+if (!Element.prototype.after) {
+  Element.prototype.after = function(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const ref = this.nextSibling;
+    for (const n of nodes) {
+      parent.insertBefore(n instanceof Node ? n : document.createTextNode(String(n)), ref);
+    }
+  };
+  _markNative(Element.prototype.after);
+}
+
+// ChildNode mixin: also mix before/after/replaceWith/remove into
+// CharacterData.prototype (covers Text, Comment, ProcessingInstruction).
+// These are the same implementations as Element.prototype — frameworks
+// (Svelte 5, Vue, Lit) anchor on Comment/Text nodes and call these methods.
+if (!CharacterData.prototype.before) CharacterData.prototype.before = Element.prototype.before;
+if (!CharacterData.prototype.after) CharacterData.prototype.after = Element.prototype.after;
+if (!CharacterData.prototype.replaceWith) CharacterData.prototype.replaceWith = Element.prototype.replaceWith;
+if (!CharacterData.prototype.remove) CharacterData.prototype.remove = Element.prototype.remove;
+
+// `labels` / `control` (obscura#835 lineage): label↔control association is a
+// two-way street, and Playwright's getByLabel() reads both directions off the
+// page. Per the HTML spec, `el.labels` lists every label whose labeled control
+// is el — for-matched AND wrapping — which is exactly what _labeledControl
+// resolves in the forward direction, so the reverse is a filter over the
+// document's labels. Element wrappers share Element.prototype (see
+// _htmlInterface), so both getters live there behind tagName/matchability
+// guards instead of on per-interface prototypes; `div.control` reads
+// undefined like Chrome's, though `in` diverges (true here) — the shared
+// prototype is the price of keeping property patches on one object. Must run
+// after `class Element` initializes (TDZ), hence the placement down here.
+Object.defineProperty(Element.prototype, 'labels', {
+  get() {
+    if (!this.matches || !this.matches(_LABELABLE)) return _nodeList([]);
+    const out = [];
+    const doc = this.ownerDocument || globalThis.document;
+    if (doc && doc.querySelectorAll) {
+      const all = doc.querySelectorAll('label');
+      for (let i = 0; i < all.length; i++) {
+        if (_labeledControl(all[i]) === this) out.push(all[i]);
+      }
+    }
+    // Detached trees: the document scan can't see ancestor labels there, so
+    // walk up (for-association inside a detached tree stays unlisted —
+    // getElementById only resolves the document, same approximation as
+    // _labeledControl's for-arm).
+    for (let p = this.parentElement; p; p = p.parentElement) {
+      if (p.tagName === 'LABEL' && _labeledControl(p) === this && out.indexOf(p) === -1) out.push(p);
+    }
+    return _nodeList(out);
+  },
+  configurable: true,
+});
+Object.defineProperty(Element.prototype, 'control', {
+  get() { return this.tagName === 'LABEL' ? _labeledControl(this) : undefined; },
+  configurable: true,
+});
+// HTMLStyleElement.sheet / HTMLLinkElement.sheet (tag-gated, the same
+// approximation the control getter uses for LABEL). #121: CKEditor's
+// appendStyleText hands `styleEl.sheet` back to page code that reads
+// `.ownerNode` on it.
+Object.defineProperty(Element.prototype, 'sheet', {
+  get() { return _elementSheet(this); },
+  configurable: true,
+});
+
+Object.defineProperty(Element.prototype, 'assignedSlots', {
+  get() {
+    const s = +_dom("assigned_slot", this._nid);
+    const w = s >= 0 ? _wrap(s) : null;
+    return w ? [w] : [];
+  },
+  configurable: true,
+});
+
+// A native shadow root: a real arena node with its own child list (kept out
+// of the host's light-tree links — see attach_shadow_root on the Rust side),
+// so the inherited nid-based Node methods (innerHTML, appendChild,
+// querySelector, ...) operate on the shadow tree directly. Constructed only
+// by Element.prototype.attachShadow; there is no public constructor.
 globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
   constructor(nid, host, options) {
     if (host == null) throw new TypeError("Failed to construct '" + ((new.target && new.target.name) || "?") + "': Illegal constructor");
@@ -3698,6 +3913,516 @@ Object.defineProperty(Element.prototype, 'shadowRoot', {
   },
 });
 
+if (typeof Document !== 'undefined' && !Document.prototype.importNode) {
+  Document.prototype.importNode = function(node, deep) { return node?.cloneNode(!!deep) || null; };
+}
+// Document.adoptNode: standard DOM (HTML living spec). Frameworks that move
+// nodes between documents (portals, iframe hand-off) call it; the missing
+// method throws "adoptNode is not a function". Adoption detaches the node
+// from its old parent and re-keys the ownerDocument mirror so reads back
+// resolve to this document (sibling of the createElement bookkeeping above).
+// Same-file patch — Document lives here, so this costs the cross-file
+// ratchet nothing; the range_selection.js wrapper that used to carry these
+// semantics is deleted there.
+if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
+  Document.prototype.adoptNode = function(node) {
+    if (!node) return null;
+    if (node.parentNode) node.parentNode.removeChild(node);
+    globalThis.__diting_ownerDocs?.set(node, this);
+    return node;
+  };
+  _markNative(Document.prototype.adoptNode);
+}
+// Element.toggleAttribute: standard DOM. Lit/Stencil and several ad SDKs call
+// it; the missing method throws. Spec semantics: no force arg toggles, force
+// true adds, force false removes; returns the new presence.
+if (typeof Element !== 'undefined' && !Element.prototype.toggleAttribute) {
+  Element.prototype.toggleAttribute = function(name, force) {
+    const n = String(name);
+    const present = this.hasAttribute(n);
+    const want = arguments.length < 2 ? !present : !!force;
+    if (want && !present) { this.setAttribute(n, ''); return true; }
+    if (!want && present) { this.removeAttribute(n); return false; }
+    return want;
+  };
+  _markNative(Element.prototype.toggleAttribute);
+}
+
+// Document.elementFromPoint / elementsFromPoint — hit testing against the
+// element rects (real layout geometry under the screenshot build, the
+// synthetic grid otherwise; see issue #63 for the original stub rationale).
+// Flat iteration over every element, NOT a tree walk: rects don't always
+// nest (a synthetic child rect can lie outside its parent's), so a walk
+// that only descends into containing ancestors would miss deep elements.
+//
+// Which overlapping candidate wins is a PAINT question, not a document
+// order question (obscura #738): a close button with z-index 1002 that
+// precedes a z-index 1001 overlay in the DOM is the element the pixel
+// shows. The Rust side exports the layout walk's paint order
+// (_domRaw("paint_order")); candidates rank by it, ties (and the
+// no-layout fallback) fall back to document order via nid. Boxless inline
+// wrappers (span/a/label) never get their own slot — rank them with their
+// nearest boxed ancestor, whose subtree painted their hoisted ink anyway.
+if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
+  function __ditingPaintRanks() {
+    try {
+      var raw = _domRaw("paint_order", "", "");
+      if (!raw) return null;
+      var ids = JSON.parse(raw);
+      if (!ids || !ids.length) return null;
+      var rank = {};
+      for (var i = 0; i < ids.length; i++) rank[ids[i]] = i;
+      return rank;
+    } catch (e) {
+      return null;
+    }
+  }
+  function __ditingPaintRankOf(el, rank) {
+    var v = rank[el._nid | 0];
+    if (v !== undefined) return v;
+    for (var p = el.parentElement; p; p = p.parentElement) {
+      var pv = rank[p._nid | 0];
+      if (pv !== undefined) return pv;
+    }
+    return -1;
+  }
+  // #95: Chrome's hit test pierces shadow trees — closed roots included
+  // (elementFromPoint returns shadow-internal elements, which is why a
+  // human can press xhs's closed publish button in a real browser). One
+  // arena scan (`shadow_hosts`) hands back every host→root pair for BOTH
+  // attach paths (the attachShadow op and declarative parse), and each
+  // root's subtree joins the flat candidate set below. Shadow ink paints
+  // above its host, so paint order ranks the inner element first; without
+  // a paint table the nid tiebreak does (a root's subtree is numbered
+  // after its host). Root wrappers are minted exactly the way the
+  // shadowRoot getter does, so identity never forks.
+  function __ditingHitUniverse(all) {
+    var table = null;
+    try {
+      var raw = _domRaw("shadow_hosts", "", "");
+      if (raw && raw !== 'null') table = JSON.parse(raw);
+    } catch (e) { return all; }
+    if (!table || !table.length) return all;
+    var byHost = {};
+    for (var i = 0; i < table.length; i++) byHost[table[i][0]] = table[i];
+    var out = Array.prototype.slice.call(all);
+    // Pushing while iterating: a shadow subtree that hosts another root
+    // gets expanded when the walk reaches its elements.
+    for (var oi = 0; oi < out.length; oi++) {
+      var entry = byHost[out[oi]._nid | 0];
+      if (!entry) continue;
+      var root = _cache.get(entry[1]);
+      if (!root) {
+        root = new ShadowRoot(entry[1], out[oi], { mode: entry[2] });
+        _cache.set(entry[1], root);
+        __def(out[oi], '_shadowRoot', root);
+      }
+      try {
+        var sub = root.querySelectorAll('*');
+        for (var k = 0; k < sub.length; k++) out.push(sub[k]);
+      } catch (e) {}
+    }
+    return out;
+  }
+  // WebIDL `double` arguments: Chrome throws on missing or non-finite
+  // coordinates instead of answering null (JS-SURFACE-PLAN step 5 probe).
+  function __ditingPointArgs(name, n, x, y) {
+    if (n < 2) {
+      throw new TypeError("Failed to execute '" + name + "' on 'Document': 2 arguments required, but only " + n + " present.");
+    }
+    x = Number(x); y = Number(y);
+    if (!isFinite(x) || !isFinite(y)) {
+      throw new TypeError("Failed to execute '" + name + "' on 'Document': The provided double value is non-finite.");
+    }
+  }
+  Document.prototype.elementFromPoint = function(x, y) {
+    __ditingPointArgs('elementFromPoint', arguments.length, x, y);
+    var cands = __ditingHitCandidates.call(this, x, y);
+    if (cands === null) return null;
+    return cands.length ? cands[0] : (this.body || this.documentElement || null);
+  };
+  Document.prototype.elementsFromPoint = function(x, y) {
+    __ditingPointArgs('elementsFromPoint', arguments.length, x, y);
+    var cands = __ditingHitCandidates.call(this, x, y);
+    if (cands === null) return [];
+    if (!cands.length) {
+      var el = this.elementFromPoint(x, y); // body fallback, as before
+      if (el) cands.push(el);
+    }
+    // Chrome ends the stack with <body> then <html> (obscura PR #848): both
+    // span the viewport, so putting them into the ranked candidate set
+    // would shadow every real descendant in elementFromPoint — hence
+    // appended after the ranked descendants, never ranked among them. The
+    // point was already bounds-checked against the viewport, so both
+    // contain it.
+    var roots = [this.body, this.documentElement];
+    for (var ri = 0; ri < roots.length; ri++) {
+      if (roots[ri] && cands.indexOf(roots[ri]) === -1) cands.push(roots[ri]);
+    }
+    return cands;
+  };
+  // Shared candidate walk: every non-root element whose rect contains
+  // (x, y), sorted front-to-back by (paint rank, document order). Invalid
+  // coordinates return null so both entry points can distinguish "miss"
+  // from "empty list".
+  function __ditingHitCandidates(x, y) {
+    if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) {
+      return null;
+    }
+    var w = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+    var h = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    if (x < 0 || y < 0 || x > w || y > h) return null;
+    // Containment compares client-to-client: gBCR serves client-space
+    // boxes (doc-space layout rects minus the root scroll, sticky shift
+    // included), so the raw query point is already in the right space —
+    // no scroll ride. The local_geom inverse-map below still needs the
+    // DOC-space point (layout geometry is scroll-blind), and only the
+    // main document rides the root scroll — frame content scroll is not
+    // mirrored yet, so borrowing the MAIN page's scroll would poison
+    // every in-frame hit test.
+    var mainDoc = (typeof document !== 'undefined' && this === document);
+    var qx = x;
+    var qy = y;
+    var gx = mainDoc ? x + (globalThis.scrollX || 0) : x;
+    var gy = mainDoc ? y + (globalThis.scrollY || 0) : y;
+    var all = __ditingHitUniverse(this.querySelectorAll('*'));
+    var rank = __ditingPaintRanks();
+    var cands = [];
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (!el || !el.getBoundingClientRect) continue;
+      // documentElement / body span the viewport; skip them so we pick a
+      // real descendant instead of falling back to <html>/<body>.
+      if (el === this.documentElement || el === this.body) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      // Half-open [left,right)×[top,bottom): Chrome / obscura #1164 exclude
+      // the right and bottom edges so adjacent boxes don't double-hit.
+      if (qx >= r.left && qx < r.right && qy >= r.top && qy < r.bottom) {
+        // Transform-tainted boxes (blitz #663 family): a rotated/skewed
+        // element's mapped bounding box swallows corners no pixel of the
+        // element covers. With local geometry available and a non-diagonal
+        // total map, inverse-map the hit point (same space the mapped
+        // rects live in) and keep only true-shape containment; diagonal
+        // maps keep the AABB path, which is exact for them.
+        var outside = false;
+        try {
+          if (el._nid !== undefined) {
+            var lgraw = _domRaw('local_geom', String(el._nid | 0), '');
+            if (lgraw && lgraw !== 'null') {
+              var g = JSON.parse(lgraw);
+              if (g.length === 10 && (g[5] !== 0 || g[6] !== 0)) {
+                var det = g[4] * g[7] - g[5] * g[6];
+                if (det !== 0) {
+                  var lx = (g[7] * (gx - g[8]) - g[6] * (gy - g[9])) / det;
+                  var ly = (g[4] * (gy - g[9]) - g[5] * (gx - g[8])) / det;
+                  if (lx < g[0] || lx >= g[0] + g[2] || ly < g[1] || ly >= g[1] + g[3]) {
+                    outside = true;
+                  }
+                }
+              }
+            }
+          }
+        } catch (e) { /* geometry unavailable — keep the AABB verdict */ }
+        if (!outside) cands.push(el);
+      }
+    }
+    if (!cands.length) return cands;
+    cands.sort(function(a, b) {
+      // No paint table (default build / synthetic grid): document order,
+      // deepest (highest nid) wins — the pre-#738 behavior.
+      if (!rank) return (b._nid | 0) - (a._nid | 0);
+      return __ditingPaintRankOf(b, rank) - __ditingPaintRankOf(a, rank)
+        || (b._nid | 0) - (a._nid | 0);
+    });
+    return cands;
+  }
+}
+if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint) {
+  ShadowRoot.prototype.elementFromPoint = function(x, y) {
+    return Document.prototype.elementFromPoint.call(globalThis.document || this, x, y);
+  };
+  ShadowRoot.prototype.elementsFromPoint = function(x, y) {
+    return Document.prototype.elementsFromPoint.call(globalThis.document || this, x, y);
+  };
+}
+
+/* ===== WPT conformance shims: batch 2 ===== */
+
+// ---- Node namespace lookup methods ----
+
+Node.prototype.lookupNamespaceURI = function(prefix) {
+  let node = this;
+  if (node.nodeType === 9) node = node.documentElement;
+  if (!node || node.nodeType !== 1) return null;
+  const _ns_builtins = { 'xml': 'http://www.w3.org/XML/1998/namespace', 'xmlns': 'http://www.w3.org/2000/xmlns/' };
+  if (prefix && _ns_builtins[prefix]) return _ns_builtins[prefix];
+  while (node && node.nodeType === 1) {
+    if (prefix) {
+      if (node.prefix === prefix && node.namespaceURI) return node.namespaceURI;
+      const nsAttr = node.getAttribute('xmlns:' + prefix);
+      if (nsAttr !== null) return nsAttr || null;
+    } else {
+      const defaultNs = node.getAttribute('xmlns');
+      if (defaultNs !== null) return defaultNs || null;
+      if (node.prefix === null && node.namespaceURI) return node.namespaceURI;
+    }
+    node = node.parentElement;
+  }
+  return null;
+};
+_markNative(Node.prototype.lookupNamespaceURI);
+
+Node.prototype.lookupPrefix = function(namespace) {
+  namespace = namespace || null;
+  let node = this;
+  if (node.nodeType === 9) node = node.documentElement;
+  if (!node || node.nodeType !== 1) return null;
+  const _ns_builtins = { 'http://www.w3.org/XML/1998/namespace': 'xml', 'http://www.w3.org/2000/xmlns/': 'xmlns' };
+  if (_ns_builtins[namespace]) return _ns_builtins[namespace];
+  while (node && node.nodeType === 1) {
+    if (node.namespaceURI === namespace) {
+      const p = node.prefix;
+      if (p) return p;
+    }
+    const attrs = node.attributes || [];
+    for (let i = 0; i < attrs.length; i++) {
+      const attr = attrs[i];
+      const attrName = attr.name || attr.nodeName || '';
+      const attrValue = attr.value || attr.nodeValue || '';
+      if (attrName === 'xmlns' && attrValue === namespace) return '';
+      if (attrName.startsWith('xmlns:')) {
+        const prefix = attrName.substring(6);
+        if (attrValue === namespace) return prefix;
+      }
+    }
+    node = node.parentElement;
+  }
+  return null;
+};
+_markNative(Node.prototype.lookupPrefix);
+
+Node.prototype.isDefaultNamespace = function(namespace) {
+  return this.lookupNamespaceURI(null) === (namespace || null);
+};
+_markNative(Node.prototype.isDefaultNamespace);
+
+// ---- getElementsByTagNameNS on Element and Document ----
+// getElementsByTagNameNS on Element and Document
+if (!Element.prototype.getElementsByTagNameNS) {
+  Element.prototype.getElementsByTagNameNS = function(namespaceURI, localName) {
+    const all = this.querySelectorAll('*');
+    const filtered = [];
+    const nsMatch = namespaceURI === '*';
+    const tagMatch = localName === '*';
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (!el) continue;
+      const elNs = el.namespaceURI;
+      const elTag = el.localName;
+      const nsOk = nsMatch || (elNs === (namespaceURI || null));
+      const tagOk = tagMatch || (elTag === localName);
+      if (nsOk && tagOk) filtered.push(el);
+    }
+    return __diting_mkCollection(filtered);
+  };
+  _markNative(Element.prototype.getElementsByTagNameNS);
+}
+if (!Document.prototype.getElementsByTagNameNS) {
+  Document.prototype.getElementsByTagNameNS = function(namespaceURI, localName) {
+    const all = this.querySelectorAll('*');
+    const filtered = [];
+    const nsMatch = namespaceURI === '*';
+    const tagMatch = localName === '*';
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (!el) continue;
+      const elNs = el.namespaceURI;
+      const elTag = el.localName;
+      const nsOk = nsMatch || (elNs === (namespaceURI || null));
+      const tagOk = tagMatch || (elTag === localName);
+      if (nsOk && tagOk) filtered.push(el);
+    }
+    return __diting_mkCollection(filtered);
+  };
+  _markNative(Document.prototype.getElementsByTagNameNS);
+}
+
+// ---- Attr nodes and createAttribute ----
+// XML Name validation helper for attribute/processing instruction names
+const _ns_isValidXmlName = (name) => {
+  if (typeof name !== 'string' || !name.length) return false;
+  return /^[A-Za-z_:][\w.\-:]*$/.test(name);
+};
+
+// Document.prototype.createAttribute: create a detached Attr node
+if (!Document.prototype.createAttribute) {
+  Document.prototype.createAttribute = function(localName) {
+    const name = String(localName || '');
+    if (!_ns_isValidXmlName(name)) {
+      throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
+    }
+    return __diting_mkAttr(name, '', null, null);
+  };
+  _markNative(Document.prototype.createAttribute);
+}
+
+// Document.prototype.createAttributeNS: create a namespaced Attr node
+if (!Document.prototype.createAttributeNS) {
+  Document.prototype.createAttributeNS = function(namespaceURI, qualifiedName) {
+    const ns = namespaceURI ? String(namespaceURI) : null;
+    const qn = String(qualifiedName || '');
+    if (!qn.length) {
+      throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
+    }
+    let prefix = null;
+    let localName = qn;
+    const colonIdx = qn.indexOf(':');
+    if (colonIdx !== -1) {
+      prefix = qn.substring(0, colonIdx);
+      localName = qn.substring(colonIdx + 1);
+      if (!_ns_isValidXmlName(prefix) || !_ns_isValidXmlName(localName)) {
+        throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
+      }
+    } else {
+      if (!_ns_isValidXmlName(localName)) {
+        throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
+      }
+    }
+    const attr = __diting_mkAttr(qn, '', ns, prefix);
+    __diting_liftSlot(attr).localName = localName;
+    return attr;
+  };
+  _markNative(Document.prototype.createAttributeNS);
+}
+
+// Element.prototype.getAttributeNode: return an Attr node or null
+if (!Element.prototype.getAttributeNode) {
+  Element.prototype.getAttributeNode = function(name) {
+    const val = this.getAttribute(name);
+    if (val === null) return null;
+    const attr = __diting_mkAttr(name, val, null, null);
+    __diting_liftSlot(attr).ownerElement = this;
+    return attr;
+  };
+  _markNative(Element.prototype.getAttributeNode);
+}
+
+// Element.prototype.getAttributeNodeNS: return a namespaced Attr node or null
+if (!Element.prototype.getAttributeNodeNS) {
+  Element.prototype.getAttributeNodeNS = function(namespaceURI, localName) {
+    const val = this.getAttributeNS(namespaceURI, localName);
+    if (val === null) return null;
+    const name = String(localName || '');
+    const attr = __diting_mkAttr(name, val, namespaceURI ? String(namespaceURI) : null, null);
+    __diting_liftSlot(attr).ownerElement = this;
+    return attr;
+  };
+  _markNative(Element.prototype.getAttributeNodeNS);
+}
+
+// Element.prototype.setAttributeNode: set an Attr and return the previous one
+if (!Element.prototype.setAttributeNode) {
+  Element.prototype.setAttributeNode = function(attr) {
+    if (!attr || typeof attr.name !== 'string') return null;
+    const prevVal = this.getAttribute(attr.name);
+    const prevAttr = prevVal !== null ? __diting_mkAttr(attr.name, prevVal, null, null) : null;
+    if (prevAttr) __diting_liftSlot(prevAttr).ownerElement = this;
+    this.setAttribute(attr.name, attr.value);
+    __diting_liftSlot(attr).ownerElement = this;
+    return prevAttr;
+  };
+  _markNative(Element.prototype.setAttributeNode);
+}
+
+// Element.prototype.setAttributeNodeNS: set a namespaced Attr and return the previous one
+if (!Element.prototype.setAttributeNodeNS) {
+  Element.prototype.setAttributeNodeNS = function(attr) {
+    if (!attr || typeof attr.name !== 'string') return null;
+    const prevVal = this.getAttribute(attr.name);
+    const prevAttr = prevVal !== null 
+      ? __diting_mkAttr(attr.name, prevVal, attr.namespaceURI || null, attr.prefix || null) 
+      : null;
+    if (prevAttr) __diting_liftSlot(prevAttr).ownerElement = this;
+    this.setAttributeNS(attr.namespaceURI || null, attr.name, attr.value);
+    __diting_liftSlot(attr).ownerElement = this;
+    return prevAttr;
+  };
+  _markNative(Element.prototype.setAttributeNodeNS);
+}
+
+// Element.prototype.removeAttributeNode: remove and return an Attr
+if (!Element.prototype.removeAttributeNode) {
+  Element.prototype.removeAttributeNode = function(attr) {
+    if (!attr || typeof attr.name !== 'string') return attr;
+    const val = this.getAttribute(attr.name);
+    if (val !== null) {
+      this.removeAttribute(attr.name);
+    }
+    return attr;
+  };
+  _markNative(Element.prototype.removeAttributeNode);
+}
+
+// Chrome exposes `viewBox` on the fit-to-viewbox SVG elements (svg, marker,
+// pattern, view) as an animated rect — never undefined on those elements, and
+// an all-zero baseVal when the attribute is absent or malformed. Export and
+// rasterize code leans on exactly that shape (`svg.viewBox.baseVal.width`),
+// so a missing reflection reads as a crash one property later.
+Object.defineProperty(Element.prototype, "viewBox", {
+  configurable: true,
+  get() {
+    const ln = this.localName;
+    if (ln !== "svg" && ln !== "marker" && ln !== "pattern" && ln !== "view") {
+      return undefined;
+    }
+    const parts = (this.getAttribute("viewBox") || "").trim().split(/[\s,]+/);
+    let v = [0, 0, 0, 0];
+    if (parts.length === 4 &&
+        parts.every((p) => p !== "" && !isNaN(Number(p)))) {
+      v = parts.map(Number);
+    }
+    const rect = { x: v[0], y: v[1], width: v[2], height: v[3] };
+    return { baseVal: rect, animVal: rect };
+  },
+});
+
+// The DOM slice of bootstrap's big mark list, re-minted here. Same evaluated
+// set as before the split: every entry below was already defined by this
+// point in the old single file (the entries that were not — attachShadow,
+// the canvas trio — were silently skipped by the typeof guard and are marked
+// at their real install sites instead).
+[
+  Element.prototype.getAttribute, Element.prototype.setAttribute,
+  Element.prototype.removeAttribute, Element.prototype.hasAttribute,
+  Element.prototype.querySelector, Element.prototype.querySelectorAll,
+  Element.prototype.getElementsByTagName, Element.prototype.getElementsByClassName,
+  Element.prototype.matches, Element.prototype.closest,
+  Element.prototype.getBoundingClientRect, Element.prototype.getClientRects,
+  Element.prototype.checkVisibility,
+  Element.prototype.addEventListener, Element.prototype.removeEventListener,
+  Element.prototype.dispatchEvent, Element.prototype.click,
+  Element.prototype.focus, Element.prototype.blur,
+  Element.prototype.showPopover, Element.prototype.hidePopover, Element.prototype.togglePopover,
+  Element.prototype.cloneNode,
+  Element.prototype.insertAdjacentHTML, Element.prototype.insertAdjacentText,
+  Element.prototype.scrollIntoView,
+  Element.prototype.scrollTo, Element.prototype.scrollBy, Element.prototype.scroll,
+  Element.prototype.append, Element.prototype.prepend, Element.prototype.remove,
+  Element.prototype.before, Element.prototype.after, Element.prototype.replaceWith,
+  Node.prototype.appendChild, Node.prototype.removeChild,
+  Node.prototype.replaceChild, Node.prototype.insertBefore,
+  Node.prototype.contains, Node.prototype.hasChildNodes, Node.prototype.cloneNode,
+  CharacterData.prototype.before, CharacterData.prototype.after,
+  CharacterData.prototype.replaceWith, CharacterData.prototype.remove,
+  Document.prototype.getElementById, Document.prototype.querySelector,
+  Document.prototype.querySelectorAll, Document.prototype.getElementsByTagName,
+  Document.prototype.createElement, Document.prototype.createElementNS,
+  Document.prototype.createTextNode, Document.prototype.createComment,
+  Document.prototype.createCDATASection, Document.prototype.createProcessingInstruction,
+  Document.prototype.createDocumentFragment, Document.prototype.createEvent,
+  Document.prototype.hasFocus,
+].forEach(fn => { if (typeof fn === 'function') _markNative(fn); });
 // @@EXPORTS-BEGIN generated by tools/webplatform/analyze/analyze.mjs --gen-exports - do not edit
 {
   // Only names the window does not already carry are defined (hidden, non-enumerable) - a Chrome-visible global keeps its value.
@@ -3718,7 +4443,6 @@ Object.defineProperty(Element.prototype, 'shadowRoot', {
   d('_cache', _cache);
   d('_elementClassFor', _elementClassFor);
   d('_isValidPITarget', _isValidPITarget);
-  d('_markNative', _markNative);
   d('_tagInterfaces', _tagInterfaces);
   d('_wrap', _wrap);
   d('_wrapEl', _wrapEl);
