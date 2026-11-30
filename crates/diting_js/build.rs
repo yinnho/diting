@@ -180,6 +180,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("domelchildshadow.js", include_str!("js/domelchildshadow.js")),
     // Phase 7 Element E6b2: non-strict toggleAttribute/attribute-node helpers.
     ("domelattrnodes.js", include_str!("js/domelattrnodes.js")),
+    // Phase 8 P8a: Document implementation helpers; domcore keeps ordered shells.
+    ("domdocimpl.js", include_str!("js/domdocimpl.js")),
     // Phase 7 batch 8: hit-test helper machinery — pure function cluster; the
     // Document/ShadowRoot prototype methods stay in domcore with their owners.
     ("domhit.js", include_str!("js/domhit.js")),
