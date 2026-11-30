@@ -628,39 +628,6 @@ class Element extends Node {
     const ids = _OPS.op_element_children(this._nid) || [];
     return __diting_mkCollection(ids.map(_wrapEl).filter(Boolean));
   }
-  get content() {
-    // <template>.content is a DocumentFragment; <meta>.content reflects
-    // the content attribute (read/write per spec). Next.js' next/head
-    // iterates <meta> tags and sets .content during hydration, which
-    // threw with the previous getter-only stub and put React into an
-    // infinite retry loop (issue #210).
-    const tag = this.localName;
-    if (tag === 'template') {
-      // Back the fragment with the node's real template contents.
-      // The parser stores template children in a separate contents document
-      // instead of under the element, so without this the getter handed back a
-      // fabricated empty fragment and the parsed markup was unreachable.
-      // `template_contents` allocates one on demand for created templates.
-      const nid = +_dom("template_contents", this._nid);
-      if (nid >= 0) {
-        // Cache by node id so `.content` keeps a stable identity across reads —
-        // frameworks stash the fragment and compare it later.
-        if (!_cache.has(nid)) _cache.set(nid, new DocumentFragment(nid));
-        const content = _cache.get(nid);
-        content._fragmentContext = 'template';
-        return content;
-      }
-      if (!this._templateContent) __def(this, '_templateContent', document.createDocumentFragment());
-      return this._templateContent;
-    }
-    if (tag === 'meta') return this.getAttribute('content') || '';
-    return undefined;
-  }
-  set content(v) {
-    if (this.localName === 'meta') {
-      this.setAttribute('content', v == null ? '' : String(v));
-    }
-  }
   get childElementCount() { return this.children.length; }
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { const ch = this.children; return ch[ch.length-1] || null; }
@@ -669,74 +636,6 @@ class Element extends Node {
   get classList() {
     if (!this._classList) __def(this, '_classList', new DOMTokenList(this, "class"));
     return this._classList;
-  }
-  get relList() {
-    const ns = this.namespaceURI, ln = this.localName;
-    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
-               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
-    if (!ok) return undefined;
-    if (!this._relList) {
-      __def(this, '_relList', new DOMTokenList(this, "rel",
-        (ns === "http://www.w3.org/1999/xhtml" && ln === "link") ? LINK_REL_SUPPORTED : undefined));
-    }
-    return this._relList;
-  }
-  // `rel` reflection — the plain-string twin of relList, same element set as
-  // Chrome. webpack's CSS chunk runtime (d.f.miniCss) builds its <link> with
-  // `link.rel = "stylesheet"` through this property: without reflection the
-  // attribute never lands, the sheet never loads, and the chunk promise the
-  // runtime parks on that link's load event never settles (tmall pc-shop
-  // lazy-route white screen).
-  get rel() {
-    const ns = this.namespaceURI, ln = this.localName;
-    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
-               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
-    if (!ok) return undefined;
-    return this.getAttribute("rel") || "";
-  }
-  set rel(v) {
-    const ns = this.namespaceURI, ln = this.localName;
-    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
-               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
-    if (ok) this.setAttribute("rel", v);
-  }
-  // `rev` reflection (#177) — the obsolete-but-reflected twin of rel, same
-  // element set and same plain-DOMString shape as Chrome. Legacy SEO markup
-  // readers walk link.rev; undefined (the pre-fix answer) breaks them.
-  get rev() {
-    const ns = this.namespaceURI, ln = this.localName;
-    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
-               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
-    if (!ok) return undefined;
-    return this.getAttribute("rev") || "";
-  }
-  set rev(v) {
-    const ns = this.namespaceURI, ln = this.localName;
-    const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
-               (ns === "http://www.w3.org/1999/xhtml" && (ln === "a" || ln === "area" || ln === "link"));
-    if (ok) this.setAttribute("rev", v);
-  }
-  // `scheme` reflection (#177, HTMLMetaElement.scheme) — same obsolete-
-  // reflected-DOMString family as rev, mirroring the meta arm of `content`
-  // above.
-  get scheme() {
-    if (this.localName !== 'meta') return undefined;
-    return this.getAttribute('scheme') || '';
-  }
-  set scheme(v) {
-    if (this.localName === 'meta') {
-      this.setAttribute('scheme', v == null ? '' : String(v));
-    }
-  }
-  get sandbox() {
-    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "iframe") return undefined;
-    if (!this._sandboxList) __def(this, '_sandboxList', new DOMTokenList(this, "sandbox", SANDBOX_SUPPORTED));
-    return this._sandboxList;
-  }
-  get sizes() {
-    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "link") return undefined;
-    if (!this._sizesList) __def(this, '_sizesList', new DOMTokenList(this, "sizes"));
-    return this._sizesList;
   }
   get htmlFor() {
     if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
@@ -1147,42 +1046,6 @@ class Element extends Node {
     }
     return this._popoverState === "showing";
   }
-  // HTMLDialogElement members (live on Element.prototype until kitchen-sink
-  // relocation; meaningful only when localName === 'dialog').
-  get open() { return this.hasAttribute('open'); }
-  set open(v) { if (v) { if (!this.hasAttribute('open')) this.setAttribute('open', ''); } else if (this.hasAttribute('open')) { this.removeAttribute('open'); this._dialogModal = false; } }
-  get returnValue() { return this._returnValue != null ? this._returnValue : ''; }
-  set returnValue(v) { __def(this, '_returnValue', String(v)); }
-  get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; }
-  set closedBy(v) { this.setAttribute('closedby', String(v)); }
-  show() {
-    if (this.hasAttribute('open')) { if (this._dialogModal) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
-    const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
-    if (!this.dispatchEvent(before)) return;
-    if (this.hasAttribute('open')) return;
-    this.setAttribute('open', ''); __def(this, '_dialogModal', false);
-    const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
-  }
-  showModal() {
-    if (this.hasAttribute('open')) throw new DOMException("The dialog is already open.", "InvalidStateError");
-    if (!this.isConnected) throw new DOMException("The dialog is not connected to a document.", "InvalidStateError");
-    const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
-    if (!this.dispatchEvent(before)) return;
-    if (this.hasAttribute('open')) return;
-    this.setAttribute('open', ''); __def(this, '_dialogModal', true);
-    const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
-  }
-  close(result) { _dialogClose(this, result, true); }
-  requestClose(result) {
-    if (!this.hasAttribute('open')) return;
-    if (this._dialogCancelFiring) return; // no re-entrant cancel
-    __def(this, '_dialogCancelFiring', true);
-    let canceled = false;
-    try { const ev = new Event('cancel', { bubbles: false, cancelable: true }); this.dispatchEvent(ev); canceled = ev.defaultPrevented; }
-    finally { this._dialogCancelFiring = false; }
-    if (canceled) return;
-    _dialogClose(this, result, true);
-  }
   attachInternals() {
     const reg = (typeof customElements !== 'undefined' && customElements._registry) ? customElements._registry : null;
     if (!reg || !reg.get(this.localName)) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", "NotSupportedError");
@@ -1330,12 +1193,6 @@ class Element extends Node {
     }
     _fileInputs[this._nid] = out;
   }
-  get min() { return this.getAttribute('min') || ''; }
-  set min(v) { this.setAttribute('min', v); }
-  get max() { return this.getAttribute('max') || ''; }
-  set max(v) { this.setAttribute('max', v); }
-  get step() { return this.getAttribute('step') || ''; }
-  set step(v) { this.setAttribute('step', v); }
   get valueAsNumber() {
     const t = _inputType(this);
     if (!_INPUT_NUM_TYPES[t]) return NaN;
@@ -1423,8 +1280,6 @@ class Element extends Node {
     // mirror once, covering both this write and the sibling clears above.
     if (p) _mirrorSelectLabel(p);
   }
-  get disabled() { return this.hasAttribute("disabled"); }
-  set disabled(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); }
   get type() {
     // select and textarea report fixed IDL types, not the content attribute.
     // jQuery's select valHook branches on type === "select-one" to decide
@@ -1437,10 +1292,6 @@ class Element extends Node {
     return /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/.test(raw) ? raw : "text";
   }
   set type(v) { this.setAttribute("type", v); }
-  get name() { return this.getAttribute("name") || ""; }
-  set name(v) { this.setAttribute("name", v); }
-  get placeholder() { return this.getAttribute("placeholder") || ""; }
-  set placeholder(v) { this.setAttribute("placeholder", v); }
   // For <a>/<area>, href returns the resolved absolute URL (the spec behavior,
   // and what scrapers want). It uses op_url_resolve, which returns just the
   // resolved string, rather than the full-component op the decomposition
@@ -1637,11 +1488,6 @@ class Element extends Node {
     }
     return this._iframeWin;
   }
-  get action() {
-    const action = this.getAttribute("action") || _docBase();
-    try { return new URL(action, _docBase()).href; } catch(e) { return action; }
-  }
-  set action(v) { this.setAttribute("action", v); }
   get form() {
     const a = _OPS.op_ancestor_local_name(this._nid, 'form');
     return a >= 0 ? _wrap(a) : null;
@@ -1709,15 +1555,6 @@ class Element extends Node {
   get selectedOptions() {
     if (this.localName !== 'select') return undefined;
     return __diting_mkCollection(Array.from(this.options).filter((o) => o.selected));
-  }
-  get multiple() {
-    if (this.localName !== 'select') return undefined;
-    return this.hasAttribute('multiple');
-  }
-  set multiple(v) {
-    if (this.localName !== 'select') return;
-    if (v) this.setAttribute('multiple', '');
-    else this.removeAttribute('multiple');
   }
   get size() {
     // input.size: reflected unsigned long limited to only positive numbers,
@@ -1810,288 +1647,6 @@ class Element extends Node {
         'IndexSizeError');
     }
     this.setAttribute('minlength', String(n));
-  }
-  // (#36) textarea.rows/cols: [ReflectPositiveWithFallback] unsigned long —
-  // same positive-parse getter as input.size (defaults 2 / 20), but the
-  // setter never throws: a ToUint32 of 0 or anything above 2^31-1 writes
-  // the DEFAULT string ("2"/"20"), not the number. The rows GETTER lives
-  // with the table family below (duplicate object-literal keys would
-  // silently overwrite each other); this is just the setter.
-  set rows(v) {
-    if (this.localName !== 'textarea') return;
-    const n = Number(v) >>> 0;
-    this.setAttribute('rows', String(n === 0 || n > 2147483647 ? 2 : n));
-  }
-  get cols() {
-    if (this.localName !== 'textarea') return undefined;
-    const v = this.getAttribute('cols');
-    if (v !== null) {
-      const m = /^\s*\+?(\d+)/.exec(v);
-      if (m !== null) {
-        const p = +m[1];
-        if (p >= 1 && p <= 2147483647) return p;
-      }
-    }
-    return 20;
-  }
-  set cols(v) {
-    if (this.localName !== 'textarea') return;
-    const n = Number(v) >>> 0;
-    this.setAttribute('cols', String(n === 0 || n > 2147483647 ? 20 : n));
-  }
-  // (#36) textarea.wrap is a PLAIN [Reflect] DOMString — no keyword
-  // folding: the getter returns the attribute verbatim ("" when absent,
-  // "HARD" stays "HARD") and the setter is String(v) with no validation.
-  get wrap() {
-    if (this.localName !== 'textarea') return undefined;
-    return this.getAttribute('wrap') || '';
-  }
-  set wrap(v) {
-    if (this.localName !== 'textarea') return;
-    this.setAttribute('wrap', String(v));
-  }
-  // ---- Table DOM API family (WHATWG §4.9) — the classes were bare interface
-  // aliases, so script-built tables (Sina's TabSwitchController: insertRow /
-  // insertCell; anything calling new-section accessors) threw "is not a
-  // function". Shared-prototype accessors with localName guards, same shape
-  // as the select family above. `rows` is spec order (thead, then each tbody
-  // in tree order, then tfoot), NOT tree order.
-  get rows() {
-    // (#36) textarea.rows is a reflected positive long (default 2) — it
-    // shares this key with the table rows collection, so it dispatches
-    // first; the setter next to the cols family above writes the default
-    // string instead of throwing.
-    if (this.localName === 'textarea') {
-      const v = this.getAttribute('rows');
-      if (v !== null) {
-        const m = /^\s*\+?(\d+)/.exec(v);
-        if (m !== null) {
-          const p = +m[1];
-          if (p >= 1 && p <= 2147483647) return p;
-        }
-      }
-      return 2;
-    }
-    const t = this.localName;
-    if (t === 'table') {
-      const out = [];
-      for (const name of ['thead', 'tbody', 'tfoot']) {
-        for (const s of Array.from(this.children)) {
-          if (s.localName === name) out.push(...Array.from(s.children));
-        }
-      }
-      return __diting_mkCollection(out);
-    }
-    if (t === 'thead' || t === 'tbody' || t === 'tfoot') {
-      return __diting_mkCollection(Array.from(this.children).filter((c) => c.localName === 'tr'));
-    }
-    return undefined;
-  }
-  get tBodies() {
-    if (this.localName !== 'table') return undefined;
-    return __diting_mkCollection(Array.from(this.children).filter((c) => c.localName === 'tbody'));
-  }
-  get tHead() {
-    if (this.localName !== 'table') return undefined;
-    return Array.from(this.children).find((c) => c.localName === 'thead') || null;
-  }
-  get tFoot() {
-    if (this.localName !== 'table') return undefined;
-    return Array.from(this.children).find((c) => c.localName === 'tfoot') || null;
-  }
-  get caption() {
-    if (this.localName !== 'table') return undefined;
-    return Array.from(this.children).find((c) => c.localName === 'caption') || null;
-  }
-  // (刀76) caption/tHead/tFoot are rw in Chrome: the setter swaps the element in (null removes it);
-  // a wrong element type is a TypeError (caption) / HierarchyRequestError (tHead, tFoot)
-  set caption(v) {
-    if (this.localName !== 'table') return;
-    if (v !== null && !(v && v.localName === 'caption')) throw new TypeError("Failed to set the 'caption' property on 'HTMLTableElement': The provided value is not of type 'HTMLTableCaptionElement'.");
-    const old = this.caption; if (old) old.remove();
-    if (v) this.insertBefore(v, this.firstChild);
-  }
-  set tHead(v) {
-    if (this.localName !== 'table') return;
-    if (v !== null && !(v && v.localName === 'thead')) throw new DOMException("Failed to set the 'tHead' property on 'HTMLTableElement': Not a thead element.", 'HierarchyRequestError');
-    const old = this.tHead; if (old) old.remove();
-    if (v) { const ref = Array.from(this.children).find((c) => c.localName !== 'caption' && c.localName !== 'colgroup'); this.insertBefore(v, ref || null); }
-  }
-  set tFoot(v) {
-    if (this.localName !== 'table') return;
-    if (v !== null && !(v && v.localName === 'tfoot')) throw new DOMException("Failed to set the 'tFoot' property on 'HTMLTableElement': Not a tfoot element.", 'HierarchyRequestError');
-    const old = this.tFoot; if (old) old.remove();
-    if (v) this.appendChild(v);
-  }
-  createTHead() {
-    if (this.localName !== 'table') return undefined;
-    const head = this.tHead;
-    if (head) return head;
-    const created = document.createElement('thead');
-    // caption/colgroup stay ahead of the thead, matching Chrome placement.
-    const firstRowish = Array.from(this.children).find(
-      (c) => c.localName !== 'caption' && c.localName !== 'colgroup'
-    );
-    this.insertBefore(created, firstRowish || null);
-    return created;
-  }
-  createTBody() {
-    if (this.localName !== 'table') return undefined;
-    const body = document.createElement('tbody');
-    this.appendChild(body);
-    return body;
-  }
-  createTFoot() {
-    if (this.localName !== 'table') return undefined;
-    const foot = this.tFoot;
-    if (foot) return foot;
-    const created = document.createElement('tfoot');
-    this.appendChild(created);
-    return created;
-  }
-  createCaption() {
-    if (this.localName !== 'table') return undefined;
-    const cap = this.caption;
-    if (cap) return cap;
-    const created = document.createElement('caption');
-    this.insertBefore(created, this.firstChild);
-    return created;
-  }
-  deleteTHead() { if (this.localName === 'table') { const h = this.tHead; if (h) h.remove(); } }
-  deleteTFoot() { if (this.localName === 'table') { const f = this.tFoot; if (f) f.remove(); } }
-  deleteCaption() { if (this.localName === 'table') { const c = this.caption; if (c) c.remove(); } }
-  insertRow(index) {
-    const t = this.localName;
-    const rows = t === 'table' || t === 'thead' || t === 'tbody' || t === 'tfoot'
-      ? Array.from(this.rows) : null;
-    if (!rows) return undefined;
-    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
-    const owner = t === 'table' ? 'HTMLTableElement' : 'HTMLTableSectionElement';
-    if (index < -1 || index > rows.length) {
-      throw new DOMException(
-        "Failed to execute 'insertRow' on '" + owner + "': The index provided (" + index + ") is out of range.",
-        'IndexSizeError'
-      );
-    }
-    const tr = document.createElement('tr');
-    if (index === -1 || index === rows.length) {
-      if (t === 'table') {
-        // Append into the last tbody, creating one when the table has none.
-        let body = null;
-        for (const c of this.children) { if (c.localName === 'tbody') body = c; }
-        if (!body) { body = document.createElement('tbody'); this.appendChild(body); }
-        body.appendChild(tr);
-      } else {
-        this.appendChild(tr);
-      }
-    } else {
-      const ref = rows[index];
-      // Intermediate index: the new row belongs to the section OWNING that
-      // row, never as a direct child of the table.
-      ref.parentNode.insertBefore(tr, ref);
-    }
-    return tr;
-  }
-  deleteRow(index) {
-    const t = this.localName;
-    if (t !== 'table' && t !== 'thead' && t !== 'tbody' && t !== 'tfoot') return;
-    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
-    const rows = Array.from(this.rows);
-    const row = index === -1 ? rows[rows.length - 1] : rows[index];
-    const owner = t === 'table' ? 'HTMLTableElement' : 'HTMLTableSectionElement';
-    if (!row) {
-      throw new DOMException(
-        "Failed to execute 'deleteRow' on '" + owner + "': The index provided (" + index + ") is out of range.",
-        'IndexSizeError'
-      );
-    }
-    row.remove();
-  }
-  get cells() {
-    if (this.localName !== 'tr') return undefined;
-    return __diting_mkCollection(Array.from(this.children).filter(
-      (c) => c.localName === 'td' || c.localName === 'th'
-    ));
-  }
-  get rowIndex() {
-    if (this.localName !== 'tr') return -1;
-    const table = typeof this.closest === 'function' ? this.closest('table') : null;
-    if (!table) return -1;
-    return Array.from(table.rows).indexOf(this);
-  }
-  get sectionRowIndex() {
-    if (this.localName !== 'tr') return -1;
-    if (!this.parentNode || !this.parentNode.children) return -1;
-    return Array.from(this.parentNode.children)
-      .filter((c) => c.localName === 'tr')
-      .indexOf(this);
-  }
-  insertCell(index) {
-    if (this.localName !== 'tr') return undefined;
-    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
-    const cells = Array.from(this.cells);
-    if (index < -1 || index > cells.length) {
-      throw new DOMException(
-        "Failed to execute 'insertCell' on 'HTMLTableRowElement': The index provided (" + index + ") is out of range.",
-        'IndexSizeError'
-      );
-    }
-    const cell = document.createElement('td');
-    if (index === -1 || index === cells.length) this.appendChild(cell);
-    else this.insertBefore(cell, cells[index]);
-    return cell;
-  }
-  deleteCell(index) {
-    if (this.localName !== 'tr') return;
-    index = index == null || Number.isNaN(+index) ? -1 : Math.trunc(+index);
-    const cells = Array.from(this.cells);
-    const cell = index === -1 ? cells[cells.length - 1] : cells[index];
-    if (!cell) {
-      throw new DOMException(
-        "Failed to execute 'deleteCell' on 'HTMLTableRowElement': The index provided (" + index + ") is out of range.",
-        'IndexSizeError'
-      );
-    }
-    cell.remove();
-  }
-  get cellIndex() {
-    if (this.localName !== 'td' && this.localName !== 'th') return -1;
-    if (!this.parentNode || !this.parentNode.cells) return -1;
-    return Array.from(this.parentNode.cells).indexOf(this);
-  }
-  // Per the HTML spec, the submit() METHOD submits the form WITHOUT firing a
-  // cancelable `submit` event — a page's submit listener cannot veto it. Only
-  // requestSubmit() and user-initiated submits fire the cancelable event.
-  // Conflating the two broke sites whose submit listener preventDefault()s the
-  // native submit and then calls form.submit() from a callback (e.g. an
-  // invisible-reCAPTCHA data-callback) to actually send the form.
-  submit(submitter) {
-    _navigateSubmit(this, submitter);
-  }
-  requestSubmit(submitter) {
-    // Per spec, a given submitter must be a submit button owned by this form;
-    // both checks run before the submit event fires. A missing/null submitter
-    // means "submit from the form itself".
-    if (submitter !== undefined && submitter !== null) {
-      if (!_isSubmitButton(submitter)) {
-        throw new TypeError(
-          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."
-        );
-      }
-      if (submitter.form !== this) {
-        throw new DOMException(
-          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.",
-          'NotFoundError'
-        );
-      }
-    }
-    if (!globalThis.__interactiveValidate(this, submitter)) return;
-    // the platform SubmitEvent carries the submitter; UA-originated, so trusted
-    const sev = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter === undefined ? null : submitter });
-    _eventState(sev, 'isTrusted', true);
-    const cancelled = !this.dispatchEvent(sev);
-    if (cancelled) return;
-    _navigateSubmit(this, submitter);
   }
   get dataset() {
     const el = this;
@@ -2492,14 +2047,6 @@ function _popoverTypeMaybeChanged(el, prevType) {
     setTimeout(() => { try { el.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
   }
 }
-function _dialogClose(el, result, fireClose) {
-  if (!el.hasAttribute('open')) return;
-  el.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-  el.removeAttribute('open'); __def(el, '_dialogModal', false);
-  if (result !== undefined) el._returnValue = String(result);
-  setTimeout(() => { try { el.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
-  if (fireClose) setTimeout(() => { try { el.dispatchEvent(new Event('close', { bubbles: false, cancelable: false })); } catch (e) {} }, 0);
-}
 function _inputType(el) {
   return el.localName === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
 }
@@ -2525,47 +2072,6 @@ function _stepBy(el, delta) {
   if (!isNaN(effMin) && value < effMin) value = effMin;
   if (!isNaN(effMax) && value > effMax) value = effMax;
   el.value = _inputFormatNumber(t, value);
-}
-function _navigateSubmit(el, submitter) {
-  const pairs = [];
-  const fields = el.querySelectorAll('input, select, textarea');
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    const name = f.getAttribute('name');
-    if (!name) continue;
-    if (f.getAttribute('disabled') !== null) continue;
-    const tag = f.localName;
-    const type = (f.getAttribute('type') || '').toLowerCase();
-    if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
-    if (type === 'file' || type === 'reset' || type === 'button') continue;
-    if (type === 'submit' || tag === 'button') {
-      if (submitter && f !== submitter) continue;
-      if (!submitter) continue;
-    }
-    let val;
-    if (tag === 'select') {
-      const opt = f.querySelector('option[selected]') || f.querySelector('option');
-      val = opt ? (opt.getAttribute('value') !== null ? opt.getAttribute('value') : opt.textContent) : '';
-    } else if (tag === 'textarea') {
-      val = f.value || f.textContent || '';
-    } else {
-      val = f.value !== undefined ? f.value : (f.getAttribute('value') || '');
-    }
-    const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
-    pairs.push(enc(name) + '=' + enc(val));
-  }
-  const action = el.getAttribute('action') || '';
-  const method = (el.getAttribute('method') || 'GET').toUpperCase();
-  const baseUrl = globalThis.location?.href || 'about:blank';
-  let targetUrl;
-  try { targetUrl = new URL(action, baseUrl).href; } catch (e) { targetUrl = action; }
-  const encoded = pairs.join('&');
-  if (method === 'POST') {
-    _OPS.op_navigate(targetUrl, 'POST', encoded);
-  } else {
-    const sep = targetUrl.includes('?') ? '&' : '?';
-    _OPS.op_navigate(targetUrl + (encoded ? sep + encoded : ''), 'GET', '');
-  }
 }
 function _isViewportRoot(el) {
   const t = el.tagName;
@@ -3799,29 +3305,6 @@ if (!Document.prototype.createAttributeNS) {
 
 // Element.prototype.attributes / *AttributeNode* / getAttributeNS are owned by
 // platform/attributes.impl.js (live NamedNodeMap + cached Attr identity).
-
-// Chrome exposes `viewBox` on the fit-to-viewbox SVG elements (svg, marker,
-// pattern, view) as an animated rect — never undefined on those elements, and
-// an all-zero baseVal when the attribute is absent or malformed. Export and
-// rasterize code leans on exactly that shape (`svg.viewBox.baseVal.width`),
-// so a missing reflection reads as a crash one property later.
-Object.defineProperty(Element.prototype, "viewBox", {
-  configurable: true,
-  get() {
-    const ln = this.localName;
-    if (ln !== "svg" && ln !== "marker" && ln !== "pattern" && ln !== "view") {
-      return undefined;
-    }
-    const parts = (this.getAttribute("viewBox") || "").trim().split(/[\s,]+/);
-    let v = [0, 0, 0, 0];
-    if (parts.length === 4 &&
-        parts.every((p) => p !== "" && !isNaN(Number(p)))) {
-      v = parts.map(Number);
-    }
-    const rect = { x: v[0], y: v[1], width: v[2], height: v[3] };
-    return { baseVal: rect, animVal: rect };
-  },
-});
 
 // The DOM slice of bootstrap's big mark list, re-minted here. Same evaluated
 // set as before the split: every entry below was already defined by this

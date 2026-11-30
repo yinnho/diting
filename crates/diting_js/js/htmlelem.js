@@ -174,12 +174,16 @@ function _htmlInterface(name, tags, attrs, Base) {
   for (const t of tags) _tagInterfaces.set(t, C);
   return C;
 }
+Object.defineProperty(globalThis, '__diting_htmlInterface', {
+  value: _htmlInterface, writable: true, enumerable: false, configurable: true,
+});
+(globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push('__diting_htmlInterface');
 
 globalThis.HTMLDivElement = _htmlInterface('HTMLDivElement', ['div'], ['align']);
 globalThis.HTMLSpanElement = _htmlInterface('HTMLSpanElement', ['span']);
 globalThis.HTMLParagraphElement = _htmlInterface('HTMLParagraphElement', ['p'], ['align']);
 globalThis.HTMLAnchorElement = _htmlInterface('HTMLAnchorElement', ['a']);
-globalThis.HTMLImageElement = _htmlInterface('HTMLImageElement', ['img']);
+globalThis.HTMLImageElement = _htmlInterface('HTMLImageElement', ['img'], ['name']);
 globalThis.HTMLInputElement = _htmlInterface('HTMLInputElement', ['input']);
 globalThis.HTMLButtonElement = _htmlInterface('HTMLButtonElement', ['button']);
 // (#203) HTMLUnknownElement is its own interface in Chrome — prototype
@@ -200,11 +204,82 @@ globalThis.HTMLUnknownElement = {
     }
   },
 }.HTMLUnknownElement;
+function _navigateFormSubmit(el, submitter) {
+  const pairs = [];
+  const fields = el.querySelectorAll('input, select, textarea');
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    const name = f.getAttribute('name');
+    if (!name) continue;
+    if (f.getAttribute('disabled') !== null) continue;
+    const tag = f.localName;
+    const type = (f.getAttribute('type') || '').toLowerCase();
+    if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
+    if (type === 'file' || type === 'reset' || type === 'button') continue;
+    if (type === 'submit' || tag === 'button') {
+      if (submitter && f !== submitter) continue;
+      if (!submitter) continue;
+    }
+    let val;
+    if (tag === 'select') {
+      const opt = f.querySelector('option[selected]') || f.querySelector('option');
+      val = opt ? (opt.getAttribute('value') !== null ? opt.getAttribute('value') : opt.textContent) : '';
+    } else if (tag === 'textarea') {
+      val = f.value || f.textContent || '';
+    } else {
+      val = f.value !== undefined ? f.value : (f.getAttribute('value') || '');
+    }
+    const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
+    pairs.push(enc(name) + '=' + enc(val));
+  }
+  const action = el.getAttribute('action') || '';
+  const method = (el.getAttribute('method') || 'GET').toUpperCase();
+  const baseUrl = globalThis.location?.href || 'about:blank';
+  let targetUrl;
+  try { targetUrl = new URL(action, baseUrl).href; } catch (e) { targetUrl = action; }
+  const encoded = pairs.join('&');
+  if (method === 'POST') {
+    _OPS.op_navigate(targetUrl, 'POST', encoded);
+  } else {
+    const sep = targetUrl.includes('?') ? '&' : '?';
+    _OPS.op_navigate(targetUrl + (encoded ? sep + encoded : ''), 'GET', '');
+  }
+}
+
 globalThis.HTMLFormElement = class HTMLFormElement extends globalThis.HTMLElement {
   get elements() { return __diting_mkCollection(this.querySelectorAll("input, select, textarea, button, fieldset, output, object"), 'controls'); }
   get length() { return this.elements.length; }
-  // Inherit submit() from Element.prototype: it dispatches the cancelable
-  // 'submit' event and (if not prevented) builds form data and navigates.
+  get action() {
+    const action = this.getAttribute("action") || _docBase();
+    try { return new URL(action, _docBase()).href; } catch (e) { return action; }
+  }
+  set action(v) { this.setAttribute("action", v); }
+  // submit() submits without firing a cancelable `submit` event; only
+  // requestSubmit() and user-initiated submits fire the cancelable event.
+  submit(submitter = undefined) {
+    _navigateFormSubmit(this, submitter);
+  }
+  requestSubmit(submitter = undefined) {
+    if (submitter !== undefined && submitter !== null) {
+      if (!_isSubmitButton(submitter)) {
+        throw new TypeError(
+          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."
+        );
+      }
+      if (submitter.form !== this) {
+        throw new DOMException(
+          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.",
+          'NotFoundError'
+        );
+      }
+    }
+    if (!globalThis.__interactiveValidate(this, submitter)) return;
+    const sev = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter === undefined ? null : submitter });
+    _eventState(sev, 'isTrusted', true);
+    const cancelled = !this.dispatchEvent(sev);
+    if (cancelled) return;
+    _navigateFormSubmit(this, submitter);
+  }
   // Chrome reset(): the cancelable 'reset' event fires first (a listener
   // can veto), then every listed control restores its PARSED default — the
   // value attribute for inputs/buttons, the child text for textareas, the
@@ -259,37 +334,6 @@ const _formNamedProxy = {
 globalThis.HTMLSelectElement = _htmlInterface('HTMLSelectElement', ['select']);
 globalThis.HTMLTextAreaElement = _htmlInterface('HTMLTextAreaElement', ['textarea']);
 globalThis.HTMLLabelElement = _htmlInterface('HTMLLabelElement', ['label']);
-
-globalThis.HTMLTableElement = _htmlInterface('HTMLTableElement', ['table'], [
-  'align', 'border', 'frame', 'rules', 'summary', 'width',
-  { name: 'bgColor', nullEmpty: true },
-  { name: 'cellPadding', nullEmpty: true },
-  { name: 'cellSpacing', nullEmpty: true },
-]);
-globalThis.HTMLTableRowElement = _htmlInterface('HTMLTableRowElement', ['tr'], [
-  'align', { name: 'ch', attr: 'char' }, { name: 'chOff', attr: 'charoff' },
-  'vAlign', { name: 'bgColor', nullEmpty: true },
-]);
-globalThis.HTMLTableCellElement = _htmlInterface('HTMLTableCellElement', ['td', 'th'], [
-  'align', 'axis', 'height', 'width', 'headers', 'abbr',
-  { name: 'ch', attr: 'char' }, { name: 'chOff', attr: 'charoff' },
-  { name: 'noWrap', boolean: true }, 'vAlign',
-  { name: 'bgColor', nullEmpty: true },
-  { name: 'colSpan', ulong: [1, 1000, 1] },
-  { name: 'rowSpan', ulong: [0, 65534, 1] },
-  { name: 'scope', keywords: ['row', 'col', 'rowgroup', 'colgroup'] },
-]);
-globalThis.HTMLTableSectionElement = _htmlInterface('HTMLTableSectionElement', ['thead', 'tbody', 'tfoot'], [
-  'align', { name: 'ch', attr: 'char' }, { name: 'chOff', attr: 'charoff' }, 'vAlign',
-]);
-// (#35) col and colgroup share HTMLTableColElement in Chrome (same face on
-// both): the ulong span plus the obsolete.html legacy string family.
-globalThis.HTMLTableColElement = _htmlInterface('HTMLTableColElement', ['col', 'colgroup'], [
-  'align', { name: 'ch', attr: 'char' }, { name: 'chOff', attr: 'charoff' },
-  'vAlign', 'width',
-  { name: 'span', ulong: [1, 1000, 1] },
-]);
-globalThis.HTMLTableCaptionElement = _htmlInterface('HTMLTableCaptionElement', ['caption']);
 globalThis.HTMLOptGroupElement = _htmlInterface('HTMLOptGroupElement', ['optgroup']);
 globalThis.HTMLIFrameElement = _htmlInterface('HTMLIFrameElement', ['iframe']);
 globalThis.HTMLCanvasElement = _htmlInterface('HTMLCanvasElement', ['canvas']);
@@ -332,6 +376,20 @@ globalThis.HTMLLIElement = _htmlInterface('HTMLLIElement', ['li']);
 globalThis.HTMLPreElement = _htmlInterface('HTMLPreElement', ['pre']);
 globalThis.HTMLHeadingElement = _htmlInterface('HTMLHeadingElement', ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], ['align']);
 globalThis.HTMLTemplateElement = _htmlInterface('HTMLTemplateElement', ['template']);
+Object.defineProperty(HTMLTemplateElement.prototype, 'content', {
+  configurable: true, enumerable: true,
+  get() {
+    const nid = +_dom("template_contents", this._nid);
+    if (nid >= 0) {
+      if (!_cache.has(nid)) _cache.set(nid, new DocumentFragment(nid));
+      const content = _cache.get(nid);
+      content._fragmentContext = 'template';
+      return content;
+    }
+    if (!this._templateContent) __def(this, '_templateContent', document.createDocumentFragment());
+    return this._templateContent;
+  },
+});
 globalThis.HTMLSlotElement = _htmlInterface('HTMLSlotElement', ['slot']);
 // Slot assignment over native shadow trees: the Rust tree computes the
 // assignment (exact names, first same-name slot in shadow-tree order wins,
@@ -388,6 +446,74 @@ globalThis.HTMLLegendElement = _htmlInterface('HTMLLegendElement', ['legend']);
 globalThis.HTMLProgressElement = _htmlInterface('HTMLProgressElement', ['progress']);
 globalThis.HTMLDetailsElement = _htmlInterface('HTMLDetailsElement', ['details']);
 globalThis.HTMLDialogElement = _htmlInterface('HTMLDialogElement', ['dialog']);
+function _dialogClose(el, result, fireClose) {
+  if (!el.hasAttribute('open')) return;
+  el.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
+  el.removeAttribute('open'); __def(el, '_dialogModal', false);
+  if (result !== undefined) el._returnValue = String(result);
+  setTimeout(() => { try { el.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
+  if (fireClose) setTimeout(() => { try { el.dispatchEvent(new Event('close', { bubbles: false, cancelable: false })); } catch (e) {} }, 0);
+}
+Object.defineProperties(HTMLDialogElement.prototype, {
+  open: {
+    configurable: true, enumerable: true,
+    get() { return this.hasAttribute('open'); },
+    set(v) {
+      if (v) { if (!this.hasAttribute('open')) this.setAttribute('open', ''); }
+      else if (this.hasAttribute('open')) { this.removeAttribute('open'); this._dialogModal = false; }
+    },
+  },
+  returnValue: {
+    configurable: true, enumerable: true,
+    get() { return this._returnValue != null ? this._returnValue : ''; },
+    set(v) { __def(this, '_returnValue', String(v)); },
+  },
+  closedBy: {
+    configurable: true, enumerable: true,
+    get() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; },
+    set(v) { this.setAttribute('closedby', String(v)); },
+  },
+  show: {
+    configurable: true, enumerable: true, writable: true,
+    value: function show() {
+      if (this.hasAttribute('open')) { if (this._dialogModal) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
+      const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
+      if (!this.dispatchEvent(before)) return;
+      if (this.hasAttribute('open')) return;
+      this.setAttribute('open', ''); __def(this, '_dialogModal', false);
+      const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
+    },
+  },
+  showModal: {
+    configurable: true, enumerable: true, writable: true,
+    value: function showModal() {
+      if (this.hasAttribute('open')) throw new DOMException("The dialog is already open.", "InvalidStateError");
+      if (!this.isConnected) throw new DOMException("The dialog is not connected to a document.", "InvalidStateError");
+      const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
+      if (!this.dispatchEvent(before)) return;
+      if (this.hasAttribute('open')) return;
+      this.setAttribute('open', ''); __def(this, '_dialogModal', true);
+      const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
+    },
+  },
+  close: {
+    configurable: true, enumerable: true, writable: true,
+    value: function close(result) { _dialogClose(this, result, true); },
+  },
+  requestClose: {
+    configurable: true, enumerable: true, writable: true,
+    value: function requestClose(result) {
+      if (!this.hasAttribute('open')) return;
+      if (this._dialogCancelFiring) return;
+      __def(this, '_dialogCancelFiring', true);
+      let canceled = false;
+      try { const ev = new Event('cancel', { bubbles: false, cancelable: true }); this.dispatchEvent(ev); canceled = ev.defaultPrevented; }
+      finally { this._dialogCancelFiring = false; }
+      if (canceled) return;
+      _dialogClose(this, result, true);
+    },
+  },
+});
 
 
 // (#27 → 刀55) Element used to carry the whole kitchen sink of accessors
@@ -405,36 +531,23 @@ globalThis.HTMLDialogElement = _htmlInterface('HTMLDialogElement', ['dialog']);
 // .value/.rows/.href with guard-rejected ghosts).
 {
   const _interfaceProps = {
-    HTMLAnchorElement: ['href', 'hash', 'host', 'hostname', 'origin', 'password', 'pathname', 'port', 'protocol', 'search', 'username', 'rel', 'rev', 'relList', 'type', 'name'],
-    HTMLImageElement: ['src', 'sizes'],
-    HTMLInputElement: ['checked', 'indeterminate', 'value', 'files', 'form', 'disabled', 'name', 'type', 'placeholder', 'max', 'min', 'step', 'multiple', 'size', 'maxLength', 'minLength', 'valueAsDate', 'valueAsNumber'],
-    HTMLSelectElement: ['selectedIndex', 'selectedOptions', 'options', 'value', 'form', 'disabled', 'name', 'type', 'multiple'],
-    HTMLOptionElement: ['selected', 'value', 'form', 'disabled'],
-    HTMLTextAreaElement: ['value', 'placeholder', 'form', 'disabled', 'name', 'type', 'maxLength', 'minLength', 'rows', 'cols', 'wrap'],
-    HTMLButtonElement: ['form', 'disabled', 'name', 'type', 'value'],
-    HTMLTableElement: ['caption', 'rows', 'tBodies', 'tFoot', 'tHead', 'createCaption', 'createTBody', 'createTFoot', 'createTHead', 'deleteCaption', 'deleteRow', 'deleteTFoot', 'deleteTHead', 'insertRow'],
-    HTMLTableRowElement: ['cells', 'rowIndex', 'sectionRowIndex', 'deleteCell', 'insertCell'],
-    HTMLTableSectionElement: ['rows', 'deleteRow', 'insertRow'],
-    HTMLTableCellElement: ['cellIndex'],
-    HTMLLinkElement: ['rel', 'rev', 'relList', 'sizes', 'disabled', 'sheet'],
+    HTMLAnchorElement: ['href', 'hash', 'host', 'hostname', 'origin', 'password', 'pathname', 'port', 'protocol', 'search', 'username', 'type'],
+    HTMLImageElement: ['src'],
+    HTMLInputElement: ['checked', 'indeterminate', 'value', 'files', 'form', 'type', 'size', 'maxLength', 'minLength', 'valueAsDate', 'valueAsNumber'],
+    HTMLSelectElement: ['selectedIndex', 'selectedOptions', 'options', 'value', 'form', 'type'],
+    HTMLOptionElement: ['selected', 'value', 'form'],
+    HTMLTextAreaElement: ['value', 'form', 'type', 'maxLength', 'minLength'],
+    HTMLButtonElement: ['form', 'type', 'value'],
+    HTMLLinkElement: ['sheet'],
     HTMLStyleElement: ['sheet'],
-    HTMLMetaElement: ['content', 'scheme'],
     HTMLLabelElement: ['htmlFor', 'form', 'control'],
     HTMLDataListElement: ['options'],
-    HTMLTemplateElement: ['content'],
-    HTMLIFrameElement: ['sandbox', 'contentDocument', 'contentWindow', 'src', 'srcdoc'],
-    HTMLDialogElement: ['open', 'returnValue', 'closedBy', 'close', 'requestClose', 'show', 'showModal'],
-    HTMLFieldSetElement: ['disabled', 'form', 'name', 'type'],
-    HTMLProgressElement: ['max', 'value'],
-    HTMLMeterElement: ['max', 'min', 'value'],
+    HTMLIFrameElement: ['contentDocument', 'contentWindow', 'src', 'srcdoc'],
+    HTMLFieldSetElement: ['form', 'type'],
+    HTMLProgressElement: ['value'],
+    HTMLMeterElement: ['value'],
   };
-  // 刀85: these five land Chrome-ro (shape-audit kind diff) — the Element
-  // descriptor is copied WITHOUT its set leg; none of those setters did
-  // anything for these tags anyway, so sloppy writes now no-op like a
-  // Chrome readonly attribute. Defining content here also keeps the
-  // htmlreflect gen's delegate() from re-installing the both-legs version.
-  const _roOnly = new Set(['HTMLDataListElement.options', 'HTMLSelectElement.options',
-    'HTMLTableElement.rows', 'HTMLTableSectionElement.rows', 'HTMLTemplateElement.content']);
+  const _roOnly = new Set(['HTMLDataListElement.options', 'HTMLSelectElement.options']);
   for (const [iname, props] of Object.entries(_interfaceProps)) {
     const C = globalThis[iname];
     if (!C || !C.prototype) continue;
@@ -574,6 +687,43 @@ globalThis.SVGFEDropShadowElement = class SVGFEDropShadowElement extends globalT
   globalThis.__diting_svgTagMap.set("radialGradient", rad);
   // The svg root itself.
   globalThis.__diting_svgTagMap.set("svg", globalThis.SVGSVGElement);
+
+  // SVG-owned members installed directly on their SVG prototypes (no longer
+  // bounced through Element.prototype + element_sink.js).
+  Object.defineProperties(globalThis.SVGAElement.prototype, {
+    rel: {
+      configurable: true, enumerable: true,
+      get() { return this.getAttribute("rel") || ""; },
+      set(v) { this.setAttribute("rel", v); },
+    },
+    relList: {
+      configurable: true, enumerable: true,
+      get() {
+        if (!this._relList) __def(this, '_relList', new DOMTokenList(this, "rel"));
+        return this._relList;
+      },
+    },
+  });
+  Object.defineProperty(globalThis.SVGStyleElement.prototype, 'disabled', {
+    configurable: true, enumerable: true,
+    get() { return this.hasAttribute("disabled"); },
+    set(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); },
+  });
+  const _viewBoxDesc = {
+    configurable: true,
+    get() {
+      const parts = (this.getAttribute("viewBox") || "").trim().split(/[\s,]+/);
+      let v = [0, 0, 0, 0];
+      if (parts.length === 4 && parts.every((p) => p !== "" && !isNaN(Number(p)))) {
+        v = parts.map(Number);
+      }
+      const rect = { x: v[0], y: v[1], width: v[2], height: v[3] };
+      return { baseVal: rect, animVal: rect };
+    },
+  };
+  for (const _C of [globalThis.SVGSVGElement, globalThis.SVGMarkerElement, globalThis.SVGPatternElement]) {
+    Object.defineProperty(_C.prototype, 'viewBox', _viewBoxDesc);
+  }
 })();
 
 // (#117) Canvas-only methods live on HTMLCanvasElement.prototype in Chrome —
@@ -1122,6 +1272,8 @@ for (const _n of _BODY_WINDOW_EVENT_NAMES) {
 // at their real install sites instead).
 [
   HTMLFormElement.prototype.reset,
+  HTMLFormElement.prototype.submit,
+  HTMLFormElement.prototype.requestSubmit,
 ].forEach(fn => { if (typeof fn === 'function') _markNative(fn); });
 // @@EXPORTS-BEGIN generated by tools/webplatform/analyze/analyze.mjs --gen-exports - do not edit
 {
@@ -1133,7 +1285,6 @@ for (const _n of _BODY_WINDOW_EVENT_NAMES) {
   d('_BODY_WINDOW_EVENT_SET', _BODY_WINDOW_EVENT_SET);
   d('_bodyWindowInline', _bodyWindowInline);
   d('_formNamedProxy', _formNamedProxy);
-  d('_htmlInterface', _htmlInterface);
 }
 // @@EXPORTS-END
 }).call(globalThis); // @@SCOPE-END

@@ -24,14 +24,12 @@
 // The guards inside those descriptors already know these local names.
 {
   const _svgHomes = {
-    SVGAElement: ['href', 'rel', 'relList', 'type'],
+    SVGAElement: ['href', 'type'],
     SVGUseElement: ['href'],
     SVGImageElement: ['href'],
-    SVGPatternElement: ['href', 'viewBox'],
+    SVGPatternElement: ['href'],
     SVGGradientElement: ['href'],
-    SVGStyleElement: ['sheet', 'disabled', 'type'],
-    SVGSVGElement: ['viewBox'],
-    SVGMarkerElement: ['viewBox'],
+    SVGStyleElement: ['sheet', 'type'],
   };
   for (const [iname, props] of Object.entries(_svgHomes)) {
     const C = globalThis[iname];
@@ -44,30 +42,16 @@
   }
 }
 
-// The sink, out. Every member here: Chrome does not own it on
-// Element.prototype (shape-audit-truth-157.json), and every interface that
-// needs it has received the descriptor (bootstrap _interfaceProps table,
-// the selection-family retarget onto input/textarea, the SVG homes above,
-// or the platform bundle's generated installs).
+// Remaining Element.prototype kitchen-sink members awaiting relocation to
+// their owning HTML/SVG interfaces (Batch C2).
 {
   const _sink = [
-    'action', 'add', 'caption', 'cellIndex', 'cells',
-    'checked', 'close', 'closedBy', 'cols', 'content', 'contentDocument',
-    'contentWindow', 'control', 'createCaption', 'createTBody',
-    'createTFoot', 'createTHead', 'deleteCaption', 'deleteCell',
-    'deleteRow', 'deleteTFoot', 'deleteTHead', 'disabled', 'files', 'form',
-    'hash', 'host', 'hostname', 'href', 'htmlFor', 'indeterminate',
-    'insertCell', 'insertRow', 'labels', 'max', 'maxLength',
-    'min', 'minLength', 'multiple', 'name', 'open', 'options',
-    'origin', 'password', 'pathname', 'placeholder', 'port', 'protocol',
-    'rel', 'relList', 'requestClose', 'requestSubmit',
-    'returnValue', 'rev', 'rowIndex', 'rows', 'sandbox', 'scheme', 'search',
-    'sectionRowIndex', 'select', 'selected', 'selectedIndex',
-    'selectedOptions', 'selectionDirection', 'selectionEnd',
-    'selectionStart', 'setRangeText', 'setSelectionRange', 'sheet', 'show',
-    'showModal', 'size', 'sizes', 'src', 'srcdoc', 'step', 'stepDown',
-    'stepUp', 'submit', 'tBodies', 'tFoot', 'tHead', 'type', 'username',
-    'value', 'valueAsDate', 'valueAsNumber', 'viewBox', 'wrap',
+    'add', 'checked', 'contentDocument', 'contentWindow', 'control', 'files',
+    'form', 'hash', 'host', 'hostname', 'href', 'htmlFor', 'indeterminate',
+    'labels', 'maxLength', 'minLength', 'options', 'origin', 'password',
+    'pathname', 'port', 'protocol', 'search', 'selected', 'selectedIndex',
+    'selectedOptions', 'sheet', 'size', 'src', 'srcdoc', 'stepDown', 'stepUp',
+    'type', 'username', 'value', 'valueAsDate', 'valueAsNumber',
   ];
   for (const p of _sink) delete Element.prototype[p];
 }

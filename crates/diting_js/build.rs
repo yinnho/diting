@@ -181,6 +181,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // selection mirror, Image/Audio/Option factories and the body-window
     // on* cluster. After domcore.js: its mints extend the core classes.
     ("htmlelem.js", include_str!("js/htmlelem.js")),
+    // HTML Table DOM API family (table/tr/td/th/thead/tbody/tfoot/col/caption):
+    // lives directly on its owning prototypes instead of Element.prototype.
+    ("html_table.js", include_str!("js/html_table.js")),
     // god-file split (刀4, serializer family): the XML well-formedness gate,
     // _xmlBuildTree (domparser.js's XML tree builder) and XMLSerializer.
     // Before domparser.js (call-time) and web_api_gaps.js (load-time member

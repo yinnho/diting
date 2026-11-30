@@ -133,9 +133,7 @@ globalThis.DOMTokenList = DOMTokenList;
   const d = (n, v) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { value: v, writable: true, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   const a = (n, get, set) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { get, set, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   d('DOMTokenList', DOMTokenList);
-  d('LINK_REL_SUPPORTED', LINK_REL_SUPPORTED);
   d('REFERRER_POLICIES', REFERRER_POLICIES);
-  d('SANDBOX_SUPPORTED', SANDBOX_SUPPORTED);
 }
 // @@EXPORTS-END
 }).call(globalThis); // @@SCOPE-END
