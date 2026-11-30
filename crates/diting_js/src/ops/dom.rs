@@ -7,8 +7,7 @@ use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
 use super::dom_cmds::{
-    dom_cmd_attr_state, dom_cmd_create, dom_cmd_document, dom_cmd_mutate,
-    dom_cmd_tree,
+    dom_cmd_attr_state, dom_cmd_create, dom_cmd_document, dom_cmd_mutate, dom_cmd_tree,
 };
 #[cfg(feature = "screenshot")]
 use super::dom_style::{attr_write_is_layout_inert, style_write_is_paint_only};
