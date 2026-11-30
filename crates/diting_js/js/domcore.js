@@ -54,19 +54,46 @@ class Node {
   }
   get textContent() { return _OPS.op_text_content(this._nid) ?? ""; }
   set textContent(v) {
+    // Spec "replace all" (Phase 5 刀14): every child leaves in tree order,
+    // then a single fresh text node enters when the value is non-empty.
+    // Chrome truth (chrome-textcontent probe): ONE combined childList
+    // record carries every removed node plus the addition — even for an
+    // identical rewrite — and CE disconnectedCallback fires synchronously
+    // inside the setter, deep descendants included. Each removal rides the
+    // typed scan in batch mode (per-op records suppressed; the combined
+    // record below is the only emission), which is what brings the CE
+    // disconnect reactions, the named-registry strip and the animation
+    // cancellation passes the raw string ops here never ran — a
+    // correctness gap against the captured truth, not just a perf one.
     const oldChildren = _OPS.op_child_nodes(this._nid) || [];
-    for (const c of oldChildren) _dom("remove_child", c);
+    const removed = [];
+    for (const c of oldChildren) {
+      const scan = _scanRemove(c, true);
+      removed.push([c, scan && Array.isArray(scan.e) ? scan : null]);
+    }
     let added = [];
     if (v != null && v !== "") {
       const tn = _OPS.op_create_text_node(String(v));
-      _dom("append_child", this._nid, tn);
+      _scanAppend(this._nid, tn, true);
       added = [tn];
     }
     // Real MutationObserver fires childList for the children swap.
     // Without this React 18+ hydration mismatch detection and many polling
     // libs (intersection-driven lazy load, content sync) silently stall.
-    if (globalThis.__moCount) {
+    if (globalThis.__moCount && (added.length || oldChildren.length)) {
       globalThis.__notifyMutation('childList', this._nid, added, oldChildren);
+    }
+    // Removal pipelines in removal order — disconnect reactions fire
+    // synchronously inside the setter (Chrome truth), exactly as the
+    // removeChild path orders them.
+    for (const [c, scanOk] of removed) {
+      if (!scanOk) continue;
+      const w = _wrap(c);
+      __disconnectCustomElementsIn(w, scanOk);
+      if (scanOk.nd) _namedDelta(scanOk.nd);
+      const scanSet = new Set(scanOk.e);
+      _cancelAnimationsInSubtree(w, scanSet);
+      _cancelTransitionsInSubtree(w, scanSet);
     }
   }
   get nodeValue() {

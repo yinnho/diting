@@ -1,0 +1,56 @@
+{
+ "ce-disconnect-deep": [
+  "disc",
+  "after"
+ ],
+ "ce-disconnect-timing": [
+  "before",
+  "disc:ce1",
+  "after-set"
+ ],
+ "identical-rewrite": [
+  {
+   "added": 1,
+   "addedFirst": "#text",
+   "removed": 1,
+   "removedNames": [
+    "#text"
+   ],
+   "type": "childList"
+  }
+ ],
+ "replace-multi-with-text": [
+  {
+   "added": 1,
+   "addedFirst": "#text",
+   "removed": 3,
+   "removedNames": [
+    "SPAN",
+    "#text",
+    "B"
+   ],
+   "type": "childList"
+  }
+ ],
+ "replace-with-empty": [
+  {
+   "added": 0,
+   "addedFirst": null,
+   "removed": 2,
+   "removedNames": [
+    "SPAN",
+    "B"
+   ],
+   "type": "childList"
+  }
+ ],
+ "write-into-empty": [
+  {
+   "added": 1,
+   "addedFirst": "#text",
+   "removed": 0,
+   "removedNames": [],
+   "type": "childList"
+  }
+ ]
+}
