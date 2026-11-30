@@ -85,6 +85,9 @@ impl DomTree {
         }
         inner.match_dirty.parent_zone(parent_id);
         inner.match_dirty.inserted(child_id);
+        if Self::is_connected_inner(&inner, parent_id) {
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 
@@ -174,6 +177,9 @@ impl DomTree {
         }
         inner.match_dirty.parent_zone(parent_id);
         inner.match_dirty.inserted(new_sibling_id);
+        if Self::is_connected_inner(&inner, parent_id) {
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 
@@ -191,6 +197,7 @@ impl DomTree {
                 Some(node) => (node.parent, node.prev_sibling, node.next_sibling),
                 None => return,
             };
+        let was_connected = parent_id.is_some() && Self::is_connected_inner(&inner, node_id);
 
         if let Some(prev) = prev_id {
             if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
@@ -226,6 +233,9 @@ impl DomTree {
         // OUTSIDE the subtree flip with no structure change of their own,
         // so the state rules re-match too.
         if let Some(parent_id) = parent_id {
+            if was_connected {
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
             if super::state::state_anchor_within(&inner, node_id) {
                 inner.match_dirty.state = true;
             }
@@ -325,11 +335,15 @@ impl DomTree {
         if nodes_to_remove.is_empty() {
             return;
         }
+        let was_connected = self.is_connected(node_id);
         self.detach(node_id);
         let mut inner = self.inner.borrow_mut();
         // Every removal frees at least the root's slot (the guard above
         // returned for dead nodes), so the epoch always moves (#124).
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        if was_connected {
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
 
         let mut ids_to_remove = Vec::new();
         for &id in &nodes_to_remove {

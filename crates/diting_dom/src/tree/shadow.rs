@@ -122,6 +122,9 @@ impl DomTree {
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
+        if Self::is_connected_inner(&inner, host) {
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
         Ok(())
     }
 

@@ -317,10 +317,16 @@ pub(crate) struct DomTreeInner {
     /// offset), so consumers fingerprint their caches with this instead of
     /// the tree epoch.
     scroll_gen: u64,
-    /// Bumped on every allocation/free. Layout caches fingerprint the tree
-    /// with it ("tree shape changed"), so it must never repeat a value —
-    /// see [`DomTree::epoch`].
+    /// Bumped on every allocation/free. Retained for arena-level monotonicity
+    /// and orphan-subtree caches (fabricated iframe documents) — see
+    /// [`DomTree::epoch`].
     epoch_gen: u64,
+    /// Bumped ONLY when the connected document tree (including shadow trees of
+    /// connected hosts) changes shape or pseudo-class state (:focus/:hover/
+    /// :active/:target). Detached node creation (`new Image()`, URL-parsing
+    /// `<a>`, off-DOM fragments) does NOT bump this stamp, so main-document
+    /// layout caches stay warm across detached tracking pixels and builders.
+    layout_epoch_gen: u64,
     /// Monotonic mutation counter bumped by every content-affecting write
     /// path — structural moves, attribute writes, text writes, live-value
     /// flips. Unlike `epoch_gen` (allocation/focus only, layout-cache
@@ -384,6 +390,7 @@ impl DomTree {
                 scroll_offsets: HashMap::new(),
                 scroll_gen: 0,
                 epoch_gen: 0,
+                layout_epoch_gen: 0,
                 mutate_gen: 0,
                 match_dirty: MatchDirty::default(),
                 match_cache: None,
@@ -406,6 +413,43 @@ impl DomTree {
     // epoch-keyed caches the same stamp for a mutated tree (#124).
     pub fn epoch(&self) -> u64 {
         self.inner.borrow().epoch_gen
+    }
+
+    /// Connected-document layout stamp: bumps on structural links/unlinks and
+    /// shadow attachments that touch the connected document tree, plus
+    /// document pseudo-states (:focus/:hover/:active/:target). Detached node
+    /// allocations (`new Image()`, off-DOM builders) leave this unchanged.
+    pub fn layout_epoch(&self) -> u64 {
+        self.inner.borrow().layout_epoch_gen
+    }
+
+    pub(crate) fn is_connected_inner(inner: &DomTreeInner, node: NodeId) -> bool {
+        let doc = inner.document;
+        let mut current = node;
+        for _ in 0..=inner.nodes.len() {
+            if current == doc {
+                return true;
+            }
+            let Some(current_node) = inner.nodes.get(current.index()).and_then(|n| n.as_ref())
+            else {
+                return false;
+            };
+            if let Some(parent) = current_node.parent {
+                current = parent;
+            } else if let Some(root) = inner.shadow_roots.get(&current) {
+                current = root.host;
+            } else {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// True iff `node` reaches `self.document()` through parent and
+    /// shadow-root-to-host edges (WHATWG "connected").
+    pub fn is_connected(&self, node: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        Self::is_connected_inner(&inner, node)
     }
 
     // Content-mutation stamp: bumps on structural moves, attribute writes,

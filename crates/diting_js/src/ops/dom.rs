@@ -548,7 +548,7 @@ pub(super) fn op_set_attribute(
 ) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
     let nid = NodeId::new(nid.max(0) as u32);
     #[cfg(feature = "screenshot")]
-    set_attr_layout_triage(state, nid, &name, &value);
+    set_attr_layout_triage(state, nid, &name, &value, &ns);
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
@@ -584,19 +584,32 @@ pub(super) fn op_remove_attribute(
     let nid = NodeId::new(nid.max(0) as u32);
     #[cfg(feature = "screenshot")]
     {
-        // Remove-side triage: no identity/paint diff (that arm is
-        // set-only), inert writes skip, class/id drop paint only.
+        // Remove-side triage: detached writes only invalidate iframe cache;
+        // absent attrs skip; inert writes skip; class/id drop paint only.
         let gs = state.borrow::<SharedState>().clone();
-        let inert = {
-            let gsr = gs.borrow();
-            let names = gsr.attr_selector_names.borrow();
-            attr_write_is_layout_inert(&name, names.as_ref())
-        };
-        if !inert {
-            if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id") {
-                gs.borrow().drop_paint_only();
-            } else {
-                gs.borrow().drop_layout();
+        let gsr = gs.borrow();
+        let connected = gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid));
+        if !connected {
+            gsr.drop_iframe_layout();
+        } else {
+            let present = has_ns
+                || gsr
+                    .dom
+                    .as_ref()
+                    .and_then(|d| d.with_node(nid, |n| n.get_attribute(&name).is_some()))
+                    .unwrap_or(false);
+            if present {
+                let inert = {
+                    let names = gsr.attr_selector_names.borrow();
+                    attr_write_is_layout_inert(&name, names.as_ref())
+                };
+                if !inert {
+                    if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id") {
+                        gsr.drop_paint_only();
+                    } else {
+                        gsr.drop_layout();
+                    }
+                }
             }
         }
     }
@@ -625,17 +638,28 @@ pub(super) fn op_remove_attribute(
 #[diting_op]
 pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: String) -> bool {
     let nid = NodeId::new(nid.max(0) as u32);
-    #[cfg(feature = "screenshot")]
-    {
-        let gs = state.borrow::<SharedState>().clone();
-        gs.borrow().drop_layout();
-    }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
         Some(d) => d,
         None => return false,
     };
+    #[cfg(feature = "screenshot")]
+    {
+        if !dom.is_connected(nid) {
+            gs.drop_iframe_layout();
+        } else {
+            let same = dom
+                .with_node(nid, |n| match &n.data {
+                    NodeData::Text { contents } => contents == &text,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !same {
+                gs.drop_layout();
+            }
+        }
+    }
     super::dom_cmds::set_text_content_impl(&gs, dom, nid, &text)
 }
 
@@ -691,14 +715,15 @@ pub(super) fn op_get_live_value(
 #[diting_op]
 pub(super) fn op_set_live_value(state: &OpState, nid: i32, #[string] value: String) {
     let nid = NodeId::new(nid.max(0) as u32);
-    #[cfg(feature = "screenshot")]
-    {
-        let gs = state.borrow::<SharedState>().clone();
-        gs.borrow().drop_layout();
-    }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     if let Some(dom) = &gs.dom {
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(nid) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
         dom.with_node_mut(nid, |n| n.set_live_value(value));
         dom.note_live_change();
     }
@@ -722,14 +747,15 @@ pub(super) fn op_get_live_checked(state: &OpState, nid: i32) -> i32 {
 #[diting_op]
 pub(super) fn op_set_live_checked(state: &OpState, nid: i32, checked: bool) {
     let nid = NodeId::new(nid.max(0) as u32);
-    #[cfg(feature = "screenshot")]
-    {
-        let gs = state.borrow::<SharedState>().clone();
-        gs.borrow().drop_layout();
-    }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     if let Some(dom) = &gs.dom {
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(nid) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
         dom.with_node_mut(nid, |n| n.set_live_checked(checked));
         dom.note_live_change();
     }
@@ -743,14 +769,15 @@ pub(super) fn op_get_live_indeterminate(state: &OpState, nid: i32) -> bool {
 #[diting_op]
 pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate: bool) {
     let nid = NodeId::new(nid.max(0) as u32);
-    #[cfg(feature = "screenshot")]
-    {
-        let gs = state.borrow::<SharedState>().clone();
-        gs.borrow().drop_layout();
-    }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     if let Some(dom) = &gs.dom {
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(nid) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
         dom.with_node_mut(nid, |n| n.set_live_indeterminate(indeterminate));
         dom.note_live_change();
     }
@@ -1078,46 +1105,67 @@ pub(super) fn op_dom_inner(state: &OpState, cmd: String, arg1: String, arg2: Str
 /// node. The value here is the clean typed argument — the legacy packed
 /// wire's trailing NUL-namespace tail never corrupts the style compare.
 #[cfg(feature = "screenshot")]
-pub(super) fn set_attr_layout_triage(state: &OpState, nid: NodeId, name: &str, value: &str) {
+pub(super) fn set_attr_layout_triage(
+    state: &OpState,
+    nid: NodeId,
+    name: &str,
+    value: &str,
+    ns: &str,
+) {
     let gs = state.borrow::<SharedState>().clone();
-    let mut paint_only = false;
-    let mut identity = false;
-    if name.eq_ignore_ascii_case("style") {
-        let old = gs.borrow().dom.as_ref().and_then(|d| {
-            d.get_node(nid)
-                .and_then(|n| n.get_attribute("style").map(|s| s.to_string()))
-        });
-        identity = old.as_deref() == Some(value);
-        paint_only = !identity && style_write_is_paint_only(old.as_deref(), Some(value));
+    let gsr = gs.borrow();
+    let connected = gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid));
+    if !connected {
+        gsr.drop_iframe_layout();
+        return;
     }
+    let old = if ns.is_empty() {
+        gsr.dom
+            .as_ref()
+            .and_then(|d| d.with_node(nid, |n| n.get_attribute(name).map(str::to_string)))
+            .flatten()
+    } else {
+        None
+    };
+    if ns.is_empty() && old.as_deref() == Some(value) {
+        return;
+    }
+    let paint_only = name.eq_ignore_ascii_case("style")
+        && style_write_is_paint_only(old.as_deref(), Some(value));
     let inert = {
-        let gsr = gs.borrow();
         let names = gsr.attr_selector_names.borrow();
         attr_write_is_layout_inert(name, names.as_ref())
     };
     let class_or_id = name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id");
-    if !identity && !inert {
+    if !inert {
         if paint_only || class_or_id {
-            gs.borrow().drop_paint_only();
+            gsr.drop_paint_only();
         } else {
-            gs.borrow().drop_layout();
+            gsr.drop_layout();
         }
     }
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, _arg1: &str, _arg2: &str) {
-    // The typed-migration cleanup (刀16) removed the string arms for
-    // append/insert/remove_child, set/remove_attribute and set_text_content —
-    // those command strings can no longer arrive here, and the typed ops
-    // carry their own triage (set_attr_layout_triage, which owns the
-    // paint-only/identity/inert write classification for attribute writes).
-    // Every remaining live string write is a full-layout invalidation, exactly
-    // what each of them received before the cleanup (the fancy classification
-    // only ever fired for the now-dead attribute commands).
+pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, _arg2: &str) {
+    if cmd == "set_inner_html" {
+        let gs = state.borrow::<SharedState>().clone();
+        let gsr = gs.borrow();
+        let connected = arg1
+            .parse::<u32>()
+            .ok()
+            .map(NodeId::new)
+            .is_some_and(|nid| gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid)));
+        if connected {
+            gsr.drop_layout();
+        } else {
+            gsr.drop_iframe_layout();
+        }
+        return;
+    }
     if matches!(
         cmd,
-        "set_inner_html" | "set_focused" | "set_selection" | "document_write_reset"
+        "set_focused" | "set_selection" | "document_write_reset"
     ) {
         let gs = state.borrow::<SharedState>().clone();
         gs.borrow().drop_layout();

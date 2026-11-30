@@ -19,7 +19,7 @@ pub(crate) fn run(gs: &JsState, dom: &DomTree, cmd: &str, arg1: &str, arg2: &str
     let Some(nid) = arg1.parse::<u32>().ok().map(NodeId::new) else {
         return "null".into();
     };
-    let epoch = dom.epoch();
+    let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let cache = gs.layout_cache.borrow();
     let Some((e, run)) = cache.as_ref() else {

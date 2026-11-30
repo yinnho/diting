@@ -318,8 +318,6 @@ macro_rules! scan_op_state {
     ($state:expr, $shared:ident, $gs:ident, $dom:ident) => {
         let $shared = $state.borrow::<SharedState>().clone();
         let $gs = $shared.borrow();
-        #[cfg(feature = "screenshot")]
-        $gs.drop_layout();
         // `return` exits the closure (yielding the empty scan), not the op —
         // the Ok() wrap happens at the op body.
         let $dom = match &$gs.dom {
@@ -339,13 +337,15 @@ pub(super) fn op_scan_append(
 ) -> Result<ScanPayload, deno_error::JsErrorBox> {
     Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
         scan_op_state!(state, shared, gs, dom);
-        append_scan_impl(
-            &gs,
-            dom,
-            NodeId::new(parent.max(0) as u32),
-            NodeId::new(child.max(0) as u32),
-            batch,
-        )
+        let parent_id = NodeId::new(parent.max(0) as u32);
+        let child_id = NodeId::new(child.max(0) as u32);
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(parent_id) || dom.is_connected(child_id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        append_scan_impl(&gs, dom, parent_id, child_id, batch)
     })))
 }
 
@@ -359,13 +359,15 @@ pub(super) fn op_scan_insert_before(
 ) -> Result<ScanPayload, deno_error::JsErrorBox> {
     Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
         scan_op_state!(state, shared, gs, dom);
-        insert_before_scan_impl(
-            &gs,
-            dom,
-            NodeId::new(new_node.max(0) as u32),
-            NodeId::new(ref_node.max(0) as u32),
-            batch,
-        )
+        let new_id = NodeId::new(new_node.max(0) as u32);
+        let ref_id = NodeId::new(ref_node.max(0) as u32);
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(ref_id) || dom.is_connected(new_id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        insert_before_scan_impl(&gs, dom, new_id, ref_id, batch)
     })))
 }
 
@@ -378,7 +380,14 @@ pub(super) fn op_scan_remove(
 ) -> Result<ScanPayload, deno_error::JsErrorBox> {
     Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
         scan_op_state!(state, shared, gs, dom);
-        remove_scan_impl(&gs, dom, NodeId::new(child.max(0) as u32), batch)
+        let child_id = NodeId::new(child.max(0) as u32);
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(child_id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        remove_scan_impl(&gs, dom, child_id, batch)
     })))
 }
 

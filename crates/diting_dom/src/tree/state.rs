@@ -88,6 +88,7 @@ impl DomTree {
             // active setters below (#152); an attribute write still doesn't
             // bump, those go through note_restyle's own consumers.
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
         }
         // :focus/:focus-visible/:focus-within rules re-match document-wide
         // on the next sync (the old always-full match picked this up
@@ -114,6 +115,7 @@ impl DomTree {
             }
             inner.hovered_node = id;
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
         }
         self.note_state_change();
     }
@@ -135,6 +137,7 @@ impl DomTree {
             }
             inner.active_node = id;
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
         }
         self.note_state_change();
     }
@@ -158,6 +161,7 @@ impl DomTree {
             }
             inner.css_target = decoded;
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
         }
         self.note_state_change();
     }

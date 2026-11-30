@@ -175,9 +175,8 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         .as_ref()
         .filter(|(k, _)| *k == css_key)
         .map(|(_, parsed)| parsed.clone());
+    let cache_hit = cached.is_some();
     let parsed = match cached {
-        // Hit: a Vec clone per run (selector compile stays lazy) instead of
-        // re-parsing the joined sheet text from scratch.
         Some(parsed) => parsed,
         _ => {
             let parsed = std::sync::Arc::new(diting_css::parse_stylesheet_full(
@@ -190,34 +189,23 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             parsed
         }
     };
-    // The container stage below extends the local rule list; the memo keeps
-    // the pristine parse under the Arc.
-    let (mut rules, keyframes, containers) = (parsed.0.clone(), parsed.1.clone(), parsed.2.clone());
+    let base_rules = &parsed.0;
+    let keyframes = &parsed.1;
+    let containers = &parsed.2;
     let t_parse = t0.elapsed();
     let mut styles_map = diting_layout::compute_styles_timed(
         dom,
-        &rules,
-        &keyframes,
+        base_rules,
+        keyframes,
         gs.css_time,
         &gs.css_transitions.borrow(),
         (viewport_width, viewport_height),
         Some(css_key),
     );
-    // @container stage (moli#282): conditions answer against ancestor
-    // container geometry, which only exists after a solve — so the arms
-    // cascade in a second gated pass. Pass 1 styled the base rules; probe
-    // boxes come from the cached solve when it is fresh (any previous run's
-    // final geometry is a fine container-size estimate) and from one extra
-    // solve otherwise. Pages without @container skip all of this.
-    // A class/id write keeps the solve. The cached identity is the FINAL
-    // cascade of the last solve. Pass 1 omits @container arms, so it
-    // disagrees with that identity whenever those arms change layout —
-    // drop the cache before the probe so the probe does not answer
-    // container conditions against boxes the new cascade no longer
-    // describes. Paint-only disagreement compares equal and the cache stays.
+    let mut cached_ident = None;
     if solve {
         let pass1 = layout_identity(&styles_map);
-        let epoch_now = dom.epoch();
+        let epoch_now = dom.layout_epoch();
         let pass1_matches = gs
             .geometry_cache
             .borrow()
@@ -226,13 +214,15 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         if !pass1_matches {
             *gs.geometry_cache.borrow_mut() = None;
         }
+        cached_ident = Some(pass1);
     }
+    let mut container_extended = false;
     // @container needs a probe solve. A Mock page skips it and keeps the
     // pass-1 cascade.
     if solve && !containers.is_empty() {
-        let base_len = rules.len();
+        let base_len = base_rules.len();
         let probe_boxes = match gs.geometry_cache.borrow().as_ref() {
-            Some((e, solved, _)) if *e == dom.epoch() => solved.dom_boxes(),
+            Some((e, solved, _)) if *e == dom.layout_epoch() => solved.dom_boxes(),
             _ => {
                 let fonts_probe = diting_layout::diting_fonts::font_book();
                 let bytes_map = gs.image_bytes.borrow();
@@ -256,25 +246,32 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             }
         };
         let plan =
-            diting_layout::container_plan(dom, &styles_map, &probe_boxes, &containers, base_len);
+            diting_layout::container_plan(dom, &styles_map, &probe_boxes, containers, base_len);
         if !plan.extra_rules.is_empty() {
+            let mut rules = base_rules.clone();
             rules.extend(plan.extra_rules);
             styles_map = diting_layout::compute_styles_gated(
                 dom,
                 &rules,
-                &keyframes,
+                keyframes,
                 gs.css_time,
                 &gs.css_transitions.borrow(),
                 base_len,
                 &plan.gates,
                 (viewport_width, viewport_height),
             );
+            *gs.attr_selector_names.borrow_mut() =
+                Some(diting_css::collect_selector_attr_names(&rules));
+            cached_ident = None;
+            container_extended = true;
         }
     }
-    // Refresh the attribute-selector name pool the write path consults for
-    // inert-attribute invalidation skips (obscura#983). Sits after the
-    // container stage so @container inner rules join the pool too.
-    *gs.attr_selector_names.borrow_mut() = Some(diting_css::collect_selector_attr_names(&rules));
+    // Refresh the attribute-selector name pool only when the parsed sheet
+    // changed or has not been indexed yet (obscura#983).
+    if !container_extended && (!cache_hit || gs.attr_selector_names.borrow().is_none()) {
+        *gs.attr_selector_names.borrow_mut() =
+            Some(diting_css::collect_selector_attr_names(base_rules));
+    }
     let t_styles = t0.elapsed();
     // Finite animations span delay + duration * iterations. An endless one
     // can't pin a length on its own, so it contributes nothing unless it is
@@ -317,8 +314,8 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     // match the one the solve was built from, so a color class re-collects
     // and a width class re-solves. Structural writes, image bytes, and
     // viewport moves drop both caches.
-    let epoch = dom.epoch();
-    let ident = layout_identity(&styles_map);
+    let epoch = dom.layout_epoch();
+    let ident = cached_ident.unwrap_or_else(|| layout_identity(&styles_map));
     let reuse = gs
         .geometry_cache
         .borrow()
@@ -794,7 +791,7 @@ fn px_len(l: &Option<diting_css::Length>) -> f32 {
 pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<NodeId, [f32; 2]>> {
     use diting_css::{Length, PositionMode};
 
-    let epoch = dom.epoch();
+    let epoch = dom.layout_epoch();
     let (sx, sy) = gs.scroll_offset;
     let (vw, vh) = gs.viewport;
     // scroll_gen joins the key: element-scroller offsets change WITHOUT an
@@ -1018,7 +1015,7 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
 #[cfg(feature = "screenshot")]
 pub fn text_ink_extent(gs: &JsState) -> Option<(f32, f32)> {
     let dom = gs.dom.as_ref()?;
-    let epoch = dom.epoch();
+    let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let guard = gs.layout_cache.borrow();
     let (_, (_, _, _, items, _, _, _)) = guard.as_ref().filter(|(e, _)| *e == epoch)?;

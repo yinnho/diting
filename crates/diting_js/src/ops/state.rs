@@ -554,6 +554,15 @@ impl JsState {
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
     }
 
+    /// Detached-node invalidation: a mutation on a node not connected to
+    /// `dom.document()` cannot affect main-document layout, style, or paint,
+    /// but may belong to a fabricated `_IframeDocument` orphan subtree. Clear
+    /// only `iframe_layout_cache` (O(1)) and keep main-document caches warm.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn drop_iframe_layout(&self) {
+        *self.iframe_layout_cache.borrow_mut() = None;
+    }
+
     /// #278 on-demand layout: clear the same caches [`Self::drop_layout`]
     /// clears, WITHOUT moving the invalidation rev. A release changes no
     /// pixels — the next solve rebuilds byte-identical output from the

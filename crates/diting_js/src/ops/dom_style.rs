@@ -27,7 +27,7 @@ use super::JsState;
 /// that caused multi-second stalls on heavy SPAs running grid white-screen probes.
 #[cfg(feature = "screenshot")]
 pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -> Option<Vec<i32>> {
-    let epoch = dom.epoch();
+    let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let (sx, sy) = gs.scroll_offset;
     let gx = x + sx;
@@ -194,7 +194,7 @@ pub(crate) fn dom_cmd_geometry(
                 Some(id) => id,
                 None => return Ok("null".into()),
             };
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let rect = gs.layout_cache.borrow().as_ref().and_then(|(e, (m, ..))| {
                 if *e == epoch {
@@ -239,7 +239,7 @@ pub(crate) fn dom_cmd_geometry(
         // them with their nearest boxed ancestor.
         #[cfg(feature = "screenshot")]
         "paint_order" => {
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let order = gs
                 .layout_cache
@@ -279,7 +279,7 @@ pub(crate) fn dom_cmd_geometry(
                 Some(id) => id,
                 None => return Ok("null".into()),
             };
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
             let geom = guard.as_ref().and_then(|(e, run)| {
@@ -402,7 +402,7 @@ pub(crate) fn dom_cmd_geometry(
             }) else {
                 return Ok("null".into());
             };
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
             let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
@@ -467,7 +467,7 @@ pub(crate) fn dom_cmd_scroll_style(
                 Some(id) => id,
                 None => return Ok("null".into()),
             };
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
             let Some((_, (rects, _, styles, items, _, _, _))) =
@@ -557,7 +557,7 @@ pub(crate) fn dom_cmd_scroll_style(
             let Some(nid) = parse_nid(&arg1) else {
                 return Ok("0".into());
             };
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
             let Some((_, (rects, _, styles, _, _, _, _))) =
@@ -622,7 +622,7 @@ pub(crate) fn dom_cmd_scroll_style(
                         .map(|e| e.local.as_str().to_ascii_lowercase())
                 })
                 .flatten();
-            let epoch = dom.epoch();
+            let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let viewport = gs.viewport;
             let style_and_cb = if gs.layout_policy.uses_real_layout() {
@@ -788,7 +788,7 @@ fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: diting_dom::NodeId) -
                 .map(|e| e.local.as_str().to_ascii_lowercase())
         })
         .flatten();
-    let epoch = dom.epoch();
+    let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let style = if gs.layout_policy.uses_real_layout() {
         gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {

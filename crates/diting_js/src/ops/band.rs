@@ -120,7 +120,7 @@ fn band_frame_inner(
     }
     .min(MAX_BAND);
 
-    let epoch = dom.epoch();
+    let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let guard = gs.layout_cache.borrow();
     let (_, (rects, _, styles, items, _, sticky_spans, scroller_spans)) =

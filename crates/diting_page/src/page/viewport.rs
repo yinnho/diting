@@ -398,7 +398,7 @@ impl Page {
     pub fn dom_epoch(&self) -> u64 {
         self.js
             .as_ref()
-            .and_then(|js| js.with_state(|st| st.dom.as_ref().map(|d| d.epoch())))
+            .and_then(|js| js.with_state(|st| st.dom.as_ref().map(|d| d.layout_epoch())))
             .unwrap_or(0)
     }
 

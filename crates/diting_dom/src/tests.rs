@@ -357,6 +357,83 @@ mod tree_tests {
     }
 
     #[test]
+    fn layout_epoch_ignores_detached_work_and_tracks_connected_mutations() {
+        let tree = DomTree::new();
+        let doc = tree.document();
+        let host = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), local_name!("div")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        tree.append_child(doc, host);
+        let e0 = tree.layout_epoch();
+        assert!(tree.is_connected(host));
+
+        // Detached node creation, detached child linking, and detached removal
+        // must NOT move layout_epoch (while arena epoch still moves).
+        let detached = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), local_name!("img")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let child = tree.new_node(NodeData::Text {
+            contents: "x".into(),
+        });
+        assert!(!tree.is_connected(detached));
+        tree.append_child(detached, child);
+        tree.remove(child);
+        tree.remove(detached);
+        assert_eq!(
+            tree.layout_epoch(),
+            e0,
+            "detached work must not move layout_epoch"
+        );
+
+        // Connected attach, shadow attach, focus flip, and detach MUST move it.
+        let live = tree.new_node(NodeData::Text {
+            contents: "live".into(),
+        });
+        tree.append_child(host, live);
+        let e1 = tree.layout_epoch();
+        assert!(e1 > e0, "connected append must move layout_epoch");
+        assert!(tree.is_connected(live));
+
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let e2 = tree.layout_epoch();
+        assert!(e2 > e1, "connected shadow attach must move layout_epoch");
+        assert!(tree.is_connected(sr));
+
+        let in_shadow = tree.new_node(NodeData::Text {
+            contents: "sh".into(),
+        });
+        tree.append_child(sr, in_shadow);
+        let e3 = tree.layout_epoch();
+        assert!(
+            e3 > e2,
+            "append inside connected shadow root must move layout_epoch"
+        );
+        assert!(tree.is_connected(in_shadow));
+
+        tree.set_focused_node(Some(host));
+        let e4 = tree.layout_epoch();
+        assert!(e4 > e3, "focus change must move layout_epoch");
+
+        tree.detach(live);
+        assert!(
+            tree.layout_epoch() > e4,
+            "connected detach must move layout_epoch"
+        );
+    }
+
+    #[test]
     fn test_children_and_ancestors_survive_forced_cycles() {
         // The tree guards make cycles unreachable via the public API, so force
         // corrupt pointers directly: children()/ancestors() must terminate with

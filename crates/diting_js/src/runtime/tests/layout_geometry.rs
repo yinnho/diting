@@ -1547,3 +1547,71 @@ fn elements_from_point_grid_scan_fast_and_live_after_mutation() {
         assert_eq!(v["afterTop"], "over", "{v}");
     }
 }
+
+/// Regression test for heavy-SPA exposure tracking loops (`new Image().src = ...`,
+/// URL-parsing detached `<a>`, off-DOM fragment construction) interleaved with
+/// `getBoundingClientRect()`. Detached work must not invalidate main-document
+/// layout caches (`solves` stays 1), while connected writes still invalidate.
+#[cfg(feature = "screenshot")]
+#[test]
+fn detached_mutations_do_not_invalidate_main_document_layout() {
+    let mut rt = setup_runtime(
+        "<html><body style='margin:0'><div id='box' style='width:100px;height:40px'>A</div></body></html>",
+    );
+    let w0 = rt
+        .evaluate("document.getElementById('box').getBoundingClientRect().width")
+        .unwrap();
+    assert_eq!(w0, serde_json::json!(100.0));
+    let solves_after_first = rt.with_state(|st| st.solves.get());
+    assert_eq!(solves_after_first, 1);
+
+    // 50 interleaved detached pixel beacons + URL-parsing anchors + detached
+    // subtrees + identity connected attribute writes must trigger ZERO extra
+    // layout solves.
+    let w1 = rt
+        .evaluate(
+            r#"
+        (function () {
+            var box = document.getElementById('box');
+            var last = 0;
+            for (var i = 0; i < 50; i++) {
+                last = box.getBoundingClientRect().width;
+                var img = new Image();
+                img.src = 'https://example.test/pixel?i=' + i;
+                var a = document.createElement('a');
+                a.href = 'https://example.test/p/' + i;
+                var d = document.createElement('div');
+                d.innerHTML = '<span>tmp</span>';
+                d.textContent = 'x' + i;
+                box.setAttribute('id', 'box'); // identity write on connected node
+            }
+            return last;
+        })()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(w1, serde_json::json!(100.0));
+    assert_eq!(
+        rt.with_state(|st| st.solves.get()),
+        solves_after_first,
+        "detached Image/anchor/fragment writes and identity attr writes must keep layout cache warm"
+    );
+
+    // A genuine connected layout mutation must still invalidate immediately.
+    let w2 = rt
+        .evaluate(
+            r#"
+        (function () {
+            var box = document.getElementById('box');
+            box.style.width = '240px';
+            return box.getBoundingClientRect().width;
+        })()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(w2, serde_json::json!(240.0));
+    assert!(
+        rt.with_state(|st| st.solves.get()) > solves_after_first,
+        "connected width change must trigger a fresh solve"
+    );
+}
