@@ -9,39 +9,6 @@ use super::script_start::{mark_script_subtree_started, propagate_script_start_st
 use super::state::CeNodeState;
 use super::JsState;
 
-/// Decide whether an attribute write is a custom-element attribute reaction.
-/// Rust owns the observed-attribute hit test and the old/new values; JS only
-/// resolves the author callback object when draining the returned record.
-fn ce_attr_reaction(
-    gs: &JsState,
-    dom: &DomTree,
-    nid: NodeId,
-    qname: &str,
-    old: Option<&str>,
-    new: Option<&str>,
-    ns: Option<&str>,
-) -> Option<serde_json::Value> {
-    let st = gs.ce_state.borrow().get(&nid).copied()?;
-    if !st.upgraded || st.registry == 0 {
-        return None;
-    }
-    let tag = dom.with_node(nid, |node| match &node.data {
-        NodeData::Element { name, .. } => Some(name.local.to_string()),
-        _ => None,
-    })??;
-    let local = qname
-        .rsplit_once(':')
-        .map(|(_, local)| local)
-        .unwrap_or(qname);
-    let hit = gs
-        .ce_observed
-        .borrow()
-        .get(&st.registry)
-        .and_then(|defs| defs.get(&tag))
-        .is_some_and(|observed| observed.iter().any(|name| name == local));
-    hit.then(|| serde_json::json!([nid.index() as i32, local, old, new, ns]))
-}
-
 /// One attribute write's structured outcome — the shared return shape of the
 /// legacy string command and the typed op (Phase 5 刀11). `ce` carries the
 /// reaction record as plain fields rather than the legacy json positional
@@ -811,64 +778,14 @@ pub(crate) fn dom_cmd_mutate(
             // NS removal by (namespace, localName).
             let raw_ns = parts.next();
             let ns = raw_ns.filter(|v| !v.is_empty());
-            let old = dom.get_node(nid).and_then(|n| {
-                if raw_ns.is_some() {
-                    n.get_attribute_ns(ns.unwrap_or(""), name)
-                        .map(|s| s.to_string())
-                } else {
-                    n.get_attribute(name).map(|s| s.to_string())
-                }
-            });
-            dom.with_node_mut(nid, |n| {
-                if let NodeData::Element { attrs, .. } = &mut n.data {
-                    if raw_ns.is_some() {
-                        let want_ns = ns.unwrap_or("");
-                        attrs.retain(|a| {
-                            !(a.name.local.as_str() == name && a.name.ns.as_str() == want_ns)
-                        });
-                    } else {
-                        attrs.retain(|a| !a.qualified_name_eq(name));
-                    }
-                }
-            });
-            // `Some("")` stands in for a present attribute whose value the
-            // qualified-name read missed (namespaced): presence changed.
-            dom.note_attr_change(nid, name, Some(old.as_deref().unwrap_or("")), None);
-            let ce = old
-                .is_some()
-                .then(|| ce_attr_reaction(gs, dom, nid, name, old.as_deref(), None, ns))
-                .flatten();
-            // Chrome fires nothing when removing an absent attribute — the
-            // presence capture doubles as the emission gate.
-            let mo_attr = old.is_some()
-                && super::mo::mo_emit(
-                    gs,
-                    dom,
-                    "attributes",
-                    nid,
-                    &[],
-                    &[],
-                    Some(name),
-                    old.clone(),
-                    None,
-                    None,
-                );
-            let mut nd_out = None;
-            if name == "id" || name == "name" {
-                let mut reg = gs.named_reg.borrow_mut();
-                reg.ensure_primed(dom);
-                let nd = reg.refresh_attr(dom, nid);
-                if !nd.is_empty() {
-                    nd_out = Some(nd.touched);
-                }
-            }
-            if nd_out.is_none() && ce.is_none() && !mo_attr {
+            let write = remove_attribute_impl(gs, dom, nid, name, raw_ns.is_some(), ns);
+            if write.nd.is_none() && write.ce.is_none() && !write.mo {
                 "true".into()
             } else {
                 serde_json::to_string(&serde_json::json!({
-                    "nd": nd_out,
-                    "ce": ce,
-                    "mo": mo_attr,
+                    "nd": write.nd,
+                    "ce": write.ce.map(|c| serde_json::json!([c.nid, c.local, c.old, c.new, c.ns])),
+                    "mo": write.mo,
                 }))
                 .unwrap_or_else(|_| "true".into())
             }
@@ -965,53 +882,130 @@ pub(crate) fn dom_cmd_mutate(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
-            // characterData record: the old value is the pre-write contents.
-            // Only character-data node kinds mutate here — element text
-            // replacement goes through child swaps, a different record type.
-            let watching = super::dom_cmds_scan::mo_watching(gs);
-            let old_text = if watching {
-                dom.get_node(nid).and_then(|n| match &n.data {
-                    NodeData::Text { contents } => Some(contents.clone()),
-                    NodeData::Comment { contents } => Some(contents.clone()),
-                    NodeData::ProcessingInstruction { data, .. } => Some(data.clone()),
-                    _ => None,
-                })
-            } else {
-                None
-            };
-            dom.with_node_mut(nid, |n| match &mut n.data {
-                NodeData::Text { contents } => {
-                    *contents = arg2.clone();
-                }
-                NodeData::Comment { contents } => {
-                    *contents = arg2.clone();
-                }
-                NodeData::ProcessingInstruction { data, .. } => {
-                    *data = arg2.clone();
-                }
-                _ => {}
-            });
-            // Text data feeds :empty on the parent.
-            dom.note_text_change(nid);
-            let mo = watching
-                && old_text.is_some()
-                && super::mo::mo_emit(
-                    gs,
-                    dom,
-                    "characterData",
-                    nid,
-                    &[],
-                    &[],
-                    None,
-                    old_text,
-                    None,
-                    None,
-                );
+            let mo = set_text_content_impl(gs, dom, nid, &arg2);
             serde_json::to_string(&serde_json::json!({ "mo": mo }))
                 .unwrap_or_else(|_| "true".into())
         }
         _ => return Err((arg1, arg2)),
     })
+}
+
+/// Attribute removal pipeline shared by the legacy string command and the
+/// typed op (Phase 5 刀13): presence capture doubles as the MO emission
+/// gate (Chrome fires nothing when removing an absent attribute), the CE
+/// reaction hit test reads the same capture, and id/name removal re-keys
+/// the named registries. `has_ns` distinguishes removeAttribute (qualified
+/// name, ns-agnostic) from removeAttributeNS ((namespace, localName) pair)
+/// exactly as the legacy wire's second-field presence did.
+pub(crate) fn remove_attribute_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    name: &str,
+    has_ns: bool,
+    ns: Option<&str>,
+) -> SetAttrWrite {
+    let old = dom.get_node(nid).and_then(|n| {
+        if has_ns {
+            n.get_attribute_ns(ns.unwrap_or(""), name)
+                .map(|s| s.to_string())
+        } else {
+            n.get_attribute(name).map(|s| s.to_string())
+        }
+    });
+    dom.with_node_mut(nid, |n| {
+        if let NodeData::Element { attrs, .. } = &mut n.data {
+            if has_ns {
+                let want_ns = ns.unwrap_or("");
+                attrs.retain(|a| !(a.name.local.as_str() == name && a.name.ns.as_str() == want_ns));
+            } else {
+                attrs.retain(|a| !a.qualified_name_eq(name));
+            }
+        }
+    });
+    // `Some("")` stands in for a present attribute whose value the
+    // qualified-name read missed (namespaced): presence changed.
+    dom.note_attr_change(nid, name, Some(old.as_deref().unwrap_or("")), None);
+    let ce = old
+        .is_some()
+        .then(|| ce_attr_reaction_impl(gs, dom, nid, name, old.as_deref(), None, ns))
+        .flatten();
+    // Chrome fires nothing when removing an absent attribute — the presence
+    // capture doubles as the emission gate.
+    let mo = old.is_some()
+        && super::mo::mo_emit(
+            gs,
+            dom,
+            "attributes",
+            nid,
+            &[],
+            &[],
+            Some(name),
+            old.clone(),
+            None,
+            None,
+        );
+    let mut nd_out = None;
+    if name == "id" || name == "name" {
+        let mut reg = gs.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        let nd = reg.refresh_attr(dom, nid);
+        if !nd.is_empty() {
+            nd_out = Some(nd.touched);
+        }
+    }
+    SetAttrWrite {
+        nd: nd_out,
+        ce,
+        sh: false,
+        mo,
+    }
+}
+
+/// characterData write pipeline shared by the legacy string command and the
+/// typed op: capture the pre-write contents only when an observer watches
+/// (the capture is the record's oldValue), mutate, note the :empty-relevant
+/// text change, emit. Returns the MO arm flag — the whole payload.
+pub(crate) fn set_text_content_impl(gs: &JsState, dom: &DomTree, nid: NodeId, text: &str) -> bool {
+    let watching = super::dom_cmds_scan::mo_watching(gs);
+    let old_text = if watching {
+        dom.get_node(nid).and_then(|n| match &n.data {
+            NodeData::Text { contents } => Some(contents.clone()),
+            NodeData::Comment { contents } => Some(contents.clone()),
+            NodeData::ProcessingInstruction { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    dom.with_node_mut(nid, |n| match &mut n.data {
+        NodeData::Text { contents } => {
+            *contents = text.to_string();
+        }
+        NodeData::Comment { contents } => {
+            *contents = text.to_string();
+        }
+        NodeData::ProcessingInstruction { data, .. } => {
+            *data = text.to_string();
+        }
+        _ => {}
+    });
+    // Text data feeds :empty on the parent.
+    dom.note_text_change(nid);
+    watching
+        && old_text.is_some()
+        && super::mo::mo_emit(
+            gs,
+            dom,
+            "characterData",
+            nid,
+            &[],
+            &[],
+            None,
+            old_text,
+            None,
+            None,
+        )
 }
 
 /// `op_dom` family: node creation, cloning and structural predicates.

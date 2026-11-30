@@ -534,6 +534,111 @@ pub(super) fn op_set_attribute(
     )))
 }
 
+/// removeAttribute in one typed crossing (Phase 5 刀13): symmetric to the
+/// set_attribute migration — same payload shape, same null-when-empty
+/// return, plus the remove-side layout triage (no style identity/paint
+/// diff exists for removal: the legacy command skips that arm entirely).
+/// `has_ns` reproduces the legacy wire's second-field presence exactly.
+#[diting_op]
+#[object]
+pub(super) fn op_remove_attribute(
+    state: &OpState,
+    nid: i32,
+    #[string] name: String,
+    has_ns: bool,
+    #[string] ns: String,
+) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    {
+        // Remove-side triage: no identity/paint diff (that arm is
+        // set-only), inert writes skip, class/id drop paint only.
+        let gs = state.borrow::<SharedState>().clone();
+        let inert = {
+            let gsr = gs.borrow();
+            let names = gsr.attr_selector_names.borrow();
+            attr_write_is_layout_inert(&name, names.as_ref())
+        };
+        if !inert {
+            if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id") {
+                gs.borrow().drop_paint_only();
+            } else {
+                gs.borrow().drop_layout();
+            }
+        }
+    }
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => {
+            return Ok(SetAttrOutcome(super::dom_cmds::SetAttrWrite::default()));
+        }
+    };
+    let ns_opt = if ns.is_empty() {
+        None
+    } else {
+        Some(ns.as_str())
+    };
+    Ok(SetAttrOutcome(super::dom_cmds::remove_attribute_impl(
+        &gs, dom, nid, &name, has_ns, ns_opt,
+    )))
+}
+
+/// characterData write in one typed crossing (Phase 5 刀13): React-style
+/// text patching pays this per text update (the vdom census's hottest
+/// remaining string op). The whole legacy payload was one bool — the MO
+/// arm flag — so the typed return is the bare bool, no object at all.
+#[diting_op]
+pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: String) -> bool {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    {
+        let gs = state.borrow::<SharedState>().clone();
+        gs.borrow().drop_layout();
+    }
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return false,
+    };
+    super::dom_cmds::set_text_content_impl(&gs, dom, nid, &text)
+}
+
+/// Per-node namespace read in one typed crossing: platform_bundle's isHtml
+/// canon pays this per attribute operation through the namespaceURI getter.
+/// Empty string crosses as-is — the null-namespace mapping stays in the JS
+/// getter, exactly as the legacy command's wire.
+#[diting_op]
+#[object]
+pub(super) fn op_namespace_uri(
+    state: &OpState,
+    nid: i32,
+) -> Result<NullableStr, deno_error::JsErrorBox> {
+    Ok(tree_node(
+        state,
+        nid,
+        || NullableStr(None),
+        // Null for non-elements exactly as the legacy command (as_element
+        // gate) — the empty string is the element's own null namespace, a
+        // different verdict the JS getter maps to null itself.
+        |_, n| NullableStr(n.as_element().map(|name| name.ns.as_str().to_string())),
+    ))
+}
+
+/// Document URL in one typed crossing: contentType derivation reads it per
+/// isHtml verdict in the platform attr layer.
+#[diting_op]
+#[object]
+pub(super) fn op_document_url_typed(
+    state: &OpState,
+) -> Result<NullableStr, deno_error::JsErrorBox> {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    Ok(NullableStr(Some(gs.document.url().to_string())))
+}
+
 /// getElementById in one typed crossing: the tree already resolves through
 /// the id index in O(1); the string op only serialized the round trip.
 #[diting_op]

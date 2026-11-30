@@ -77,8 +77,8 @@ class Node {
   set nodeValue(v) {
     const t = this.nodeType;
     if (t === 3 || t === 8) {
-      const st = _domParse("set_text_content", this._nid, String(v ?? ""));
-      if (st && st.mo) globalThis.__moArm();
+      _ditingMutationEpoch++;
+      if (_OPS.op_set_text_content(this._nid, String(v ?? ""))) globalThis.__moArm();
     }
   }
   get parentNode() {
@@ -373,8 +373,8 @@ class CharacterData extends Node {
     // The op captures the pre-write contents and queues the characterData
     // record in the same crossing — the unguarded text_content read this
     // setter used to pay per write is gone.
-    const st = _domParse("set_text_content", this._nid, String(v ?? ""));
-    if (st && st.mo) globalThis.__moArm();
+    _ditingMutationEpoch++;
+    if (_OPS.op_set_text_content(this._nid, String(v ?? ""))) globalThis.__moArm();
   }
   get length() { return this.data.length; }
   substringData(offset, count) {
@@ -745,7 +745,7 @@ class Element extends Node {
     // as an own prop, where "" maps to the null namespace per spec — keep
     // honoring it so those paths stay exact, then fall back to the tree.
     if (this._ns !== undefined) return this._ns === "" ? null : this._ns;
-    const ns = _domParse("namespace_uri", this._nid);
+    const ns = _OPS.op_namespace_uri(this._nid);
     if (typeof ns === "string") return ns === "" ? null : ns;
     return "http://www.w3.org/1999/xhtml";
   }
@@ -1076,7 +1076,8 @@ class Element extends Node {
     // an absent attribute): the op's presence capture gates emission.
     const popoverPrev = (n === "popover") ? this.popover : undefined;
     if (n === "open") globalThis.__detailsAttr?.(this);
-    const __ar = _domAttrWrite("remove_attribute", this._nid, n);
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_remove_attribute(this._nid, n, false, "");
     if (__ar && typeof __ar === 'object') {
       if (Array.isArray(__ar.nd)) _namedDelta(__ar.nd);
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
@@ -1087,7 +1088,8 @@ class Element extends Node {
   }
   removeAttributeNS(ns, n) {
     n = String(n);
-    const __ar = _domAttrWrite("remove_attribute", this._nid, n + "\0" + String(ns ?? ""));
+    _ditingMutationEpoch++;
+    const __ar = _OPS.op_remove_attribute(this._nid, n, true, String(ns ?? ""));
     if (__ar && typeof __ar === 'object') {
       if (Array.isArray(__ar.ce)) globalThis.__diting_ceAttrInvoke?.(this, __ar.ce[1], __ar.ce[2], __ar.ce[3], __ar.ce[4]);
       if (__ar.mo) globalThis.__moArm();
@@ -3236,7 +3238,7 @@ class Document extends Node {
     if (!el) { el = this.createElement("title"); head.appendChild(el); }
     el.textContent = v;
   }
-  get URL() { return _domParse("document_url") ?? ""; }
+  get URL() { return _OPS.op_document_url_typed() ?? ""; }
   get documentURI() { return this.URL; }
   // #188-3: document.dir reflects the html element's dir (HTML §3.2.6 —
   // "the dir attribute on the html element" is the document-level one).
