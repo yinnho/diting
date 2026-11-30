@@ -171,22 +171,21 @@ function _namedUninstall(name) {
 // data props when the registry reports the name touched — the descriptor
 // shape matches Chrome exactly.
 const _docInstalled = new Set();  // names this file owns on the document
-function _docStamp(name) {
+function _docStampResolved(name, m, via) {
   const doc = globalThis.document;
   if (!doc || doc.nodeType !== 9) return;
-  const r = _namedQuery(name, true);
   const ours = _docInstalled.has(name);
-  if (!r) {
+  if (!m.length) {
     if (ours) { _docInstalled.delete(name); try { delete doc[name]; } catch (e) {} }
     return;
   }
   let value;
-  if (r.m.length === 1) {
-    value = _wrapEl(+r.m[0]);
+  if (m.length === 1) {
+    value = _wrapEl(+m[0]);
     if (!value) return;
     // An iframe matched via its NAME unboxes to the contentWindow on the
     // document face too (issue #16 probe: document.ifrName === contentWindow).
-    value = _namedUnbox(value, r.via && r.via[0]);
+    value = _namedUnbox(value, via && via[0]);
   } else {
     value = _namedLiveCollection(name, true);
   }
@@ -203,15 +202,38 @@ function _docStamp(name) {
 // One sync pass per name: window getter installed when resolution is
 // non-empty, uninstalled when the last bearer left; the document prop
 // re-stamps either way (count shifts flip collection <-> element).
+// Batch resolution (Phase 5 刀12): one typed crossing resolves every
+// touched name against BOTH registries — the per-name window+document
+// string lookups this replaces cost 2 crossings per name, so a 300-id
+// innerHTML burst paid 600 round trips. The Rust registry already owns
+// the answers; the payload crosses as parallel arrays [mW, viaW, mD, viaD]
+// per name, input order.
+function _namedSyncBatch(names) {
+  const clean = [];
+  const seen = new Set();
+  for (const n of names) {
+    // Array-index names never resolve (spec).
+    if (!n || /^\d+$/.test(n) || seen.has(n)) continue;
+    seen.add(n);
+    clean.push(n);
+  }
+  if (!clean.length) return;
+  const res = _OPS.op_named_resolve_batch(JSON.stringify(clean));
+  if (!Array.isArray(res)) return;
+  for (let i = 0; i < clean.length; i++) {
+    const r = res[i];
+    if (!r) continue;
+    if ((r[0] || []).length) _namedInstall(clean[i]);
+    else _namedUninstall(clean[i]);
+    _docStampResolved(clean[i], r[2] || [], r[3] || []);
+  }
+}
 function _namedSyncName(name) {
-  if (!name || /^\d+$/.test(name)) return; // array-index names never resolve (spec)
-  if (_namedQuery(name, false)) _namedInstall(name);
-  else _namedUninstall(name);
-  _docStamp(name);
+  _namedSyncBatch([name]);
 }
 function _namedDelta(nd) {
   if (!Array.isArray(nd) || !nd.length) return;
-  for (const n of nd) _namedSyncName(n);
+  _namedSyncBatch(nd);
 }
 // #48: Chrome resolves bare identifiers and window[id] to id/name elements
 // BEFORE any script runs — there is no "first touch" moment. Every Rust
@@ -231,7 +253,7 @@ function _namedBoot() {
     if (r && Array.isArray(r.w)) {
       const all = new Set(r.w);
       if (Array.isArray(r.d)) for (const n of r.d) all.add(n);
-      for (const n of all) _namedSyncName(n);
+      _namedSyncBatch(Array.from(all));
     }
   } catch (e) {}
 }
