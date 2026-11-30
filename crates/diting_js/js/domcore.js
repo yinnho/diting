@@ -3750,6 +3750,9 @@ class DocumentType extends Node {
 }
 
 const _cache = new Map();
+// Published once for wrap_lifetime.js (the GC machinery reads it at call
+// time); the hot paths here keep closure access.
+try { Object.defineProperty(globalThis, '_cacheRef', { value: _cache, writable: false, enumerable: false, configurable: true }); } catch (e) {}
 // (#27) per-tag interface routing: a div wraps as HTMLDivElement (its OWN
 // prototype, not Element's), an unknown tag as HTMLElement — so
 // constructor.name and instanceof read like Chrome, and a patch on
@@ -3804,7 +3807,7 @@ class HTMLDocument extends Document {
 globalThis.HTMLDocument = HTMLDocument;
 function _wrap(nid) {
   if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
-  if (_cache.has(nid)) return _cache.get(nid);
+  { const hit = _cacheLive(nid); if (hit) return hit; }
   const t = _OPS.op_node_type(nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid); if (globalThis.__diting_domNative && C === globalThis.__diting_domNative.HTMLFormElement) n = new Proxy(n, _formNamedProxy); }
@@ -3812,19 +3815,17 @@ function _wrap(nid) {
   else if (t === 8) n = new Comment(nid);
   else if (t === 9) n = new HTMLDocument(nid);
   else n = t === 7 ? new ProcessingInstruction(nid, _OPS.op_node_name(nid) || "") : new Node(nid);
-  _cache.set(nid, n);
-  return n;
+  return _wrapBirth(nid, n);
 }
 function _wrapEl(nid) {
   if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
-  if (_cache.has(nid)) return _cache.get(nid);
+  { const hit = _cacheLive(nid); if (hit) return hit; }
   const C = _elementClassFor(nid);
   const el = new C(nid);
   // The cache holds the form's Proxy (not the raw wrapper) so identity is
   // stable across every lookup path.
   const n = (globalThis.__diting_domNative && C === globalThis.__diting_domNative.HTMLFormElement) ? new Proxy(el, _formNamedProxy) : el;
-  _cache.set(nid, n);
-  return n;
+  return _wrapBirth(nid, n);
 }
 
 globalThis._wrap = _wrap;

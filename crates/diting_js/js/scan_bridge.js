@@ -15,13 +15,19 @@ function _scanMutation(scan) {
   return scan;
 }
 function _scanAppend(parentNid, childNid, batch) {
-  return _scanMutation(_OPS.op_scan_append(parentNid, childNid, !!batch));
+  const scan = _scanMutation(_OPS.op_scan_append(parentNid, childNid, !!batch));
+  if (globalThis._wrapPromote) globalThis._wrapPromote(scan);
+  return scan;
 }
 function _scanInsertBefore(newNid, refNid, batch) {
-  return _scanMutation(_OPS.op_scan_insert_before(newNid, refNid, !!batch));
+  const scan = _scanMutation(_OPS.op_scan_insert_before(newNid, refNid, !!batch));
+  if (globalThis._wrapPromote) globalThis._wrapPromote(scan);
+  return scan;
 }
 function _scanRemove(childNid, batch) {
-  return _scanMutation(_OPS.op_scan_remove(childNid, !!batch));
+  const scan = _scanMutation(_OPS.op_scan_remove(childNid, !!batch));
+  if (globalThis._wrapDemote) globalThis._wrapDemote(scan);
+  return scan;
 }
 function _scanSubtree(nid) {
   return _OPS.op_scan_subtree(nid);
