@@ -9,6 +9,7 @@
 //! until the new document commits), and every other command parks FIFO in
 //! `nav_deferred`, replayed after the load lands.
 
+mod cdp_cookies;
 mod emulate;
 mod eval_remote;
 mod failure;
@@ -413,6 +414,7 @@ pub(super) fn session_thread(
                         SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
                         SessionCommand::PageMetrics { reply } => actor.on_page_metrics(reply).await,
+                        SessionCommand::CdpCookies { op, reply } => actor.on_cdp_cookies(op, reply),
                         SessionCommand::Url { reply } => actor.on_url(reply).await,
                         SessionCommand::Storage { reply } => actor.on_storage(reply).await,
                         SessionCommand::Console { filter, reply } => actor.on_console(filter, reply).await,

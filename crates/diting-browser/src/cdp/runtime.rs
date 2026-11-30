@@ -639,20 +639,45 @@ fn insert_text_js(literal: &str) -> String {
 /// keep their nodes. The numbers come from the hub (`fresh`), which counts
 /// a page's nodes through its documents: a number of a document gone names
 /// nothing in the next one (Chrome counts each document from 1).
-const NODE_JS: &str = r"(function(fresh) {
+/// Frontend `nodeId`s live in a separate table populated by `DOM.getDocument`,
+/// `DOM.getFlattenedDocument`, `DOM.querySelector*`, `DOM.requestChildNodes`,
+/// and `DOM.performSearch`.
+pub(super) const NODE_JS: &str = r"(function(fresh) {
     var dom = globalThis.__diting_cdp_dom;
-    if (dom && dom.reg.doc === document) return dom;
+    if (dom && dom.reg.doc === document) {
+        if (fresh && fresh > dom.reg.backendNext) dom.reg.backendNext = fresh;
+        return dom;
+    }
     var doc = document;
     var reg = {
         doc: doc,
         ids: new WeakMap(),
         nodes: Object.create(null),
+        backendNext: (fresh && fresh > 0) ? fresh : 1,
+        frontIds: new WeakMap(),
+        frontNodes: Object.create(null),
+        frontNext: 1,
+        searches: Object.create(null),
+        searchNext: 1,
     };
     dom = globalThis.__diting_cdp_dom = {
         reg: reg,
         byId: function(id) { return reg.nodes[id] || null; },
+        byFrontId: function(id) { return reg.frontNodes[id] || null; },
+        frontId: function(node) {
+            var id = reg.frontIds.get(node);
+            if (!id) {
+                id = reg.frontNext++;
+                reg.frontIds.set(node, id);
+                reg.frontNodes[id] = node;
+            }
+            return id;
+        },
         attached: function(node) {
-            return node === doc || !!(doc.documentElement && doc.documentElement.contains(node));
+            if (node === doc) return true;
+            if (doc.documentElement && doc.documentElement.contains(node)) return true;
+            if (typeof node.isConnected === 'boolean') return node.isConnected;
+            return false;
         },
         laidOut: function(node) {
             if (!dom.attached(node)) return false;
@@ -671,14 +696,11 @@ const NODE_JS: &str = r"(function(fresh) {
             }
             return name;
         },
-        // `fresh` is the number the hub reserved for this call: a node
-        // without one takes it. (Read off the closure it would be the
-        // number of whichever call built the registry — one number for
-        // every node.)
-        describe: function(node, frameId, fresh) {
+        describeTree: function(node, frameId, depth, pierce, assignFront, fresh) {
             var type = node.nodeType;
+            var nid = assignFront ? dom.frontId(node) : (reg.frontIds.get(node) || 0);
             var out = {
-                nodeId: 0,
+                nodeId: nid,
                 backendNodeId: dom.id(node, fresh),
                 nodeType: type,
                 nodeName: node.nodeName,
@@ -693,18 +715,50 @@ const NODE_JS: &str = r"(function(fresh) {
                 }
                 out.attributes = attributes;
                 if (frameId && node === doc.documentElement) out.frameId = frameId;
+                if (pierce && node.shadowRoot) {
+                    var sr = dom.describeTree(node.shadowRoot, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront);
+                    sr.shadowRootType = node.shadowRoot.mode || 'open';
+                    out.shadowRoots = [sr];
+                }
+                if (node.tagName === 'TEMPLATE' && node.content) {
+                    out.templateContent = dom.describeTree(node.content, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront);
+                }
+                if (pierce && node.tagName === 'IFRAME') {
+                    try {
+                        if (node.contentDocument) {
+                            out.contentDocument = dom.describeTree(node.contentDocument, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront);
+                        }
+                    } catch (e) {}
+                }
             } else if (type === 9) {
                 out.documentURL = node.URL || '';
                 out.baseURL = node.baseURI || '';
                 out.xmlVersion = '';
                 out.compatibilityMode = node.compatMode === 'BackCompat' ? 'QuirksMode' : 'NoQuirksMode';
+            } else if (type === 10) {
+                out.publicId = node.publicId || '';
+                out.systemId = node.systemId || '';
+            }
+            if (depth !== null && depth !== undefined && (depth === -1 || depth > 0) && node.childNodes) {
+                var nextDepth = depth === -1 ? -1 : depth - 1;
+                var children = [];
+                for (var c = 0; c < node.childNodes.length; c++) {
+                    children.push(dom.describeTree(node.childNodes[c], frameId, nextDepth, pierce, assignFront));
+                }
+                out.children = children;
             }
             return out;
+        },
+        // `fresh` is the number the hub reserved for this call: a node
+        // without one takes it.
+        describe: function(node, frameId, fresh, depth, pierce) {
+            return dom.describeTree(node, frameId, depth, !!pierce, false, fresh);
         },
         id: function(node, fresh) {
             var id = reg.ids.get(node);
             if (!id) {
-                id = fresh;
+                id = (fresh && fresh > 0 && !reg.nodes[fresh]) ? fresh : reg.backendNext++;
+                if (id >= reg.backendNext) reg.backendNext = id + 1;
                 reg.ids.set(node, id);
                 reg.nodes[id] = node;
             }
@@ -746,19 +800,18 @@ const NODE_JS: &str = r"(function(fresh) {
 })";
 
 /// The key a `DOM.*` script reports its verdict under.
-const VERDICT: &str = "__diting";
-const EITHER: &str = "Either nodeId, backendNodeId or objectId must be specified";
+pub(super) const VERDICT: &str = "__diting";
+pub(super) const EITHER: &str = "Either nodeId, backendNodeId or objectId must be specified";
 const NO_NODE: &str = "No node with given id found";
 const NO_BOX: &str = "Could not compute box model.";
 
 /// Why a `DOM.*` script did not run. All but the last are Chrome's own
 /// answers — see [`words`].
-enum Refusal {
+pub(super) enum Refusal {
     /// `objectId` names nothing the page holds: Chrome's word for the way
     /// `backendNodeId` is no number this page gave.
     NoNumber,
-    /// A `nodeId`: the frontend's own numbering, which nothing here hands
-    /// out.
+    /// A `nodeId` not found in the frontend node table.
     NoFrontendNode,
     /// A field is of the wrong kind: `objectId` no string, `backendNodeId`
     /// no whole number, `nodeId` no whole number.
@@ -777,7 +830,7 @@ enum Refusal {
 
 /// The failure a refusal is, in Chrome's words: a `backendNodeId` that is
 /// no whole number is `-32602` there, every other refusal `-32000`.
-fn words(refusal: Refusal) -> Failure {
+pub(super) fn words(refusal: Refusal) -> Failure {
     match refusal {
         Refusal::NoNumber => "No node found for given backend id".into(),
         Refusal::NoFrontendNode => "Could not find node with given id".into(),
@@ -791,7 +844,7 @@ fn words(refusal: Refusal) -> Failure {
 }
 
 /// What a by-value script returned.
-fn value_of(outcome: &EvalOutcome) -> Result<Value, Refusal> {
+pub(super) fn value_of(outcome: &EvalOutcome) -> Result<Value, Refusal> {
     if let Some(exception) = &outcome.exception {
         return Err(Refusal::Fault(format!(
             "the DOM script threw: {}",
@@ -823,17 +876,17 @@ const UNNAMED: &str = "Either nodeId or backendNodeId must be specified.";
 /// was, with the param reads and wire wrapping kept here and the engine
 /// work on the session thread. `calls`/`write_nav` are the page-side
 /// drain the face projects as events.
-struct DomOut {
-    outcome: EvalOutcome,
-    calls: Vec<(String, String, String)>,
-    write_nav: bool,
+pub(super) struct DomOut {
+    pub(super) outcome: EvalOutcome,
+    pub(super) calls: Vec<(String, String, String)>,
+    pub(super) write_nav: bool,
 }
 
 /// The selector a `DOM.*` command names, read the way Chrome reads it —
 /// every field first, `objectId` typed only where the command can take
-/// one, `nodeId` never found, a number what names the node when a handle
-/// came with it too.
-async fn dom_call(
+/// one, `nodeId` resolved from the frontend table first, then `backendNodeId`,
+/// then `objectId`.
+pub(super) async fn dom_call(
     engine: &str,
     params: &Value,
     guards: u64,
@@ -849,28 +902,34 @@ async fn dom_call(
     } else {
         None
     };
-    let number = optional_integer(params, "backendNodeId").map_err(|_| Refusal::Invalid)?;
-    if optional_integer(params, "nodeId")
-        .map_err(|_| Refusal::Invalid)?
-        .is_some()
-    {
-        return Err(Refusal::NoFrontendNode);
+    let backend_id = optional_integer(params, "backendNodeId").map_err(|_| Refusal::Invalid)?;
+    let front_id = optional_integer(params, "nodeId").map_err(|_| Refusal::Invalid)?;
+    if !by_handle && front_id.is_some() && backend_id.is_some() {
+        return Err(Refusal::Unnamed(unnamed));
     }
-    let number = match number {
-        Some(0) => return Err(Refusal::NoNumber),
-        Some(number) => {
-            handle = None;
-            Some(number)
+    let (lookup_kind, lookup_id) = if let Some(fid) = front_id {
+        if fid <= 0 {
+            return Err(Refusal::NoFrontendNode);
         }
-        None if handle.is_some() => None,
-        None => return Err(Refusal::Unnamed(unnamed)),
+        handle = None;
+        ("front", Some(fid))
+    } else if let Some(bid) = backend_id {
+        if bid <= 0 {
+            return Err(Refusal::NoNumber);
+        }
+        handle = None;
+        ("backend", Some(bid))
+    } else if handle.is_some() {
+        ("this", None)
+    } else {
+        return Err(Refusal::Unnamed(unnamed));
     };
     let fresh = params.get("__ditingNodeId").cloned().unwrap_or(Value::Null);
     let declaration = format!(
-        "function(__id, __guards, __fresh) {{\
+        "function(__kind, __id, __guards, __fresh) {{\
             var dom = ({NODE_JS})(__fresh);\
-            var node = __id == null ? this : dom.byId(__id);\
-            if (!node) return {{ {VERDICT}: 'noNumber' }};\
+            var node = __kind === 'front' ? dom.byFrontId(__id) : (__kind === 'backend' ? dom.byId(__id) : this);\
+            if (!node) return {{ {VERDICT}: __kind === 'front' ? 'noFront' : 'noNumber' }};\
             if (!(node instanceof Node)) return {{ {VERDICT}: 'notANode' }};\
             if (__guards > 0 && !dom.attached(node)) return {{ {VERDICT}: 'detached' }};\
             if (__guards > 1 && !dom.laidOut(node)) return {{ {VERDICT}: 'noLayout' }};\
@@ -878,7 +937,8 @@ async fn dom_call(
         }}"
     );
     let arguments = vec![
-        json!({ "value": number }),
+        json!({ "value": lookup_kind }),
+        json!({ "value": lookup_id }),
         json!({ "value": guards }),
         json!({ "value": fresh }),
     ];
@@ -893,7 +953,7 @@ async fn dom_call(
             return_by_value: false,
             timeout_ms: None,
             receiver,
-            arg_ids: vec![None, None, None],
+            arg_ids: vec![None, None, None, None],
         },
         reply,
     })
@@ -912,6 +972,7 @@ async fn dom_call(
         };
     }
     match value_of(&outcome)?.get(VERDICT).and_then(Value::as_str) {
+        Some("noFront") => Err(Refusal::NoFrontendNode),
         Some("noNumber") => Err(Refusal::NoNumber),
         Some("notANode") => Err(Refusal::NotANode),
         Some("detached") => Err(Refusal::Detached),
@@ -922,6 +983,34 @@ async fn dom_call(
             write_nav,
         }),
     }
+}
+
+/// Shape merged page-side console/write_nav drains for `side_frames`.
+pub(super) fn side_value(
+    calls: Vec<(String, String, String)>,
+    write_nav: bool,
+    params: &Value,
+) -> Option<Value> {
+    let console: Vec<Value> = calls
+        .into_iter()
+        .filter_map(|(level, text, url)| {
+            let kind = console_type(&level)?;
+            Some(json!({ "type": kind, "text": text, "url": url }))
+        })
+        .collect();
+    if console.is_empty() && !write_nav {
+        return None;
+    }
+    let context_id = params
+        .get("contextId")
+        .or_else(|| params.get("executionContextId"))
+        .and_then(|v| v.as_i64())
+        .filter(|id| *id > 0);
+    Some(json!({
+        "console": console,
+        "writeNav": write_nav,
+        "contextId": context_id,
+    }))
 }
 
 /// The five `DOM.*` node commands as IR — params checked and bodies built
@@ -945,13 +1034,22 @@ pub(super) async fn dom_run(
             let frame =
                 serde_json::to_string(params.get("__ditingFrameId").unwrap_or(&Value::Null))
                     .unwrap_or_else(|_| "null".to_string());
+            let depth = params
+                .get("depth")
+                .and_then(Value::as_i64)
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let pierce = params
+                .get("pierce")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let out = dom_call(
                 engine,
                 params,
                 0,
                 true,
                 false,
-                &format!("return dom.describe(node, {frame}, __fresh);"),
+                &format!("return dom.describe(node, {frame}, __fresh, {depth}, {pierce});"),
                 EITHER,
             )
             .await

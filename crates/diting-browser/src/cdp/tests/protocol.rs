@@ -1623,28 +1623,23 @@ async fn a_call_chrome_takes_is_taken() {
 /// command named. Not an empty ok, and not an error about the session. One
 /// leaves this list only on purpose, when it is answered.
 const NOT_ANSWERED: &[(&str, Level)] = &[
-    ("DOM.getDocument", Level::Page),
-    ("DOM.requestNode", Level::Page),
     ("DOM.setFileInputFiles", Level::Page),
     ("DOM.highlightRect", Level::Page),
     ("DOMDebugger.getEventListeners", Level::Page),
+    ("Debugger.enable", Level::Page),
+    ("Profiler.enable", Level::Page),
+    ("Tracing.start", Level::Page),
     ("Page.setInterceptFileChooserDialog", Level::Page),
     ("Page.setFontFamilies", Level::Page),
     ("Page.addScriptToEvaluateOnLoad", Level::Page),
-    ("Runtime.getProperties", Level::Page),
-    ("Runtime.releaseObjectGroup", Level::Page),
-    ("Runtime.runScript", Level::Page),
-    ("Runtime.compileScript", Level::Page),
     ("Runtime.awaitPromise", Level::Page),
-    ("Runtime.discardConsoleEntries", Level::Page),
     ("Runtime.setAsyncCallStackDepth", Level::Page),
     ("Runtime.terminateExecution", Level::Page),
     ("Runtime.getIsolateId", Level::Page),
-    ("Storage.getCookies", Level::Page),
     ("Emulation.setScriptExecutionDisabled", Level::Page),
     ("Emulation.setDefaultBackgroundColorOverride", Level::Page),
     ("Inspector.enable", Level::Page),
-    ("Browser.getWindowBounds", Level::Browser),
+    ("Browser.getBrowserCommandLine", Level::Browser),
 ];
 
 #[tokio::test]

@@ -1,0 +1,887 @@
+//! `DOM.*` tree/query/mutation commands, `CSS.getComputedStyleForNode`,
+//! `CSS.getInlineStylesForNode`, and `DOMSnapshot.captureSnapshot`.
+//!
+//! Runs against the live page DOM via `SessionCommand::EvalRemote` / `CallOn`,
+//! sharing `globalThis.__diting_cdp_dom` with `cdp/runtime.rs` so `nodeId` and
+//! `backendNodeId` stay coherent across every `DOM.*` and `Accessibility.*`
+//! command.
+
+use serde_json::{json, Value};
+
+use super::page_side::CDP_EVENT_PREFIX;
+use super::params::{
+    integer, kinds, number, optional_boolean, optional_integer, optional_string, string, texts,
+    Kind,
+};
+use super::runtime::{
+    dom_call, engine_failure, side_value, value_of, words, Refusal, EITHER, NODE_JS, VERDICT,
+};
+use super::{event, local_of, ok, page_of_mut, session_msg, side_frames, Failure, Out, SharedHub};
+use crate::session::{send_command, SessionCommand};
+
+/// Every method routed to [`handle`] from `cdp/mod.rs`.
+pub(super) fn handles(method: &str) -> bool {
+    matches!(
+        method,
+        "DOM.getDocument"
+            | "DOM.getFlattenedDocument"
+            | "DOM.requestChildNodes"
+            | "DOM.requestNode"
+            | "DOM.querySelector"
+            | "DOM.querySelectorAll"
+            | "DOM.getOuterHTML"
+            | "DOM.setOuterHTML"
+            | "DOM.getAttributes"
+            | "DOM.setAttributeValue"
+            | "DOM.setAttributesAsText"
+            | "DOM.removeAttribute"
+            | "DOM.removeNode"
+            | "DOM.setNodeValue"
+            | "DOM.setNodeName"
+            | "DOM.focus"
+            | "DOM.getNodeForLocation"
+            | "DOM.getFrameOwner"
+            | "DOM.performSearch"
+            | "DOM.getSearchResults"
+            | "DOM.discardSearchResults"
+            | "DOM.hideHighlight"
+            | "DOM.highlightNode"
+            | "CSS.getComputedStyleForNode"
+            | "CSS.getInlineStylesForNode"
+            | "DOMSnapshot.captureSnapshot"
+    )
+}
+
+/// JS snippet installing a per-document `MutationObserver` once `DOM.getDocument`
+/// or `DOM.getFlattenedDocument` has pushed the frontend tree. Ships `DOM.*`
+/// mutation events through the engine's existing console drain (`CDP_EVENT_PREFIX`).
+fn install_dom_observer_js(frame_lit: &str) -> String {
+    let prefix_lit = serde_json::to_string(CDP_EVENT_PREFIX).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "if (!dom.reg.obs && typeof MutationObserver === 'function') {{\
+            var _emit = console.debug.bind(console);\
+            var _pfx = {prefix_lit};\
+            var _send = function(m, p) {{ _emit(_pfx + JSON.stringify({{ method: m, params: p }})); }};\
+            dom.reg.obs = new MutationObserver(function(records) {{\
+                for (var i = 0; i < records.length; i++) {{\
+                    var rec = records[i];\
+                    var t = rec.target;\
+                    var tid = dom.reg.frontIds.get(t);\
+                    if (!tid) continue;\
+                    if (rec.type === 'attributes') {{\
+                        var an = rec.attributeName;\
+                        if (t.hasAttribute && t.hasAttribute(an)) {{\
+                            _send('DOM.attributeModified', {{ nodeId: tid, name: an, value: t.getAttribute(an) || '' }});\
+                        }} else {{\
+                            _send('DOM.attributeRemoved', {{ nodeId: tid, name: an }});\
+                        }}\
+                    }} else if (rec.type === 'characterData') {{\
+                        _send('DOM.characterDataModified', {{ nodeId: tid, characterData: t.nodeValue == null ? '' : String(t.nodeValue) }});\
+                    }} else if (rec.type === 'childList') {{\
+                        _send('DOM.childNodeCountUpdated', {{ nodeId: tid, childNodeCount: t.childNodes ? t.childNodes.length : 0 }});\
+                        for (var r = 0; r < rec.removedNodes.length; r++) {{\
+                            var rid = dom.reg.frontIds.get(rec.removedNodes[r]);\
+                            if (rid) _send('DOM.childNodeRemoved', {{ parentNodeId: tid, nodeId: rid }});\
+                        }}\
+                        for (var a = 0; a < rec.addedNodes.length; a++) {{\
+                            var added = rec.addedNodes[a];\
+                            var prev = added.previousSibling;\
+                            var prevId = prev ? (dom.reg.frontIds.get(prev) || 0) : 0;\
+                            var desc = dom.describeTree(added, {frame_lit}, -1, false, true);\
+                            _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc }});\
+                        }}\
+                    }}\
+                }}\
+            }});\
+            try {{\
+                dom.reg.obs.observe(document, {{ attributes: true, childList: true, characterData: true, subtree: true }});\
+            }} catch (e) {{}}\
+        }}"
+    )
+}
+
+/// Evaluate a JS snippet returning a JSON-serializable value along with
+/// `__ditingNextBackend` so the hub keeps `page.dom_next` monotonic across
+/// navigations.
+async fn eval_dom(
+    engine: &str,
+    script: String,
+    params: &Value,
+) -> Result<(Value, Option<Value>), Failure> {
+    let (outcome, _pre, calls, write_nav) =
+        send_command(engine, |reply| SessionCommand::EvalRemote {
+            script,
+            await_promise: false,
+            return_by_value: true,
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .map_err(|err| engine_failure(session_msg(err)))?;
+    let val = value_of(&outcome).map_err(words)?;
+    let side = side_value(calls, write_nav, params);
+    Ok((val, side))
+}
+
+/// Check `{ __err: ... }` / `{ __diting: ... }` sentinels returned by our DOM
+/// scripts and advance `page.dom_next` when `__next` is present.
+async fn finish_dom_val(hub: &SharedHub, session: &str, mut val: Value) -> Result<Value, Failure> {
+    if let Some(next_id) = val
+        .as_object_mut()
+        .and_then(|o| o.remove("__next"))
+        .and_then(|v| v.as_i64())
+    {
+        let mut guard = hub.lock().await;
+        if let Ok(page) = page_of_mut(&mut guard, session) {
+            if next_id > page.dom_next {
+                page.dom_next = next_id;
+            }
+        }
+    }
+    if let Some(err) = val.get("__err").and_then(Value::as_str) {
+        return Err(Failure::from(err.to_string()));
+    }
+    if let Some(verdict) = val.get(VERDICT).and_then(Value::as_str) {
+        return match verdict {
+            "noFront" => Err(words(Refusal::NoFrontendNode)),
+            "noNumber" => Err(words(Refusal::NoNumber)),
+            "notANode" => Err(words(Refusal::NotANode)),
+            "detached" => Err(words(Refusal::Detached)),
+            _ => Err(Failure::from(verdict.to_string())),
+        };
+    }
+    Ok(val)
+}
+
+pub(super) async fn handle(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    if matches!(method, "DOM.hideHighlight" | "DOM.highlightNode") {
+        return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+    }
+    let (engine, local, frame_id, dom_next) = {
+        let mut guard = hub.lock().await;
+        let local = local_of(&guard, session);
+        let page = page_of_mut(&mut guard, session)?;
+        (
+            page.engine_session.clone(),
+            local,
+            page.target_id.clone(),
+            page.dom_next,
+        )
+    };
+    let mut out = Out::default();
+    let frame_lit = serde_json::to_string(&frame_id).unwrap_or_else(|_| "\"\"".into());
+
+    let (result, side) = match method {
+        "DOM.getDocument" => {
+            let depth = optional_integer(params, "depth")?.unwrap_or(1);
+            let pierce = optional_boolean(params, "pierce")?.unwrap_or(false);
+            let obs_js = install_dom_observer_js(&frame_lit);
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var root = dom.describeTree(document, {frame_lit}, {depth}, {pierce}, true);\
+                    {obs_js}\
+                    return {{ root: root, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.dom_on = true;
+                }
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.dom_front_pushed = true;
+                }
+            }
+            (val, side)
+        }
+        "DOM.getFlattenedDocument" => {
+            let depth = optional_integer(params, "depth")?.unwrap_or(-1);
+            let pierce = optional_boolean(params, "pierce")?.unwrap_or(false);
+            let obs_js = install_dom_observer_js(&frame_lit);
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var out = [];\
+                    function walk(node, d) {{\
+                        var desc = dom.describeTree(node, {frame_lit}, 0, false, true);\
+                        out.push(desc);\
+                        if (d === 0) return;\
+                        var nd = d === -1 ? -1 : d - 1;\
+                        if ({pierce} && node.nodeType === 1 && node.shadowRoot) walk(node.shadowRoot, nd);\
+                        if (node.childNodes) {{\
+                            for (var i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i], nd);\
+                        }}\
+                    }}\
+                    walk(document, {depth});\
+                    {obs_js}\
+                    return {{ nodes: out, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.dom_on = true;
+                }
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.dom_front_pushed = true;
+                }
+            }
+            (val, side)
+        }
+        "DOM.requestNode" => {
+            let _oid = string(params, "objectId")?;
+            let mut enriched = params.clone();
+            if let Some(obj) = enriched.as_object_mut() {
+                obj.insert("__ditingNodeId".into(), json!(dom_next));
+            }
+            const BODY: &str = "\
+                dom.id(node);\
+                return { nodeId: dom.frontId(node), __next: dom.reg.backendNext };";
+            let dom_out = dom_call(&engine, &enriched, 0, true, false, BODY, EITHER)
+                .await
+                .map_err(words)?;
+            let val = value_of(&dom_out.outcome).map_err(words)?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side_value(dom_out.calls, dom_out.write_nav, params))
+        }
+        "DOM.requestChildNodes" => {
+            let node_id = integer(params, "nodeId")?;
+            let depth = optional_integer(params, "depth")?.unwrap_or(1);
+            let pierce = optional_boolean(params, "pierce")?.unwrap_or(false);
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    var d = {depth};\
+                    var childDepth = d === -1 ? -1 : Math.max(0, d - 1);\
+                    var nodes = [];\
+                    if (node.childNodes) {{\
+                        for (var i = 0; i < node.childNodes.length; i++) {{\
+                            nodes.push(dom.describeTree(node.childNodes[i], {frame_lit}, childDepth, {pierce}, true));\
+                        }}\
+                    }}\
+                    return {{ nodes: nodes, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            let nodes = val.get("nodes").cloned().unwrap_or_else(|| json!([]));
+            out.frames.push(event(
+                Some(session),
+                "DOM.setChildNodes",
+                json!({ "parentId": node_id, "nodes": nodes }),
+            ));
+            (json!({}), side)
+        }
+        "DOM.querySelector" => {
+            let node_id = integer(params, "nodeId")?;
+            let selector = string(params, "selector")?;
+            let sel_lit =
+                serde_json::to_string(selector).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (typeof node.querySelector !== 'function') return {{ __err: 'DOM Error while querying' }};\
+                    try {{\
+                        var found = node.querySelector({sel_lit});\
+                        if (!found) return {{ nodeId: 0, __next: dom.reg.backendNext }};\
+                        dom.id(found);\
+                        return {{ nodeId: dom.frontId(found), __next: dom.reg.backendNext }};\
+                    }} catch (e) {{\
+                        return {{ __err: 'DOM Error while querying: ' + (e && e.message || e) }};\
+                    }}\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.querySelectorAll" => {
+            let node_id = integer(params, "nodeId")?;
+            let selector = string(params, "selector")?;
+            let sel_lit =
+                serde_json::to_string(selector).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (typeof node.querySelectorAll !== 'function') return {{ __err: 'DOM Error while querying' }};\
+                    try {{\
+                        var list = node.querySelectorAll({sel_lit});\
+                        var ids = [];\
+                        for (var i = 0; i < list.length; i++) {{\
+                            dom.id(list[i]);\
+                            ids.push(dom.frontId(list[i]));\
+                        }}\
+                        return {{ nodeIds: ids, __next: dom.reg.backendNext }};\
+                    }} catch (e) {{\
+                        return {{ __err: 'DOM Error while querying: ' + (e && e.message || e) }};\
+                    }}\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.getOuterHTML" => {
+            const BODY: &str = "\
+                if (node.nodeType === 9) {\
+                    var dt = node.doctype ? ('<!DOCTYPE ' + node.doctype.name + '>') : '';\
+                    return dt + (node.documentElement ? node.documentElement.outerHTML : '');\
+                }\
+                if (node.nodeType === 1) return node.outerHTML || '';\
+                if (node.nodeType === 3 || node.nodeType === 8) return node.nodeValue || '';\
+                return '';";
+            let dom_out = dom_call(&engine, params, 0, true, false, BODY, EITHER)
+                .await
+                .map_err(words)?;
+            let html = value_of(&dom_out.outcome).map_err(words)?;
+            let side = side_value(dom_out.calls, dom_out.write_nav, params);
+            (json!({ "outerHTML": html.as_str().unwrap_or("") }), side)
+        }
+        "DOM.setOuterHTML" => {
+            let node_id = integer(params, "nodeId")?;
+            let html = string(params, "outerHTML")?;
+            let html_lit = serde_json::to_string(html).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType === 1) {{\
+                        node.outerHTML = {html_lit};\
+                        return {{ __next: dom.reg.backendNext }};\
+                    }}\
+                    if (node.nodeType === 9 && node.documentElement) {{\
+                        node.documentElement.outerHTML = {html_lit};\
+                        return {{ __next: dom.reg.backendNext }};\
+                    }}\
+                    return {{ __err: 'Node is not an Element' }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (json!({}), side)
+        }
+        "DOM.getAttributes" => {
+            let node_id = integer(params, "nodeId")?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    var attrs = [];\
+                    for (var i = 0; node.attributes && i < node.attributes.length; i++) {{\
+                        attrs.push(node.attributes[i].name, node.attributes[i].value);\
+                    }}\
+                    return {{ attributes: attrs, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.setAttributeValue" => {
+            let node_id = integer(params, "nodeId")?;
+            let name = string(params, "name")?;
+            let value = string(params, "value")?;
+            let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+            let val_lit = serde_json::to_string(value).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    try {{ node.setAttribute({name_lit}, {val_lit}); }} catch (e) {{ return {{ __err: String(e) }}; }}\
+                    return {{ __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (json!({}), side)
+        }
+        "DOM.setAttributesAsText" => {
+            let node_id = integer(params, "nodeId")?;
+            let text = string(params, "text")?;
+            let old_name = optional_string(params, "name")?;
+            let text_lit = serde_json::to_string(text).map_err(|e| Failure::from(e.to_string()))?;
+            let name_lit = serde_json::to_string(&old_name).unwrap_or_else(|_| "null".into());
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    var oldName = {name_lit};\
+                    if (oldName) node.removeAttribute(oldName);\
+                    var parsed = document.createElement('div');\
+                    parsed.innerHTML = '<span ' + {text_lit} + '></span>';\
+                    var holder = parsed.firstElementChild;\
+                    if (holder && holder.attributes) {{\
+                        for (var i = 0; i < holder.attributes.length; i++) {{\
+                            node.setAttribute(holder.attributes[i].name, holder.attributes[i].value);\
+                        }}\
+                    }}\
+                    return {{ __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (json!({}), side)
+        }
+        "DOM.removeAttribute" => {
+            let node_id = integer(params, "nodeId")?;
+            let name = string(params, "name")?;
+            let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    node.removeAttribute({name_lit});\
+                    return {{ __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (json!({}), side)
+        }
+        "DOM.removeNode" => {
+            let node_id = integer(params, "nodeId")?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (!node.parentNode) return {{ __err: 'Cannot remove detached node' }};\
+                    node.parentNode.removeChild(node);\
+                    return {{ __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (json!({}), side)
+        }
+        "DOM.setNodeValue" => {
+            let node_id = integer(params, "nodeId")?;
+            let value = string(params, "value")?;
+            let val_lit = serde_json::to_string(value).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    node.nodeValue = {val_lit};\
+                    return {{ __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let _ = finish_dom_val(&hub, session, val).await?;
+            (json!({}), side)
+        }
+        "DOM.setNodeName" => {
+            let node_id = integer(params, "nodeId")?;
+            let name = string(params, "name")?;
+            let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1 || !node.parentNode) return {{ __err: 'Node is not an Element' }};\
+                    try {{\
+                        var rep = document.createElement({name_lit});\
+                        for (var i = 0; node.attributes && i < node.attributes.length; i++) {{\
+                            rep.setAttribute(node.attributes[i].name, node.attributes[i].value);\
+                        }}\
+                        while (node.firstChild) rep.appendChild(node.firstChild);\
+                        node.parentNode.replaceChild(rep, node);\
+                        dom.id(rep);\
+                        return {{ nodeId: dom.frontId(rep), __next: dom.reg.backendNext }};\
+                    }} catch (e) {{ return {{ __err: String(e) }}; }}\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.focus" => {
+            const BODY: &str = "\
+                if (typeof node.focus === 'function') node.focus();\
+                return 1;";
+            let dom_out = dom_call(&engine, params, 1, true, false, BODY, EITHER)
+                .await
+                .map_err(words)?;
+            value_of(&dom_out.outcome).map_err(words)?;
+            let side = side_value(dom_out.calls, dom_out.write_nav, params);
+            (json!({}), side)
+        }
+        "DOM.getNodeForLocation" => {
+            let x = number(params, "x")?;
+            let y = number(params, "y")?;
+            kinds(
+                params,
+                &[
+                    ("includeUserAgentShadowDOM", Kind::Bool),
+                    ("ignorePointerEventsNone", Kind::Bool),
+                ],
+            )?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var el = document.elementFromPoint({x}, {y});\
+                    if (!el) return {{ __err: 'No node found at given location' }};\
+                    var bid = dom.id(el);\
+                    var fid = dom.reg.frontIds.get(el) || dom.frontId(el);\
+                    return {{ backendNodeId: bid, frameId: {frame_lit}, nodeId: fid, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.getFrameOwner" => {
+            let target_frame = string(params, "frameId")?;
+            if target_frame == frame_id {
+                return Err(Failure::from(
+                    "Frame with the given id does not belong to the target.",
+                ));
+            }
+            let tf_lit =
+                serde_json::to_string(target_frame).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var iframes = document.querySelectorAll('iframe,frame');\
+                    for (var i = 0; i < iframes.length; i++) {{\
+                        var f = iframes[i];\
+                        if (f.id === {tf_lit} || f.name === {tf_lit}) {{\
+                            var bid = dom.id(f);\
+                            var fid = dom.frontId(f);\
+                            return {{ backendNodeId: bid, nodeId: fid, __next: dom.reg.backendNext }};\
+                        }}\
+                    }}\
+                    return {{ __err: 'Frame with the given id was not found.' }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.performSearch" => {
+            let query = string(params, "query")?;
+            kinds(params, &[("includeUserAgentShadowDOM", Kind::Bool)])?;
+            let q_lit = serde_json::to_string(query).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var q = {q_lit};\
+                    var matches = [];\
+                    var seen = new Set();\
+                    function add(n) {{ if (n && !seen.has(n)) {{ seen.add(n); matches.push(n); }} }}\
+                    if (q) {{\
+                        try {{\
+                            var css = document.querySelectorAll(q);\
+                            for (var i = 0; i < css.length; i++) add(css[i]);\
+                        }} catch (e) {{}}\
+                        if (matches.length === 0 && (q[0] === '/' || q.indexOf('//') === 0 || q.indexOf('./') === 0) && typeof document.evaluate === 'function') {{\
+                            try {{\
+                                var xr = document.evaluate(q, document, null, 7, null);\
+                                for (var j = 0; j < xr.snapshotLength; j++) add(xr.snapshotItem(j));\
+                            }} catch (e) {{}}\
+                        }}\
+                        if (matches.length === 0) {{\
+                            var low = q.toLowerCase();\
+                            var stack = [document];\
+                            while (stack.length) {{\
+                                var cur = stack.pop();\
+                                if (cur.nodeType === 1) {{\
+                                    if (cur.localName && cur.localName.indexOf(low) !== -1) add(cur);\
+                                    else if (cur.attributes) {{\
+                                        for (var a = 0; a < cur.attributes.length; a++) {{\
+                                            if (cur.attributes[a].name.toLowerCase().indexOf(low) !== -1 ||\
+                                                String(cur.attributes[a].value).toLowerCase().indexOf(low) !== -1) {{\
+                                                add(cur); break;\
+                                            }}\
+                                        }}\
+                                    }}\
+                                }} else if (cur.nodeType === 3) {{\
+                                    if (String(cur.nodeValue || '').toLowerCase().indexOf(low) !== -1) add(cur);\
+                                }}\
+                                if (cur.childNodes) {{\
+                                    for (var k = cur.childNodes.length - 1; k >= 0; k--) stack.push(cur.childNodes[k]);\
+                                }}\
+                            }}\
+                        }}\
+                    }}\
+                    var sid = 'search_' + (dom.reg.searchNext++);\
+                    dom.reg.searches[sid] = matches;\
+                    return {{ searchId: sid, resultCount: matches.length, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.getSearchResults" => {
+            let search_id = string(params, "searchId")?;
+            let from_idx = integer(params, "fromIndex")?;
+            let to_idx = integer(params, "toIndex")?;
+            let sid_lit =
+                serde_json::to_string(search_id).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var list = dom.reg.searches[{sid_lit}];\
+                    if (!list) return {{ __err: 'No search session with given id found' }};\
+                    var from = {from_idx}, to = {to_idx};\
+                    if (from < 0 || to > list.length || from > to) return {{ __err: 'Invalid search result range' }};\
+                    var ids = [];\
+                    for (var i = from; i < to; i++) {{\
+                        dom.id(list[i]);\
+                        ids.push(dom.frontId(list[i]));\
+                    }}\
+                    return {{ nodeIds: ids, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOM.discardSearchResults" => {
+            let search_id = string(params, "searchId")?;
+            let sid_lit =
+                serde_json::to_string(search_id).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    delete dom.reg.searches[{sid_lit}];\
+                    return {{}};\
+                }})()"
+            );
+            let (_, side) = eval_dom(&engine, script, params).await?;
+            (json!({}), side)
+        }
+        "CSS.getComputedStyleForNode" => {
+            let node_id = integer(params, "nodeId")?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    var cs = getComputedStyle(node);\
+                    var seen = Object.create(null);\
+                    var out = [];\
+                    function add(name) {{\
+                        if (!name || seen[name]) return;\
+                        var v = cs.getPropertyValue(name);\
+                        if (v !== undefined && v !== null && v !== '') {{\
+                            seen[name] = 1;\
+                            out.push({{ name: name, value: String(v) }});\
+                        }}\
+                    }}\
+                    for (var i = 0; i < cs.length; i++) add(cs[i]);\
+                    var extra = [\
+                        'display','position','visibility','opacity','z-index','overflow','overflow-x','overflow-y',\
+                        'box-sizing','width','height','min-width','min-height','max-width','max-height',\
+                        'margin-top','margin-right','margin-bottom','margin-left',\
+                        'padding-top','padding-right','padding-bottom','padding-left',\
+                        'border-top-width','border-right-width','border-bottom-width','border-left-width',\
+                        'border-top-style','border-right-style','border-bottom-style','border-left-style',\
+                        'border-top-color','border-right-color','border-bottom-color','border-left-color',\
+                        'border-top-left-radius','border-top-right-radius','border-bottom-right-radius','border-bottom-left-radius',\
+                        'color','background-color','background-image','font-family','font-size','font-weight',\
+                        'font-style','line-height','text-align','text-decoration-line','text-transform',\
+                        'letter-spacing','white-space','word-break','vertical-align',\
+                        'flex-direction','flex-wrap','justify-content','align-items','align-self','flex-grow','flex-shrink','flex-basis','gap',\
+                        'grid-template-columns','grid-template-rows',\
+                        'top','right','bottom','left','float','clear','cursor','pointer-events','transform','transition-duration'\
+                    ];\
+                    for (var j = 0; j < extra.length; j++) add(extra[j]);\
+                    return {{ computedStyle: out, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "CSS.getInlineStylesForNode" => {
+            let node_id = integer(params, "nodeId")?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    var st = node.style;\
+                    var props = [];\
+                    for (var i = 0; st && i < st.length; i++) {{\
+                        var n = st[i];\
+                        props.push({{\
+                            name: n,\
+                            value: st.getPropertyValue(n),\
+                            important: st.getPropertyPriority(n) === 'important'\
+                        }});\
+                    }}\
+                    return {{\
+                        inlineStyle: {{\
+                            cssProperties: props,\
+                            shorthandEntries: [],\
+                            cssText: node.getAttribute('style') || ''\
+                        }},\
+                        __next: dom.reg.backendNext\
+                    }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "DOMSnapshot.captureSnapshot" => {
+            let style_props = texts(params, "computedStyles")?.unwrap_or_default();
+            let include_rects = optional_boolean(params, "includeDOMRects")?.unwrap_or(false);
+            kinds(
+                params,
+                &[
+                    ("includePaintOrder", Kind::Bool),
+                    ("includeBlendedBackgroundColors", Kind::Bool),
+                    ("includeTextColorOpacities", Kind::Bool),
+                ],
+            )?;
+            let styles_lit =
+                serde_json::to_string(&style_props).unwrap_or_else(|_| "[]".to_string());
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var styleNames = {styles_lit};\
+                    var includeRects = {include_rects};\
+                    var strings = [];\
+                    var strMap = Object.create(null);\
+                    function intern(s) {{\
+                        if (s === null || s === undefined) return -1;\
+                        s = String(s);\
+                        var idx = strMap[s];\
+                        if (idx === undefined) {{ idx = strings.length; strings.push(s); strMap[s] = idx; }}\
+                        return idx;\
+                    }}\
+                    var parentIndex = [], nodeType = [], nodeName = [], nodeValue = [], backendNodeId = [], attributes = [];\
+                    var layoutNodeIndex = [], layoutStyles = [], layoutBounds = [], layoutText = [], offsetRects = [], scrollRects = [], clientRects = [];\
+                    function walk(node, parentIdx) {{\
+                        var idx = nodeType.length;\
+                        parentIndex.push(parentIdx);\
+                        nodeType.push(node.nodeType);\
+                        nodeName.push(intern(node.nodeName || ''));\
+                        nodeValue.push(node.nodeValue == null ? -1 : intern(node.nodeValue));\
+                        backendNodeId.push(dom.id(node));\
+                        var attrs = [];\
+                        if (node.nodeType === 1 && node.attributes) {{\
+                            for (var a = 0; a < node.attributes.length; a++) {{\
+                                attrs.push(intern(node.attributes[a].name), intern(node.attributes[a].value));\
+                            }}\
+                        }}\
+                        attributes.push(attrs);\
+                        if (node.nodeType === 1) {{\
+                            var r = node.getBoundingClientRect();\
+                            var cs = styleNames.length ? getComputedStyle(node) : null;\
+                            var st = [];\
+                            for (var s = 0; s < styleNames.length; s++) {{\
+                                st.push(intern(cs ? cs.getPropertyValue(styleNames[s]) : ''));\
+                            }}\
+                            layoutNodeIndex.push(idx);\
+                            layoutStyles.push(st);\
+                            layoutBounds.push([r.left, r.top, r.width, r.height]);\
+                            layoutText.push(-1);\
+                            if (includeRects) {{\
+                                offsetRects.push([r.left, r.top, r.width, r.height]);\
+                                scrollRects.push([node.scrollLeft || 0, node.scrollTop || 0, node.scrollWidth || r.width, node.scrollHeight || r.height]);\
+                                clientRects.push([node.clientLeft || 0, node.clientTop || 0, node.clientWidth || r.width, node.clientHeight || r.height]);\
+                            }}\
+                        }} else if (node.nodeType === 3 && node.nodeValue && node.nodeValue.trim()) {{\
+                            var pr = node.parentElement ? node.parentElement.getBoundingClientRect() : {{ left:0, top:0, width:0, height:0 }};\
+                            layoutNodeIndex.push(idx);\
+                            layoutStyles.push([]);\
+                            layoutBounds.push([pr.left, pr.top, pr.width, pr.height]);\
+                            layoutText.push(intern(node.nodeValue));\
+                            if (includeRects) {{\
+                                offsetRects.push([pr.left, pr.top, pr.width, pr.height]);\
+                                scrollRects.push([0, 0, pr.width, pr.height]);\
+                                clientRects.push([0, 0, pr.width, pr.height]);\
+                            }}\
+                        }}\
+                        if (node.childNodes) {{\
+                            for (var c = 0; c < node.childNodes.length; c++) walk(node.childNodes[c], idx);\
+                        }}\
+                    }}\
+                    walk(document, -1);\
+                    var layout = {{\
+                        nodeIndex: layoutNodeIndex,\
+                        styles: layoutStyles,\
+                        bounds: layoutBounds,\
+                        text: layoutText,\
+                        stackingContexts: {{ index: [] }}\
+                    }};\
+                    if (includeRects) {{\
+                        layout.offsetRects = offsetRects;\
+                        layout.scrollRects = scrollRects;\
+                        layout.clientRects = clientRects;\
+                    }}\
+                    var docObj = {{\
+                        documentURL: intern(document.URL || ''),\
+                        title: intern(document.title || ''),\
+                        baseURL: intern(document.baseURI || ''),\
+                        contentLanguage: intern(document.documentElement && document.documentElement.lang || ''),\
+                        encodingName: intern(document.characterSet || 'UTF-8'),\
+                        publicId: intern(document.doctype ? (document.doctype.publicId || '') : ''),\
+                        systemId: intern(document.doctype ? (document.doctype.systemId || '') : ''),\
+                        frameId: intern({frame_lit}),\
+                        nodes: {{\
+                            parentIndex: parentIndex,\
+                            nodeType: nodeType,\
+                            nodeName: nodeName,\
+                            nodeValue: nodeValue,\
+                            backendNodeId: backendNodeId,\
+                            attributes: attributes\
+                        }},\
+                        layout: layout,\
+                        textBoxes: {{ layoutIndex: [], bounds: [], start: [], length: [] }},\
+                        scrollOffsetX: window.scrollX || 0,\
+                        scrollOffsetY: window.scrollY || 0,\
+                        contentWidth: document.documentElement ? (document.documentElement.scrollWidth || window.innerWidth || 0) : 0,\
+                        contentHeight: document.documentElement ? (document.documentElement.scrollHeight || window.innerHeight || 0) : 0\
+                    }};\
+                    return {{ documents: [docObj], strings: strings, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        _ => return Err(Failure::NotFound(method.to_string())),
+    };
+
+    if let Some(side) = side {
+        let guard = hub.lock().await;
+        side_frames(&guard, local, session, &side, &mut out);
+    }
+    out.frames.push(ok(id, Some(session), result));
+    Ok(out)
+}

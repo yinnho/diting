@@ -25,7 +25,7 @@ mod state;
 mod tests;
 
 pub use commands::{
-    CallOnRequest, EmulateOp, HandleParts, PageOp, SameDocumentKind, ScrollDirection,
+    CallOnRequest, CdpCookieOp, EmulateOp, HandleParts, PageOp, SameDocumentKind, ScrollDirection,
     SessionCommand, SessionEvent,
 };
 pub(crate) use interact::{

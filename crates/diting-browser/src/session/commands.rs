@@ -153,6 +153,31 @@ pub enum PageOp {
     },
 }
 
+/// CDP `Network.*` / `Storage.*` cookie operations executed against the
+/// session page's live `CookieJar`.
+pub enum CdpCookieOp {
+    /// `Network.getCookies` (`all: false`, optional `urls`) or
+    /// `Network.getAllCookies` / `Storage.getCookies` (`all: true`).
+    Get {
+        urls: Option<Vec<String>>,
+        all: bool,
+    },
+    /// `Network.setCookie`: inserts or updates one cookie and returns
+    /// `{ "success": true }`.
+    SetOne(diting::diting_net::cookies::CookieInfo),
+    /// `Network.setCookies` / `Storage.setCookies`: inserts a batch.
+    SetMany(Vec<diting::diting_net::cookies::CookieInfo>),
+    /// `Network.deleteCookies`: removes matching cookies.
+    Delete {
+        name: String,
+        url: Option<String>,
+        domain: Option<String>,
+        path: Option<String>,
+    },
+    /// `Network.clearBrowserCookies` / `Storage.clearCookies`.
+    Clear,
+}
+
 /// A wire `objectId` as the face already read it — the parts Chrome's
 /// reader took, never the spelling. The session thread asks the engine
 /// what the pair names; wire tolerance stays on the face.
@@ -527,6 +552,11 @@ pub enum SessionCommand {
     /// shaping them into Chrome's layout/visual/content triplet is the
     /// face's.
     PageMetrics {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// CDP `Network.*` / `Storage.*` cookie jar operations.
+    CdpCookies {
+        op: CdpCookieOp,
         reply: oneshot::Sender<Result<Value, String>>,
     },
 }

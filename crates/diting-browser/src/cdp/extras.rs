@@ -1,0 +1,866 @@
+//! Additional CDP domains and commands:
+//! - `Runtime`: `getProperties`, `addBinding`, `removeBinding`, `releaseObjectGroup`,
+//!   `discardConsoleEntries`, `compileScript`, `runScript`, `globalLexicalScopeNames`
+//! - `Network` / `Storage`: cookie jar commands + `Network.clearBrowserCache`
+//! - `Page`: `setDocumentContent`, `getResourceTree`
+//! - `Performance`: `getMetrics`
+//! - `Schema`: `getDomains`
+//! - `DOMStorage`: `enable`, `disable`, `getDOMStorageItems`, `setDOMStorageItem`,
+//!   `removeDOMStorageItem`, `clear`
+
+use std::sync::atomic::Ordering;
+
+use diting::diting_net::cookies::CookieInfo;
+use serde_json::{json, Value};
+use url::Url;
+
+use super::objects;
+use super::page_side::BINDING_PREFIX;
+use super::params::{
+    invalid_params, kinds, object, optional_boolean, optional_integer, optional_number,
+    optional_string, string, texts, Kind,
+};
+use super::runtime::{self, engine_failure, side_value, value_of, words};
+use super::{
+    frame_of, lifecycle, loader_of, local_of, now_secs, ok, page_of, page_of_mut, session_msg,
+    side_frames, to_sessions, Failure, Out, SharedHub, CONTEXT_ID, SCRIPT_IDS,
+};
+use crate::session::{send_command, CallOnRequest, CdpCookieOp, PageOp, SessionCommand};
+
+/// Every page-level method routed here from `cdp/mod.rs`.
+pub(super) fn handles(method: &str) -> bool {
+    matches!(
+        method,
+        "Runtime.getProperties"
+            | "Runtime.addBinding"
+            | "Runtime.removeBinding"
+            | "Runtime.releaseObjectGroup"
+            | "Runtime.discardConsoleEntries"
+            | "Runtime.compileScript"
+            | "Runtime.runScript"
+            | "Runtime.globalLexicalScopeNames"
+            | "Network.getCookies"
+            | "Network.getAllCookies"
+            | "Network.setCookie"
+            | "Network.setCookies"
+            | "Network.deleteCookies"
+            | "Network.clearBrowserCookies"
+            | "Network.clearBrowserCache"
+            | "Storage.getCookies"
+            | "Storage.setCookies"
+            | "Storage.clearCookies"
+            | "Page.setDocumentContent"
+            | "Page.getResourceTree"
+            | "Page.searchInResource"
+            | "Performance.getMetrics"
+            | "Schema.getDomains"
+            | "DOMStorage.enable"
+            | "DOMStorage.disable"
+            | "DOMStorage.getDOMStorageItems"
+            | "DOMStorage.setDOMStorageItem"
+            | "DOMStorage.removeDOMStorageItem"
+            | "DOMStorage.clear"
+    )
+}
+
+fn parse_cookie_param(raw: &Value) -> Result<CookieInfo, Failure> {
+    if !raw.is_object() {
+        return Err(invalid_params());
+    }
+    let name = string(raw, "name")?.to_string();
+    let value = string(raw, "value")?.to_string();
+    let url_str = optional_string(raw, "url")?;
+    let parsed_url = url_str.and_then(|u| Url::parse(u).ok());
+    let domain = optional_string(raw, "domain")?
+        .map(str::to_string)
+        .or_else(|| {
+            parsed_url
+                .as_ref()
+                .and_then(|u| u.host_str().map(str::to_string))
+        })
+        .unwrap_or_default();
+    let path = optional_string(raw, "path")?
+        .map(str::to_string)
+        .or_else(|| {
+            parsed_url.as_ref().map(|u| {
+                let p = u.path();
+                if p.is_empty() {
+                    "/".to_string()
+                } else {
+                    p.to_string()
+                }
+            })
+        })
+        .unwrap_or_else(|| "/".to_string());
+    let secure = optional_boolean(raw, "secure")?
+        .unwrap_or_else(|| parsed_url.as_ref().is_some_and(|u| u.scheme() == "https"));
+    let http_only = optional_boolean(raw, "httpOnly")?.unwrap_or(false);
+    let same_site = optional_string(raw, "sameSite")?.unwrap_or("").to_string();
+    let expires = optional_number(raw, "expires")?
+        .filter(|e| e.is_finite() && *e >= 0.0)
+        .map(|e| e.floor() as i64);
+    Ok(CookieInfo {
+        name,
+        value,
+        domain,
+        path,
+        secure,
+        http_only,
+        same_site,
+        expires,
+    })
+}
+
+fn parse_cookie_list(params: &Value) -> Result<Vec<CookieInfo>, Failure> {
+    let arr = params
+        .get("cookies")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_params)?;
+    arr.iter().map(parse_cookie_param).collect()
+}
+
+/// Browser-level `Storage.getCookies` / `Storage.setCookies` / `Storage.clearCookies`
+/// forwarded from `target::browser_method` (used by Playwright `context.*Cookies`).
+pub(super) async fn browser_storage_cookies(
+    hub: SharedHub,
+    client: u64,
+    id: &Value,
+    session: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let ctx = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
+    let engines: Vec<String> = {
+        let guard = hub.lock().await;
+        guard
+            .pages
+            .values()
+            .filter(|p| p.owner == client && p.context == ctx)
+            .map(|p| p.engine_session.clone())
+            .collect()
+    };
+    let result = match method {
+        "Storage.getCookies" => {
+            if let Some(engine) = engines.first() {
+                send_command(engine, |reply| SessionCommand::CdpCookies {
+                    op: CdpCookieOp::Get {
+                        urls: None,
+                        all: true,
+                    },
+                    reply,
+                })
+                .await
+                .map_err(|e| engine_failure(session_msg(e)))?
+            } else {
+                json!({ "cookies": [] })
+            }
+        }
+        "Storage.setCookies" => {
+            let cookies = parse_cookie_list(params)?;
+            for engine in &engines {
+                send_command(engine, |reply| SessionCommand::CdpCookies {
+                    op: CdpCookieOp::SetMany(cookies.clone()),
+                    reply,
+                })
+                .await
+                .map_err(|e| engine_failure(session_msg(e)))?;
+            }
+            json!({})
+        }
+        "Storage.clearCookies" => {
+            for engine in &engines {
+                send_command(engine, |reply| SessionCommand::CdpCookies {
+                    op: CdpCookieOp::Clear,
+                    reply,
+                })
+                .await
+                .map_err(|e| engine_failure(session_msg(e)))?;
+            }
+            json!({})
+        }
+        _ => return Err(Failure::NotFound(method.to_string())),
+    };
+    Ok(Out::from_frames(vec![ok(id, session, result)]))
+}
+
+fn binding_install_js(name_lit: &str) -> String {
+    let prefix_lit = serde_json::to_string(BINDING_PREFIX).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(function(){{\
+            var _emit = console.debug.bind(console);\
+            var _pfx = {prefix_lit};\
+            var name = {name_lit};\
+            globalThis[name] = function(payload) {{\
+                if (arguments.length !== 1 || typeof payload !== 'string') {{\
+                    throw new TypeError('Invalid arguments');\
+                }}\
+                _emit(_pfx + JSON.stringify({{ name: name, payload: payload }}));\
+            }};\
+        }})();"
+    )
+}
+
+pub(super) async fn handle(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    if matches!(
+        method,
+        "DOMStorage.enable"
+            | "DOMStorage.disable"
+            | "Network.clearBrowserCache"
+            | "Runtime.discardConsoleEntries"
+    ) {
+        return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+    }
+    if method == "Runtime.releaseObjectGroup" {
+        let group = string(params, "objectGroup")?;
+        let (engine, ids) = {
+            let mut guard = hub.lock().await;
+            let page = page_of_mut(&mut guard, session)?;
+            let ids = page.object_groups.remove(group).unwrap_or_default();
+            (page.engine_session.clone(), ids)
+        };
+        for object_id in ids {
+            let parts = objects::handle_parts(&object_id);
+            let _ = send_command(&engine, |reply| SessionCommand::ReleaseObject {
+                object_id,
+                parts,
+                reply,
+            })
+            .await;
+        }
+        return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+    }
+    if method == "Schema.getDomains" {
+        let domains: Vec<Value> = [
+            "Accessibility",
+            "Audits",
+            "Browser",
+            "CSS",
+            "DOM",
+            "DOMSnapshot",
+            "DOMStorage",
+            "Emulation",
+            "Fetch",
+            "Input",
+            "Log",
+            "Network",
+            "Page",
+            "Performance",
+            "Runtime",
+            "Schema",
+            "Security",
+            "Storage",
+            "Target",
+        ]
+        .into_iter()
+        .map(|name| json!({ "name": name, "version": "1.3" }))
+        .collect();
+        return Ok(Out::from_frames(vec![ok(
+            id,
+            Some(session),
+            json!({ "domains": domains }),
+        )]));
+    }
+
+    let (engine, local, target_id) = {
+        let guard = hub.lock().await;
+        let local = local_of(&guard, session);
+        let page = page_of(&guard, session)?;
+        (page.engine_session.clone(), local, page.target_id.clone())
+    };
+    let mut out = Out::default();
+
+    let (result, side) = match method {
+        "Runtime.getProperties" => {
+            let object_id = string(params, "objectId")?;
+            let own_only = optional_boolean(params, "ownProperties")?.unwrap_or(false);
+            let accessor_only =
+                optional_boolean(params, "accessorPropertiesOnly")?.unwrap_or(false);
+            let non_indexed_only =
+                optional_boolean(params, "nonIndexedPropertiesOnly")?.unwrap_or(false);
+            kinds(params, &[("generatePreview", Kind::Bool)])?;
+            let declaration = format!(
+                "function() {{\
+                    var target = this;\
+                    var ownOnly = {own_only};\
+                    var accOnly = {accessor_only};\
+                    var nonIdx = {non_indexed_only};\
+                    function describe(v) {{\
+                        if (v === undefined) return {{ type: 'undefined' }};\
+                        if (v === null) return {{ type: 'object', subtype: 'null', value: null }};\
+                        var t = typeof v;\
+                        if (t === 'boolean' || t === 'string') return {{ type: t, value: v }};\
+                        if (t === 'number') {{\
+                            if (Number.isNaN(v)) return {{ type: 'number', unserializableValue: 'NaN', description: 'NaN' }};\
+                            if (v === Infinity) return {{ type: 'number', unserializableValue: 'Infinity', description: 'Infinity' }};\
+                            if (v === -Infinity) return {{ type: 'number', unserializableValue: '-Infinity', description: '-Infinity' }};\
+                            if (Object.is(v, -0)) return {{ type: 'number', unserializableValue: '-0', description: '-0' }};\
+                            return {{ type: 'number', value: v, description: String(v) }};\
+                        }}\
+                        if (t === 'bigint') return {{ type: 'bigint', unserializableValue: v.toString() + 'n', description: v.toString() + 'n' }};\
+                        if (t === 'symbol') return {{ type: 'symbol', description: String(v) }};\
+                        if (t === 'function') return {{ type: 'function', className: 'Function', description: Function.prototype.toString.call(v) }};\
+                        var cn = (v.constructor && v.constructor.name) || 'Object';\
+                        var out = {{ type: 'object', className: cn, description: cn }};\
+                        if (Array.isArray(v)) {{ out.subtype = 'array'; out.description = 'Array(' + v.length + ')'; }}\
+                        else if (v instanceof Date) {{ out.subtype = 'date'; out.description = String(v); }}\
+                        else if (v instanceof RegExp) {{ out.subtype = 'regexp'; out.description = String(v); }}\
+                        else if (v instanceof Map) {{ out.subtype = 'map'; out.description = 'Map(' + v.size + ')'; }}\
+                        else if (v instanceof Set) {{ out.subtype = 'set'; out.description = 'Set(' + v.size + ')'; }}\
+                        else if (v instanceof Error) {{ out.subtype = 'error'; out.description = v.stack || String(v); }}\
+                        else if (typeof Node !== 'undefined' && v instanceof Node) {{ out.subtype = 'node'; }}\
+                        return out;\
+                    }}\
+                    var result = [];\
+                    var seen = Object.create(null);\
+                    var cur = target;\
+                    var isOwn = true;\
+                    while (cur != null) {{\
+                        var names = Object.getOwnPropertyNames(cur);\
+                        for (var i = 0; i < names.length; i++) {{\
+                            var k = names[i];\
+                            if (seen[k]) continue;\
+                            if (nonIdx && /^(0|[1-9][0-9]*)$/.test(k)) continue;\
+                            var d = Object.getOwnPropertyDescriptor(cur, k);\
+                            if (!d) continue;\
+                            var isAcc = ('get' in d || 'set' in d);\
+                            if (accOnly && !isAcc) continue;\
+                            seen[k] = 1;\
+                            var entry = {{\
+                                name: k,\
+                                configurable: !!d.configurable,\
+                                enumerable: !!d.enumerable,\
+                                isOwn: isOwn\
+                            }};\
+                            if (isAcc) {{\
+                                if (d.get) entry.get = describe(d.get);\
+                                if (d.set) entry.set = describe(d.set);\
+                            }} else {{\
+                                entry.writable = !!d.writable;\
+                                entry.value = describe(d.value);\
+                            }}\
+                            result.push(entry);\
+                        }}\
+                        if (ownOnly) break;\
+                        cur = Object.getPrototypeOf(cur);\
+                        isOwn = false;\
+                    }}\
+                    var internal = [];\
+                    try {{\
+                        var proto = Object.getPrototypeOf(target);\
+                        internal.push({{ name: '[[Prototype]]', value: describe(proto) }});\
+                    }} catch (e) {{}}\
+                    return {{ result: result, internalProperties: internal }};\
+                }}"
+            );
+            let (outcome, _pre, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::CallOn {
+                    args: CallOnRequest {
+                        declaration,
+                        object_id: Some(object_id.to_string()),
+                        arguments: Vec::new(),
+                        by_value: true,
+                        await_promise: false,
+                        return_by_value: false,
+                        timeout_ms: None,
+                        receiver: Some(objects::handle_parts(object_id)),
+                        arg_ids: Vec::new(),
+                    },
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let val = value_of(&outcome).map_err(words)?;
+            (val, side_value(calls, write_nav, params))
+        }
+        "Runtime.addBinding" => {
+            let name = string(params, "name")?;
+            let _ctx_id = optional_integer(params, "executionContextId")?;
+            let ctx_name = optional_string(params, "executionContextName")?.map(str::to_string);
+            let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+            let source = binding_install_js(&name_lit);
+            let ident = format!("__binding:{name}");
+            {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.bindings.insert(name.to_string(), ctx_name);
+                }
+            }
+            send_command(&engine, |reply| SessionCommand::Page {
+                op: PageOp::AddInitScript {
+                    identifier: ident,
+                    source,
+                    run_immediately: true,
+                },
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (json!({}), None)
+        }
+        "Runtime.removeBinding" => {
+            let name = string(params, "name")?;
+            let ident = format!("__binding:{name}");
+            {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.bindings.remove(name);
+                }
+            }
+            let _ = send_command(&engine, |reply| SessionCommand::Page {
+                op: PageOp::RemoveInitScript { identifier: ident },
+                reply,
+            })
+            .await;
+            let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+            let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
+                script: format!("delete globalThis[{name_lit}];"),
+                await_promise: false,
+                return_by_value: true,
+                timeout_ms: None,
+                reply,
+            })
+            .await;
+            (json!({}), None)
+        }
+        "Runtime.compileScript" => {
+            let expr = string(params, "expression")?;
+            let _source_url = string(params, "sourceURL")?;
+            let persist = optional_boolean(params, "persistScript")?.unwrap_or(false);
+            let _ctx_id = optional_integer(params, "executionContextId")?;
+            let expr_lit = serde_json::to_string(expr).map_err(|e| Failure::from(e.to_string()))?;
+            let check_js = format!(
+                "(function(){{\
+                    try {{ new Function({expr_lit}); return {{ ok: true }}; }}\
+                    catch (e) {{ return {{ ok: false, name: (e && e.name) || 'SyntaxError', message: (e && e.message) || String(e) }}; }}\
+                }})()"
+            );
+            let (outcome, _, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script: check_js,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let check = value_of(&outcome).map_err(words)?;
+            if check.get("ok").and_then(Value::as_bool) == Some(true) {
+                if persist {
+                    let sid = SCRIPT_IDS.fetch_add(1, Ordering::Relaxed).to_string();
+                    let mut guard = hub.lock().await;
+                    if let Ok(page) = page_of_mut(&mut guard, session) {
+                        page.compiled_scripts.insert(sid.clone(), expr.to_string());
+                    }
+                    (
+                        json!({ "scriptId": sid }),
+                        side_value(calls, write_nav, params),
+                    )
+                } else {
+                    (json!({}), side_value(calls, write_nav, params))
+                }
+            } else {
+                let err_name = check
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("SyntaxError");
+                let err_msg = check
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Unexpected syntax error");
+                let desc = format!("{err_name}: {err_msg}");
+                (
+                    json!({
+                        "exceptionDetails": {
+                            "exceptionId": 1,
+                            "text": "Uncaught",
+                            "lineNumber": 0,
+                            "columnNumber": 0,
+                            "exception": {
+                                "type": "object",
+                                "subtype": "error",
+                                "className": err_name,
+                                "description": desc
+                            }
+                        }
+                    }),
+                    side_value(calls, write_nav, params),
+                )
+            }
+        }
+        "Runtime.runScript" => {
+            let script_id = string(params, "scriptId")?;
+            let await_promise = optional_boolean(params, "awaitPromise")?.unwrap_or(false);
+            let return_by_value = optional_boolean(params, "returnByValue")?.unwrap_or(false);
+            kinds(
+                params,
+                &[
+                    ("executionContextId", Kind::Integer),
+                    ("objectGroup", Kind::Text),
+                    ("silent", Kind::Bool),
+                    ("includeCommandLineAPI", Kind::Bool),
+                    ("generatePreview", Kind::Bool),
+                ],
+            )?;
+            let source = {
+                let guard = hub.lock().await;
+                let page = page_of(&guard, session)?;
+                page.compiled_scripts
+                    .get(script_id)
+                    .cloned()
+                    .ok_or_else(|| Failure::from("No script with given id"))?
+            };
+            let (outcome, pre_info, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script: source,
+                    await_promise,
+                    return_by_value,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let val = runtime::eval_result(outcome, pre_info)?;
+            (val, side_value(calls, write_nav, params))
+        }
+        "Runtime.globalLexicalScopeNames" => {
+            let _ctx_id = optional_integer(params, "executionContextId")?;
+            (json!({ "names": [] }), None)
+        }
+        "Network.getCookies" => {
+            let urls = texts(params, "urls")?.map(|v| v.into_iter().map(str::to_string).collect());
+            let val = send_command(&engine, |reply| SessionCommand::CdpCookies {
+                op: CdpCookieOp::Get { urls, all: false },
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (val, None)
+        }
+        "Network.getAllCookies" | "Storage.getCookies" => {
+            let _ctx = optional_string(params, "browserContextId")?;
+            let val = send_command(&engine, |reply| SessionCommand::CdpCookies {
+                op: CdpCookieOp::Get {
+                    urls: None,
+                    all: true,
+                },
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (val, None)
+        }
+        "Network.setCookie" => {
+            let cookie = parse_cookie_param(params)?;
+            let val = send_command(&engine, |reply| SessionCommand::CdpCookies {
+                op: CdpCookieOp::SetOne(cookie),
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (val, None)
+        }
+        "Network.setCookies" | "Storage.setCookies" => {
+            let _ctx = optional_string(params, "browserContextId")?;
+            let cookies = parse_cookie_list(params)?;
+            let val = send_command(&engine, |reply| SessionCommand::CdpCookies {
+                op: CdpCookieOp::SetMany(cookies),
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (val, None)
+        }
+        "Network.deleteCookies" => {
+            let name = string(params, "name")?.to_string();
+            let url = optional_string(params, "url")?.map(str::to_string);
+            let domain = optional_string(params, "domain")?.map(str::to_string);
+            let path = optional_string(params, "path")?.map(str::to_string);
+            let val = send_command(&engine, |reply| SessionCommand::CdpCookies {
+                op: CdpCookieOp::Delete {
+                    name,
+                    url,
+                    domain,
+                    path,
+                },
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (val, None)
+        }
+        "Network.clearBrowserCookies" | "Storage.clearCookies" => {
+            let _ctx = optional_string(params, "browserContextId")?;
+            let val = send_command(&engine, |reply| SessionCommand::CdpCookies {
+                op: CdpCookieOp::Clear,
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            (val, None)
+        }
+        "Page.setDocumentContent" => {
+            let frame_id = string(params, "frameId")?;
+            let html = string(params, "html")?;
+            if frame_id != target_id {
+                return Err(Failure::from("No frame for given id found"));
+            }
+            let set_res = send_command(&engine, |reply| SessionCommand::SetContent {
+                html: html.to_string(),
+                reply,
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
+            let new_title = set_res
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let ts = now_secs();
+            {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.title = new_title;
+                    page.loader += 1;
+                    let loader = loader_of(page);
+                    let fid = page.target_id.clone();
+                    let dom_pushed = page.dom_front_pushed;
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        |slot| slot.lifecycle_on,
+                        "Page.lifecycleEvent",
+                        || lifecycle(&fid, &loader, "DOMContentLoaded", ts),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        |slot| slot.page_on,
+                        "Page.domContentEventFired",
+                        || json!({ "timestamp": ts }),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        |slot| slot.lifecycle_on,
+                        "Page.lifecycleEvent",
+                        || lifecycle(&fid, &loader, "load", ts),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        |slot| slot.page_on,
+                        "Page.loadEventFired",
+                        || json!({ "timestamp": ts }),
+                    );
+                    if dom_pushed {
+                        to_sessions(
+                            &guard,
+                            &mut out,
+                            local,
+                            &fid,
+                            |slot| slot.dom_on,
+                            "DOM.documentUpdated",
+                            || json!({}),
+                        );
+                    }
+                }
+            }
+            (json!({}), None)
+        }
+        "Page.searchInResource" => {
+            let frame_id = string(params, "frameId")?;
+            let _url = string(params, "url")?;
+            let query = string(params, "query")?;
+            let case_sensitive = optional_boolean(params, "caseSensitive")?.unwrap_or(false);
+            let is_regex = optional_boolean(params, "isRegex")?.unwrap_or(false);
+            if frame_id != target_id {
+                return Err(Failure::from("No frame for given id found"));
+            }
+            let q_lit = serde_json::to_string(query).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var html = document.documentElement ? document.documentElement.outerHTML : '';\
+                    var lines = html.split(/\\r?\\n/);\
+                    var q = {q_lit};\
+                    var cs = {case_sensitive};\
+                    var rx = {is_regex};\
+                    var re = rx ? new RegExp(q, cs ? '' : 'i') : null;\
+                    var ql = cs ? q : q.toLowerCase();\
+                    var out = [];\
+                    for (var i = 0; i < lines.length; i++) {{\
+                        var line = lines[i];\
+                        var hit = re ? re.test(line) : (cs ? line.indexOf(ql) !== -1 : line.toLowerCase().indexOf(ql) !== -1);\
+                        if (hit) out.push({{ lineNumber: i, lineContent: line }});\
+                    }}\
+                    return {{ result: out }};\
+                }})()"
+            );
+            let (outcome, _, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let val = value_of(&outcome).map_err(words)?;
+            (val, side_value(calls, write_nav, params))
+        }
+        "Page.getResourceTree" => {
+            let frame = {
+                let guard = hub.lock().await;
+                frame_of(page_of(&guard, session)?)
+            };
+            let (outcome, _, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script: "(function(){\
+                        var out = [];\
+                        var seen = Object.create(null);\
+                        function push(url, type, mime) {\
+                            if (!url || seen[url]) return; seen[url] = 1;\
+                            out.push({ url: String(url), type: type, mimeType: mime });\
+                        }\
+                        var scripts = document.querySelectorAll('script[src]');\
+                        for (var i = 0; i < scripts.length; i++) push(scripts[i].src, 'Script', 'application/javascript');\
+                        var links = document.querySelectorAll('link[rel=\"stylesheet\"][href]');\
+                        for (var j = 0; j < links.length; j++) push(links[j].href, 'Stylesheet', 'text/css');\
+                        var imgs = document.querySelectorAll('img[src]');\
+                        for (var k = 0; k < imgs.length; k++) push(imgs[k].src, 'Image', 'image/*');\
+                        return out;\
+                    })()".into(),
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let resources = value_of(&outcome).unwrap_or_else(|_| json!([]));
+            (
+                json!({ "frameTree": { "frame": frame, "resources": resources } }),
+                side_value(calls, write_nav, params),
+            )
+        }
+        "Performance.getMetrics" => {
+            let (outcome, _, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script: "(function(){\
+                        var nodes = 0;\
+                        var stack = [document];\
+                        while (stack.length) {\
+                            var cur = stack.pop(); nodes++;\
+                            if (cur.childNodes) for (var i = 0; i < cur.childNodes.length; i++) stack.push(cur.childNodes[i]);\
+                        }\
+                        var frames = document.querySelectorAll('iframe,frame').length + 1;\
+                        var mem = (performance && performance.memory) || {};\
+                        return {\
+                            nodes: nodes,\
+                            documents: 1,\
+                            frames: frames,\
+                            jsUsed: mem.usedJSHeapSize || 0,\
+                            jsTotal: mem.totalJSHeapSize || 0,\
+                            now: (performance && typeof performance.now === 'function') ? performance.now() / 1000 : 0\
+                        };\
+                    })()".into(),
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let m = value_of(&outcome).unwrap_or_else(|_| json!({}));
+            let metrics = json!([
+                { "name": "Timestamp", "value": now_secs() },
+                { "name": "Documents", "value": m["documents"].as_f64().unwrap_or(1.0) },
+                { "name": "Frames", "value": m["frames"].as_f64().unwrap_or(1.0) },
+                { "name": "JSEventListeners", "value": 0.0 },
+                { "name": "Nodes", "value": m["nodes"].as_f64().unwrap_or(1.0) },
+                { "name": "LayoutCount", "value": 1.0 },
+                { "name": "RecalcStyleCount", "value": 1.0 },
+                { "name": "LayoutDuration", "value": 0.0 },
+                { "name": "RecalcStyleDuration", "value": 0.0 },
+                { "name": "ScriptDuration", "value": 0.0 },
+                { "name": "TaskDuration", "value": m["now"].as_f64().unwrap_or(0.0) },
+                { "name": "JSHeapUsedSize", "value": m["jsUsed"].as_f64().unwrap_or(0.0) },
+                { "name": "JSHeapTotalSize", "value": m["jsTotal"].as_f64().unwrap_or(0.0) }
+            ]);
+            (
+                json!({ "metrics": metrics }),
+                side_value(calls, write_nav, params),
+            )
+        }
+        "DOMStorage.getDOMStorageItems"
+        | "DOMStorage.setDOMStorageItem"
+        | "DOMStorage.removeDOMStorageItem"
+        | "DOMStorage.clear" => {
+            let sid = object(params, "storageId")?.ok_or_else(invalid_params)?;
+            let is_local = optional_boolean(sid, "isLocalStorage")?.ok_or_else(invalid_params)?;
+            let _origin = optional_string(sid, "securityOrigin")?;
+            let store = if is_local {
+                "window.localStorage"
+            } else {
+                "window.sessionStorage"
+            };
+            let script = match method {
+                "DOMStorage.getDOMStorageItems" => format!(
+                    "(function(){{\
+                        var s = {store}, out = [];\
+                        for (var i = 0; i < s.length; i++) {{ var k = s.key(i); out.push([k, s.getItem(k)]); }}\
+                        return {{ entries: out }};\
+                    }})()"
+                ),
+                "DOMStorage.setDOMStorageItem" => {
+                    let key = serde_json::to_string(string(params, "key")?)
+                        .map_err(|e| Failure::from(e.to_string()))?;
+                    let val = serde_json::to_string(string(params, "value")?)
+                        .map_err(|e| Failure::from(e.to_string()))?;
+                    format!("(function(){{ {store}.setItem({key}, {val}); return {{}}; }})()")
+                }
+                "DOMStorage.removeDOMStorageItem" => {
+                    let key = serde_json::to_string(string(params, "key")?)
+                        .map_err(|e| Failure::from(e.to_string()))?;
+                    format!("(function(){{ {store}.removeItem({key}); return {{}}; }})()")
+                }
+                _ => format!("(function(){{ {store}.clear(); return {{}}; }})()"),
+            };
+            let (outcome, _, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let val = value_of(&outcome).map_err(words)?;
+            (val, side_value(calls, write_nav, params))
+        }
+        _ => return Err(Failure::NotFound(method.to_string())),
+    };
+
+    if let Some(side) = side {
+        let guard = hub.lock().await;
+        side_frames(&guard, local, session, &side, &mut out);
+    }
+    out.frames.push(ok(id, Some(session), result));
+    Ok(out)
+}

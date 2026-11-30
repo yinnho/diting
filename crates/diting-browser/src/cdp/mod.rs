@@ -32,8 +32,11 @@
 //! the client cannot detect. A `sessionId` this bridge did not mint is
 //! `-32001`.
 
+mod accessibility;
+mod dom;
 pub(crate) mod emulation;
 mod envelope;
+mod extras;
 mod fetch;
 mod network_events;
 mod objects;
@@ -143,6 +146,10 @@ struct PageSlot {
     /// so an old number names whatever sits there now).
     dom_next: i64,
     worlds: Vec<World>,
+    bindings: HashMap<String, Option<String>>,
+    compiled_scripts: HashMap<String, String>,
+    object_groups: HashMap<String, Vec<String>>,
+    dom_front_pushed: bool,
 }
 
 struct World {
@@ -189,6 +196,8 @@ struct SessionSlot {
     network_on: bool,
     /// `Fetch.enable`: this session hears `Fetch.requestPaused`.
     fetch_on: bool,
+    /// `DOM.enable` / `DOM.getDocument`: this session hears `DOM.*` events.
+    dom_on: bool,
 }
 
 impl SessionSlot {
@@ -205,6 +214,7 @@ impl SessionSlot {
             lifecycle_on: false,
             network_on: false,
             fetch_on: false,
+            dom_on: false,
         }
     }
 
@@ -863,6 +873,23 @@ async fn page_method(
         "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" => {
             fetch::resolve(hub, id, session, method, params).await
         }
+        "DOM.enable" => {
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.dom_on = true;
+            }
+            Ok(ack(id, session))
+        }
+        "DOM.disable" => {
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.dom_on = false;
+            }
+            Ok(ack(id, session))
+        }
+        _ if dom::handles(method) => dom::handle(hub, id, session, method, params).await,
+        _ if accessibility::handles(method) => {
+            accessibility::handle(hub, id, session, method, params).await
+        }
+        _ if extras::handles(method) => extras::handle(hub, id, session, method, params).await,
         _ if PAGE_CHANNEL.contains(&method) => {
             runtime_forward(hub, id, session, method, params).await
         }
@@ -944,8 +971,6 @@ const STATELESS: &[&str] = &[
     "Page.bringToFront",
     "Log.enable",
     "Log.disable",
-    "DOM.enable",
-    "DOM.disable",
     "CSS.enable",
     "CSS.disable",
     "Runtime.runIfWaitingForDebugger",
@@ -1055,6 +1080,21 @@ async fn forward(
             let hub = hub.lock().await;
             side_frames(&hub, local, session, &side, out);
         }
+        if let (Some(group), Some(oid)) = (
+            params.get("objectGroup").and_then(Value::as_str),
+            value
+                .get("result")
+                .and_then(|r| r.get("objectId"))
+                .and_then(Value::as_str),
+        ) {
+            let mut hub = hub.lock().await;
+            if let Ok(page) = page_of_mut(&mut hub, session) {
+                page.object_groups
+                    .entry(group.to_string())
+                    .or_default()
+                    .push(oid.to_string());
+            }
+        }
         return Ok(value);
     }
     // `Runtime.callFunctionOn` is an IR command too — same shape as
@@ -1100,6 +1140,21 @@ async fn forward(
             });
             let hub = hub.lock().await;
             side_frames(&hub, local, session, &side, out);
+        }
+        if let (Some(group), Some(oid)) = (
+            params.get("objectGroup").and_then(Value::as_str),
+            value
+                .get("result")
+                .and_then(|r| r.get("objectId"))
+                .and_then(Value::as_str),
+        ) {
+            let mut hub = hub.lock().await;
+            if let Ok(page) = page_of_mut(&mut hub, session) {
+                page.object_groups
+                    .entry(group.to_string())
+                    .or_default()
+                    .push(oid.to_string());
+            }
         }
         return Ok(value);
     }

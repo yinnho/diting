@@ -46,6 +46,42 @@ pub(super) async fn browser_method(
             }),
         )])),
         "Browser.setDownloadBehavior" => download_behavior(id, session, params),
+        "Browser.getWindowForTarget" => {
+            let _target = optional_string(params, "targetId")?;
+            Ok(Out::from_frames(vec![ok(
+                id,
+                session,
+                json!({
+                    "windowId": 1,
+                    "bounds": {
+                        "left": 0,
+                        "top": 0,
+                        "width": 1280,
+                        "height": 800,
+                        "windowState": "normal",
+                    }
+                }),
+            )]))
+        }
+        "Browser.getWindowBounds" => {
+            let _win = integer(params, "windowId")?;
+            Ok(Out::from_frames(vec![ok(
+                id,
+                session,
+                json!({
+                    "bounds": {
+                        "left": 0,
+                        "top": 0,
+                        "width": 1280,
+                        "height": 800,
+                        "windowState": "normal",
+                    }
+                }),
+            )]))
+        }
+        "Storage.getCookies" | "Storage.setCookies" | "Storage.clearCookies" => {
+            super::extras::browser_storage_cookies(hub, client, id, session, method, params).await
+        }
         "Browser.close" => close_browser(hub.clone(), client, id, session).await,
         "Target.setAutoAttach" => set_auto_attach(hub.clone(), client, id, session, params).await,
         "Target.setDiscoverTargets" => set_discover(hub.clone(), client, id, session, params).await,
@@ -380,6 +416,10 @@ async fn create_target(
         next_ctx: 2,
         dom_next: 1,
         worlds: vec![World { id: 1, name: None }],
+        bindings: std::collections::HashMap::new(),
+        compiled_scripts: std::collections::HashMap::new(),
+        object_groups: std::collections::HashMap::new(),
+        dom_front_pushed: false,
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
@@ -901,6 +941,17 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
         "Page.frameNavigated",
         || json!({ "frame": frame_of(page), "type": "Navigation" }),
     );
+    if page.dom_front_pushed {
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            |slot| slot.dom_on,
+            "DOM.documentUpdated",
+            || json!({}),
+        );
+    }
     for world in &page.worlds {
         to_sessions(
             hub,
