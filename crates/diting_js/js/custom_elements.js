@@ -319,9 +319,18 @@ class CustomElementRegistry {
 // so initialize() can tell "not yet set" from customElements (Chrome 157).
 // The wrapper-keyed WeakMap was the same dual-object-model debt as the
 // upgrade expandos — a stale wrapper could carry a dead binding.
+// Zero-bind fast path: the Rust table is written exclusively through the
+// ce_bind op below, so until the first bind ever happens every possible
+// query answer is "absent — the window registry" and the crossing can be
+// skipped outright. createElement pays this query per mint, which made the
+// common no-custom-elements page carry a string round trip per node. Once
+// any bind lands the flag flips and every query crosses conservatively —
+// correctness never depends on the flag, only the fast path's precondition.
+let __ceBindsEver = false;
 function __diting_ceGet(node) {
   const nid = node && node._nid;
   if (nid == null) return globalThis.customElements;
+  if (!__ceBindsEver) return globalThis.customElements;
   const r = +_dom("ce_bind_query", nid);
   if (r < 0) return globalThis.customElements;
   if (r === 0) return null;
@@ -330,6 +339,7 @@ function __diting_ceGet(node) {
 function __diting_ceBind(node, reg) {
   const nid = node && node._nid;
   if (nid == null) return;
+  __ceBindsEver = true;
   _dom("ce_bind", nid, reg == null ? "0" : String(_ceRegistryId(reg)));
 }
 function __ceOption(options, fn, iface, dict) {
