@@ -258,11 +258,11 @@ if len(sys.argv) > 5 and sys.argv[5] == "patch-common":
         if _m is not None:
             REFLECT[_k] = _m
     REFLECT_EL = {"elementTiming": ("elementtiming", "string", None, None, None)}
-    IMPL_ACCESSOR_HT = ["translate", "spellcheck", "popover", "nonce",
+    IMPL_ACCESSOR_HT = ["translate", "spellcheck", "nonce",
                         "contentEditable", "outerText", "editContext",
                         "autocorrect", "focusGroup"]
     IMPL_GETTER_HT = ["isContentEditable", "attributeStyleMap"]
-    IMPL_METHOD_HT = {"attachInternals": 0, "showPopover": 0, "hidePopover": 0, "togglePopover": 0}
+    IMPL_METHOD_HT = {}
     IMPL_GETTER_EL = {"prefix": "null", "assignedSlot": "null", "clientLeft": "0",
                       "clientTop": "0", "currentCSSZoom": "1"}
     ARIA_REF_ELEMENTS = [n for n in TRUTH["EL.order"] if n.startswith("aria")
@@ -297,7 +297,8 @@ if len(sys.argv) > 5 and sys.argv[5] == "patch-common":
     # test, not the generator.
     PURE_MOVE = {"offsetParent", "offsetTop", "offsetLeft", "offsetWidth",
                  "offsetHeight", "innerText", "style", "dataset", "tabIndex",
-                 "blur", "click", "focus"}
+                 "blur", "click", "focus", "popover", "attachInternals",
+                 "showPopover", "hidePopover", "togglePopover"}
 
     # ---- build-time assertions: the tables must agree with the truth file
     levels = TRUTH["on.levels"]

@@ -2494,12 +2494,6 @@ __platform.define("htmlelement", function (exports, require, P) {
 // attribute value once the element is connected; that nuance is staged.
 const nonceSlots = new WeakMap();
 
-// ---- popover shown-state: no invoker/layout machinery yet - toggle flips
-// a per-element flag (first call on a plain div returns true, truth
-// togglePopover.plain); show/hide are Chrome's no-ops (truth
-// showPopover.plain === #undefined on a non-popover element).
-const popoverShown = new WeakSet();
-
 // ---- staged-family state (knife 4): part DOMTokenList is cached per
 // element (truth part.same); the Typed OM maps cache in stylemap.
 const partCache = new WeakMap();
@@ -2545,13 +2539,6 @@ const GET = {
     if (!p) { p = new DOMTokenList(el, 'focusgroup', []); focusGroupCache.set(el, p); }
     return p;
   },
-  popover(el) {
-    const v = el.getAttribute('popover');
-    if (v === null) return null;
-    if (v === '') return 'auto';
-    const low = v.toLowerCase();
-    return low === 'auto' || low === 'manual' ? low : 'manual';
-  },
   nonce(el) { return nonceSlots.get(el) || ''; },
   contentEditable(el) {
     const v = el.getAttribute('contenteditable');
@@ -2591,10 +2578,6 @@ const SET = {
   // Unlike `part`, null and undefined are the strings "null" / "undefined"
   // (truth focusGroup.undef), not an empty attribute.
   focusGroup(el, v) { el.setAttribute('focusgroup', String(v)); },
-  popover(el, v) {
-    if (v === null) { el.removeAttribute('popover'); return; }
-    el.setAttribute('popover', v === undefined ? '' : String(v));
-  },
   nonce(el, v) { nonceSlots.set(el, P.conv.DOMString(v, "Failed to set the 'nonce' property on 'HTMLElement'", SET.nonce)); },
   contentEditable(el, v) {
     const s = P.conv.DOMString(v, "Failed to set the 'contentEditable' property on 'HTMLElement'", SET.contentEditable);
@@ -2651,16 +2634,6 @@ const SET = {
 };
 
 const CALL = {
-  attachInternals() {
-    throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
-  },
-  showPopover() { return undefined; },
-  hidePopover() { return undefined; },
-  togglePopover(el) {
-    if (popoverShown.has(el)) { popoverShown.delete(el); return false; }
-    popoverShown.add(el);
-    return true;
-  },
   hasAttributeNS(el, ctx, args) {
     return el.getAttributeNS(args[0], args[1]) !== null;
   },
@@ -2802,7 +2775,7 @@ seat('offsetTop', null);
 seat('offsetLeft', null);
 seat('offsetWidth', null);
 seat('offsetHeight', null);
-seat('popover', function () { P.accessor(HT, 'popover', function __f() { return B.get('popover', this); }, function __f(v) { B.set('popover', this, v); }); });
+seat('popover', null);
 seat('innerText', null);
 seat('outerText', function () { P.accessor(HT, 'outerText', function __f() { return B.get('outerText', this); }, function __f(v) { B.set('outerText', this, v); }); });
 seat('writingSuggestions', function () { P.reflector(HT, 'writingSuggestions', {"attr": "writingsuggestions", "iface": "HTMLElement", "invalid": "true", "kind": "enum", "map": {"false": "false"}, "missing": "true"}); });
@@ -2911,13 +2884,13 @@ seat('autofocus', function () { P.reflector(HT, 'autofocus', {"attr": "autofocus
 seat('tabIndex', null);
 seat('style', null);
 seat('attributeStyleMap', function () { P.getter(HT, 'attributeStyleMap', function __f() { return B.get('attributeStyleMap', this); }); });
-seat('attachInternals', function () { P.method(HT, 'attachInternals', 0, function __f() { const ctx = "Failed to execute 'attachInternals' on 'HTMLElement'"; P.args(ctx, arguments.length, 0, __f); return B.call('attachInternals', this, ctx, arguments); }); });
+seat('attachInternals', null);
 seat('blur', null);
 seat('click', null);
 seat('focus', null);
-seat('hidePopover', function () { P.method(HT, 'hidePopover', 0, function __f() { const ctx = "Failed to execute 'hidePopover' on 'HTMLElement'"; P.args(ctx, arguments.length, 0, __f); return B.call('hidePopover', this, ctx, arguments); }); });
-seat('showPopover', function () { P.method(HT, 'showPopover', 0, function __f() { const ctx = "Failed to execute 'showPopover' on 'HTMLElement'"; P.args(ctx, arguments.length, 0, __f); return B.call('showPopover', this, ctx, arguments); }); });
-seat('togglePopover', function () { P.method(HT, 'togglePopover', 0, function __f() { const ctx = "Failed to execute 'togglePopover' on 'HTMLElement'"; P.args(ctx, arguments.length, 0, __f); return B.call('togglePopover', this, ctx, arguments); }); });
+seat('hidePopover', null);
+seat('showPopover', null);
+seat('togglePopover', null);
 seat('autocorrect', function () { P.accessor(HT, 'autocorrect', function __f() { return B.get('autocorrect', this); }, function __f(v) { B.set('autocorrect', this, v); }); });
 seatOn('onscrollsnapchange');
 seatOn('onscrollsnapchanging');

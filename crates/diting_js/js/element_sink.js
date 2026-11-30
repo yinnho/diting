@@ -51,16 +51,16 @@
 // or the platform bundle's generated installs).
 {
   const _sink = [
-    'action', 'add', 'assignedSlots', 'caption', 'cellIndex', 'cells',
+    'action', 'add', 'caption', 'cellIndex', 'cells',
     'checked', 'close', 'closedBy', 'cols', 'content', 'contentDocument',
     'contentWindow', 'control', 'createCaption', 'createTBody',
     'createTFoot', 'createTHead', 'deleteCaption', 'deleteCell',
     'deleteRow', 'deleteTFoot', 'deleteTHead', 'disabled', 'files', 'form',
     'hash', 'host', 'hostname', 'href', 'htmlFor', 'indeterminate',
-    'insertCell', 'insertRow', 'isConnected', 'labels', 'max', 'maxLength',
-    'method', 'min', 'minLength', 'multiple', 'name', 'open', 'options',
+    'insertCell', 'insertRow', 'labels', 'max', 'maxLength',
+    'min', 'minLength', 'multiple', 'name', 'open', 'options',
     'origin', 'password', 'pathname', 'placeholder', 'port', 'protocol',
-    'rel', 'relList', 'requestClose', 'requestSubmit', 'reset',
+    'rel', 'relList', 'requestClose', 'requestSubmit',
     'returnValue', 'rev', 'rowIndex', 'rows', 'sandbox', 'scheme', 'search',
     'sectionRowIndex', 'select', 'selected', 'selectedIndex',
     'selectedOptions', 'selectionDirection', 'selectionEnd',
