@@ -166,6 +166,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase 7 Element E2: href/src/iframe navigation implementation helpers.
     // Pure strict function bodies; domcore keeps the ordered Element member shells.
     ("domelnav.js", include_str!("js/domelnav.js")),
+    // Phase 7 Element E3: layout/scroll/geometry implementation helpers.
+    // Pure strict function bodies; domcore keeps the ordered Element member shells.
+    ("domelgeom.js", include_str!("js/domelgeom.js")),
     // Phase 7 batch 8: hit-test helper machinery — pure function cluster; the
     // Document/ShadowRoot prototype methods stay in domcore with their owners.
     ("domhit.js", include_str!("js/domhit.js")),
