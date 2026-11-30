@@ -1,20 +1,9 @@
 (function () { // @@SCOPE
-// god-file split (刀61, form state mirrors + FileList face): the four
-// nid-keyed value mirrors (_formValues/_formChecked/_formIndeterminate/
-// _fileInputs — idempotent globalThis installs plus const aliases) and the
-// FileList-shaped face: illegal-constructor ctor, prototype length/item/
-// @@iterator/@@toStringTag (M4 刀75 shape), WeakMap state, _makeFileList.
-// domcore's input value/checked/files accessors and data_transfer's
-// DataTransfer.files getter read these at runtime via the published hidden
-// globals. The globalThis.FileList install is typeof-guarded (host native
-// wins). No native marking — synthetic face.
-globalThis._formValues = globalThis._formValues || {};
-globalThis._formChecked = globalThis._formChecked || {};
-globalThis._formIndeterminate = globalThis._formIndeterminate || {};
+// File upload store (_fileInputs — holds JS File objects per nid) and the
+// FileList-shaped face (illegal-constructor ctor, prototype length/item/
+// @@iterator/@@toStringTag, WeakMap state, _makeFileList). Dirty value /
+// checked / indeterminate state lives single-sourced in Rust NodeData::Element.
 globalThis._fileInputs = globalThis._fileInputs || {};
-const _formValues = globalThis._formValues;
-const _formChecked = globalThis._formChecked;
-const _formIndeterminate = globalThis._formIndeterminate;
 const _fileInputs = globalThis._fileInputs;
 // FileList-shaped face (length/item/indexed/iterator/toStringTag), shared by
 // the input.files getter (#408 lineage) and DataTransfer.files (#58).
@@ -60,9 +49,6 @@ function _makeFileList(fs) {
   const d = (n, v) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { value: v, writable: true, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   const a = (n, get, set) => { if (own(n)) return; try { Object.defineProperty(globalThis, n, { get, set, enumerable: false, configurable: true }); hide.push(n); } catch (e) {} };
   d('_fileInputs', _fileInputs);
-  d('_formChecked', _formChecked);
-  d('_formIndeterminate', _formIndeterminate);
-  d('_formValues', _formValues);
   d('_makeFileList', _makeFileList);
 }
 // @@EXPORTS-END

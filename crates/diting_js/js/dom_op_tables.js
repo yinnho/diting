@@ -12,12 +12,6 @@ const _DOM_MUTATION_COMMANDS = new Set([
   // gCS snapshot epoch must go stale on them too (issue #29).
   "set_media_env",
   "set_viewport",
-  // The form-control dirty value mirror: paint reads it (Rust side drops
-  // the layout cache on the same command), so the snapshot epoch must
-  // count it too. set_live_checked is the same posture for the
-  // checkbox/radio dirty checkedness the widget paint reads.
-  "set_live_value",
-  "set_live_checked",
   // Focus changes what :focus/:focus-within/:focus-visible rules resolve
   // to — the getComputedStyle snapshot epoch must go stale on it (blitz#839).
   "set_focused",

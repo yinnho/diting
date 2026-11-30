@@ -430,38 +430,6 @@ pub(crate) fn dom_cmd_attr_state(
                 .unwrap_or_default();
             serde_json::to_string(&names).unwrap_or("[]".into())
         }
-        // The form-control dirty value mirrored from the bootstrap's value
-        // setter (see NodeData::Element::live_value). Not an attribute on
-        // purpose: getAttribute/outerHTML must keep showing the ORIGINAL
-        // value attribute like Chrome, while paint reads this instead.
-        "set_live_value" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            dom.with_node_mut(node_id, |n| n.set_live_value(arg2.to_string()));
-            dom.note_live_change();
-            "true".into()
-        }
-        // The checkable-input dirty checkedness mirror, same posture as
-        // set_live_value: paint reads it to draw the checkbox/radio widget
-        // state, while getAttribute/outerHTML keep showing only the parsed
-        // `checked` attribute like Chrome.
-        "set_live_checked" | "set_live_indeterminate" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            dom.with_node_mut(node_id, |n| {
-                if cmd == "set_live_checked" {
-                    n.set_live_checked(arg2 == "1")
-                } else {
-                    n.set_live_indeterminate(arg2 == "1")
-                }
-            });
-            dom.note_live_change();
-            "true".into()
-        }
         // Focus mirror (blitz#839): the bootstrap's focus()/blur() keep the
         // JS-side __diting_focused global for activeElement, and this op
         // mirrors the same fact into the tree so :focus/:focus-within/

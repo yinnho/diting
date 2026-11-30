@@ -87,9 +87,6 @@
     "_timerHeap",
     "_timerPatrol"
   ],
-  "form_state.js": [
-    "_formValues"
-  ],
   "dom_query.js": [
     "_parserVisibleIds"
   ],

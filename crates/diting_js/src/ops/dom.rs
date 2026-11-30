@@ -670,6 +670,90 @@ pub(super) fn op_document_url_typed(
     Ok(NullableStr(Some(gs.document.url().to_string())))
 }
 
+/// Form control dirty value (`NodeData::Element::live_value`), single-sourced
+/// in Rust so JS accessors, CSS selectors, and paint share one copy.
+#[diting_op]
+#[object]
+pub(super) fn op_get_live_value(
+    state: &OpState,
+    nid: i32,
+) -> Result<NullableStr, deno_error::JsErrorBox> {
+    Ok(tree_node(
+        state,
+        nid,
+        || NullableStr(None),
+        |_, n| NullableStr(n.live_value().map(str::to_string)),
+    ))
+}
+
+#[diting_op]
+pub(super) fn op_set_live_value(state: &OpState, nid: i32, #[string] value: String) {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    {
+        let gs = state.borrow::<SharedState>().clone();
+        gs.borrow().drop_layout();
+    }
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    if let Some(dom) = &gs.dom {
+        dom.with_node_mut(nid, |n| n.set_live_value(value));
+        dom.note_live_change();
+    }
+}
+
+/// Form control dirty checkedness (`-1` = unset, `0` = false, `1` = true).
+#[diting_op]
+pub(super) fn op_get_live_checked(state: &OpState, nid: i32) -> i32 {
+    tree_node(
+        state,
+        nid,
+        || -1,
+        |_, n| match n.live_checked() {
+            None => -1,
+            Some(false) => 0,
+            Some(true) => 1,
+        },
+    )
+}
+
+#[diting_op]
+pub(super) fn op_set_live_checked(state: &OpState, nid: i32, checked: bool) {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    {
+        let gs = state.borrow::<SharedState>().clone();
+        gs.borrow().drop_layout();
+    }
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    if let Some(dom) = &gs.dom {
+        dom.with_node_mut(nid, |n| n.set_live_checked(checked));
+        dom.note_live_change();
+    }
+}
+
+#[diting_op]
+pub(super) fn op_get_live_indeterminate(state: &OpState, nid: i32) -> bool {
+    tree_node(state, nid, || false, |_, n| n.live_indeterminate())
+}
+
+#[diting_op]
+pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate: bool) {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    {
+        let gs = state.borrow::<SharedState>().clone();
+        gs.borrow().drop_layout();
+    }
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    if let Some(dom) = &gs.dom {
+        dom.with_node_mut(nid, |n| n.set_live_indeterminate(indeterminate));
+        dom.note_live_change();
+    }
+}
+
 /// getElementById in one typed crossing: the tree already resolves through
 /// the id index in O(1); the string op only serialized the round trip.
 #[diting_op]
@@ -894,13 +978,7 @@ pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, _arg1: &str, _arg
     // only ever fired for the now-dead attribute commands).
     if matches!(
         cmd,
-        "set_inner_html"
-            | "set_live_value"
-            | "set_live_checked"
-            | "set_live_indeterminate"
-            | "set_focused"
-            | "set_selection"
-            | "document_write_reset"
+        "set_inner_html" | "set_focused" | "set_selection" | "document_write_reset"
     ) {
         let gs = state.borrow::<SharedState>().clone();
         gs.borrow().drop_layout();

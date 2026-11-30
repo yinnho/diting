@@ -139,7 +139,8 @@ Object.defineProperties(HTMLInputElement.prototype, {
         const fs = _fileInputs[this._nid];
         return fs && fs.length ? 'C:\\fakepath\\' + fs[0].name : '';
       }
-      if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
+      const live = _OPS.op_get_live_value(this._nid);
+      if (live !== null) return live;
       if (itype === 'checkbox' || itype === 'radio') {
         const attr = this.getAttribute('value');
         return attr !== null ? attr : 'on';
@@ -159,8 +160,8 @@ Object.defineProperties(HTMLInputElement.prototype, {
       if (_NS_DATE_VALUE_TYPES.indexOf(itype) >= 0) {
         const clean = _ns_sanitizeDateValue(itype, String(v));
         if (clean === '') _ns_dateDraft.set(this, String(v)); else _ns_dateDraft.delete(this);
-        _formValues[this._nid] = clean;
-        _domRaw('set_live_value', String(this._nid), clean);
+        _ditingMutationEpoch++;
+        _OPS.op_set_live_value(this._nid, clean);
         const rawLen = String(v).length;
         _ns_selectionStart.set(this, rawLen);
         _ns_selectionEnd.set(this, rawLen);
@@ -168,8 +169,8 @@ Object.defineProperties(HTMLInputElement.prototype, {
         return;
       }
       const shown = v === null ? '' : String(v);
-      _formValues[this._nid] = shown;
-      _domRaw('set_live_value', String(this._nid), shown);
+      _ditingMutationEpoch++;
+      _OPS.op_set_live_value(this._nid, shown);
       if (_ns_isTextEntry(this)) {
         const len = shown.length;
         _ns_selectionStart.set(this, len);
@@ -256,18 +257,22 @@ Object.defineProperties(HTMLInputElement.prototype, {
   checked: {
     configurable: true, enumerable: true,
     get() {
-      if (_formChecked[this._nid] !== undefined) return _formChecked[this._nid];
+      const c = _OPS.op_get_live_checked(this._nid);
+      if (c >= 0) return c === 1;
       return this.hasAttribute('checked');
     },
     set(v) {
-      _formChecked[this._nid] = !!v;
-      _domRaw('set_live_checked', String(this._nid), v ? '1' : '0');
+      _ditingMutationEpoch++;
+      _OPS.op_set_live_checked(this._nid, !!v);
     },
   },
   indeterminate: {
     configurable: true, enumerable: true,
-    get() { return !!_formIndeterminate[this._nid]; },
-    set(v) { _formIndeterminate[this._nid] = !!v; _domRaw('set_live_indeterminate', String(this._nid), v ? '1' : '0'); },
+    get() { return _OPS.op_get_live_indeterminate(this._nid); },
+    set(v) {
+      _ditingMutationEpoch++;
+      _OPS.op_set_live_indeterminate(this._nid, !!v);
+    },
   },
   size: {
     configurable: true, enumerable: true,
@@ -416,13 +421,14 @@ Object.defineProperties(HTMLTextAreaElement.prototype, {
   value: {
     configurable: true, enumerable: true,
     get() {
-      if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
+      const live = _OPS.op_get_live_value(this._nid);
+      if (live !== null) return live;
       return this.textContent;
     },
     set(v) {
       const shown = v === null ? '' : String(v);
-      _formValues[this._nid] = shown;
-      _domRaw('set_live_value', String(this._nid), shown);
+      _ditingMutationEpoch++;
+      _OPS.op_set_live_value(this._nid, shown);
       const len = shown.length;
       _ns_selectionStart.set(this, len);
       _ns_selectionEnd.set(this, len);
