@@ -169,9 +169,11 @@ pub(crate) fn scan_families(
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
     let mut iframes: Vec<i32> = Vec::new();
-    let mut walk = vec![root];
-    walk.extend(dom.descendants(root));
-    for nid in walk {
+    // Lazy cursor (刀5): the eager descendants() Vec this replaces allocated
+    // the whole subtree plus a scratch Vec per node — thousands of
+    // allocations per large insertion for a walk that consumes every node
+    // anyway. Order is the proven-identical preorder.
+    for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
@@ -231,9 +233,7 @@ pub(crate) fn scan_removal(
     ce_states: &std::collections::HashMap<NodeId, CeNodeState>,
 ) -> ScanPayload {
     let mut elements: Vec<i32> = Vec::new();
-    let mut walk = vec![root];
-    walk.extend(dom.descendants(root));
-    for nid in walk {
+    for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
