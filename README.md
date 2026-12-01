@@ -21,6 +21,22 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 
 An agent's total cost is browser efficiency × model efficiency. This is the browser half.
 
+## Ecosystem compatibility (Lexbench 0.4.2)
+
+Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/lexmount/Lexbench-Headless-Browser) (`0.4.2`) suite spanning raw CDP, WebDriver Classic, 13 pinned automation drivers (Playwright, Puppeteer, Selenium, chromedp, rod, chromiumoxide, Ferrum, pydoll, cdp-use, Stagehand, Chrome DevTools MCP, chrome-remote-interface, agent-browser), and 188 L2 web-platform semantic checks:
+
+| Engine | Version | Passed / Total | Pass rate |
+| --- | --- | ---: | ---: |
+| **Diting** | **0.12.0 (`dd94c1b7`)** | **1,925 / 1,928** | **99.84%** |
+| [Moli](https://github.com/lexmount/moli) | 1.1.17 | 1,795 / 1,928 | 93.10% |
+| [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% |
+| [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% |
+
+- **17 / 18 subsets at 100.00%**: all 15 external driver/tool suites (`l1.playwright` 142/142, `l1.puppeteer` 143/143, `l1.selenium` 87/87, `l1.agent_browser_tool` 78/78, `l1.chrome_devtools_mcp` 90/90, `l1.chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 92/92 each) plus all L2 web-platform suites (`188 / 188`).
+- **`l1.raw_cdp`: 372 / 375 (99.20%)** with native V8 Inspector (`Debugger.*` 26/26, `Profiler.*` 11/11, `Tracing.*` 3/3).
+- **Only 3 remaining tasks**: 2 assertions requiring `Browser.getVersion().product` to contain `"Chrome"` (Diting honestly reports `diting/0.12.0`) and 1 Service Worker runtime test (`v2_t2_net_bypass_service_worker`).
+- *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_dd94c1b7_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 5m09s) with `cargo build --release -p diting-browser --features screenshot`.
+
 ## What it does
 
 - **Full browser, no Chromium** — V8 + an owned Rust HTTP/CSS/layout/paint stack in one binary. Screenshots and rendering are built in; there is nothing to download and nothing to sandbox. Drove the most popular Chrome-based agent browser for a day and wrote down the difference first-hand: [WHY-NO-CHROMIUM.md](WHY-NO-CHROMIUM.md) — 2.4× faster cold start, one dependency instead of a second browser, flat memory curve, receipts per response

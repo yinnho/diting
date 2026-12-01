@@ -32,6 +32,22 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 
 Agent 的总成本 = 浏览器效率 × 模型效率。这里是浏览器那一半。
 
+## 生态兼容性实测（Lexbench 0.4.2）
+
+在完整 1,928 题 [Lexbench-Headless-Browser](https://github.com/lexmount/Lexbench-Headless-Browser)（`0.4.2`）评测集上覆盖原生 CDP、W3C WebDriver Classic、全部 13 大主流自动化驱动（Playwright、Puppeteer、Selenium、chromedp、rod、chromiumoxide、Ferrum、pydoll、cdp-use、Stagehand、Chrome DevTools MCP、chrome-remote-interface、agent-browser）及 188 题 L2 Web 平台语义测试：
+
+| 引擎 | 版本 | 通过 / 总题数 | 通过率 |
+| --- | --- | ---: | ---: |
+| **Diting** | **0.12.0 (`dd94c1b7`)** | **1,925 / 1,928** | **99.84%** |
+| [Moli](https://github.com/lexmount/moli) | 1.1.17 | 1,795 / 1,928 | 93.10% |
+| [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% |
+| [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% |
+
+- **17 / 18 个子集满分 100.00%**：全部 15 个外部生态驱动与工具套件（`l1.playwright` 142/142、`l1.puppeteer` 143/143、`l1.selenium` 87/87、`l1.agent_browser_tool` 78/78、`l1.chrome_devtools_mcp` 90/90、`chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 全部 92/92）及全部 L2 Web 平台测试（`188 / 188`）。
+- **`l1.raw_cdp`：372 / 375（99.20%）**，接入原生 V8 Inspector（`Debugger.*` 26/26、`Profiler.*` 11/11、`Tracing.*` 3/3）。
+- **全量仅剩 3 题**：其中 2 题硬编码要求 `Browser.getVersion().product` 包含 `"Chrome"`（Diting 坚持诚实自报 `diting/0.12.0`），另 1 题为 Service Worker 运行时（`v2_t2_net_bypass_service_worker`）。
+- *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_dd94c1b7_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 5 分 09 秒，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
+
 ## 它能做什么
 
 - **完整浏览器，不依赖 Chromium**——V8 + 自有 Rust HTTP/CSS/布局/绘制栈装进一个二进制。截图与渲染内置，无需下载任何东西、无需沙箱
