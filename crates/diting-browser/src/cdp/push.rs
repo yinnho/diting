@@ -87,6 +87,9 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                     SessionEvent::Network(row) => {
                         network_frames(&hub, 0, &hub.pages[&target], &[*row], &mut out);
                     }
+                    SessionEvent::Download(dl) => {
+                        super::download::on_download(&hub, &target, *dl, &mut out);
+                    }
                 }
             }
             for (outbox, frame) in out.spill {

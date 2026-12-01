@@ -100,6 +100,9 @@ pub enum SessionEvent {
     /// `document.write` rewrote the document: its DOMContentLoaded and
     /// load fire again, as a browser's do.
     WriteNav,
+    /// A navigation response captured as a file download (`Content-Disposition:
+    /// attachment` or `<a download>`).
+    Download(Box<diting::diting_browser::page::PageDownload>),
 }
 
 /// What moved the page within its document.

@@ -45,7 +45,9 @@ pub(super) async fn browser_method(
                 "jsVersion": "diting",
             }),
         )])),
-        "Browser.setDownloadBehavior" => download_behavior(id, session, params),
+        "Browser.setDownloadBehavior" => {
+            super::download::set_download_behavior(hub, client, id, session, params).await
+        }
         "Browser.getWindowForTarget" => {
             let _target = optional_string(params, "targetId")?;
             Ok(Out::from_frames(vec![ok(
@@ -173,25 +175,6 @@ pub(super) async fn close_engine(_hub: SharedHub, sessions: Vec<String>) {
 /// no `Browser.download*` event ever follows. A navigation that would
 /// download is not told apart either: `Page.navigate` answers
 /// `isDownload: false` whatever the response says.
-fn download_behavior(id: &Value, session: Option<&str>, params: &Value) -> Result<Out, Failure> {
-    // Every field is read before any value is looked at, as Chrome reads them.
-    let behavior = string(params, "behavior")?;
-    let path = optional_string(params, "downloadPath")?;
-    kinds(params, &[("eventsEnabled", Kind::Bool)])?;
-    if let Some(context) = optional_string(params, "browserContextId")? {
-        // No browser context here for an id to name — and Chrome says so
-        // before it speaks of a path that was not sent.
-        return Err(invalid(&format!(
-            "Failed to find browser context for id {context}"
-        )));
-    }
-    match (behavior, path) {
-        ("allow" | "allowAndName", None) => Err(invalid("downloadPath not provided")),
-        // A `behavior` Chrome does not know is taken and changes nothing there.
-        _ => Ok(Out::from_frames(vec![ok(id, session, json!({}))])),
-    }
-}
-
 /// `Target.setAutoAttach` at the browser level — a switch on the socket.
 /// On: every page the socket owns gets a session, unless one made the same
 /// way is still live. Off: the sessions it made are taken back.
@@ -272,6 +255,28 @@ async fn set_discover(
     }
     let mut out = Out::default();
     if discover {
+        let wants_browser = params
+            .get("filter")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                // CDP TargetFilter: rules are evaluated in order; first entry
+                // matching "browser" (or wildcard with no `type`) decides.
+                arr.iter()
+                    .find(|entry| {
+                        let t = entry.get("type").and_then(Value::as_str);
+                        t.is_none() || t == Some("browser")
+                    })
+                    .is_some_and(|entry| {
+                        entry.get("exclude").and_then(Value::as_bool) != Some(true)
+                    })
+            });
+        if wants_browser {
+            out.frames.push(event(
+                session,
+                "Target.targetCreated",
+                json!({ "targetInfo": browser_info(browser_id()) }),
+            ));
+        }
         let created: Vec<String> = hub
             .pages
             .values()
@@ -472,6 +477,9 @@ async fn attach_target(
         // Chrome would then answer through `Target.receivedMessageFromTarget`
         // on the calling session. Nothing here speaks that.
         return Err(format!("{METHOD}: only the flatten protocol is supported").into());
+    }
+    if target == browser_id() {
+        return attach_browser(hub, client, id, session).await;
     }
     let mut hub = hub.lock().await;
     let mut out = Out::default();

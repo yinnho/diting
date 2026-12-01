@@ -127,9 +127,21 @@ impl SessionActor {
             return;
         }
         let ran = self.page.process_pending_navigation().await;
+        let downloads = self.page.inner.take_downloads();
         let rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
             self.net_seen = last.seq;
+        }
+        if !downloads.is_empty() {
+            for row in rows {
+                let ev = SessionEvent::Network(Box::new(row));
+                self.console_subs.retain(|sub| sub.send(ev.clone()).is_ok());
+            }
+            for dl in downloads {
+                let ev = SessionEvent::Download(Box::new(dl));
+                self.console_subs.retain(|sub| sub.send(ev.clone()).is_ok());
+            }
+            return;
         }
         let landed = match ran {
             Ok(_) => Some((self.page.url(), self.page.inner.title())),

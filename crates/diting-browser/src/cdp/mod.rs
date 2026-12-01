@@ -35,6 +35,7 @@
 mod accessibility;
 mod dialog;
 mod dom;
+mod download;
 pub(crate) mod emulation;
 mod envelope;
 mod extras;
@@ -111,6 +112,7 @@ struct ClientSlot {
     auto_attach: bool,
     wait_debugger: bool,
     discover: bool,
+    download: Option<download::DownloadConfig>,
 }
 
 struct PageSlot {
@@ -274,6 +276,7 @@ impl Hub {
                 auto_attach: false,
                 wait_debugger: false,
                 discover: false,
+                download: None,
             },
         );
         let home = page.map(|target| {

@@ -25,6 +25,15 @@ mod pump;
 mod realm;
 pub use history::HistoryJump;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
+
+/// A document navigation response captured as a download (`Content-Disposition:
+/// attachment` or `<a download>`).
+#[derive(Debug, Clone)]
+pub struct PageDownload {
+    pub url: String,
+    pub suggested_filename: String,
+    pub bytes: Vec<u8>,
+}
 mod scripts;
 mod viewport;
 
@@ -218,6 +227,8 @@ pub struct Page {
     /// Pushed on every successful navigation; truncated on goBack -> new nav.
     pub history: Vec<String>,
     pub history_index: usize,
+    /// Downloads captured from `Content-Disposition: attachment` or `<a download>`.
+    pub(crate) pending_downloads: Vec<PageDownload>,
     pub(crate) network_events: Vec<NetworkEvent>,
     /// Events of the outgoing document, carried across the per-navigation
     /// reset of `network_events`. Filled at the top of `navigate_single`.
@@ -418,6 +429,7 @@ impl Page {
             pending_document: None,
             history: Vec::new(),
             history_index: 0,
+            pending_downloads: Vec::new(),
             network_events: Vec::new(),
             carried_network_events: Vec::new(),
             carried_network_url: String::new(),

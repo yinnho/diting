@@ -119,7 +119,13 @@ function _postClickActivation(el) {
     // through the hash path (pushState + hashchange + :target). javascript:
     // is not a navigation.
     if (href && !href.startsWith('javascript:')) {
-      location.assign(href);
+      if (link.hasAttribute('download')) {
+        let resolved = href;
+        try { resolved = new URL(href, globalThis.location?.href || 'about:blank').href; } catch (e) {}
+        _OPS.op_navigate(resolved, 'DOWNLOAD:' + (link.getAttribute('download') || ''), '');
+      } else {
+        location.assign(href);
+      }
       return 'link';
     }
   }

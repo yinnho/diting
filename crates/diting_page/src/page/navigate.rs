@@ -238,6 +238,12 @@ impl Page {
         }
     }
 
+    /// Drain any downloads captured during navigation (`Content-Disposition:
+    /// attachment` or `<a download>`).
+    pub fn take_downloads(&mut self) -> Vec<super::PageDownload> {
+        std::mem::take(&mut self.pending_downloads)
+    }
+
     pub async fn process_pending_navigation(&mut self) -> Result<bool, PageError> {
         // Session-history jump (history.back/forward past this document's
         // boundaries — obscura#1105): navigate to the EXISTING entry, never
@@ -844,6 +850,8 @@ impl Page {
 
         let log_method = if method.starts_with("POST_MULTIPART:") {
             "POST"
+        } else if method.starts_with("DOWNLOAD:") {
+            "GET"
         } else {
             method
         };
@@ -858,6 +866,47 @@ impl Page {
         );
         if !response.redirect_hops.is_empty() {
             self.fill_redirect_trail(response.url.to_string(), response.redirect_hops.clone());
+        }
+
+        let forced_download = method.strip_prefix("DOWNLOAD:");
+        let disposition = response
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+            .map(|(_, v)| v.as_str());
+        let is_attachment = disposition
+            .map(|d| {
+                d.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("attachment")
+            })
+            .unwrap_or(false);
+        if forced_download.is_some() || is_attachment {
+            let suggested_filename = forced_download
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| disposition.and_then(extract_disposition_filename))
+                .or_else(|| {
+                    response
+                        .url
+                        .path_segments()
+                        .and_then(|mut segs| segs.next_back())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "download".to_string());
+            self.pending_downloads.push(super::PageDownload {
+                url: response.url.to_string(),
+                suggested_filename,
+                bytes: response.body,
+            });
+            // Keep the live document intact; undo any `__virtualUrl` preview
+            // set by `location.assign` before the attachment response arrived.
+            if let Some(js) = self.js.as_mut() {
+                let _ = js.evaluate("globalThis.__virtualUrl = null;");
+            }
+            self.lifecycle = LifecycleState::Loaded;
+            return Ok(());
         }
 
         // #102: keep the hop trail for the session face — a login bounce,
@@ -1280,4 +1329,22 @@ impl Page {
             .map(|u| u.to_string())
             .unwrap_or_else(|| "about:blank".to_string())
     }
+}
+
+fn extract_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';').skip(1) {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename=") {
+            let offset = trimmed.len() - rest.len();
+            let raw = trimmed[offset..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !raw.is_empty() {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    None
 }
