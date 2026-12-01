@@ -51,12 +51,19 @@ const _dom = (cmd, a1, a2) => {
 const _nativeFns = new WeakSet();
 const _nativeFnHas = _nativeFns.has.bind(_nativeFns);
 const _nativeFnAdd = _nativeFns.add.bind(_nativeFns);
+const _nativeAliases = new WeakMap();
+const _nativeAliasHas = _nativeAliases.has.bind(_nativeAliases);
+const _nativeAliasGet = _nativeAliases.get.bind(_nativeAliases);
+const _nativeAliasSet = _nativeAliases.set.bind(_nativeAliases);
 const _origToString = Function.prototype.toString;
 // Method syntax gives the override the native function's shape: name
 // "toString", length 0, non-constructible, and no own `prototype` property
 // (upstream 846ed7d). A plain `function() {}` assignment leaks all four.
 const _functionToString = {
   toString() {
+    if (_nativeAliasHas(this)) {
+      return _origToString.call(_nativeAliasGet(this));
+    }
     if (_nativeFnHas(this)) {
       return `function ${this.name || ''}() { [native code] }`;
     }
@@ -180,7 +187,13 @@ function __accRo(C, names) {
   }
 }
 
-function _markNative(fn) { if (typeof fn === 'function') _nativeFnAdd(fn); return fn; }
+function _markNative(fn, orig) {
+  if (typeof fn === 'function') {
+    if (typeof orig === 'function') _nativeAliasSet(fn, orig);
+    else _nativeFnAdd(fn);
+  }
+  return fn;
+}
 // Flat post-bootstrap scripts (lift_own / stub_members / window_extras ...) reach it through this hidden global instead of a free
 // reference, so the dependency ratchet's cross-file load-time count stays flat. (`__diting` names are filtered from enumeration.)
 Object.defineProperty(globalThis, '__diting_markNative', { value: _markNative, writable: true, enumerable: false, configurable: true });

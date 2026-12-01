@@ -303,9 +303,15 @@ for (const _nk of Object.getOwnPropertyNames(__navStore)) {
   if (_d.get || typeof _d.value !== 'function') {
     // Attributes stay getter-only prototype accessors — page writes no-op,
     // exactly like Chrome's readonly navigator attributes (#117).
+    // Method syntax keeps getters non-constructible with no own `.prototype`
+    // and exact `get <prop>` name (CreepJS lies detector).
+    const _gn = 'get ' + _k;
+    const _g = _d.get
+      ? ({ [_gn]() { if (this !== globalThis.navigator) throw new TypeError("Illegal invocation"); return _d.get.call(__navStore); } })[_gn]
+      : ({ [_gn]() { if (this !== globalThis.navigator) throw new TypeError("Illegal invocation"); return __navStore[_k]; } })[_gn];
     Object.defineProperty(globalThis.Navigator.prototype, _k, {
       configurable: true, enumerable: true,
-      get: _d.get ? function () { return _d.get.call(__navStore); } : function () { return __navStore[_k]; },
+      get: _g,
     });
   } else {
     // WebIDL operations are writable data properties on the prototype.

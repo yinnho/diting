@@ -18,7 +18,7 @@ if (typeof ImageData === 'undefined') {
 if (typeof OffscreenCanvas === 'undefined') {
   globalThis.OffscreenCanvas = class OffscreenCanvas {
     constructor(w, h) { this.width = w; this.height = h; }
-    getContext(type) { return globalThis.document?.createElement('canvas')?.getContext(type) || null; }
+    getContext(type) { return typeof __diting_canvasGetContext === 'function' ? __diting_canvasGetContext.apply(this, arguments) : null; }
     convertToBlob() { return Promise.resolve(new Blob([''])); }
     transferToImageBitmap() { return {}; }
   };
