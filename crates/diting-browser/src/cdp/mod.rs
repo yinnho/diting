@@ -168,6 +168,9 @@ struct PageSlot {
     v8_inspector: Option<crate::session::InspectorHandle>,
     tracing_started_us: Option<u64>,
     tracing_transfer_mode: String,
+    dom_breakpoints: std::collections::HashSet<(i64, String)>,
+    event_breakpoints: std::collections::HashSet<(String, Option<String>)>,
+    xhr_breakpoints: std::collections::HashSet<String>,
 }
 
 struct World {

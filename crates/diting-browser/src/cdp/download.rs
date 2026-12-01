@@ -62,8 +62,25 @@ pub(super) fn on_download(hub: &Hub, target: &str, dl: PageDownload, out: &mut O
     let Some(page) = hub.pages.get(target) else {
         return;
     };
-    let owner = page.owner;
-    let cfg = hub.clients.get(&owner).and_then(|c| c.download.as_ref());
+    let (cfg_client, cfg) = hub
+        .clients
+        .get(&page.owner)
+        .and_then(|c| c.download.as_ref())
+        .map(|cfg| (page.owner, cfg))
+        .or_else(|| {
+            hub.sessions.values().find_map(|s| {
+                matches!(&s.attached, super::Attached::Page(tid) if tid == target)
+                    .then(|| {
+                        hub.clients
+                            .get(&s.client)
+                            .and_then(|c| c.download.as_ref())
+                            .map(|cfg| (s.client, cfg))
+                    })
+                    .flatten()
+            })
+        })
+        .unzip();
+    let cfg_client = cfg_client.unwrap_or(page.owner);
     let guid = uuid::Uuid::new_v4().to_string();
     let total_bytes = dl.bytes.len() as u64;
     let mut state = "completed";
@@ -115,7 +132,7 @@ pub(super) fn on_download(hub: &Hub, target: &str, dl: PageDownload, out: &mut O
                 hub,
                 out,
                 0,
-                (owner, level.clone()),
+                (cfg_client, level.clone()),
                 "Browser.downloadWillBegin",
                 begin_params.clone(),
             );
@@ -123,7 +140,7 @@ pub(super) fn on_download(hub: &Hub, target: &str, dl: PageDownload, out: &mut O
                 hub,
                 out,
                 0,
-                (owner, level),
+                (cfg_client, level),
                 "Browser.downloadProgress",
                 progress_params.clone(),
             );

@@ -27,6 +27,12 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Log.startViolationsReport"
             | "Log.stopViolationsReport"
             | "DOMDebugger.getEventListeners"
+            | "DOMDebugger.setDOMBreakpoint"
+            | "DOMDebugger.removeDOMBreakpoint"
+            | "DOMDebugger.setEventListenerBreakpoint"
+            | "DOMDebugger.removeEventListenerBreakpoint"
+            | "DOMDebugger.setXHRBreakpoint"
+            | "DOMDebugger.removeXHRBreakpoint"
             | "Autofill.trigger"
     )
 }
@@ -270,6 +276,51 @@ pub(super) async fn handle_page(
             out.frames
                 .push(ok(id, on, json!({ "listeners": listeners })));
             Ok(out)
+        }
+        "DOMDebugger.setDOMBreakpoint" | "DOMDebugger.removeDOMBreakpoint" => {
+            let node_id = integer(params, "nodeId")?;
+            let kind = string(params, "type")?;
+            if !matches!(
+                kind,
+                "subtree-modified" | "attribute-modified" | "node-removed"
+            ) {
+                return Err(Failure::Invalid(format!(
+                    "Invalid DOM breakpoint type: {kind}"
+                )));
+            }
+            let mut guard = hub.lock().await;
+            let page = super::page_of_mut(&mut guard, session)?;
+            let key = (node_id, kind.to_string());
+            if method == "DOMDebugger.setDOMBreakpoint" {
+                page.dom_breakpoints.insert(key);
+            } else {
+                page.dom_breakpoints.remove(&key);
+            }
+            Ok(ack(id, session))
+        }
+        "DOMDebugger.setEventListenerBreakpoint" | "DOMDebugger.removeEventListenerBreakpoint" => {
+            let event_name = string(params, "eventName")?.to_string();
+            let target_name = optional_string(params, "targetName")?.map(str::to_string);
+            let mut guard = hub.lock().await;
+            let page = super::page_of_mut(&mut guard, session)?;
+            let key = (event_name, target_name);
+            if method == "DOMDebugger.setEventListenerBreakpoint" {
+                page.event_breakpoints.insert(key);
+            } else {
+                page.event_breakpoints.remove(&key);
+            }
+            Ok(ack(id, session))
+        }
+        "DOMDebugger.setXHRBreakpoint" | "DOMDebugger.removeXHRBreakpoint" => {
+            let url = string(params, "url")?.to_string();
+            let mut guard = hub.lock().await;
+            let page = super::page_of_mut(&mut guard, session)?;
+            if method == "DOMDebugger.setXHRBreakpoint" {
+                page.xhr_breakpoints.insert(url);
+            } else {
+                page.xhr_breakpoints.remove(&url);
+            }
+            Ok(ack(id, session))
         }
         "Autofill.trigger" => {
             let field_id = integer(params, "fieldId")?;

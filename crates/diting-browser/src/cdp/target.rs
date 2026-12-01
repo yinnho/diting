@@ -490,6 +490,9 @@ async fn create_target(
         v8_inspector: None,
         tracing_started_us: None,
         tracing_transfer_mode: String::new(),
+        dom_breakpoints: std::collections::HashSet::new(),
+        event_breakpoints: std::collections::HashSet::new(),
+        xhr_breakpoints: std::collections::HashSet::new(),
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
