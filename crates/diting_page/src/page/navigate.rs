@@ -140,6 +140,9 @@ impl Page {
                 post_data: None,
                 resource_type: "Document".to_string(),
                 request_id: String::new(),
+                response_status: None,
+                response_headers: None,
+                response_body: None,
                 resolver,
             };
             if tx.send(request).is_ok() {
@@ -159,6 +162,7 @@ impl Page {
                             redirected_from: Vec::new(),
                             redirect_hops: Vec::new(),
                             request_headers: std::collections::HashMap::new(),
+                            from_cache: false,
                         });
                     }
                     Ok(Ok(diting_js::ops::InterceptResolution::Fail { reason })) => {
@@ -796,6 +800,7 @@ impl Page {
                 redirected_from: Vec::new(),
                 redirect_hops: Vec::new(),
                 request_headers: std::collections::HashMap::new(),
+                from_cache: false,
             })
         } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
             let doc_referrer = self.url.as_ref().map(|u| u.to_string());
@@ -864,6 +869,9 @@ impl Page {
             &response.request_headers,
             &response.body,
         );
+        if response.from_cache {
+            self.mark_last_network_event_from_cache();
+        }
         if !response.redirect_hops.is_empty() {
             self.fill_redirect_trail(response.url.to_string(), response.redirect_hops.clone());
         }

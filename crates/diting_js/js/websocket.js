@@ -7,6 +7,10 @@ const __acc = globalThis.__acc;
 const __accRo = globalThis.__accRo;
 
 if (typeof WebSocket === 'undefined') {
+  let _wsCdpSeq = 0;
+  const _wsCdp = (method, params) => {
+    try { _OPS.op_console_msg('debug', '\x00__diting_cdp_ev__:' + JSON.stringify({ method, params })); } catch (e) {}
+  };
   // Real page-facing WebSocket over the op_ws_* family (diting_js::ws): the
   // DDoS-Guard challenge negotiates its answer through a WS round-trip, so a
   // stub that fires `open` from a microtask and drops `send` can never finish.
@@ -60,13 +64,23 @@ if (typeof WebSocket === 'undefined') {
       // #161: send() during CONNECTING buffers (Chrome/spec) instead of
       // throwing — flushed in order when the pump reaches `open`.
       this._sendQueue = [];
+      const cdpId = 'ws-' + (++_wsCdpSeq);
+      __def(this, '_cdpId', cdpId);
+      const ts = Date.now() / 1000;
+      _wsCdp('Network.webSocketCreated', { requestId: cdpId, url: parsed.href });
+      _wsCdp('Network.webSocketWillSendHandshakeRequest', {
+        requestId: cdpId,
+        timestamp: ts,
+        wallTime: ts,
+        request: { headers: { Upgrade: 'websocket', Connection: 'Upgrade' } },
+      });
       const protocolsJson = JSON.stringify(list);
       Promise.resolve().then(() => {
         _OPS.op_ws_open(this.url, protocolsJson).then((raw) => {
           let res;
           try { res = JSON.parse(raw); } catch (e) { res = { error: 'malformed open response' }; }
           if (res.error) {
-            if (!this._terminal) this._fail();
+            if (!this._terminal) this._fail(String(res.error));
             return;
           }
           if (this._terminal) {
@@ -77,7 +91,7 @@ if (typeof WebSocket === 'undefined') {
           this._id = res.id;
           this._pump(res.id);
         }).catch((e) => {
-          if (!this._terminal) this._fail();
+          if (!this._terminal) this._fail(String(e && e.message || e));
         });
       });
       __hideOwn(this);
@@ -87,12 +101,15 @@ if (typeof WebSocket === 'undefined') {
       // manual leg, or an assigned onmessage would run twice.
       try { this.dispatchEvent(ev); } catch (e) {}
     }
-    _fail() {
+    _fail(errMsg) {
       if (this._terminal) return;
       this._terminal = true;
       __def(this, '_readyState', 3); // CLOSED
       this._id = undefined;
       this._sendQueue.length = 0; // queued CONNECTING sends die with the attempt
+      const ts = Date.now() / 1000;
+      _wsCdp('Network.webSocketFrameError', { requestId: this._cdpId, timestamp: ts, errorMessage: errMsg || 'WebSocket connection failed' });
+      _wsCdp('Network.webSocketClosed', { requestId: this._cdpId, timestamp: ts });
       this._emit(new Event('error'));
       this._fireCloseEvent(1006, '', false);
     }
@@ -102,6 +119,7 @@ if (typeof WebSocket === 'undefined') {
       __def(this, '_readyState', 3); // CLOSED
       this._id = undefined;
       this._sendQueue.length = 0;
+      _wsCdp('Network.webSocketClosed', { requestId: this._cdpId, timestamp: Date.now() / 1000 });
       this._fireCloseEvent(code, reason, wasClean);
     }
     _fireCloseEvent(code, reason, wasClean) {
@@ -118,13 +136,30 @@ if (typeof WebSocket === 'undefined') {
         if (ev.kind === 'open') {
           if (this._terminal || this._id !== id) break;
           __def(this, '_readyState', 1); // OPEN
+          _wsCdp('Network.webSocketHandshakeResponseReceived', {
+            requestId: this._cdpId,
+            timestamp: Date.now() / 1000,
+            response: { status: 101, statusText: 'Switching Protocols', headers: { upgrade: 'websocket', connection: 'Upgrade' } },
+          });
           for (const item of this._sendQueue.splice(0)) {
-            try { _OPS.op_ws_send(id, item[0], item[1]); } catch (e) { break; }
+            try {
+              _OPS.op_ws_send(id, item[0], item[1]);
+              _wsCdp('Network.webSocketFrameSent', {
+                requestId: this._cdpId,
+                timestamp: Date.now() / 1000,
+                response: { opcode: item[0] === 'binary' ? 2 : 1, mask: true, payloadData: String(item[1]) },
+              });
+            } catch (e) { break; }
           }
           __def(this, '_bufferedAmount', 0);
           this._emit(new Event('open'));
         } else if (ev.kind === 'message') {
           if (this._terminal) break;
+          _wsCdp('Network.webSocketFrameReceived', {
+            requestId: this._cdpId,
+            timestamp: Date.now() / 1000,
+            response: { opcode: ev.binary ? 2 : 1, mask: false, payloadData: String(ev.data ?? '') },
+          });
           let data = ev.data;
           if (ev.binary) {
             // Spec: binary frames surface as ArrayBuffer when binaryType is
@@ -138,6 +173,11 @@ if (typeof WebSocket === 'undefined') {
           this._emit(new MessageEvent('message', { data }));
         } else if (ev.kind === 'error') {
           if (this._terminal) break;
+          _wsCdp('Network.webSocketFrameError', {
+            requestId: this._cdpId,
+            timestamp: Date.now() / 1000,
+            errorMessage: String(ev.message || 'WebSocket error'),
+          });
           this._emit(new Event('error'));
         } else if (ev.kind === 'close') {
           const code = ev.code || 1006;
@@ -175,6 +215,11 @@ if (typeof WebSocket === 'undefined') {
         return;
       }
       _OPS.op_ws_send(this._id, kind, payload);
+      _wsCdp('Network.webSocketFrameSent', {
+        requestId: this._cdpId,
+        timestamp: Date.now() / 1000,
+        response: { opcode: kind === 'binary' ? 2 : 1, mask: true, payloadData: String(payload) },
+      });
     }
     close(code, reason) {
       if (this.readyState >= 2) return;

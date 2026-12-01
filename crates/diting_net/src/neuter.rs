@@ -71,5 +71,6 @@ pub(crate) fn neutered_tracker_response(url: &Url, resource_type: ResourceType) 
         redirected_from: Vec::new(),
         redirect_hops: Vec::new(),
         request_headers: HashMap::new(),
+        from_cache: false,
     }
 }

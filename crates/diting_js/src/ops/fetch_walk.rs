@@ -1214,6 +1214,7 @@ pub(crate) async fn fetch_url_walk(
                 redirected_from: Vec::new(),
                 redirect_hops: Vec::new(),
                 request_headers: event_request_headers.clone(),
+                from_cache: false,
             };
             cbs.fire_response(&info, &net_resp).await;
         }

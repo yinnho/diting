@@ -454,6 +454,7 @@ impl Page {
                             redirected_from: Vec::new(),
                             redirect_hops: Vec::new(),
                             request_headers: std::collections::HashMap::new(),
+                            from_cache: false,
                         };
                         return Some((idx, url, resp, None, None));
                     }
@@ -489,7 +490,21 @@ impl Page {
                             super::net::InterceptOutcome::Fulfilled(resp) => Ok(resp),
                             super::net::InterceptOutcome::Failed(err) => Err(err),
                             super::net::InterceptOutcome::Fetch(target) => {
-                                stealth.fetch_script(&target, doc_referrer.as_deref()).await
+                                if script_callbacks.intercept_tx().is_none() {
+                                    if let Some(cached) = client.cache_get(target.as_str()) {
+                                        Ok(cached)
+                                    } else {
+                                        let r = stealth
+                                            .fetch_script(&target, doc_referrer.as_deref())
+                                            .await;
+                                        if let Ok(ref resp) = r {
+                                            client.cache_maybe_store(target.as_str(), resp);
+                                        }
+                                        r
+                                    }
+                                } else {
+                                    stealth.fetch_script(&target, doc_referrer.as_deref()).await
+                                }
                             }
                         }
                     } else {
@@ -825,6 +840,9 @@ impl Page {
                         &resp.request_headers,
                         &resp.body,
                     );
+                    if resp.from_cache {
+                        self.mark_last_network_event_from_cache();
+                    }
                     if let Some(pre) = intercept_ids.get(&i) {
                         self.rekey_network_row(&row_id, pre);
                     }

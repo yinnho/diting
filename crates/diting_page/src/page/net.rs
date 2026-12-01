@@ -64,6 +64,8 @@ pub struct NetworkEvent {
     /// response completion. The HAR face reads the pair as
     /// startedDateTime + time.
     pub started: Option<f64>,
+    /// True when the response was served from the in-memory HTTP cache.
+    pub from_cache: bool,
 }
 
 /// A response body retained for `get_response_body` (upstream #360). Bodies
@@ -197,8 +199,19 @@ impl Page {
             final_url: String::new(),
             redirects: Vec::new(),
             started: None,
+            from_cache: false,
         });
         request_id
+    }
+
+    pub(super) fn mark_last_network_event_from_cache(&mut self) {
+        if let Some(row) = self.network_events.last_mut() {
+            row.from_cache = true;
+        }
+    }
+
+    pub fn set_cache_disabled(&self, disabled: bool) {
+        self.http_client.set_cache_disabled(disabled);
     }
 
     /// Fill the hops of the row just filed: a redirect chain is known
@@ -250,6 +263,7 @@ impl Page {
             final_url: String::new(),
             redirects: Vec::new(),
             started: None,
+            from_cache: false,
         });
     }
 
@@ -438,6 +452,7 @@ impl Page {
                 // #229: script rows know their dispatch time; nav rows keep
                 // None (timestamp already stamps early in their lifecycle).
                 started: Some(ev.started),
+                from_cache: false,
             });
         }
     }
@@ -641,6 +656,9 @@ pub(crate) async fn intercept_pause(
         post_data: None,
         resource_type: resource_type.to_string(),
         request_id,
+        response_status: None,
+        response_headers: None,
+        response_body: None,
         resolver,
     };
     tx.send(request).ok()?;
@@ -684,6 +702,7 @@ pub(crate) fn intercept_outcome(
             redirected_from: Vec::new(),
             redirect_hops: Vec::new(),
             request_headers: std::collections::HashMap::new(),
+            from_cache: false,
         }),
         Some(R::Fail { reason }) => InterceptOutcome::Failed(diting_net::NetError::Network(
             format!("request blocked by client, reason: {reason}"),

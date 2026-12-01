@@ -57,6 +57,9 @@ impl HttpClient {
                     // scope, so no row id can be pre-minted here: the pause
                     // pairs with no network row and clients auto-continue it.
                     request_id: String::new(),
+                    response_status: None,
+                    response_headers: None,
+                    response_body: None,
                     resolver,
                 };
                 if tx.send(request).is_ok() {
@@ -76,6 +79,7 @@ impl HttpClient {
                                 redirected_from: Vec::new(),
                                 redirect_hops: Vec::new(),
                                 request_headers: HashMap::new(),
+                                from_cache: false,
                             });
                         }
                         Ok(Ok(InterceptResolution::Fail { reason })) => {
@@ -113,7 +117,7 @@ impl HttpClient {
                         }
                         // Client answered nothing in time (or dropped the
                         // resolver): fall through — Continue semantics.
-                        Ok(Err(_)) | Err(_) => {}
+                        Ok(Ok(InterceptResolution::Auth { .. })) | Ok(Err(_)) | Err(_) => {}
                     }
                 }
             }

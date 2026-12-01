@@ -12,6 +12,7 @@
 //! response arrived; the engine's hook sits before the send).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
@@ -21,17 +22,22 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use diting::diting_js::ops::InterceptedRequest;
 use diting::diting_net::{url_pattern_matches, InterceptResolution};
 
-use super::params::{invalid, kinds, optional_boolean, optional_string, string, Kind};
-use super::{ack, deliver, page_of, page_of_mut, Failure, Out, SharedHub};
+use super::params::{
+    invalid, kinds, optional_boolean, optional_integer, optional_string, string, Kind,
+};
+use super::{ack, deliver, ok, page_of, page_of_mut, Failure, Out, SharedHub};
 use crate::session::send_command;
 
-/// One `Fetch.enable` pattern, already read for kind. `request_stage` is
-/// Chrome's word; only `"Request"` (the default) can pause here.
+/// One `Fetch.enable` pattern, already read for kind.
 #[derive(Clone)]
 struct FetchPattern {
     url_pattern: String,
     request_stage: String,
 }
+
+type StreamMap = Arc<AsyncMutex<HashMap<String, (Vec<u8>, usize)>>>;
+
+static IO_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The page-level interception state the hub keeps while any session has
 /// `Fetch` enabled: paused requests waiting for their answer, and the
@@ -40,11 +46,13 @@ struct FetchPattern {
 pub(super) struct FetchSlot {
     pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
+    handle_auth: Arc<AtomicBool>,
+    streams: StreamMap,
 }
 
 /// `Fetch.enable`: read the patterns, mark the session, arm the page's
 /// interception channel on first use, and spawn the drainer that turns
-/// engine pauses into `Fetch.requestPaused` events.
+/// engine pauses into `Fetch.requestPaused` / `Fetch.authRequired` events.
 pub(super) async fn enable(
     hub: SharedHub,
     id: &Value,
@@ -52,7 +60,7 @@ pub(super) async fn enable(
     params: &Value,
 ) -> Result<Out, Failure> {
     let patterns = patterns(params)?;
-    optional_boolean(params, "handleAuthRequests")?;
+    let auth_flag = optional_boolean(params, "handleAuthRequests")?.unwrap_or(false);
 
     // Sessions on the page that asked for pauses — the events go to all of
     // them; the first answer to a requestId resolves it (Chrome gives each
@@ -71,24 +79,31 @@ pub(super) async fn enable(
             Some(slot) => {
                 *slot.patterns.write().unwrap_or_else(|e| e.into_inner()) =
                     patterns.read().unwrap().clone();
+                slot.handle_auth.store(auth_flag, Ordering::Relaxed);
                 (None, None, None)
             }
             None => {
                 let pending = Arc::new(AsyncMutex::new(HashMap::new()));
+                let handle_auth = Arc::new(AtomicBool::new(auth_flag));
+                let streams = Arc::new(AsyncMutex::new(HashMap::new()));
                 let slot = FetchSlot {
                     pending: pending.clone(),
                     patterns: patterns.clone(),
+                    handle_auth: handle_auth.clone(),
+                    streams,
                 };
                 page.fetch = Some(slot);
                 (
                     Some(page.engine_session.clone()),
                     Some(page.target_id.clone()),
-                    Some((pending, patterns)),
+                    Some((pending, patterns, handle_auth)),
                 )
             }
         }
     };
-    if let (Some(engine), Some(target), Some((pending, patterns))) = (engine, target, spawn) {
+    if let (Some(engine), Some(target), Some((pending, patterns, handle_auth))) =
+        (engine, target, spawn)
+    {
         let (tx, rx) = mpsc::unbounded_channel();
         send_command(&engine, |reply| crate::session::SessionCommand::Page {
             op: crate::session::PageOp::FetchIntercept { tx: Some(tx) },
@@ -96,7 +111,7 @@ pub(super) async fn enable(
         })
         .await
         .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
-        drain(hub.clone(), target, rx, pending, patterns);
+        drain(hub.clone(), target, rx, pending, patterns, handle_auth);
     }
     Ok(ack(id, session))
 }
@@ -161,9 +176,86 @@ pub(super) async fn resolve(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
+    if matches!(method, "IO.read" | "IO.close") {
+        let handle = string(params, "handle")?;
+        let streams = {
+            let guard = hub.lock().await;
+            page_of(&guard, session)?
+                .fetch
+                .as_ref()
+                .map(|slot| slot.streams.clone())
+                .ok_or_else(|| Failure::from("Invalid stream handle"))?
+        };
+        if method == "IO.close" {
+            streams.lock().await.remove(handle);
+            return Ok(ack(id, session));
+        }
+        let offset = optional_integer(params, "offset")?.map(|v| v.max(0) as usize);
+        let size = optional_integer(params, "size")?
+            .map(|v| v.max(1) as usize)
+            .unwrap_or(65536);
+        let mut map = streams.lock().await;
+        let Some((bytes, cursor)) = map.get_mut(handle) else {
+            return Err(Failure::from("Invalid stream handle"));
+        };
+        let start = offset.unwrap_or(*cursor).min(bytes.len());
+        let end = (start + size).min(bytes.len());
+        let chunk = &bytes[start..end];
+        *cursor = end;
+        let eof = end >= bytes.len();
+        let (data, base64_encoded) = match std::str::from_utf8(chunk) {
+            Ok(s) => (s.to_string(), false),
+            Err(_) => (
+                base64::engine::general_purpose::STANDARD.encode(chunk),
+                true,
+            ),
+        };
+        return Ok(Out::from_frames(vec![ok(
+            id,
+            Some(session),
+            json!({ "data": data, "eof": eof, "base64Encoded": base64_encoded }),
+        )]));
+    }
+
     let request_id = string(params, "requestId")?;
+    if matches!(
+        method,
+        "Fetch.getResponseBody" | "Fetch.takeResponseBodyAsStream"
+    ) {
+        let (pending, streams) = {
+            let guard = hub.lock().await;
+            let slot = page_of(&guard, session)?
+                .fetch
+                .as_ref()
+                .ok_or_else(|| Failure::from("Invalid InterceptionId.".to_string()))?;
+            (slot.pending.clone(), slot.streams.clone())
+        };
+        let mut map = pending.lock().await;
+        let Some(req) = map.get_mut(request_id) else {
+            return Err(Failure::from("Invalid InterceptionId.".to_string()));
+        };
+        if method == "Fetch.getResponseBody" {
+            let bytes = req.response_body.as_deref().unwrap_or(&[]);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return Ok(Out::from_frames(vec![ok(
+                id,
+                Some(session),
+                json!({ "body": b64, "base64Encoded": true }),
+            )]));
+        }
+        let bytes = req.response_body.take().unwrap_or_default();
+        drop(map);
+        let handle = format!("io-{}", IO_STREAM_SEQ.fetch_add(1, Ordering::Relaxed));
+        streams.lock().await.insert(handle.clone(), (bytes, 0));
+        return Ok(Out::from_frames(vec![ok(
+            id,
+            Some(session),
+            json!({ "stream": handle }),
+        )]));
+    }
+
     let resolution = match method {
-        "Fetch.continueRequest" => {
+        "Fetch.continueRequest" | "Fetch.continueResponse" => {
             optional_string(params, "url")?;
             optional_string(params, "method")?;
             optional_string(params, "postData")?;
@@ -174,6 +266,30 @@ pub(super) async fn resolve(
                 method: optional_string(params, "method")?.map(str::to_string),
                 headers,
                 body: post_data(params)?,
+            }
+        }
+        "Fetch.continueWithAuth" => {
+            let resp = params
+                .get("authChallengeResponse")
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid("authChallengeResponse required"))?;
+            let kind = resp
+                .get("response")
+                .and_then(Value::as_str)
+                .unwrap_or("Default");
+            let cancel = kind == "CancelAuth";
+            let username = resp
+                .get("username")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let password = resp
+                .get("password")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            InterceptResolution::Auth {
+                username,
+                password,
+                cancel,
             }
         }
         "Fetch.fulfillRequest" => {
@@ -226,13 +342,90 @@ fn drain(
     mut rx: mpsc::UnboundedReceiver<InterceptedRequest>,
     pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
+    handle_auth: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mut counter = 0u64;
         while let Some(request) = rx.recv().await {
+            // 1. 401 Auth challenge pause (`response_status == Some(401)` and `response_body.is_none()`).
+            if request.response_status == Some(401) && request.response_body.is_none() {
+                if !handle_auth.load(Ordering::Relaxed) {
+                    let _ = request.resolver.send(InterceptResolution::Auth {
+                        username: None,
+                        password: None,
+                        cancel: false,
+                    });
+                    continue;
+                }
+                counter += 1;
+                let request_id = format!("interception-job-{counter}.0");
+                let origin = url::Url::parse(&request.url)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_default();
+                let realm = request
+                    .response_headers
+                    .as_ref()
+                    .and_then(|h| {
+                        h.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
+                            .map(|(_, v)| v.as_str())
+                    })
+                    .and_then(|v| v.split("realm=").nth(1))
+                    .map(|r| r.trim_matches('"').to_string())
+                    .unwrap_or_default();
+                let auth_ev = json!({
+                    "requestId": request_id,
+                    "request": {
+                        "url": request.url,
+                        "method": request.method,
+                        "headers": request.headers,
+                    },
+                    "frameId": target,
+                    "resourceType": request.resource_type,
+                    "authChallenge": {
+                        "source": "Server",
+                        "origin": origin,
+                        "scheme": "Basic",
+                        "realm": realm,
+                    },
+                });
+                let mut out = Out::default();
+                {
+                    let hub = hub.lock().await;
+                    let sessions: Vec<(u64, Option<String>)> = hub
+                        .sessions
+                        .values()
+                        .filter(|slot| slot.on(&target) && slot.fetch_on)
+                        .map(|slot| (slot.client, hub.level(Some(&slot.id))))
+                        .collect();
+                    for (client, level) in sessions {
+                        deliver(
+                            &hub,
+                            &mut out,
+                            0,
+                            (client, level),
+                            "Fetch.authRequired",
+                            auth_ev.clone(),
+                        );
+                    }
+                }
+                pending.lock().await.insert(request_id, request);
+                for (outbox, frame) in out.spill {
+                    let _ = outbox.send(frame);
+                }
+                continue;
+            }
+
+            let is_response_stage = request.response_status.is_some();
+            let stage_name = if is_response_stage {
+                "Response"
+            } else {
+                "Request"
+            };
             let pats = patterns.read().unwrap_or_else(|e| e.into_inner()).clone();
             let matched = pats.iter().any(|p| {
-                p.request_stage == "Request" && url_pattern_matches(&p.url_pattern, &request.url)
+                p.request_stage == stage_name && url_pattern_matches(&p.url_pattern, &request.url)
             });
             if !matched {
                 // Not this client's business: continue untouched, without
@@ -258,8 +451,18 @@ fn drain(
                 },
                 "frameId": target,
                 "resourceType": resource_type,
-                "requestStage": "Request",
+                "requestStage": stage_name,
             });
+            if let Some(status) = request.response_status {
+                paused["responseStatusCode"] = json!(status);
+                if let Some(hdrs) = &request.response_headers {
+                    let list: Vec<Value> = hdrs
+                        .iter()
+                        .map(|(k, v)| json!({ "name": k, "value": v }))
+                        .collect();
+                    paused["responseHeaders"] = Value::Array(list);
+                }
+            }
             if let Some(body) = &request.post_data {
                 use base64::Engine as _;
                 paused["request"]["postData"] =
@@ -346,11 +549,13 @@ fn drain(
                     }
                     paused["networkId"] = json!(network_id);
                     let page = hub.pages.get_mut(&target).expect("checked above");
-                    page.announced.insert(network_id.clone());
-                    page.announced_order.push_back(network_id.clone());
-                    while page.announced_order.len() > 1024 {
-                        if let Some(oldest) = page.announced_order.pop_front() {
-                            page.announced.remove(&oldest);
+                    let already_announced = !page.announced.insert(network_id.clone());
+                    if !already_announced {
+                        page.announced_order.push_back(network_id.clone());
+                        while page.announced_order.len() > 1024 {
+                            if let Some(oldest) = page.announced_order.pop_front() {
+                                page.announced.remove(&oldest);
+                            }
                         }
                     }
                     let sessions: Vec<(u64, Option<String>)> = hub
@@ -360,14 +565,16 @@ fn drain(
                         .map(|slot| (slot.client, hub.level(Some(&slot.id))))
                         .collect();
                     for (client, level) in sessions {
-                        deliver(
-                            &hub,
-                            &mut out,
-                            0,
-                            (client, level.clone()),
-                            "Network.requestWillBeSent",
-                            will_be_sent.clone(),
-                        );
+                        if !already_announced {
+                            deliver(
+                                &hub,
+                                &mut out,
+                                0,
+                                (client, level.clone()),
+                                "Network.requestWillBeSent",
+                                will_be_sent.clone(),
+                            );
+                        }
                         deliver(
                             &hub,
                             &mut out,

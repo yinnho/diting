@@ -83,6 +83,10 @@ impl SessionActor {
                 self.page.inner.set_storage_partition(partition);
                 Ok(())
             }
+            PageOp::CacheDisabled { disabled } => {
+                self.page.inner.set_cache_disabled(disabled);
+                Ok(())
+            }
         };
         let _ = reply.send(result);
     }

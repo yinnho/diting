@@ -30,12 +30,18 @@ pub enum InterceptResolution {
     Fail {
         reason: String,
     },
+    Auth {
+        username: Option<String>,
+        password: Option<String>,
+        cancel: bool,
+    },
 }
 
 /// A paused request surfaced to the interception channel (CDP
-/// `Fetch.requestPaused` shape). The resolver answers with an
-/// `InterceptResolution`. Field readers are the CDP layer, which mints its
-/// own pause ids; engine code only moves the struct through the channel.
+/// `Fetch.requestPaused` / `Fetch.authRequired` shape). The resolver answers
+/// with an `InterceptResolution`. Field readers are the CDP layer, which
+/// mints its own pause ids; engine code only moves the struct through the
+/// channel.
 #[derive(Debug)]
 pub struct InterceptedRequest {
     pub url: String,
@@ -54,6 +60,11 @@ pub struct InterceptedRequest {
     /// is impossible. Document pauses leave it empty too: a document's
     /// wire id is its loader's, which the CDP layer numbers itself.
     pub request_id: String,
+    /// Present for Response-stage pauses (and 401 auth challenges when
+    /// `response_body` is `None`).
+    pub response_status: Option<u16>,
+    pub response_headers: Option<HashMap<String, String>>,
+    pub response_body: Option<Vec<u8>>,
     pub resolver: tokio::sync::oneshot::Sender<InterceptResolution>,
 }
 

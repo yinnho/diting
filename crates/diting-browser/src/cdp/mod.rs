@@ -881,18 +881,24 @@ async fn page_method(
             Ok(ack(id, session))
         }
         "Network.setCacheDisabled" => {
-            // The engine keeps no HTTP cache — every request goes to the
-            // wire already — so the flag is truthful either way and the
-            // command is a read-and-ack (Playwright's `page.route` setup
-            // sends it before `Fetch.enable`).
-            boolean(params, "cacheDisabled")?;
-            Ok(ack(id, session))
+            let engine = {
+                let hub = hub.lock().await;
+                page_of(&hub, session)?.engine_session.clone()
+            };
+            let body = emulation::page_run(&engine, method, params).await?;
+            Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
         "Fetch.enable" => fetch::enable(hub, id, session, params).await,
         "Fetch.disable" => fetch::disable(hub, id, session, params).await,
-        "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" => {
-            fetch::resolve(hub, id, session, method, params).await
-        }
+        "Fetch.continueRequest"
+        | "Fetch.continueResponse"
+        | "Fetch.continueWithAuth"
+        | "Fetch.getResponseBody"
+        | "Fetch.takeResponseBodyAsStream"
+        | "Fetch.fulfillRequest"
+        | "Fetch.failRequest"
+        | "IO.read"
+        | "IO.close" => fetch::resolve(hub, id, session, method, params).await,
         "DOM.enable" => {
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
                 slot.dom_on = true;
@@ -1451,46 +1457,4 @@ fn lifecycle(frame_id: &str, loader: &str, name: &str, timestamp: f64) -> Value 
     })
 }
 
-/// The session a frame names: the one it was written for, unless that is a
-/// page websocket's root level, whose frames carry no `sessionId`.
-fn framed(session: Option<&str>) -> Option<&str> {
-    session.filter(|session| !session.starts_with(HOME_PREFIX))
-}
-
-fn ok(id: &Value, session: Option<&str>, result: Value) -> String {
-    let mut body = json!({ "id": id, "result": result });
-    if let Some(session) = framed(session) {
-        body["sessionId"] = json!(session);
-    }
-    body.to_string()
-}
-
-fn fail(id: &Value, session: Option<&str>, code: i64, message: &str) -> String {
-    let mut body = json!({
-        "id": id,
-        "error": { "code": code, "message": message }
-    });
-    if let Some(session) = framed(session) {
-        body["sessionId"] = json!(session);
-    }
-    body.to_string()
-}
-
-fn event(session: Option<&str>, method: &str, params: Value) -> String {
-    let mut body = json!({ "method": method, "params": params });
-    if let Some(session) = framed(session) {
-        body["sessionId"] = json!(session);
-    }
-    body.to_string()
-}
-
-pub(super) fn session_msg(err: crate::session::SessionError) -> String {
-    match err {
-        crate::session::SessionError::NotFound(msg)
-        | crate::session::SessionError::Expired(msg)
-        | crate::session::SessionError::ThreadDied(msg)
-        | crate::session::SessionError::Command(msg)
-        | crate::session::SessionError::Eval(msg)
-        | crate::session::SessionError::Dormant(msg) => msg,
-    }
-}
+use envelope::{event, fail, ok, session_msg};

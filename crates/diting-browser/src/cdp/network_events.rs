@@ -293,6 +293,12 @@ pub(super) fn network_frames(
             .find_map(|part| part.trim().strip_prefix("charset="))
             .unwrap_or("")
             .trim_matches('"');
+        if row.from_cache {
+            send(
+                "Network.requestServedFromCache",
+                json!({ "requestId": wire_id }),
+            );
+        }
         send(
             "Network.responseReceived",
             json!({
@@ -307,7 +313,7 @@ pub(super) fn network_frames(
                     "headers": headers(&row.response_headers),
                     "mimeType": mime,
                     "charset": charset,
-                    "fromDiskCache": false,
+                    "fromDiskCache": row.from_cache,
                     "fromServiceWorker": false,
                     "fromPrefetchCache": false,
                     "connectionReused": false,

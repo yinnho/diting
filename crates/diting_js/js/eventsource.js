@@ -7,18 +7,77 @@ const __acc = globalThis.__acc;
 const __accRo = globalThis.__accRo;
 
 if (typeof EventSource === 'undefined') {
+  let _esCdpSeq = 0;
   globalThis.EventSource = class EventSource {
     constructor(url, init) {
-      __def(this, '_url', url);
+      let resolved = String(url);
+      try { resolved = new URL(resolved, (globalThis.location && globalThis.location.href) || 'about:blank').href; } catch (e) {}
+      __def(this, '_url', resolved);
       __def(this, '_readyState', 0); // CONNECTING
       __def(this, '_withCredentials', !!(init && init.withCredentials));
       this.onopen = null; this.onmessage = null; this.onerror = null;
+      const reqId = 'sse-' + (++_esCdpSeq);
+      const origin = (function () { try { return new URL(resolved).origin; } catch (e) { return ''; } })();
+      const pageOrigin = (function () { try { return new URL((globalThis.location && globalThis.location.href) || 'about:blank').origin; } catch (e) { return ''; } })();
       Promise.resolve().then(() => {
         if (this.readyState !== 0) return;
+        const creds = this._withCredentials ? 'include' : 'same-origin';
+        return _OPS.op_fetch_url(resolved, 'GET', '{"Accept":"text/event-stream"}', '', pageOrigin, 'cors', creds, '\u0000about:client');
+      }).then((raw) => {
+        if (!raw || this.readyState === 2) return;
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch (e) {}
+        if (!parsed || !(parsed.status >= 200 && parsed.status <= 299)) {
+          __def(this, '_readyState', 2);
+          try { this.dispatchEvent(new Event('error')); } catch (e) {}
+          return;
+        }
         __def(this, '_readyState', 1); // OPEN
-        // 刀56: the native dispatch fires on* itself (handler hook) — the
-        // manual onopen call is gone or it would fire twice.
         try { this.dispatchEvent(new Event('open')); } catch (e) {}
+        const body = typeof parsed.body === 'string' ? parsed.body : '';
+        if (!body) return;
+        const blocks = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n\n');
+        let lastId = '';
+        for (let i = 0; i < blocks.length; i++) {
+          if (this.readyState === 2) break;
+          const block = blocks[i];
+          if (!block.trim()) continue;
+          let eventName = 'message';
+          const dataLines = [];
+          const lines = block.split('\n');
+          for (let j = 0; j < lines.length; j++) {
+            const line = lines[j];
+            if (!line || line.charCodeAt(0) === 58) continue; // comment ':'
+            const colon = line.indexOf(':');
+            const field = colon >= 0 ? line.slice(0, colon) : line;
+            let val = colon >= 0 ? line.slice(colon + 1) : '';
+            if (val.charCodeAt(0) === 32) val = val.slice(1);
+            if (field === 'event') eventName = val || 'message';
+            else if (field === 'data') dataLines.push(val);
+            else if (field === 'id' && !val.includes('\u0000')) lastId = val;
+          }
+          if (!dataLines.length) continue;
+          const data = dataLines.join('\n');
+          try {
+            _OPS.op_console_msg('debug', '\x00__diting_cdp_ev__:' + JSON.stringify({
+              method: 'Network.eventSourceMessageReceived',
+              params: {
+                requestId: reqId,
+                timestamp: Date.now() / 1000,
+                eventName: eventName,
+                eventId: lastId,
+                data: data,
+              },
+            }));
+          } catch (e) {}
+          try {
+            this.dispatchEvent(new MessageEvent(eventName, { data, origin, lastEventId: lastId }));
+          } catch (e) {}
+        }
+      }).catch(() => {
+        if (this.readyState === 2) return;
+        __def(this, '_readyState', 2);
+        try { this.dispatchEvent(new Event('error')); } catch (e) {}
       });
       __hideOwn(this);
     }

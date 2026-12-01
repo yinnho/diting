@@ -94,9 +94,15 @@ fn routing_hint(text: &str) -> (Option<String>, bool) {
     let bypass = matches!(
         method,
         "Fetch.continueRequest"
+            | "Fetch.continueResponse"
+            | "Fetch.continueWithAuth"
+            | "Fetch.getResponseBody"
+            | "Fetch.takeResponseBodyAsStream"
             | "Fetch.fulfillRequest"
             | "Fetch.failRequest"
             | "Fetch.disable"
+            | "IO.read"
+            | "IO.close"
             | "Page.handleJavaScriptDialog"
             | "Target.closeTarget"
             | "Browser.close"
@@ -241,5 +247,49 @@ impl<'de> serde::de::Visitor<'de> for Written {
             entries.push(entry);
         }
         Ok(Written(entries))
+    }
+}
+
+/// The session a frame names: the one it was written for, unless that is a
+/// page websocket's root level, whose frames carry no `sessionId`.
+fn framed(session: Option<&str>) -> Option<&str> {
+    session.filter(|session| !session.starts_with(super::HOME_PREFIX))
+}
+
+pub(in crate::cdp) fn ok(id: &Value, session: Option<&str>, result: Value) -> String {
+    let mut body = json!({ "id": id, "result": result });
+    if let Some(session) = framed(session) {
+        body["sessionId"] = json!(session);
+    }
+    body.to_string()
+}
+
+pub(in crate::cdp) fn fail(id: &Value, session: Option<&str>, code: i64, message: &str) -> String {
+    let mut body = json!({
+        "id": id,
+        "error": { "code": code, "message": message }
+    });
+    if let Some(session) = framed(session) {
+        body["sessionId"] = json!(session);
+    }
+    body.to_string()
+}
+
+pub(in crate::cdp) fn event(session: Option<&str>, method: &str, params: Value) -> String {
+    let mut body = json!({ "method": method, "params": params });
+    if let Some(session) = framed(session) {
+        body["sessionId"] = json!(session);
+    }
+    body.to_string()
+}
+
+pub(in crate::cdp) fn session_msg(err: crate::session::SessionError) -> String {
+    match err {
+        crate::session::SessionError::NotFound(msg)
+        | crate::session::SessionError::Expired(msg)
+        | crate::session::SessionError::ThreadDied(msg)
+        | crate::session::SessionError::Command(msg)
+        | crate::session::SessionError::Eval(msg)
+        | crate::session::SessionError::Dormant(msg) => msg,
     }
 }

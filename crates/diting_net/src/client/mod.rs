@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::cookies::CookieJar;
 
+mod cache;
 pub(crate) mod metadata;
 mod observer;
 pub mod policy;
@@ -189,6 +190,8 @@ pub struct Response {
     /// blocks, intercept fulfillments) carry an honest empty map: no
     /// request went on any wire.
     pub request_headers: HashMap<String, String>,
+    /// True when this response was served from the bounded in-memory HTTP cache.
+    pub from_cache: bool,
 }
 
 impl Response {
@@ -261,6 +264,7 @@ pub(crate) async fn fetch_file_url(url: &Url) -> Result<Response, NetError> {
         redirected_from: Vec::new(),
         redirect_hops: Vec::new(),
         request_headers: HashMap::new(),
+        from_cache: false,
     })
 }
 
@@ -321,6 +325,7 @@ pub struct HttpClient {
     /// once on first need, sharing this client's cookie jar and proxy
     /// posture.
     stealth_transport: tokio::sync::OnceCell<Arc<crate::StealthHttpClient>>,
+    http_cache: cache::HttpCache,
 }
 
 impl HttpClient {
@@ -367,7 +372,20 @@ impl HttpClient {
             tls_fingerprint: None,
             emulate_chrome: false,
             stealth_transport: tokio::sync::OnceCell::new(),
+            http_cache: cache::HttpCache::new(),
         }
+    }
+
+    pub fn set_cache_disabled(&self, disabled: bool) {
+        self.http_cache.set_disabled(disabled);
+    }
+
+    pub fn cache_get(&self, url: &str) -> Option<Response> {
+        self.http_cache.get(url)
+    }
+
+    pub fn cache_maybe_store(&self, url: &str, response: &Response) {
+        self.http_cache.maybe_store(url, response);
     }
 
     fn base_builder(&self) -> diting_wire::ClientBuilder {
@@ -711,6 +729,12 @@ impl HttpClient {
 
         let mut method = initial_method;
         let mut body = initial_body;
+        let is_plain_get = method == Method::GET && body.is_none();
+        if is_plain_get && callbacks.and_then(|c| c.intercept_tx()).is_none() {
+            if let Some(cached) = self.http_cache.get(url.as_str()) {
+                return Ok(cached);
+            }
+        }
         if self.block_trackers {
             if let Some(host) = url.host_str() {
                 if crate::blocklist::is_blocked(host) {
@@ -727,6 +751,7 @@ impl HttpClient {
                         redirected_from: Vec::new(),
                         redirect_hops: Vec::new(),
                         request_headers: HashMap::new(),
+                        from_cache: false,
                     });
                 }
             }
@@ -987,6 +1012,9 @@ impl HttpClient {
                         resource_type: resource_type.as_str().to_string(),
                         // See the plain-arm hook above: no row id here.
                         request_id: String::new(),
+                        response_status: None,
+                        response_headers: None,
+                        response_body: None,
                         resolver,
                     };
                     if tx.send(request).is_ok() {
@@ -1006,6 +1034,7 @@ impl HttpClient {
                                     redirected_from: redirects,
                                     redirect_hops,
                                     request_headers: wire_headers,
+                                    from_cache: false,
                                 });
                             }
                             Ok(Ok(InterceptResolution::Fail { reason })) => {
@@ -1062,7 +1091,7 @@ impl HttpClient {
                             // Client answered nothing in time (or dropped
                             // the resolver): fall through to the real
                             // request — Continue semantics.
-                            Ok(Err(_)) | Err(_) => {}
+                            Ok(Ok(InterceptResolution::Auth { .. })) | Ok(Err(_)) | Err(_) => {}
                         }
                     }
                 }
@@ -1200,7 +1229,11 @@ impl HttpClient {
                 redirected_from: redirects,
                 redirect_hops,
                 request_headers: wire_headers,
+                from_cache: false,
             };
+            if is_plain_get {
+                self.http_cache.maybe_store(url.as_str(), &response);
+            }
 
             // Passive on_response observers: fired with the completed final
             // response (post-redirect, body read).

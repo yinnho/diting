@@ -578,6 +578,7 @@ impl StealthHttpClient {
                         redirected_from: Vec::new(),
                         redirect_hops: Vec::new(),
                         request_headers: HashMap::new(),
+                        from_cache: false,
                     });
                 }
             }
@@ -1037,6 +1038,7 @@ impl StealthHttpClient {
                 redirected_from: redirects,
                 redirect_hops,
                 request_headers: wire_headers,
+                from_cache: false,
             });
         }
 

@@ -173,6 +173,53 @@ impl AsyncWrite for WsStream {
     }
 }
 
+/// Normalizes an opening `HTTP/1.0 101` upgrade status line to `HTTP/1.1 101`
+/// so servers whose HTTP library defaults to HTTP/1.0 (e.g. Python BaseHTTP)
+/// interoperate with `tokio_tungstenite`, matching Chromium's upgrade parser.
+struct LenientUpgradeStream {
+    inner: WsStream,
+    checked_head: bool,
+}
+
+impl AsyncRead for LenientUpgradeStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if !self.checked_head && matches!(res, Poll::Ready(Ok(()))) {
+            let newly = &mut buf.filled_mut()[before..];
+            if newly.len() >= 12 {
+                self.checked_head = true;
+                if &newly[..12] == b"HTTP/1.0 101" {
+                    newly[7] = b'1';
+                }
+            } else if !newly.is_empty() {
+                self.checked_head = true;
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for LenientUpgradeStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 fn deliver(tx: &mpsc::UnboundedSender<WsInbound>, count: &AtomicUsize, ev: WsInbound) -> bool {
     if count.load(Ordering::Relaxed) >= WS_INBOUND_CAP {
         return false;
@@ -326,7 +373,10 @@ impl WsConnectJob {
         mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
     ) {
         let connect = async {
-            let stream = self.dial().await?;
+            let stream = LenientUpgradeStream {
+                inner: self.dial().await?,
+                checked_head: false,
+            };
             tokio_tungstenite::client_async(self.request.clone(), stream)
                 .await
                 .map(|(ws, _)| ws)

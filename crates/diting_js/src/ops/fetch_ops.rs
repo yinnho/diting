@@ -440,6 +440,7 @@ pub(crate) async fn op_fetch_url_body(
     // the pause with the row's network frames — the row itself is written
     // only after the fetch lands, and recording rekeys to this id.
     let mut intercept_row_id: Option<String> = None;
+    let intercept_tx_post = intercept_tx.clone();
     if let Some(tx) = intercept_tx {
         let mut request_headers_view: HashMap<String, String> =
             serde_json::from_str(&headers_json).unwrap_or_default();
@@ -461,6 +462,9 @@ pub(crate) async fn op_fetch_url_body(
             },
             resource_type: "Fetch".to_string(),
             request_id: row_id.clone(),
+            response_status: None,
+            response_headers: None,
+            response_body: None,
             resolver: resolve_tx,
         };
         if tx.send(intercepted).is_ok() {
@@ -559,7 +563,7 @@ pub(crate) async fn op_fetch_url_body(
                 }
                 // Client answered nothing in time (or dropped the resolver):
                 // fall through to the real request, i.e. Continue semantics.
-                Ok(Err(_)) | Err(_) => {}
+                Ok(Ok(diting_net::InterceptResolution::Auth { .. })) | Ok(Err(_)) | Err(_) => {}
             }
         }
     }
@@ -696,7 +700,7 @@ pub(crate) async fn op_fetch_url_body(
         started_unix,
     };
 
-    let outcome = match fetch_url_walk(&mut deps).await {
+    let mut outcome = match fetch_url_walk(&mut deps).await {
         Ok(outcome) => outcome,
         Err(e) => {
             replay_fetch_failures(&state.borrow(), &deps.failures);
@@ -704,6 +708,135 @@ pub(crate) async fn op_fetch_url_body(
             return Err(e);
         }
     };
+    // CDP Fetch 401 auth challenge + Response-stage interception.
+    if let Some(tx) = intercept_tx_post {
+        let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`).
+        if let Some(ev) = outcome.network.as_ref().filter(|e| e.status == 401) {
+            let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+            let req = InterceptedRequest {
+                url: ev.final_url.clone(),
+                method: ev.method.clone(),
+                headers: ev.request_headers.clone(),
+                post_data: None,
+                resource_type: "Fetch".to_string(),
+                request_id: intercept_row_id.clone().unwrap_or_default(),
+                response_status: Some(401),
+                response_headers: Some(ev.response_headers.clone()),
+                response_body: None,
+                resolver: resolve_tx,
+            };
+            if tx.send(req).is_ok() {
+                if let Ok(Ok(InterceptResolution::Auth {
+                    username: Some(user),
+                    password,
+                    cancel: false,
+                })) =
+                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx)
+                        .await
+                {
+                    let creds = format!("{user}:{}", password.unwrap_or_default());
+                    deps.custom_headers.insert(
+                        "Authorization".to_string(),
+                        format!("Basic {}", BASE64.encode(creds.as_bytes())),
+                    );
+                    if let Ok(retried) = fetch_url_walk(&mut deps).await {
+                        outcome = retried;
+                    }
+                }
+            }
+        }
+        // 2. Response-stage pause (`requestStage: "Response"`).
+        if let Some(ev) = outcome.network.as_ref() {
+            let raw_body = BASE64.decode(&ev.resp_body_base64).unwrap_or_default();
+            let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+            let req = InterceptedRequest {
+                url: ev.final_url.clone(),
+                method: ev.method.clone(),
+                headers: ev.request_headers.clone(),
+                post_data: None,
+                resource_type: "Fetch".to_string(),
+                request_id: intercept_row_id.clone().unwrap_or_default(),
+                response_status: Some(ev.status),
+                response_headers: Some(ev.response_headers.clone()),
+                response_body: Some(raw_body),
+                resolver: resolve_tx,
+            };
+            if tx.send(req).is_ok() {
+                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx)
+                    .await
+                {
+                    Ok(Ok(InterceptResolution::Fulfill {
+                        status,
+                        headers: h,
+                        body: b,
+                    })) => {
+                        let body_b64 = BASE64.encode(&b);
+                        let url_copy = ev.final_url.clone();
+                        let method_copy = ev.method.clone();
+                        let req_hdrs = ev.request_headers.clone();
+                        let recorded = record_fetch_network_event(
+                            &state.borrow(),
+                            &FetchNetworkEvent {
+                                url: url_copy.clone(),
+                                method: method_copy,
+                                status,
+                                response_headers: h.clone(),
+                                request_headers: req_hdrs,
+                                body_size: b.len(),
+                                stored_text: None,
+                                resp_body_base64: body_b64.clone(),
+                                final_url: url_copy.clone(),
+                                redirects: Vec::new(),
+                                started: started_unix,
+                            },
+                        );
+                        if let Some(pre) = &intercept_row_id {
+                            rekey_js_network_row(&state.borrow(), &recorded, pre);
+                        }
+                        let resp = serde_json::json!({
+                            "status": status,
+                            "bodyBase64": body_b64,
+                            "url": url_copy,
+                            "headers": h,
+                        })
+                        .to_string();
+                        push_fetch_settlement(&state, &settle_key, resp.clone());
+                        return Ok(resp);
+                    }
+                    Ok(Ok(InterceptResolution::Fail { reason })) => {
+                        let error = format!("request blocked by client, reason: {reason}");
+                        let recorded = record_failed_fetch(
+                            &state.borrow(),
+                            &FetchFailure {
+                                url: ev.final_url.clone(),
+                                method: ev.method.clone(),
+                                reason: error.clone(),
+                                kind: diting_net::NetFailure::Other,
+                                final_url: ev.final_url.clone(),
+                                redirects: Vec::new(),
+                                started: started_unix,
+                            },
+                        );
+                        if let Some(pre) = &intercept_row_id {
+                            rekey_js_network_row(&state.borrow(), &recorded, pre);
+                        }
+                        let resp = serde_json::json!({
+                            "status": 0,
+                            "body": "",
+                            "url": ev.final_url,
+                            "blocked": true,
+                            "error": error,
+                        })
+                        .to_string();
+                        push_fetch_settlement(&state, &settle_key, resp.clone());
+                        return Ok(resp);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     replay_fetch_failures(&state.borrow(), &deps.failures);
     if let Some(ev) = outcome.network.as_ref() {
         let request_id = record_fetch_network_event(&state.borrow(), ev);

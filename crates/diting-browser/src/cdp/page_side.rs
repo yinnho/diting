@@ -96,6 +96,8 @@ fn emit_internal_console(
                     |slot| {
                         if method.starts_with("Page.") {
                             slot.page_on
+                        } else if method.starts_with("Network.") {
+                            slot.network_on
                         } else if method.starts_with("Runtime.") {
                             slot.runtime_on
                         } else if method.starts_with("Audits.") {

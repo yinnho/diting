@@ -575,6 +575,7 @@ mod tests {
             final_url: String::new(),
             redirects: Vec::new(),
             started: None,
+            from_cache: false,
         }
     }
 

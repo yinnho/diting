@@ -162,6 +162,8 @@ pub enum PageOp {
     },
     /// Scope `localStorage` to a CDP BrowserContext partition.
     StoragePartition { partition: Option<String> },
+    /// `Network.setCacheDisabled`: bypass the in-memory HTTP GET cache.
+    CacheDisabled { disabled: bool },
 }
 
 /// CDP `Network.*` / `Storage.*` cookie operations executed against the

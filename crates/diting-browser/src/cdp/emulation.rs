@@ -172,6 +172,10 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
             }
             Ok(PageOp::ExtraHeaders { headers })
         }
+        "Network.setCacheDisabled" => {
+            let disabled = boolean(params, "cacheDisabled")?;
+            Ok(PageOp::CacheDisabled { disabled })
+        }
         _ => Err(Failure::from(format!("'{method}' is not a page command"))),
     }
 }
