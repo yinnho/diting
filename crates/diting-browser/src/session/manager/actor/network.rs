@@ -128,6 +128,23 @@ impl SessionActor {
         let _ = reply.send(self.page.inner.load_network_resource(&url).await);
     }
 
+    pub(super) fn on_attach_inspector(
+        &mut self,
+        sink: diting::diting_js::NotificationSink,
+        reply: oneshot::Sender<Result<crate::session::commands::InspectorHandle, String>>,
+    ) {
+        let _ = reply.send(self.page.inner.attach_inspector(sink));
+    }
+
+    pub(super) fn on_v8_inspector(
+        &mut self,
+        call_id: i32,
+        message: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    ) {
+        let _ = reply.send(self.page.inner.inspector_dispatch(call_id, &message));
+    }
+
     /// Follow a navigation the page queued for itself — a link clicked, a
     /// `location` assigned by a script — and tell the subscribers how it
     /// went, with the request rows it filed. A command's own handler

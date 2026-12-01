@@ -1626,12 +1626,8 @@ async fn a_call_chrome_takes_is_taken() {
 /// command named. Not an empty ok, and not an error about the session. One
 /// leaves this list only on purpose, when it is answered.
 const NOT_ANSWERED: &[(&str, Level)] = &[
-    ("Debugger.enable", Level::Page),
-    ("Profiler.enable", Level::Page),
-    ("Tracing.start", Level::Page),
     ("Page.setFontFamilies", Level::Page),
     ("Page.addScriptToEvaluateOnLoad", Level::Page),
-    ("Runtime.setAsyncCallStackDepth", Level::Page),
     ("Runtime.terminateExecution", Level::Page),
     ("Runtime.getIsolateId", Level::Page),
 ];

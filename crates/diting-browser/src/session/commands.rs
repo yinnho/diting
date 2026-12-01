@@ -248,6 +248,12 @@ pub struct CallOnRequest {
 /// `(status, headers, body)` returned by `Network.loadNetworkResource`.
 pub type LoadedNetworkResource = (u16, std::collections::HashMap<String, String>, Vec<u8>);
 
+/// `(pause_tx, paused_flag)` returned when attaching the native V8 Inspector.
+pub type InspectorHandle = (
+    std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+
 pub enum SessionCommand {
     Navigate {
         url: String,
@@ -577,6 +583,17 @@ pub enum SessionCommand {
     LoadNetworkResource {
         url: String,
         reply: oneshot::Sender<Result<LoadedNetworkResource, String>>,
+    },
+    /// Attach the native V8 Inspector to the page's live isolate.
+    AttachInspector {
+        sink: diting::diting_js::NotificationSink,
+        reply: oneshot::Sender<Result<InspectorHandle, String>>,
+    },
+    /// Dispatch a CDP JSON message into the native V8 Inspector session.
+    V8Inspector {
+        call_id: i32,
+        message: String,
+        reply: oneshot::Sender<Result<String, String>>,
     },
     /// Push this session's page events to `sink` from now on, whether or
     /// not a command is in flight. The subscription ends when the

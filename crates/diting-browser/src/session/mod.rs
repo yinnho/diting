@@ -25,8 +25,8 @@ mod state;
 mod tests;
 
 pub use commands::{
-    CallOnRequest, CdpCookieOp, EmulateOp, HandleParts, PageOp, SameDocumentKind, ScrollDirection,
-    SessionCommand, SessionEvent,
+    CallOnRequest, CdpCookieOp, EmulateOp, HandleParts, InspectorHandle, PageOp, SameDocumentKind,
+    ScrollDirection, SessionCommand, SessionEvent,
 };
 pub(crate) use interact::{
     mouse_button_code, mouse_button_mask, mouse_down_js, mouse_move_js, mouse_up_js, INPUT_HELPERS,

@@ -413,6 +413,8 @@ pub(super) fn session_thread(
                         SessionCommand::ResponseBody { request_id, reply } => actor.on_response_body(request_id, reply),
                         SessionCommand::RequestPostData { request_id, reply } => actor.on_request_post_data(request_id, reply),
                         SessionCommand::LoadNetworkResource { url, reply } => actor.on_load_network_resource(url, reply).await,
+                        SessionCommand::AttachInspector { sink, reply } => actor.on_attach_inspector(sink, reply),
+                        SessionCommand::V8Inspector { call_id, message, reply } => actor.on_v8_inspector(call_id, message, reply),
                         SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
                         SessionCommand::PageMetrics { reply } => actor.on_page_metrics(reply).await,

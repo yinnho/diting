@@ -408,6 +408,25 @@ pub(super) fn network_frames(
     }
 }
 
+/// Remember which engine row the current loader's document is told as, so
+/// `Network.getResponseBody` can translate the wire id back.
+pub(super) fn remember_doc_rows(page: &mut PageSlot, rows: &[NetworkEvent]) {
+    let loader = loader_of(page);
+    for row in rows {
+        if row.resource_type == "Document" {
+            page.doc_rows.insert(loader.clone(), row.request_id.clone());
+        }
+    }
+    if page.doc_rows.len() > 16 {
+        let keep_from = page.loader.saturating_sub(16);
+        page.doc_rows.retain(|wire, _| {
+            wire.strip_prefix("ldr")
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n >= keep_from)
+        });
+    }
+}
+
 /// `Network.getResponseBody`: the body the page kept for the request, as
 /// Chrome words it — text as is, anything else base64. A request nothing
 /// was kept for is `No resource with given identifier found`, enabled or

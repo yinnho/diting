@@ -54,6 +54,7 @@
 
 pub mod driver;
 pub mod foreground;
+pub mod inspector;
 pub mod modules;
 pub mod op_glue;
 pub mod op_reg;

@@ -106,7 +106,10 @@ fn routing_hint(text: &str) -> (Option<String>, bool) {
             | "Page.handleJavaScriptDialog"
             | "Target.closeTarget"
             | "Browser.close"
-    );
+    ) || method.starts_with("Debugger.")
+        || method.starts_with("Profiler.")
+        || method.starts_with("Tracing.")
+        || method == "Runtime.setAsyncCallStackDepth";
     (session, bypass)
 }
 

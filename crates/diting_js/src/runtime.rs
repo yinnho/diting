@@ -513,6 +513,23 @@ impl JsRuntime {
         }
         result.map_err(|e| format!("Event loop error: {}", e))
     }
+
+    /// Attach the native V8 Inspector to this realm's isolate and return the
+    /// pause bypass channel + paused state flag.
+    pub fn attach_inspector(
+        &mut self,
+        sink: diting_runtime::inspector::NotificationSink,
+    ) -> (
+        std::sync::mpsc::Sender<diting_runtime::inspector::InspectorCommand>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.runtime.attach_inspector(sink)
+    }
+
+    /// Dispatch a raw CDP JSON protocol message into the native V8 Inspector.
+    pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
+        self.runtime.inspector_dispatch(call_id, message)
+    }
 }
 
 impl Default for JsRuntime {

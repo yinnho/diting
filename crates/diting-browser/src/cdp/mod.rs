@@ -43,6 +43,7 @@ mod extras;
 mod fetch;
 mod frames;
 mod inspector_extra;
+mod inspector_v8;
 mod network_events;
 mod objects;
 mod page_side;
@@ -164,6 +165,9 @@ struct PageSlot {
     io_streams: fetch::StreamMap,
     ignore_input_events: bool,
     intercept_file_chooser: bool,
+    v8_inspector: Option<crate::session::InspectorHandle>,
+    tracing_started_us: Option<u64>,
+    tracing_transfer_mode: String,
 }
 
 struct World {
@@ -216,6 +220,8 @@ struct SessionSlot {
     dom_on: bool,
     log_on: bool,
     audits_on: bool,
+    debugger_on: bool,
+    profiler_on: bool,
     /// `Target.setAutoAttach({ waitForDebuggerOnStart: true })` attached this
     /// session; cleared on `Runtime.runIfWaitingForDebugger`.
     waiting_for_debugger: bool,
@@ -238,6 +244,8 @@ impl SessionSlot {
             dom_on: false,
             log_on: false,
             audits_on: false,
+            debugger_on: false,
+            profiler_on: false,
             waiting_for_debugger: false,
         }
     }
@@ -876,6 +884,9 @@ async fn page_method(
         m if inspector_extra::is_handled(m) => {
             inspector_extra::handle_page(hub, id, session, m, params).await
         }
+        m if inspector_v8::is_handled(m) => {
+            inspector_v8::handle_page(hub, id, session, m, params).await
+        }
         "Security.setIgnoreCertificateErrors" => {
             let engine = {
                 let hub = hub.lock().await;
@@ -1422,27 +1433,7 @@ fn loader_of(page: &PageSlot) -> String {
     format!("ldr{}", page.loader)
 }
 
-/// Remember which engine row the current loader's document is told as, so
-/// `Network.getResponseBody` can translate the wire id back. Rows of one
-/// navigation share the loader, and only document rows are told under it.
-/// The table keeps the recent few: a client that asks for a body does it
-/// soon after the response, and the map must not grow with every visit.
-fn remember_doc_rows(page: &mut PageSlot, rows: &[diting::diting_browser::page::NetworkEvent]) {
-    let loader = loader_of(page);
-    for row in rows {
-        if row.resource_type == "Document" {
-            page.doc_rows.insert(loader.clone(), row.request_id.clone());
-        }
-    }
-    if page.doc_rows.len() > 16 {
-        let keep_from = page.loader.saturating_sub(16);
-        page.doc_rows.retain(|wire, _| {
-            wire.strip_prefix("ldr")
-                .and_then(|n| n.parse::<u64>().ok())
-                .is_some_and(|n| n >= keep_from)
-        });
-    }
-}
+use network_events::remember_doc_rows;
 
 /// The frame a page is: the main frame, with the target's id.
 fn frame_of(page: &PageSlot) -> Value {

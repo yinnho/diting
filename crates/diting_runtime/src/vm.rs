@@ -548,6 +548,8 @@ pub fn create_snapshot(scripts: &[(&str, &str)], consts: &[&'static v8::OneByteC
 /// A bare V8 isolate driven by our loop. Single-threaded by design, like
 /// everything that lives next to an isolate.
 pub struct Vm {
+    /// V8 Inspector bridge — MUST drop before `isolate`.
+    inspector: Option<crate::inspector::InspectorBridge>,
     isolate: v8::OwnedIsolate,
     context: v8::Global<v8::Context>,
     settle_fn: v8::Global<v8::Function>,
@@ -677,6 +679,7 @@ impl Vm {
             v8::Global::new(cs, settle_fn)
         };
         Ok(Self {
+            inspector: None,
             isolate,
             context,
             settle_fn,
@@ -691,6 +694,37 @@ impl Vm {
     /// [`Vm::poll`], in completion order.
     pub fn settle(&mut self, triplet: Triplet) {
         self.queue.push(triplet);
+    }
+
+    /// Lazily attach the native V8 Inspector to this isolate, set the live
+    /// notification sink, and return the pause bypass handle.
+    pub fn attach_inspector(
+        &mut self,
+        sink: crate::inspector::NotificationSink,
+    ) -> (
+        std::sync::mpsc::Sender<crate::inspector::InspectorCommand>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        if self.inspector.is_none() {
+            let bridge =
+                crate::inspector::InspectorBridge::create(&mut self.isolate, &self.context);
+            self.inspector = Some(bridge);
+        }
+        let bridge = self.inspector.as_ref().expect("just created");
+        bridge.set_notification_sink(sink);
+        bridge.pause_handle()
+    }
+
+    /// Dispatch a CDP protocol JSON message directly into the V8 Inspector
+    /// session (`Debugger.*`, `Profiler.*`, `Runtime.setAsyncCallStackDepth`).
+    pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
+        if self.inspector.is_none() {
+            let bridge =
+                crate::inspector::InspectorBridge::create(&mut self.isolate, &self.context);
+            self.inspector = Some(bridge);
+        }
+        let bridge = self.inspector.as_ref().expect("just created");
+        bridge.dispatch(call_id, message)
     }
 
     pub fn pending(&self) -> usize {

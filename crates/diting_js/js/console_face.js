@@ -43,6 +43,9 @@ const _consoleFn = (level, args) => {
   }
 };
 
+const _v8Profile = globalThis.console && globalThis.console.profile;
+const _v8ProfileEnd = globalThis.console && globalThis.console.profileEnd;
+
 globalThis.console = {
   log: (...a) => _consoleFn("log", a), warn: (...a) => _consoleFn("warn", a),
   error: (...a) => _consoleFn("error", a), info: (...a) => _consoleFn("log", a),
@@ -50,6 +53,8 @@ globalThis.console = {
   dir: () => {}, trace: () => {}, table: () => {}, group: () => {},
   groupEnd: () => {}, groupCollapsed: () => {}, time: () => {}, timeEnd: () => {},
   timeLog: () => {}, count: () => {}, countReset: () => {}, clear: () => {},
+  profile: function (...a) { if (typeof _v8Profile === "function") return _v8Profile.apply(this, a); },
+  profileEnd: function (...a) { if (typeof _v8ProfileEnd === "function") return _v8ProfileEnd.apply(this, a); },
   assert: (c, ...a) => { if (!c) _consoleFn("error", ["Assertion failed:", ...a]); },
   createTask(name) {
     // Chrome 130+ Console.createTask: a task carries a stack capture for

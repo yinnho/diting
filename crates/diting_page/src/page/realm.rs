@@ -400,4 +400,40 @@ impl Page {
             js.set_storage_partition(partition);
         }
     }
+
+    /// Attach the native V8 Inspector to this page's live JS realm.
+    #[allow(clippy::type_complexity)]
+    pub fn attach_inspector(
+        &mut self,
+        sink: diting_js::NotificationSink,
+    ) -> Result<
+        (
+            std::sync::mpsc::Sender<diting_js::InspectorCommand>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ),
+        String,
+    > {
+        self.materialize_deferred_realm();
+        if self.js.is_none() {
+            self.init_js();
+        }
+        let js = self
+            .js
+            .as_mut()
+            .ok_or_else(|| "JS runtime unavailable".to_string())?;
+        Ok(js.attach_inspector(sink))
+    }
+
+    /// Dispatch a CDP JSON protocol message into the page's V8 Inspector.
+    pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
+        self.materialize_deferred_realm();
+        if self.js.is_none() {
+            self.init_js();
+        }
+        let js = self
+            .js
+            .as_mut()
+            .ok_or_else(|| "JS runtime unavailable".to_string())?;
+        js.inspector_dispatch(call_id, message)
+    }
 }

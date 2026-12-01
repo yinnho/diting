@@ -487,6 +487,9 @@ async fn create_target(
         io_streams: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         ignore_input_events: false,
         intercept_file_chooser: false,
+        v8_inspector: None,
+        tracing_started_us: None,
+        tracing_transfer_mode: String::new(),
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
