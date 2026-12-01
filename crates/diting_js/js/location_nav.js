@@ -41,9 +41,9 @@
     _OPS.op_navigate(r, 'GET', '');
   };
   // The Navigation API (navigation.js) may consume the navigation first.
-  const go = (url, replace) => {
+  const go = (url, replace, fromClick) => {
     if (globalThis.__navigationIntercept && globalThis.__navigationIntercept(_resolveUrl(String(url)), replace)) return;
-    goRaw(url, replace);
+    goRaw(url, replace, fromClick);
   };
   Object.defineProperty(globalThis, '__diting_locNavRaw', { value: goRaw, configurable: true, writable: true });
   Object.defineProperty(globalThis, '__diting_locNav', { value: go, configurable: true, writable: true });
