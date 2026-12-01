@@ -214,6 +214,10 @@ impl Page {
         self.http_client.set_cache_disabled(disabled);
     }
 
+    pub fn set_ignore_cert_errors(&self, ignore: bool) {
+        self.http_client.set_ignore_cert_errors(ignore);
+    }
+
     /// Fill the hops of the row just filed: a redirect chain is known
     /// only when the final response lands, after the row exists.
     pub(super) fn fill_redirect_trail(

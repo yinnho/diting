@@ -348,6 +348,16 @@ fn all_targets(hub: &Hub, client: u64, session: Option<&str>) -> Vec<Value> {
     infos
 }
 
+/// Seed one initial `about:blank` page target at CDP server startup (owned by
+/// synthetic client `0` so no client disconnect tears it down), matching Chrome's
+/// initial tab for drivers like Pydoll that inspect `/json/list` / `Target.getTargets`
+/// before creating their own tab.
+pub(super) async fn seed_initial_page(hub: SharedHub) {
+    let id = json!(0);
+    let params = json!({ "url": "about:blank" });
+    let _ = create_target(hub, 0, &id, None, &params).await;
+}
+
 /// `Target.createTarget`: an engine session with the page loaded, before
 /// the reply — the client's first command on the new target finds a page.
 async fn create_target(
@@ -1107,11 +1117,17 @@ pub(super) async fn page_switch(
     params: &Value,
 ) -> Result<Out, Failure> {
     // `Page.setLifecycleEventsEnabled` reads its switch before anything moves.
-    let lifecycle = (method == "Page.setLifecycleEventsEnabled")
+    let lifecycle_flag = (method == "Page.setLifecycleEventsEnabled")
         .then(|| boolean(params, "enabled"))
         .transpose()?;
+    let mut out = Out::default();
     {
         let mut guard = hub.lock().await;
+        let was_lifecycle = guard
+            .sessions
+            .get(session)
+            .map(|slot| slot.lifecycle_on)
+            .unwrap_or(false);
         let slot = guard
             .sessions
             .get_mut(session)
@@ -1123,13 +1139,34 @@ pub(super) async fn page_switch(
             "Log.disable" => slot.log_on = false,
             "Audits.enable" => slot.audits_on = true,
             "Audits.disable" => slot.audits_on = false,
-            _ => slot.lifecycle_on = lifecycle.unwrap_or(false),
+            _ => slot.lifecycle_on = lifecycle_flag.unwrap_or(false),
+        }
+        if lifecycle_flag == Some(true) && !was_lifecycle {
+            let local = local_of(&guard, session);
+            if let Ok(page) = page_of(&guard, session) {
+                let ts = now_secs();
+                let loader = loader_of(page);
+                let fid = page.target_id.clone();
+                let is_this = |slot: &SessionSlot| slot.id == session;
+                for name in ["init", "DOMContentLoaded", "load"] {
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        is_this,
+                        "Page.lifecycleEvent",
+                        || lifecycle(&fid, &loader, name, ts),
+                    );
+                }
+            }
         }
     }
     if matches!(method, "Page.enable" | "Page.disable") {
         super::dialog::sync_arm(&hub, session).await;
     }
-    Ok(super::ack(id, session))
+    out.frames.push(ok(id, Some(session), json!({})));
+    Ok(out)
 }
 
 /// `Runtime.runIfWaitingForDebugger`: clears the session's `waiting_for_debugger`

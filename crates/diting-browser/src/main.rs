@@ -487,7 +487,7 @@ async fn main() -> anyhow::Result<()> {
         );
 
     // CDP (Playwright `connectOverCDP`): same port as the HTTP API.
-    let app = app.merge(cdp::routes());
+    let app = app.merge(cdp::routes_with_initial_page());
 
     // #162: the gate layers on AFTER every route above (screenshot routes
     // included) so it

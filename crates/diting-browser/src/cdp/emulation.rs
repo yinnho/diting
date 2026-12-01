@@ -176,6 +176,10 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
             let disabled = boolean(params, "cacheDisabled")?;
             Ok(PageOp::CacheDisabled { disabled })
         }
+        "Security.setIgnoreCertificateErrors" => {
+            let ignore = boolean(params, "ignore")?;
+            Ok(PageOp::IgnoreCertErrors { ignore })
+        }
         _ => Err(Failure::from(format!("'{method}' is not a page command"))),
     }
 }

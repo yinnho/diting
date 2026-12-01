@@ -321,7 +321,7 @@ impl Hub {
     fn owns(&self, client: u64, session: Option<&str>, target: &str) -> bool {
         self.pages
             .get(target)
-            .is_some_and(|page| page.owner == client)
+            .is_some_and(|page| page.owner == client || page.owner == 0)
             || session
                 .and_then(|session| self.sessions.get(session))
                 .is_some_and(|slot| slot.on(target))
@@ -514,8 +514,20 @@ impl Hub {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn routes() -> Router {
+    routes_inner(false)
+}
+
+pub(crate) fn routes_with_initial_page() -> Router {
+    routes_inner(true)
+}
+
+fn routes_inner(seed_initial: bool) -> Router {
     let hub: SharedHub = std::sync::Arc::new(tokio::sync::Mutex::new(Hub::default()));
+    if seed_initial {
+        tokio::spawn(target::seed_initial_page(hub.clone()));
+    }
     Router::new()
         .route("/json/version", get(version))
         .route("/json/version/", get(version))
@@ -784,7 +796,7 @@ async fn dispatch_method(
             Some(session) => {
                 let slot = &hub.sessions[session];
                 matches!(slot.attached, Attached::Page(_))
-                    && (!browser_domain(method) || (slot.home && method == "Target.setAutoAttach"))
+                    && (!browser_domain(method) || method == "Target.setAutoAttach")
             }
         }
     };
@@ -843,8 +855,12 @@ async fn page_method(
             Ok(ack(id, session))
         }
         "Security.setIgnoreCertificateErrors" => {
-            standing_switch(params, "ignore", false, method, CERTIFICATES)?;
-            Ok(ack(id, session))
+            let engine = {
+                let hub = hub.lock().await;
+                page_of(&hub, session)?.engine_session.clone()
+            };
+            let body = emulation::page_run(&engine, method, params).await?;
+            Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
         "Page.handleJavaScriptDialog" => dialog::handle_dialog(hub, id, session, params).await,
         "Runtime.runIfWaitingForDebugger" => target::run_if_waiting(hub, id, session).await,
@@ -947,7 +963,6 @@ fn ack(id: &Value, session: &str) -> Out {
 
 const FOCUS: &str = "a diting page always reports focus";
 const CSP: &str = "diting never enforces CSP";
-const CERTIFICATES: &str = "diting verifies every certificate";
 
 /// Page-level commands the session thread runs, where the page and the
 /// isolate live (`runtime::dispatch` sorts them).
@@ -1405,6 +1420,9 @@ fn frame_of(page: &PageSlot) -> Value {
         "securityOrigin": security_origin(&page.url),
         "domainAndRegistry": "",
         "name": "",
+        "secureContextType": "Secure",
+        "crossOriginIsolatedContextType": "NotIsolated",
+        "gatedAPIFeatures": [],
     })
 }
 

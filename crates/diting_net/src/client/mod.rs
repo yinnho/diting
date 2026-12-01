@@ -326,6 +326,8 @@ pub struct HttpClient {
     /// posture.
     stealth_transport: tokio::sync::OnceCell<Arc<crate::StealthHttpClient>>,
     http_cache: cache::HttpCache,
+    ignore_cert_errors: std::sync::atomic::AtomicBool,
+    insecure_client: tokio::sync::OnceCell<Arc<Client>>,
 }
 
 impl HttpClient {
@@ -373,7 +375,14 @@ impl HttpClient {
             emulate_chrome: false,
             stealth_transport: tokio::sync::OnceCell::new(),
             http_cache: cache::HttpCache::new(),
+            ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
+            insecure_client: tokio::sync::OnceCell::new(),
         }
+    }
+
+    pub fn set_ignore_cert_errors(&self, ignore: bool) {
+        self.ignore_cert_errors
+            .store(ignore, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_cache_disabled(&self, disabled: bool) {
@@ -469,7 +478,36 @@ impl HttpClient {
     /// page/session/CDP navigations working on the CN boundary: a session
     /// created without use_proxy used to hard-fail on wikipedia while /fetch
     /// succeeded for the same origin.
+    async fn get_insecure_client(&self) -> &Client {
+        &**self
+            .insecure_client
+            .get_or_init(|| async {
+                let mut builder = tuned_builder(self.base_builder()).tls_cert_verification(false);
+                if let Some(ref proxy) = self.proxy_url {
+                    if let Ok(p) = diting_wire::Proxy::all(proxy.as_str()) {
+                        builder = builder.proxy(p);
+                    }
+                } else {
+                    builder = builder.dns_resolver(Arc::new(SsrfGuardResolver::new(Arc::new(
+                        std::sync::atomic::AtomicBool::new(self.allow_private_network),
+                    ))));
+                }
+                Arc::new(
+                    builder
+                        .build()
+                        .expect("failed to build insecure HTTP client"),
+                )
+            })
+            .await
+    }
+
     async fn get_client_for(&self, url: &Url) -> (&Client, bool) {
+        if self
+            .ignore_cert_errors
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return (self.get_insecure_client().await, self.proxy_url.is_some());
+        }
         if self.proxy_url.is_some() {
             return (self.get_client().await, true);
         }

@@ -164,6 +164,8 @@ pub enum PageOp {
     StoragePartition { partition: Option<String> },
     /// `Network.setCacheDisabled`: bypass the in-memory HTTP GET cache.
     CacheDisabled { disabled: bool },
+    /// `Security.setIgnoreCertificateErrors`: toggle TLS certificate verification.
+    IgnoreCertErrors { ignore: bool },
 }
 
 /// CDP `Network.*` / `Storage.*` cookie operations executed against the
