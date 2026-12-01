@@ -56,6 +56,7 @@ const _nativeAliasHas = _nativeAliases.has.bind(_nativeAliases);
 const _nativeAliasGet = _nativeAliases.get.bind(_nativeAliases);
 const _nativeAliasSet = _nativeAliases.set.bind(_nativeAliases);
 const _origToString = Function.prototype.toString;
+const _getProto = Object.getPrototypeOf;
 // Method syntax gives the override the native function's shape: name
 // "toString", length 0, non-constructible, and no own `prototype` property
 // (upstream 846ed7d). A plain `function() {}` assignment leaks all four.
@@ -70,21 +71,23 @@ const _functionToString = {
     try {
       return _origToString.call(this);
     } catch (e) {
-      if (e && typeof e.stack === 'string') {
-        const lines = e.stack.split('\n');
-        if (lines.length > 2 && /at (Function|Object)\.toString /.test(lines[2])) {
-          lines.splice(2, 1);
+      try {
+        if (e && typeof e.stack === 'string') {
+          const lines = e.stack.split('\n');
+          if (lines.length > 2 && /at (Function|Object)\.toString /.test(lines[2])) {
+            lines.splice(2, 1);
+          }
+          if (
+            lines.length > 1 &&
+            this !== null &&
+            (typeof this === 'object' || typeof this === 'function') &&
+            _getProto(this) === _functionToString
+          ) {
+            lines[1] = lines[1].replace('at Object.toString', 'at Function.toString');
+          }
+          e.stack = lines.join('\n');
         }
-        if (
-          lines.length > 1 &&
-          this !== null &&
-          (typeof this === 'object' || typeof this === 'function') &&
-          Object.getPrototypeOf(this) === _functionToString
-        ) {
-          lines[1] = lines[1].replace('at Object.toString', 'at Function.toString');
-        }
-        e.stack = lines.join('\n');
-      }
+      } catch (_) {}
       throw e;
     }
   },

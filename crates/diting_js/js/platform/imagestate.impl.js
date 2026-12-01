@@ -28,7 +28,7 @@ for (const k of ['complete', 'naturalWidth', 'naturalHeight']) {
   wrap(k, (d) => ({ get: function () { const q = state.get(this); return q ? q[k] : d.get.call(this); } }));
 }
 const _brokenDim = (el, k) =>
-  !el.hasAttribute(k) && el.isConnected && !!el.getAttribute('src') && !el.complete && el.naturalWidth === 0;
+  !!el && typeof el.hasAttribute === 'function' && !el.hasAttribute(k) && el.isConnected && !!el.getAttribute('src') && !el.complete && el.naturalWidth === 0;
 for (const [k, f, nat] of [['width', 'w', 'naturalWidth'], ['height', 'h', 'naturalHeight']]) {
   wrap(k, (d) => ({
     get: function () {

@@ -7,7 +7,19 @@ use diting_js::runtime::JsRuntime;
 
 use super::Page;
 
+const MAX_SUSPENDED_CONSOLE: usize = 1000;
+
 impl Page {
+    pub(super) fn push_suspended_console(&mut self, calls: Vec<(String, String, String)>) {
+        if calls.is_empty() {
+            return;
+        }
+        self.suspended_console.extend(calls);
+        if self.suspended_console.len() > MAX_SUSPENDED_CONSOLE {
+            let excess = self.suspended_console.len() - MAX_SUSPENDED_CONSOLE;
+            self.suspended_console.drain(..excess);
+        }
+    }
     /// #276 idle shrink: full-GC the live realm at an idle command boundary
     /// (`DITING_REALM_SHRINK`).
     /// For parked sessions on garbage-heavy pages — a merchant console
@@ -67,7 +79,7 @@ impl Page {
         // preserves per-tab console history across navigations).
         if let Some(js) = self.js.as_mut() {
             let calls = js.take_pending_console_calls();
-            self.suspended_console.extend(calls);
+            self.push_suspended_console(calls);
         }
         if self.js.is_some() {
             let _ = self.js.take();
@@ -301,15 +313,17 @@ impl Page {
 
     pub fn suspend_js(&mut self) {
         self.snapshot_session_storage();
-        if let Some(js) = &self.js {
+        let pending_calls = if let Some(js) = &self.js {
             if let Some(dom) = js.take_dom() {
                 self.dom = Some(dom);
             }
             // Drain before the realm drops: console calls logged since the
             // last pump must survive suspension like the DOM does.
-            self.suspended_console
-                .extend(js.take_pending_console_calls());
-        }
+            js.take_pending_console_calls()
+        } else {
+            Vec::new()
+        };
+        self.push_suspended_console(pending_calls);
         self.js = None;
     }
 

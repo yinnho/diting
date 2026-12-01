@@ -747,6 +747,11 @@ impl Page {
         self.carried_network_url = self.url_string();
         let mut outgoing = std::mem::take(&mut self.network_events);
         self.carried_network_events.append(&mut outgoing);
+        const MAX_CARRIED_NETWORK_EVENTS: usize = 2000;
+        if self.carried_network_events.len() > MAX_CARRIED_NETWORK_EVENTS {
+            let excess = self.carried_network_events.len() - MAX_CARRIED_NETWORK_EVENTS;
+            self.carried_network_events.drain(..excess);
+        }
 
         // A new navigation attempt begins: bump the generation so every
         // row recorded below attributes to it (#101). After the sync above,
@@ -860,6 +865,19 @@ impl Page {
         } else {
             method
         };
+        let prev_origin = Url::parse(&self.carried_network_url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization());
+        let next_origin = matches!(response.url.scheme(), "http" | "https")
+            .then(|| response.url.origin().ascii_serialization());
+        let is_attachment = response
+            .header("content-disposition")
+            .is_some_and(|cd| cd.to_ascii_lowercase().contains("attachment"));
+        if !is_attachment && prev_origin.is_some() && prev_origin != next_origin {
+            self.response_bodies.clear();
+            self.response_body_order.clear();
+        }
         self.record_network_event_with_body(
             url.as_str(),
             log_method,
@@ -1309,7 +1327,7 @@ impl Page {
         self.snapshot_session_storage();
         if let Some(js) = self.js.as_mut() {
             let calls = js.take_pending_console_calls();
-            self.suspended_console.extend(calls);
+            self.push_suspended_console(calls);
         }
         self.js = None;
         self.url = Some(Url::parse("about:blank").unwrap());

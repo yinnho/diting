@@ -23,6 +23,7 @@
     ['performance.timing', () => globalThis.performance && globalThis.performance.timing, 'PerformanceTiming'],
   ];
   const gopn = Object.getOwnPropertyNames, gopd = Object.getOwnPropertyDescriptor, def = Object.defineProperty;
+  const mark = globalThis.__diting_markNative;
   // 刀85: Chrome-ro singleton members demote to a getter-only face (a `null`
   // entry seals every data member of that interface). Storage rides the
   // global __diting_liftSlot channel so engine-side writes
@@ -52,7 +53,6 @@
         if ('value' in d && typeof d.value !== 'function') {
           const slotObj = __diting_liftSlot(obj);
           slotObj[name] = d.value;
-          const mark = globalThis.__diting_markNative;
           const gFn = ({ ['get ' + name]() { return __diting_liftSlot(this)[name]; } })['get ' + name];
           if (mark) mark(gFn);
           const acc = {
