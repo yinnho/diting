@@ -629,7 +629,7 @@ fn chrome157_pi(text: &str) -> Option<(StrTendril, StrTendril)> {
     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
         j += 1;
     }
-    let data = rest[j..].strip_suffix('?').unwrap_or(&rest[j..]);
+    let data = rest[j..].strip_suffix('?')?;
     Some((StrTendril::from(target), StrTendril::from(data)))
 }
 

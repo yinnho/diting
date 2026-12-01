@@ -513,4 +513,34 @@ mod tests {
         let root = tree.shadow_root(host).expect("fragment shadow root");
         assert_eq!(tree.text_content(root), "frag");
     }
+
+    #[test]
+    fn lit_bogus_comment_stays_comment_while_closed_pi_becomes_pi() {
+        let tree = parse_fragment(
+            r#"<div id="w"><code><?lit $123$></code><?xml-stylesheet href="a.css"?></div>"#,
+        );
+        let code = tree
+            .query_selector("code")
+            .expect("selector")
+            .expect("code element");
+        let child = tree.children(code)[0];
+        let child_data = &tree.get_node(child).expect("child node").data;
+        assert!(
+            matches!(child_data, NodeData::Comment { contents } if contents == "?lit $123$"),
+            "Lit marker without trailing `?` must remain Comment, got {:?}",
+            child_data
+        );
+        let wrap = tree.get_element_by_id("w").expect("wrap");
+        let has_pi = tree.children(wrap).iter().any(|&id| {
+            matches!(
+                &tree.get_node(id).expect("wrap child").data,
+                NodeData::ProcessingInstruction { target, data }
+                    if target == "xml-stylesheet" && data == "href=\"a.css\""
+            )
+        });
+        assert!(
+            has_pi,
+            "closed <?target data?> must remain ProcessingInstruction"
+        );
+    }
 }
