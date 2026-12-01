@@ -357,15 +357,42 @@ pub(super) async fn handle(
                     try {{\
                         var found = node.querySelector({sel_lit});\
                         if (!found) return {{ nodeId: 0, __next: dom.reg.backendNext }};\
+                        var push = [];\
+                        var chain = [];\
+                        var cur = found;\
+                        while (cur && cur !== node) {{ chain.push(cur); cur = cur.parentNode; }}\
+                        chain.reverse();\
+                        var p = node;\
+                        for (var k = 0; k < chain.length; k++) {{\
+                            var pid = dom.frontId(p);\
+                            var kids = [];\
+                            if (p.childNodes) {{\
+                                for (var c = 0; c < p.childNodes.length; c++) {{\
+                                    kids.push(dom.describeTree(p.childNodes[c], {frame_lit}, 0, false, true));\
+                                }}\
+                            }}\
+                            push.push({{ parentId: pid, nodes: kids }});\
+                            p = chain[k];\
+                        }}\
                         dom.id(found);\
-                        return {{ nodeId: dom.frontId(found), __next: dom.reg.backendNext }};\
+                        return {{ nodeId: dom.frontId(found), __push: push, __next: dom.reg.backendNext }};\
                     }} catch (e) {{\
                         return {{ __err: 'DOM Error while querying: ' + (e && e.message || e) }};\
                     }}\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            if let Some(pushes) = val
+                .as_object_mut()
+                .and_then(|o| o.remove("__push"))
+                .and_then(|v| v.as_array().cloned())
+            {
+                for ev in pushes {
+                    out.frames
+                        .push(event(Some(session), "DOM.setChildNodes", ev));
+                }
+            }
             (val, side)
         }
         "DOM.querySelectorAll" => {
@@ -382,18 +409,50 @@ pub(super) async fn handle(
                     try {{\
                         var list = node.querySelectorAll({sel_lit});\
                         var ids = [];\
+                        var push = [];\
+                        var seen = Object.create(null);\
                         for (var i = 0; i < list.length; i++) {{\
-                            dom.id(list[i]);\
-                            ids.push(dom.frontId(list[i]));\
+                            var found = list[i];\
+                            var chain = [];\
+                            var cur = found;\
+                            while (cur && cur !== node) {{ chain.push(cur); cur = cur.parentNode; }}\
+                            chain.reverse();\
+                            var p = node;\
+                            for (var k = 0; k < chain.length; k++) {{\
+                                var pid = dom.frontId(p);\
+                                if (!seen[pid]) {{\
+                                    seen[pid] = 1;\
+                                    var kids = [];\
+                                    if (p.childNodes) {{\
+                                        for (var c = 0; c < p.childNodes.length; c++) {{\
+                                            kids.push(dom.describeTree(p.childNodes[c], {frame_lit}, 0, false, true));\
+                                        }}\
+                                    }}\
+                                    push.push({{ parentId: pid, nodes: kids }});\
+                                }}\
+                                p = chain[k];\
+                            }}\
+                            dom.id(found);\
+                            ids.push(dom.frontId(found));\
                         }}\
-                        return {{ nodeIds: ids, __next: dom.reg.backendNext }};\
+                        return {{ nodeIds: ids, __push: push, __next: dom.reg.backendNext }};\
                     }} catch (e) {{\
                         return {{ __err: 'DOM Error while querying: ' + (e && e.message || e) }};\
                     }}\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            if let Some(pushes) = val
+                .as_object_mut()
+                .and_then(|o| o.remove("__push"))
+                .and_then(|v| v.as_array().cloned())
+            {
+                for ev in pushes {
+                    out.frames
+                        .push(event(Some(session), "DOM.setChildNodes", ev));
+                }
+            }
             (val, side)
         }
         "DOM.getOuterHTML" => {

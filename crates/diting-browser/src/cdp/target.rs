@@ -1020,17 +1020,15 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
         "Page.frameNavigated",
         || json!({ "frame": frame_of(page), "type": "Navigation" }),
     );
-    if page.dom_front_pushed {
-        to_sessions(
-            hub,
-            out,
-            local,
-            frame_id,
-            |slot| slot.dom_on,
-            "DOM.documentUpdated",
-            || json!({}),
-        );
-    }
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        |slot| slot.dom_on,
+        "DOM.documentUpdated",
+        || json!({}),
+    );
     for world in &page.worlds {
         to_sessions(
             hub,

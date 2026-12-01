@@ -531,17 +531,7 @@ fn product() -> String {
 }
 
 fn cdp_user_agent() -> String {
-    let os = if cfg!(target_os = "macos") {
-        "Macintosh; Intel Mac OS X 10_15_7"
-    } else if cfg!(target_os = "windows") {
-        "Windows NT 10.0; Win64; x64"
-    } else {
-        "X11; Linux x86_64"
-    };
-    format!(
-        "Mozilla/5.0 ({os}) AppleWebKit/537.36 (KHTML, like Gecko) {}",
-        product()
-    )
+    std::env::var("DITING_UA").unwrap_or_else(|_| diting::chrome_target::UA_DEFAULT.to_string())
 }
 
 fn browser_id() -> &'static str {
@@ -978,6 +968,7 @@ const PAGE_CHANNEL: &[&str] = &[
     "Emulation.setTimezoneOverride",
     "Emulation.setLocaleOverride",
     "Emulation.setUserAgentOverride",
+    "Network.setUserAgentOverride",
     "Emulation.setDeviceMetricsOverride",
     "Emulation.clearDeviceMetricsOverride",
     "Page.addScriptToEvaluateOnNewDocument",
@@ -990,6 +981,8 @@ const PAGE_CHANNEL: &[&str] = &[
 /// Answered with an empty ok: the engine has no state for them to flip —
 /// no reporting domain to turn on, no lifecycle gating, no window order.
 const STATELESS: &[&str] = &[
+    "Inspector.enable",
+    "Inspector.disable",
     "Performance.enable",
     "Performance.disable",
     "Page.bringToFront",
@@ -1235,7 +1228,7 @@ async fn forward(
     }
     // The seven `Emulation.*` setters — params become an `EmulateOp`
     // here, the session thread pins the page state.
-    if method.starts_with("Emulation.") {
+    if method.starts_with("Emulation.") || method == "Network.setUserAgentOverride" {
         return emulation::emulate_run(&engine, method, &params).await;
     }
     // The last page-level commands on the IR: init-script registry,

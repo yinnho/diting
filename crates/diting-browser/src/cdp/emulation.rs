@@ -112,7 +112,7 @@ fn emulate_op(method: &str, params: &Value) -> Result<EmulateOp, Failure> {
             })
         }
         "Emulation.setLocaleOverride" => locale_op(params),
-        "Emulation.setUserAgentOverride" => user_agent_op(params),
+        "Emulation.setUserAgentOverride" | "Network.setUserAgentOverride" => user_agent_op(params),
         "Emulation.setDeviceMetricsOverride" => device_metrics_op(params),
         "Emulation.clearDeviceMetricsOverride" => Ok(EmulateOp::ClearDeviceMetrics),
         _ => Err(Failure::from(format!(

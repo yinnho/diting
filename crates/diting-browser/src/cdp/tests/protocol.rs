@@ -1637,7 +1637,6 @@ const NOT_ANSWERED: &[(&str, Level)] = &[
     ("Runtime.getIsolateId", Level::Page),
     ("Emulation.setScriptExecutionDisabled", Level::Page),
     ("Emulation.setDefaultBackgroundColorOverride", Level::Page),
-    ("Inspector.enable", Level::Page),
     ("Browser.getBrowserCommandLine", Level::Browser),
 ];
 
@@ -1697,7 +1696,7 @@ async fn the_version_has_chromes_keys_and_names_this_engine() {
         if cfg!(windows) { "windows" } else { "posix" }
     );
     let user_agent = version["User-Agent"].as_str().expect("User-Agent");
-    assert!(user_agent.ends_with(&product), "{user_agent}");
+    assert!(user_agent.starts_with("Mozilla/5.0 "), "{user_agent}");
     let socket = version["webSocketDebuggerUrl"]
         .as_str()
         .expect("webSocketDebuggerUrl");
