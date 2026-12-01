@@ -142,18 +142,139 @@ class _IframeDocument {
 }
 
 const __frameOnHandlers = new WeakMap();
+function _makeFrameLocation(win, iframeEl, initialUrl) {
+  const resolveRel = (raw) => {
+    const base = (win._url && win._url.includes('://')) ? win._url : _docBase();
+    try { return new URL(String(raw), base).href; } catch (e) { return String(raw); }
+  };
+  const navigateTo = (raw) => {
+    const next = resolveRel(raw);
+    if (iframeEl && typeof globalThis.__diting_loadIframeSrc === 'function') {
+      try { iframeEl.setAttribute('src', next); } catch (e) {}
+      globalThis.__diting_loadIframeSrc(iframeEl, next, true);
+    } else {
+      win._url = next;
+    }
+  };
+  const parse = () => {
+    const u = win._url || 'about:blank';
+    if (u === 'about:srcdoc') {
+      const pOrigin = (function() { try { return new URL(_domParse("document_url") || "about:blank").origin; } catch (e) { return ''; } })();
+      return { href: 'about:srcdoc', origin: pOrigin, protocol: 'about:', host: '', hostname: '', port: '', pathname: 'srcdoc', search: '', hash: '' };
+    }
+    try {
+      const p = new URL(u);
+      return { href: p.href, origin: p.origin, protocol: p.protocol, host: p.host, hostname: p.hostname, port: p.port, pathname: p.pathname, search: p.search, hash: p.hash };
+    } catch (e) {
+      return { href: u, origin: '', protocol: '', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '' };
+    }
+  };
+  return {
+    get href() { return parse().href; },
+    set href(v) { navigateTo(v); },
+    get origin() { return parse().origin; },
+    get protocol() { return parse().protocol; },
+    get host() { return parse().host; },
+    get hostname() { return parse().hostname; },
+    get port() { return parse().port; },
+    get pathname() { return parse().pathname; },
+    get search() { return parse().search; },
+    get hash() { return parse().hash; },
+    toString() { return parse().href; },
+    assign(v) { navigateTo(v); },
+    replace(v) { navigateTo(v); },
+    reload() { navigateTo(parse().href); },
+  };
+}
+const _XO_WIN_ALLOWED = new Set([
+  'postMessage', 'closed', 'frames', 'length', 'location',
+  'opener', 'parent', 'self', 'top', 'window', 'blur', 'close', 'focus', 'then',
+]);
+function _isSameOriginFrame(el) {
+  if (!el) return true;
+  if (el.hasAttribute && el.hasAttribute('srcdoc')) return true;
+  const frameUrl = (el._iframeDoc && el._iframeDoc._url) || el.src || '';
+  if (!frameUrl || frameUrl === 'about:blank' || frameUrl === 'about:srcdoc' || !frameUrl.includes('://')) return true;
+  try {
+    const pageOrigin = new URL(_domParse('document_url') || 'about:blank').origin;
+    const frameOrigin = new URL(frameUrl).origin;
+    return pageOrigin === frameOrigin;
+  } catch (e) {
+    return true;
+  }
+}
+function _xoSecErr() {
+  let pageOrigin = 'null';
+  try { pageOrigin = new URL(_domParse('document_url') || 'about:blank').origin; } catch (e) {}
+  return new DOMException(
+    'Blocked a frame with origin "' + pageOrigin + '" from accessing a cross-origin frame.',
+    'SecurityError'
+  );
+}
+function _frameWindowFace(el) {
+  if (!el || !el._iframeWin) return null;
+  if (_isSameOriginFrame(el)) return el._iframeWin;
+  if (el._iframeXWin) return el._iframeXWin;
+  const target = el._iframeWin;
+  const xoLoc = new Proxy({}, {
+    get(_t, prop) {
+      if (prop === 'replace') return (v) => { target.location.replace(v); };
+      if (prop === 'then') return undefined;
+      throw _xoSecErr();
+    },
+    set(_t, prop, val) {
+      if (prop === 'href') { target.location.href = val; return true; }
+      throw _xoSecErr();
+    },
+  });
+  const proxy = new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'then') return undefined;
+      if (prop === 'location') return xoLoc;
+      if (prop === 'window' || prop === 'self' || prop === 'frames') return proxy;
+      if (typeof prop === 'string' && (/^\d+$/.test(prop) || _XO_WIN_ALLOWED.has(prop))) {
+        const v = t[prop];
+        return typeof v === 'function' ? v.bind(t) : v;
+      }
+      throw _xoSecErr();
+    },
+    set(t, prop, val) {
+      if (prop === 'location') { t.location.href = val; return true; }
+      throw _xoSecErr();
+    },
+    has(_t, prop) {
+      if (typeof prop === 'string' && (/^\d+$/.test(prop) || _XO_WIN_ALLOWED.has(prop))) return true;
+      return false;
+    },
+    ownKeys() { return []; },
+    getOwnPropertyDescriptor(_t, prop) {
+      if (typeof prop === 'string' && _XO_WIN_ALLOWED.has(prop)) {
+        return { configurable: true, enumerable: false, writable: false, value: undefined };
+      }
+      throw _xoSecErr();
+    },
+  });
+  __def(el, '_iframeXWin', proxy);
+  return proxy;
+}
+Object.defineProperty(globalThis, '__diting_frameWindowFace', {
+  value: _frameWindowFace, writable: true, enumerable: false, configurable: true,
+});
+(globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push('__diting_frameWindowFace');
+
 class _IframeWindow {
-  constructor(doc, url) {
+  constructor(doc, url, iframeEl) {
+    const ownerEl = iframeEl || (doc && doc._iframeEl) || null;
     this.document = doc;
     this._url = url;
     this.self = this;
     this.top = globalThis;
-    this.parent = globalThis;
+    this.parent = (ownerEl && ownerEl._parentWin) || globalThis;
     this.window = this;
     this.frames = this;
-    this.frameElement = null;
+    this.frameElement = ownerEl;
     this.length = 0;
-    this.name = '';
+    this.name = (ownerEl && ownerEl.getAttribute && ownerEl.getAttribute('name')) || '';
     this.closed = false;
     this.navigator = globalThis.navigator;
     this.screen = globalThis.screen;
@@ -176,29 +297,7 @@ class _IframeWindow {
     this.crypto = globalThis.crypto;
     this.console = globalThis.console;
     this.chrome = globalThis.chrome;
-
-    if (url === 'about:srcdoc') {
-      // about:srcdoc inherits the PARENT's origin (same-origin document);
-      // URL() can't express that, so build the location directly.
-      const pOrigin = (function() { try { return new URL(_domParse("document_url") || "about:blank").origin; } catch (e) { return ''; } })();
-      this.location = {
-        href: 'about:srcdoc', origin: pOrigin, protocol: 'about:',
-        host: '', hostname: '', port: '', pathname: 'srcdoc', search: '', hash: '',
-        toString() { return 'about:srcdoc'; }, assign() {}, reload() {}, replace() {},
-      };
-    } else {
-      try {
-        const u = new URL(url);
-        this.location = {
-          href: url, origin: u.origin, protocol: u.protocol,
-          host: u.host, hostname: u.hostname, port: u.port,
-          pathname: u.pathname, search: u.search, hash: u.hash,
-          toString() { return url; }, assign(){}, reload(){}, replace(){},
-        };
-      } catch(e) {
-        this.location = { href: url, origin: '', protocol: '', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '', toString() { return url; }, assign(){}, reload(){}, replace(){} };
-      }
-    }
+    this.location = _makeFrameLocation(this, ownerEl, url);
     // fp-diff-1014 #3: a real about:blank iframe window carries the FULL
     // global set (~1235 own keys); ours exposed ~25, so one
     // getOwnPropertyNames(contentWindow) told any jsvmp this is not a real

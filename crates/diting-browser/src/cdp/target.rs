@@ -797,9 +797,12 @@ pub(super) async fn navigate_to_entry(
     };
     let mut hub = hub.lock().await;
     let local = local_of(&hub, session);
+    let same_document = matches!(&nav, Ok(resp) if resp.same_document);
     {
         let page = page_of_mut(&mut hub, session)?;
-        page.loader += 1;
+        if !same_document {
+            page.loader += 1;
+        }
         if let Ok(resp) = &nav {
             page.url = resp.url.clone();
             page.title = resp.title.clone().unwrap_or_default();
@@ -808,14 +811,26 @@ pub(super) async fn navigate_to_entry(
             // renewal here orphaned while the realm lived on (measured:
             // `evaluate` with a context id died "Cannot find context"
             // after any failed navigation).
-            renew_worlds(page);
+            if !same_document {
+                renew_worlds(page);
+            }
         }
         super::remember_doc_rows(page, &rows);
     }
     let page = page_of(&hub, session)?;
     let mut out = Out::default();
     super::network_events::network_frames(&hub, local, page, &rows, &mut out);
-    if nav.is_ok() {
+    if same_document {
+        let url = page.url.clone();
+        same_document_events(
+            &hub,
+            page,
+            &url,
+            crate::session::SameDocumentKind::History,
+            &mut out,
+        );
+        super::page_side::navigation_console_frames(&hub, local, page, &calls, &mut out);
+    } else if nav.is_ok() {
         nav_events(&hub, page, local, &mut out);
         super::page_side::navigation_console_frames(&hub, local, page, &calls, &mut out);
     }

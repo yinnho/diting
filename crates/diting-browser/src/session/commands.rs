@@ -603,6 +603,10 @@ pub struct SessionNavResponse {
     /// preloads are not listed here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub preloads: Vec<String>,
+    /// A history jump that stayed inside the live document (pushState
+    /// entry): no new document, so no new loader or contexts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_document: bool,
 }
 
 #[derive(Debug, Serialize)]

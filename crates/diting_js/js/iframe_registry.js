@@ -10,36 +10,58 @@
 // f._loadIframeSrc is an instance member. _iframeRegistry is
 // file-private; window.length mirrors it at runtime.
 const _iframeRegistry = [];
-// srcdoc documents run their scripts — a document load, not innerHTML
-// (#268). Inline scripts run synchronously in tree order; external ones are
-// fetched (resolving against the PARENT base — about:srcdoc has no path of
-// its own) and run parser-blocking style, each delaying the ones after it.
-// The element's load event fires only after the last script finishes
-// (obscura #1265: finish document work before iframe load).
-function _runSrcdocScripts(el) {
+// Every frame-window registry alive (top's plus each frame window's own
+// child list): removal prunes across all of them, since a removed subtree
+// can hold iframes registered on any level.
+const _frameRegs = new Set([_iframeRegistry]);
+// Frame-document script runner — a document load, not innerHTML (#268).
+// srcdoc AND fetched `src` documents run their scripts: inline scripts
+// synchronously in tree order, external ones fetched (srcdoc resolves
+// against the PARENT base — about:srcdoc has no path of its own; a
+// fetched document against its own URL) and run parser-blocking style,
+// each delaying the ones after it. Static nested iframes in the frame's
+// markup register on the frame's own window (its `frames`/`length`) and
+// start loading before the scripts run, like a parser would. The
+// element's load event fires only after the last script finishes
+// (obscura #1265: finish document work before iframe load). `seq` drops
+// the work of a load a newer navigation superseded.
+function _runSrcdocScripts(el, seq) {
   const doc = el._iframeDoc, win = el._iframeWin;
-  const finish = () => el.dispatchEvent(new Event('load'));
+  const live = () => seq === undefined || el._iframeLoadSeq === seq;
+  const finish = () => {
+    if (!live()) return;
+    try { globalThis.__diting_frameEvent?.('navigated', el); } catch (e) {}
+    el.dispatchEvent(new Event('load'));
+  };
   if (!doc || !win) { Promise.resolve().then(finish); return; }
+  const docUrl = String(doc._url || '');
+  const base = (docUrl === 'about:srcdoc' || docUrl === 'about:blank' || !docUrl.includes('://')) ? _docBase() : docUrl;
+  // Static nested frames first (tree order), on this frame's own window.
+  try {
+    const nested = doc._root ? doc._root.querySelectorAll('iframe') : [];
+    for (let i = 0; i < nested.length; i++) _attachFrameTo(nested[i], win);
+  } catch (e) {}
   const scripts = doc._root ? doc._root.querySelectorAll('script') : [];
   const evalInFrame = (code, label) => {
+    if (!live()) return;
     try {
-      // A srcdoc document is its own global in a real browser; in the
-      // single-realm shim the frame's window/document stand in as the
-      // script's bindings (parent/top stay the host page's, frameElement
-      // is the iframe). module scripts run as classic — best effort.
-      // Free calls (`addEventListener(...)`) close over the parent realm.
-      // Bind the frame's own event target so a srcdoc listener is not the
-      // parent's. `__diting_incumbentWindow` tells localStorage which
-      // window wrote, so the storage event goes to the others.
+      // A frame document is its own global in a real browser; in the
+      // single-realm shim the frame's window/document/location stand in
+      // as the script's bindings (parent is the embedding window, top the
+      // host page, frameElement the iframe). module scripts run as classic
+      // — best effort. Free calls (`addEventListener(...)`) close over the
+      // parent realm, so the frame's own event target is bound in.
+      // `__diting_incumbentWindow` tells localStorage which window wrote,
+      // so the storage event goes to the others.
       const fn = new Function('window', 'document', 'self', 'parent', 'top',
-        'frameElement', 'globalThis',
+        'frameElement', 'globalThis', 'location', 'frames', 'history',
         'var addEventListener = window.addEventListener.bind(window);\n' +
         'var removeEventListener = window.removeEventListener.bind(window);\n' +
         'var dispatchEvent = window.dispatchEvent.bind(window);\n' +
         code);
       const prev = globalThis.__diting_incumbentWindow;
       globalThis.__diting_incumbentWindow = win;
-      try { fn.call(win, win, doc, win, globalThis, globalThis, el, win); }
+      try { fn.call(win, win, doc, win, win.parent || globalThis, globalThis, el, win, win.location, win, globalThis.history); }
       finally { globalThis.__diting_incumbentWindow = prev; }
     } catch (e) {
       globalThis.__diting_reportUncaughtError?.(e);
@@ -47,18 +69,24 @@ function _runSrcdocScripts(el) {
   };
   let idx = 0;
   const step = () => {
+    if (!live()) return;
     while (idx < scripts.length) {
       const s = scripts[idx++];
       const type = (s.getAttribute('type') || 'text/javascript').toLowerCase();
       if (type !== 'text/javascript' && type !== 'module' &&
           type !== 'application/javascript' && type !== 'application/ecmascript') continue;
       const srcAttr = s.getAttribute('src');
-      if (!srcAttr) { evalInFrame(s.textContent || '', 'srcdoc-inline'); continue; }
-      const abs = (function() { try { return new URL(srcAttr, _docBase()).href; } catch (e) { return null; } })();
+      if (!srcAttr) { evalInFrame(s.textContent || '', 'frame-inline'); continue; }
+      const abs = (function() { try { return new URL(srcAttr, base).href; } catch (e) { return null; } })();
       if (!abs) continue;
-      fetch(abs, { credentials: 'include' })
-        .then(r => r.ok ? r.text() : Promise.reject(new Error('http ' + r.status)))
-        .then(code => evalInFrame(code, abs), () => {})
+      const pOrigin = (function() { try { return new URL(base).origin; } catch (e) { return ''; } })();
+      Promise.resolve().then(() => _OPS.op_fetch_url(abs, "GET", "{}", "", pOrigin, "no-cors", "include", "\u0000about:client"))
+        .then(raw => {
+          try {
+            const p = JSON.parse(raw);
+            if (p.status >= 200 && p.status <= 299 && typeof p.body === 'string') evalInFrame(p.body, abs);
+          } catch (e) {}
+        }, () => {})
         .then(step);
       return; // wait for the external script before continuing
     }
@@ -66,15 +94,10 @@ function _runSrcdocScripts(el) {
   };
   Promise.resolve().then(step); // async start: document work first, then scripts
 }
-function _registerIframe(iframeEl) {
-  // Idempotent: attachment points (appendChild/innerHTML) and src loading can
-  // both reach the same element.
-  if (iframeEl._iframeRegistered) return;
-  iframeEl._iframeRegistered = true;
-  const idx = _iframeRegistry.length;
-  _iframeRegistry.push(iframeEl);
-  globalThis.length = _iframeRegistry.length;
-  Object.defineProperty(globalThis, idx, {
+// Install `win[idx]` for one registry slot. Cross-origin frames answer
+// their WindowProxy face (SOP), same-origin ones the frame window itself.
+function _defineFrameIndex(host, idx, iframeEl) {
+  Object.defineProperty(host, idx, {
     get() {
       // Eagerly create the browsing context: detector code reads `self[i]`
       // right after inserting fixture markup, before ever touching
@@ -82,38 +105,124 @@ function _registerIframe(iframeEl) {
       if (!iframeEl._iframeWin && typeof iframeEl.contentWindow !== 'undefined') {
         void iframeEl.contentWindow;
       }
-      return iframeEl._iframeWin || null;
+      return globalThis.__diting_frameWindowFace ? globalThis.__diting_frameWindowFace(iframeEl) : (iframeEl._iframeWin || null);
     },
     configurable: true,
     enumerable: false,
   });
+}
+function _reindexFrames(host, reg) {
+  let i = reg.length;
+  while (Object.prototype.hasOwnProperty.call(host, i)) { try { delete host[i]; } catch (e) {} i++; }
+  for (let j = 0; j < reg.length; j++) _defineFrameIndex(host, j, reg[j]);
+  host.length = reg.length;
+}
+function _registerIframe(iframeEl, hostWin) {
+  // Idempotent: attachment points (appendChild/innerHTML) and src loading can
+  // both reach the same element.
+  if (iframeEl._iframeRegistered) return;
+  iframeEl._iframeRegistered = true;
+  const host = hostWin || globalThis;
+  let reg = _iframeRegistry;
+  if (host !== globalThis) {
+    reg = host.__ditingFrames;
+    if (!reg) {
+      reg = [];
+      Object.defineProperty(host, '__ditingFrames', { value: reg, writable: true, enumerable: false, configurable: true });
+      _frameRegs.add(reg);
+    }
+  }
+  iframeEl._parentWin = host;
+  const idx = reg.length;
+  reg.push(iframeEl);
+  host.length = reg.length;
+  _defineFrameIndex(host, idx, iframeEl);
+  try { globalThis.__diting_frameEvent?.('attached', iframeEl); } catch (e) {}
+}
+// Recursion guard (Chrome's frame-tree limits): a frame may not load a URL
+// any ancestor already shows, and nesting stops at a fixed depth.
+function _frameLoadAllowed(f, url) {
+  let depth = 0, w = f._parentWin;
+  let abs = url;
+  try { abs = new URL(url, _docBase()).href; } catch (e) {}
+  const strip = (u) => String(u || '').split('#')[0];
+  while (w && w !== globalThis) {
+    depth++;
+    if (depth > 8) return false;
+    if (w.location && strip(w.location.href) === strip(abs)) return false;
+    w = w.parent;
+  }
+  return true;
+}
+function _attachFrameTo(f, hostWin) {
+  _registerIframe(f, hostWin);
+  if (f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); return; }
+  const s = f.getAttribute('src');
+  if (s && s !== 'about:blank') {
+    if (_frameLoadAllowed(f, s)) globalThis.__diting_loadIframeSrc(f, s);
+  } else __iframeBlankLoad(f);
 }
 // Browsers create an iframe's browsing context when it is INSERTED INTO the
 // document (not on src load, not on contentWindow access). Detector code
 // captures `e = self.length`, appends fixture markup containing an iframe,
 // then reads `self[e]` to get that iframe's window. Register iframes found in
 // an inserted subtree, in tree order, so numeric window indexing matches.
+// An insertion into a FRAME document (its subtree lives outside the main
+// document) registers on that frame's window instead.
 function _registerIframesIn(node, scan) {
   if (!node || typeof node.querySelectorAll !== 'function') return;
   // Scan-only: the Rust insertion scan covers root-and-descendants in
   // preorder — no self-check, no querySelectorAll, just wrap the nids.
-  if (!scan || !Array.isArray(scan.f)) return;
+  if (!scan || !Array.isArray(scan.f) || !scan.f.length) return;
+  let host = globalThis;
+  if (!scan.c && !_nodeInDocument(node)) {
+    host = null;
+    for (let n = node; n; n = n.parentNode) {
+      if (n._isIframeDocRoot) { host = n._ownerDoc && n._ownerDoc._iframeEl ? n._ownerDoc._iframeEl._iframeWin : null; break; }
+    }
+    if (!host) return;
+  }
   const frames = [];
   for (const nid of scan.f) { const f = _wrapEl(+nid); if (f) frames.push(f); }
-  for (const f of frames) {
-    _registerIframe(f);
-    // Insertion doesn't just create the browsing context — an iframe that
-    // already carries a src attribute starts navigating too. The src
-    // property setter only sees JS assignment; framework writers attach
-    // the attribute before insertion, so the load has to start here
-    // (#121's sucai-selector iframe). _loadIframeSrc's flag collapses the
-    // repeat against the post-navigation scan and the write-path scan.
-    // srcdoc iframes navigate on insertion the same way (and win over src).
-    if (f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; }
-    const s = f.getAttribute('src');
-    if (s && s !== 'about:blank') globalThis.__diting_loadIframeSrc(f, s); else __iframeBlankLoad(f);
+  // Insertion doesn't just create the browsing context — an iframe that
+  // already carries a src attribute starts navigating too. The src
+  // property setter only sees JS assignment; framework writers attach
+  // the attribute before insertion, so the load has to start here
+  // (#121's sucai-selector iframe). _loadIframeSrc dedupes the repeat
+  // against the post-navigation scan and the write-path scan by URL.
+  // srcdoc iframes navigate on insertion the same way (and win over src).
+  for (const f of frames) _attachFrameTo(f, host);
+}
+// Removal side: an iframe leaving the tree loses its browsing context —
+// its slot in every window's `frames`/`length` compacts away, an in-flight
+// load is dropped, and a later re-insertion loads afresh.
+function _pruneRemovedFrames(scan) {
+  if (!scan || !Array.isArray(scan.e)) return;
+  let any = false;
+  for (const reg of _frameRegs) { if (reg.length) { any = true; break; } }
+  if (!any) return;
+  const gone = new Set(scan.e);
+  for (const reg of _frameRegs) {
+    if (!reg.length) continue;
+    let changed = false, host = null;
+    for (let i = reg.length - 1; i >= 0; i--) {
+      const f = reg[i];
+      if (!gone.has(f._nid)) continue;
+      host = f._parentWin || globalThis;
+      reg.splice(i, 1);
+      f._iframeRegistered = false;
+      f._iframeLoadSeq = (f._iframeLoadSeq || 0) + 1;
+      f._iframeLoadUrl = null;
+      changed = true;
+      try { globalThis.__diting_frameEvent?.('detached', f); } catch (e) {}
+    }
+    if (changed && host) _reindexFrames(host, reg);
   }
 }
+Object.defineProperty(globalThis, '__diting_pruneRemovedFrames', {
+  value: _pruneRemovedFrames, writable: true, enumerable: false, configurable: true,
+});
+(globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push('__diting_pruneRemovedFrames');
 
 // @@EXPORTS-BEGIN generated by tools/webplatform/analyze/analyze.mjs --gen-exports - do not edit
 {

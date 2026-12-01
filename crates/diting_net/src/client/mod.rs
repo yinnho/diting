@@ -15,6 +15,7 @@ mod observer;
 pub mod policy;
 mod shared_pool;
 mod ssrf;
+mod stealth;
 
 pub use metadata::ResourceType;
 use metadata::{metadata_for, FetchMetadata};
@@ -593,10 +594,45 @@ impl HttpClient {
         resource_type: ResourceType,
         referrer: Option<&str>,
     ) -> Result<Response, NetError> {
-        self.fetch_with_method_traced(
+        self.post_body_with_content_type_and_callbacks(
+            url,
+            body.as_bytes().to_vec(),
+            "application/x-www-form-urlencoded",
+            callbacks,
+            resource_type,
+            referrer,
+        )
+        .await
+    }
+
+    /// POST raw bytes with an explicit `Content-Type` (e.g. `multipart/form-data`).
+    pub async fn post_body_with_content_type_and_callbacks(
+        &self,
+        url: &Url,
+        body: Vec<u8>,
+        content_type: &str,
+        callbacks: Option<&CallbackRegistry>,
+        resource_type: ResourceType,
+        referrer: Option<&str>,
+    ) -> Result<Response, NetError> {
+        if self.rides_stealth && url.scheme() != "file" {
+            return self
+                .fetch_via_stealth(
+                    Method::POST,
+                    url,
+                    Some(&body),
+                    Some(content_type),
+                    callbacks,
+                    resource_type,
+                    referrer,
+                )
+                .await;
+        }
+        self.fetch_with_method_traced_inner(
             Method::POST,
             url,
-            Some(body.as_bytes().to_vec()),
+            Some(&body),
+            Some(content_type),
             callbacks,
             resource_type,
             referrer,
@@ -636,6 +672,7 @@ impl HttpClient {
                     initial_method,
                     url,
                     initial_body.as_deref(),
+                    None,
                     callbacks,
                     resource_type,
                     referrer,
@@ -646,6 +683,7 @@ impl HttpClient {
             initial_method,
             url,
             initial_body.as_deref(),
+            None,
             callbacks,
             resource_type,
             referrer,
@@ -653,246 +691,14 @@ impl HttpClient {
         .await
     }
 
-    /// The stealth-context arm of the `fetch*` entry points: same request on
-    /// the emulating transport — per-class Fetch-Metadata, Chrome header
-    /// order and Priority come from the stealth walk, which also re-validates
-    /// SSRF per hop and stores cookies. The transport has no observer hook,
-    /// so callbacks fire here with the headers that actually went out, and
-    /// the in-flight counter the settle loop reads covers it like the plain
-    /// path.
-    async fn fetch_via_stealth(
-        &self,
-        method: Method,
-        url: &Url,
-        body: Option<&[u8]>,
-        callbacks: Option<&CallbackRegistry>,
-        resource_type: ResourceType,
-        referrer: Option<&str>,
-    ) -> Result<Response, NetError> {
-        let mut method = method;
-        let mut current_url = url.clone();
-        let mut body_override: Option<Vec<u8>> = None;
-        let mut header_override: Option<HashMap<String, String>> = None;
-        // Fetch-domain interception, stealth arm: same contract as the
-        // plain-path hook inside `fetch_with_method_traced_inner`, with
-        // two documented deviations — the pause is once per logical
-        // request (redirects walk inside the stealth transport, out of
-        // sight), and the paused header view is empty because the stealth
-        // stack builds its Chrome headers below this point. Fulfill/fail/
-        // rewrite decisions themselves apply fully.
-        if resource_type != ResourceType::Document {
-            if let Some(tx) = callbacks.and_then(|cbs| cbs.intercept_tx()) {
-                let (resolver, rx) = tokio::sync::oneshot::channel();
-                let request = InterceptedRequest {
-                    url: current_url.to_string(),
-                    method: method.as_str().to_string(),
-                    headers: HashMap::new(),
-                    post_data: body.map(|b| b.to_vec()),
-                    resource_type: resource_type.as_str().to_string(),
-                    // Transport-level pauses sit below the row-recording
-                    // scope, so no row id can be pre-minted here: the pause
-                    // pairs with no network row and clients auto-continue it.
-                    request_id: String::new(),
-                    resolver,
-                };
-                if tx.send(request).is_ok() {
-                    let timeout_ms =
-                        INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
-                    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                        Ok(Ok(InterceptResolution::Fulfill {
-                            status,
-                            headers: h,
-                            body: b,
-                        })) => {
-                            return Ok(Response {
-                                url: current_url,
-                                status,
-                                headers: h,
-                                body: b,
-                                redirected_from: Vec::new(),
-                                redirect_hops: Vec::new(),
-                                request_headers: HashMap::new(),
-                            });
-                        }
-                        Ok(Ok(InterceptResolution::Fail { reason })) => {
-                            return Err(NetError::Network(format!(
-                                "request blocked by client, reason: {reason}"
-                            )));
-                        }
-                        Ok(Ok(InterceptResolution::Continue {
-                            url: new_url,
-                            method: new_method,
-                            headers: new_headers,
-                            body: new_body,
-                        })) => {
-                            if let Some(m) = new_method {
-                                method = m.parse().unwrap_or(Method::GET);
-                            }
-                            if let Some(h) = new_headers {
-                                header_override = Some(h);
-                            }
-                            if let Some(b) = new_body {
-                                body_override = Some(b);
-                            }
-                            if let Some(u) = new_url {
-                                // A rewrite is a new request target: the
-                                // SSRF gate applies to it exactly like the
-                                // original URL did.
-                                let parsed = Url::parse(&u).map_err(|e| {
-                                    NetError::Network(format!(
-                                        "Intercept rewrite to unparseable URL: {e}"
-                                    ))
-                                })?;
-                                crate::client::validate_url(&parsed, self.allow_private_network)?;
-                                current_url = parsed;
-                            }
-                        }
-                        // Client answered nothing in time (or dropped the
-                        // resolver): fall through — Continue semantics.
-                        Ok(Err(_)) | Err(_) => {}
-                    }
-                }
-            }
-        }
-        let eff_body: Option<&[u8]> = body_override.as_deref().or(body);
-        // Mirror the plain path's default for a POST with a body.
-        let content_type = (eff_body.is_some() && method == Method::POST)
-            .then_some("application/x-www-form-urlencoded");
-        let stealth = self.synced_stealth_transport().await;
-        self.in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let in_flight = InFlightDecrement(Some(self.in_flight.clone()));
-        let resp = stealth
-            .fetch_inner(
-                &current_url,
-                referrer,
-                method.clone(),
-                eff_body,
-                content_type,
-                header_override.as_ref(),
-                true,
-                resource_type,
-            )
-            .await;
-        drop(in_flight);
-        let resp = resp?;
-        if let Some(cbs) = callbacks {
-            if cbs.has_request_callbacks().await || cbs.has_response_callbacks().await {
-                let info = RequestInfo {
-                    url: resp.url.clone(),
-                    method: method.as_str().to_string(),
-                    headers: resp.request_headers.clone(),
-                    resource_type,
-                };
-                cbs.fire_request(&info).await;
-                cbs.fire_response(&info, &resp).await;
-            }
-        }
-        Ok(resp)
-    }
-
-    /// The stealth transport with this client's current identity (UA,
-    /// Accept-Language, extra headers) copied in — they can change after
-    /// the transport was built.
-    async fn synced_stealth_transport(&self) -> &Arc<crate::StealthHttpClient> {
-        let stealth = self.stealth_transport().await;
-        stealth
-            .set_user_agent(&self.user_agent.read().await.clone())
-            .await;
-        // Non-pinning copy: the source language itself may be unpinned
-        // (route-following), and pinning here would freeze the stealth
-        // transport's proxied legs back onto zh-CN.
-        stealth
-            .sync_accept_language(&self.accept_language.read().await.clone())
-            .await;
-        stealth
-            .set_extra_headers(self.extra_headers.read().await.clone())
-            .await;
-        stealth
-    }
-
-    /// #116 transport-layer fix: the stealth-first scripted hop. On a
-    /// stealth page the JS fetch()/XHR attempt rides the wreq emulation
-    /// stack — the same TLS fingerprint the navigation above it presented
-    /// — BEFORE the plain client: one cookie jar behind one JA3, not two.
-    ///
-    /// Returns `None` when the stealth posture doesn't apply (a plain
-    /// context) and the caller keeps its plain path unchanged. `Some(Ok)`
-    /// is a complete response — redirects walked, cookies sent and stored,
-    /// every hop re-validated against SSRF inside the stealth walk — and
-    /// `Some(Err)` means the stealth stack was tried and failed; the
-    /// caller then falls through to plain.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn scripted_stealth_hop(
-        &self,
-        method: &Method,
-        url: &Url,
-        body: Option<&[u8]>,
-        content_type: Option<&str>,
-        request_headers: Option<&HashMap<String, String>>,
-        include_cookies: bool,
-    ) -> Option<Result<Response, NetError>> {
-        if !self.rides_stealth {
-            return None;
-        }
-        if validate_url(url, self.allow_private_network).is_err() {
-            // A gate rejection is a policy answer, not a transport
-            // failure — hand the URL to the plain path so the existing
-            // gate error surfaces keep their shape.
-            return None;
-        }
-        let stealth = self.synced_stealth_transport().await;
-        Some(
-            stealth
-                .fetch_with_body(
-                    url,
-                    None,
-                    method.as_str(),
-                    body,
-                    content_type,
-                    request_headers,
-                    include_cookies,
-                )
-                .await,
-        )
-    }
-
-    /// Build the stealth transport on first need, mirroring this client's
-    /// cookie jar, proxy, private-network and tracker-blocking posture. It bakes the page's
-    /// own handshake posture — the context `tls_fingerprint` profile and the
-    /// UA-derived platform — instead of the stock chrome-target default, so
-    /// the scripted hop never swaps one JA3-mismatch tell for another (#116).
-    async fn stealth_transport(&self) -> &Arc<crate::StealthHttpClient> {
-        self.stealth_transport
-            .get_or_init(|| async {
-                let profile = self
-                    .tls_fingerprint
-                    .as_deref()
-                    .and_then(crate::parse_tls_fingerprint)
-                    .unwrap_or_else(diting_env::chrome_target::target_tls_profile);
-                let os = crate::emulation_os_for_ua(&self.user_agent.read().await.clone());
-                let mut client = crate::StealthHttpClient::with_proxy_and_emulation(
-                    self.cookie_jar.clone(),
-                    self.proxy_url.as_deref(),
-                    Some(os),
-                    profile,
-                );
-                client.allow_private_network.store(
-                    self.allow_private_network,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                client.block_trackers = self.block_trackers;
-                Arc::new(client)
-            })
-            .await
-    }
-
+    /// See `fetch_with_method_traced_inner` and `stealth.rs`.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_with_method_traced_inner(
         &self,
         initial_method: Method,
         url: &Url,
         initial_body: Option<&[u8]>,
+        content_type: Option<&str>,
         callbacks: Option<&CallbackRegistry>,
         resource_type: ResourceType,
         referrer: Option<&str>,
@@ -1131,10 +937,12 @@ impl HttpClient {
             // rides the HeaderMap like everything else so the #97 wire
             // snapshot below sees the complete set.
             if body.is_some() && method == Method::POST {
-                headers.insert(
-                    diting_wire::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/x-www-form-urlencoded"),
-                );
+                let ct = content_type
+                    .and_then(|s| HeaderValue::from_str(s).ok())
+                    .unwrap_or_else(|| {
+                        HeaderValue::from_static("application/x-www-form-urlencoded")
+                    });
+                headers.insert(diting_wire::header::CONTENT_TYPE, ct);
             }
 
             // #97: snapshot the fully-built outbound header set (it is

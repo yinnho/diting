@@ -568,7 +568,7 @@ fn key_event_script(params: &Value) -> Result<Option<String>, Failure> {
             key_code
         };
         format!(
-            "var ev = new KeyboardEvent('{event}', {{key: {key_lit}, code: {code_lit}, bubbles: true, cancelable: true, altKey: {}, ctrlKey: {}, metaKey: {}, shiftKey: {}, keyCode: {key_code}, charCode: {char_code}, which: {which}}});(document.activeElement || document.body).dispatchEvent(ev);",
+            "var ev = new KeyboardEvent('{event}', {{key: {key_lit}, code: {code_lit}, bubbles: true, cancelable: true, altKey: {}, ctrlKey: {}, metaKey: {}, shiftKey: {}, keyCode: {key_code}, charCode: {char_code}, which: {which}}});var __ok = (document.activeElement || document.body).dispatchEvent(ev);",
             modifiers & 1 != 0,
             modifiers & 2 != 0,
             modifiers & 4 != 0,
@@ -593,17 +593,66 @@ fn key_event_script(params: &Value) -> Result<Option<String>, Failure> {
         }
         "keyDown" => {
             script.push_str(&dispatch("keydown"));
+            script.push_str("if (__ok) {");
             if modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a") {
                 script.push_str(&select_all);
+            } else if key == "Backspace" && modifiers & 0b111 == 0 {
+                script.push_str(
+                    "(function() {\
+                        var el = document.activeElement;\
+                        if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;\
+                        var s = el.selectionStart == null ? el.value.length : el.selectionStart;\
+                        var e = el.selectionEnd == null ? s : el.selectionEnd;\
+                        if (s === e && s > 0) s -= 1;\
+                        if (s === e) return;\
+                        var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
+                        var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
+                        var next = el.value.slice(0, s) + el.value.slice(e);\
+                        if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
+                        try { el.setSelectionRange(s, s); } catch (err) {}\
+                        el.dispatchEvent(new Event('input', {bubbles:true}));\
+                    })();",
+                );
             } else if !text.is_empty() {
                 script.push_str(&dispatch("keypress"));
+                script.push_str("if (__ok) {");
                 insert(&mut script);
+                if key == "Enter" || text == "\r" || text == "\n" {
+                    script.push_str(
+                        "(function() {\
+                            var el = document.activeElement;\
+                            if (el && el.tagName === 'INPUT' && el.form) {\
+                                var t = (el.getAttribute('type') || 'text').toLowerCase();\
+                                if (t !== 'button' && t !== 'reset') {\
+                                    try { el.form.requestSubmit(); } catch (err) {}\
+                                }\
+                            }\
+                        })();",
+                    );
+                }
+                script.push('}');
+            } else if key == "Enter" {
+                script.push_str(&dispatch("keypress"));
+                script.push_str(
+                    "if (__ok) { (function() {\
+                        var el = document.activeElement;\
+                        if (el && el.tagName === 'INPUT' && el.form) {\
+                            var t = (el.getAttribute('type') || 'text').toLowerCase();\
+                            if (t !== 'button' && t !== 'reset') {\
+                                try { el.form.requestSubmit(); } catch (err) {}\
+                            }\
+                        }\
+                    })(); }",
+                );
             }
+            script.push('}');
         }
         _ => {
             // `char`: the press and the insertion, no keydown.
             script.push_str(&dispatch("keypress"));
+            script.push_str("if (__ok) {");
             insert(&mut script);
+            script.push('}');
         }
     }
     script.push_str("})()");
@@ -617,6 +666,12 @@ fn insert_text_js(literal: &str) -> String {
             var el = document.activeElement;\
             if (!el || el === document.body || el === document.documentElement) return;\
             if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{\
+                if (el.tagName === 'INPUT') {{\
+                    text = text.replace(/[\\r\\n]/g, '');\
+                    if (!text) return;\
+                }} else {{\
+                    text = text.replace(/\\r\\n?/g, '\\n');\
+                }}\
                 var start = el.selectionStart == null ? el.value.length : el.selectionStart;\
                 var end = el.selectionEnd == null ? start : el.selectionEnd;\
                 var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\

@@ -83,6 +83,7 @@ class Node {
     // synchronously inside the setter (Chrome truth), exactly as the
     // removeChild path orders them.
     for (const [c, scanOk] of removed) {
+      if (scanOk) globalThis.__diting_pruneRemovedFrames?.(scanOk);
       if (!scanOk) continue;
       const w = _wrap(c);
       __disconnectCustomElementsIn(w, scanOk);
@@ -174,7 +175,7 @@ class Node {
     // Insertion into the document instantiates browsing contexts for any
     // iframes in the inserted subtree (window[N] / window.length).
     if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
-    if (scanOk && scan.c) _registerIframesIn(c, scanOk);
+    if (scanOk && scan.f && scan.f.length) _registerIframesIn(c, scanOk);
     // Phase 1: the Rust registry maintained membership inside the mutation
     // crossing — nd is the touched-name delta driving getter install/
     // uninstall and document prop re-stamping (moves included).
@@ -193,6 +194,7 @@ class Node {
     const scan = _scanRemove(c._nid, _batchRemove);
     const scanOk = scan && Array.isArray(scan.e) ? scan : null;
     if (scanOk && scanOk.mo) globalThis.__moArm();
+    if (scanOk) globalThis.__diting_pruneRemovedFrames?.(scanOk);
     __disconnectCustomElementsIn(c, scanOk);
     // (#48) the removed subtree loses its window-named properties — the
     // registry stripped membership inside the removal crossing.
@@ -221,6 +223,7 @@ class Node {
     const inScanOk = inScan && Array.isArray(inScan.s) ? inScan : null;
     const outScan = _scanRemove(oldChild._nid, true);
     const outScanOk = outScan && Array.isArray(outScan.e) ? outScan : null;
+    if (outScanOk) globalThis.__diting_pruneRemovedFrames?.(outScanOk);
     __disconnectCustomElementsIn(oldChild, outScanOk);
     if (outScanOk) _namedDelta(outScanOk.nd);
     // A replacement is a single combined record in Chrome (added+removed in
@@ -231,7 +234,7 @@ class Node {
         null, null, newChild.previousSibling ? newChild.previousSibling._nid : null, newChild.nextSibling ? newChild.nextSibling._nid : null);
     }
     if (inScanOk && inScanOk.mc) __disconnectMovedElements(inScanOk);
-    if (inScanOk && inScan.c) _registerIframesIn(newChild, inScanOk);
+    if (inScanOk && inScan.f && inScan.f.length) _registerIframesIn(newChild, inScanOk);
     if (inScanOk) _namedDelta(inScanOk.nd);
     __prepareInsertedSubtree(newChild, inScanOk);
     return oldChild;
@@ -265,7 +268,7 @@ class Node {
     const scanOk = scan && Array.isArray(scan.s) ? scan : null;
     if (scanOk && scanOk.mo) globalThis.__moArm();
     if (scanOk && scanOk.mc) __disconnectMovedElements(scanOk);
-    if (scanOk && scan.c) _registerIframesIn(n, scanOk);
+    if (scanOk && scan.f && scan.f.length) _registerIframesIn(n, scanOk);
     if (scanOk) _namedDelta(scanOk.nd);
     __prepareInsertedSubtree(n, scanOk);
     return n;
@@ -527,6 +530,8 @@ class Element extends Node {
     if (globalThis.__moCount) {
       oldChildren = _OPS.op_child_nodes(this._nid) || [];
     }
+    const __hadFrames = globalThis.length > 0 || (globalThis.__diting_iframeDocCount || 0) > 0;
+    const __preScan = __hadFrames ? _scanSubtree(this._nid) : null;
     // (#48 + #16) The registry strips the wiped subtree's membership and
     // registers the replacement inside the op itself (Phase 1) — the
     // response carries the touched-name delta. Dead-nid aliasing cannot
@@ -534,6 +539,9 @@ class Element extends Node {
     // the recycler can mint anything.
     const __ndr = _domParse("set_inner_html", this._nid, String(v ?? ""));
     if (__ndr && Array.isArray(__ndr.nd)) _namedDelta(__ndr.nd);
+    if (__preScan && Array.isArray(__preScan.e) && __preScan.e.length > 1) {
+      globalThis.__diting_pruneRemovedFrames?.({ e: __preScan.e.slice(1) });
+    }
     // The insertion side rides the same scan op: one crossing lists every
     // script/link/style/iframe/bearer the markup built, instead of a scoped
     // querySelectorAll per family.
@@ -542,7 +550,10 @@ class Element extends Node {
     const inDoc = _nodeInDocument(this);
     // Detached markup upgrades too (Chrome: constructor + attribute
     // reactions at innerHTML time, connectedCallback waits for insertion).
-    if (!inDoc) __upgradeCustomElementsIn(this, false, scanOk);
+    if (!inDoc) {
+      if (scanOk && scanOk.f && scanOk.f.length) _registerIframesIn(this, scanOk);
+      __upgradeCustomElementsIn(this, false, scanOk);
+    }
     if (inDoc) {
       _registerIframesIn(this, scanOk);
       // Custom elements instanced by the markup upgrade as it enters the

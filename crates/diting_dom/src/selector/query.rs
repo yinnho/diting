@@ -46,18 +46,20 @@ impl DomTree {
         selector: &str,
     ) -> Result<Option<NodeId>, String> {
         // Fast path: a bare "#id" selector resolves through the id index in O(1)
-        // instead of scanning every descendant. The index holds the first element
-        // in tree order per id, which is exactly what the full scan would return.
-        // In quirks mode `#id` matches ASCII-case-insensitively, but the id index
-        // is keyed on the exact-case id, so skip the fast path and let the
-        // selector engine do the case-insensitive match.
-        if !self.is_quirks() {
+        // instead of scanning every descendant. The index holds only elements
+        // in the main light document, so only use it when `root` itself is in
+        // the main document — detached subtrees, DocumentFragments, ShadowRoots,
+        // and iframe subdocuments are not indexed there and must scan `root`.
+        // In quirks mode `#id` matches ASCII-case-insensitively, so skip too.
+        if !self.is_quirks()
+            && (root == self.document() || self.ancestors(root).contains(&self.document()))
+        {
             if let Some(id) = simple_id_selector(selector) {
                 match self.get_element_by_id(id) {
                     // querySelector matches strict descendants of root only, so the
                     // indexed element must have root among its ancestors.
                     Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
-                    // No element has this id at all: a bare id selector cannot match.
+                    // No element in the main document has this id: cannot match.
                     None => return Ok(None),
                     // Indexed (first) element is not under a scoped root; a later
                     // duplicate could still be a descendant, so fall through to scan.

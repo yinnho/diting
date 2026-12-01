@@ -83,6 +83,7 @@ impl SessionActor {
                 page.inner.take_pending_write_nav(),
             )
         });
+        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
         let _ = reply.send(outcome);
         // A pushState the evaluation just ran is the page's move already —
         // adopt it with the command, as Chrome reports it in the same task,
@@ -201,6 +202,7 @@ impl SessionActor {
                 page.inner.take_pending_write_nav(),
             )
         });
+        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
         let _ = reply.send(outcome);
         // A pushState the evaluation just ran is the page's move already —
         // adopt it with the command, as Chrome reports it in the same task,

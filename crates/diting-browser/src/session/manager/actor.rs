@@ -435,9 +435,11 @@ pub(super) fn session_thread(
                         }
                     }
 
-                    // The post-command drain happens in the pump arm above
-                    // (stretched slice, preemptible by the next command).
-                    drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
+                    // Flush console logs, page-initiated navigations (form
+                    // submit / link click / location / history), and finished
+                    // network rows right at the command boundary so polling
+                    // clients cannot starve the idle pump arm.
+                    actor.post_command_flush().await;
                     // #278 on-demand layout: at a command boundary the
                     // session owns no live layout tree — idle RAM is the
                     // DOM plus the stamp counters, and the next geometry
@@ -561,6 +563,7 @@ impl SessionActor {
             challenge,
             redirected_from,
             preloads: Vec::new(),
+            same_document: false,
         }));
     }
 
@@ -694,6 +697,7 @@ impl SessionActor {
                             challenge,
                             redirected_from: page.inner.navigation_record().redirect_chain,
                             preloads: builtin_preloads.iter().map(|s| s.to_string()).collect(),
+                            same_document: false,
                         })
                     }
                     Err(e) => {

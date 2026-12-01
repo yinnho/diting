@@ -68,13 +68,14 @@ impl SessionActor {
     /// the rows claimed exactly as a fresh navigation's are.
     pub(super) async fn on_navigate_history_cdp(&mut self, index: usize, reply: NavigateCdpReply) {
         self.last_nav_failure = None;
-        let nav = match self.page.inner.jump_history_to(index).await {
-            Ok(_) => Ok(SessionNavResponse {
+        let nav = match self.page.inner.jump_history_to_detailed(index).await {
+            Ok(jump) => Ok(SessionNavResponse {
                 url: self.page.url(),
                 title: Some(self.page.inner.title()),
                 challenge: None,
                 redirected_from: self.page.inner.navigation_record().redirect_chain.clone(),
                 preloads: Vec::new(),
+                same_document: jump == diting::diting_browser::page::HistoryJump::SameDocument,
             }),
             Err(e) => {
                 self.last_nav_failure = Some(e.failure());
@@ -163,6 +164,25 @@ impl SessionActor {
         let event = SessionEvent::SameDocument { url, kind };
         self.console_subs
             .retain(|sub| sub.send(event.clone()).is_ok());
+    }
+
+    /// Flush console messages, any page-initiated navigation (form submit,
+    /// link click, `location.href`, `history.back/forward`, `pushState`),
+    /// and completed network rows at a command boundary so a polling CDP
+    /// client cannot starve the idle pump arm.
+    pub(super) async fn post_command_flush(&mut self) {
+        super::drain_console_publish(
+            &mut self.page,
+            &mut self.console_ring,
+            &mut self.console_subs,
+        );
+        self.follow_page_navigation().await;
+        super::drain_console_publish(
+            &mut self.page,
+            &mut self.console_ring,
+            &mut self.console_subs,
+        );
+        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
     }
 
     /// Push this session's page events to `sink` from now on.

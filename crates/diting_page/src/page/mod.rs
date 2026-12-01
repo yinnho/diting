@@ -23,6 +23,7 @@ mod navigate;
 mod net;
 mod pump;
 mod realm;
+pub use history::HistoryJump;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
 mod scripts;
 mod viewport;

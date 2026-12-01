@@ -235,8 +235,70 @@ globalThis.HTMLUnknownElement = {
   },
 }.HTMLUnknownElement;
 function _navigateFormSubmit(el, submitter) {
+  const action = (submitter && submitter.getAttribute && submitter.getAttribute('formaction')) || el.getAttribute('action') || '';
+  const method = ((submitter && submitter.getAttribute && submitter.getAttribute('formmethod')) || el.getAttribute('method') || 'GET').toUpperCase();
+  const enctype = ((submitter && submitter.getAttribute && submitter.getAttribute('formenctype')) || el.getAttribute('enctype') || '').toLowerCase();
+  const baseUrl = globalThis.location?.href || 'about:blank';
+  let targetUrl;
+  try { targetUrl = new URL(action, baseUrl).href; } catch (e) { targetUrl = action; }
+  const fields = el.querySelectorAll('input, select, textarea, button');
+  if (method === 'POST' && enctype === 'multipart/form-data') {
+    const boundary = '----DitingFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const te = new TextEncoder();
+    const chunks = [];
+    let total = 0;
+    const pushStr = (s) => { const b = te.encode(s); chunks.push(b); total += b.length; };
+    const pushBytes = (b) => { if (b && b.length) { chunks.push(b); total += b.length; } };
+    const escAttr = (s) => String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i];
+      const name = f.getAttribute('name');
+      if (!name) continue;
+      if (f.getAttribute('disabled') !== null) continue;
+      const tag = f.localName;
+      const type = (f.getAttribute('type') || '').toLowerCase();
+      if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
+      if (type === 'reset' || type === 'button') continue;
+      if (type === 'submit' || tag === 'button') {
+        if (!submitter || f !== submitter) continue;
+      }
+      if (type === 'file') {
+        const fl = f.files;
+        if (fl && fl.length > 0) {
+          for (let j = 0; j < fl.length; j++) {
+            const file = fl[j];
+            const fname = escAttr(file.name || '');
+            const ftype = file.type || 'application/octet-stream';
+            pushStr('--' + boundary + '\r\nContent-Disposition: form-data; name="' + escAttr(name) + '"; filename="' + fname + '"\r\nContent-Type: ' + ftype + '\r\n\r\n');
+            if (file._bytes instanceof Uint8Array) pushBytes(file._bytes);
+            pushStr('\r\n');
+          }
+        } else {
+          pushStr('--' + boundary + '\r\nContent-Disposition: form-data; name="' + escAttr(name) + '"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n');
+        }
+        continue;
+      }
+      let val;
+      if (tag === 'select') {
+        const opt = f.querySelector('option[selected]') || f.querySelector('option');
+        val = opt ? (opt.getAttribute('value') !== null ? opt.getAttribute('value') : opt.textContent) : '';
+      } else if (tag === 'textarea') {
+        val = f.value || f.textContent || '';
+      } else {
+        val = f.value !== undefined ? f.value : (f.getAttribute('value') || '');
+      }
+      pushStr('--' + boundary + '\r\nContent-Disposition: form-data; name="' + escAttr(name) + '"\r\n\r\n' + val + '\r\n');
+    }
+    pushStr('--' + boundary + '--\r\n');
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (let i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+    let bin = '';
+    for (let i = 0; i < out.length; i++) bin += String.fromCharCode(out[i]);
+    _OPS.op_navigate(targetUrl, 'POST_MULTIPART:' + boundary, btoa(bin));
+    return;
+  }
   const pairs = [];
-  const fields = el.querySelectorAll('input, select, textarea');
   for (let i = 0; i < fields.length; i++) {
     const f = fields[i];
     const name = f.getAttribute('name');
@@ -262,11 +324,6 @@ function _navigateFormSubmit(el, submitter) {
     const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
     pairs.push(enc(name) + '=' + enc(val));
   }
-  const action = el.getAttribute('action') || '';
-  const method = (el.getAttribute('method') || 'GET').toUpperCase();
-  const baseUrl = globalThis.location?.href || 'about:blank';
-  let targetUrl;
-  try { targetUrl = new URL(action, baseUrl).href; } catch (e) { targetUrl = action; }
   const encoded = pairs.join('&');
   if (method === 'POST') {
     _OPS.op_navigate(targetUrl, 'POST', encoded);
@@ -361,49 +418,87 @@ const _formNamedProxy = {
     return typeof k === "string" && !!(t.elements && t.elements.namedItem(k));
   },
 };
-function _loadIframeSrc(el, url) {
-  if (el._iframeLoading) return;
-  el._iframeLoading = true;
+function _inIframeDoc(el) {
+  for (let n = el; n; n = n.parentNode) {
+    if (n._isIframeDocRoot) return true;
+  }
+  return false;
+}
+function _loadIframeSrc(el, url, force) {
   const srcdoc = el.getAttribute('srcdoc');
-  if (srcdoc !== null) {
+  if (srcdoc !== null && !force) {
+    if (el._iframeLoadUrl === 'about:srcdoc' && el._iframeLoadSeq > 0) return;
+    const seq = (el._iframeLoadSeq = (el._iframeLoadSeq || 0) + 1);
+    el._iframeLoadUrl = 'about:srcdoc';
     try {
       el._iframeDoc = new _IframeDocument(srcdoc, 'about:srcdoc', el);
-      el._iframeWin = new _IframeWindow(el._iframeDoc, 'about:srcdoc');
-      _registerIframe(el);
-      _runSrcdocScripts(el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, 'about:srcdoc', el);
+      el._iframeXWin = null;
+      _registerIframe(el, el._parentWin);
+      _runSrcdocScripts(el, seq);
     } catch (e) {
       globalThis.__diting_reportUncaughtError?.(e);
     }
     return;
   }
   let fullUrl = url;
-  if (!url.includes('://')) {
-    try { fullUrl = new URL(url, _docBase()).href; } catch (e) {}
+  if (!String(url).includes('://')) {
+    const base = (el._parentWin && el._parentWin.location && el._parentWin.location.href && el._parentWin.location.href.includes('://'))
+      ? el._parentWin.location.href
+      : _docBase();
+    try { fullUrl = new URL(url, base).href; } catch (e) {}
   }
-  fetch(fullUrl, { mode: 'no-cors', credentials: 'include' }).then(async resp => {
-    if (resp.ok || resp.type === 'opaque') {
+  if (!force && el._iframeLoadUrl === fullUrl && el._iframeLoadSeq > 0) return;
+  const seq = (el._iframeLoadSeq = (el._iframeLoadSeq || 0) + 1);
+  el._iframeLoadUrl = fullUrl;
+  const pageOrigin = (function () { try { return new URL(_domParse('document_url') || 'about:blank').origin; } catch (e) { return ''; } })();
+  Promise.resolve().then(function () {
+    return _OPS.op_fetch_url(fullUrl, "GET", "{}", "", pageOrigin, "no-cors", "include", "\u0000about:client");
+  }).then(function (raw) {
+    if (el._iframeLoadSeq !== seq) return;
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch (e) {}
+    const status = parsed ? (parsed.status || 0) : 0;
+    const finUrl = (parsed && (parsed.final_url || parsed.url)) || fullUrl;
+    if (status >= 200 && status <= 399) {
       let __ct = '';
-      try { __ct = (resp.headers.get('content-type') || '').toLowerCase(); } catch (e) {}
+      try {
+        const hdrs = parsed.headers || {};
+        for (const k in hdrs) {
+          if (k.toLowerCase() === 'content-type') { __ct = String(hdrs[k] || '').toLowerCase(); break; }
+        }
+      } catch (e) {}
       if (__ct.includes('pdf') || __ct.includes('wordprocessingml') || __ct === 'application/octet-stream') {
-        el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
-        el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
-        _registerIframe(el);
+        el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', finUrl, el);
+        el._iframeWin = new _IframeWindow(el._iframeDoc, finUrl, el);
+        el._iframeXWin = null;
+        _registerIframe(el, el._parentWin);
+        try { globalThis.__diting_frameEvent?.('navigated', el); } catch (e) {}
         el.dispatchEvent(new Event('load'));
         return;
       }
-      const html = await resp.text();
-      el._iframeDoc = new _IframeDocument(html, fullUrl, el);
-      el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+      const html = typeof parsed.body === 'string' ? parsed.body : '';
+      el._iframeDoc = new _IframeDocument(html, finUrl, el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, finUrl, el);
+      el._iframeXWin = null;
+      _registerIframe(el, el._parentWin);
+      _runSrcdocScripts(el, seq);
+      return;
     } else {
-      el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
-      el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+      el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', finUrl, el);
+      el._iframeWin = new _IframeWindow(el._iframeDoc, finUrl, el);
+      el._iframeXWin = null;
     }
-    _registerIframe(el);
+    _registerIframe(el, el._parentWin);
+    try { globalThis.__diting_frameEvent?.('navigated', el); } catch (e) {}
     el.dispatchEvent(new Event('load'));
   }).catch(() => {
+    if (el._iframeLoadSeq !== seq) return;
     el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
-    el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
-    _registerIframe(el);
+    el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl, el);
+    el._iframeXWin = null;
+    _registerIframe(el, el._parentWin);
+    try { globalThis.__diting_frameEvent?.('navigated', el); } catch (e) {}
     el.dispatchEvent(new Event('load'));
   });
 }
@@ -419,7 +514,9 @@ Object.defineProperties(globalThis.HTMLIFrameElement.prototype, {
     get: _resolvedSrcGet,
     set(v) {
       this.setAttribute('src', v);
-      if (v && v !== 'about:blank') _loadIframeSrc(this, v);
+      if (v && v !== 'about:blank' && (this.isConnected || _inIframeDoc(this))) {
+        _loadIframeSrc(this, v, true);
+      }
     },
   },
   srcdoc: {
@@ -428,16 +525,21 @@ Object.defineProperties(globalThis.HTMLIFrameElement.prototype, {
     set(v) {
       if (v === null || v === undefined) { this.removeAttribute('srcdoc'); return; }
       this.setAttribute('srcdoc', v);
+      if (this.isConnected || _inIframeDoc(this)) {
+        this._iframeLoadUrl = null;
+        _loadIframeSrc(this, 'about:srcdoc', false);
+      }
     },
   },
   contentDocument: {
     configurable: true, enumerable: true,
     get() {
-      if (!this.isConnected) return null;
+      if (!this.isConnected && !_inIframeDoc(this)) return null;
       if (this._iframeDoc) {
         const pageOrigin = (function () { try { return new URL(_domParse('document_url')).origin; } catch (e) { return ''; } })();
-        const iframeOrigin = (function (url) { try { return new URL(url).origin; } catch (e) { return ''; } })(this.src);
-        if (this.hasAttribute('srcdoc') || pageOrigin === iframeOrigin || this.src === '' || this.src === 'about:blank' || !this.src.includes('://')) {
+        const docUrl = this._iframeDoc._url || this.src || '';
+        const iframeOrigin = (function (url) { try { return new URL(url).origin; } catch (e) { return ''; } })(docUrl);
+        if (this.hasAttribute('srcdoc') || pageOrigin === iframeOrigin || docUrl === '' || docUrl === 'about:blank' || docUrl === 'about:srcdoc' || !docUrl.includes('://')) {
           return this._iframeDoc;
         }
         return null;
@@ -445,16 +547,21 @@ Object.defineProperties(globalThis.HTMLIFrameElement.prototype, {
       const lazyUrl = this.hasAttribute('srcdoc') ? 'about:srcdoc'
         : ((this.src && this.src.includes('://')) ? this.src : 'about:blank');
       __def(this, '_iframeDoc', new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', lazyUrl, this));
-      __def(this, '_iframeWin', new _IframeWindow(this._iframeDoc, lazyUrl));
+      __def(this, '_iframeWin', new _IframeWindow(this._iframeDoc, lazyUrl, this));
       return this._iframeDoc;
     },
   },
   contentWindow: {
     configurable: true, enumerable: true,
     get() {
-      if (!this.isConnected) return null;
-      if (!this._iframeWin) this.contentDocument;
-      return this._iframeWin;
+      if (!this.isConnected && !_inIframeDoc(this)) return null;
+      if (!this._iframeWin) {
+        const lazyUrl = this.hasAttribute('srcdoc') ? 'about:srcdoc'
+          : ((this.src && this.src.includes('://')) ? this.src : 'about:blank');
+        __def(this, '_iframeDoc', new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', lazyUrl, this));
+        __def(this, '_iframeWin', new _IframeWindow(this._iframeDoc, lazyUrl, this));
+      }
+      return globalThis.__diting_frameWindowFace ? globalThis.__diting_frameWindowFace(this) : this._iframeWin;
     },
   },
 });

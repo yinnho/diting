@@ -791,6 +791,21 @@ impl Page {
                 redirect_hops: Vec::new(),
                 request_headers: std::collections::HashMap::new(),
             })
+        } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
+            let doc_referrer = self.url.as_ref().map(|u| u.to_string());
+            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
+                .unwrap_or_else(|_| body.as_bytes().to_vec());
+            let content_type = format!("multipart/form-data; boundary={boundary}");
+            self.http_client
+                .post_body_with_content_type_and_callbacks(
+                    &url,
+                    raw,
+                    &content_type,
+                    Some(&self.callbacks),
+                    diting_net::ResourceType::Document,
+                    doc_referrer.as_deref(),
+                )
+                .await
         } else if method == "POST" {
             // The submitting document initiates the POST: it is both the
             // Referer (policy-trimmed per hop) and the Origin source.
@@ -809,10 +824,15 @@ impl Page {
         }
         .map_err(|e| {
             self.lifecycle = LifecycleState::Failed;
+            let log_method = if method.starts_with("POST_MULTIPART:") {
+                "POST"
+            } else {
+                method
+            };
             // The document never came: the log says so, as a browser's does.
             self.record_failed_network_event(
                 url.as_str(),
-                method,
+                log_method,
                 "Document",
                 e.to_string(),
                 e.failure(),
@@ -822,9 +842,14 @@ impl Page {
         let fetch_ms = t_fetch.elapsed().as_micros();
         let t_parse = std::time::Instant::now();
 
+        let log_method = if method.starts_with("POST_MULTIPART:") {
+            "POST"
+        } else {
+            method
+        };
         self.record_network_event_with_body(
             url.as_str(),
-            method,
+            log_method,
             "Document",
             response.status,
             &response.headers,
