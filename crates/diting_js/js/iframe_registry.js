@@ -14,6 +14,54 @@ const _iframeRegistry = [];
 // child list): removal prunes across all of them, since a removed subtree
 // can hold iframes registered on any level.
 const _frameRegs = new Set([_iframeRegistry]);
+const _framesById = new Map();
+function _frameIdOf(el) {
+  return el && el._nid != null ? ('iframe-' + el._nid) : '';
+}
+function _parentFrameIdOf(el) {
+  const pw = el && el._parentWin;
+  if (pw && pw !== globalThis && pw.frameElement) return _frameIdOf(pw.frameElement);
+  return '';
+}
+function _emitFrameEvent(kind, el) {
+  const fid = _frameIdOf(el);
+  if (!fid) return;
+  const url = (el._iframeDoc && el._iframeDoc._url) || el._iframeLoadUrl || el.src || 'about:blank';
+  const name = (el.getAttribute && el.getAttribute('name')) || '';
+  const payload = {
+    kind: kind,
+    frameId: fid,
+    parentFrameId: _parentFrameIdOf(el),
+    url: url,
+    name: name,
+  };
+  try { console.debug('\x00__diting_frame__:' + JSON.stringify(payload)); } catch (e) {}
+}
+Object.defineProperty(globalThis, '__diting_frameEvent', {
+  value: _emitFrameEvent, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, '__diting_findIframeById', {
+  value: (fid) => _framesById.get(String(fid || '')) || null,
+  writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, '__diting_listFrames', {
+  value: () => {
+    const out = [];
+    for (const [fid, el] of _framesById) {
+      out.push({
+        frameId: fid,
+        parentFrameId: _parentFrameIdOf(el),
+        url: (el._iframeDoc && el._iframeDoc._url) || el._iframeLoadUrl || el.src || 'about:blank',
+        name: (el.getAttribute && el.getAttribute('name')) || '',
+      });
+    }
+    return out;
+  },
+  writable: true, enumerable: false, configurable: true,
+});
+(globalThis.__diting_hide_list || (globalThis.__diting_hide_list = [])).push(
+  '__diting_frameEvent', '__diting_findIframeById', '__diting_listFrames'
+);
 // Frame-document script runner — a document load, not innerHTML (#268).
 // srcdoc AND fetched `src` documents run their scripts: inline scripts
 // synchronously in tree order, external ones fetched (srcdoc resolves
@@ -135,6 +183,8 @@ function _registerIframe(iframeEl, hostWin) {
   iframeEl._parentWin = host;
   const idx = reg.length;
   reg.push(iframeEl);
+  const fid = _frameIdOf(iframeEl);
+  if (fid) _framesById.set(fid, iframeEl);
   host.length = reg.length;
   _defineFrameIndex(host, idx, iframeEl);
   try { globalThis.__diting_frameEvent?.('attached', iframeEl); } catch (e) {}
@@ -210,6 +260,8 @@ function _pruneRemovedFrames(scan) {
       if (!gone.has(f._nid)) continue;
       host = f._parentWin || globalThis;
       reg.splice(i, 1);
+      const fid = _frameIdOf(f);
+      if (fid) _framesById.delete(fid);
       f._iframeRegistered = false;
       f._iframeLoadSeq = (f._iframeLoadSeq || 0) + 1;
       f._iframeLoadUrl = null;

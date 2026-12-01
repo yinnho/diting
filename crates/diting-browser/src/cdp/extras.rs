@@ -858,8 +858,8 @@ pub(super) async fn handle(
     };
 
     if let Some(side) = side {
-        let guard = hub.lock().await;
-        side_frames(&guard, local, session, &side, &mut out);
+        let mut guard = hub.lock().await;
+        side_frames(&mut guard, local, session, &side, &mut out);
     }
     out.frames.push(ok(id, Some(session), result));
     Ok(out)

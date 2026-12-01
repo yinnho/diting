@@ -298,6 +298,17 @@ class _IframeWindow {
     this.console = globalThis.console;
     this.chrome = globalThis.chrome;
     this.location = _makeFrameLocation(this, ownerEl, url);
+    // Scoped eval on the frame window: indirect calls like `globalThis.eval(s)`
+    // (used by Playwright's UtilityScript inside child-frame contexts) must
+    // resolve `document`/`window`/`location` against THIS frame, not the top
+    // realm.
+    this.eval = (code) => {
+      if (typeof code !== 'string') return code;
+      const w = this, d = this.document, f = this.frameElement;
+      return (function(window, document, self, location, frames, parent, top, frameElement, globalThis) {
+        return eval(code);
+      }).call(w, w, d, w, w.location, w, w.parent || globalThis, globalThis, f, w);
+    };
     // fp-diff-1014 #3: a real about:blank iframe window carries the FULL
     // global set (~1235 own keys); ours exposed ~25, so one
     // getOwnPropertyNames(contentWindow) told any jsvmp this is not a real

@@ -628,6 +628,12 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
+                    var byId = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({tf_lit});\
+                    if (byId) {{\
+                        var bid = dom.id(byId);\
+                        var fid = dom.frontId(byId);\
+                        return {{ backendNodeId: bid, nodeId: fid, __next: dom.reg.backendNext }};\
+                    }}\
                     var iframes = document.querySelectorAll('iframe,frame');\
                     for (var i = 0; i < iframes.length; i++) {{\
                         var f = iframes[i];\
@@ -937,8 +943,8 @@ pub(super) async fn handle(
     };
 
     if let Some(side) = side {
-        let guard = hub.lock().await;
-        side_frames(&guard, local, session, &side, &mut out);
+        let mut guard = hub.lock().await;
+        side_frames(&mut guard, local, session, &side, &mut out);
     }
     out.frames.push(ok(id, Some(session), result));
     Ok(out)

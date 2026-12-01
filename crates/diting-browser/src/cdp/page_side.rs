@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use super::{lifecycle, loader_of, now_secs, runtime, to_sessions, Hub, Out, PageSlot};
+use super::{lifecycle, loader_of, now_secs, runtime, to_sessions, Hub, Out};
 
 /// Sentinel prefix used by `Runtime.addBinding` to ship binding calls through
 /// the engine's existing console drain with zero extra `EvalRemote` calls.
@@ -16,30 +16,39 @@ pub(super) const BINDING_PREFIX: &str = "\u{0}__diting_binding__:";
 pub(super) const CDP_EVENT_PREFIX: &str = "\u{0}__diting_cdp_ev__:";
 
 fn emit_internal_console(
-    hub: &Hub,
+    hub: &mut Hub,
     local: u64,
-    page: &PageSlot,
+    target: &str,
     text: &str,
     default_ctx: i64,
     out: &mut Out,
 ) -> bool {
+    if let Some(rest) = text.strip_prefix(super::frames::FRAME_EVENT_PREFIX) {
+        if let Ok(payload) = serde_json::from_str::<Value>(rest) {
+            super::frames::handle_frame_event(hub, local, target, &payload, out);
+        }
+        return true;
+    }
     if let Some(rest) = text.strip_prefix(BINDING_PREFIX) {
         if let Ok(payload) = serde_json::from_str::<Value>(rest) {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
             let body = payload.get("payload").and_then(Value::as_str).unwrap_or("");
             if !name.is_empty() {
-                let ctx_id = page
-                    .bindings
-                    .get(name)
-                    .and_then(|wanted| wanted.as_deref())
-                    .and_then(|wanted| {
-                        page.worlds
-                            .iter()
-                            .find(|w| w.name.as_deref() == Some(wanted))
-                            .map(|w| w.id)
+                let ctx_id = hub
+                    .pages
+                    .get(target)
+                    .and_then(|page| {
+                        page.bindings
+                            .get(name)
+                            .and_then(|wanted| wanted.as_deref())
+                            .and_then(|wanted| {
+                                page.worlds
+                                    .iter()
+                                    .find(|w| w.name.as_deref() == Some(wanted))
+                                    .map(|w| w.id)
+                            })
                     })
                     .unwrap_or(default_ctx);
-                let target = page.target_id.as_str();
                 to_sessions(
                     hub,
                     out,
@@ -65,7 +74,6 @@ fn emit_internal_console(
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
             ) {
-                let target = page.target_id.as_str();
                 to_sessions(
                     hub,
                     out,
@@ -90,25 +98,28 @@ fn emit_internal_console(
 /// (Playwright drops the call otherwise). Attributed to the main world:
 /// a document's own scripts run there.
 pub(super) fn navigation_console_frames(
-    hub: &Hub,
+    hub: &mut Hub,
     local: u64,
-    page: &PageSlot,
+    target: &str,
     calls: &[(String, String, String)],
     out: &mut Out,
 ) {
     if calls.is_empty() {
         return;
     }
-    let context_id = page
-        .worlds
-        .iter()
-        .find(|world| world.name.is_none())
-        .map(|world| world.id)
+    let context_id = hub
+        .pages
+        .get(target)
+        .and_then(|page| {
+            page.worlds
+                .iter()
+                .find(|world| world.name.is_none() && world.frame_id.is_none())
+                .map(|world| world.id)
+        })
         .unwrap_or(1);
     let timestamp = now_secs();
-    let target = page.target_id.as_str();
     for (level, text, _url) in calls {
-        if emit_internal_console(hub, local, page, text, context_id, out) {
+        if emit_internal_console(hub, local, target, text, context_id, out) {
             continue;
         }
         let Some(kind) = runtime::console_type(level) else {
@@ -135,9 +146,9 @@ pub(super) fn navigation_console_frames(
 }
 
 pub(super) fn page_side_frames(
-    hub: &Hub,
+    hub: &mut Hub,
     local: u64,
-    page: &PageSlot,
+    target: &str,
     side: &Value,
     out: &mut Out,
 ) {
@@ -157,30 +168,26 @@ pub(super) fn page_side_frames(
         .get("contextId")
         .and_then(|v| v.as_i64())
         .filter(|id| *id > 0);
-    // The utility world is created after Playwright installs its console
-    // listener. The main world may have been announced before that, so a
-    // call with no context id is attributed to the latest isolated world.
-    let context_id = asked.unwrap_or_else(|| {
-        page.worlds
-            .iter()
-            .rev()
-            .find(|world| world.name.is_some())
-            .or_else(|| page.worlds.iter().find(|world| world.name.is_none()))
-            .map(|world| world.id)
-            .unwrap_or(1)
-    });
+    // Page-triggered console calls (e.g. click handlers fired via
+    // `Input.dispatchMouseEvent`) run in the main world — attributing them
+    // to an isolated utility world causes Puppeteer to filter them out.
+    let main_ctx_id = hub
+        .pages
+        .get(target)
+        .and_then(|page| {
+            page.worlds
+                .iter()
+                .find(|world| world.name.is_none() && world.frame_id.is_none())
+                .or_else(|| page.worlds.first())
+                .map(|world| world.id)
+        })
+        .unwrap_or(1);
+    let context_id = asked.unwrap_or(main_ctx_id);
     let timestamp = now_secs();
-    let target = page.target_id.as_str();
-    let main_ctx_id = page
-        .worlds
-        .iter()
-        .find(|world| world.name.is_none())
-        .map(|world| world.id)
-        .unwrap_or(context_id);
     for call in console {
         let kind = call.get("type").and_then(|v| v.as_str()).unwrap_or("log");
         let text = call.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        if emit_internal_console(hub, local, page, text, main_ctx_id, out) {
+        if emit_internal_console(hub, local, target, text, main_ctx_id, out) {
             continue;
         }
         to_sessions(
@@ -202,8 +209,10 @@ pub(super) fn page_side_frames(
         );
     }
     if write_nav {
-        let loader = loader_of(page);
-        let event_of = |name: &str| lifecycle(&page.target_id, &loader, name, timestamp);
+        let Some(loader) = hub.pages.get(target).map(loader_of) else {
+            return;
+        };
+        let event_of = |name: &str| lifecycle(target, &loader, name, timestamp);
         to_sessions(
             hub,
             out,
@@ -240,7 +249,7 @@ pub(super) fn page_side_frames(
             "Page.loadEventFired",
             || json!({ "timestamp": timestamp }),
         );
-        if page.dom_front_pushed {
+        if hub.pages.get(target).is_some_and(|p| p.dom_front_pushed) {
             to_sessions(
                 hub,
                 out,

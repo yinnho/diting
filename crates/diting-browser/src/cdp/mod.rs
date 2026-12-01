@@ -39,6 +39,7 @@ pub(crate) mod emulation;
 mod envelope;
 mod extras;
 mod fetch;
+mod frames;
 mod network_events;
 mod objects;
 mod page_side;
@@ -149,6 +150,7 @@ struct PageSlot {
     /// so an old number names whatever sits there now).
     dom_next: i64,
     worlds: Vec<World>,
+    child_frames: Vec<frames::ChildFrame>,
     bindings: HashMap<String, Option<String>>,
     compiled_scripts: HashMap<String, String>,
     object_groups: HashMap<String, Vec<String>>,
@@ -159,6 +161,8 @@ struct World {
     id: i64,
     /// `None` is the default main world. `Some` is an isolated world name.
     name: Option<String>,
+    /// `None` is the main frame (`page.target_id`). `Some` is a child iframe.
+    frame_id: Option<String>,
 }
 
 /// What a session is attached to. A browser session gets a target id of its
@@ -1003,7 +1007,7 @@ async fn forward(
     params: &Value,
     out: &mut Out,
 ) -> Result<Value, Failure> {
-    let (engine, local, frame_id, number, contexts) = {
+    let (engine, local, frame_id, number, contexts, child_frame) = {
         let mut hub = hub.lock().await;
         let local = local_of(&hub, session);
         let page = page_of_mut(&mut hub, session)?;
@@ -1020,12 +1024,14 @@ async fn forward(
             number
         });
         let contexts = page.worlds.iter().map(|world| world.id).collect::<Vec<_>>();
+        let child_frame = frames::world_frame_id(page, params);
         (
             page.engine_session.clone(),
             local,
             page.target_id.clone(),
             number,
             contexts,
+            child_frame,
         )
     };
     let mut params = params.clone();
@@ -1053,9 +1059,13 @@ async fn forward(
     // as `EvalRemote`, and the wire shape is wrapped back here.
     if method == "Runtime.evaluate" {
         let args = runtime::eval_params(&params)?;
+        let script = match &child_frame {
+            Some(fid) => frames::wrap_eval_for_frame(fid, &args.script),
+            None => args.script,
+        };
         let (outcome, pre_info, calls, write_nav) =
             send_command(&engine, |reply| SessionCommand::EvalRemote {
-                script: args.script,
+                script,
                 await_promise: args.await_promise,
                 return_by_value: args.return_by_value,
                 timeout_ms: None,
@@ -1082,8 +1092,8 @@ async fn forward(
                 "writeNav": write_nav,
                 "contextId": context_id,
             });
-            let hub = hub.lock().await;
-            side_frames(&hub, local, session, &side, out);
+            let mut hub = hub.lock().await;
+            side_frames(&mut hub, local, session, &side, out);
         }
         if let (Some(group), Some(oid)) = (
             params.get("objectGroup").and_then(Value::as_str),
@@ -1107,10 +1117,14 @@ async fn forward(
     // `CallOn` on the session thread, wire shape wrapped back here.
     if method == "Runtime.callFunctionOn" {
         let args = runtime::call_params(&params)?;
+        let declaration = match &child_frame {
+            Some(fid) => frames::wrap_call_on_for_frame(fid, &args.declaration),
+            None => args.declaration,
+        };
         let (outcome, pre_info, calls, write_nav) =
             send_command(&engine, |reply| SessionCommand::CallOn {
                 args: CallOnRequest {
-                    declaration: args.declaration,
+                    declaration,
                     object_id: args.object_id,
                     arguments: args.arguments,
                     by_value: false,
@@ -1143,8 +1157,8 @@ async fn forward(
                 "writeNav": write_nav,
                 "contextId": context_id,
             });
-            let hub = hub.lock().await;
-            side_frames(&hub, local, session, &side, out);
+            let mut hub = hub.lock().await;
+            side_frames(&mut hub, local, session, &side, out);
         }
         if let (Some(group), Some(oid)) = (
             params.get("objectGroup").and_then(Value::as_str),
@@ -1188,8 +1202,8 @@ async fn forward(
     ) {
         let (value, side) = runtime::dom_run(&engine, method, &params).await?;
         if let Some(side) = side {
-            let hub = hub.lock().await;
-            side_frames(&hub, local, session, &side, out);
+            let mut hub = hub.lock().await;
+            side_frames(&mut hub, local, session, &side, out);
         }
         return Ok(value);
     }
@@ -1200,8 +1214,8 @@ async fn forward(
         if let Some(script) = script {
             let (value, side) = runtime::input_run(&engine, &script).await?;
             if let Some(side) = side {
-                let hub = hub.lock().await;
-                side_frames(&hub, local, session, &side, out);
+                let mut hub = hub.lock().await;
+                side_frames(&mut hub, local, session, &side, out);
             }
             return Ok(value);
         }
@@ -1249,9 +1263,9 @@ async fn forward(
 /// of the page that runs the domain. Playwright's setContent clears
 /// lifecycle when the debug tag arrives and then waits for `load`. A load
 /// that lands first is wiped by that clear.
-fn side_frames(hub: &Hub, local: u64, session: &str, side: &Value, out: &mut Out) {
-    if let Ok(page) = page_of(hub, session) {
-        page_side::page_side_frames(hub, local, page, side, out);
+fn side_frames(hub: &mut Hub, local: u64, session: &str, side: &Value, out: &mut Out) {
+    if let Ok(target) = page_of(hub, session).map(|p| p.target_id.clone()) {
+        page_side::page_side_frames(hub, local, &target, side, out);
     }
 }
 
@@ -1418,22 +1432,7 @@ fn unique_id(id: i64) -> String {
     format!("{id}.{id}")
 }
 
-fn context_of(page: &PageSlot, world: &World) -> Value {
-    let is_default = world.name.is_none();
-    json!({
-        "context": {
-            "id": world.id,
-            "origin": security_origin(&page.url),
-            "name": world.name.clone().unwrap_or_default(),
-            "uniqueId": unique_id(world.id),
-            "auxData": {
-                "isDefault": is_default,
-                "type": if is_default { "default" } else { "isolated" },
-                "frameId": page.target_id,
-            }
-        }
-    })
-}
+use frames::context_of;
 
 /// A `Page.lifecycleEvent`: Chrome counts the timestamp in monotonic
 /// seconds; nothing reads the value but as "later is bigger".

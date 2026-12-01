@@ -72,7 +72,7 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                     }
                     SessionEvent::WriteNav => {
                         let side = json!({ "console": [], "writeNav": true });
-                        page_side::page_side_frames(&hub, 0, &hub.pages[&target], &side, &mut out);
+                        page_side::page_side_frames(&mut hub, 0, &target, &side, &mut out);
                     }
                     SessionEvent::Console { level, text, url } => {
                         let Some(kind) = runtime::console_type(&level) else {
@@ -82,7 +82,7 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                             "console": [{ "type": kind, "text": text, "url": url }],
                             "writeNav": false,
                         });
-                        page_side::page_side_frames(&hub, 0, &hub.pages[&target], &side, &mut out);
+                        page_side::page_side_frames(&mut hub, 0, &target, &side, &mut out);
                     }
                     SessionEvent::Network(row) => {
                         network_frames(&hub, 0, &hub.pages[&target], &[*row], &mut out);

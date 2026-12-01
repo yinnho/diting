@@ -451,6 +451,10 @@ function _loadIframeSrc(el, url, force) {
   if (!force && el._iframeLoadUrl === fullUrl && el._iframeLoadSeq > 0) return;
   const seq = (el._iframeLoadSeq = (el._iframeLoadSeq || 0) + 1);
   el._iframeLoadUrl = fullUrl;
+  // Register synchronously in DOM order before the async fetch races, so
+  // static siblings (`#fa`, `#fb`) always claim `frames[0]`, `frames[1]`
+  // deterministically regardless of network response order.
+  _registerIframe(el, el._parentWin);
   const pageOrigin = (function () { try { return new URL(_domParse('document_url') || 'about:blank').origin; } catch (e) { return ''; } })();
   Promise.resolve().then(function () {
     return _OPS.op_fetch_url(fullUrl, "GET", "{}", "", pageOrigin, "no-cors", "include", "\u0000about:client");

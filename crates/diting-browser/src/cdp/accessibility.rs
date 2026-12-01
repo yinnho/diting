@@ -358,16 +358,16 @@ const AX_JS: &str = r"(function(dom, frameId) {
             var rootObj = {
                 nodeId: nid,
                 ignored: false,
-                role: { type: 'internalRole', value: 'RootWebArea' },
-                name: { type: 'computedString', value: document.title || '' },
-                properties: [],
+                role: { type: 'role', value: 'RootWebArea' },
+                name: { type: 'computedString', value: node.title || '' },
+                properties: [{ name: 'focusable', value: { type: 'booleanOrUndefined', value: true } }],
                 childIds: [],
                 backendDOMNodeId: bid,
                 frameId: frameId
             };
             list.push(rootObj);
             if (depthLimit === null || depthLimit < 0 || curDepth < depthLimit) {
-                var children = node.childNodes || [];
+                var children = node.childNodes || (node.documentElement ? [node.documentElement] : []);
                 for (var i = 0; i < children.length; i++) {
                     var c = children[i];
                     if (c.nodeType === 1 && !SKIP_TAGS[c.tagName]) {
@@ -539,13 +539,23 @@ pub(super) async fn handle(
     let (result, side) = match method {
         "Accessibility.getFullAXTree" => {
             let depth = optional_integer(params, "depth")?;
-            let _frame = optional_string(params, "frameId")?;
+            let req_frame = optional_string(params, "frameId")?;
+            let eff_frame = req_frame.unwrap_or(&frame_id);
+            let eff_frame_lit = serde_json::to_string(eff_frame).unwrap_or_else(|_| "\"\"".into());
             let depth_lit = depth.map_or_else(|| "null".to_string(), |d| d.to_string());
+            let is_child = req_frame.is_some_and(|f| f != frame_id);
+            let root_expr = if is_child {
+                format!("(function(){{ var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({eff_frame_lit}); return (f && f._iframeDoc) || null; }})()")
+            } else {
+                "document".to_string()
+            };
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var ax = ({AX_JS})(dom, {frame_lit});\
-                    var nodes = ax.fullTree(document, {depth_lit});\
+                    var targetDoc = {root_expr};\
+                    if (!targetDoc) return {{ __err: 'Frame with the given id was not found.' }};\
+                    var ax = ({AX_JS})(dom, {eff_frame_lit});\
+                    var nodes = ax.fullTree(targetDoc, {depth_lit});\
                     return {{ nodes: nodes, __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -560,16 +570,29 @@ pub(super) async fn handle(
                 .await
                 .map_err(|err| engine_failure(session_msg(err)))?;
             let mut val = value_of(&outcome).map_err(words)?;
+            if let Some(msg) = val.get("__err").and_then(Value::as_str) {
+                return Err(Failure::from(msg));
+            }
             bump_dom_next(&hub, session, &mut val).await;
             (val, side_value(calls, write_nav, params))
         }
         "Accessibility.getRootAXNode" => {
-            let _frame = optional_string(params, "frameId")?;
+            let req_frame = optional_string(params, "frameId")?;
+            let eff_frame = req_frame.unwrap_or(&frame_id);
+            let eff_frame_lit = serde_json::to_string(eff_frame).unwrap_or_else(|_| "\"\"".into());
+            let is_child = req_frame.is_some_and(|f| f != frame_id);
+            let root_expr = if is_child {
+                format!("(function(){{ var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({eff_frame_lit}); return (f && f._iframeDoc) || null; }})()")
+            } else {
+                "document".to_string()
+            };
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var ax = ({AX_JS})(dom, {frame_lit});\
-                    var nodes = ax.fullTree(document, 1);\
+                    var targetDoc = {root_expr};\
+                    if (!targetDoc) return {{ __err: 'Frame with the given id was not found.' }};\
+                    var ax = ({AX_JS})(dom, {eff_frame_lit});\
+                    var nodes = ax.fullTree(targetDoc, 1);\
                     return {{ node: nodes[0] || null, __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -584,6 +607,9 @@ pub(super) async fn handle(
                 .await
                 .map_err(|err| engine_failure(session_msg(err)))?;
             let mut val = value_of(&outcome).map_err(words)?;
+            if let Some(msg) = val.get("__err").and_then(Value::as_str) {
+                return Err(Failure::from(msg));
+            }
             bump_dom_next(&hub, session, &mut val).await;
             (val, side_value(calls, write_nav, params))
         }
@@ -661,8 +687,8 @@ pub(super) async fn handle(
     };
 
     if let Some(side) = side {
-        let guard = hub.lock().await;
-        side_frames(&guard, local, session, &side, &mut out);
+        let mut guard = hub.lock().await;
+        side_frames(&mut guard, local, session, &side, &mut out);
     }
     out.frames.push(ok(id, Some(session), result));
     Ok(out)

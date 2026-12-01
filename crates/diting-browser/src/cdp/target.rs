@@ -425,7 +425,12 @@ async fn create_target(
         // id names it before any session turns `Runtime` on.
         next_ctx: 2,
         dom_next: 1,
-        worlds: vec![World { id: 1, name: None }],
+        worlds: vec![World {
+            id: 1,
+            name: None,
+            frame_id: None,
+        }],
+        child_frames: Vec::new(),
         bindings: std::collections::HashMap::new(),
         compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
@@ -620,7 +625,7 @@ async fn close_browser(
 
 pub(super) fn frame_tree(hub: &Hub, session: &str) -> Result<Value, String> {
     let page = page_of(hub, session)?;
-    Ok(json!({ "frameTree": { "frame": frame_of(page) } }))
+    Ok(super::frames::frame_tree_value(page))
 }
 
 /// `Page.navigate`. The page is loaded before the reply — as a navigation
@@ -712,26 +717,29 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
         }
         super::remember_doc_rows(page, &rows);
     }
-    let page = page_of(&hub, session)?;
+    let target_id = page_of(&hub, session)?.target_id.clone();
+    let loader_id = loader_of(page_of(&hub, session)?);
     let mut out = Out::default();
     // The requests come before the navigation: Playwright looks for the
     // document's request when `frameNavigated` arrives.
-    super::network_events::network_frames(&hub, local, page, &rows, &mut out);
+    super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
     let reply = match &nav {
         Ok(_) => {
-            nav_events(&hub, page, local, &mut out);
-            super::page_side::navigation_console_frames(&hub, local, page, &calls, &mut out);
+            nav_events(&hub, page_of(&hub, session)?, local, &mut out);
+            super::page_side::navigation_console_frames(
+                &mut hub, local, &target_id, &calls, &mut out,
+            );
             json!({
-                "frameId": page.target_id,
-                "loaderId": loader_of(page),
+                "frameId": target_id,
+                "loaderId": loader_id,
                 "isDownload": false,
             })
         }
         Err(_) => json!({
-            "frameId": page.target_id,
+            "frameId": target_id,
             "errorText": super::network_events::navigation_error(&failure),
             "isDownload": false,
-            "loaderId": loader_of(page),
+            "loaderId": loader_id,
         }),
     };
     Ok((out, reply))
@@ -817,22 +825,22 @@ pub(super) async fn navigate_to_entry(
         }
         super::remember_doc_rows(page, &rows);
     }
-    let page = page_of(&hub, session)?;
+    let target_id = page_of(&hub, session)?.target_id.clone();
+    let url = page_of(&hub, session)?.url.clone();
     let mut out = Out::default();
-    super::network_events::network_frames(&hub, local, page, &rows, &mut out);
+    super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
     if same_document {
-        let url = page.url.clone();
         same_document_events(
             &hub,
-            page,
+            page_of(&hub, session)?,
             &url,
             crate::session::SameDocumentKind::History,
             &mut out,
         );
-        super::page_side::navigation_console_frames(&hub, local, page, &calls, &mut out);
+        super::page_side::navigation_console_frames(&mut hub, local, &target_id, &calls, &mut out);
     } else if nav.is_ok() {
-        nav_events(&hub, page, local, &mut out);
-        super::page_side::navigation_console_frames(&hub, local, page, &calls, &mut out);
+        nav_events(&hub, page_of(&hub, session)?, local, &mut out);
+        super::page_side::navigation_console_frames(&mut hub, local, &target_id, &calls, &mut out);
     }
     let _ = failure;
     out.frames.push(ok(id, Some(session), json!({})));
@@ -1208,8 +1216,9 @@ pub(super) async fn create_world(
     let local = local_of(&hub, session);
     let ctx = {
         let page = page_of_mut(&mut hub, session)?;
-        // The page is one frame, and it is the one `Page.getFrameTree` names.
-        if page.target_id != frame {
+        let is_main = page.target_id == frame;
+        let is_child = !is_main && page.child_frames.iter().any(|f| f.id == frame);
+        if !is_main && !is_child {
             return Err(invalid("No frame for given id found"));
         }
         let ctx = page.next_ctx;
@@ -1217,6 +1226,7 @@ pub(super) async fn create_world(
         page.worlds.push(World {
             id: ctx,
             name: Some(name),
+            frame_id: is_child.then(|| frame.to_string()),
         });
         ctx
     };
@@ -1244,6 +1254,8 @@ pub(super) async fn create_world(
 /// New context ids for the worlds after a navigation, as Chrome mints them.
 /// The names stay.
 pub(super) fn renew_worlds(page: &mut PageSlot) {
+    page.child_frames.clear();
+    page.worlds.retain(|world| world.frame_id.is_none());
     for world in &mut page.worlds {
         world.id = page.next_ctx;
         page.next_ctx += 1;
