@@ -258,7 +258,7 @@ impl SessionSlot {
     }
 
     fn on(&self, target: &str) -> bool {
-        matches!(&self.attached, Attached::Page(id) if id == target)
+        matches!(&self.attached, Attached::Page(id) | Attached::Tab(id) if id == target)
     }
 }
 
@@ -443,13 +443,17 @@ impl Hub {
             return;
         }
         let to = self.parent_level(&slot);
+        let wire_tid = match &slot.attached {
+            Attached::Tab(t) => format!("tab-{t}"),
+            other => other.id().to_string(),
+        };
         deliver(
             self,
             out,
             local,
             to,
             "Target.detachedFromTarget",
-            json!({ "sessionId": slot.id, "targetId": slot.attached.id() }),
+            json!({ "sessionId": slot.id, "targetId": wire_tid }),
         );
         let mut gone = vec![slot];
         while let Some(parent) = gone.pop() {
@@ -505,13 +509,17 @@ impl Hub {
                     continue;
                 }
                 let to = self.parent_level(slot);
+                let wire_tid = match &slot.attached {
+                    Attached::Tab(t) => format!("tab-{t}"),
+                    _ => page.target_id.clone(),
+                };
                 deliver(
                     self,
                     out,
                     local,
                     to,
                     "Target.detachedFromTarget",
-                    json!({ "sessionId": slot.id, "targetId": page.target_id }),
+                    json!({ "sessionId": slot.id, "targetId": wire_tid }),
                 );
             }
             if self.discovering(page.owner) {
