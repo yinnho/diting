@@ -415,6 +415,12 @@ pub(super) fn remember_doc_rows(page: &mut PageSlot, rows: &[NetworkEvent]) {
     for row in rows {
         if row.resource_type == "Document" {
             page.doc_rows.insert(loader.clone(), row.request_id.clone());
+            page.main_csp = row
+                .response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+                .map(|(_, v)| v.clone());
+            page.csp_issue_emitted = false;
         }
     }
     if page.doc_rows.len() > 16 {

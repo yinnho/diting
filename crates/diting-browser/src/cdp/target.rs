@@ -119,6 +119,15 @@ pub(super) async fn browser_method(
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Browser.close" => close_browser(hub.clone(), client, id, session).await,
+        "Runtime.runIfWaitingForDebugger" => {
+            if let Some(sid) = session {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(sid) {
+                    slot.waiting_for_debugger = false;
+                }
+            }
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        }
         "Target.setAutoAttach" => set_auto_attach(hub.clone(), client, id, session, params).await,
         "Target.setDiscoverTargets" => set_discover(hub.clone(), client, id, session, params).await,
         "Target.getTargetInfo" => {
@@ -212,6 +221,8 @@ pub(super) async fn close_engine(_hub: SharedHub, sessions: Vec<String>) {
 /// `Target.setAutoAttach` at the browser level — a switch on the socket.
 /// On: every page the socket owns gets a session, unless one made the same
 /// way is still live. Off: the sessions it made are taken back.
+use super::inspector_extra::{attach_tab, tab_info_of};
+
 async fn set_auto_attach(
     hub: SharedHub,
     client: u64,
@@ -227,8 +238,30 @@ async fn set_auto_attach(
         ));
     }
     let mut hub = hub.lock().await;
+    // Tab-level `Target.setAutoAttach`: attach the underlying page target!
+    if let Some(sid) = session {
+        if let Some(Attached::Tab(page_target)) = hub.sessions.get(sid).map(|s| s.attached.clone())
+        {
+            let mut out = Out::default();
+            if auto_attach {
+                hub.attach_page(&page_target, client, Some(sid), true, waiting, &mut out)?;
+            }
+            out.frames.push(ok(id, Some(sid), json!({})));
+            return Ok(out);
+        }
+    }
+    let wants_tabs = params
+        .get("filter")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry.get("type").and_then(Value::as_str) == Some("page")
+                    && entry.get("exclude").and_then(Value::as_bool) == Some(true)
+            })
+        });
     if let Some(slot) = hub.clients.get_mut(&client) {
         slot.auto_attach = auto_attach;
+        slot.auto_attach_tabs = wants_tabs;
         slot.wait_debugger = waiting;
     }
     let mut out = Out::default();
@@ -246,7 +279,14 @@ async fn set_auto_attach(
             .map(|page| page.target_id.clone())
             .collect();
         for target in fresh {
-            hub.attach_page(&target, client, session, true, waiting, &mut out)?;
+            if wants_tabs {
+                // Already-existing targets are already running — Chrome sets
+                // `waitingForDebugger: false` on them (only newly-created
+                // targets pause on start).
+                attach_tab(&mut hub, &target, client, session, true, false, &mut out)?;
+            } else {
+                hub.attach_page(&target, client, session, true, waiting, &mut out)?;
+            }
         }
     } else {
         let made: Vec<String> = hub
@@ -351,6 +391,13 @@ fn target_info(
                         .get(target)
                         .ok_or_else(|| format!("no such target {target}"))?;
                     info_of(hub, page)
+                }
+                Attached::Tab(target) => {
+                    let page = hub
+                        .pages
+                        .get(target)
+                        .ok_or_else(|| format!("no such target {target}"))?;
+                    tab_info_of(page)
                 }
                 Attached::Browser(id) => browser_info(id),
             },
@@ -493,11 +540,17 @@ async fn create_target(
         dom_breakpoints: std::collections::HashSet::new(),
         event_breakpoints: std::collections::HashSet::new(),
         xhr_breakpoints: std::collections::HashSet::new(),
+        main_csp: None,
+        csp_issue_emitted: false,
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
     let mut hub = hub.lock().await;
     let (discover, auto_attach, waiting) = hub.flags(client);
+    let auto_attach_tabs = hub
+        .clients
+        .get(&client)
+        .is_some_and(|slot| slot.auto_attach_tabs);
     if discover {
         out.frames.push(event(
             session,
@@ -508,7 +561,13 @@ async fn create_target(
     let target_id = page.target_id.clone();
     hub.pages.insert(target_id.clone(), page);
     if auto_attach {
-        hub.attach_page(&target_id, client, session, true, waiting, &mut out)?;
+        if auto_attach_tabs {
+            attach_tab(
+                &mut hub, &target_id, client, session, true, waiting, &mut out,
+            )?;
+        } else {
+            hub.attach_page(&target_id, client, session, true, waiting, &mut out)?;
+        }
     }
     out.frames
         .push(ok(id, session, json!({ "targetId": target_id })));

@@ -139,7 +139,7 @@ pub(super) async fn disable(
         slot.fetch_on = false;
         let target = match &slot.attached {
             super::Attached::Page(target) => target.clone(),
-            super::Attached::Browser(_) => {
+            super::Attached::Browser(_) | super::Attached::Tab(_) => {
                 return Err(Failure::from("Fetch domain needs a page session"));
             }
         };

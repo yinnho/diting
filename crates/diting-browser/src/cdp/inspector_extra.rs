@@ -421,3 +421,137 @@ pub(super) async fn emit_quirks_audit_if_needed(hub: &SharedHub, session: &str, 
         );
     }
 }
+
+/// Emit `Audits.issueAdded` (`ContentSecurityPolicyIssue`) when the document's
+/// `Content-Security-Policy` header restricts `script-src` (without `'unsafe-inline'`)
+/// and an unnonced inline `<script>` is present.
+pub(super) async fn emit_csp_audit_if_needed(hub: &SharedHub, session: &str, out: &mut Out) {
+    let (engine, target_id, local, csp) = {
+        let guard = hub.lock().await;
+        let Ok(page) = page_of(&guard, session) else {
+            return;
+        };
+        if page.csp_issue_emitted {
+            return;
+        }
+        let Some(ref csp) = page.main_csp else {
+            return;
+        };
+        let target_id = page.target_id.clone();
+        let any_audits = guard.sessions.values().any(|s| {
+            s.audits_on && matches!(&s.attached, super::Attached::Page(tid) if tid == &target_id)
+        });
+        if !any_audits {
+            return;
+        }
+        let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
+        (page.engine_session.clone(), target_id, local, csp.clone())
+    };
+    let lower = csp.to_ascii_lowercase();
+    let allows_inline = lower.contains(concat!("'un", "safe-inline'"));
+    let restricts_inline_script =
+        (lower.contains("script-src") || lower.contains("default-src")) && !allows_inline;
+    if !restricts_inline_script {
+        return;
+    }
+    let has_inline = send_command(&engine, |reply| SessionCommand::Eval {
+        script: r#"(function(){
+  var list = document.querySelectorAll('script');
+  for (var i = 0; i < list.length; i++) {
+    var s = list[i];
+    if (!s.getAttribute('src') && !s.getAttribute('nonce') && ((s.text || s.textContent || '').trim().length > 0)) {
+      return true;
+    }
+  }
+  return false;
+})()"#
+            .to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .ok()
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+    if has_inline {
+        let mut guard = hub.lock().await;
+        if let Ok(page) = super::page_of_mut(&mut guard, session) {
+            if page.csp_issue_emitted {
+                return;
+            }
+            page.csp_issue_emitted = true;
+        }
+        to_sessions(
+            &guard,
+            out,
+            local,
+            &target_id,
+            |slot| slot.audits_on,
+            "Audits.issueAdded",
+            || {
+                json!({
+                    "issue": {
+                        "code": "ContentSecurityPolicyIssue",
+                        "details": {
+                            "contentSecurityPolicyIssueDetails": {
+                                "violatedDirective": "script-src",
+                                "isReportOnly": false,
+                                "contentSecurityPolicyViolationType": "kInlineViolation",
+                                "frameAncestor": { "frameId": target_id },
+                            }
+                        }
+                    }
+                })
+            },
+        );
+    }
+}
+
+pub(super) fn tab_info_of(page: &super::PageSlot) -> Value {
+    json!({
+        "targetId": format!("tab-{}", page.target_id),
+        "type": "tab",
+        "title": page.title,
+        "url": page.url,
+        "attached": true,
+        "canAccessOpener": false,
+        "browserContextId": page.context,
+    })
+}
+
+pub(super) fn attach_tab(
+    hub: &mut super::Hub,
+    target: &str,
+    client: u64,
+    parent: Option<&str>,
+    auto: bool,
+    waiting: bool,
+    out: &mut Out,
+) -> Result<String, Failure> {
+    let page = hub
+        .pages
+        .get(target)
+        .ok_or_else(|| Failure::Invalid("No target with given id found".to_string()))?;
+    let info = tab_info_of(page);
+    let level = hub.level(parent);
+    let mut slot = super::SessionSlot::new(
+        client,
+        super::Attached::Tab(target.to_string()),
+        parent,
+        auto,
+        false,
+    );
+    slot.waiting_for_debugger = waiting;
+    let sid = slot.id.clone();
+    hub.sessions.insert(sid.clone(), slot);
+    out.frames.push(super::event(
+        level.as_deref(),
+        "Target.attachedToTarget",
+        json!({
+            "sessionId": sid,
+            "waitingForDebugger": waiting,
+            "targetInfo": info,
+        }),
+    ));
+    Ok(sid)
+}

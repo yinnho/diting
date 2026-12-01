@@ -115,6 +115,7 @@ struct Hub {
 struct ClientSlot {
     outbox: mpsc::UnboundedSender<String>,
     auto_attach: bool,
+    auto_attach_tabs: bool,
     wait_debugger: bool,
     discover: bool,
     download: Option<download::DownloadConfig>,
@@ -171,6 +172,8 @@ struct PageSlot {
     dom_breakpoints: std::collections::HashSet<(i64, String)>,
     event_breakpoints: std::collections::HashSet<(String, Option<String>)>,
     xhr_breakpoints: std::collections::HashSet<String>,
+    main_csp: Option<String>,
+    csp_issue_emitted: bool,
 }
 
 struct World {
@@ -186,13 +189,14 @@ struct World {
 #[derive(Clone, PartialEq)]
 enum Attached {
     Browser(String),
+    Tab(String),
     Page(String),
 }
 
 impl Attached {
     fn id(&self) -> &str {
         match self {
-            Attached::Browser(id) | Attached::Page(id) => id,
+            Attached::Browser(id) | Attached::Tab(id) | Attached::Page(id) => id,
         }
     }
 }
@@ -296,6 +300,7 @@ impl Hub {
             ClientSlot {
                 outbox,
                 auto_attach: false,
+                auto_attach_tabs: false,
                 wait_debugger: false,
                 discover: false,
                 download: None,
@@ -856,7 +861,16 @@ async fn page_method(
             Ok(out)
         }
         "Page.close" => target::close_page(hub.clone(), id, session).await,
-        "Page.captureScreenshot" => capture_screenshot(hub, id, session, params).await,
+        "Page.captureScreenshot" => {
+            #[cfg(feature = "screenshot")]
+            {
+                screenshot::capture(hub, id, session, params).await
+            }
+            #[cfg(not(feature = "screenshot"))]
+            {
+                Err(NEEDS_SCREENSHOT.into())
+            }
+        }
         "Page.enable"
         | "Page.disable"
         | "Page.setLifecycleEventsEnabled"
@@ -978,26 +992,6 @@ async fn page_method(
 async fn set_network(hub: &SharedHub, session: &str, on: bool) {
     if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
         slot.network_on = on;
-    }
-}
-
-/// `Page.captureScreenshot`. A build without the `screenshot` feature has
-/// no raster: the command is refused by name — an empty picture would be
-/// a lie.
-async fn capture_screenshot(
-    hub: SharedHub,
-    id: &Value,
-    session: &str,
-    params: &Value,
-) -> Result<Out, Failure> {
-    #[cfg(feature = "screenshot")]
-    {
-        screenshot::capture(hub, id, session, params).await
-    }
-    #[cfg(not(feature = "screenshot"))]
-    {
-        let _ = (hub, id, session, params);
-        Err(NEEDS_SCREENSHOT.into())
     }
 }
 
@@ -1175,6 +1169,7 @@ async fn forward(
             }
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
+        inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         return Ok(value);
     }
     // `Runtime.callFunctionOn` is an IR command too — same shape as
@@ -1241,6 +1236,7 @@ async fn forward(
             }
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
+        inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         return Ok(value);
     }
     // `Runtime.releaseObject` — the last Runtime-domain command on the
@@ -1272,6 +1268,7 @@ async fn forward(
             side_frames(&mut hub, local, session, &side, out);
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
+        inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         return Ok(value);
     }
     // The three `Input.*` commands — params become a script here, the
@@ -1415,7 +1412,7 @@ fn page_of<'a>(hub: &'a Hub, session: &str) -> Result<&'a PageSlot, String> {
             .pages
             .get(target)
             .ok_or_else(|| format!("no such target {target}")),
-        Attached::Browser(_) => Err("not a page session".to_string()),
+        Attached::Browser(_) | Attached::Tab(_) => Err("not a page session".to_string()),
     }
 }
 

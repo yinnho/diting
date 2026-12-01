@@ -214,7 +214,12 @@ globalThis.HTMLImageElement = _htmlInterface('HTMLImageElement', ['img'], ['name
 Object.defineProperty(globalThis.HTMLImageElement.prototype, 'src', {
   configurable: true, enumerable: true,
   get: _resolvedSrcGet,
-  set(v) { this.setAttribute('src', v); },
+  set(v) {
+    this.setAttribute('src', v);
+    if (v && globalThis.__diting_imgState && !globalThis.__diting_imgState.has(this) && globalThis.__diting_attachImgState) {
+      globalThis.__diting_attachImgState(this);
+    }
+  },
 });
 // (#203) HTMLUnknownElement is its own interface in Chrome — prototype
 // below HTMLElement, '[object HTMLUnknownElement]' brand, Illegal
@@ -1138,17 +1143,7 @@ if (typeof Image === 'undefined') {
   // accessors for complete/naturalWidth/naturalHeight/width/height/src are wrapped below to consult it.
   const _imgState = new WeakMap();
   Object.defineProperty(globalThis, '__diting_imgState', { value: _imgState, writable: true, enumerable: false, configurable: true });
-  globalThis.Image = function Image(width, height) {
-    const img = document.createElement('img');
-    // complete/naturalWidth/naturalHeight are prototype getter-ONLY
-    // accessors now (platform gen/htmlmedia.gen.js, M4 knife 5): internal
-    // emulation state writes go through the hidden-slot channel, the same
-    // one _playing uses. An own (non-enumerable) slot shadows the getter.
-    // #236: width/height are accessors, not data props. The HTML spec has
-    // the IDL getter fall back to the natural size when no value was ever
-    // set — `new Image()` with a decoded 1×1 src must read 1, not the
-    // constructor-era 0 (SDKs gate uploads on image.width and saw a
-    // phantom zero). A page or constructor assignment pins the value.
+  const _attachImgState = function (img, width, height) {
     const st = { complete: true, naturalWidth: 0, naturalHeight: 0, // Chrome: `new Image().complete` is true until a src starts loading
       w: width !== undefined ? (width >>> 0) : null,
       h: height !== undefined ? (height >>> 0) : null, load: null };
@@ -1235,6 +1230,12 @@ if (typeof Image === 'undefined') {
             }).catch(fail);
           }
     };
+    return st;
+  };
+  Object.defineProperty(globalThis, '__diting_attachImgState', { value: _attachImgState, writable: true, enumerable: false, configurable: true });
+  globalThis.Image = function Image(width, height) {
+    const img = document.createElement('img');
+    _attachImgState(img, width, height);
     return img;
   };
   globalThis.Image.prototype = globalThis.HTMLImageElement.prototype;
