@@ -21,6 +21,7 @@ mod cdp;
 mod config;
 mod cookie;
 mod curl_import;
+mod webdriver;
 // Panic persistence (aginxos REQ #414): append panics to {data}/crash.log —
 // the device respawned with zero death trace anywhere else.
 mod crash;
@@ -486,8 +487,10 @@ async fn main() -> anyhow::Result<()> {
             post(pdf_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         );
 
-    // CDP (Playwright `connectOverCDP`): same port as the HTTP API.
-    let app = app.merge(cdp::routes_with_initial_page());
+    // CDP (Playwright `connectOverCDP`) and native W3C WebDriver Classic (Selenium): same port.
+    let app = app
+        .merge(cdp::routes_with_initial_page())
+        .merge(webdriver::routes());
 
     // #162: the gate layers on AFTER every route above (screenshot routes
     // included) so it
