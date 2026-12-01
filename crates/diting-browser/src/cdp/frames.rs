@@ -4,7 +4,11 @@
 
 use serde_json::{json, Value};
 
-use super::{frame_of, security_origin, to_sessions, unique_id, Hub, Out, PageSlot, World};
+use super::{
+    frame_of, page_of, page_of_mut, security_origin, to_sessions, unique_id, Failure, Hub, Out,
+    PageSlot, SharedHub, World,
+};
+use crate::session::{send_command, SessionCommand};
 
 /// Build a `Runtime.executionContextCreated` payload for either the main
 /// frame or a child iframe world.
@@ -119,6 +123,59 @@ pub(super) fn frame_tree_value(page: &PageSlot) -> Value {
         root["childFrames"] = Value::Array(kids);
     }
     json!({ "frameTree": root })
+}
+
+/// `Page.getFrameTree` handler: if no child frames were recorded yet on a
+/// loaded page (e.g. a static iframe created during `Target.createTarget`
+/// before the push subscriber attached), pull the live list from JS once.
+pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Value, Failure> {
+    let probe = {
+        let guard = hub.lock().await;
+        let page = page_of(&guard, session)?;
+        if page.child_frames.is_empty() && page.url != "about:blank" {
+            Some((page.engine_session.clone(), page.target_id.clone()))
+        } else {
+            return Ok(frame_tree_value(page));
+        }
+    };
+    if let Some((engine, target_id)) = probe {
+        if let Ok(val) = send_command(&engine, |reply| SessionCommand::Eval {
+            script: "(function(){ return typeof globalThis.__diting_listFrames === 'function' ? globalThis.__diting_listFrames() : []; })()".to_string(),
+            timeout_ms: Some(1500),
+            reply,
+        })
+        .await
+        {
+            if let Some(arr) = val.as_array() {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    for item in arr {
+                        let Some(fid) = item.get("frameId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        if page.child_frames.iter().any(|f| f.id == fid) {
+                            continue;
+                        }
+                        let raw_parent = item.get("parentFrameId").and_then(Value::as_str).unwrap_or("");
+                        let parent_id = if raw_parent.is_empty() {
+                            target_id.clone()
+                        } else {
+                            raw_parent.to_string()
+                        };
+                        page.child_frames.push(ChildFrame {
+                            id: fid.to_string(),
+                            parent_id,
+                            url: item.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string(),
+                            name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                            loader: 1,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let guard = hub.lock().await;
+    Ok(frame_tree_value(page_of(&guard, session)?))
 }
 
 /// Process a `FRAME_EVENT_PREFIX` notification from JS (`attached` |

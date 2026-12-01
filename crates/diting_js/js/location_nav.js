@@ -16,7 +16,7 @@
       if (el) el.scrollIntoView();
     } catch {}
   };
-  const goRaw = (url, replace) => {
+  const goRaw = (url, replace, fromClick) => {
     const r = _resolveUrl(String(url));
     const cur = __currentUrl();
     if (r.indexOf('#') >= 0 && noFrag(r) === noFrag(cur)) {
@@ -30,6 +30,14 @@
       return;
     }
     globalThis.__virtualUrl = r;
+    if (!fromClick) {
+      try {
+        _OPS.op_console_msg('debug', '\x00__diting_cdp_ev__:' + JSON.stringify({
+          method: 'Page.frameRequestedNavigation',
+          params: { reason: 'scriptInitiated', url: r, disposition: 'currentTab' },
+        }));
+      } catch (e) {}
+    }
     _OPS.op_navigate(r, 'GET', '');
   };
   // The Navigation API (navigation.js) may consume the navigation first.

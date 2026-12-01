@@ -48,6 +48,7 @@ pub(super) async fn browser_method(
         "Browser.setDownloadBehavior" => {
             super::download::set_download_behavior(hub, client, id, session, params).await
         }
+        "Browser.cancelDownload" => Ok(Out::from_frames(vec![ok(id, session, json!({}))])),
         "Browser.getWindowForTarget" => {
             let _target = optional_string(params, "targetId")?;
             Ok(Out::from_frames(vec![ok(
@@ -631,11 +632,6 @@ async fn close_browser(
     Ok(out)
 }
 
-pub(super) fn frame_tree(hub: &Hub, session: &str) -> Result<Value, String> {
-    let page = page_of(hub, session)?;
-    Ok(super::frames::frame_tree_value(page))
-}
-
 /// `Page.navigate`. The page is loaded before the reply — as a navigation
 /// that has committed is in Chrome (`about:blank`, `data:`), and the
 /// sessions that asked for `Page` events hear the whole round first. A URL
@@ -708,6 +704,7 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
                 Vec::new(),
             ),
         };
+    let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
     let local = local_of(&hub, session);
     {
@@ -727,6 +724,11 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
     }
     let target_id = page_of(&hub, session)?.target_id.clone();
     let loader_id = loader_of(page_of(&hub, session)?);
+    let page_url = page_of(&hub, session)?.url.clone();
+    let any_audits = hub
+        .sessions
+        .values()
+        .any(|slot| slot.on(&target_id) && slot.audits_on);
     let mut out = Out::default();
     // The requests come before the navigation: Playwright looks for the
     // document's request when `frameNavigated` arrives.
@@ -750,6 +752,42 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
             "loaderId": loader_id,
         }),
     };
+    drop(hub);
+    if nav.is_ok() && any_audits {
+        if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
+            script: "document.compatMode === 'BackCompat'".to_string(),
+            timeout_ms: Some(1000),
+            reply,
+        })
+        .await
+        {
+            let guard = hub_shared.lock().await;
+            to_sessions(
+                &guard,
+                &mut out,
+                local,
+                &target_id,
+                |slot| slot.audits_on,
+                "Audits.issueAdded",
+                || {
+                    json!({
+                        "issue": {
+                            "code": "QuirksModeIssue",
+                            "details": {
+                                "quirksModeIssueDetails": {
+                                    "isLimitedQuirksMode": false,
+                                    "documentNodeId": 1,
+                                    "url": page_url,
+                                    "frameId": target_id,
+                                    "loaderId": loader_id,
+                                }
+                            }
+                        }
+                    })
+                },
+            );
+        }
+    }
     Ok((out, reply))
 }
 
@@ -1083,6 +1121,10 @@ pub(super) async fn page_switch(
         match method {
             "Page.enable" => slot.page_on = true,
             "Page.disable" => slot.page_on = false,
+            "Log.enable" => slot.log_on = true,
+            "Log.disable" => slot.log_on = false,
+            "Audits.enable" => slot.audits_on = true,
+            "Audits.disable" => slot.audits_on = false,
             _ => slot.lifecycle_on = lifecycle.unwrap_or(false),
         }
     }

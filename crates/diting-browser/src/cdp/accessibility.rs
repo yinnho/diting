@@ -96,6 +96,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
 
     function implicitRole(el) {
         var tag = el.tagName;
+        if (tag === 'IFRAME') return 'Iframe';
         if (tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6') return 'heading';
         if (tag === 'A' || tag === 'AREA') return el.hasAttribute('href') ? 'link' : 'generic';
         if (tag === 'BUTTON') return 'button';
@@ -367,7 +368,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
             };
             list.push(rootObj);
             if (depthLimit === null || depthLimit < 0 || curDepth < depthLimit) {
-                var children = node.childNodes || (node.documentElement ? [node.documentElement] : []);
+                var children = node._root ? [node._root] : (node.childNodes || []);
                 for (var i = 0; i < children.length; i++) {
                     var c = children[i];
                     if (c.nodeType === 1 && !SKIP_TAGS[c.tagName]) {

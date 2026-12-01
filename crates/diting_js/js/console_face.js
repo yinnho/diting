@@ -12,6 +12,16 @@
 const _markNative = globalThis.__diting_markNative;
 const _consoleFn = (level, args) => {
   try {
+    if (args.length > 1 && !(typeof args[0] === "string" && args[0].charCodeAt(0) === 0)) {
+      const typed = args.map(a => {
+        if (a === undefined) return { type: "undefined" };
+        if (a === null) return { type: "object", subtype: "null", value: null };
+        const t = typeof a;
+        if (t === "string" || t === "number" || t === "boolean") return { type: t, value: a };
+        return { type: "object", description: _fmtVal(a, 0, new WeakSet()) };
+      });
+      _OPS.op_console_msg("debug", "\x00__diting_cargs__:" + JSON.stringify(typed));
+    }
     let joined = args.map(a => _fmtVal(a, 0, new WeakSet())).join(" ");
     if (joined.length > _FMT_MAX) joined = joined.slice(0, _FMT_MAX) + "\u2026 (truncated " + (joined.length - _FMT_MAX) + " chars)";
     _OPS.op_console_msg(level, joined);

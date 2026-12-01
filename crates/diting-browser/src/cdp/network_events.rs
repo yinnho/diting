@@ -227,6 +227,14 @@ pub(super) fn network_frames(
                 frame["redirectResponse"] = redirect_response;
             }
             send("Network.requestWillBeSent", frame);
+            send(
+                "Network.requestWillBeSentExtraInfo",
+                json!({
+                    "requestId": wire_id,
+                    "associatedCookies": [],
+                    "headers": headers(&row.headers),
+                }),
+            );
         }
         if row.error.is_some() || row.status == 0 {
             let why = failed(row.failure.as_ref().unwrap_or(&NetFailure::Other));
@@ -245,6 +253,26 @@ pub(super) fn network_frames(
                     json!({ "corsError": error, "failedParameter": parameter });
             }
             send("Network.loadingFailed", params);
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |slot| slot.log_on,
+                "Log.entryAdded",
+                || {
+                    json!({
+                        "entry": {
+                            "source": "network",
+                            "level": "error",
+                            "text": format!("Failed to load resource: {}", why.error_text),
+                            "timestamp": row.timestamp * 1000.0,
+                            "url": row.url,
+                            "networkRequestId": wire_id,
+                        }
+                    })
+                },
+            );
             continue;
         }
         let landed = if row.final_url.is_empty() {
@@ -287,8 +315,18 @@ pub(super) fn network_frames(
                     "encodedDataLength": row.body_size,
                     "securityState": "unknown",
                 },
-                "hasExtraInfo": false,
+                "hasExtraInfo": true,
                 "frameId": target,
+            }),
+        );
+        send(
+            "Network.responseReceivedExtraInfo",
+            json!({
+                "requestId": wire_id,
+                "blockedCookies": [],
+                "headers": headers(&row.response_headers),
+                "statusCode": row.status,
+                "resourceIPAddressSpace": "Local",
             }),
         );
         if row.body_size > 0 {
@@ -311,6 +349,28 @@ pub(super) fn network_frames(
                 "encodedBodyLength": row.body_size,
             }),
         );
+        if row.status >= 400 {
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |slot| slot.log_on,
+                "Log.entryAdded",
+                || {
+                    json!({
+                        "entry": {
+                            "source": "network",
+                            "level": "error",
+                            "text": format!("Failed to load resource: the server responded with a status of {}", row.status),
+                            "timestamp": row.timestamp * 1000.0,
+                            "url": landed,
+                            "networkRequestId": wire_id,
+                        }
+                    })
+                },
+            );
+        }
     }
 }
 

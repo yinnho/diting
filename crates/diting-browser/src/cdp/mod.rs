@@ -207,6 +207,8 @@ struct SessionSlot {
     fetch_on: bool,
     /// `DOM.enable` / `DOM.getDocument`: this session hears `DOM.*` events.
     dom_on: bool,
+    log_on: bool,
+    audits_on: bool,
     /// `Target.setAutoAttach({ waitForDebuggerOnStart: true })` attached this
     /// session; cleared on `Runtime.runIfWaitingForDebugger`.
     waiting_for_debugger: bool,
@@ -227,6 +229,8 @@ impl SessionSlot {
             network_on: false,
             fetch_on: false,
             dom_on: false,
+            log_on: false,
+            audits_on: false,
             waiting_for_debugger: false,
         }
     }
@@ -815,8 +819,7 @@ async fn page_method(
     let on = Some(session);
     match method {
         "Page.getFrameTree" => {
-            let hub = hub.lock().await;
-            let tree = target::frame_tree(&hub, session)?;
+            let tree = frames::get_frame_tree(hub, session).await?;
             Ok(Out::from_frames(vec![ok(id, on, tree)]))
         }
         "Page.navigate" => target::navigate(hub.clone(), id, session, params).await,
@@ -830,9 +833,13 @@ async fn page_method(
         "Page.reload" => target::reload(hub.clone(), id, session, params).await,
         "Page.close" => target::close_page(hub.clone(), id, session).await,
         "Page.captureScreenshot" => capture_screenshot(hub, id, session, params).await,
-        "Page.enable" | "Page.disable" | "Page.setLifecycleEventsEnabled" => {
-            target::page_switch(hub.clone(), id, session, method, params).await
-        }
+        "Page.enable"
+        | "Page.disable"
+        | "Page.setLifecycleEventsEnabled"
+        | "Log.enable"
+        | "Log.disable"
+        | "Audits.enable"
+        | "Audits.disable" => target::page_switch(hub.clone(), id, session, method, params).await,
         "Page.createIsolatedWorld" => target::create_world(hub.clone(), id, session, params).await,
         "Runtime.enable" => target::runtime_enable(hub.clone(), id, session).await,
         "Runtime.disable" => target::runtime_disable(hub.clone(), id, session).await,
@@ -977,13 +984,9 @@ const PAGE_CHANNEL: &[&str] = &[
 /// Answered with an empty ok: the engine has no state for them to flip —
 /// no reporting domain to turn on, no lifecycle gating, no window order.
 const STATELESS: &[&str] = &[
-    "Audits.enable",
-    "Audits.disable",
     "Performance.enable",
     "Performance.disable",
     "Page.bringToFront",
-    "Log.enable",
-    "Log.disable",
     "CSS.enable",
     "CSS.disable",
 ];

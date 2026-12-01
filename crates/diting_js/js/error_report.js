@@ -55,6 +55,27 @@ globalThis.__diting_reportUncaught = function(msg, src, line, err) {
         }));
       } catch (_) {}
       try {
+        _OPS.op_console_msg('debug', '\x00__diting_cdp_ev__:' + JSON.stringify({
+          method: 'Runtime.exceptionThrown',
+          params: {
+            timestamp: Date.now() / 1000,
+            exceptionDetails: {
+              exceptionId: 1,
+              text: 'Uncaught ' + message,
+              lineNumber: line | 0,
+              columnNumber: 0,
+              url: source || '',
+              exception: {
+                type: 'object',
+                subtype: 'error',
+                className: (err && err.name) ? String(err.name) : 'Error',
+                description: (err && err.stack) ? String(err.stack) : String(message),
+              },
+            },
+          },
+        }));
+      } catch (_) {}
+      try {
         if (err && err.stack) console.error(err); else console.error(label);
       } catch (_) {}
     } finally { globalThis.__diting_reporting = false; }

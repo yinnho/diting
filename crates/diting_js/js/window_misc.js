@@ -28,7 +28,24 @@ globalThis.prompt = function(msg, def) {
   if (r.value !== null && r.value !== undefined) return r.value;
   return def === undefined || def === null ? "" : String(def);
 };
-globalThis.open = function() { return null; };
+globalThis.open = function(url, target, features) {
+  let resolved = url == null ? "" : String(url);
+  if (resolved) {
+    try { resolved = new URL(resolved, globalThis.location?.href || "about:blank").href; } catch (e) {}
+  }
+  try {
+    _OPS.op_console_msg("debug", "\x00__diting_cdp_ev__:" + JSON.stringify({
+      method: "Page.windowOpen",
+      params: {
+        url: resolved,
+        windowName: target == null ? "" : String(target),
+        windowFeatures: features == null ? "" : String(features),
+        userGesture: true,
+      },
+    }));
+  } catch (e) {}
+  return null;
+};
 globalThis.close = function() {};
 globalThis.stop = function() {};
 globalThis.postMessage = function(message, targetOrigin) {

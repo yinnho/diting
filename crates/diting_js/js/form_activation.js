@@ -123,6 +123,8 @@ function _postClickActivation(el) {
         let resolved = href;
         try { resolved = new URL(href, globalThis.location?.href || 'about:blank').href; } catch (e) {}
         _OPS.op_navigate(resolved, 'DOWNLOAD:' + (link.getAttribute('download') || ''), '');
+      } else if (typeof globalThis.__diting_locNavRaw === 'function') {
+        globalThis.__diting_locNavRaw(href, false, true);
       } else {
         location.assign(href);
       }

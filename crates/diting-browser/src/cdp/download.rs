@@ -148,4 +148,25 @@ pub(super) fn on_download(hub: &Hub, target: &str, dl: PageDownload, out: &mut O
         "Page.downloadProgress",
         || progress_params.clone(),
     );
+    // A navigation that converts into a download clears the scheduled
+    // navigation on the frame (so Playwright's `locator.click()` stops
+    // waiting on `Page.frameRequestedNavigation`).
+    to_sessions(
+        hub,
+        out,
+        0,
+        target,
+        |slot| slot.page_on,
+        "Page.frameClearedScheduledNavigation",
+        || json!({ "frameId": target }),
+    );
+    to_sessions(
+        hub,
+        out,
+        0,
+        target,
+        |slot| slot.page_on,
+        "Page.frameStoppedLoading",
+        || json!({ "frameId": target }),
+    );
 }

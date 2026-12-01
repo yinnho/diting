@@ -15,14 +15,25 @@ pub(super) const BINDING_PREFIX: &str = "\u{0}__diting_binding__:";
 /// through the engine's existing console drain with zero extra round-trips.
 pub(super) const CDP_EVENT_PREFIX: &str = "\u{0}__diting_cdp_ev__:";
 
+/// Hidden console prefix carrying typed JSON `args` for the immediately
+/// following multi-arg `console.*` call.
+const CONSOLE_ARGS_PREFIX: &str = "\u{0}__diting_cargs__:";
+
 fn emit_internal_console(
     hub: &mut Hub,
     local: u64,
     target: &str,
     text: &str,
     default_ctx: i64,
+    pending_args: &mut Option<Vec<Value>>,
     out: &mut Out,
 ) -> bool {
+    if let Some(rest) = text.strip_prefix(CONSOLE_ARGS_PREFIX) {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(rest) {
+            *pending_args = Some(arr);
+        }
+        return true;
+    }
     if let Some(rest) = text.strip_prefix(super::frames::FRAME_EVENT_PREFIX) {
         if let Ok(payload) = serde_json::from_str::<Value>(rest) {
             super::frames::handle_frame_event(hub, local, target, &payload, out);
@@ -70,16 +81,31 @@ fn emit_internal_console(
     }
     if let Some(rest) = text.strip_prefix(CDP_EVENT_PREFIX) {
         if let Ok(payload) = serde_json::from_str::<Value>(rest) {
-            if let (Some(method), Some(params)) = (
+            if let (Some(method), Some(mut params)) = (
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
             ) {
+                if method == "Page.frameRequestedNavigation" && params.get("frameId").is_none() {
+                    params["frameId"] = json!(target);
+                }
                 to_sessions(
                     hub,
                     out,
                     local,
                     target,
-                    |slot| slot.dom_on,
+                    |slot| {
+                        if method.starts_with("Page.") {
+                            slot.page_on
+                        } else if method.starts_with("Runtime.") {
+                            slot.runtime_on
+                        } else if method.starts_with("Audits.") {
+                            slot.audits_on
+                        } else if method.starts_with("Log.") {
+                            slot.log_on
+                        } else {
+                            slot.dom_on
+                        }
+                    },
                     method,
                     || params.clone(),
                 );
@@ -118,13 +144,17 @@ pub(super) fn navigation_console_frames(
         })
         .unwrap_or(1);
     let timestamp = now_secs();
+    let mut pending_args: Option<Vec<Value>> = None;
     for (level, text, _url) in calls {
-        if emit_internal_console(hub, local, target, text, context_id, out) {
+        if emit_internal_console(hub, local, target, text, context_id, &mut pending_args, out) {
             continue;
         }
         let Some(kind) = runtime::console_type(level) else {
             continue;
         };
+        let args = pending_args
+            .take()
+            .unwrap_or_else(|| vec![json!({ "type": "string", "value": text })]);
         to_sessions(
             hub,
             out,
@@ -135,7 +165,7 @@ pub(super) fn navigation_console_frames(
             || {
                 json!({
                     "type": kind,
-                    "args": [{ "type": "string", "value": text }],
+                    "args": args,
                     "executionContextId": context_id,
                     "timestamp": timestamp,
                     "stackTrace": { "callFrames": [] },
@@ -184,12 +214,24 @@ pub(super) fn page_side_frames(
         .unwrap_or(1);
     let context_id = asked.unwrap_or(main_ctx_id);
     let timestamp = now_secs();
+    let mut pending_args: Option<Vec<Value>> = None;
     for call in console {
         let kind = call.get("type").and_then(|v| v.as_str()).unwrap_or("log");
         let text = call.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        if emit_internal_console(hub, local, target, text, main_ctx_id, out) {
+        if emit_internal_console(
+            hub,
+            local,
+            target,
+            text,
+            main_ctx_id,
+            &mut pending_args,
+            out,
+        ) {
             continue;
         }
+        let args = pending_args
+            .take()
+            .unwrap_or_else(|| vec![json!({ "type": "string", "value": text })]);
         to_sessions(
             hub,
             out,
@@ -200,7 +242,7 @@ pub(super) fn page_side_frames(
             || {
                 json!({
                     "type": kind,
-                    "args": [{ "type": "string", "value": text }],
+                    "args": args,
                     "executionContextId": context_id,
                     "timestamp": timestamp,
                     "stackTrace": { "callFrames": [] },
