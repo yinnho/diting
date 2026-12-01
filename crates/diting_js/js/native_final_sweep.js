@@ -62,7 +62,7 @@ for (let i = 0; i < gKeys.length; i++) {
   }
 }
 
-if (globalThis.Window && Window.prototype) sweepObj(Window.prototype, 'Window');
+if (globalThis.Window && globalThis.Window.prototype) sweepObj(globalThis.Window.prototype, 'Window');
 if (globalThis.chrome) {
   sweepObj(globalThis.chrome, '');
   if (globalThis.chrome.app) sweepObj(globalThis.chrome.app, '');
