@@ -80,6 +80,17 @@ for(var __i=0;__i<__an;__i++){
   // lines ("^#?\s*Server-side…$") then miss the whole section. Skip the
   // link; the bare marker stays as plain text and the heading line matches.
   if(/^[\p{P}\p{S}\s]+$/u.test(__lab))continue;
+  // Same-page fragment self-links inside headings (Vuetify/Docusaurus/MDN
+  // wrap heading text in <a href='#section-id'>) turn heading boundaries
+  // into [Heading](url#id) and break section-scoped extraction.
+  if(__h.indexOf('#')>=0){
+    var __hp=__a.parentElement,__inH=false;
+    while(__hp&&__hp.nodeType===1){if(/^H[1-6]$/.test(__hp.tagName)){__inH=true;break;}__hp=__hp.parentElement;}
+    if(__inH){
+      var __base=(location.href||'').split('#')[0];
+      if(__h.charAt(0)==='#'||__h.split('#')[0]===__base)continue;
+    }
+  }
   var __el=__a,__hid=false;
   while(__el&&__el.nodeType===1){
     if(__el.__dlv===1)break;
