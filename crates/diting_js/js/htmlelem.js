@@ -543,6 +543,7 @@ Object.defineProperties(globalThis.HTMLIFrameElement.prototype, {
   contentDocument: {
     configurable: true, enumerable: true,
     get() {
+      if (!(this instanceof globalThis.HTMLIFrameElement)) throw new TypeError("Illegal invocation");
       if (!this.isConnected && !_inIframeDoc(this)) return null;
       if (this._iframeDoc) {
         const pageOrigin = (function () { try { return new URL(_domParse('document_url')).origin; } catch (e) { return ''; } })();
@@ -563,6 +564,7 @@ Object.defineProperties(globalThis.HTMLIFrameElement.prototype, {
   contentWindow: {
     configurable: true, enumerable: true,
     get() {
+      if (!(this instanceof globalThis.HTMLIFrameElement)) throw new TypeError("Illegal invocation");
       if (!this.isConnected && !_inIframeDoc(this)) return null;
       if (!this._iframeWin) {
         const lazyUrl = this.hasAttribute('srcdoc') ? 'about:srcdoc'
