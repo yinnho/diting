@@ -19,8 +19,35 @@ use ego_tree::NodeRef;
 
 /// Convert an HTML document (or fragment) to markdown.
 pub fn parse_html(html: &str) -> String {
+    parse_html_with_mode(html, false)
+}
+
+/// Convert an HTML document to markdown while pruning unambiguous page chrome
+/// (`<nav>`, `<footer>`, `<aside>`, navigation/complementary ARIA landmarks,
+/// Wikipedia `.navbox`/`.mw-editsection`, cookie banners). Falls back to
+/// [`parse_html`] when pruning would leave fewer than 200 chars or less than
+/// 20% of the full document text so small or unconventional pages never lose
+/// their content.
+pub fn parse_main_html(html: &str) -> String {
+    let pruned = parse_html_with_mode(html, true);
+    let pruned_len = pruned.trim().chars().count();
+    if pruned_len >= 200 {
+        let full = parse_html_with_mode(html, false);
+        let full_len = full.trim().chars().count();
+        if full_len == 0 || pruned_len * 5 >= full_len {
+            return pruned;
+        }
+        return full;
+    }
+    parse_html_with_mode(html, false)
+}
+
+fn parse_html_with_mode(html: &str, strip_chrome: bool) -> String {
     let doc = Html::parse_document(html);
-    let mut conv = Converter::default();
+    let mut conv = Converter {
+        strip_chrome,
+        ..Converter::default()
+    };
     for node in doc.tree.root().children() {
         conv.node(node);
     }
@@ -56,6 +83,9 @@ struct Converter {
     out: String,
     /// Ordered-list counters, one per open `ol` nesting level.
     counters: Vec<u64>,
+    /// When true, skip unambiguous page-chrome landmarks (`<nav>`, `<footer>`,
+    /// `<aside>`, navigation/complementary ARIA roles, `.navbox`, etc.).
+    strip_chrome: bool,
 }
 
 impl Converter {
@@ -103,10 +133,52 @@ impl Converter {
 
     fn element(&mut self, el: &crate::htmlq::Element, node: NodeRef<'_, Node>) {
         let tag: &str = &el.name.local;
-        if SKIP.contains(&tag) {
+        if tag == "script" {
+            if let Some(ty) = el.attr("type") {
+                let lower = ty.to_ascii_lowercase();
+                if lower.starts_with("math/tex") {
+                    let mut tex = String::new();
+                    for child in node.children() {
+                        if let Node::Text(t) = child.value() {
+                            tex.push_str(t);
+                        }
+                    }
+                    let tex = tex.trim();
+                    if !tex.is_empty() {
+                        if lower.contains("mode=display") {
+                            self.blank_line();
+                            self.out.push_str(&format!("$${tex}$$\n\n"));
+                        } else {
+                            self.push_inline(&format!("${tex}$"));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if SKIP.contains(&tag)
+            || is_math_visual_duplicate(el)
+            || (self.strip_chrome && is_page_chrome(tag, el, node))
+        {
             return;
         }
         match tag {
+            "math" => {
+                let tex = math_to_latex(node);
+                let tex = tex.trim();
+                if !tex.is_empty() {
+                    let is_block = el
+                        .attr("display")
+                        .map(|d| d.eq_ignore_ascii_case("block"))
+                        .unwrap_or(false);
+                    if is_block {
+                        self.blank_line();
+                        self.out.push_str(&format!("$${tex}$$\n\n"));
+                    } else {
+                        self.push_inline(&format!("${tex}$"));
+                    }
+                }
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = tag[1..].parse::<usize>().unwrap_or(1);
                 self.blank_line();
@@ -154,7 +226,20 @@ impl Converter {
                 let code = self.out[start..].trim().to_string();
                 self.out.truncate(start);
                 if !code.is_empty() {
-                    self.push_inline(&format!("`{code}`"));
+                    if tag == "code" && code.contains('\n') {
+                        let lang = el.attr("class").map(class_lang).unwrap_or_default();
+                        let fence = "`".repeat(max_backtick_run(&code).max(2) + 1);
+                        self.blank_line();
+                        self.out.push_str(&fence);
+                        self.out.push_str(&lang);
+                        self.out.push('\n');
+                        self.out.push_str(&code);
+                        self.out.push('\n');
+                        self.out.push_str(&fence);
+                        self.out.push_str("\n\n");
+                    } else {
+                        self.push_inline(&format!("`{code}`"));
+                    }
                 }
             }
             "pre" => {
@@ -517,13 +602,23 @@ fn class_lang(classes: &str) -> String {
 }
 
 /// Decide whether a `<table>` is a layout/code wrapper rather than a data table:
+/// - Explicit ARIA `role="presentation"` / `role="none"`
 /// - Contains a `<pre>` block (Pygments/SyntaxHighlighter code tables)
 /// - Contains a nested `<table>` inside a cell (legacy HTML4 page layouts)
 /// - Has at most 1 column across every row and no `<th>` headers
+/// - Has zero non-empty text cells
 fn should_unwrap_table(node: NodeRef<'_, Node>) -> bool {
+    if let Some(el) = node.value().as_element() {
+        if let Some(role) = el.attr("role") {
+            if role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none") {
+                return true;
+            }
+        }
+    }
     let mut has_th = false;
     let mut max_cols = 0usize;
     let mut row_count = 0usize;
+    let mut has_non_empty_cell = false;
     let mut stack = vec![(node, 0usize)];
     while let Some((cur, depth)) = stack.pop() {
         if depth > 12 {
@@ -546,9 +641,11 @@ fn should_unwrap_table(node: NodeRef<'_, Node>) -> bool {
                             has_th = true;
                         }
                         if ctag == "td" || ctag == "th" {
-                            if subtree_has_tag(cell, "pre", 0) || subtree_has_tag(cell, "table", 0)
-                            {
+                            if subtree_has_any_tag(cell, &["pre", "table"], 0) {
                                 return true;
+                            }
+                            if !has_non_empty_cell && subtree_has_text(cell, 0) {
+                                has_non_empty_cell = true;
                             }
                             cols += cell_colspan(cel);
                         }
@@ -562,25 +659,388 @@ fn should_unwrap_table(node: NodeRef<'_, Node>) -> bool {
             }
         }
     }
-    row_count > 0 && max_cols <= 1 && !has_th
+    if row_count == 0 || !has_non_empty_cell {
+        return true;
+    }
+    !has_th && max_cols <= 1
 }
 
-fn subtree_has_tag(node: NodeRef<'_, Node>, target: &str, depth: usize) -> bool {
+/// Unambiguous non-content page chrome skipped by [`parse_main_html`].
+fn is_page_chrome(tag: &str, el: &crate::htmlq::Element, node: NodeRef<'_, Node>) -> bool {
+    if matches!(tag, "nav" | "footer" | "aside") {
+        return true;
+    }
+    if tag == "header" && !has_ancestor_tag(node, &["article", "main"]) {
+        return true;
+    }
+    if let Some(role) = el.attr("role") {
+        if role.eq_ignore_ascii_case("navigation")
+            || role.eq_ignore_ascii_case("banner")
+            || role.eq_ignore_ascii_case("contentinfo")
+            || role.eq_ignore_ascii_case("complementary")
+            || role.eq_ignore_ascii_case("search")
+        {
+            return true;
+        }
+    }
+    if let Some(id) = el.attr("id") {
+        let lower = id.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "sidebar"
+                | "left-sidebar"
+                | "right-sidebar"
+                | "footer"
+                | "site-footer"
+                | "site-header"
+                | "site-navigation"
+                | "navbar"
+                | "comments"
+                | "respond"
+                | "toc"
+                | "mw-navigation"
+                | "mw-panel"
+                | "mw-head"
+                | "catlinks"
+        ) {
+            return true;
+        }
+    }
+    if let Some(cls) = el.attr("class") {
+        if cls.split_whitespace().any(|tok| {
+            let t = tok.to_ascii_lowercase();
+            matches!(
+                t.as_str(),
+                "navbox"
+                    | "mw-editsection"
+                    | "noprint"
+                    | "cookie-banner"
+                    | "cookie-notice"
+                    | "cookie-consent"
+                    | "breadcrumb"
+                    | "breadcrumbs"
+                    | "sidebar"
+                    | "site-header"
+                    | "site-footer"
+                    | "site-nav"
+                    | "navbar"
+                    | "comments"
+                    | "comment-list"
+                    | "related-posts"
+                    | "social-share"
+                    | "share-buttons"
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ancestor_tag(node: NodeRef<'_, Node>, tags: &[&str]) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if let Some(el) = p.value().as_element() {
+            if tags.contains(&&*el.name.local) {
+                return true;
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn subtree_has_any_tag(node: NodeRef<'_, Node>, targets: &[&str], depth: usize) -> bool {
     if depth > 16 {
         return false;
     }
     for child in node.children() {
         if let Some(el) = child.value().as_element() {
             let tag = &*el.name.local;
-            if tag == target {
+            if targets.contains(&tag) {
                 return true;
             }
-            if !SKIP.contains(&tag) && subtree_has_tag(child, target, depth + 1) {
+            if !SKIP.contains(&tag) && subtree_has_any_tag(child, targets, depth + 1) {
                 return true;
             }
         }
     }
     false
+}
+
+fn subtree_has_text(node: NodeRef<'_, Node>, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    for child in node.children() {
+        match child.value() {
+            Node::Text(t) if !t.trim().is_empty() => return true,
+            Node::Element(el) => {
+                let tag = &*el.name.local;
+                if !SKIP.contains(&tag) && subtree_has_text(child, depth + 1) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Visual rendering duplicates emitted alongside `<math>` by KaTeX / MathJax.
+fn is_math_visual_duplicate(el: &crate::htmlq::Element) -> bool {
+    let Some(cls) = el.attr("class") else {
+        return false;
+    };
+    cls.split_whitespace().any(|tok| {
+        matches!(
+            tok,
+            "katex-html" | "MathJax_Preview" | "mjx-chtml" | "MJX_LiveRegion"
+        )
+    })
+}
+
+/// Convert a `<math>` element to LaTeX: prefer an embedded TeX `<annotation>`,
+/// otherwise walk the MathML presentation tree.
+fn math_to_latex(node: NodeRef<'_, Node>) -> String {
+    if let Some(tex) = find_tex_annotation(node, 0) {
+        return tex;
+    }
+    let mut out = String::new();
+    mathml_node(node, &mut out, 0);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_tex_annotation(node: NodeRef<'_, Node>, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    for child in node.children() {
+        if let Some(el) = child.value().as_element() {
+            if &*el.name.local == "annotation" {
+                let enc = el.attr("encoding").unwrap_or_default().to_ascii_lowercase();
+                if enc.contains("tex") || enc.contains("latex") {
+                    let mut text = String::new();
+                    collect_raw_text(child, &mut text);
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            if let Some(found) = find_tex_annotation(child, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn collect_raw_text(node: NodeRef<'_, Node>, out: &mut String) {
+    match node.value() {
+        Node::Text(t) => out.push_str(t),
+        Node::Element(_) => {
+            for child in node.children() {
+                collect_raw_text(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mathml_element_children(node: NodeRef<'_, Node>) -> Vec<NodeRef<'_, Node>> {
+    node.children()
+        .filter(|c| matches!(c.value(), Node::Element(_)))
+        .collect()
+}
+
+fn mathml_render_child(node: NodeRef<'_, Node>, depth: usize) -> String {
+    let mut s = String::new();
+    mathml_node(node, &mut s, depth + 1);
+    s.trim().to_string()
+}
+
+fn mathml_node(node: NodeRef<'_, Node>, out: &mut String, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match node.value() {
+        Node::Text(t) => {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                out.push_str(trimmed);
+            }
+        }
+        Node::Element(el) => {
+            let tag = &*el.name.local;
+            match tag {
+                "annotation" | "annotation-xml" | "mphantom" => {}
+                "mspace" => out.push(' '),
+                "mtext" => {
+                    let mut t = String::new();
+                    collect_raw_text(node, &mut t);
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        out.push_str("\\text{");
+                        out.push_str(trimmed);
+                        out.push('}');
+                    }
+                }
+                "mi" | "mn" | "mo" | "ms" => {
+                    let mut t = String::new();
+                    collect_raw_text(node, &mut t);
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        out.push_str(trimmed);
+                    }
+                }
+                "mfrac" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 2 {
+                        let num = mathml_render_child(ch[0], depth);
+                        let den = mathml_render_child(ch[1], depth);
+                        out.push_str(&format!("\\frac{{{num}}}{{{den}}}"));
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "msup" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 2 {
+                        let base = mathml_render_child(ch[0], depth);
+                        let sup = mathml_render_child(ch[1], depth);
+                        out.push_str(&format!("{{{base}}}^{{{sup}}}"));
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "msub" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 2 {
+                        let base = mathml_render_child(ch[0], depth);
+                        let sub = mathml_render_child(ch[1], depth);
+                        out.push_str(&format!("{{{base}}}_{{{sub}}}"));
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "msubsup" | "munderover" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 3 {
+                        let base = mathml_render_child(ch[0], depth);
+                        let sub = mathml_render_child(ch[1], depth);
+                        let sup = mathml_render_child(ch[2], depth);
+                        out.push_str(&format!("{{{base}}}_{{{sub}}}^{{{sup}}}"));
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "msqrt" => {
+                    let mut inner = String::new();
+                    for c in node.children() {
+                        mathml_node(c, &mut inner, depth + 1);
+                    }
+                    out.push_str(&format!("\\sqrt{{{}}}", inner.trim()));
+                }
+                "mroot" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 2 {
+                        let base = mathml_render_child(ch[0], depth);
+                        let idx = mathml_render_child(ch[1], depth);
+                        out.push_str(&format!("\\sqrt[{idx}]{{{base}}}"));
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "mover" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 2 {
+                        let base = mathml_render_child(ch[0], depth);
+                        let over = mathml_render_child(ch[1], depth);
+                        match over.as_str() {
+                            "¯" | "‾" | "−" | "-" | "_" => {
+                                out.push_str(&format!("\\overline{{{base}}}"))
+                            }
+                            "^" | "ˆ" => out.push_str(&format!("\\hat{{{base}}}")),
+                            "~" | "˜" => out.push_str(&format!("\\tilde{{{base}}}")),
+                            "→" => out.push_str(&format!("\\vec{{{base}}}")),
+                            "." | "˙" => out.push_str(&format!("\\dot{{{base}}}")),
+                            _ => out.push_str(&format!("\\overset{{{over}}}{{{base}}}")),
+                        }
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "munder" => {
+                    let ch = mathml_element_children(node);
+                    if ch.len() >= 2 {
+                        let base = mathml_render_child(ch[0], depth);
+                        let under = mathml_render_child(ch[1], depth);
+                        if matches!(under.as_str(), "_" | "‾" | "¯") {
+                            out.push_str(&format!("\\underline{{{base}}}"));
+                        } else {
+                            out.push_str(&format!("\\underset{{{under}}}{{{base}}}"));
+                        }
+                    } else {
+                        for c in ch {
+                            mathml_node(c, out, depth + 1);
+                        }
+                    }
+                }
+                "mfenced" => {
+                    let open = el.attr("open").unwrap_or("(");
+                    let close = el.attr("close").unwrap_or(")");
+                    let sep = el.attr("separators").unwrap_or(",");
+                    let ch = mathml_element_children(node);
+                    out.push_str(open);
+                    for (i, c) in ch.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(sep);
+                        }
+                        mathml_node(*c, out, depth + 1);
+                    }
+                    out.push_str(close);
+                }
+                "mtable" => {
+                    let rows: Vec<String> = mathml_element_children(node)
+                        .into_iter()
+                        .filter(|r| is_tag(*r, "mtr") || is_tag(*r, "mlabeledtr"))
+                        .map(|r| {
+                            mathml_element_children(r)
+                                .into_iter()
+                                .filter(|c| is_tag(*c, "mtd"))
+                                .map(|c| mathml_render_child(c, depth))
+                                .collect::<Vec<_>>()
+                                .join(" & ")
+                        })
+                        .collect();
+                    if !rows.is_empty() {
+                        out.push_str("\\begin{matrix}");
+                        out.push_str(&rows.join(" \\\\ "));
+                        out.push_str("\\end{matrix}");
+                    }
+                }
+                _ => {
+                    for c in node.children() {
+                        mathml_node(c, out, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn cell_colspan(el: &crate::htmlq::Element) -> usize {
@@ -825,5 +1285,46 @@ let x = 1;
     fn blockquote_wrapping_pre_and_backtick_fences_preserved() {
         let md = parse_html("<blockquote><pre>```js\nconst x = 1;\n```</pre></blockquote>");
         assert_eq!(md, "````\n```js\nconst x = 1;\n```\n````\n");
+    }
+
+    #[test]
+    fn mathml_and_katex_annotation_convert_to_latex() {
+        let md = parse_html(
+            "<p>Ratio <math><msub><mi>R</mi><mn>1</mn></msub><mo>=</mo>\
+             <mfrac><mi>a</mi><mi>b</mi></mfrac></math> and \
+             <span class=\"katex\"><span class=\"katex-mathml\"><math><semantics>\
+             <mrow><mn>1</mn></mrow><annotation encoding=\"application/x-tex\">1/72</annotation>\
+             </semantics></math></span><span class=\"katex-html\">1/72</span></span>.</p>",
+        );
+        assert_eq!(md, "Ratio ${R}_{1}=\\frac{a}{b}$ and $1/72$.\n");
+    }
+
+    #[test]
+    fn multiline_code_without_pre_becomes_fenced_block() {
+        let md = parse_html("<p>Example:</p><code>var a = 1;<br>var b = 2;</code>");
+        assert_eq!(md, "Example:\n\n```\nvar a = 1;\nvar b = 2;\n```\n");
+    }
+
+    #[test]
+    fn layout_and_chrome_tables_unwrap_or_prune_cleanly() {
+        let md = parse_html(
+            "<table role=\"presentation\"><tr><td>Prev</td><td>Next</td></tr></table>\
+             <table><tr><td></td><td></td></tr></table>",
+        );
+        assert!(!md.contains("| --- |"));
+        assert!(md.contains("Prev"));
+        assert!(md.contains("Next"));
+
+        let article = "Main article prose. ".repeat(16);
+        let main = super::parse_main_html(&format!(
+            "<html><body><nav><a href=\"/\">Home</a></nav>\
+             <article><p>{article}</p></article>\
+             <aside><table><tr><th>S</th><th>M</th></tr><tr><td>1</td><td>2</td></tr></table></aside>\
+             <footer>Copyright 2026</footer></body></html>"
+        ));
+        assert!(main.contains("Main article prose."));
+        assert!(!main.contains("[Home](/)"));
+        assert!(!main.contains("| --- |"));
+        assert!(!main.contains("Copyright 2026"));
     }
 }

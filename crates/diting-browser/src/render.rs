@@ -342,7 +342,7 @@ pub async fn http_fetch(
                     crate::html_md::parse_html(&h)
                 }
             } else {
-                crate::html_md::parse_html(&body_html)
+                crate::html_md::parse_main_html(&body_html)
             }
         }
     };
