@@ -144,7 +144,14 @@ const _innerTextCollect = (node, out, st) => {
   // the tab, an open-push would double it, and an empty cell still
   // contributes its own tab via its close (Chrome emits one per boundary).
   if (blockish && !cell) _itPushSep(out, sep);
-  const kids = el.childNodes;
+  let kids;
+  if (tag === 'slot' && typeof el.assignedNodes === 'function') {
+    const assigned = el.assignedNodes({ flatten: true });
+    kids = assigned && assigned.length ? assigned : el.childNodes;
+  } else {
+    const sr = el._shadowRoot || el.shadowRoot;
+    kids = sr ? sr.childNodes : el.childNodes;
+  }
   for (let i = 0; i < kids.length; i++) _innerTextCollect(kids[i], out, st);
   if (blockish) _itPushSep(out, sep);
   st.hidden = prevHidden;

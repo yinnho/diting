@@ -283,6 +283,25 @@ fn inner_text_reflects_text_transform() {
     );
 }
 
+#[test]
+fn inner_text_walks_shadow_dom_and_slots() {
+    let mut rt = setup_runtime(r#"<html><body><div id="host">slotted text</div></body></html>"#);
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                const host = document.getElementById('host');
+                const sr = host.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<p>shadow heading</p><slot>fallback</slot>';
+                return document.body.innerText;
+            })()"#,
+        )
+        .unwrap();
+    let s = v.as_str().unwrap();
+    assert!(s.contains("shadow heading"), "got: {s:?}");
+    assert!(s.contains("slotted text"), "got: {s:?}");
+    assert!(!s.contains("fallback"), "got: {s:?}");
+}
+
 // text-transform rides the layout measure: an uppercased span is exactly
 // as wide as its literal-uppercase twin (Chrome: uppercase glyphs, not
 // the lowercase source, decide the box).
