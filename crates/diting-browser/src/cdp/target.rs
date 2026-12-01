@@ -1352,6 +1352,7 @@ pub(super) async fn runtime_enable(
     let turned_on = !slot.runtime_on;
     slot.runtime_on = true;
     let page = page_of(&hub, session)?;
+    let engine = page.engine_session.clone();
     let worlds = if turned_on {
         page.worlds
             .iter()
@@ -1366,6 +1367,18 @@ pub(super) async fn runtime_enable(
     } else {
         Vec::new()
     };
+    drop(hub);
+    if turned_on {
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::AddInitScript {
+                identifier: "__diting_cdp_cargs".to_string(),
+                source: "globalThis.__diting_cdp_cargs = true;".to_string(),
+                run_immediately: true,
+            },
+            reply,
+        })
+        .await;
+    }
     let mut out = Out::from_frames(worlds);
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)

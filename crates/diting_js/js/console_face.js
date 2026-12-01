@@ -12,7 +12,7 @@
 const _markNative = globalThis.__diting_markNative;
 const _consoleFn = (level, args) => {
   try {
-    if (args.length > 1 && !(typeof args[0] === "string" && args[0].charCodeAt(0) === 0)) {
+    if (globalThis.__diting_cdp_cargs && args.length > 1 && !(typeof args[0] === "string" && args[0].charCodeAt(0) === 0)) {
       const typed = args.map(a => {
         if (a === undefined) return { type: "undefined" };
         if (a === null) return { type: "object", subtype: "null", value: null };
