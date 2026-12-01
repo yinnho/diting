@@ -193,6 +193,20 @@ async function _preloadWorkerImports(worker, code) {
 // import cache.
 function _workerSurfaceCommon(importScripts) {
     return {
+          Object: globalThis.Object, Array: globalThis.Array,
+          Function: globalThis.Function, Promise: globalThis.Promise,
+          Map: globalThis.Map, Set: globalThis.Set,
+          WeakMap: globalThis.WeakMap, WeakSet: globalThis.WeakSet,
+          Symbol: globalThis.Symbol, Reflect: globalThis.Reflect,
+          Proxy: globalThis.Proxy, JSON: globalThis.JSON,
+          Math: globalThis.Math, Date: globalThis.Date,
+          RegExp: globalThis.RegExp, Error: globalThis.Error,
+          TypeError: globalThis.TypeError, RangeError: globalThis.RangeError,
+          SyntaxError: globalThis.SyntaxError,
+          Uint8Array: globalThis.Uint8Array, Int32Array: globalThis.Int32Array,
+          Float32Array: globalThis.Float32Array, ArrayBuffer: globalThis.ArrayBuffer,
+          DataView: globalThis.DataView, WebAssembly: globalThis.WebAssembly,
+          Intl: globalThis.Intl,
           crypto: globalThis.crypto,
           TextEncoder: globalThis.TextEncoder,
           TextDecoder: globalThis.TextDecoder,
