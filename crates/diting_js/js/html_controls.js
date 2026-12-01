@@ -339,7 +339,9 @@ Object.defineProperties(HTMLSelectElement.prototype, {
     set(v) {
       const opts = this.options;
       for (let i = 0; i < opts.length; i++) {
-        opts[i]._selected = (i === v);
+        const sel = (i === v);
+        opts[i]._selected = sel;
+        _OPS.op_set_live_checked(opts[i]._nid, sel);
       }
       _mirrorSelectLabel(this);
     },
@@ -401,13 +403,17 @@ Object.defineProperties(HTMLOptionElement.prototype, {
       v = !!v;
       const sa = _OPS.op_ancestor_local_name(this._nid, 'select');
       const p = sa >= 0 ? _wrap(sa) : null;
-      if (v && p) {
+      if (v && p && !p.hasAttribute('multiple')) {
         const siblings = p.querySelectorAll('option');
         for (let i = 0; i < siblings.length; i++) {
-          if (siblings[i] !== this) siblings[i]._selected = false;
+          if (siblings[i] !== this) {
+            siblings[i]._selected = false;
+            _OPS.op_set_live_checked(siblings[i]._nid, false);
+          }
         }
       }
       __def(this, '_selected', v);
+      _OPS.op_set_live_checked(this._nid, v);
       if (p) _mirrorSelectLabel(p);
     },
   },

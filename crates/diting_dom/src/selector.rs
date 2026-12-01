@@ -726,15 +726,19 @@ impl<'a> Element for DomElement<'a> {
             PseudoClass::Checked => self
                 .tree
                 .with_node(self.node_id, |n| {
-                    let checkable = n.as_element().is_some_and(|e| e.local.as_str() == "input")
-                        && matches!(
-                            n.get_attribute("type")
-                                .map(|t| t.to_ascii_lowercase())
-                                .as_deref(),
-                            Some("checkbox" | "radio")
-                        );
-                    // A checkbox/radio's dirty checkedness (el.checked = x)
-                    // beats the parsed attribute, as in the IDL getter.
+                    let checkable = n.as_element().is_some_and(|e| {
+                        e.local.as_str() == "option"
+                            || (e.local.as_str() == "input"
+                                && matches!(
+                                    n.get_attribute("type")
+                                        .map(|t| t.to_ascii_lowercase())
+                                        .as_deref(),
+                                    Some("checkbox" | "radio")
+                                ))
+                    });
+                    // A checkbox/radio's dirty checkedness (el.checked = x) or
+                    // an <option>'s live selectedness (opt.selected = x) beats
+                    // the parsed attribute, as in the IDL getters.
                     match n.live_checked() {
                         Some(c) if checkable => c,
                         _ => {
