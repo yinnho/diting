@@ -66,6 +66,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
         if (SKIP_TAGS[el.tagName]) return true;
         if (el.hasAttribute('hidden')) return true;
         if (el.getAttribute('aria-hidden') === 'true') return true;
+        if (el.tagName === 'OPTION' || el.tagName === 'OPTGROUP') return false;
         if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return true;
         try {
             var cs = getComputedStyle(el);
@@ -308,6 +309,21 @@ const AX_JS: &str = r"(function(dom, frameId) {
         }
         if (el === document.activeElement) {
             props.push({ name: 'focused', value: { type: 'boolean', value: true } });
+        }
+        var isDisabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true');
+        if (!isDisabled) {
+            var tag = el.tagName;
+            var isFocusable =
+                tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' ||
+                tag === 'OPTION' || tag === 'SUMMARY' ||
+                ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) ||
+                role === 'option' || role === 'tab' || role === 'menuitem' ||
+                role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'treeitem' ||
+                el.hasAttribute('tabindex') ||
+                (el.hasAttribute('contenteditable') && el.getAttribute('contenteditable') !== 'false');
+            if (isFocusable) {
+                props.push({ name: 'focusable', value: { type: 'booleanOrUndefined', value: true } });
+            }
         }
         if (el.required || el.getAttribute('aria-required') === 'true') {
             props.push({ name: 'required', value: { type: 'boolean', value: true } });

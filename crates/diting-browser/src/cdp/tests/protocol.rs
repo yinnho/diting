@@ -1511,7 +1511,7 @@ fn own_words() -> Vec<Row> {
     ("Emulation.setDeviceMetricsOverride", json!({"width":0,"height":0,"deviceScaleFactor":1,"mobile":false}), -32000, "Emulation.setDeviceMetricsOverride: a width or height of 0 (follow the window) is not supported, send the size"),
     ("Page.setBypassCSP", json!({"enabled":false}), -32000, "Page.setBypassCSP: diting never enforces CSP"),
     ("Emulation.setFocusEmulationEnabled", json!({"enabled":false}), -32000, "Emulation.setFocusEmulationEnabled: a diting page always reports focus"),
-    ("Runtime.evaluate", json!({"expression":"1","objectGroup":"g","generatePreview":true,"userGesture":true,"includeCommandLineAPI":true,"replMode":true,"throwOnSideEffect":false,"timeout":1000,"disableBreaks":true,"allowUnsafeEvalBlockedByCSP":false}), -32000, "Runtime.evaluate: includeCommandLineAPI is not supported, there is no command line API"),
+    ("Runtime.evaluate", json!({"expression":"1","objectGroup":"g","generatePreview":true,"userGesture":true,"includeCommandLineAPI":false,"replMode":true,"throwOnSideEffect":true,"timeout":1000,"disableBreaks":true,"allowUnsafeEvalBlockedByCSP":false}), -32000, "Runtime.evaluate: throwOnSideEffect is not supported, nothing checks a script for side effects"),
     ("Runtime.evaluate", json!({"expression":"1","serializationOptions":{"serialization":"deep"}}), -32000, "Runtime.evaluate: serializationOptions.serialization 'deep' is not supported"),
     ]
 }

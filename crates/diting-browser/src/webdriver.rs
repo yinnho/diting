@@ -128,6 +128,15 @@ async fn create_engine_tab() -> Result<String, String> {
         close_session_and_wait(&engine).await;
         return Err(format!("{err:?}"));
     }
+    // Subscribe so the session actor's idle pump and post-eval hooks adopt
+    // same-document pushState entries and drain click-triggered form submits.
+    let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+    if send_command(&engine, |reply| SessionCommand::Subscribe { sink, reply })
+        .await
+        .is_ok()
+    {
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+    }
     Ok(engine)
 }
 

@@ -143,16 +143,14 @@ pub(super) fn eval_params(params: &Value) -> Result<EvalArgs, Failure> {
     kinds(params, &[("timeout", Kind::Number)])?;
     let return_by_value = by_value(METHOD, params)?;
     let await_promise = flag(params, "awaitPromise")?;
+    let include_cli = flag(params, "includeCommandLineAPI")?;
     no_such_flag(
         METHOD,
         params,
-        &[
-            ("includeCommandLineAPI", "there is no command line API"),
-            (
-                "throwOnSideEffect",
-                "nothing checks a script for side effects",
-            ),
-        ],
+        &[(
+            "throwOnSideEffect",
+            "nothing checks a script for side effects",
+        )],
     )?;
     let context = optional_integer(params, "contextId")?;
     let unique = optional_string(params, "uniqueContextId")?;
@@ -162,8 +160,21 @@ pub(super) fn eval_params(params: &Value) -> Result<EvalArgs, Failure> {
         ));
     }
     live_context(params, context, unique)?;
+    let script = if include_cli {
+        let expr_lit = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
+        format!(
+            "(function(){{\
+                var $ = function(s, el){{ return (el || document).querySelector(s); }};\
+                var $$ = function(s, el){{ return Array.prototype.slice.call((el || document).querySelectorAll(s)); }};\
+                var keys = Object.keys, values = Object.values;\
+                return eval({expr_lit});\
+            }})()"
+        )
+    } else {
+        expression.to_string()
+    };
     Ok(EvalArgs {
-        script: expression.to_string(),
+        script,
         await_promise,
         return_by_value,
     })
@@ -541,7 +552,8 @@ fn key_event_script(params: &Value) -> Result<Option<String>, Failure> {
     if !matches!(kind, "keyDown" | "keyUp" | "rawKeyDown" | "char") {
         return Err(invalid(&format!("Unexpected event type '{kind}'")));
     }
-    let (key, text) = (key.unwrap_or(""), text.unwrap_or(""));
+    let (raw_key, text) = (key.unwrap_or(""), text.unwrap_or(""));
+    let key = if raw_key == "\r" { "Enter" } else { raw_key };
     let code = code.unwrap_or("");
     let modifiers = modifiers.unwrap_or(0) as u64;
     // Chrome 158 (`key-probe.cjs`): every event is a KeyboardEvent on the

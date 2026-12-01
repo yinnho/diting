@@ -840,7 +840,7 @@ pub(super) async fn handle(
                         'top','right','bottom','left','float','clear','cursor','pointer-events','transform','transition-duration'\
                     ];\
                     for (var j = 0; j < extra.length; j++) add(extra[j]);\
-                    return {{ computedStyle: out, __next: dom.reg.backendNext }};\
+                    return {{ computedStyle: out, extraFields: {{ isAppearanceBase: false }}, __next: dom.reg.backendNext }};\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
