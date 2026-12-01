@@ -67,7 +67,7 @@ function __allText(n){
 }
 var __marks=[],__tables=[];
 var __all=document.querySelectorAll('a[href]');
-var __an=Math.min(__all.length,500);
+var __an=Math.min(__all.length,2500);
 for(var __i=0;__i<__an;__i++){
   var __a=__all[__i];
   var __h='';try{__h=__a.href||'';}catch(e){}
