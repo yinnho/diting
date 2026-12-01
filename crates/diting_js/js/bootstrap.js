@@ -60,7 +60,26 @@ const _functionToString = {
     if (_nativeFnHas(this)) {
       return `function ${this.name || ''}() { [native code] }`;
     }
-    return _origToString.call(this);
+    try {
+      return _origToString.call(this);
+    } catch (e) {
+      if (e && typeof e.stack === 'string') {
+        const lines = e.stack.split('\n');
+        if (lines.length > 2 && /at (Function|Object)\.toString /.test(lines[2])) {
+          lines.splice(2, 1);
+        }
+        if (
+          lines.length > 1 &&
+          this !== null &&
+          (typeof this === 'object' || typeof this === 'function') &&
+          Object.getPrototypeOf(this) === _functionToString
+        ) {
+          lines[1] = lines[1].replace('at Object.toString', 'at Function.toString');
+        }
+        e.stack = lines.join('\n');
+      }
+      throw e;
+    }
   },
 }.toString;
 Function.prototype.toString = _functionToString;

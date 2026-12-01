@@ -210,7 +210,7 @@ function _workerSurfaceCommon(importScripts) {
           // cross-check platform/userAgent against the main-thread values.
           // WorkerNavigator includes NavigatorAutomationInformation too:
           // webdriver is defined and false there, same as the main thread (#78).
-          navigator: { hardwareConcurrency: globalThis.navigator.hardwareConcurrency, userAgent: globalThis.navigator.userAgent, appVersion: globalThis.navigator.appVersion, platform: globalThis.navigator.platform, language: globalThis.navigator.language, languages: globalThis.navigator.languages, deviceMemory: globalThis.navigator.deviceMemory, webdriver: false, onLine: true },
+          navigator: { hardwareConcurrency: globalThis.navigator.hardwareConcurrency, userAgent: globalThis.navigator.userAgent, appVersion: globalThis.navigator.appVersion, platform: globalThis.navigator.platform, language: globalThis.navigator.language, languages: globalThis.navigator.languages, deviceMemory: globalThis.navigator.deviceMemory, userAgentData: globalThis.navigator.userAgentData, webdriver: false, onLine: true },
           Request: globalThis.Request, Response: globalThis.Response,
           Headers: globalThis.Headers, Blob: globalThis.Blob,
           FormData: globalThis.FormData, URL: globalThis.URL,

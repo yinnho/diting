@@ -764,6 +764,7 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // #30: `get X`/`set X` names on every window accessor + the [Replaceable] setters (before the reorder).
     ("window_accessors.js", include_str!("js/window_accessors.js")),
     ("window_order.js", include_str!("js/window_order.js")),
+    ("native_final_sweep.js", include_str!("js/native_final_sweep.js")),
 ];
 
 fn main() {

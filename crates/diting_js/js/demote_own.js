@@ -52,13 +52,18 @@
         if ('value' in d && typeof d.value !== 'function') {
           const slotObj = __diting_liftSlot(obj);
           slotObj[name] = d.value;
+          const mark = globalThis.__diting_markNative;
+          const gFn = ({ ['get ' + name]() { return __diting_liftSlot(this)[name]; } })['get ' + name];
+          if (mark) mark(gFn);
           const acc = {
-            get() { return __diting_liftSlot(this)[name]; },
+            get: gFn,
             enumerable: true, configurable: true,
           };
           const roList = RO[cn];
           if (!(roList === null || (roList !== undefined && roList.indexOf(name) >= 0))) {
-            acc.set = function (v) { __diting_liftSlot(this)[name] = v; };
+            const sFn = ({ ['set ' + name](v) { __diting_liftSlot(this)[name] = v; } })['set ' + name];
+            if (mark) mark(sFn);
+            acc.set = sFn;
           }
           def(P, name, acc);
         } else {

@@ -7395,9 +7395,19 @@ function wrap(name, make) {
 for (const k of ['complete', 'naturalWidth', 'naturalHeight']) {
   wrap(k, (d) => ({ get: function () { const q = state.get(this); return q ? q[k] : d.get.call(this); } }));
 }
+const _brokenDim = (el, k) =>
+  !el.hasAttribute(k) && el.isConnected && !!el.getAttribute('src') && !el.complete && el.naturalWidth === 0;
 for (const [k, f, nat] of [['width', 'w', 'naturalWidth'], ['height', 'h', 'naturalHeight']]) {
   wrap(k, (d) => ({
-    get: function () { const q = state.get(this); return q ? (q[f] !== null ? q[f] : (this[nat] || 0)) : d.get.call(this); },
+    get: function () {
+      const q = state.get(this);
+      if (q) return q[f] !== null ? q[f] : (this[nat] || (_brokenDim(this, k) ? 16 : 0));
+      if (!this.hasAttribute(k)) {
+        if (this[nat] > 0) return this[nat];
+        if (_brokenDim(this, k)) return 16;
+      }
+      return d.get.call(this);
+    },
     set: function (v) { const q = state.get(this); if (q) q[f] = v >>> 0; else d.set.call(this, v); },
   }));
 }
