@@ -165,12 +165,7 @@ impl SessionActor {
                             .and_then(|u| u.host_str().map(str::to_string))
                     })
                     .unwrap_or_default();
-                let resolved_path = path.or_else(|| {
-                    url.as_deref()
-                        .and_then(|u| Url::parse(u).ok())
-                        .map(|u| u.path().to_string())
-                        .filter(|p| !p.is_empty())
-                });
+                let resolved_path = path.filter(|p| !p.is_empty());
                 jar.delete_cookies_filtered(&name, &resolved_domain, resolved_path.as_deref());
                 Ok(json!({}))
             }

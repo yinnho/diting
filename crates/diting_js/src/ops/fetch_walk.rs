@@ -46,6 +46,8 @@ pub(crate) struct FetchNetworkEvent {
     pub(crate) redirects: Vec<diting_net::RedirectHop>,
     /// Request dispatch time, unix seconds (#229).
     pub(crate) started: f64,
+    /// Request body text (if non-empty) for `Network.getRequestPostData`.
+    pub(crate) post_data: Option<String>,
 }
 
 /// A walk failure to replay into the network-event log. `url` is the
@@ -373,6 +375,11 @@ pub(crate) async fn fetch_url_walk(
     let referrer_init = deps.referrer_init.clone();
     let custom_headers = std::mem::take(&mut deps.custom_headers);
     let body_bytes = std::mem::take(&mut deps.body_bytes);
+    let initial_post_data = if body_bytes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&body_bytes).into_owned())
+    };
     let credentials = deps.credentials;
     let cookie_jar = deps.cookie_jar.clone();
     let in_flight = deps.in_flight.clone();
@@ -1194,6 +1201,7 @@ pub(crate) async fn fetch_url_walk(
         final_url: current_url.clone(),
         redirects: redirect_hops.clone(),
         started: deps.started_unix,
+        post_data: initial_post_data,
     };
 
     if let Some(cbs) = callbacks.as_ref() {

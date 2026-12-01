@@ -139,9 +139,13 @@ pub enum PageOp {
         run_immediately: bool,
     },
     /// `Page.removeScriptToEvaluateOnNewDocument`.
-    RemoveInitScript { identifier: String },
+    RemoveInitScript {
+        identifier: String,
+    },
     /// `Network.setBlockedURLs`: the whole list replaces the old one.
-    BlockedUrls { urls: Vec<String> },
+    BlockedUrls {
+        urls: Vec<String>,
+    },
     /// `Network.setExtraHTTPHeaders`: the whole set replaces the old one.
     ExtraHeaders {
         headers: std::collections::HashMap<String, String>,
@@ -161,11 +165,21 @@ pub enum PageOp {
         tx: Option<tokio::sync::mpsc::UnboundedSender<diting::diting_js::ops::DialogPause>>,
     },
     /// Scope `localStorage` to a CDP BrowserContext partition.
-    StoragePartition { partition: Option<String> },
+    StoragePartition {
+        partition: Option<String>,
+    },
     /// `Network.setCacheDisabled`: bypass the in-memory HTTP GET cache.
-    CacheDisabled { disabled: bool },
+    CacheDisabled {
+        disabled: bool,
+    },
     /// `Security.setIgnoreCertificateErrors`: toggle TLS certificate verification.
-    IgnoreCertErrors { ignore: bool },
+    IgnoreCertErrors {
+        ignore: bool,
+    },
+    Offline {
+        offline: bool,
+    },
+    ResetNavigationHistory,
 }
 
 /// CDP `Network.*` / `Storage.*` cookie operations executed against the
@@ -230,6 +244,9 @@ pub struct CallOnRequest {
     pub receiver: Option<HandleParts>,
     pub arg_ids: Vec<Option<HandleParts>>,
 }
+
+/// `(status, headers, body)` returned by `Network.loadNetworkResource`.
+pub type LoadedNetworkResource = (u16, std::collections::HashMap<String, String>, Vec<u8>);
 
 pub enum SessionCommand {
     Navigate {
@@ -550,6 +567,16 @@ pub enum SessionCommand {
         reply: oneshot::Sender<
             Result<Option<diting::diting_browser::page::StoredResponseBody>, String>,
         >,
+    },
+    /// Request body (POST/PUT/PATCH) kept for `Network.getRequestPostData`.
+    RequestPostData {
+        request_id: String,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
+    },
+    /// Fetch a URL through the page's HTTP client for `Network.loadNetworkResource`.
+    LoadNetworkResource {
+        url: String,
+        reply: oneshot::Sender<Result<LoadedNetworkResource, String>>,
     },
     /// Push this session's page events to `sink` from now on, whether or
     /// not a command is in flight. The subscription ends when the

@@ -37,10 +37,12 @@ mod dialog;
 mod dom;
 mod download;
 pub(crate) mod emulation;
+mod emulation_extra;
 mod envelope;
 mod extras;
 mod fetch;
 mod frames;
+mod inspector_extra;
 mod network_events;
 mod objects;
 mod page_side;
@@ -103,6 +105,8 @@ struct Hub {
     /// CDP session id → session. Ids are minted here and mean nothing on
     /// another socket.
     sessions: HashMap<String, SessionSlot>,
+    /// Permission overrides set via `Browser.grantPermissions` / `Browser.setPermission`.
+    permissions: HashMap<String, String>,
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -157,6 +161,9 @@ struct PageSlot {
     compiled_scripts: HashMap<String, String>,
     object_groups: HashMap<String, Vec<String>>,
     dom_front_pushed: bool,
+    io_streams: fetch::StreamMap,
+    ignore_input_events: bool,
+    intercept_file_chooser: bool,
 }
 
 struct World {
@@ -832,7 +839,11 @@ async fn page_method(
         "Page.navigateToHistoryEntry" => {
             target::navigate_to_entry(hub.clone(), id, session, params).await
         }
-        "Page.reload" => target::reload(hub.clone(), id, session, params).await,
+        "Page.reload" => {
+            let mut out = target::reload(hub.clone(), id, session, params).await?;
+            inspector_extra::emit_quirks_audit_if_needed(&hub, session, &mut out).await;
+            Ok(out)
+        }
         "Page.close" => target::close_page(hub.clone(), id, session).await,
         "Page.captureScreenshot" => capture_screenshot(hub, id, session, params).await,
         "Page.enable"
@@ -840,8 +851,12 @@ async fn page_method(
         | "Page.setLifecycleEventsEnabled"
         | "Log.enable"
         | "Log.disable"
-        | "Audits.enable"
         | "Audits.disable" => target::page_switch(hub.clone(), id, session, method, params).await,
+        "Audits.enable" => {
+            let mut out = target::page_switch(hub.clone(), id, session, method, params).await?;
+            inspector_extra::emit_quirks_audit_if_needed(&hub, session, &mut out).await;
+            Ok(out)
+        }
         "Page.createIsolatedWorld" => target::create_world(hub.clone(), id, session, params).await,
         "Runtime.enable" => target::runtime_enable(hub.clone(), id, session).await,
         "Runtime.disable" => target::runtime_disable(hub.clone(), id, session).await,
@@ -853,6 +868,13 @@ async fn page_method(
         "Page.setBypassCSP" => {
             standing_switch(params, "enabled", true, method, CSP)?;
             Ok(ack(id, session))
+        }
+        "Security.enable" | "Security.disable" => Ok(ack(id, session)),
+        m if emulation_extra::is_handled(m) => {
+            emulation_extra::handle_page(hub, id, session, m, params).await
+        }
+        m if inspector_extra::is_handled(m) => {
+            inspector_extra::handle_page(hub, id, session, m, params).await
         }
         "Security.setIgnoreCertificateErrors" => {
             let engine = {
@@ -882,11 +904,19 @@ async fn page_method(
             let body = network_events::response_body(hub, session, params).await?;
             Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
+        "Network.getRequestPostData" => {
+            let body = network_events::request_post_data(hub, session, params).await?;
+            Ok(Out::from_frames(vec![ok(id, on, body)]))
+        }
+        "Network.loadNetworkResource" => {
+            let body = network_events::load_network_resource(hub, session, params).await?;
+            Ok(Out::from_frames(vec![ok(id, on, body)]))
+        }
         "Network.disable" => {
             set_network(&hub, session, false).await;
             Ok(ack(id, session))
         }
-        "Network.setCacheDisabled" => {
+        "Network.setCacheDisabled" | "Network.emulateNetworkConditions" => {
             let engine = {
                 let hub = hub.lock().await;
                 page_of(&hub, session)?.engine_session.clone()
@@ -1130,6 +1160,7 @@ async fn forward(
                     .push(oid.to_string());
             }
         }
+        emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         return Ok(value);
     }
     // `Runtime.callFunctionOn` is an IR command too — same shape as
@@ -1195,6 +1226,7 @@ async fn forward(
                     .push(oid.to_string());
             }
         }
+        emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         return Ok(value);
     }
     // `Runtime.releaseObject` — the last Runtime-domain command on the
@@ -1225,6 +1257,7 @@ async fn forward(
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
+        emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         return Ok(value);
     }
     // The three `Input.*` commands — params become a script here, the
@@ -1237,6 +1270,7 @@ async fn forward(
                 let mut hub = hub.lock().await;
                 side_frames(&mut hub, local, session, &side, out);
             }
+            emulation_extra::drain_file_chooser_events(&hub, session, out).await;
             return Ok(value);
         }
         return Ok(json!({}));

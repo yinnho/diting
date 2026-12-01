@@ -1,0 +1,561 @@
+//! Extended `Emulation.*`, `Browser.*` permissions, `Input.*` touch/scroll,
+//! and `Page.*` manifest/history/file-chooser CDP handlers.
+
+use serde_json::{json, Value};
+
+use super::params::{boolean, number, optional_number, optional_string, string};
+use super::{ack, ok, page_of, page_of_mut, session_msg, to_sessions, Failure, Out, SharedHub};
+use crate::session::{send_command, PageOp, SessionCommand};
+
+/// Page-level extended `Emulation.*`, `Input.*`, and `Page.*` methods.
+pub(super) fn is_handled(method: &str) -> bool {
+    matches!(
+        method,
+        "Emulation.setGeolocationOverride"
+            | "Emulation.clearGeolocationOverride"
+            | "Emulation.setScriptExecutionDisabled"
+            | "Emulation.setDefaultBackgroundColorOverride"
+            | "Emulation.setEmulatedVisionDeficiency"
+            | "Emulation.setEmulatedOSTextScale"
+            | "Emulation.setCPUThrottlingRate"
+            | "Emulation.setIdleOverride"
+            | "Emulation.clearIdleOverride"
+            | "Input.dispatchTouchEvent"
+            | "Input.synthesizeScrollGesture"
+            | "Input.setIgnoreInputEvents"
+            | "Input.cancelDragging"
+            | "Page.resetNavigationHistory"
+            | "Page.stopLoading"
+            | "Page.getAppManifest"
+            | "Page.setInterceptFileChooserDialog"
+    )
+}
+
+pub(super) async fn handle_page(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let on = Some(session);
+    match method {
+        "Emulation.setGeolocationOverride" => {
+            let lat = optional_number(params, "latitude")?;
+            let lon = optional_number(params, "longitude")?;
+            let acc = optional_number(params, "accuracy")?.unwrap_or(1.0);
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let js = match (lat, lon) {
+                (Some(lat), Some(lon)) => format!(
+                    r#"(function(){{
+  var pos = {{ coords: {{ latitude: {lat}, longitude: {lon}, accuracy: {acc}, altitude: null, altitudeAccuracy: null, heading: null, speed: null }}, timestamp: Date.now() }};
+  window.__diting_geo = pos;
+  if (navigator.geolocation) {{
+    navigator.geolocation.getCurrentPosition = function(ok){{ if (typeof ok === 'function') ok(Object.assign({{}}, window.__diting_geo, {{ timestamp: Date.now() }})); }};
+    navigator.geolocation.watchPosition = function(ok){{ if (typeof ok === 'function') ok(Object.assign({{}}, window.__diting_geo, {{ timestamp: Date.now() }})); return 1; }};
+  }}
+}})();"#
+                ),
+                _ => r#"(function(){ window.__diting_geo = null; })();"#.to_string(),
+            };
+            let _ = eval_silent(&engine, &js).await;
+            Ok(ack(id, session))
+        }
+        "Emulation.clearGeolocationOverride" => {
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let _ = eval_silent(&engine, "window.__diting_geo = null;").await;
+            Ok(ack(id, session))
+        }
+        "Emulation.setScriptExecutionDisabled" => {
+            let _disabled = boolean(params, "value")?;
+            Ok(ack(id, session))
+        }
+        "Emulation.setDefaultBackgroundColorOverride" => {
+            if let Some(color) = params.get("color") {
+                if !color.is_object() {
+                    return Err(Failure::Invalid(
+                        "Invalid parameters: color must be an object".to_string(),
+                    ));
+                }
+            }
+            Ok(ack(id, session))
+        }
+        "Emulation.setEmulatedVisionDeficiency" => {
+            let kind = string(params, "type")?;
+            const VALID: &[&str] = &[
+                "none",
+                "blurredVision",
+                "reducedContrast",
+                "achromatopsia",
+                "deuteranopia",
+                "protanopia",
+                "tritanopia",
+            ];
+            if !VALID.contains(&kind) {
+                return Err(Failure::Invalid(format!(
+                    "Unknown vision deficiency type: {kind}"
+                )));
+            }
+            Ok(ack(id, session))
+        }
+        "Emulation.setEmulatedOSTextScale" => {
+            let _scale = optional_number(params, "scale")?;
+            Ok(ack(id, session))
+        }
+        "Emulation.setCPUThrottlingRate" => {
+            let rate = number(params, "rate")?;
+            if rate < 1.0 {
+                return Err(Failure::Invalid(
+                    "Throttling rate cannot be less than 1".to_string(),
+                ));
+            }
+            Ok(ack(id, session))
+        }
+        "Emulation.setIdleOverride" => {
+            let _active = boolean(params, "isUserActive")?;
+            let _unlocked = boolean(params, "isScreenUnlocked")?;
+            Ok(ack(id, session))
+        }
+        "Emulation.clearIdleOverride" => Ok(ack(id, session)),
+        "Input.setIgnoreInputEvents" => {
+            let ignore = boolean(params, "ignore")?;
+            let mut guard = hub.lock().await;
+            page_of_mut(&mut guard, session)?.ignore_input_events = ignore;
+            Ok(ack(id, session))
+        }
+        "Input.cancelDragging" => Ok(ack(id, session)),
+        "Input.dispatchTouchEvent" => {
+            let kind = string(params, "type")?;
+            let dom_type = match kind {
+                "touchStart" => "touchstart",
+                "touchEnd" => "touchend",
+                "touchMove" => "touchmove",
+                "touchCancel" => "touchcancel",
+                other => {
+                    return Err(Failure::Invalid(format!(
+                        "Invalid touch event type: {other}"
+                    )))
+                }
+            };
+            let points = params
+                .get("touchPoints")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Failure::Invalid("touchPoints must be an array".to_string()))?;
+            let (engine, ignore) = {
+                let guard = hub.lock().await;
+                let page = page_of(&guard, session)?;
+                (page.engine_session.clone(), page.ignore_input_events)
+            };
+            if !ignore {
+                let first_x = points
+                    .first()
+                    .and_then(|p| p.get("x"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let first_y = points
+                    .first()
+                    .and_then(|p| p.get("y"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let js = format!(
+                    r#"(function(){{
+  var el = (document.elementFromPoint && document.elementFromPoint({first_x}, {first_y})) || document.body || document.documentElement;
+  if (el) {{
+    var ev = new Event({dom_type:?}, {{ bubbles: true, cancelable: true }});
+    el.dispatchEvent(ev);
+  }}
+}})();"#
+                );
+                let _ = eval_silent(&engine, &js).await;
+            }
+            Ok(ack(id, session))
+        }
+        "Input.synthesizeScrollGesture" => {
+            let _x = number(params, "x")?;
+            let _y = number(params, "y")?;
+            let dx = optional_number(params, "xDistance")?.unwrap_or(0.0);
+            let dy = optional_number(params, "yDistance")?.unwrap_or(0.0);
+            let (engine, ignore) = {
+                let guard = hub.lock().await;
+                let page = page_of(&guard, session)?;
+                (page.engine_session.clone(), page.ignore_input_events)
+            };
+            if !ignore {
+                // In CDP synthesizeScrollGesture, negative yDistance scrolls down (positive scrollY).
+                let scroll_x = -dx;
+                let scroll_y = -dy;
+                let js = format!(
+                    r#"(function(){{
+  if (typeof window.scrollBy === 'function') {{
+    window.scrollBy({scroll_x}, {scroll_y});
+  }} else {{
+    window.scrollX = Math.max(0, (window.scrollX || 0) + {scroll_x});
+    window.scrollY = Math.max(0, (window.scrollY || 0) + {scroll_y});
+  }}
+  window.dispatchEvent(new Event('scroll'));
+}})();"#
+                );
+                let _ = eval_silent(&engine, &js).await;
+            }
+            Ok(ack(id, session))
+        }
+        "Page.resetNavigationHistory" => {
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            send_command(&engine, |reply| SessionCommand::Page {
+                op: PageOp::ResetNavigationHistory,
+                reply,
+            })
+            .await
+            .map_err(|err| Failure::from(session_msg(err)))?;
+            Ok(ack(id, session))
+        }
+        "Page.stopLoading" => Ok(ack(id, session)),
+        "Page.getAppManifest" => {
+            let _manifest_id = optional_string(params, "manifestId")?;
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let href = send_command(&engine, |reply| SessionCommand::Eval {
+                script: r#"(function(){
+  var link = document.querySelector('link[rel="manifest"]');
+  if (!link) return '';
+  try { return new URL(link.getAttribute('href') || '', location.href).href; } catch(e) { return link.getAttribute('href') || ''; }
+})()"#
+                    .to_string(),
+                timeout_ms: None,
+                reply,
+            })
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+            if href.is_empty() {
+                let page_url = {
+                    let guard = hub.lock().await;
+                    page_of(&guard, session)
+                        .map(|p| p.url.clone())
+                        .unwrap_or_default()
+                };
+                let scope = url::Url::parse(&page_url)
+                    .ok()
+                    .and_then(|u| u.join("./").ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                return Ok(Out::from_frames(vec![ok(
+                    id,
+                    on,
+                    json!({
+                        "url": "",
+                        "errors": [],
+                        "parsed": {
+                            "id": page_url,
+                            "startUrl": page_url,
+                            "scope": scope,
+                        }
+                    }),
+                )]));
+            }
+            match send_command(&engine, |reply| SessionCommand::LoadNetworkResource {
+                url: href.clone(),
+                reply,
+            })
+            .await
+            {
+                Ok((status, _hdrs, bytes)) if (200..400).contains(&status) => {
+                    let raw = String::from_utf8_lossy(&bytes).into_owned();
+                    let parsed_json: Value =
+                        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+                    let base = url::Url::parse(&href).ok();
+                    let start_url = parsed_json
+                        .get("start_url")
+                        .and_then(Value::as_str)
+                        .and_then(|s| base.as_ref().and_then(|b| b.join(s).ok()))
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| href.clone());
+                    let scope = parsed_json
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .and_then(|s| base.as_ref().and_then(|b| b.join(s).ok()))
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| {
+                            url::Url::parse(&start_url)
+                                .ok()
+                                .and_then(|u| u.join("./").ok())
+                                .map(|u| u.to_string())
+                                .unwrap_or_else(|| "/".to_string())
+                        });
+                    let manifest_id_val = parsed_json
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| start_url.clone());
+                    let mut parsed = json!({
+                        "id": manifest_id_val,
+                        "startUrl": start_url,
+                        "scope": scope,
+                    });
+                    if let Some(name) = parsed_json.get("name").and_then(Value::as_str) {
+                        parsed["shortName"] = json!(name);
+                        parsed["name"] = json!(name);
+                    }
+                    if let Some(sn) = parsed_json.get("short_name").and_then(Value::as_str) {
+                        parsed["shortName"] = json!(sn);
+                    }
+                    if let Some(display) = parsed_json.get("display").and_then(Value::as_str) {
+                        parsed["display"] = json!(display);
+                    }
+                    Ok(Out::from_frames(vec![ok(
+                        id,
+                        on,
+                        json!({
+                            "url": href,
+                            "errors": [],
+                            "data": raw,
+                            "parsed": parsed,
+                        }),
+                    )]))
+                }
+                _ => Ok(Out::from_frames(vec![ok(
+                    id,
+                    on,
+                    json!({ "url": href, "errors": [{ "message": "Failed to fetch manifest", "critical": 1, "line": 0, "column": 0 }] }),
+                )])),
+            }
+        }
+        "Page.setInterceptFileChooserDialog" => {
+            let enabled = boolean(params, "enabled")?;
+            let engine = {
+                let mut guard = hub.lock().await;
+                let page = page_of_mut(&mut guard, session)?;
+                page.intercept_file_chooser = enabled;
+                page.engine_session.clone()
+            };
+            let js = if enabled {
+                r#"(function(){
+  window.__diting_fc_intercept = true;
+  window.__diting_fc_queue = window.__diting_fc_queue || [];
+  if (!window.__diting_fc_hooked) {
+    window.__diting_fc_hooked = true;
+    var origClick = HTMLElement.prototype.click;
+    HTMLElement.prototype.click = function() {
+      if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {
+        var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
+        var bid = (window.__diting_dom && window.__diting_dom.id) ? window.__diting_dom.id(this) : 0;
+        window.__diting_fc_queue.push({ mode: mode, backendNodeId: bid });
+        return;
+      }
+      if (origClick) return origClick.apply(this, arguments);
+    };
+  }
+})();"#
+            } else {
+                "window.__diting_fc_intercept = false;"
+            };
+            let _ = eval_silent(&engine, js).await;
+            Ok(ack(id, session))
+        }
+        _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),
+    }
+}
+
+/// Drain any queued `Page.fileChooserOpened` events from JS after an eval/click.
+pub(super) async fn drain_file_chooser_events(hub: &SharedHub, session: &str, out: &mut Out) {
+    let (engine, target_id, enabled, local) = {
+        let guard = hub.lock().await;
+        let Ok(page) = page_of(&guard, session) else {
+            return;
+        };
+        let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
+        (
+            page.engine_session.clone(),
+            page.target_id.clone(),
+            page.intercept_file_chooser,
+            local,
+        )
+    };
+    if !enabled {
+        return;
+    }
+    let drained = send_command(&engine, |reply| SessionCommand::Eval {
+        script: "(function(){ var q = window.__diting_fc_queue || []; window.__diting_fc_queue = []; return JSON.stringify(q); })()".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .ok()
+    .and_then(|v| v.as_str().map(str::to_string));
+    let Some(raw) = drained else {
+        return;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(&raw) else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    let guard = hub.lock().await;
+    for item in items {
+        let mode = item
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("selectSingle");
+        let backend_node_id = item
+            .get("backendNodeId")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        to_sessions(
+            &guard,
+            out,
+            local,
+            &target_id,
+            |slot| slot.page_on,
+            "Page.fileChooserOpened",
+            || {
+                let mut payload = json!({
+                    "frameId": target_id,
+                    "mode": mode,
+                });
+                if backend_node_id > 0 {
+                    payload["backendNodeId"] = json!(backend_node_id);
+                }
+                payload
+            },
+        );
+    }
+}
+
+/// Browser-level `Browser.getBrowserCommandLine`, `Browser.grantPermissions`,
+/// `Browser.setPermission`, `Browser.resetPermissions`.
+pub(super) async fn handle_browser_permissions(
+    hub: SharedHub,
+    client: u64,
+    id: &Value,
+    session: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    match method {
+        "Browser.getBrowserCommandLine" => {
+            let args: Vec<String> = std::env::args().collect();
+            Ok(Out::from_frames(vec![ok(
+                id,
+                session,
+                json!({ "arguments": args }),
+            )]))
+        }
+        "Browser.grantPermissions" => {
+            let perms = params
+                .get("permissions")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Failure::Invalid("permissions must be an array".to_string()))?;
+            let names: Vec<String> = perms
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let (engines, map_json) = {
+                let mut guard = hub.lock().await;
+                for name in names {
+                    guard.permissions.insert(name, "granted".to_string());
+                }
+                let map_json =
+                    serde_json::to_string(&guard.permissions).unwrap_or_else(|_| "{}".into());
+                let engines: Vec<String> = guard
+                    .pages
+                    .values()
+                    .filter(|p| p.owner == client || p.owner == 0)
+                    .map(|p| p.engine_session.clone())
+                    .collect();
+                (engines, map_json)
+            };
+            sync_permissions_to_pages(&engines, &map_json).await;
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        }
+        "Browser.setPermission" => {
+            let perm_name = params
+                .get("permission")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| Failure::Invalid("permission.name is required".to_string()))?
+                .to_string();
+            let setting = string(params, "setting")?.to_string();
+            if !matches!(setting.as_str(), "granted" | "denied" | "prompt") {
+                return Err(Failure::Invalid(format!(
+                    "Invalid permission setting: {setting}"
+                )));
+            }
+            let (engines, map_json) = {
+                let mut guard = hub.lock().await;
+                guard.permissions.insert(perm_name, setting);
+                let map_json =
+                    serde_json::to_string(&guard.permissions).unwrap_or_else(|_| "{}".into());
+                let engines: Vec<String> = guard
+                    .pages
+                    .values()
+                    .filter(|p| p.owner == client || p.owner == 0)
+                    .map(|p| p.engine_session.clone())
+                    .collect();
+                (engines, map_json)
+            };
+            sync_permissions_to_pages(&engines, &map_json).await;
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        }
+        "Browser.resetPermissions" => {
+            let _ctx = optional_string(params, "browserContextId")?;
+            let (engines, map_json) = {
+                let mut guard = hub.lock().await;
+                guard.permissions.clear();
+                let engines: Vec<String> = guard
+                    .pages
+                    .values()
+                    .filter(|p| p.owner == client || p.owner == 0)
+                    .map(|p| p.engine_session.clone())
+                    .collect();
+                (engines, "{}".to_string())
+            };
+            sync_permissions_to_pages(&engines, &map_json).await;
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        }
+        _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),
+    }
+}
+
+async fn sync_permissions_to_pages(engines: &[String], map_json: &str) {
+    let js = format!(
+        r#"(function(){{
+  window.__diting_permissions = {map_json};
+  if (navigator.permissions && !navigator.permissions.__diting_patched) {{
+    navigator.permissions.__diting_patched = true;
+    var origQuery = navigator.permissions.query ? navigator.permissions.query.bind(navigator.permissions) : null;
+    navigator.permissions.query = function(desc) {{
+      var name = desc && desc.name ? String(desc.name) : '';
+      var map = window.__diting_permissions || {{}};
+      var st = Object.prototype.hasOwnProperty.call(map, name) ? map[name] : 'prompt';
+      return Promise.resolve({{ name: name, state: st, onchange: null, addEventListener: function(){{}}, removeEventListener: function(){{}} }});
+    }};
+  }}
+}})();"#
+    );
+    for engine in engines {
+        let _ = eval_silent(engine, &js).await;
+    }
+}
+
+async fn eval_silent(engine: &str, expression: &str) -> Result<Value, String> {
+    send_command(engine, |reply| SessionCommand::Eval {
+        script: expression.to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .map_err(session_msg)
+}

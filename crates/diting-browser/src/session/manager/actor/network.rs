@@ -112,6 +112,22 @@ impl SessionActor {
         let _ = reply.send(Ok(self.page.inner.get_response_body(&request_id)));
     }
 
+    pub(super) fn on_request_post_data(
+        &mut self,
+        request_id: String,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
+    ) {
+        let _ = reply.send(Ok(self.page.inner.get_request_post_data(&request_id)));
+    }
+
+    pub(super) async fn on_load_network_resource(
+        &mut self,
+        url: String,
+        reply: oneshot::Sender<Result<crate::session::commands::LoadedNetworkResource, String>>,
+    ) {
+        let _ = reply.send(self.page.inner.load_network_resource(&url).await);
+    }
+
     /// Follow a navigation the page queued for itself — a link clicked, a
     /// `location` assigned by a script — and tell the subscribers how it
     /// went, with the request rows it filed. A command's own handler

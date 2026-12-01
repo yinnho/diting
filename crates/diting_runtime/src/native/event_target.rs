@@ -57,6 +57,7 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
         when_exec as Cb,
         hooks_set as Cb,
         abort_remove as Cb,
+        get_listeners as Cb,
     ]
     .into_iter()
     .map(|f| v8::ExternalReference { function: f })
@@ -1084,6 +1085,85 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let hs = v8::Function::new_raw(scope, hooks_set as Cb).unwrap();
     let hk = s(scope, "__diting_event_hooks_set");
     global.set(scope, hk.into(), hs.into());
+    // internal CDP DOMDebugger.getEventListeners introspection helper
+    let gl = v8::Function::new_raw(scope, get_listeners as Cb).unwrap();
+    let gk = s(scope, "__diting_getEventListeners");
+    global.define_own_property(scope, gk.into(), gl.into(), PropertyAttribute::DONT_ENUM);
+}
+
+unsafe extern "C" fn get_listeners(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let out = v8::Array::new(scope, 0);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set(out.into());
+        return;
+    };
+    let Some(st) = store(scope, target, false) else {
+        rv.set(out.into());
+        return;
+    };
+    let Some(names) = st.get_own_property_names(scope, Default::default()) else {
+        rv.set(out.into());
+        return;
+    };
+    let mut idx = 0u32;
+    let k_type = s(scope, "type");
+    let k_cap = s(scope, "useCapture");
+    let k_pas = s(scope, "passive");
+    let k_once = s(scope, "once");
+    for i in 0..names.length() {
+        let Some(ty_val) = names.get_index(scope, i) else {
+            continue;
+        };
+        let Some(arr_val) = st.get(scope, ty_val) else {
+            continue;
+        };
+        let Ok(arr) = Local::<v8::Array>::try_from(arr_val) else {
+            continue;
+        };
+        for j in 0..arr.length() {
+            let Some(ent_val) = arr.get_index(scope, j) else {
+                continue;
+            };
+            let Ok(ent) = Local::<v8::Array>::try_from(ent_val) else {
+                continue;
+            };
+            let removed = ent
+                .get_index(scope, E_REMOVED)
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            if removed {
+                continue;
+            }
+            let obj = v8::Object::new(scope);
+            obj.set(scope, k_type.into(), ty_val);
+            let cap = ent
+                .get_index(scope, E_CAPTURE)
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            let pas = ent
+                .get_index(scope, E_PASSIVE)
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            let once = ent
+                .get_index(scope, E_ONCE)
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            let v_cap = v8::Boolean::new(scope, cap);
+            let v_pas = v8::Boolean::new(scope, pas);
+            let v_once = v8::Boolean::new(scope, once);
+            obj.set(scope, k_cap.into(), v_cap.into());
+            obj.set(scope, k_pas.into(), v_pas.into());
+            obj.set(scope, k_once.into(), v_once.into());
+            out.set_index(scope, idx, obj.into());
+            idx += 1;
+        }
+    }
+    rv.set(out.into());
 }
 
 /// Called by `install` after the other interfaces exist: remember the native

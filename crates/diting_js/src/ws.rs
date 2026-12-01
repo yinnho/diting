@@ -810,6 +810,7 @@ fn finish_event(gs: &mut super::ops::JsState, id: u32, ev: WsInbound) -> String 
                 // the open fails.
                 final_url: sock.url.clone(),
                 redirects: Vec::new(),
+                post_data: None,
             });
         }
     }

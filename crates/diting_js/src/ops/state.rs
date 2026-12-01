@@ -477,6 +477,8 @@ pub struct JsNetworkEvent {
     /// completion (walk return), so the pair reconstructs which request
     /// left first — completion order alone cannot.
     pub started: f64,
+    /// Request body text (if non-empty) for `Network.getRequestPostData`.
+    pub post_data: Option<String>,
 }
 
 /// A response body retained for `Network.getResponseBody`. Bodies are

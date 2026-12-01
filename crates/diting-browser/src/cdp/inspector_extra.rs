@@ -1,0 +1,372 @@
+//! Extended `DOM.*`, `Overlay.*`, `Runtime.awaitPromise` / `queryObjects`,
+//! `IO.resolveBlob`, `Log.*`, `DOMDebugger.getEventListeners`, `Autofill.trigger`,
+//! and `Audits.issueAdded` (QuirksMode / CSP) handlers.
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use super::params::{integer, optional_boolean, optional_integer, optional_string, string};
+use super::{
+    ack, loader_of, new_id, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
+};
+use crate::session::{send_command, SessionCommand};
+
+pub(super) fn is_handled(method: &str) -> bool {
+    matches!(
+        method,
+        "DOM.moveTo"
+            | "DOM.highlightNode"
+            | "DOM.highlightRect"
+            | "DOM.hideHighlight"
+            | "Overlay.enable"
+            | "Overlay.disable"
+            | "Runtime.awaitPromise"
+            | "Runtime.queryObjects"
+            | "IO.resolveBlob"
+            | "Log.clear"
+            | "Log.startViolationsReport"
+            | "Log.stopViolationsReport"
+            | "DOMDebugger.getEventListeners"
+            | "Autofill.trigger"
+    )
+}
+
+pub(super) async fn handle_page(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let on = Some(session);
+    match method {
+        "Overlay.enable"
+        | "Overlay.disable"
+        | "DOM.highlightNode"
+        | "DOM.highlightRect"
+        | "DOM.hideHighlight"
+        | "Log.clear"
+        | "Log.stopViolationsReport" => Ok(ack(id, session)),
+        "Log.startViolationsReport" => {
+            if params.get("config").and_then(Value::as_array).is_none() {
+                return Err(Failure::Invalid("config must be an array".to_string()));
+            }
+            Ok(ack(id, session))
+        }
+        "DOM.moveTo" => {
+            let node_id = integer(params, "nodeId")?;
+            let target_id = integer(params, "targetNodeId")?;
+            let before_id = optional_integer(params, "insertBeforeNodeId")?.unwrap_or(0);
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let script = format!(
+                r#"(function(){{
+  var dom = globalThis.__diting_cdp_dom;
+  if (!dom || !dom.byFrontId) throw new Error('DOM not initialized');
+  var src = dom.byFrontId({node_id});
+  var dst = dom.byFrontId({target_id});
+  if (!src || !dst) throw new Error('Could not find node with given id');
+  var before = {before_id} > 0 ? dom.byFrontId({before_id}) : null;
+  if (before && before.parentNode === dst) {{
+    dst.insertBefore(src, before);
+  }} else {{
+    dst.appendChild(src);
+  }}
+  return dom.frontId(src);
+}})()"#
+            );
+            let moved = send_command(&engine, |reply| SessionCommand::Eval {
+                script,
+                timeout_ms: None,
+                reply,
+            })
+            .await
+            .map_err(|err| Failure::from(session_msg(err)))?;
+            let out_id = moved.as_i64().unwrap_or(node_id);
+            Ok(Out::from_frames(vec![ok(
+                id,
+                on,
+                json!({ "nodeId": out_id }),
+            )]))
+        }
+        "Runtime.awaitPromise" => {
+            let promise_id = string(params, "promiseObjectId")?.to_string();
+            let return_by_value = optional_boolean(params, "returnByValue")?.unwrap_or(false);
+            let call_params = json!({
+                "objectId": promise_id,
+                "functionDeclaration": "function() { return this; }",
+                "awaitPromise": true,
+                "returnByValue": return_by_value,
+            });
+            let mut out = Out::default();
+            let value = super::forward(
+                hub,
+                session,
+                "Runtime.callFunctionOn",
+                &call_params,
+                &mut out,
+            )
+            .await?;
+            out.frames.push(ok(id, on, value));
+            Ok(out)
+        }
+        "Runtime.queryObjects" => {
+            let proto_id = string(params, "prototypeObjectId")?.to_string();
+            let object_group = optional_string(params, "objectGroup")?.map(str::to_string);
+            let fn_decl = r#"function() {
+  var proto = this;
+  var found = [];
+  var seen = new WeakSet();
+  var queue = [window];
+  var visited = 0;
+  while (queue.length > 0 && visited < 4000) {
+    var cur = queue.shift();
+    if (!cur || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
+    try { if (seen.has(cur)) continue; seen.add(cur); } catch(e) { continue; }
+    visited++;
+    try {
+      if (cur !== proto && Object.getPrototypeOf(cur) === proto) {
+        found.push(cur);
+      }
+    } catch(e) {}
+    try {
+      var keys = Object.keys(cur);
+      for (var i = 0; i < keys.length && i < 200; i++) {
+        try {
+          var v = cur[keys[i]];
+          if (v && (typeof v === 'object' || typeof v === 'function') && !seen.has(v)) {
+            queue.push(v);
+          }
+        } catch(e) {}
+      }
+    } catch(e) {}
+  }
+  return found;
+}"#;
+            let mut call_params = json!({
+                "objectId": proto_id,
+                "functionDeclaration": fn_decl,
+                "returnByValue": false,
+            });
+            if let Some(g) = object_group {
+                call_params["objectGroup"] = json!(g);
+            }
+            let mut out = Out::default();
+            let value = super::forward(
+                hub,
+                session,
+                "Runtime.callFunctionOn",
+                &call_params,
+                &mut out,
+            )
+            .await?;
+            let objects = value.get("result").cloned().unwrap_or_else(|| json!({}));
+            out.frames.push(ok(id, on, json!({ "objects": objects })));
+            Ok(out)
+        }
+        "IO.resolveBlob" => {
+            let object_id = string(params, "objectId")?.to_string();
+            let fn_decl = r#"async function() {
+  if (!this || typeof this.arrayBuffer !== 'function') {
+    throw new Error('Object is not a Blob');
+  }
+  var buf = await this.arrayBuffer();
+  var u8 = new Uint8Array(buf);
+  var s = '';
+  for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s);
+}"#;
+            let call_params = json!({
+                "objectId": object_id,
+                "functionDeclaration": fn_decl,
+                "awaitPromise": true,
+                "returnByValue": true,
+            });
+            let mut out = Out::default();
+            let value = super::forward(
+                hub.clone(),
+                session,
+                "Runtime.callFunctionOn",
+                &call_params,
+                &mut out,
+            )
+            .await?;
+            let b64 = value
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap_or_default();
+            let uuid = new_id();
+            let handle = format!("blob:{uuid}");
+            let streams = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.io_streams.clone()
+            };
+            streams.lock().await.insert(handle, (bytes, 0));
+            out.frames.push(ok(id, on, json!({ "uuid": uuid })));
+            Ok(out)
+        }
+        "DOMDebugger.getEventListeners" => {
+            let object_id = string(params, "objectId")?.to_string();
+            let fn_decl = r#"function() {
+  var list = (typeof window.__diting_getEventListeners === 'function')
+    ? window.__diting_getEventListeners(this)
+    : [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var l = list[i];
+    out.push({
+      type: String(l.type || ''),
+      useCapture: !!l.useCapture,
+      passive: !!l.passive,
+      once: !!l.once,
+      scriptId: '0',
+      lineNumber: 0,
+      columnNumber: 0
+    });
+  }
+  if (this && this.attributes) {
+    for (var j = 0; j < this.attributes.length; j++) {
+      var attr = this.attributes[j];
+      if (attr && attr.name && attr.name.indexOf('on') === 0 && attr.name.length > 2) {
+        out.push({
+          type: attr.name.slice(2),
+          useCapture: false,
+          passive: false,
+          once: false,
+          scriptId: '0',
+          lineNumber: 0,
+          columnNumber: 0
+        });
+      }
+    }
+  }
+  return out;
+}"#;
+            let call_params = json!({
+                "objectId": object_id,
+                "functionDeclaration": fn_decl,
+                "returnByValue": true,
+            });
+            let mut out = Out::default();
+            let value = super::forward(
+                hub,
+                session,
+                "Runtime.callFunctionOn",
+                &call_params,
+                &mut out,
+            )
+            .await?;
+            let listeners = value
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            out.frames
+                .push(ok(id, on, json!({ "listeners": listeners })));
+            Ok(out)
+        }
+        "Autofill.trigger" => {
+            let field_id = integer(params, "fieldId")?;
+            let card = params.get("card").cloned().unwrap_or_else(|| json!({}));
+            let card_json = serde_json::to_string(&card).unwrap_or_else(|_| "{}".to_string());
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let script = format!(
+                r#"(function(){{
+  var dom = window.__diting_dom;
+  var el = dom && dom.byId ? dom.byId({field_id}) : null;
+  var card = {card_json};
+  if (el && el.tagName === 'INPUT') {{
+    var ac = (el.getAttribute('autocomplete') || el.name || el.id || '').toLowerCase();
+    var val = card.number || card.name || '';
+    if (ac.indexOf('name') >= 0 && card.name) val = card.name;
+    else if ((ac.indexOf('cvc') >= 0 || ac.indexOf('csc') >= 0) && card.cvc) val = card.cvc;
+    else if (ac.indexOf('exp') >= 0 && card.expiryMonth && card.expiryYear) val = card.expiryMonth + '/' + card.expiryYear;
+    el.value = String(val);
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }}
+}})();"#
+            );
+            let _ = send_command(&engine, |reply| SessionCommand::Eval {
+                script,
+                timeout_ms: None,
+                reply,
+            })
+            .await;
+            Ok(ack(id, session))
+        }
+        _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),
+    }
+}
+
+/// Emit `Audits.issueAdded` (`QuirksModeIssue`) if `document.compatMode === 'BackCompat'`
+/// and any session on this page has `Audits` enabled.
+pub(super) async fn emit_quirks_audit_if_needed(hub: &SharedHub, session: &str, out: &mut Out) {
+    let (engine, target_id, url, loader, local, any_audits) = {
+        let guard = hub.lock().await;
+        let Ok(page) = page_of(&guard, session) else {
+            return;
+        };
+        let target_id = page.target_id.clone();
+        let any_audits = guard.sessions.values().any(|s| {
+            s.audits_on && matches!(&s.attached, super::Attached::Page(tid) if tid == &target_id)
+        });
+        let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
+        (
+            page.engine_session.clone(),
+            target_id,
+            page.url.clone(),
+            loader_of(page),
+            local,
+            any_audits,
+        )
+    };
+    if !any_audits {
+        return;
+    }
+    let compat = send_command(&engine, |reply| SessionCommand::Eval {
+        script: "(document.compatMode === 'BackCompat' || document.doctype === null) ? 'BackCompat' : (document.compatMode || '')".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .ok()
+    .and_then(|v| v.as_str().map(str::to_string))
+    .unwrap_or_default();
+    if compat == "BackCompat" {
+        let guard = hub.lock().await;
+        to_sessions(
+            &guard,
+            out,
+            local,
+            &target_id,
+            |slot| slot.audits_on,
+            "Audits.issueAdded",
+            || {
+                json!({
+                    "issue": {
+                        "code": "QuirksModeIssue",
+                        "details": {
+                            "quirksModeIssueDetails": {
+                                "isLimitedQuirksMode": false,
+                                "documentNodeId": 1,
+                                "url": url,
+                                "frameId": target_id,
+                                "loaderId": loader,
+                            }
+                        }
+                    }
+                })
+            },
+        );
+    }
+}

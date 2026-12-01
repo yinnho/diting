@@ -216,6 +216,33 @@ pub(super) fn gather_fetch_parts(
         })
         .to_string());
     }
+    if init.http_client.as_ref().is_some_and(|c| c.is_offline())
+        && !url.starts_with("data:")
+        && !url.starts_with("blob:")
+        && !url.starts_with("file:")
+    {
+        record_failed_fetch(
+            state,
+            &FetchFailure {
+                url: url.to_string(),
+                method: method.to_string(),
+                reason: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+                kind: diting_net::NetFailure::InternetDisconnected,
+                final_url: url.to_string(),
+                redirects: Vec::new(),
+                started,
+            },
+        );
+        return Err(serde_json::json!({
+            "status": 0,
+            "body": "",
+            "url": url,
+            "headers": {},
+            "blocked": true,
+            "error": "net::ERR_INTERNET_DISCONNECTED",
+        })
+        .to_string());
+    }
     Ok((init, body_is_base64))
 }
 
@@ -267,6 +294,7 @@ pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent
         final_url: ev.final_url.clone(),
         redirects: ev.redirects.clone(),
         started: ev.started,
+        post_data: ev.post_data.clone(),
     });
     const MAX_JS_NETWORK_EVENTS: usize = 4096;
     if gs.js_network_events.len() > MAX_JS_NETWORK_EVENTS {
@@ -504,6 +532,11 @@ pub(crate) async fn op_fetch_url_body(
                             final_url: url.clone(),
                             redirects: Vec::new(),
                             started: started_unix,
+                            post_data: if body.is_empty() {
+                                None
+                            } else {
+                                Some(body.clone())
+                            },
                         },
                     );
                     if let Some(pre) = &intercept_row_id {
@@ -789,6 +822,7 @@ pub(crate) async fn op_fetch_url_body(
                                 final_url: url_copy.clone(),
                                 redirects: Vec::new(),
                                 started: started_unix,
+                                post_data: ev.post_data.clone(),
                             },
                         );
                         if let Some(pre) = &intercept_row_id {
@@ -922,6 +956,7 @@ pub(super) fn record_failed_fetch(state: &OpState, f: &FetchFailure) -> String {
         final_url: f.final_url.clone(),
         redirects: f.redirects.clone(),
         started: f.started,
+        post_data: None,
     });
     const MAX_JS_NETWORK_EVENTS: usize = 4096;
     if gs.js_network_events.len() > MAX_JS_NETWORK_EVENTS {

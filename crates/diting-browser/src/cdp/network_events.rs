@@ -83,6 +83,7 @@ pub(super) fn failed(failure: &NetFailure) -> Failed {
         NetFailure::ConnectionRefused => plain("net::ERR_CONNECTION_REFUSED"),
         NetFailure::NameNotResolved => plain("net::ERR_NAME_NOT_RESOLVED"),
         NetFailure::UnsafePort => plain("net::ERR_UNSAFE_PORT"),
+        NetFailure::InternetDisconnected => plain("net::ERR_INTERNET_DISCONNECTED"),
         NetFailure::EmptyResponse => plain("net::ERR_EMPTY_RESPONSE"),
         NetFailure::ConnectionReset => plain("net::ERR_CONNECTION_RESET"),
         NetFailure::ContentLengthMismatch => plain("net::ERR_CONTENT_LENGTH_MISMATCH"),
@@ -203,18 +204,23 @@ pub(super) fn network_frames(
             if already_announced {
                 break;
             }
+            let mut req_obj = json!({
+                "url": hop_url,
+                "method": row.method,
+                "headers": headers(&row.headers),
+                "initialPriority": "High",
+                "referrerPolicy": "strict-origin-when-cross-origin",
+                "mixedContentType": "none",
+            });
+            if let Some(ref pd) = row.post_data {
+                req_obj["hasPostData"] = json!(true);
+                req_obj["postData"] = json!(pd);
+            }
             let mut frame = json!({
                 "requestId": wire_id,
                 "loaderId": loader,
                 "documentURL": page.url,
-                "request": {
-                    "url": hop_url,
-                    "method": row.method,
-                    "headers": headers(&row.headers),
-                    "initialPriority": "High",
-                    "referrerPolicy": "strict-origin-when-cross-origin",
-                    "mixedContentType": "none",
-                },
+                "request": req_obj,
                 "timestamp": started,
                 "wallTime": started,
                 "initiator": initiator(kind),
@@ -368,6 +374,28 @@ pub(super) fn network_frames(
                         "entry": {
                             "source": "network",
                             "level": "error",
+                            "text": format!("Failed to load resource: the server responded with a status of {} ()", row.status),
+                            "timestamp": row.timestamp * 1000.0,
+                            "url": row.url,
+                            "networkRequestId": wire_id,
+                        }
+                    })
+                },
+            );
+        }
+        if row.status >= 400 {
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |slot| slot.log_on,
+                "Log.entryAdded",
+                || {
+                    json!({
+                        "entry": {
+                            "source": "network",
+                            "level": "error",
                             "text": format!("Failed to load resource: the server responded with a status of {}", row.status),
                             "timestamp": row.timestamp * 1000.0,
                             "url": landed,
@@ -411,6 +439,76 @@ pub(super) async fn response_body(
     match kept {
         Some(body) => Ok(json!({ "body": body.body, "base64Encoded": body.base64_encoded })),
         None => Err(Failure::from("No resource with given identifier found")),
+    }
+}
+
+/// `Network.getRequestPostData`: returns the POST body recorded for `requestId`.
+pub(super) async fn request_post_data(
+    hub: SharedHub,
+    session: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
+    let request_id = string(params, "requestId")?.to_string();
+    let (engine, request_id) = {
+        let hub = hub.lock().await;
+        let page = page_of(&hub, session)?;
+        let request_id = page
+            .doc_rows
+            .get(&request_id)
+            .cloned()
+            .unwrap_or(request_id);
+        (page.engine_session.clone(), request_id)
+    };
+    let kept = send_command(&engine, |reply| SessionCommand::RequestPostData {
+        request_id,
+        reply,
+    })
+    .await
+    .map_err(|err| Failure::from(session_msg(err)))?;
+    match kept {
+        Some(pd) => Ok(json!({ "postData": pd })),
+        None => Err(Failure::from("No post data available for the request")),
+    }
+}
+
+/// `Network.loadNetworkResource`: fetches `url` via the page's HTTP client and
+/// exposes the response body through an `IO` stream handle.
+pub(super) async fn load_network_resource(
+    hub: SharedHub,
+    session: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
+    let url = string(params, "url")?.to_string();
+    let (engine, streams) = {
+        let hub = hub.lock().await;
+        let page = page_of(&hub, session)?;
+        (page.engine_session.clone(), page.io_streams.clone())
+    };
+    match send_command(&engine, |reply| SessionCommand::LoadNetworkResource {
+        url,
+        reply,
+    })
+    .await
+    {
+        Ok((status, hdrs, bytes)) => {
+            let handle = super::fetch::register_io_stream(&streams, bytes).await;
+            let success = (200..400).contains(&status);
+            Ok(json!({
+                "resource": {
+                    "success": success,
+                    "httpStatusCode": status,
+                    "stream": handle,
+                    "headers": headers(&hdrs),
+                }
+            }))
+        }
+        Err(err) => Ok(json!({
+            "resource": {
+                "success": false,
+                "netError": -2,
+                "netErrorName": session_msg(err),
+            }
+        })),
     }
 }
 

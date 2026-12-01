@@ -576,6 +576,7 @@ mod tests {
             redirects: Vec::new(),
             started: None,
             from_cache: false,
+            post_data: None,
         }
     }
 

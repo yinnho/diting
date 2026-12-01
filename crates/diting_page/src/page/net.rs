@@ -66,6 +66,8 @@ pub struct NetworkEvent {
     pub started: Option<f64>,
     /// True when the response was served from the in-memory HTTP cache.
     pub from_cache: bool,
+    /// Optional request body (POST/PUT/PATCH) for `Network.getRequestPostData`.
+    pub post_data: Option<String>,
 }
 
 /// A response body retained for `get_response_body` (upstream #360). Bodies
@@ -200,6 +202,7 @@ impl Page {
             redirects: Vec::new(),
             started: None,
             from_cache: false,
+            post_data: None,
         });
         request_id
     }
@@ -216,6 +219,34 @@ impl Page {
 
     pub fn set_ignore_cert_errors(&self, ignore: bool) {
         self.http_client.set_ignore_cert_errors(ignore);
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.http_client.set_offline(offline);
+    }
+
+    pub fn get_request_post_data(&mut self, request_id: &str) -> Option<String> {
+        self.sync_js_network_events();
+        self.network_events
+            .iter()
+            .rev()
+            .find(|e| e.request_id == request_id)
+            .and_then(|e| e.post_data.clone())
+    }
+
+    /// Fetch a resource directly through the page's HTTP client for CDP
+    /// `Network.loadNetworkResource`.
+    pub async fn load_network_resource(
+        &self,
+        raw_url: &str,
+    ) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
+        let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        let resp = self
+            .http_client
+            .fetch(&parsed)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((resp.status, resp.headers, resp.body))
     }
 
     /// Fill the hops of the row just filed: a redirect chain is known
@@ -268,6 +299,7 @@ impl Page {
             redirects: Vec::new(),
             started: None,
             from_cache: false,
+            post_data: None,
         });
     }
 
@@ -457,6 +489,7 @@ impl Page {
                 // None (timestamp already stamps early in their lifecycle).
                 started: Some(ev.started),
                 from_cache: false,
+                post_data: ev.post_data,
             });
         }
     }

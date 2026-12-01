@@ -32,6 +32,8 @@ pub enum NetFailure {
     /// The port is one a browser refuses to speak HTTP to, so no socket
     /// was opened.
     UnsafePort,
+    /// `Network.emulateNetworkConditions(offline=true)` severed connectivity.
+    InternetDisconnected,
     /// Any other failure: the free-text reason is all there is.
     Other,
 }

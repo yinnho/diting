@@ -327,6 +327,7 @@ pub struct HttpClient {
     stealth_transport: tokio::sync::OnceCell<Arc<crate::StealthHttpClient>>,
     http_cache: cache::HttpCache,
     ignore_cert_errors: std::sync::atomic::AtomicBool,
+    offline: std::sync::atomic::AtomicBool,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
 }
 
@@ -376,6 +377,7 @@ impl HttpClient {
             stealth_transport: tokio::sync::OnceCell::new(),
             http_cache: cache::HttpCache::new(),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
+            offline: std::sync::atomic::AtomicBool::new(false),
             insecure_client: tokio::sync::OnceCell::new(),
         }
     }
@@ -383,6 +385,15 @@ impl HttpClient {
     pub fn set_ignore_cert_errors(&self, ignore: bool) {
         self.ignore_cert_errors
             .store(ignore, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline
+            .store(offline, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_cache_disabled(&self, disabled: bool) {
@@ -722,6 +733,12 @@ impl HttpClient {
         resource_type: ResourceType,
         referrer: Option<&str>,
     ) -> Result<Response, NetError> {
+        if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
+            return Err(NetError::Transport {
+                kind: crate::NetFailure::InternetDisconnected,
+                message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+            });
+        }
         if self.rides_stealth && url.scheme() != "file" {
             return self
                 .fetch_via_stealth(

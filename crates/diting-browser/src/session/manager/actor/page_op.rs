@@ -91,6 +91,16 @@ impl SessionActor {
                 self.page.inner.set_ignore_cert_errors(ignore);
                 Ok(())
             }
+            PageOp::Offline { offline } => {
+                self.page.inner.set_offline(offline);
+                Ok(())
+            }
+            PageOp::ResetNavigationHistory => {
+                let cur = self.page.url();
+                self.page.inner.history = vec![cur];
+                self.page.inner.history_index = 0;
+                Ok(())
+            }
         };
         let _ = reply.send(result);
     }

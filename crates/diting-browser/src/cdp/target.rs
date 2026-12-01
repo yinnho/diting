@@ -82,8 +82,41 @@ pub(super) async fn browser_method(
                 }),
             )]))
         }
+        "Browser.getBrowserCommandLine"
+        | "Browser.grantPermissions"
+        | "Browser.setPermission"
+        | "Browser.resetPermissions" => {
+            super::emulation_extra::handle_browser_permissions(
+                hub, client, id, session, method, params,
+            )
+            .await
+        }
         "Storage.getCookies" | "Storage.setCookies" | "Storage.clearCookies" => {
             super::extras::browser_storage_cookies(hub, client, id, session, method, params).await
+        }
+        "Security.enable" | "Security.disable" => {
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        }
+        "Security.setIgnoreCertificateErrors" => {
+            let ignore = super::params::boolean(params, "ignore")?;
+            let engines: Vec<String> = {
+                let guard = hub.lock().await;
+                guard
+                    .pages
+                    .values()
+                    .filter(|p| p.owner == client || p.owner == 0)
+                    .map(|p| p.engine_session.clone())
+                    .collect()
+            };
+            for engine in engines {
+                let _ = super::emulation::page_run(
+                    &engine,
+                    "Security.setIgnoreCertificateErrors",
+                    &json!({ "ignore": ignore }),
+                )
+                .await;
+            }
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Browser.close" => close_browser(hub.clone(), client, id, session).await,
         "Target.setAutoAttach" => set_auto_attach(hub.clone(), client, id, session, params).await,
@@ -451,6 +484,9 @@ async fn create_target(
         compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
         dom_front_pushed: false,
+        io_streams: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        ignore_input_events: false,
+        intercept_file_chooser: false,
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();

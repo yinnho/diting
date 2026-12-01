@@ -35,9 +35,15 @@ struct FetchPattern {
     request_stage: String,
 }
 
-type StreamMap = Arc<AsyncMutex<HashMap<String, (Vec<u8>, usize)>>>;
+pub(super) type StreamMap = Arc<AsyncMutex<HashMap<String, (Vec<u8>, usize)>>>;
 
 static IO_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) async fn register_io_stream(streams: &StreamMap, bytes: Vec<u8>) -> String {
+    let handle = format!("io-{}", IO_STREAM_SEQ.fetch_add(1, Ordering::Relaxed));
+    streams.lock().await.insert(handle.clone(), (bytes, 0));
+    handle
+}
 
 /// The page-level interception state the hub keeps while any session has
 /// `Fetch` enabled: paused requests waiting for their answer, and the
@@ -47,7 +53,6 @@ pub(super) struct FetchSlot {
     pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,
-    streams: StreamMap,
 }
 
 /// `Fetch.enable`: read the patterns, mark the session, arm the page's
@@ -85,12 +90,10 @@ pub(super) async fn enable(
             None => {
                 let pending = Arc::new(AsyncMutex::new(HashMap::new()));
                 let handle_auth = Arc::new(AtomicBool::new(auth_flag));
-                let streams = Arc::new(AsyncMutex::new(HashMap::new()));
                 let slot = FetchSlot {
                     pending: pending.clone(),
                     patterns: patterns.clone(),
                     handle_auth: handle_auth.clone(),
-                    streams,
                 };
                 page.fetch = Some(slot);
                 (
@@ -180,11 +183,7 @@ pub(super) async fn resolve(
         let handle = string(params, "handle")?;
         let streams = {
             let guard = hub.lock().await;
-            page_of(&guard, session)?
-                .fetch
-                .as_ref()
-                .map(|slot| slot.streams.clone())
-                .ok_or_else(|| Failure::from("Invalid stream handle"))?
+            page_of(&guard, session)?.io_streams.clone()
         };
         if method == "IO.close" {
             streams.lock().await.remove(handle);
@@ -224,11 +223,12 @@ pub(super) async fn resolve(
     ) {
         let (pending, streams) = {
             let guard = hub.lock().await;
-            let slot = page_of(&guard, session)?
+            let page = page_of(&guard, session)?;
+            let slot = page
                 .fetch
                 .as_ref()
                 .ok_or_else(|| Failure::from("Invalid InterceptionId.".to_string()))?;
-            (slot.pending.clone(), slot.streams.clone())
+            (slot.pending.clone(), page.io_streams.clone())
         };
         let mut map = pending.lock().await;
         let Some(req) = map.get_mut(request_id) else {
