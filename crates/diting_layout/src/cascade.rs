@@ -42,6 +42,55 @@ struct ContainerStackEntry {
 /// record which elements they reach through a passing container. Rules with
 /// container-query units (cqw/cqh/cqi/cqb) in their declarations are split
 /// per distinct container size so the units bake to concrete px per group.
+/// Cheap negative gate for the @container probe solve: does any inner
+/// selector reach any element at all? Selector matching is tree-only, while
+/// the probe is a full layout solve; pages shipping unused container rules
+/// (framework CSS commonly does) otherwise pay that solve for every dirty
+/// layout epoch. A positive answer is not proof the query passes — the
+/// probe still decides container ancestry and size conditions.
+pub fn container_rules_have_candidates(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    container_rules: &[diting_css::ContainerRule],
+) -> bool {
+    use diting_css::ContainerType;
+    let selectors: Vec<&str> = container_rules
+        .iter()
+        .flat_map(|cr| cr.rules.iter().map(|r| r.selector.as_str()))
+        .collect();
+    if selectors.is_empty() {
+        return false;
+    }
+    let sets = tree.rule_match_sets(&selectors);
+    fn dfs(
+        tree: &DomTree,
+        styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+        sets: &diting_dom::selector::RuleMatchSets,
+        nid: NodeId,
+        inside_container: bool,
+    ) -> bool {
+        let is_element = tree.with_node(nid, |n| n.is_element()).unwrap_or(false);
+        if is_element
+            && inside_container
+            && sets
+                .hits
+                .values()
+                .any(|h| h.binary_search(&nid.index()).is_ok())
+        {
+            return true;
+        }
+        let is_container = is_element
+            && styles
+                .get(&nid)
+                .is_some_and(|cs| cs.container_type != ContainerType::Normal);
+        let inside = inside_container || is_container;
+        tree.children(nid)
+            .into_iter()
+            .any(|child| dfs(tree, styles, sets, child, inside))
+    }
+    dfs(tree, styles, &sets, tree.document(), false)
+}
+
 pub fn container_plan(
     tree: &DomTree,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
@@ -406,6 +455,9 @@ fn compute_styles_impl(
                 depth,
                 gated,
                 viewport,
+                0,
+                memo,
+                my_version.unwrap_or(style_memo::ROOT_PARENT),
             );
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
         }
@@ -521,6 +573,9 @@ fn compute_styles_impl(
                 depth,
                 gated,
                 viewport,
+                1,
+                memo,
+                my_version.unwrap_or(style_memo::ROOT_PARENT),
             );
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
         }
@@ -568,24 +623,38 @@ fn compute_styles_impl(
         depth: usize,
         gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
         viewport: (f32, f32),
+        kind: usize,
+        memo: &mut Option<style_memo::MemoRun>,
+        host_version: u64,
     ) -> Option<diting_css::ComputedStyle> {
-        let matched: Vec<(&diting_css::ParsedRule, u32)> = bucket
-            .iter()
-            .filter_map(|&(ri, spec)| {
-                if let Some((base, gates)) = gated {
-                    if ri >= base
-                        && gates
-                            .get(&ri)
-                            .is_none_or(|v| v.binary_search(&nid.index()).is_err())
-                    {
-                        return None;
-                    }
+        let mut matched_idx = Vec::new();
+        let mut matched: Vec<(&diting_css::ParsedRule, u32)> = Vec::new();
+        for &(ri, spec) in bucket {
+            if let Some((base, gates)) = gated {
+                if ri >= base
+                    && gates
+                        .get(&ri)
+                        .is_none_or(|v| v.binary_search(&nid.index()).is_err())
+                {
+                    continue;
                 }
-                Some((&rules[ri], spec))
-            })
-            .collect();
+            }
+            matched_idx.push((ri, spec));
+            matched.push((&rules[ri], spec));
+        }
         if matched.is_empty() {
             return None;
+        }
+        // Reset-style sheets put `*, ::before, ::after` on every element.
+        // When the pseudo has no generated content and no counter effect it
+        // cannot read or mutate walk state, so the host-versioned memo entry
+        // is the whole input. This turns 16k-element SPA relayouts from a
+        // full synthetic-span cascade per element per pass into a clone.
+        if let Some(cached) = memo
+            .as_ref()
+            .and_then(|m| m.lookup_pseudo(nid, kind, &matched_idx, host_version))
+        {
+            return Some(cached);
         }
         // Tag "span": the UA sheet's inline display and none of the
         // tag-gated UA branches (their attribute reads fire only on
@@ -622,6 +691,11 @@ fn compute_styles_impl(
         // not the table walk.
         if p.display == Some(diting_css::Display::Table) {
             p.display = Some(diting_css::Display::Block);
+        }
+        let cacheable =
+            p.content.is_none() && p.counter_reset.is_empty() && p.counter_increment.is_empty();
+        if let Some(m) = memo.as_mut() {
+            m.record_pseudo(nid, kind, &matched_idx, host_version, &p, cacheable);
         }
         Some(p)
     }

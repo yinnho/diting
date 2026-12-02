@@ -79,11 +79,22 @@ impl FaceMemo {
             for m in e.matched.iter_mut() {
                 m.0 = map.get(m.0).copied().unwrap_or(usize::MAX);
             }
+            for p in e.pseudos.iter_mut().flatten() {
+                for m in p.matched.iter_mut() {
+                    m.0 = map.get(m.0).copied().unwrap_or(usize::MAX);
+                }
+            }
         }
         self.rules = rules.to_vec();
         self.layer_ranks = layer_ranks;
         self
     }
+}
+
+struct PseudoEntry {
+    matched: Vec<(usize, u32)>,
+    host_version: u64,
+    style: ComputedStyle,
 }
 
 struct Entry {
@@ -97,6 +108,10 @@ struct Entry {
     /// The face when the animation sample changed it; `None` = same as raw.
     face: Option<ComputedStyle>,
     version: u64,
+    /// Cacheable generated-content faces (`::before` slot 0, `::after` slot
+    /// 1). Only counter/content-free pseudos are stored; anything that can
+    /// mutate or read the walk's counter/quote state recomputes every pass.
+    pseudos: [Option<PseudoEntry>; 2],
 }
 
 impl Entry {
@@ -251,6 +266,7 @@ impl MemoRun {
                     raw,
                     face: face_copy,
                     version: 0,
+                    pseudos: [None, None],
                 });
             }
         }
@@ -266,6 +282,51 @@ impl MemoRun {
             e.version = version;
         }
         version
+    }
+    /// Previous pseudo-element cascade when the host face version and the
+    /// gated pseudo-rule list are unchanged. `kind` is 0 for ::before and 1
+    /// for ::after.
+    pub(crate) fn lookup_pseudo(
+        &self,
+        nid: NodeId,
+        kind: usize,
+        matched: &[(usize, u32)],
+        host_version: u64,
+    ) -> Option<ComputedStyle> {
+        let p = self
+            .face
+            .entries
+            .get(nid.index())?
+            .as_ref()?
+            .pseudos
+            .get(kind)?
+            .as_ref()?;
+        (p.host_version == host_version && p.matched == matched).then(|| p.style.clone())
+    }
+
+    /// Store or invalidate one pseudo-element face. Uncacheable pseudos are
+    /// explicitly cleared so a previously cacheable shape cannot go stale.
+    pub(crate) fn record_pseudo(
+        &mut self,
+        nid: NodeId,
+        kind: usize,
+        matched: &[(usize, u32)],
+        host_version: u64,
+        style: &ComputedStyle,
+        cacheable: bool,
+    ) {
+        let idx = nid.index();
+        if idx >= self.face.entries.len() {
+            self.face.entries.resize_with(idx + 1, || None);
+        }
+        let Some(entry) = self.face.entries[idx].as_mut() else {
+            return;
+        };
+        entry.pseudos[kind] = cacheable.then(|| PseudoEntry {
+            matched: matched.to_vec(),
+            host_version,
+            style: style.clone(),
+        });
     }
 }
 

@@ -80,7 +80,7 @@ mod style_memo_tests;
 mod text_run;
 pub use cascade::{
     compute_styles, compute_styles_gated, compute_styles_timed, compute_styles_timed_within,
-    container_plan, ContainerPlan,
+    container_plan, container_rules_have_candidates, ContainerPlan,
 };
 pub use composed::shadow_style_texts;
 #[cfg(test)]

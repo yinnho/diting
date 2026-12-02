@@ -220,7 +220,13 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     let mut probe_solved = None;
     // @container needs a probe solve. A Mock page skips it and keeps the
     // pass-1 cascade.
-    if solve && !containers.is_empty() {
+    if solve
+        && !containers.is_empty()
+        && styles_map
+            .values()
+            .any(|cs| cs.container_type != diting_css::ContainerType::Normal)
+        && diting_layout::container_rules_have_candidates(dom, &styles_map, containers)
+    {
         let base_len = base_rules.len();
         let probe_boxes = match gs.geometry_cache.borrow().as_ref() {
             Some((e, solved, _)) if *e == dom.layout_epoch() => solved.dom_boxes(),
