@@ -278,6 +278,7 @@ pub struct DomTree {
 
 pub(crate) struct DomTreeInner {
     pub(crate) nodes: Vec<Option<Node>>,
+    live_nodes: usize,
     /// Per-slot generation parallel to `nodes` — see NodeId. Bumped at free
     /// time so the next allocation of the slot carries the new generation.
     pub(crate) generations: Vec<u8>,
@@ -382,6 +383,7 @@ impl DomTree {
         DomTree {
             inner: RefCell::new(DomTreeInner {
                 nodes: vec![Some(doc_node)],
+                live_nodes: 1,
                 generations: vec![0],
                 free_list: Vec::new(),
                 document: NodeId(0),
@@ -531,6 +533,7 @@ impl DomTree {
             next_sibling: None,
             data,
         });
+        inner.live_nodes += 1;
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         id
@@ -567,12 +570,7 @@ impl DomTree {
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .borrow()
-            .nodes
-            .iter()
-            .filter(|n| n.is_some())
-            .count()
+        self.inner.borrow().live_nodes
     }
 
     pub fn is_empty(&self) -> bool {

@@ -636,11 +636,18 @@ impl Page {
 
     /// Event-driven DOM stability wait (`wait_until: "domstable"`): watches
     /// `dom_epoch()` (every DOM/attribute/shadow mutation without walking
-    /// `innerText`), pending ES module loads, and queued JS navigations until
-    /// mutations stay quiet for `WINDOW_MS` or `tail_budget_ms` expires.
+    /// `innerText`), pending ES module loads, deep macrotask backlogs, and
+    /// queued JS navigations until mutations stay quiet for `WINDOW_MS` or
+    /// `tail_budget_ms` expires. The backlog witness matters because a heavy
+    /// hydration can keep the DOM byte-identical for a quiet window while its
+    /// already-queued tasks still hold the mutations that finish the render.
     pub async fn wait_dom_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
         const MAX_TAIL_MS: u64 = 12_000;
         const WINDOW_MS: u64 = 500;
+        // Same depth as the #66 work-conservation witness: shallow churn is
+        // ordinary timer noise, while a queue this deep is real delivery work
+        // whose final tasks commonly carry the hydration commit.
+        const DEEP_MACROTASK_BACKLOG: u64 = 20;
         if min_ms > 0 {
             self.settle(min_ms).await;
         }
@@ -665,10 +672,10 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            let busy = self
-                .js
-                .as_ref()
-                .is_some_and(|js| js.has_pending_module_load());
+            let busy = self.js.as_mut().is_some_and(|js| {
+                js.has_pending_module_load()
+                    || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
+            });
             let epoch = self.dom_epoch();
             let now = tokio::time::Instant::now();
             if epoch != last_epoch || busy {

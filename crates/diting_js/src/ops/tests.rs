@@ -144,6 +144,31 @@ fn backdrop_filter_computed_face() {
 /// values, and the declared spellings survive (px/% verbatim).
 #[cfg(feature = "screenshot")]
 #[test]
+fn absolute_specified_insets_stay_used_insets() {
+    let s = diting_css::ComputedStyle {
+        position: Some(diting_css::PositionMode::Absolute),
+        left: Some(diting_css::Length::Px(0.0)),
+        top: Some(diting_css::Length::Px(0.0)),
+        ..Default::default()
+    };
+    let placed = super::cssom_value::PlacedBox {
+        border: [110.0, 240.0, 50.0, 30.0],
+        cb: [10.0, 40.0, 500.0, 400.0],
+    };
+    let used = super::cssom_value::used_geometry(
+        &s,
+        Some(500.0),
+        Some(400.0),
+        None,
+        Some(&placed),
+        (0.0, 0.0),
+    );
+    assert_eq!(used.left, "0px");
+    assert_eq!(used.top, "0px");
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
 fn flex_computed_trio_face() {
     for prop in ["flex-grow", "flex-shrink", "flex-basis"] {
         assert!(

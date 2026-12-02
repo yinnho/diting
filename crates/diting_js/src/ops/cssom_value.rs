@@ -1371,18 +1371,25 @@ fn inset_sides(
                 );
             };
             let cb_w = p.cb[2];
+            let cb_h = p.cb[3];
             let margin = |l: &Option<diting_css::Length>| {
                 l.as_ref().map(|v| len_against(v, cb_w)).unwrap_or(0.0)
             };
-            let left = p.border[0] - margin(&s.margin.left) - p.cb[0];
-            let top = p.border[1] - margin(&s.margin.top) - p.cb[1];
-            let right = p.cb[0] + p.cb[2] - (p.border[0] + p.border[2]) - margin(&s.margin.right);
-            let bottom = p.cb[1] + p.cb[3] - (p.border[1] + p.border[3]) - margin(&s.margin.bottom);
+            let specified = |l: &Option<diting_css::Length>, basis: f32, fallback: f32| match l {
+                None | Some(diting_css::Length::Auto) => fallback,
+                Some(v) => len_against(v, basis),
+            };
+            let left_fallback = p.border[0] - margin(&s.margin.left) - p.cb[0];
+            let top_fallback = p.border[1] - margin(&s.margin.top) - p.cb[1];
+            let right_fallback =
+                p.cb[0] + p.cb[2] - (p.border[0] + p.border[2]) - margin(&s.margin.right);
+            let bottom_fallback =
+                p.cb[1] + p.cb[3] - (p.border[1] + p.border[3]) - margin(&s.margin.bottom);
             (
-                px_spell(left),
-                px_spell(top),
-                px_spell(right),
-                px_spell(bottom),
+                px_spell(specified(&s.left, cb_w, left_fallback)),
+                px_spell(specified(&s.top, cb_h, top_fallback)),
+                px_spell(specified(&s.right, cb_w, right_fallback)),
+                px_spell(specified(&s.bottom, cb_h, bottom_fallback)),
             )
         }
     }

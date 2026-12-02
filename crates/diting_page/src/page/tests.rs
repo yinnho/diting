@@ -379,6 +379,38 @@ async fn boot_timer_backlog_drains_at_pass_speed() {
     );
 }
 
+/// A hydration burst can leave the DOM byte-identical for a whole quiet
+/// window while its macrotask backlog still holds the final mutation. Vuetify
+/// boots show exactly that shape: extraction used to win the race against the
+/// queued work and miss the drawer/banner anchors. `domstable` must treat a
+/// deep backlog as unsettled even when `dom_epoch` is quiet.
+#[tokio::test(flavor = "current_thread")]
+async fn domstable_waits_out_deep_macrotask_backlog() {
+    let mut p = test_page();
+    p.navigate("about:blank").await.unwrap();
+    p.evaluate(concat!(
+        "window.__ticks = 0;",
+        "window.__ids = [];",
+        "for (let chain = 0; chain < 25; chain++)",
+        "  window.__ids.push(setInterval(() => {",
+        "    const end = Date.now() + 1;",
+        "    while (Date.now() < end) {}",
+        "    window.__ticks++;",
+        "    if (window.__ticks === 2000) {",
+        "      window.__ids.forEach(clearInterval);",
+        "      document.body.setAttribute('data-hydrated', 'yes');",
+        "    }",
+        "  }, 1));"
+    ));
+    p.wait_dom_stable(0, 8_000).await;
+    assert_eq!(
+        p.evaluate("document.body.getAttribute('data-hydrated')")
+            .as_str(),
+        Some("yes"),
+        "domstable returned before the deep backlog delivered its hydration mutation"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn evaluate_with_timeout_result_carries_termination() {
     let mut p = test_page();

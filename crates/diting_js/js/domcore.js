@@ -584,6 +584,10 @@ class Element extends Node {
   // below stand in.
   get innerText() {
     try {
+      if (this._nid != null) {
+        const native = _domRaw("inner_text", String(this._nid | 0), "");
+        if (native && native !== "null") return JSON.parse(native);
+      }
       // A visibility:hidden root deliberately keeps the walk (the WeChat
       // fetch contract reads #js_content's innerText while the container is
       // still visibility:hidden SSR-pending — v0.3.1 P1-3); only display:none

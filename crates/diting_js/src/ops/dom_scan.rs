@@ -63,8 +63,8 @@ fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
             continue;
         }
         if dom
-            .get_node(nid)
-            .is_some_and(|node| matches!(node.data, NodeData::Element { .. }))
+            .with_node(nid, |node| matches!(node.data, NodeData::Element { .. }))
+            .unwrap_or(false)
         {
             out.push(nid);
         }
@@ -81,10 +81,11 @@ fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
 }
 
 fn ce_candidate(dom: &DomTree, nid: NodeId) -> bool {
-    dom.get_node(nid).is_some_and(|node| match &node.data {
+    dom.with_node(nid, |node| match &node.data {
         NodeData::Element { name, .. } => name.local.contains('-'),
         _ => false,
     })
+    .unwrap_or(false)
 }
 
 /// Insertion-side reaction sequence, already in the order JS must drain it.
@@ -178,27 +179,26 @@ pub(crate) fn scan_families(
     // anyway. Order is the proven-identical preorder.
     let mut all: Vec<i32> = Vec::new();
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
-        let Some(node) = dom.get_node(nid) else {
-            continue;
-        };
-        all.push(nid.raw() as i32);
-        let NodeData::Element { name, .. } = &node.data else {
-            continue;
-        };
-        // The named-bearer quadruples and the preorder element list this
-        // walk used to serialize are dead payload: the named registry
-        // lives in Rust (Phase 1) and every insertion-side consumer of
-        // `e` retired with the reaction/mutation migrations — the removal
-        // scan carries its own list for the cancellation passes. Their
-        // per-node attr loop and json allocation were the scan's largest
-        // marshaling cost, paid per insertion for nobody.
-        match name.local.as_str() {
-            "script" => scripts.push(nid.raw() as i32),
-            "link" => links.push(nid.raw() as i32),
-            "style" => styles.push(nid.raw() as i32),
-            "iframe" => iframes.push(nid.raw() as i32),
-            _ => {}
-        }
+        dom.with_node(nid, |node| {
+            all.push(nid.raw() as i32);
+            let NodeData::Element { name, .. } = &node.data else {
+                return;
+            };
+            // The named-bearer quadruples and the preorder element list this
+            // walk used to serialize are dead payload: the named registry
+            // lives in Rust (Phase 1) and every insertion-side consumer of
+            // `e` retired with the reaction/mutation migrations — the removal
+            // scan carries its own list for the cancellation passes. Their
+            // per-node attr loop and json allocation were the scan's largest
+            // marshaling cost, paid per insertion for nobody.
+            match name.local.as_str() {
+                "script" => scripts.push(nid.raw() as i32),
+                "link" => links.push(nid.raw() as i32),
+                "style" => styles.push(nid.raw() as i32),
+                "iframe" => iframes.push(nid.raw() as i32),
+                _ => {}
+            }
+        });
     }
     let ce_candidates = shadow_including_elements(dom, root);
     let ce = insertion_ce_reactions(dom, &ce_candidates, conn, moved_conn, ce_states);

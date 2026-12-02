@@ -64,6 +64,7 @@ pub use fetch_client::cached_request_client;
 pub(crate) use fetch_client::select_request_client;
 mod cssom_value;
 mod image_info;
+mod inner_text;
 pub(crate) use crypto_secret::{
     op_random_bytes, op_subtle_aes_cbc, op_subtle_aes_ctr, op_subtle_aes_gcm, op_subtle_aes_kw,
     op_subtle_digest, op_subtle_hkdf, op_subtle_hmac, pbkdf2_derive,

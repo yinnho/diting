@@ -451,12 +451,20 @@ fn layout_identity(
 /// and dead clicks.
 #[cfg(feature = "screenshot")]
 pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
+    ensure_layout_run_needed(gs, dom, epoch, None);
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn ensure_layout_run_needed(
+    gs: &JsState,
+    dom: &DomTree,
+    epoch: u64,
+    needed_style: Option<NodeId>,
+) {
     if !gs.layout_policy.uses_real_layout() {
-        let fresh = gs
-            .style_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|(e, _)| *e == epoch);
+        let fresh = gs.style_cache.borrow().as_ref().is_some_and(|(e, styles)| {
+            *e == epoch && needed_style.is_none_or(|nid| styles.contains_key(&nid))
+        });
         if fresh {
             return;
         }
@@ -481,9 +489,12 @@ pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
             // cache, so later style reads on that page found nothing.
             let taken = gs.style_cache.borrow_mut().take();
             if let Some((_, styles)) = taken {
-                *gs.style_cache.borrow_mut() = Some((epoch, styles));
+                let covers_needed = needed_style.is_none_or(|nid| styles.contains_key(&nid));
+                if covers_needed {
+                    *gs.style_cache.borrow_mut() = Some((epoch, styles));
+                    return;
+                }
             }
-            return;
         }
         let run = layout_run_all(gs, dom, false);
         gs.mock_cascade_done.set(true);

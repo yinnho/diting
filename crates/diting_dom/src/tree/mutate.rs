@@ -383,6 +383,7 @@ impl DomTree {
         for id in nodes_to_remove {
             if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
                 inner.nodes[id.index()] = None;
+                inner.live_nodes -= 1;
                 // free_list carries raw slots; the generation advance is what
                 // retires every outstanding reference to the freed node.
                 inner.free_list.push(id.index() as u32);

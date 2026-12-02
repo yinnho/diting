@@ -192,6 +192,29 @@ fn font_flex_list_background_shorthands_match_chrome() {
     assert_eq!(v["trOn"], serde_json::json!("opacity 1s linear"));
 }
 
+/// Mock-mode computed style must not answer a newly inserted element from
+/// the frozen cascade generation that preceded it. SPA renderers insert the
+/// measured node after an earlier gCS call; the frozen cache is still the
+/// fast path for old nodes, but a missing queried node needs one refresh.
+#[test]
+fn computed_style_refreshes_mock_cascade_for_inserted_query_target() {
+    let mut rt = setup_runtime(
+        "<html><head><style>.late { color: rgb(1, 2, 3) }</style></head><body><div id='first'></div></body></html>",
+    );
+    let out = rt
+        .evaluate(
+            r#"
+            getComputedStyle(document.getElementById('first')).color;
+            const d = document.createElement('div');
+            d.className = 'late';
+            document.body.appendChild(d);
+            getComputedStyle(d).color;
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("rgb(1, 2, 3)"));
+}
+
 #[test]
 fn insets_and_transform_origin_match_chrome() {
     // Chrome 157: a static inset is the specified value (`auto` when unset,

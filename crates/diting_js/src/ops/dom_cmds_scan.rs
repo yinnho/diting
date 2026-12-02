@@ -195,6 +195,22 @@ impl ToV8Object for ScanPayload {
 
 // ---- shared mutation logic -----------------------------------------------
 
+fn custom_elements_active(gs: &JsState) -> bool {
+    gs.ce_observed
+        .borrow()
+        .values()
+        .any(|names| !names.is_empty())
+}
+
+fn detached_scan_payload(moved_conn: bool, nd: &super::named_reg::NamedDelta) -> ScanPayload {
+    ScanPayload {
+        conn: false,
+        moved_conn,
+        nd: nd.touched.clone(),
+        ..ScanPayload::default()
+    }
+}
+
 fn append_scan_impl(
     gs: &JsState,
     dom: &DomTree,
@@ -203,6 +219,8 @@ fn append_scan_impl(
     batch: bool,
 ) -> ScanPayload {
     let moved_conn = shadow_conn(dom, child);
+    let parent_conn = shadow_conn(dom, parent);
+    let deep_scan = parent_conn || mo_watching(gs) || custom_elements_active(gs);
     let mv = move_removal_context(dom, child);
     // Named registry (Phase 1): strip the moving subtree's membership
     // pre-mutation, re-evaluate post-mutation — moves, reparenting
@@ -210,16 +228,22 @@ fn append_scan_impl(
     let mut nd = {
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
-        if mv.is_some() {
+        if mv.is_some() && moved_conn {
             reg.unregister_subtree(dom, child)
         } else {
             super::named_reg::NamedDelta::default()
         }
     };
     dom.append_child(parent, child);
-    nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
+    if parent_conn {
+        nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
+    }
     let mo = !batch && mo_emit_insertion(gs, dom, parent, child, mv);
-    let mut payload = scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow());
+    let mut payload = if deep_scan {
+        scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow())
+    } else {
+        detached_scan_payload(moved_conn, &nd)
+    };
     payload.mo = mo;
     payload
 }
@@ -232,31 +256,39 @@ fn insert_before_scan_impl(
     batch: bool,
 ) -> ScanPayload {
     let moved_conn = shadow_conn(dom, new_node);
+    let parent = dom
+        .with_node(ref_node, |n| n.parent)
+        .flatten()
+        .unwrap_or(ref_node);
+    let parent_conn = shadow_conn(dom, parent);
+    let deep_scan = parent_conn || mo_watching(gs) || custom_elements_active(gs);
     let mv = move_removal_context(dom, new_node);
     let mut nd = {
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
-        if mv.is_some() {
+        if mv.is_some() && moved_conn {
             reg.unregister_subtree(dom, new_node)
         } else {
             super::named_reg::NamedDelta::default()
         }
     };
     dom.insert_before(ref_node, new_node);
-    nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
-    let parent = dom
-        .get_node(ref_node)
-        .and_then(|n| n.parent)
-        .unwrap_or(ref_node);
+    if parent_conn {
+        nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
+    }
     let mo = !batch && mo_emit_insertion(gs, dom, parent, new_node, mv);
-    let mut payload = scan_insertion(
-        dom,
-        parent,
-        new_node,
-        moved_conn,
-        &nd,
-        &gs.ce_state.borrow(),
-    );
+    let mut payload = if deep_scan {
+        scan_insertion(
+            dom,
+            parent,
+            new_node,
+            moved_conn,
+            &nd,
+            &gs.ce_state.borrow(),
+        )
+    } else {
+        detached_scan_payload(moved_conn, &nd)
+    };
     payload.mo = mo;
     payload
 }

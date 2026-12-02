@@ -15,8 +15,8 @@ use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, iframe_layout_run, is_element_scroller, is_viewport_fixed,
-    parse_iframe_viewport, sticky_shifts,
+    ensure_layout_run, ensure_layout_run_needed, iframe_layout_run, is_element_scroller,
+    is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
 };
 use super::text_geom;
 use super::JsState;
@@ -571,6 +571,19 @@ pub(crate) fn dom_cmd_scroll_style(
                 "0".into()
             }
         }
+        // Whole-subtree innerText in one native walk. The JS getter keeps
+        // its per-node walker as a fallback for a cold/invalid node, but the
+        // fetch hot path no longer pays several bridge crossings per node.
+        #[cfg(feature = "screenshot")]
+        "inner_text" => {
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
+            };
+            match super::inner_text::inner_text_native(gs, dom, nid) {
+                Some(text) => serde_json::to_string(&text).unwrap_or_else(|_| "null".into()),
+                None => "null".into(),
+            }
+        }
         // innerText's cascade read. The walk only consults display,
         // white-space, and text-transform; the full computed-style table
         // is a hundred properties plus used geometry, and building it once
@@ -623,7 +636,7 @@ pub(crate) fn dom_cmd_scroll_style(
                 })
                 .flatten();
             let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
+            ensure_layout_run_needed(gs, dom, epoch, Some(nid));
             let viewport = gs.viewport;
             let style_and_cb = if gs.layout_policy.uses_real_layout() {
                 gs.layout_cache.borrow().as_ref().and_then(|(e, r)| {

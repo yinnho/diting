@@ -393,8 +393,8 @@ impl Page {
 
     /// The live tree's mutation epoch — part of the screencast damage
     /// signature, so DOM changes retrigger frames while a static scroll
-    /// position does not.
-    #[cfg(feature = "screenshot")]
+    /// position does not. `wait_until: "domstable"` also watches it in
+    /// fetch-tier builds, so this face is not render-only.
     pub fn dom_epoch(&self) -> u64 {
         self.js
             .as_ref()
