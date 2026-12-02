@@ -200,10 +200,11 @@ impl DomMdConverter {
                 match tag.as_str() {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         let level = tag.as_bytes()[1].saturating_sub(b'0') as usize;
-                        self.emit_heading(node, level);
+                        self.emit_heading(node, el, level);
                     }
                     "a" => self.emit_link(node, el, false),
                     "img" => self.emit_image(el),
+                    "video" | "audio" => self.emit_media(node, el, &tag),
                     "br" => self.out.push('\n'),
                     "hr" => {
                         self.ensure_blank_line();
@@ -245,7 +246,17 @@ impl DomMdConverter {
                         }
                         self.ensure_blank_line();
                     }
-                    "table" => self.emit_table(node),
+                    "table" => {
+                        if is_presentational_table(el) {
+                            self.ensure_newline();
+                            for c in node.children() {
+                                self.node(c);
+                            }
+                            self.ensure_newline();
+                        } else {
+                            self.emit_table(node);
+                        }
+                    }
                     _ if is_aria_table(el) => self.emit_table(node),
                     "dt" => {
                         self.ensure_newline();
@@ -304,10 +315,15 @@ impl DomMdConverter {
         }
     }
 
-    fn emit_heading(&mut self, node: NodeRef<'_, Node>, level: usize) {
+    fn emit_heading(&mut self, node: NodeRef<'_, Node>, el: &crate::htmlq::Element, level: usize) {
         let mut sub = DomMdConverter::new(self.current_base().cloned());
         sub.emit_heading_children(node);
-        let text = collapse_ws(&sub.out);
+        let mut text = collapse_ws(&sub.out);
+        if text.is_empty() {
+            if let Some(fb) = accessible_attr_label(el) {
+                text = collapse_ws(fb);
+            }
+        }
         if text.is_empty() {
             return;
         }
@@ -357,14 +373,33 @@ impl DomMdConverter {
 
         // Check if this link is a multi-block card (e.g. <a href><h3>Title</h3><p>Desc</p></a>).
         let block_parts = self.collect_card_block_parts(node);
-        let label = if block_parts.len() >= 2 {
+        let mut label = if block_parts.len() >= 2 {
             block_parts.join("<br>")
         } else {
             collapse_ws(&self.collect_plain_text(node))
         };
 
+        // Accessible-name fallback (aligned with moli-html2md/src/content.rs):
+        // poster/icon links wrapping <img>/<svg> or carrying aria-label/title
+        // must not be silently dropped when they have no bare text nodes.
         if label.is_empty() || is_symbol_only(&label) {
-            return;
+            if let Some(fb) = accessible_attr_label(el) {
+                let clean = collapse_ws(fb);
+                if !clean.is_empty() && !is_symbol_only(&clean) {
+                    label = clean;
+                }
+            }
+        }
+
+        let link_title = el.attr("title").map(collapse_ws).filter(|s| !s.is_empty());
+
+        if label.is_empty() || is_symbol_only(&label) {
+            // Match moli-html2md/src/writer.rs: empty anchors with a real
+            // non-fragment destination still carry their URL (and title).
+            if self.is_same_page_fragment(raw_href, &href) {
+                return;
+            }
+            label.clear();
         }
         if !self.out.is_empty()
             && !self
@@ -379,6 +414,17 @@ impl DomMdConverter {
         self.out.push_str(&escape_md_label(&label));
         self.out.push_str("](");
         self.out.push_str(&escape_md_url(&href));
+        if let Some(ref title) = link_title {
+            self.out.push_str(" \"");
+            for ch in title.chars() {
+                match ch {
+                    '\\' => self.out.push_str("\\\\"),
+                    '"' => self.out.push_str("\\\""),
+                    _ => self.out.push(ch),
+                }
+            }
+            self.out.push('"');
+        }
         self.out.push(')');
     }
 
@@ -407,20 +453,73 @@ impl DomMdConverter {
     }
 
     fn emit_image(&mut self, el: &crate::htmlq::Element) {
-        let raw = el
-            .attr("src")
-            .or_else(|| el.attr("data-src"))
-            .or_else(|| el.attr("data-original"))
-            .unwrap_or("");
+        let raw = image_source_attr(el).unwrap_or("");
         let Some(src) = self.resolve_url(raw) else {
             return;
         };
-        let alt = collapse_ws(el.attr("alt").unwrap_or(""));
+        let alt = collapse_ws(image_accessible_label(el));
         self.out.push_str("![");
         self.out.push_str(&escape_md_label(&alt));
         self.out.push_str("](");
         self.out.push_str(&escape_md_url(&src));
         self.out.push(')');
+    }
+
+    fn emit_media(&mut self, node: NodeRef<'_, Node>, el: &crate::htmlq::Element, tag: &str) {
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(raw) = el
+            .attr("src")
+            .or_else(|| el.attr("data-src"))
+            .and_then(|s| self.resolve_url(s))
+        {
+            urls.push(raw);
+        }
+        for c in node.children() {
+            if let Node::Element(child_el) = c.value() {
+                if child_el.name().eq_ignore_ascii_case("source") {
+                    if let Some(raw) = child_el
+                        .attr("src")
+                        .or_else(|| child_el.attr("data-src"))
+                        .and_then(|s| self.resolve_url(s))
+                    {
+                        if !urls.contains(&raw) {
+                            urls.push(raw);
+                        }
+                    }
+                }
+            }
+        }
+        let poster = if tag == "video" {
+            el.attr("poster").and_then(|p| self.resolve_url(p))
+        } else {
+            None
+        };
+        if urls.is_empty() && poster.is_none() {
+            for c in node.children() {
+                self.node(c);
+            }
+            return;
+        }
+        self.ensure_newline();
+        let label = accessible_attr_label(el)
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tag.to_string());
+        if let Some(p) = poster {
+            self.out.push_str("![");
+            self.out
+                .push_str(&escape_md_label(&format!("{label} poster")));
+            self.out.push_str("](");
+            self.out.push_str(&escape_md_url(&p));
+            self.out.push_str(")\n");
+        }
+        for u in urls {
+            self.out.push('[');
+            self.out.push_str(&escape_md_label(&label));
+            self.out.push_str("](");
+            self.out.push_str(&escape_md_url(&u));
+            self.out.push_str(")\n");
+        }
     }
 
     fn emit_pre(&mut self, node: NodeRef<'_, Node>) {
@@ -508,7 +607,8 @@ impl DomMdConverter {
     }
 
     fn emit_table(&mut self, table_node: NodeRef<'_, Node>) {
-        let mut rows: Vec<Vec<(usize, String)>> = Vec::new();
+        // Each row stores `(aria_colindex, colspan, cell_md)`.
+        let mut rows: Vec<Vec<(usize, usize, String)>> = Vec::new();
         let mut max_col_index = 0usize;
         let mut use_colindex = false;
 
@@ -533,17 +633,26 @@ impl DomMdConverter {
                     .and_then(|e| e.attr("aria-colindex"))
                     .and_then(|s| s.trim().parse::<usize>().ok())
                     .unwrap_or(0);
+                let colspan = cnode
+                    .value()
+                    .as_element()
+                    .and_then(|e| e.attr("colspan"))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|&n| n >= 1)
+                    .unwrap_or(1)
+                    .min(20);
                 if col_idx > 0 {
                     use_colindex = true;
-                    if col_idx > max_col_index {
-                        max_col_index = col_idx;
+                    let end_col = col_idx + colspan - 1;
+                    if end_col > max_col_index {
+                        max_col_index = end_col;
                     }
                 }
                 let cell_md = self.render_cell_md(cnode);
                 if !cell_md.is_empty() {
                     has_any_text = true;
                 }
-                row_cells.push((col_idx, cell_md));
+                row_cells.push((col_idx, colspan, cell_md));
             }
             if has_any_text {
                 rows.push(row_cells);
@@ -554,7 +663,11 @@ impl DomMdConverter {
             return;
         }
 
-        let max_row_len = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let max_row_len = rows
+            .iter()
+            .map(|r| r.iter().map(|(_, span, _)| *span).sum::<usize>())
+            .max()
+            .unwrap_or(0);
         let col_count = max_col_index.max(max_row_len);
         if col_count == 0 {
             return;
@@ -563,18 +676,20 @@ impl DomMdConverter {
         self.ensure_blank_line();
         for (ri, r) in rows.iter().enumerate() {
             let mut placed = vec![String::new(); col_count];
-            let row_has_colindex = use_colindex && r.iter().any(|(ci, _)| *ci > 0);
+            let row_has_colindex = use_colindex && r.iter().any(|(ci, _, _)| *ci > 0);
             if row_has_colindex {
-                for (ci, txt) in r {
+                for (ci, _, txt) in r {
                     if *ci > 0 && *ci <= col_count {
                         placed[*ci - 1] = txt.clone();
                     }
                 }
             } else {
-                for (i, (_, txt)) in r.iter().enumerate() {
-                    if i < col_count {
-                        placed[i] = txt.clone();
+                let mut cursor = 0usize;
+                for (_, span, txt) in r {
+                    if cursor < col_count {
+                        placed[cursor] = txt.clone();
                     }
+                    cursor = cursor.saturating_add(*span);
                 }
             }
             self.out.push_str("| ");
@@ -615,10 +730,31 @@ impl DomMdConverter {
                 }
                 Node::Element(el) => {
                     let tag = el.name().to_ascii_lowercase();
-                    if SKIP_TAGS.contains(&tag.as_str())
-                        || el.attr("aria-hidden") == Some("true")
-                        || has_class(el, "katex-html")
-                    {
+                    if el.attr("aria-hidden") == Some("true") || has_class(el, "katex-html") {
+                        return;
+                    }
+                    if tag == "img" {
+                        let lbl = image_accessible_label(el);
+                        if !lbl.is_empty() {
+                            if !out.ends_with(' ') && !out.is_empty() {
+                                out.push(' ');
+                            }
+                            out.push_str(lbl);
+                            out.push(' ');
+                        }
+                        return;
+                    }
+                    if tag == "svg" {
+                        if let Some(svg_lbl) = svg_accessible_label(n, el) {
+                            if !out.ends_with(' ') && !out.is_empty() {
+                                out.push(' ');
+                            }
+                            out.push_str(&svg_lbl);
+                            out.push(' ');
+                        }
+                        return;
+                    }
+                    if SKIP_TAGS.contains(&tag.as_str()) {
                         return;
                     }
                     let is_block = BLOCK_TAGS.contains(&tag.as_str())
@@ -629,8 +765,18 @@ impl DomMdConverter {
                     if is_block && !out.ends_with(' ') && !out.is_empty() {
                         out.push(' ');
                     }
+                    let before_len = out.len();
                     for c in n.children() {
                         walk(c, out);
+                    }
+                    if out[before_len..].trim().is_empty() {
+                        if let Some(fb) = accessible_attr_label(el) {
+                            if !out.ends_with(' ') && !out.is_empty() {
+                                out.push(' ');
+                            }
+                            out.push_str(fb);
+                            out.push(' ');
+                        }
                     }
                     if is_block && !out.ends_with(' ') && !out.is_empty() {
                         out.push(' ');
@@ -650,6 +796,111 @@ impl DomMdConverter {
 
 fn is_aria_table(el: &crate::htmlq::Element) -> bool {
     matches!(el.attr("role"), Some("table") | Some("grid"))
+}
+
+fn is_presentational_table(el: &crate::htmlq::Element) -> bool {
+    el.attr("role").is_some_and(|r| {
+        let t = r.trim();
+        t.eq_ignore_ascii_case("presentation") || t.eq_ignore_ascii_case("none")
+    })
+}
+
+fn accessible_attr_label(el: &crate::htmlq::Element) -> Option<&str> {
+    if el.attr("aria-hidden") == Some("true") || el.attr("hidden").is_some() {
+        return None;
+    }
+    for name in ["aria-label", "title"] {
+        if let Some(v) = el.attr(name).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn image_accessible_label(el: &crate::htmlq::Element) -> &str {
+    let alt = el.attr("alt");
+    if let Some(a) = alt.map(str::trim).filter(|s| !s.is_empty()) {
+        return a;
+    }
+    if el.attr("aria-hidden") == Some("true") || el.attr("hidden").is_some() {
+        return "";
+    }
+    if let Some(v) = el
+        .attr("aria-label")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return v;
+    }
+    if alt.is_none() {
+        if let Some(v) = el.attr("title").map(str::trim).filter(|s| !s.is_empty()) {
+            return v;
+        }
+    }
+    ""
+}
+
+fn svg_accessible_label(node: NodeRef<'_, Node>, el: &crate::htmlq::Element) -> Option<String> {
+    if let Some(v) = accessible_attr_label(el) {
+        return Some(v.to_string());
+    }
+    for c in node.children() {
+        if let Node::Element(ce) = c.value() {
+            if ce.name().eq_ignore_ascii_case("title") {
+                let mut buf = String::new();
+                collect_raw_text(c, &mut buf);
+                let clean = collapse_ws(&buf);
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn image_source_attr(el: &crate::htmlq::Element) -> Option<&str> {
+    el.attr("srcset")
+        .and_then(largest_srcset_candidate)
+        .or_else(|| el.attr("src").map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| el.attr("data-srcset").and_then(largest_srcset_candidate))
+        .or_else(|| el.attr("data-src").map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            el.attr("data-lazy-src")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            el.attr("data-original")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn largest_srcset_candidate(srcset: &str) -> Option<&str> {
+    let mut best: Option<(&str, f64)> = None;
+    for part in srcset.split(',') {
+        let mut iter = part.split_whitespace();
+        let Some(url) = iter.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let score = iter
+            .next()
+            .and_then(|d| {
+                if let Some(w) = d.strip_suffix('w') {
+                    w.parse::<f64>().ok()
+                } else if let Some(x) = d.strip_suffix('x') {
+                    x.parse::<f64>().ok().map(|v| v * 1000.0)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1.0);
+        if best.is_none_or(|(_, prev)| score >= prev) {
+            best = Some((url, score));
+        }
+    }
+    best.map(|(u, _)| u)
 }
 
 fn collect_table_rows<'a>(root: NodeRef<'a, Node>, out: &mut Vec<NodeRef<'a, Node>>) {
@@ -949,5 +1200,61 @@ mod tests {
         assert!(md.contains("| Alice | 99 |"), "got: {md}");
         assert!(!md.contains("sorted descending"), "got: {md}");
         assert!(!md.contains("hidden"), "got: {md}");
+    }
+
+    #[test]
+    fn preserves_accessible_link_labels_video_sources_and_colspan() {
+        let exp = mk_exported(
+            r#"
+            <a href="/show/1"><img src="/p.jpg" alt="Poster Show"></a>
+            <a href="/item/2" aria-label="Icon Item"><svg><path d="M0 0"/></svg></a>
+            <video poster="/thumb.jpg"><source src="/clip.mp4" type="video/mp4"></video>
+            <table>
+                <tr><th colspan="2">Group</th><th>Count</th></tr>
+                <tr><td>A</td><td>B</td><td>10</td></tr>
+            </table>
+            "#,
+            "https://example.org/",
+        );
+        let md = convert_exported_dom(&exp, &MdConvertOptions::default());
+        assert!(
+            md.contains("[Poster Show](https://example.org/show/1)"),
+            "img alt link preserved: {md}"
+        );
+        assert!(
+            md.contains("[Icon Item](https://example.org/item/2)"),
+            "aria-label link preserved: {md}"
+        );
+        assert!(
+            md.contains("![video poster](https://example.org/thumb.jpg)")
+                && md.contains("[video](https://example.org/clip.mp4)"),
+            "video poster and source emitted: {md}"
+        );
+        assert!(
+            md.contains("| Group |  | Count |") && md.contains("| A | B | 10 |"),
+            "colspan aligned: {md}"
+        );
+    }
+
+    #[test]
+    fn emits_link_titles_and_empty_destination_anchors() {
+        let exp = mk_exported(
+            r##"
+            <a href="/song/1" title="My Song Info">Info</a>
+            <a href="/card/2"></a>
+            <a href="#top"></a>
+            "##,
+            "https://music.example.org/",
+        );
+        let md = convert_exported_dom(&exp, &MdConvertOptions::default());
+        assert!(
+            md.contains(r#"[Info](https://music.example.org/song/1 "My Song Info")"#),
+            "link title preserved: {md}"
+        );
+        assert!(
+            md.contains("[](https://music.example.org/card/2)"),
+            "empty non-fragment anchor preserved: {md}"
+        );
+        assert!(!md.contains("#top"), "empty fragment anchor skipped: {md}");
     }
 }
