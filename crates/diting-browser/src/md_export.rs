@@ -174,10 +174,10 @@ impl DomMdConverter {
                 if SKIP_TAGS.contains(&tag.as_str()) {
                     return;
                 }
-                if el.attr("aria-hidden") == Some("true") {
-                    return;
-                }
                 // KaTeX duplicates formulas in `.katex-html` alongside `.katex-mathml`.
+                // Note: do NOT skip generic `aria-hidden="true"` subtrees — aligned with
+                // moli-html2md, responsive/collapsed sidebars, drawers, and carousels
+                // frequently carry `aria-hidden="true"` while still holding primary nav/data.
                 if has_class(el, "katex-html") {
                     return;
                 }
@@ -396,13 +396,22 @@ impl DomMdConverter {
 
         let link_title = el.attr("title").map(collapse_ws).filter(|s| !s.is_empty());
 
+        let mut is_raw_md_label = false;
         if label.is_empty() || is_symbol_only(&label) {
-            // Match moli-html2md/src/writer.rs: empty anchors with a real
-            // non-fragment destination still carry their URL (and title).
-            if self.is_same_page_fragment(raw_href, &href) {
-                return;
+            // If this link wraps an <img> (e.g. thumbnail card with empty alt),
+            // preserve CommonMark image-link syntax `[![alt](img_src)](href)`
+            // instead of dropping the <img> (aligned with moli-html2md).
+            if let Some(img_md) = self.first_child_image_md(node) {
+                label = img_md;
+                is_raw_md_label = true;
+            } else {
+                // Match moli-html2md/src/writer.rs: empty anchors with a real
+                // non-fragment destination still carry their URL (and title).
+                if self.is_same_page_fragment(raw_href, &href) {
+                    return;
+                }
+                label.clear();
             }
-            label.clear();
         }
         if !self.out.is_empty()
             && !self
@@ -414,7 +423,11 @@ impl DomMdConverter {
             self.out.push(' ');
         }
         self.out.push('[');
-        self.out.push_str(&escape_md_label(&label));
+        if is_raw_md_label {
+            self.out.push_str(&label);
+        } else {
+            self.out.push_str(&escape_md_label(&label));
+        }
         self.out.push_str("](");
         self.out.push_str(&escape_md_url(&href));
         if let Some(ref title) = link_title {
@@ -471,6 +484,32 @@ impl DomMdConverter {
             }
         }
         parts
+    }
+
+    fn first_child_image_md(&self, link_node: NodeRef<'_, Node>) -> Option<String> {
+        let mut stack: Vec<NodeRef<'_, Node>> = link_node.children().collect();
+        stack.reverse();
+        while let Some(n) = stack.pop() {
+            if let Node::Element(el) = n.value() {
+                if el.name().eq_ignore_ascii_case("img") {
+                    if let Some(raw) = image_source_attr(el) {
+                        if let Some(src) = self.resolve_url(raw) {
+                            let alt = collapse_ws(image_accessible_label(el));
+                            return Some(format!(
+                                "![{}]({})",
+                                escape_md_label(&alt),
+                                escape_md_url(&src)
+                            ));
+                        }
+                    }
+                }
+            }
+            let kids: Vec<_> = n.children().collect();
+            for c in kids.into_iter().rev() {
+                stack.push(c);
+            }
+        }
+        None
     }
 
     fn emit_image(&mut self, el: &crate::htmlq::Element) {
@@ -864,7 +903,7 @@ impl DomMdConverter {
                 }
                 Node::Element(el) => {
                     let tag = el.name().to_ascii_lowercase();
-                    if el.attr("aria-hidden") == Some("true") || has_class(el, "katex-html") {
+                    if has_class(el, "katex-html") {
                         return;
                     }
                     if tag == "img" {
@@ -1506,5 +1545,27 @@ mod tests {
             "empty non-fragment anchor preserved: {md}"
         );
         assert!(!md.contains("#top"), "empty fragment anchor skipped: {md}");
+    }
+
+    #[test]
+    fn preserves_aria_hidden_sidebar_and_thumbnail_image_links() {
+        let exp = mk_exported(
+            r#"
+            <div aria-hidden="true"><nav><span>Authentication</span></nav></div>
+            <a href="//www.bilibili.com/video/BV123"><img src="//i0.hdslb.com/pic.jpg" alt=""></a>
+            "#,
+            "https://www.bilibili.com/v/popular/all/",
+        );
+        let md = convert_exported_dom(&exp, &MdConvertOptions::default());
+        assert!(
+            md.contains("Authentication"),
+            "aria-hidden sidebar preserved: {md}"
+        );
+        assert!(
+            md.contains(
+                "[![](https://i0.hdslb.com/pic.jpg)](https://www.bilibili.com/video/BV123)"
+            ),
+            "thumbnail image-link preserved: {md}"
+        );
     }
 }
