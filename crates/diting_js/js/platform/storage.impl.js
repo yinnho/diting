@@ -23,12 +23,18 @@ function makeBacking(persistent) {
     const origin = location.origin;
     return (!origin || origin === 'null') ? null : origin;
   };
-  const flushNow = () => {
+  const flushNow = (op, key, value) => {
     if (!persistent) return;
     try {
       const origin = originOrNull();
       if (origin === null) return;
-      _OPS.op_storage_write(origin, JSON.stringify(data));
+      // Whole-object writes race across same-origin realms: one tab can
+      // snapshot before another tab's write and then clobber it. Ship the
+      // mutation instead; Rust applies it atomically to the shared map.
+      const write = { __diting_op: op };
+      if (key !== undefined) write.key = key;
+      if (value !== undefined) write.value = value;
+      _OPS.op_storage_write(origin, JSON.stringify(write));
     } catch (e) { }
   };
   const ensureLoaded = () => {
@@ -75,7 +81,7 @@ function makeBacking(persistent) {
       const old = had ? data[k] : null;
       if (had && old === next) return;
       data[k] = next;
-      flushNow();
+      flushNow('set', k, next);
       if (persistent) notifyStorage(k, old, next);
     },
     removeItem(k) {
@@ -83,14 +89,14 @@ function makeBacking(persistent) {
       if (!Object.prototype.hasOwnProperty.call(data, k)) return;
       const old = data[k];
       delete data[k];
-      flushNow();
+      flushNow('remove', k);
       if (persistent) notifyStorage(k, old, null);
     },
     clear() {
       ensureLoaded();
       if (!Object.keys(data).length) return;
       for (const k of Object.keys(data)) delete data[k];
-      flushNow();
+      flushNow('clear');
       if (persistent) notifyStorage(null, null, null);
     },
     supportedPropertyNames() { ensureLoaded(); return Object.keys(data); },

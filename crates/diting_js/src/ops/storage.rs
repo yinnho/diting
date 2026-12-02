@@ -93,12 +93,13 @@ pub(super) fn op_set_cookie(state: &OpState, #[string] cookie_str: &str) {
 // localStorage persistence (obscura#629 class): the bootstrap store is a
 // plain JS map, so logins/flags a page keeps in localStorage died with the
 // process. The store now loads through op_storage_read on first access and
-// flushes (debounced JS-side) through op_storage_write; the authoritative
-// copy lives in this process-global map, mirrored to one JSON file per
-// origin under DITING_STORAGE_DIR (falling back to the cookie store
-// dir). sessionStorage deliberately stays memory-only — per-tab lifetime is
-// the spec'd behavior. Both locks recover from poison (#336): they are
-// process-wide, and the guarded sections are single insert/get calls.
+// flushes per-key mutations through op_storage_write; the authoritative copy
+// lives in this process-global map, mirrored to one JSON file per origin
+// under DITING_STORAGE_DIR (falling back to the cookie store dir). Mutation
+// writes, not whole-object snapshots, keep same-origin realms from clobbering
+// each other. sessionStorage deliberately stays memory-only — per-tab
+// lifetime is the spec'd behavior. Both locks recover from poison (#336):
+// they are process-wide, and the guarded sections are single insert/get calls.
 pub(super) static LOCAL_STORAGE: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -177,9 +178,53 @@ pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String
     serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json::Value) -> bool {
+    if let Some(op) = write.get("__diting_op").and_then(|v| v.as_str()) {
+        match op {
+            "set" => {
+                let Some(key) = write.get("key").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                let Some(value) = write.get("value").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                entries.insert(key.to_string(), value.to_string());
+            }
+            "remove" => {
+                let Some(key) = write.get("key").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                entries.remove(key);
+            }
+            "clear" => entries.clear(),
+            _ => return false,
+        }
+        return true;
+    }
+    // Pre-delta callers passed the realm's whole object. Keep that shape as a
+    // fallback for a stale injected bundle; current platform code always uses
+    // the mutation arm above.
+    match serde_json::from_value::<HashMap<String, String>>(write.clone()) {
+        Ok(snapshot) => {
+            *entries = snapshot;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn apply_storage_write_locked(
+    map: &mut HashMap<String, HashMap<String, String>>,
+    key: &str,
+    write: &serde_json::Value,
+) -> bool {
+    let entries = map.entry(key.to_string()).or_default();
+    apply_storage_write(entries, write)
+}
+
 #[diting_op]
 pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
-    let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(json) else {
+    let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
         return;
     };
     let partition = state
@@ -187,22 +232,24 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
         .borrow()
         .storage_partition
         .clone();
-    if let Some(part) = partition {
-        let key = format!("{part}::{origin}");
-        LOCAL_STORAGE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, entries);
-        return;
-    }
-    // Load-first: a write for a never-read origin must not be clobbered by
-    // the on-disk copy when the reader side initializes later.
-    storage_load_locked(origin);
-    LOCAL_STORAGE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(origin.to_string(), entries);
-    let Some(path) = storage_file(origin) else {
+    let partitioned = partition.is_some();
+    let key = match partition {
+        Some(part) => format!("{part}::{origin}"),
+        None => {
+            // Load-first: a write for a never-read origin must not be clobbered by
+            // the on-disk copy when the reader side initializes later.
+            storage_load_locked(origin);
+            origin.to_string()
+        }
+    };
+    let storage_path = if partitioned {
+        None
+    } else {
+        storage_file(origin)
+    };
+    let Some(path) = storage_path else {
+        let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        apply_storage_write_locked(&mut map, &key, &write);
         return;
     };
     if let Some(parent) = path.parent() {
@@ -218,12 +265,17 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
             return;
         }
     }
-    let payload = LOCAL_STORAGE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(origin)
-        .map(|entries| serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string()));
-    let Some(payload) = payload else { return };
+    // Keep the map lock through the file swap. The lock is what orders both
+    // the in-memory mutation and its serialized payload; dropping it before
+    // the write lets an older payload rename after a newer one.
+    let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !apply_storage_write_locked(&mut map, &key, &write) {
+        return;
+    }
+    let payload = map
+        .get(&key)
+        .map(|entries| serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string()))
+        .unwrap_or_else(|| "{}".to_string());
     // tmp + rename so a mid-write kill never leaves a truncated store;
     // 0600 to match the cookie store — this file carries login tokens too
     // (the xinzao-class session shape).
@@ -283,4 +335,69 @@ pub(crate) fn reset_local_storage_for_tests() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_storage_write;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn storage_delta_set_preserves_keys_written_by_other_realms() {
+        let mut entries = HashMap::from([("other".to_string(), "kept".to_string())]);
+        assert!(apply_storage_write(
+            &mut entries,
+            &json!({"__diting_op": "set", "key": "token", "value": "abc"})
+        ));
+        assert_eq!(
+            entries,
+            HashMap::from([
+                ("other".to_string(), "kept".to_string()),
+                ("token".to_string(), "abc".to_string())
+            ])
+        );
+    }
+
+    #[test]
+    fn storage_delta_remove_and_clear_do_not_resurrect_unrelated_keys() {
+        let mut entries = HashMap::from([
+            ("token".to_string(), "abc".to_string()),
+            ("other".to_string(), "kept".to_string()),
+        ]);
+        assert!(apply_storage_write(
+            &mut entries,
+            &json!({"__diting_op": "remove", "key": "token"})
+        ));
+        assert_eq!(
+            entries,
+            HashMap::from([("other".to_string(), "kept".to_string())])
+        );
+        assert!(apply_storage_write(
+            &mut entries,
+            &json!({"__diting_op": "clear"})
+        ));
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn storage_legacy_snapshot_still_replaces_and_malformed_delta_is_ignored() {
+        let mut entries = HashMap::from([("old".to_string(), "gone".to_string())]);
+        assert!(apply_storage_write(
+            &mut entries,
+            &json!({"fresh": "value"})
+        ));
+        assert_eq!(
+            entries,
+            HashMap::from([("fresh".to_string(), "value".to_string())])
+        );
+        assert!(!apply_storage_write(
+            &mut entries,
+            &json!({"__diting_op": "set", "key": "missing-value"})
+        ));
+        assert_eq!(
+            entries,
+            HashMap::from([("fresh".to_string(), "value".to_string())])
+        );
+    }
 }
