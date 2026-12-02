@@ -220,16 +220,57 @@ pub(super) fn nav_deadline_hit_before_commit(msg: &str) -> bool {
     msg.contains("not yet committed") || msg.contains("document fetch in flight")
 }
 
+/// Remaining navigation budget (ms) for a fallback retry leg, derived from
+/// `req_timeout_ms` minus elapsed time and a 4s post-navigation export margin.
+/// Returns `Ok(None)` when no caller timeout was supplied, `Ok(Some(ms))` when
+/// enough budget remains (>= 5s), or `Err(())` when retrying would blow past
+/// the caller's deadline.
+pub(super) fn remaining_retry_nav_ms(
+    started: std::time::Instant,
+    req_timeout_ms: Option<u64>,
+) -> std::result::Result<Option<u64>, ()> {
+    let Some(t) = req_timeout_ms.filter(|&v| v > 0) else {
+        return Ok(None);
+    };
+    let elapsed = started.elapsed().as_millis() as u64;
+    let left = t.saturating_sub(elapsed).saturating_sub(4_000);
+    if left < 5_000 {
+        Err(())
+    } else {
+        Ok(Some(left))
+    }
+}
+
 /// Build the proxy fallback leg shared by every retry arm: fresh proxied
-/// browser + page, cookies injected, full navigation deadline, tolerant of
-/// a committed-document deadline, and a route-table proxy win on success.
-/// Callers must have dropped the direct browser and its page first (V8
-/// isolates must be dropped in reverse creation order). `cause` prefixes
+/// browser + page, cookies injected, budget-bounded navigation deadline,
+/// tolerant of a committed-document deadline, and a route-table proxy win on
+/// success. Callers must have dropped the direct browser and its page first
+/// (V8 isolates must be dropped in reverse creation order). `cause` prefixes
 /// every error this can produce.
 pub(super) async fn proxy_retry_pair(
     req: &FetchRequest,
     cause: &str,
+    started: std::time::Instant,
 ) -> Result<(crate::page::Page, Browser)> {
+    let nav_ceiling_ms = match remaining_retry_nav_ms(started, req.timeout_ms) {
+        Ok(Some(left)) => {
+            let base = fetch_nav_ceiling_ms(
+                std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
+                &req.url,
+            );
+            base.min(left)
+        }
+        Ok(None) => effective_nav_ceiling_ms(
+            std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
+            &req.url,
+            req.timeout_ms,
+        ),
+        Err(()) => {
+            return Err(anyhow::anyhow!(
+                "{cause}; skipping proxy retry (caller timeout_ms budget exhausted)"
+            ));
+        }
+    };
     let browser2 = build_browser(true, &req.url, req.tls_fingerprint.as_deref())
         .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to start: {e}"))?;
     inject_cookies(&browser2, &req.cookies, &req.url);
@@ -237,11 +278,6 @@ pub(super) async fn proxy_retry_pair(
         .new_page()
         .await
         .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to open a page: {e}"))?;
-    let nav_ceiling_ms = effective_nav_ceiling_ms(
-        std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
-        &req.url,
-        req.timeout_ms,
-    );
     page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     // Same committed-document tolerance as the primary navigation above: a
     // deadline after commit still leaves a readable live page.
@@ -264,7 +300,27 @@ pub(super) async fn proxy_retry_pair(
 pub(super) async fn direct_retry_pair(
     req: &FetchRequest,
     cause: &str,
+    started: std::time::Instant,
 ) -> Result<(crate::page::Page, Browser)> {
+    let nav_ceiling_ms = match remaining_retry_nav_ms(started, req.timeout_ms) {
+        Ok(Some(left)) => {
+            let base = fetch_nav_ceiling_ms(
+                std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
+                &req.url,
+            );
+            base.min(left)
+        }
+        Ok(None) => effective_nav_ceiling_ms(
+            std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
+            &req.url,
+            req.timeout_ms,
+        ),
+        Err(()) => {
+            return Err(anyhow::anyhow!(
+                "{cause}; skipping direct retry (caller timeout_ms budget exhausted)"
+            ));
+        }
+    };
     let browser2 = build_browser_direct(req.tls_fingerprint.as_deref())
         .map_err(|e| anyhow::anyhow!("{cause}; direct retry failed to start: {e}"))?;
     inject_cookies(&browser2, &req.cookies, &req.url);
@@ -272,11 +328,6 @@ pub(super) async fn direct_retry_pair(
         .new_page()
         .await
         .map_err(|e| anyhow::anyhow!("{cause}; direct retry failed to open a page: {e}"))?;
-    let nav_ceiling_ms = effective_nav_ceiling_ms(
-        std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
-        &req.url,
-        req.timeout_ms,
-    );
     page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     if let Err(e) = page2.goto(&req.url).await {
         if !e.to_string().contains("document committed") {

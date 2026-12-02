@@ -85,6 +85,7 @@ struct DomMdConverter {
     base_stack: Vec<Url>,
     list_counters: Vec<Option<u64>>,
     in_pre: bool,
+    in_cell: bool,
 }
 
 impl DomMdConverter {
@@ -98,6 +99,7 @@ impl DomMdConverter {
             base_stack,
             list_counters: Vec::new(),
             in_pre: false,
+            in_cell: false,
         }
     }
 
@@ -177,6 +179,12 @@ impl DomMdConverter {
                 }
                 // KaTeX duplicates formulas in `.katex-html` alongside `.katex-mathml`.
                 if has_class(el, "katex-html") {
+                    return;
+                }
+                // Inside table cells, skip hidden / visually-hidden sort-control
+                // labels (MUI, HeroUI, Syncfusion, RSuite) so cells stay clean.
+                // Outside tables, keep `.sr-only` headings & collapsed tabs intact.
+                if self.in_cell && is_hidden_in_cell(el) {
                     return;
                 }
 
@@ -546,11 +554,8 @@ impl DomMdConverter {
             return;
         }
 
-        let col_count = if use_colindex && max_col_index > 0 {
-            max_col_index
-        } else {
-            rows.iter().map(|r| r.len()).max().unwrap_or(0)
-        };
+        let max_row_len = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let col_count = max_col_index.max(max_row_len);
         if col_count == 0 {
             return;
         }
@@ -558,7 +563,8 @@ impl DomMdConverter {
         self.ensure_blank_line();
         for (ri, r) in rows.iter().enumerate() {
             let mut placed = vec![String::new(); col_count];
-            if use_colindex {
+            let row_has_colindex = use_colindex && r.iter().any(|(ci, _)| *ci > 0);
+            if row_has_colindex {
                 for (ci, txt) in r {
                     if *ci > 0 && *ci <= col_count {
                         placed[*ci - 1] = txt.clone();
@@ -585,6 +591,7 @@ impl DomMdConverter {
 
     fn render_cell_md(&self, cell_node: NodeRef<'_, Node>) -> String {
         let mut sub = DomMdConverter::new(self.current_base().cloned());
+        sub.in_cell = true;
         for c in cell_node.children() {
             sub.node(c);
         }
@@ -686,6 +693,40 @@ fn collect_row_cells<'a>(row: NodeRef<'a, Node>, out: &mut Vec<NodeRef<'a, Node>
 fn has_class(el: &crate::htmlq::Element, target: &str) -> bool {
     el.attr("class")
         .is_some_and(|c| c.split_whitespace().any(|tok| tok == target))
+}
+
+fn is_hidden_in_cell(el: &crate::htmlq::Element) -> bool {
+    if el.attr("hidden").is_some() {
+        return true;
+    }
+    if let Some(style) = el.attr("style") {
+        let lower = style.to_ascii_lowercase();
+        if lower.split(';').any(|d| {
+            d.split_once(':').is_some_and(|(k, v)| {
+                k.trim() == "display" && v.trim().trim_end_matches("!important").trim() == "none"
+            })
+        }) {
+            return true;
+        }
+    }
+    if let Some(cls) = el.attr("class") {
+        for tok in cls.split_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "sr-only"
+                    | "visually-hidden"
+                    | "visuallyhidden"
+                    | "cdk-visually-hidden"
+                    | "a11y-hidden"
+            ) || low.ends_with("-visuallyhidden")
+                || low.ends_with("_visuallyhidden")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn find_code_lang(pre: NodeRef<'_, Node>) -> Option<String> {
@@ -886,5 +927,27 @@ mod tests {
             md.contains("Great product.\nLoad More") || md.contains("Great product.\n\nLoad More"),
             "button kept on own line: {md}"
         );
+    }
+
+    #[test]
+    fn handles_partial_colindex_and_hides_cell_sr_only_sort_labels() {
+        let exp = mk_exported(
+            r#"<div role="grid">
+                <div role="row">
+                    <div role="columnheader">Name<span class="MuiTableSortLabel-visuallyHidden">sorted descending</span></div>
+                    <div role="columnheader">Score<span style="display: none">hidden</span></div>
+                </div>
+                <div role="row">
+                    <div role="gridcell" aria-colindex="1">Alice</div>
+                    <div role="gridcell" aria-colindex="2">99</div>
+                </div>
+            </div>"#,
+            "https://example.org/",
+        );
+        let md = convert_exported_dom(&exp, &MdConvertOptions::default());
+        assert!(md.contains("| Name | Score |"), "got: {md}");
+        assert!(md.contains("| Alice | 99 |"), "got: {md}");
+        assert!(!md.contains("sorted descending"), "got: {md}");
+        assert!(!md.contains("hidden"), "got: {md}");
     }
 }

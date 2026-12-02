@@ -240,6 +240,20 @@ globalThis.HTMLUnknownElement = {
   },
 }.HTMLUnknownElement;
 function _navigateFormSubmit(el, submitter) {
+  // WHATWG HTML §4.10.21.3: a form targeting a named browsing context
+  // (e.g. a hidden analytics iframe `<iframe name="fb_...">`) or `_blank`
+  // must NOT navigate the top-level document.
+  const target = (
+    (submitter && submitter.getAttribute && submitter.getAttribute('formtarget')) ||
+    el.getAttribute('target') ||
+    ''
+  ).trim();
+  if (target) {
+    const tl = target.toLowerCase();
+    if (tl !== '_self' && tl !== '_top' && tl !== '_parent') {
+      return;
+    }
+  }
   const action = (submitter && submitter.getAttribute && submitter.getAttribute('formaction')) || el.getAttribute('action') || '';
   const method = ((submitter && submitter.getAttribute && submitter.getAttribute('formmethod')) || el.getAttribute('method') || 'GET').toUpperCase();
   const enctype = ((submitter && submitter.getAttribute && submitter.getAttribute('formenctype')) || el.getAttribute('enctype') || '').toLowerCase();

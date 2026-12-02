@@ -32,20 +32,22 @@ while(q.length&&frames.length<64){
   var cur=q.shift(),doc=cur[0],pbase=cur[1],depth=cur[2];
   if(!doc||seen.has(doc)||depth>4)continue;
   seen.add(doc);
-  var ifs=[];try{ifs=doc.querySelectorAll('iframe');}catch(e){}
+  var ifs=[];try{ifs=doc.querySelectorAll('iframe, frame');}catch(e){}
   for(var i=0;i<ifs.length&&frames.length<64;i++){
     var f=ifs[i],fnid=f._nid;
     if(!fnid)continue;
     var cd=null;try{cd=f._iframeDoc||f.contentDocument;}catch(e){}
-    if(!cd||!cd._nid||seen.has(cd))continue;
+    if(!cd||seen.has(cd))continue;
+    var dnid=cd._nid||(cd._root&&cd._root._nid)||(cd.documentElement&&cd.documentElement._nid)||0;
+    if(!dnid)continue;
     var cbase='';
-    try{cbase=cd.baseURI||cd.URL||'';}catch(e){}
+    try{cbase=cd._url||cd.baseURI||cd.URL||'';}catch(e){}
     if(!cbase||cbase==='about:blank'||cbase==='about:srcdoc'){
       var src=(f.getAttribute('src')||'').trim();
       if(src&&src!=='about:blank'){try{cbase=new URL(src,pbase).href;}catch(e){cbase=pbase;}}
       else cbase=pbase;
     }
-    frames.push([fnid,cd._nid,cbase]);
+    frames.push([fnid,dnid,cbase]);
     q.push([cd,cbase,depth+1]);
   }
 }

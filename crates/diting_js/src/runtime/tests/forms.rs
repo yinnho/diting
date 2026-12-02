@@ -884,6 +884,38 @@ fn test_form_submit_bypasses_event_request_submit_fires_it() {
 }
 
 #[test]
+fn test_form_submit_with_named_or_blank_target_does_not_hijack_top_frame() {
+    let mut rt = setup_runtime(
+        r#"
+        <iframe name="fb_pixel"></iframe>
+        <form id="pixel" target="fb_pixel" action="https://www.facebook.com/tr/" method="POST">
+            <input name="ev" value="PageView">
+        </form>
+        <form id="blank" target="_blank" action="https://example.org/new" method="GET"></form>
+        <form id="self" target="_self" action="https://example.org/next" method="GET"></form>
+        "#,
+    );
+    rt.evaluate("document.getElementById('pixel').submit();")
+        .unwrap();
+    assert!(
+        rt.take_pending_navigation().is_none(),
+        "form targeting named iframe must not hijack top-level navigation"
+    );
+    rt.evaluate("document.getElementById('blank').submit();")
+        .unwrap();
+    assert!(
+        rt.take_pending_navigation().is_none(),
+        "form targeting _blank must not hijack top-level navigation"
+    );
+    rt.evaluate("document.getElementById('self').submit();")
+        .unwrap();
+    assert!(
+        rt.take_pending_navigation().is_some(),
+        "form targeting _self must still queue top-level navigation"
+    );
+}
+
+#[test]
 fn test_select_parity_type_selectedindex_add_no_change_on_assign() {
     // Upstream 5308e04: select/textarea report fixed IDL types;
     // a single select implicitly selects its first option (a multiple

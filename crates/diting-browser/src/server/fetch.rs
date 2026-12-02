@@ -272,6 +272,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                             &format!(
                                 "direct navigation starved {starve_ms}ms at the checkpoint ({why})"
                             ),
+                            started,
                         )
                         .await?;
                         page = page2;
@@ -343,6 +344,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         &format!(
                             "direct navigation starved {starve_ms}ms before the document committed"
                         ),
+                        started,
                     )
                     .await?;
                     page = page2;
@@ -362,6 +364,8 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     // the next fetch goes straight to the proxy. The geo-stub
                     // retry below is the content-level sibling of this block.
                     note_direct_navigation_outcome(&req.url, direct_leg, false);
+                    let nav_deadline = msg.contains("navigation timed out")
+                        || nav_deadline_hit_before_commit(&msg);
                     let transport = msg.contains("Connect")
                         || msg.contains("TimedOut")
                         || msg.contains("timed out")
@@ -379,14 +383,15 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         drop(page);
                         drop(browser);
                         let cause = format!("direct navigation failed ({msg})");
-                        let (page2, browser2) = proxy_retry_pair(&req, &cause).await?;
+                        let (page2, browser2) = proxy_retry_pair(&req, &cause, started).await?;
                         page = page2;
                         browser = browser2;
                         direct_leg = false;
-                    } else if !direct_leg && !req.use_proxy {
-                        // Bidirectional self-healing: proxy leg failed on
-                        // upstream proxy / transport error — clear any stale
-                        // proxy sentence and retry direct once.
+                    } else if !direct_leg && !req.use_proxy && !nav_deadline {
+                        // Bidirectional self-healing: proxy leg failed on an
+                        // upstream proxy / transport error (not our own nav
+                        // deadline) — clear any stale proxy sentence and retry
+                        // direct once within the remaining caller budget.
                         tracing::info!(url = %req.url, "fetch: proxy navigation died at transport ({msg}); retrying direct");
                         if let Some(host) = diting::route_table::host_of(&req.url) {
                             diting::route_table::note_direct(&host, true);
@@ -394,7 +399,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         drop(page);
                         drop(browser);
                         let cause = format!("proxy navigation failed ({msg})");
-                        let (page2, browser2) = direct_retry_pair(&req, &cause).await?;
+                        let (page2, browser2) = direct_retry_pair(&req, &cause, started).await?;
                         page = page2;
                         browser = browser2;
                         direct_leg = true;
@@ -426,14 +431,14 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 drop(page);
                 drop(browser);
                 let cause = format!("direct leg geo-redirected to {landed}");
-                if let Ok((page2, browser2)) = proxy_retry_pair(&req, &cause).await {
+                if let Ok((page2, browser2)) = proxy_retry_pair(&req, &cause, started).await {
                     page = page2;
                     browser = browser2;
                     direct_leg = false;
                 } else {
                     // Best-effort: if proxy fails on geo-redirect, re-open direct
                     // so caller still gets the page rather than a hard error.
-                    let (page2, browser2) = direct_retry_pair(&req, &cause).await?;
+                    let (page2, browser2) = direct_retry_pair(&req, &cause, started).await?;
                     page = page2;
                     browser = browser2;
                 }
@@ -537,7 +542,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 });
                 drop(page);
                 drop(browser);
-                let (page2, _browser2) = proxy_retry_pair(&req, "geo-block stub").await?;
+                let (page2, _browser2) = proxy_retry_pair(&req, "geo-block stub", started).await?;
                 page = page2;
                 // _browser2 may drop here: Page owns its Arc<BrowserContext>,
                 // the page outlives the factory that built it.
