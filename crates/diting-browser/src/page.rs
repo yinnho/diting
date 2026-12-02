@@ -292,6 +292,10 @@ impl Page {
             .await
     }
 
+    pub async fn wait_dom_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
+        self.inner.wait_dom_stable(min_ms, tail_budget_ms).await
+    }
+
     /// One background event-loop slice (pump, then park when quiescent).
     /// See [`diting::diting_browser::Page::pump_event_loop_slice`].
     pub async fn pump_event_loop_slice(&mut self, ms: u64) {

@@ -280,6 +280,8 @@ async fn scrape_with_fetch(
         format: format.clone(),
         selector: req.selector.clone(),
         wait_secs,
+        wait_until: None,
+        timeout_ms: None,
         use_proxy: false,
         cookies: vec![],
         max_chars: 0, // Firecrawl clients expect full content.

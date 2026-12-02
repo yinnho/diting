@@ -241,7 +241,7 @@ impl Page {
         }
         match self.http_client.accept_language.try_read() {
             Ok(lang) => lang.clone(),
-            Err(_) => "zh-CN,zh;q=0.9".to_string(),
+            Err(_) => diting_env::locale::default_accept_language(),
         }
     }
 

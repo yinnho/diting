@@ -22,6 +22,18 @@ use crate::{
 };
 use anyhow::{Context, Result};
 
+/// Explicit page readiness condition for `/fetch` (`domcontentloaded`, `load`,
+/// `networkidle`, `domstable`, `done`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchWaitUntil {
+    DomContentLoaded,
+    Load,
+    NetworkIdle,
+    DomStable,
+    Done,
+}
+
 /// Geo-block stub probe. netflix-class sites answer a direct (CN-exit)
 /// request with a bare server-rendered shell — netflix's is literally
 /// "Not Available" at 13 chars — while the same URL through the proxy
@@ -500,23 +512,26 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 }
             }
 
-            if let Some(wait) = req.wait_secs {
-                // Floor, not ceiling: late hydration work (chunk fetches
-                // through a slow tunnel) keeps mutating the page after a
-                // by-duration settle goes idle — wait until content stops
-                // changing (see Page::settle_content_stable). But the tail
-                // is budget-aware: the harness worker kills a /fetch at 27s,
-                // and pages whose navigation alone ran 23-26s (kubernetes.io
-                // family through the CN tunnel) had the tail's fresh 9s
-                // pushed them over — three run3 passes flipped to timeouts.
-                // Spend only what's left of a 23s overall budget, leaving
-                // extraction+transfer room; 0 left means the floor alone
-                // decides (an explicit wait_secs=30 still gets its 30s —
-                // the caller's floor is never cut, only our extra tail).
-                const FETCH_TAIL_DEADLINE_MS: u64 = 23_000;
-                let spent = started.elapsed().as_millis() as u64;
-                let tail_budget = FETCH_TAIL_DEADLINE_MS.saturating_sub(spent);
-                page.settle_content_stable(wait * 1000, tail_budget).await;
+            let deadline_ms = req
+                .timeout_ms
+                .map(|t| t.saturating_sub(3_000))
+                .unwrap_or(23_000);
+            let spent = started.elapsed().as_millis() as u64;
+            let tail_budget = deadline_ms.saturating_sub(spent);
+            match req.wait_until {
+                Some(FetchWaitUntil::DomContentLoaded) => {}
+                Some(FetchWaitUntil::Load) => {
+                    page.settle(200).await;
+                }
+                Some(FetchWaitUntil::DomStable) | Some(FetchWaitUntil::NetworkIdle) => {
+                    let floor_ms = req.wait_secs.unwrap_or(0) * 1000;
+                    page.wait_dom_stable(floor_ms, tail_budget).await;
+                }
+                Some(FetchWaitUntil::Done) | None => {
+                    if let Some(wait) = req.wait_secs {
+                        page.settle_content_stable(wait * 1000, tail_budget).await;
+                    }
+                }
             }
             let use_dom_md = req.format == OutputFormat::Markdown
                 && !std::env::var("DITING_MD_PIPELINE")

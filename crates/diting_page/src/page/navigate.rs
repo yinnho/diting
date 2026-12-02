@@ -634,6 +634,56 @@ impl Page {
         }
     }
 
+    /// Event-driven DOM stability wait (`wait_until: "domstable"`): watches
+    /// `dom_epoch()` (every DOM/attribute/shadow mutation without walking
+    /// `innerText`), pending ES module loads, and queued JS navigations until
+    /// mutations stay quiet for `WINDOW_MS` or `tail_budget_ms` expires.
+    pub async fn wait_dom_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
+        const MAX_TAIL_MS: u64 = 12_000;
+        const WINDOW_MS: u64 = 500;
+        if min_ms > 0 {
+            self.settle(min_ms).await;
+        }
+        let tail = MAX_TAIL_MS.min(tail_budget_ms);
+        if tail == 0 {
+            return;
+        }
+        let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
+        let window = tokio::time::Duration::from_millis(WINDOW_MS);
+        let mut last_epoch = self.dom_epoch();
+        let mut quiet_since: Option<tokio::time::Instant> = None;
+        loop {
+            if tokio::time::Instant::now() >= cap {
+                return;
+            }
+            self.settle(WINDOW_MS).await;
+            if self.has_pending_navigation() {
+                if let Err(e) = self.process_pending_navigation().await {
+                    tracing::warn!("wait_dom_stable: JS navigation failed: {}", e);
+                }
+                last_epoch = self.dom_epoch();
+                quiet_since = None;
+                continue;
+            }
+            let busy = self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.has_pending_module_load());
+            let epoch = self.dom_epoch();
+            let now = tokio::time::Instant::now();
+            if epoch != last_epoch || busy {
+                last_epoch = epoch;
+                quiet_since = None;
+                continue;
+            }
+            match quiet_since {
+                None => quiet_since = Some(now),
+                Some(t) if now.duration_since(t) >= window => return,
+                Some(_) => {}
+            }
+        }
+    }
+
     /// `document.body.innerText.length` as a cheap content fingerprint for
     /// [`settle_content_stable`]. Errors (no body / wedged realm) read as 0,
     /// which is as comparable as any other constant.

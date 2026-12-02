@@ -23,6 +23,16 @@ pub struct FetchRequest {
     pub selector: Option<String>,
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// Explicit page readiness condition (`domcontentloaded`, `load`,
+    /// `networkidle`, `domstable`, `done`). Overrides the default `wait_secs`
+    /// heuristic when supplied.
+    #[serde(default)]
+    pub wait_until: Option<crate::server::FetchWaitUntil>,
+    /// Caller's overall deadline budget in milliseconds. Drives the settle
+    /// tail cap instead of a hardcoded 23s cutoff so slow SPAs under a 45s
+    /// budget aren't cut short prematurely.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
     /// Route through DITING_PROXY. Default false (direct) — set true for
     /// foreign sites that are blocked or slow without a proxy.
     #[serde(default)]
@@ -600,6 +610,8 @@ mod tests {
             format: OutputFormat::Markdown,
             selector: None,
             wait_secs: None,
+            wait_until: None,
+            timeout_ms: None,
             use_proxy: false,
             cookies: vec![],
             max_chars: 50000,

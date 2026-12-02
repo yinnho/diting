@@ -359,10 +359,7 @@ impl HttpClient {
                 std::env::var("DITING_UA")
                     .unwrap_or_else(|_| diting_env::chrome_target::UA_DEFAULT.to_string()),
             ),
-            accept_language: RwLock::new(
-                std::env::var("DITING_ACCEPT_LANGUAGE")
-                    .unwrap_or_else(|_| "zh-CN,zh;q=0.9".to_string()),
-            ),
+            accept_language: RwLock::new(diting_env::locale::default_accept_language()),
             lang_pinned: std::sync::atomic::AtomicBool::new(
                 std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some(),
             ),
@@ -869,8 +866,9 @@ impl HttpClient {
             );
             headers.insert(
                 diting_wire::header::ACCEPT_LANGUAGE,
-                HeaderValue::from_str(&lang)
-                    .unwrap_or_else(|_| HeaderValue::from_static("zh-CN,zh;q=0.9")),
+                HeaderValue::from_str(&lang).unwrap_or_else(|_| {
+                    HeaderValue::from_static(diting_env::locale::FALLBACK_ACCEPT_LANGUAGE)
+                }),
             );
             headers.insert(
                 HeaderName::from_static("sec-ch-ua"),

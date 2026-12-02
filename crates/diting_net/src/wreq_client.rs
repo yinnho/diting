@@ -393,10 +393,7 @@ impl StealthHttpClient {
                 std::env::var("DITING_UA")
                     .unwrap_or_else(|_| diting_env::chrome_target::UA_DEFAULT.to_string()),
             ),
-            accept_language: RwLock::new(
-                std::env::var("DITING_ACCEPT_LANGUAGE")
-                    .unwrap_or_else(|_| "zh-CN,zh;q=0.9".to_string()),
-            ),
+            accept_language: RwLock::new(diting_env::locale::default_accept_language()),
             lang_pinned: AtomicBool::new(std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some()),
             allow_private_network: allow_flag,
             block_trackers: crate::blocklist::block_trackers_from_env(),

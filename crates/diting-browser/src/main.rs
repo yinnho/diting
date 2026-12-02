@@ -898,6 +898,8 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
             format: OutputFormat::Markdown,
             selector: None,
             wait_secs: None,
+            wait_until: None,
+            timeout_ms: None,
             use_proxy: false,
             cookies: vec![],
             max_chars: 500,
