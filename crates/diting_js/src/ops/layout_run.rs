@@ -217,6 +217,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         cached_ident = Some(pass1);
     }
     let mut container_extended = false;
+    let mut probe_solved = None;
     // @container needs a probe solve. A Mock page skips it and keeps the
     // pass-1 cascade.
     if solve && !containers.is_empty() {
@@ -242,7 +243,9 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                     network_bytes,
                     Some(doc_url.as_str()),
                 );
-                probe.dom_boxes()
+                let boxes = probe.dom_boxes();
+                probe_solved = Some(probe);
+                boxes
             }
         };
         let plan =
@@ -349,15 +352,21 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                 Some(&bytes_map)
             };
         let doc_url = gs.document.url();
-        let solved = diting_layout::layout_solve(
-            dom,
-            &styles_map,
-            &fonts,
-            viewport_width,
-            viewport_height,
-            network_bytes,
-            Some(doc_url.as_str()),
-        );
+        // The container probe solved exactly these inputs. When it gated no
+        // extra rules into the cascade the final solve is bit-identical, so
+        // hand the probe forward instead of paying a second full-page solve.
+        let solved = match probe_solved.take() {
+            Some(probe) if !container_extended => probe,
+            _ => diting_layout::layout_solve(
+                dom,
+                &styles_map,
+                &fonts,
+                viewport_width,
+                viewport_height,
+                network_bytes,
+                Some(doc_url.as_str()),
+            ),
+        };
         drop(bytes_map);
         gs.solves.set(gs.solves.get() + 1);
         let canvases = gs.canvas_images.borrow();

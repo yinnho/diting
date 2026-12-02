@@ -333,6 +333,13 @@ pub(crate) struct DomTreeInner {
     /// oriented), this one exists for caches whose inputs are the document
     /// CONTENT itself, e.g. the xpath snapshot cache in diting_js.
     mutate_gen: u64,
+    /// Sticky: set the first time ANY `<base>` element is allocated, never
+    /// cleared. While false no `<base href>` can exist, so the document
+    /// base URL is the document URL and callers skip the O(N) `base[href]`
+    /// tree scan (resolving every relative URL used to pay it — O(N^2) on
+    /// a Vue/Nuxt mount). Conservative by construction: once true it only
+    /// means "scan", the old behaviour.
+    base_ever: bool,
     /// Structural/attribute mutations since the last incremental selector
     /// match sync — see [`super::selector::MatchDirty`]. Stamped by the
     /// mutation methods themselves so no caller can forget.
@@ -392,6 +399,7 @@ impl DomTree {
                 epoch_gen: 0,
                 layout_epoch_gen: 0,
                 mutate_gen: 0,
+                base_ever: false,
                 match_dirty: MatchDirty::default(),
                 match_cache: None,
                 style_memo: None,
@@ -460,6 +468,12 @@ impl DomTree {
         self.inner.borrow().mutate_gen
     }
 
+    /// False only while no `<base>` element has ever been allocated in this
+    /// tree (see `base_ever`): the fast negative for `<base href>` lookups.
+    pub fn may_have_base(&self) -> bool {
+        self.inner.borrow().base_ever
+    }
+
     pub fn set_quirks(&self, quirks: bool) {
         let mut inner = self.inner.borrow_mut();
         inner.quirks = quirks;
@@ -495,6 +509,11 @@ impl DomTree {
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
 
+        if let NodeData::Element { ref name, .. } = data {
+            if name.local.as_str() == "base" {
+                inner.base_ever = true;
+            }
+        }
         if let NodeData::Element { ref attrs, .. } = data {
             if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_str() == "id") {
                 // Keep the FIRST element created with a given id. Parse order is

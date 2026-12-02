@@ -33,17 +33,11 @@ class Node {
   get isConnected() { return _OPS.op_is_connected(this._nid); }
   // https://dom.spec.whatwg.org/#dom-node-baseuri
   get baseURI() {
+    // Document base URL op: document URL with the first <base href> folded
+    // in, O(1) while no <base> was ever allocated (was a per-call
+    // querySelector("base[href]") tree scan).
     try {
-      const doc = globalThis.document;
-      const docUrl = (doc && doc.URL) || "";
-      const baseEl = (doc && doc.querySelector) ? doc.querySelector("base[href]") : null;
-      if (baseEl) {
-        const href = baseEl.getAttribute("href");
-        if (href) {
-          return docUrl ? new URL(href, docUrl).href : href;
-        }
-      }
-      return docUrl;
+      return _domParse("document_base_url") || (globalThis.document && globalThis.document.URL) || "";
     } catch (e) {
       return "";
     }
@@ -1165,7 +1159,7 @@ class Element extends Node {
     const cell = this._nid | 0;
     const col = ((cell * 7) | 0) % COLS;
     const row = (((cell * 13) | 0) >> 0) % rowsPerScreen;
-    return new DOMRect(10 + col * GX, 10 + row * GY, CW, CH);
+    return new DOMRect(10 + col * GX, 10 + row * GY, _ditingInlinePx(this, "width", CW), _ditingInlinePx(this, "height", CH));
   }
   getClientRects() { return [this.getBoundingClientRect()]; }
   // cssom-view checkVisibility (spec): an element with no box is not
@@ -1454,7 +1448,7 @@ function _elExtent(el, axis, fallback) {
   if (m) return m[axis];
   const box = _ditingLayoutBox(el);
   if (box) return Math.round(box[axis]);
-  return fallback;
+  return Math.round(_ditingInlinePx(el, axis === "w" ? "width" : "height", fallback));
 }
 function _rootScrollMax(el, axis) {
   if (!_isViewportRoot(el)) return null;

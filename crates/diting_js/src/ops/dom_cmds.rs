@@ -171,14 +171,19 @@ pub(crate) fn dom_cmd_document(
         // resolve against — upstream obscura #658. document.URL and origin
         // checks stay on the plain "document_url".
         "document_base_url" => {
-            let base = dom
-                .query_selector("base[href]")
-                .ok()
-                .flatten()
-                .and_then(|nid| {
-                    dom.get_node(nid)
-                        .and_then(|n| n.get_attribute("href").map(|v| v.to_string()))
-                });
+            // `may_have_base` is the O(1) negative: no <base> was ever
+            // allocated, so skip the full-tree `base[href]` scan.
+            let base = if dom.may_have_base() {
+                dom.query_selector("base[href]")
+                    .ok()
+                    .flatten()
+                    .and_then(|nid| {
+                        dom.get_node(nid)
+                            .and_then(|n| n.get_attribute("href").map(|v| v.to_string()))
+                    })
+            } else {
+                None
+            };
             let doc_url = gs.document.url();
             let folded = base.and_then(|href| {
                 url::Url::parse(&doc_url)

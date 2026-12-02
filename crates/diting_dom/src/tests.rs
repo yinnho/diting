@@ -324,6 +324,21 @@ mod tree_tests {
     }
 
     #[test]
+    fn may_have_base_is_sticky_and_only_trips_on_base_elements() {
+        // Fast negative for the document-base-URL lookup: false until a
+        // <base> is allocated, then true forever (even after it is freed).
+        let tree = DomTree::new();
+        assert!(!tree.may_have_base());
+        let _div = element(&tree, "div");
+        let _a = element(&tree, "a");
+        assert!(!tree.may_have_base(), "non-base elements must not trip it");
+        let base = element(&tree, "base");
+        assert!(tree.may_have_base());
+        tree.detach(base);
+        assert!(tree.may_have_base(), "sticky: never cleared");
+    }
+
+    #[test]
     fn epoch_moves_across_bulk_pure_removals() {
         // #124: the epoch used to pack (nodes.len() << 8) | (free_list.len()
         // & 0xFF), and pure removals never shrink the node Vec — so exactly

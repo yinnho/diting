@@ -188,6 +188,45 @@ pub fn container_plan(
     ContainerPlan { extra_rules, gates }
 }
 
+/// Flat CSR-shaped rule buckets for one cascade pass. The inverted index
+/// used to be `Vec<Vec<(rule, specificity)>>`: on real pages that meant one
+/// tiny allocation per matched element per pass, and dropping thousands of
+/// those tiny vecs cost more than the cascade itself when a SPA forced
+/// repeated layout invalidations. Two large allocations preserve the same
+/// ordering (outer loop stays ascending rule index) without the churn.
+struct RuleBuckets {
+    offsets: Vec<usize>,
+    entries: Vec<(usize, u32)>,
+}
+
+impl RuleBuckets {
+    /// `rows` are `(node slot, rule index, specificity)`, emitted rule-major
+    /// (ascending rule index). That input order is what makes each node's
+    /// bucket come out in cascade order without a per-node sort.
+    fn build(node_slots: usize, rows: &[(usize, usize, u32)]) -> Self {
+        let mut counts = vec![0usize; node_slots];
+        for &(slot, _, _) in rows {
+            counts[slot] += 1;
+        }
+        let mut offsets = vec![0usize; node_slots + 1];
+        for slot in 0..node_slots {
+            offsets[slot + 1] = offsets[slot] + counts[slot];
+        }
+        let mut entries = vec![(0usize, 0u32); rows.len()];
+        let mut cursor = offsets[..node_slots].to_vec();
+        for &(slot, ri, spec) in rows {
+            let at = cursor[slot];
+            entries[at] = (ri, spec);
+            cursor[slot] = at + 1;
+        }
+        Self { offsets, entries }
+    }
+
+    fn get(&self, slot: usize) -> &[(usize, u32)] {
+        &self.entries[self.offsets[slot]..self.offsets[slot + 1]]
+    }
+}
+
 pub fn compute_styles(
     tree: &DomTree,
     rules: &[diting_css::ParsedRule],
@@ -240,8 +279,8 @@ fn compute_styles_impl(
     fn visit(
         tree: &DomTree,
         rules: &[diting_css::ParsedRule],
-        node_rules: &[Vec<(usize, u32)>],
-        node_pseudo: &[[Vec<(usize, u32)>; 2]],
+        node_rules: &RuleBuckets,
+        node_pseudo: &[RuleBuckets; 2],
         has_pseudo: bool,
         keyframes: &diting_css::KeyframesMap,
         css_time: Option<f64>,
@@ -263,7 +302,8 @@ fn compute_styles_impl(
         else {
             return;
         };
-        let matched_idx: Vec<(usize, u32)> = node_rules[nid.index()]
+        let matched_idx: Vec<(usize, u32)> = node_rules
+            .get(nid.index())
             .iter()
             .copied()
             .filter(|&(ri, _)| {
@@ -358,7 +398,7 @@ fn compute_styles_impl(
             pseudo_pair.before = pseudo_styles(
                 tree,
                 rules,
-                &node_pseudo[nid.index()][0],
+                node_pseudo[0].get(nid.index()),
                 nid,
                 &cs,
                 root_fs,
@@ -473,7 +513,7 @@ fn compute_styles_impl(
             pseudo_pair.after = pseudo_styles(
                 tree,
                 rules,
-                &node_pseudo[nid.index()][1],
+                node_pseudo[1].get(nid.index()),
                 nid,
                 &cs,
                 root_fs,
@@ -622,23 +662,28 @@ fn compute_styles_impl(
     // cascade order exactly. Rules without a parsed specificity drop here,
     // the same None the old per-element filter_map returned for them.
     let node_slots = tree.node_slot_count();
-    let mut node_rules: Vec<Vec<(usize, u32)>> = vec![Vec::new(); node_slots];
-    let mut node_pseudo: Vec<[Vec<(usize, u32)>; 2]> = vec![[Vec::new(), Vec::new()]; node_slots];
+    let mut normal_rows = Vec::new();
+    let mut pseudo_rows = [Vec::new(), Vec::new()];
     for (ri, _) in rules.iter().enumerate() {
         let spec = sets.specificity.get(ri).copied().flatten();
         if let (Some(spec), Some(hits)) = (spec, sets.hits.get(&ri)) {
             for &hi in hits {
-                node_rules[hi].push((ri, spec));
+                normal_rows.push((hi, ri, spec));
             }
         }
         if let (Some(spec), Some(slots)) = (spec, sets.pseudo_hits.get(&ri)) {
             for (slot, hits) in slots.iter().enumerate() {
                 for &hi in hits {
-                    node_pseudo[hi][slot].push((ri, spec));
+                    pseudo_rows[slot].push((hi, ri, spec));
                 }
             }
         }
     }
+    let node_rules = RuleBuckets::build(node_slots, &normal_rows);
+    let node_pseudo = [
+        RuleBuckets::build(node_slots, &pseudo_rows[0]),
+        RuleBuckets::build(node_slots, &pseudo_rows[1]),
+    ];
     let has_pseudo = !sets.pseudo_hits.is_empty();
     let t_buckets = t_styles.elapsed();
 
@@ -712,7 +757,7 @@ fn compute_styles_impl(
         m.finish(tree);
     }
     if styles_trace {
-        let total_matched: usize = node_rules.iter().map(|v| v.len()).sum();
+        let total_matched: usize = node_rules.entries.len();
         let (a_cascade, a_pseudo, a_children) = (
             T_CASCADE.with(|c| c.get()),
             T_PSEUDO.with(|c| c.get()),

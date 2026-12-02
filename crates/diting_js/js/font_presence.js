@@ -212,6 +212,34 @@ function _ditingLayoutBox(el) {
   return null;
 }
 
+// Fast O(1) inline CSS dimension reader for LayoutPolicy::Mock fallback so
+// virtualized scroll containers (PrimeVue/PrimeNG/Vuetify/MUI) read their
+// authored px/rem/vh/vw height/width instead of hardcoded 20x100 defaults.
+function _ditingInlinePx(el, prop, fallback) {
+  try {
+    const raw = el && el.getAttribute ? el.getAttribute("style") : null;
+    if (!raw || raw.indexOf(prop) < 0) return fallback;
+    let found = null;
+    const parts = raw.split(";");
+    for (let i = 0; i < parts.length; i++) {
+      const colon = parts[i].indexOf(":");
+      if (colon < 0) continue;
+      if (parts[i].slice(0, colon).trim().toLowerCase() !== prop) continue;
+      const val = parts[i].slice(colon + 1).replace(/!important\s*$/i, "").trim().toLowerCase();
+      let n = NaN;
+      if (val.endsWith("px")) n = parseFloat(val.slice(0, -2));
+      else if (val.endsWith("rem")) n = parseFloat(val.slice(0, -3)) * 16;
+      else if (val.endsWith("vh")) n = parseFloat(val.slice(0, -2)) * ((globalThis.innerHeight || 720) / 100);
+      else if (val.endsWith("vw")) n = parseFloat(val.slice(0, -2)) * ((globalThis.innerWidth || 1280) / 100);
+      else if (val === "0") n = 0;
+      if (Number.isFinite(n) && n >= 0) found = n;
+    }
+    return found != null ? found : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 // Transform-free LOCAL box origin (blitz #663 family): offsetLeft/offsetTop
 // ignore the element's own (and ancestors') paint transforms — they read
 // the pre-map border box, which gBCR (transform-mapped) can't answer once
@@ -300,6 +328,7 @@ function _ditingOffsetParent(el) {
   d('_ditingFontBox', _ditingFontBox);
   d('_ditingIframeDoc', _ditingIframeDoc);
   d('_ditingIframeViewport', _ditingIframeViewport);
+  d('_ditingInlinePx', _ditingInlinePx);
   d('_ditingLayoutBox', _ditingLayoutBox);
   d('_ditingLocalBox', _ditingLocalBox);
   d('_ditingOffsetParent', _ditingOffsetParent);
