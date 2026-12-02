@@ -1,0 +1,234 @@
+//! Proxy routing policy (`DITING_PROXY_MODE`), `NO_PROXY` bypass matching,
+//! domestic-CN direct classification, and CN geo-redirect detection.
+
+use std::net::IpAddr;
+
+/// Operator-controlled routing policy when `DITING_PROXY` is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    /// Default backward-compatible mode: known-blocked hosts + learned
+    /// `route_table` sentences use the proxy; other hosts try direct first
+    /// with starvation bail + fallback.
+    Auto,
+    /// Domestic CN hosts and loopback/private hosts go direct; all other
+    /// (foreign) hosts route through `DITING_PROXY` from t=0, eliminating
+    /// CN-IP geo-redirects and 12s direct starvation tails.
+    Foreign,
+    /// Route every non-loopback, non-`NO_PROXY` host through `DITING_PROXY`.
+    All,
+    /// Never auto-proxy unless the caller explicitly sets `use_proxy: true`.
+    Direct,
+}
+
+/// Parse `DITING_PROXY_MODE` (`auto` | `foreign` / `direct-cn` | `all` | `direct`).
+pub fn proxy_mode() -> ProxyMode {
+    let raw = std::env::var("DITING_PROXY_MODE").unwrap_or_default();
+    parse_proxy_mode(&raw)
+}
+
+pub fn parse_proxy_mode(raw: &str) -> ProxyMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "foreign" | "direct-cn" | "direct_cn" | "cn-direct" => ProxyMode::Foreign,
+        "all" | "always" => ProxyMode::All,
+        "direct" | "off" | "none" => ProxyMode::Direct,
+        _ => ProxyMode::Auto,
+    }
+}
+
+/// True when `host` is loopback, RFC1918/private IP, `.local`, or matched by
+/// `DITING_NO_PROXY` / `NO_PROXY` / `no_proxy`.
+pub fn is_no_proxy_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        };
+    }
+    let env_val = std::env::var("DITING_NO_PROXY")
+        .or_else(|_| std::env::var("NO_PROXY"))
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    matches_no_proxy_list(&h, &env_val)
+}
+
+pub fn matches_no_proxy_list(host_lower: &str, list: &str) -> bool {
+    for entry in list.split(',') {
+        let pat = entry.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        // Strip optional :port suffix from pattern.
+        let pat = pat.split(':').next().unwrap_or("");
+        let clean = pat.trim_start_matches('.');
+        if clean.is_empty() {
+            continue;
+        }
+        if host_lower == clean || host_lower.ends_with(&format!(".{clean}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for domestic CN hosts that should stay direct under `ProxyMode::Foreign`:
+/// all `.cn` TLDs plus major domestic CN apex domains.
+pub fn is_cn_direct_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.ends_with(".cn") {
+        return true;
+    }
+    const CN_APEX_DOMAINS: &[&str] = &[
+        "baidu.com",
+        "qq.com",
+        "weixin.qq.com",
+        "163.com",
+        "126.com",
+        "taobao.com",
+        "tmall.com",
+        "1688.com",
+        "alicdn.com",
+        "aliyun.com",
+        "alipay.com",
+        "jd.com",
+        "weibo.com",
+        "sina.com",
+        "sohu.com",
+        "bilibili.com",
+        "zhihu.com",
+        "douban.com",
+        "douyin.com",
+        "doubao.com",
+        "toutiao.com",
+        "feishu.cn",
+        "dingtalk.com",
+        "douyu.com",
+        "huya.com",
+        "eastmoney.com",
+        "hao123.com",
+        "360.com",
+        "so.com",
+        "qianwen.com",
+        "volcengine.com",
+        "yuque.com",
+        "sspai.com",
+        "csdn.net",
+        "cnblogs.com",
+        "jianshu.com",
+        "mi.com",
+        "xiaomi.com",
+        "meituan.com",
+        "ctrip.com",
+        "pinduoduo.com",
+        "xiaohongshu.com",
+        "kuaishou.com",
+        "iqiyi.com",
+        "youku.com",
+        "mgtv.com",
+        "12306.cn",
+        "3dmgame.com",
+        "wedoany.com",
+    ];
+    CN_APEX_DOMAINS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+/// Detect CN-IP geo-redirect on a direct leg: the caller requested a non-`.cn`
+/// URL (without `/zh-cn`), and the server 30x-redirected to a `.cn` host or
+/// `/zh-cn` path (e.g. `microsoft.com` -> `www.microsoft.com/zh-cn`,
+/// `canva.com` -> `www.canva.cn`, `elsevier.com/en-us` -> `www.elsevier.cn`).
+pub fn is_cn_geo_redirect(requested_url: &str, final_url: &str) -> bool {
+    let (Ok(req), Ok(fin)) = (url::Url::parse(requested_url), url::Url::parse(final_url)) else {
+        return false;
+    };
+    let (Some(req_host), Some(fin_host)) = (req.host_str(), fin.host_str()) else {
+        return false;
+    };
+    let req_h = req_host.to_ascii_lowercase();
+    let fin_h = fin_host.to_ascii_lowercase();
+    if req_h.ends_with(".cn") || is_cn_direct_host(&req_h) {
+        return false;
+    }
+    let req_path = req.path().to_ascii_lowercase();
+    if req_path.contains("/zh-cn") || req_path.contains("/zh_cn") {
+        return false;
+    }
+    if fin_h.ends_with(".cn") && !req_h.ends_with(".cn") {
+        return true;
+    }
+    let fin_path = fin.path().to_ascii_lowercase();
+    fin_path.starts_with("/zh-cn")
+        || fin_path.contains("/zh-cn/")
+        || fin_path.starts_with("/cn-cn")
+        || fin_path.contains("/cn-cn/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proxy_modes() {
+        assert_eq!(parse_proxy_mode(""), ProxyMode::Auto);
+        assert_eq!(parse_proxy_mode("foreign"), ProxyMode::Foreign);
+        assert_eq!(parse_proxy_mode("direct-cn"), ProxyMode::Foreign);
+        assert_eq!(parse_proxy_mode("all"), ProxyMode::All);
+        assert_eq!(parse_proxy_mode("direct"), ProxyMode::Direct);
+    }
+
+    #[test]
+    fn matches_no_proxy_and_loopback() {
+        assert!(is_no_proxy_host("127.0.0.1"));
+        assert!(is_no_proxy_host("localhost"));
+        assert!(is_no_proxy_host("192.168.1.5"));
+        assert!(matches_no_proxy_list(
+            "api.internal.corp",
+            ".internal.corp,foo.bar"
+        ));
+        assert!(matches_no_proxy_list("foo.bar", "foo.bar:8080"));
+        assert!(!matches_no_proxy_list("notfoo.bar", "foo.bar"));
+    }
+
+    #[test]
+    fn classifies_cn_direct_hosts() {
+        assert!(is_cn_direct_host("www.kdocs.cn"));
+        assert!(is_cn_direct_host("s.weibo.com"));
+        assert!(is_cn_direct_host("1688.com"));
+        assert!(!is_cn_direct_host("www.microsoft.com"));
+        assert!(!is_cn_direct_host("www.canva.com"));
+        assert!(!is_cn_direct_host("www.elsevier.com"));
+    }
+
+    #[test]
+    fn detects_cn_geo_redirects() {
+        assert!(is_cn_geo_redirect(
+            "https://microsoft.com/",
+            "https://www.microsoft.com/zh-cn"
+        ));
+        assert!(is_cn_geo_redirect(
+            "https://canva.com/",
+            "https://www.canva.cn/en/?display-com-option=true"
+        ));
+        assert!(is_cn_geo_redirect(
+            "https://www.elsevier.com/en-us",
+            "https://www.elsevier.cn/"
+        ));
+        assert!(!is_cn_geo_redirect(
+            "https://www.feishu.cn/hc/zh-CN/articles/1",
+            "https://www.feishu.cn/hc/zh-CN/articles/1"
+        ));
+        assert!(!is_cn_geo_redirect(
+            "https://www.taobao.com/",
+            "https://www.taobao.com/"
+        ));
+    }
+}

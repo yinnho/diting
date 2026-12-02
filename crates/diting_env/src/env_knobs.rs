@@ -50,6 +50,15 @@ pub fn should_auto_proxy(url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
+    if crate::routing::is_no_proxy_host(host) {
+        return false;
+    }
+    match crate::routing::proxy_mode() {
+        crate::routing::ProxyMode::Direct => return false,
+        crate::routing::ProxyMode::All => return true,
+        crate::routing::ProxyMode::Foreign => return !crate::routing::is_cn_direct_host(host),
+        crate::routing::ProxyMode::Auto => {}
+    }
 
     // Known foreign domains that are blocked in China.
     // Suffix match: `raw.githubusercontent.com` matches `githubusercontent.com`.

@@ -12,9 +12,9 @@ use super::fetch_facts::{
 };
 use super::fetch_text::{rendered_text, wait_for_rendered_text};
 use super::route_fallback::{
-    fetch_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
-    note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair, starve_bail_ms,
-    wait_for_load_or_deadline,
+    direct_retry_pair, effective_nav_ceiling_ms, nav_deadline_hit_before_commit,
+    navigation_uses_direct, note_direct_navigation_outcome, note_proxy_fallback_started,
+    proxy_retry_pair, starve_bail_ms, wait_for_load_or_deadline,
 };
 use crate::{
     ClickRequest, ClickResponse, EvalRequest, EvalResponse, FetchRequest, FetchResponse,
@@ -203,9 +203,10 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             } else {
                 0
             };
-            let nav_ceiling_ms = fetch_nav_ceiling_ms(
+            let nav_ceiling_ms = effective_nav_ceiling_ms(
                 std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
                 &req.url,
+                req.timeout_ms,
             );
             page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
             // Geometry facts are the caller's opt-in. The page stays Mock
@@ -365,27 +366,77 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         || msg.contains("TimedOut")
                         || msg.contains("timed out")
                         || msg.contains("Connection refused")
-                        || msg.contains("error sending request");
-                    if !transport || !direct_leg || !proxy_configured {
+                        || msg.contains("error sending request")
+                        || msg.contains("upstream proxy");
+                    if !transport {
                         return Err(e.into());
                     }
-                    tracing::info!(url = %req.url, "fetch: direct navigation died at transport; retrying through the proxy");
-                    note_proxy_fallback_started(&req.url, |host| {
-                        diting::route_table::note_proxy_pending(host);
-                    });
-                    drop(page);
-                    drop(browser);
-                    let cause = format!("direct navigation failed ({msg})");
-                    let (page2, browser2) = proxy_retry_pair(&req, &cause).await?;
-                    page = page2;
-                    browser = browser2;
-                    direct_leg = false;
-                    // The live proxy pair replaces the dropped direct pair:
-                    // the geo-stub retry below drops `browser` again, so the
-                    // binding must stay owned across this fallback.
+                    if direct_leg && proxy_configured {
+                        tracing::info!(url = %req.url, "fetch: direct navigation died at transport; retrying through the proxy");
+                        note_proxy_fallback_started(&req.url, |host| {
+                            diting::route_table::note_proxy_pending(host);
+                        });
+                        drop(page);
+                        drop(browser);
+                        let cause = format!("direct navigation failed ({msg})");
+                        let (page2, browser2) = proxy_retry_pair(&req, &cause).await?;
+                        page = page2;
+                        browser = browser2;
+                        direct_leg = false;
+                    } else if !direct_leg && !req.use_proxy {
+                        // Bidirectional self-healing: proxy leg failed on
+                        // upstream proxy / transport error — clear any stale
+                        // proxy sentence and retry direct once.
+                        tracing::info!(url = %req.url, "fetch: proxy navigation died at transport ({msg}); retrying direct");
+                        if let Some(host) = diting::route_table::host_of(&req.url) {
+                            diting::route_table::note_direct(&host, true);
+                        }
+                        drop(page);
+                        drop(browser);
+                        let cause = format!("proxy navigation failed ({msg})");
+                        let (page2, browser2) = direct_retry_pair(&req, &cause).await?;
+                        page = page2;
+                        browser = browser2;
+                        direct_leg = true;
+                    } else {
+                        return Err(e.into());
+                    }
                 }
             } else {
                 note_direct_navigation_outcome(&req.url, direct_leg, true);
+            }
+
+            // CN-IP geo-redirect rescue: a direct leg requested a non-CN URL
+            // (e.g. microsoft.com, canva.com, elsevier.com/en-us) and was 30x'd
+            // to .cn or /zh-cn. Retry through the proxy when available.
+            if direct_leg
+                && proxy_configured
+                && !req.use_proxy
+                && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
+            {
+                let landed = page.url();
+                tracing::info!(
+                    url = %req.url,
+                    landed = %landed,
+                    "fetch: direct leg geo-redirected to CN variant; retrying through the proxy"
+                );
+                note_proxy_fallback_started(&req.url, |host| {
+                    diting::route_table::note_proxy_pending(host);
+                });
+                drop(page);
+                drop(browser);
+                let cause = format!("direct leg geo-redirected to {landed}");
+                if let Ok((page2, browser2)) = proxy_retry_pair(&req, &cause).await {
+                    page = page2;
+                    browser = browser2;
+                    direct_leg = false;
+                } else {
+                    // Best-effort: if proxy fails on geo-redirect, re-open direct
+                    // so caller still gets the page rather than a hard error.
+                    let (page2, browser2) = direct_retry_pair(&req, &cause).await?;
+                    page = page2;
+                    browser = browser2;
+                }
             }
 
             // Non-text documents (PDF/DOCX/…) must not reach the renderer:

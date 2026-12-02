@@ -19,6 +19,20 @@ pub fn build_browser(use_proxy: bool, url: &str, tls_fingerprint: Option<&str>) 
     build_browser_with_jar(use_proxy, url, tls_fingerprint, true)
 }
 
+/// Build a direct-only browser instance, bypassing `should_auto_proxy`.
+/// Used by `direct_retry_pair` when a proxy-routed leg dies on upstream proxy
+/// errors (502 / unreachable) so domestic or proxy-rejected hosts self-heal.
+pub fn build_browser_direct(tls_fingerprint: Option<&str>) -> Result<Browser> {
+    let stealth = diting::env_knobs::stealth_enabled();
+    let mut builder = Browser::builder()
+        .stealth(stealth)
+        .shared_cookie_jar(SHARED_COOKIE_JAR.clone());
+    if let Some(fp) = tls_fingerprint {
+        builder = builder.tls_fingerprint(fp);
+    }
+    Ok(builder.build()?)
+}
+
 /// Process-global cookie jar shared by every stateless request handler. A
 /// fresh incognito profile per request is a CAPTCHA magnet — anti-bot
 /// systems score "first-ever visitor" traffic hardest, so reusing cookies

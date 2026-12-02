@@ -4,7 +4,7 @@
 //! leg. Everything here is transport policy — which leg to take and what
 //! to remember — with no content logic.
 
-use super::browser::{build_browser, inject_cookies};
+use super::browser::{build_browser, build_browser_direct, inject_cookies};
 use crate::browser::Browser;
 use crate::FetchRequest;
 use anyhow::Result;
@@ -49,6 +49,22 @@ pub(super) fn fetch_nav_ceiling_ms(env_nav_timeout: Option<&str>, url: &str) -> 
             .parse()
             .unwrap_or_else(|_| host_nav_ceiling_ms(url).unwrap_or(FETCH_NAV_TIMEOUT_MS)),
         None => host_nav_ceiling_ms(url).unwrap_or(FETCH_NAV_TIMEOUT_MS),
+    }
+}
+
+/// Caller-budget-aware navigation ceiling: clamps `fetch_nav_ceiling_ms` to
+/// leave room (6s) for settle + DOM export + response transfer inside
+/// `req_timeout_ms`, so pages that already committed DOM return cleanly
+/// instead of letting `goto()` outlive the caller's deadline.
+pub(super) fn effective_nav_ceiling_ms(
+    env_nav_timeout: Option<&str>,
+    url: &str,
+    req_timeout_ms: Option<u64>,
+) -> u64 {
+    let base = fetch_nav_ceiling_ms(env_nav_timeout, url);
+    match req_timeout_ms {
+        Some(t) if t > 0 => base.min(t.saturating_sub(6_000).max(8_000)),
+        _ => base,
     }
 }
 
@@ -221,9 +237,10 @@ pub(super) async fn proxy_retry_pair(
         .new_page()
         .await
         .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to open a page: {e}"))?;
-    let nav_ceiling_ms = fetch_nav_ceiling_ms(
+    let nav_ceiling_ms = effective_nav_ceiling_ms(
         std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
         &req.url,
+        req.timeout_ms,
     );
     page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     // Same committed-document tolerance as the primary navigation above: a
@@ -237,6 +254,39 @@ pub(super) async fn proxy_retry_pair(
     }
     if let Some(h) = diting::route_table::host_of(&req.url) {
         diting::route_table::note_proxy_win(&h);
+    }
+    Ok((page2, browser2))
+}
+
+/// Symmetric fallback when a proxy-routed leg dies on an upstream proxy or
+/// transport error (e.g. domestic host accidentally sentenced to proxy, or
+/// proxy 502): clears any stale proxy sentence and retries direct once.
+pub(super) async fn direct_retry_pair(
+    req: &FetchRequest,
+    cause: &str,
+) -> Result<(crate::page::Page, Browser)> {
+    let browser2 = build_browser_direct(req.tls_fingerprint.as_deref())
+        .map_err(|e| anyhow::anyhow!("{cause}; direct retry failed to start: {e}"))?;
+    inject_cookies(&browser2, &req.cookies, &req.url);
+    let mut page2 = browser2
+        .new_page()
+        .await
+        .map_err(|e| anyhow::anyhow!("{cause}; direct retry failed to open a page: {e}"))?;
+    let nav_ceiling_ms = effective_nav_ceiling_ms(
+        std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
+        &req.url,
+        req.timeout_ms,
+    );
+    page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
+    if let Err(e) = page2.goto(&req.url).await {
+        if !e.to_string().contains("document committed") {
+            return Err(anyhow::anyhow!(
+                "{cause}; direct retry failed to navigate: {e}"
+            ));
+        }
+    }
+    if let Some(h) = diting::route_table::host_of(&req.url) {
+        diting::route_table::note_direct(&h, true);
     }
     Ok((page2, browser2))
 }

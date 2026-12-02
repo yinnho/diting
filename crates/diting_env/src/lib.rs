@@ -11,3 +11,6 @@ pub mod locale;
 // Per-host route memory (direct-fail sentences + proxy-win marks), shared by
 // every transport and persisted under app_data_dir.
 pub mod route_table;
+// Proxy routing policy (DITING_PROXY_MODE), NO_PROXY bypass, CN direct
+// classification, and CN geo-redirect detection.
+pub mod routing;
