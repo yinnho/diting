@@ -518,15 +518,36 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 let tail_budget = FETCH_TAIL_DEADLINE_MS.saturating_sub(spent);
                 page.settle_content_stable(wait * 1000, tail_budget).await;
             }
-            // #66: text formats only — the HTML format returns the document
-            // itself, never empty. The string is kept: the content match
-            // below must not walk innerText a second time.
+            let use_dom_md = req.format == OutputFormat::Markdown
+                && !std::env::var("DITING_MD_PIPELINE")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("legacy"));
+
             let rendered = if matches!(req.format, OutputFormat::Html) {
                 String::new()
+            } else if use_dom_md {
+                let export_opts = diting::diting_dom::DomExportOptions::default();
+                let md_opts = crate::md_export::MdConvertOptions {
+                    base_url: None,
+                    selector: req.selector.as_deref(),
+                };
+                let mut exported = page.export_rendered_dom(&export_opts);
+                let mut md = crate::md_export::convert_exported_dom(&exported, &md_opts);
+                if md.trim().is_empty() {
+                    page.settle(500).await;
+                    exported = page.export_rendered_dom(&export_opts);
+                    md = crate::md_export::convert_exported_dom(&exported, &md_opts);
+                }
+                if md.trim().is_empty() {
+                    tracing::warn!(
+                        url = %req.url,
+                        html_bytes = exported.html.len(),
+                        "browser tier: page still has no markdown after grace"
+                    );
+                }
+                md
             } else {
-                // Markdown carries destinations inline and tables as in-place
-                // pipe tables (MARKDOWN_SPLICE_JS in rendered_text) —
-                // innerText alone scores as neither.
+                // Legacy innerText + MARKDOWN_SPLICE_JS path (retained behind
+                // DITING_MD_PIPELINE=legacy for A/B comparison).
                 let text = wait_for_rendered_text(
                     &mut page,
                     req.selector.as_deref(),
@@ -610,7 +631,11 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // text/markdown path (raw HTML is never sanitized — the caller
             // asked for the bytes as they are).
             let (content, sanitize_report) = match req.format {
-                OutputFormat::Html => (page.content(), None),
+                OutputFormat::Html => (
+                    page.export_rendered_dom(&diting::diting_dom::DomExportOptions::default())
+                        .html,
+                    None,
+                ),
                 OutputFormat::Text | OutputFormat::Markdown => {
                     let raw = rendered;
                     if !req.sanitize {

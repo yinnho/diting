@@ -183,6 +183,15 @@ impl Page {
         val.as_str().unwrap_or("").to_string()
     }
 
+    /// Export the live rendered DOM (flattened Shadow DOM + `<slot>` projection
+    /// + optional loaded `<iframe>` subdocuments).
+    pub fn export_rendered_dom(
+        &mut self,
+        opts: &diting::diting_dom::DomExportOptions,
+    ) -> diting::diting_browser::ExportedDom {
+        self.inner.export_rendered_dom(opts)
+    }
+
     /// Query a single element by CSS selector.
     ///
     /// The returned handle is intentionally opaque and lifetimeless: it is a

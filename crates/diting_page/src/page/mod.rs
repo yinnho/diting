@@ -17,12 +17,14 @@ use self::viewport::{EmulatedMedia, ScreenOverride};
 // paths consumers use are unchanged — everything below still hangs off
 // this module.
 mod eval;
+mod export;
 mod history;
 mod load;
 mod navigate;
 mod net;
 mod pump;
 mod realm;
+pub use export::ExportedDom;
 pub use history::HistoryJump;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
 
