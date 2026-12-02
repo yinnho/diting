@@ -214,10 +214,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             } else {
                 0
             };
-            // Symmetric proxy leg -> direct pre-commit bail: when an automatic
-            // proxy leg has not even committed the document after 5s (e.g.
-            // proxy CONNECT hang or exit-IP block), bail early and retry direct
-            // while the caller budget is still alive.
+            // Symmetric proxy leg -> direct pre-commit bail: TCP/TLS connect
+            // already fails fast at 5s in wreq_client; if an automatic proxy
+            // leg still has not committed the HTML document after 8s (e.g.
+            // local proxy accepted TCP then stalled on remote CONNECT/TTFB),
+            // bail early and retry direct while the caller budget is alive.
+            // (8s avoids false-killing healthy 1MB+ HTML streams over a proxy.)
             let proxy_starve_ms = if !direct_leg
                 && !req.use_proxy
                 && base_starve_ms > 0
@@ -226,7 +228,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 std::env::var("DITING_PROXY_STARVE_MS")
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or_else(|| base_starve_ms.min(5_000))
+                    .unwrap_or_else(|| base_starve_ms.min(8_000))
             } else {
                 0
             };
