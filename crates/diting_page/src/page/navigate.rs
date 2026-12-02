@@ -906,6 +906,7 @@ impl Page {
             PageError::from(e)
         })?;
         let fetch_ms = t_fetch.elapsed().as_micros();
+        self.nav_progress.note_doc_received();
         let t_parse = std::time::Instant::now();
 
         let log_method = if method.starts_with("POST_MULTIPART:") {

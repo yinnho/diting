@@ -223,6 +223,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             let proxy_starve_ms = if !direct_leg
                 && !req.use_proxy
                 && base_starve_ms > 0
+                && !diting::env_knobs::is_known_proxy_domain(&req.url)
                 && diting::routing::proxy_mode() != diting::routing::ProxyMode::All
             {
                 std::env::var("DITING_PROXY_STARVE_MS")
@@ -326,10 +327,10 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 };
                 match finished {
                     Some(r) => r,
-                    None if !nav_progress.committed() => {
+                    None if !nav_progress.doc_received() && !nav_progress.committed() => {
                         tracing::info!(
                             url = %req.url,
-                            "fetch: proxy leg starving pre-commit at the {proxy_starve_ms}ms checkpoint; retrying direct"
+                            "fetch: proxy leg starving pre-response at the {proxy_starve_ms}ms checkpoint; retrying direct"
                         );
                         if let Some(host) = diting::route_table::host_of(&req.url) {
                             diting::route_table::note_direct(&host, true);

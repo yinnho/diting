@@ -53,6 +53,8 @@ mod tests;
 /// driving the navigation.
 #[derive(Debug, Default)]
 pub struct NavProgress {
+    /// The main document HTTP response has arrived (before HTML parse/scripts).
+    doc_received: std::sync::atomic::AtomicBool,
     /// The realm swap (`realm_epoch` catching up) has happened: the
     /// requested document is the live page.
     doc_committed: std::sync::atomic::AtomicBool,
@@ -66,12 +68,18 @@ pub struct NavProgress {
 
 impl NavProgress {
     fn reset(&self) {
+        self.doc_received
+            .store(false, std::sync::atomic::Ordering::Release);
         self.doc_committed
             .store(false, std::sync::atomic::Ordering::Release);
         self.script_total
             .store(0, std::sync::atomic::Ordering::Release);
         self.script_arrived
             .store(0, std::sync::atomic::Ordering::Release);
+    }
+    fn note_doc_received(&self) {
+        self.doc_received
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     fn note_committed(&self) {
         self.doc_committed
@@ -86,6 +94,10 @@ impl NavProgress {
     fn note_script_arrival(&self) {
         self.script_arrived
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn doc_received(&self) -> bool {
+        self.doc_received.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Did the requested document commit? (The realm swap happened.)

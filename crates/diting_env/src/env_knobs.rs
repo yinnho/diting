@@ -60,6 +60,30 @@ pub fn should_auto_proxy(url: &str) -> bool {
         crate::routing::ProxyMode::Auto => {}
     }
 
+    if is_known_proxy_host(host) {
+        return true;
+    }
+    // Learned routes (route_table): a host whose direct leg keeps dying — or
+    // whose proxy leg carried the page after direct failed — is sentenced to
+    // proxy until the sentence expires.
+    crate::route_table::skip_direct_remaining(host) > 0
+}
+
+/// True for domains known to be blocked or geo-walled on direct CN egress
+/// (suffix-matched). Used both by `ProxyMode::Auto` and to prevent automatic
+/// proxy->direct starvation fallback from throwing known-blocked hosts onto
+/// an unreachable direct leg.
+pub fn is_known_proxy_domain(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    is_known_proxy_host(host)
+}
+
+fn is_known_proxy_host(host: &str) -> bool {
     // Known foreign domains that are blocked in China.
     // Suffix match: `raw.githubusercontent.com` matches `githubusercontent.com`.
     const BLOCKED_DOMAINS: &[&str] = &[
@@ -150,6 +174,9 @@ pub fn should_auto_proxy(url: &str) -> bool {
         // proxy disease, not routing (do not "fix" it here).
         "chatgpt.com",
         "nytimes.com",
+        "fandom.com",
+        "namu.wiki",
+        "twitch.tv",
     ];
 
     for domain in BLOCKED_DOMAINS {
@@ -157,10 +184,7 @@ pub fn should_auto_proxy(url: &str) -> bool {
             return true;
         }
     }
-    // Learned routes (route_table): a host whose direct leg keeps dying — or
-    // whose proxy leg carried the page after direct failed — is sentenced to
-    // proxy until the sentence expires.
-    crate::route_table::skip_direct_remaining(host) > 0
+    false
 }
 
 /// Locale-variant domains: the direct route works, but the site negotiates
