@@ -253,6 +253,9 @@ impl DomMdConverter {
                                 self.node(c);
                             }
                             self.ensure_newline();
+                        } else if table_requires_structure(node) && table_needs_html_fallback(node)
+                        {
+                            self.emit_html_fallback_table(node);
                         } else {
                             self.emit_table(node);
                         }
@@ -435,7 +438,20 @@ impl DomMdConverter {
                 let t = el.name().to_ascii_lowercase();
                 if matches!(
                     t.as_str(),
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section" | "article"
+                    "h1" | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "p"
+                        | "div"
+                        | "section"
+                        | "article"
+                        | "figure"
+                        | "figcaption"
+                        | "header"
+                        | "footer"
+                        | "li"
                 ) {
                     let sub_parts = self.collect_card_block_parts(c);
                     if sub_parts.len() >= 2 {
@@ -445,6 +461,11 @@ impl DomMdConverter {
                         if !txt.is_empty() {
                             parts.push(txt);
                         }
+                    }
+                } else if t == "span" {
+                    let sub_parts = self.collect_card_block_parts(c);
+                    if sub_parts.len() >= 2 {
+                        parts.extend(sub_parts);
                     }
                 }
             }
@@ -704,6 +725,119 @@ impl DomMdConverter {
         self.out.push('\n');
     }
 
+    fn emit_html_fallback_table(&mut self, table_node: NodeRef<'_, Node>) {
+        // CommonMark/GFM natively supports embedded HTML <table> blocks when
+        // a structural table has merged cells, nested tables, or block content
+        // inside cells that GFM pipe tables cannot represent losslessly
+        // (aligned with moli-html2md/src/html_fallback.rs).
+        let mut html = String::new();
+        self.serialize_clean_html(table_node, &mut html, 0);
+        let trimmed = html.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.ensure_blank_line();
+        self.out.push_str(trimmed);
+        self.out.push_str("\n\n");
+    }
+
+    fn serialize_clean_html(&self, node: NodeRef<'_, Node>, out: &mut String, depth: usize) {
+        if depth > 48 {
+            return;
+        }
+        match node.value() {
+            Node::Text(t) => {
+                let collapsed = collapse_ws(&t.text);
+                if !collapsed.is_empty() {
+                    escape_html_text(&collapsed, out);
+                }
+            }
+            Node::Element(el) => {
+                let tag = el.name().to_ascii_lowercase();
+                if SKIP_TAGS.contains(&tag.as_str())
+                    || el.attr("aria-hidden") == Some("true")
+                    || has_class(el, "katex-html")
+                    || is_hidden_in_cell(el)
+                {
+                    return;
+                }
+                out.push('<');
+                out.push_str(&tag);
+                for (k, v) in el.attrs.iter() {
+                    let kl = k.local.to_string().to_ascii_lowercase();
+                    let val: &str = v.as_ref();
+                    let keep = matches!(
+                        kl.as_str(),
+                        "colspan"
+                            | "rowspan"
+                            | "scope"
+                            | "headers"
+                            | "id"
+                            | "class"
+                            | "title"
+                            | "alt"
+                            | "aria-label"
+                            | "role"
+                    ) || kl.starts_with("data-");
+                    if kl == "href" {
+                        let resolved = if val.trim().to_ascii_lowercase().starts_with("javascript:")
+                        {
+                            Some(val.trim().to_string())
+                        } else {
+                            self.resolve_url(val)
+                        };
+                        if let Some(u) = resolved {
+                            out.push_str(" href=\"");
+                            escape_html_attr(&u, out);
+                            out.push('"');
+                        }
+                    } else if kl == "src" {
+                        if let Some(u) = self.resolve_url(val) {
+                            out.push_str(" src=\"");
+                            escape_html_attr(&u, out);
+                            out.push('"');
+                        }
+                    } else if keep && !val.is_empty() {
+                        out.push(' ');
+                        out.push_str(&kl);
+                        out.push_str("=\"");
+                        escape_html_attr(val, out);
+                        out.push('"');
+                    }
+                }
+                out.push('>');
+                if !matches!(
+                    tag.as_str(),
+                    "area"
+                        | "base"
+                        | "br"
+                        | "col"
+                        | "embed"
+                        | "hr"
+                        | "img"
+                        | "input"
+                        | "link"
+                        | "meta"
+                        | "source"
+                        | "track"
+                        | "wbr"
+                ) {
+                    for c in node.children() {
+                        self.serialize_clean_html(c, out, depth + 1);
+                    }
+                    out.push_str("</");
+                    out.push_str(&tag);
+                    out.push('>');
+                }
+            }
+            _ => {
+                for c in node.children() {
+                    self.serialize_clean_html(c, out, depth + 1);
+                }
+            }
+        }
+    }
+
     fn render_cell_md(&self, cell_node: NodeRef<'_, Node>) -> String {
         let mut sub = DomMdConverter::new(self.current_base().cloned());
         sub.in_cell = true;
@@ -803,6 +937,119 @@ fn is_presentational_table(el: &crate::htmlq::Element) -> bool {
         let t = r.trim();
         t.eq_ignore_ascii_case("presentation") || t.eq_ignore_ascii_case("none")
     })
+}
+
+fn has_cell_span(el: &crate::htmlq::Element, attr: &str) -> bool {
+    el.attr(attr)
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 1 || (attr == "rowspan" && n == 0))
+}
+
+/// True when a `<table>` carries authored table semantics (not just layout),
+/// aligned with `moli-html2md/src/html_fallback.rs::requires_table_structure`.
+fn table_requires_structure(table_node: NodeRef<'_, Node>) -> bool {
+    if let Some(el) = table_node.value().as_element() {
+        if el.attr("role").is_some_and(|r| {
+            matches!(
+                r.trim().to_ascii_lowercase().as_str(),
+                "table" | "grid" | "treegrid"
+            )
+        }) {
+            return true;
+        }
+    }
+    let mut stack: Vec<NodeRef<'_, Node>> = table_node.children().collect();
+    while let Some(n) = stack.pop() {
+        if let Node::Element(el) = n.value() {
+            let tag = el.name().to_ascii_lowercase();
+            if tag == "table" {
+                continue;
+            }
+            if matches!(tag.as_str(), "th" | "thead" | "caption") {
+                return true;
+            }
+            if matches!(tag.as_str(), "td" | "th")
+                && (el.attr("scope").is_some_and(|v| !v.trim().is_empty())
+                    || el.attr("headers").is_some_and(|v| !v.trim().is_empty())
+                    || has_cell_span(el, "colspan")
+                    || has_cell_span(el, "rowspan"))
+            {
+                return true;
+            }
+        }
+        for c in n.children() {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+/// True when a `<table>` contains merged cells, nested tables, or block/control
+/// content inside cells that GFM pipe tables cannot represent losslessly
+/// (aligned with `moli-html2md/src/html_fallback.rs::needed`).
+fn table_needs_html_fallback(table_node: NodeRef<'_, Node>) -> bool {
+    let mut stack: Vec<NodeRef<'_, Node>> = table_node.children().collect();
+    while let Some(n) = stack.pop() {
+        if let Node::Element(el) = n.value() {
+            let tag = el.name().to_ascii_lowercase();
+            if matches!(
+                tag.as_str(),
+                "table"
+                    | "pre"
+                    | "blockquote"
+                    | "ul"
+                    | "ol"
+                    | "li"
+                    | "hr"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+            ) {
+                return true;
+            }
+            if matches!(tag.as_str(), "td" | "th")
+                && (has_cell_span(el, "colspan") || has_cell_span(el, "rowspan"))
+            {
+                return true;
+            }
+            // Rich data-grid cells containing interactive controls/checkboxes
+            // alongside links (e.g. music/order tables) lose row-level bindings
+            // if flattened into pipe tables.
+            if tag == "input" {
+                return true;
+            }
+        }
+        for c in n.children() {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+fn escape_html_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn escape_html_attr(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
 }
 
 fn accessible_attr_label(el: &crate::htmlq::Element) -> Option<&str> {
@@ -1231,8 +1478,11 @@ mod tests {
             "video poster and source emitted: {md}"
         );
         assert!(
-            md.contains("| Group |  | Count |") && md.contains("| A | B | 10 |"),
-            "colspan aligned: {md}"
+            md.contains("<table")
+                && md.contains(r#"colspan="2""#)
+                && md.contains("<th>Count</th>")
+                && md.contains("<td>10</td>"),
+            "colspan structural table preserved via CommonMark HTML fallback: {md}"
         );
     }
 

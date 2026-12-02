@@ -215,7 +215,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 0
             };
             // Symmetric proxy leg -> direct pre-commit bail: when an automatic
-            // proxy leg has not even committed the document after 10s (e.g.
+            // proxy leg has not even committed the document after 5s (e.g.
             // proxy CONNECT hang or exit-IP block), bail early and retry direct
             // while the caller budget is still alive.
             let proxy_starve_ms = if !direct_leg
@@ -223,7 +223,10 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 && base_starve_ms > 0
                 && diting::routing::proxy_mode() != diting::routing::ProxyMode::All
             {
-                base_starve_ms.min(10_000)
+                std::env::var("DITING_PROXY_STARVE_MS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or_else(|| base_starve_ms.min(5_000))
             } else {
                 0
             };

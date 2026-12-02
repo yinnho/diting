@@ -302,9 +302,9 @@ impl StealthHttpClient {
             // connect_timeout (#310): the read window only starts after the
             // handshake — without this, an unreachable host parks in SYN_SENT
             // until the OS gives up on TCP retries (~75s on macOS) with the
-            // in_flight count pinned the whole time. Aligned with the plain
-            // clients' 10s.
-            .connect_timeout(Duration::from_secs(10))
+            // in_flight count pinned the whole time. 5s is ample for TCP+TLS
+            // handshake while failing fast on dead hosts or hanging proxies.
+            .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(30))
             .redirect(diting_wire::redirect::Policy::none());
 
