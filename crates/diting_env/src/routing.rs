@@ -136,6 +136,9 @@ pub fn is_cn_direct_host(host: &str) -> bool {
         "12306.cn",
         "3dmgame.com",
         "wedoany.com",
+        "cctv.com",
+        "2345.com",
+        "cnki.net",
     ];
     CN_APEX_DOMAINS
         .iter()

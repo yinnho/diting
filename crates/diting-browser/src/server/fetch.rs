@@ -198,8 +198,32 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // proxy behind it. The nav ceiling itself stays at the full
             // default (or the operator's explicit DITING_NAV_TIMEOUT_MS) —
             // the checkpoint below is an observer, not a deadline.
-            let starve_ms = if direct_leg && proxy_configured {
-                starve_bail_ms(std::env::var("DITING_STARVE_BAIL_MS").ok().as_deref())
+            let cn_direct_host = diting::route_table::host_of(&req.url)
+                .is_some_and(|h| diting::routing::is_cn_direct_host(&h));
+            let base_starve_ms =
+                starve_bail_ms(std::env::var("DITING_STARVE_BAIL_MS").ok().as_deref());
+            // Direct leg -> proxy bail: disabled for domestic CN hosts under
+            // ProxyMode::Foreign so CN sites are never thrown onto an overseas
+            // proxy when a script wave is slow.
+            let starve_ms = if direct_leg
+                && proxy_configured
+                && !(cn_direct_host
+                    && diting::routing::proxy_mode() == diting::routing::ProxyMode::Foreign)
+            {
+                base_starve_ms
+            } else {
+                0
+            };
+            // Symmetric proxy leg -> direct pre-commit bail: when an automatic
+            // proxy leg has not even committed the document after 10s (e.g.
+            // proxy CONNECT hang or exit-IP block), bail early and retry direct
+            // while the caller budget is still alive.
+            let proxy_starve_ms = if !direct_leg
+                && !req.use_proxy
+                && base_starve_ms > 0
+                && diting::routing::proxy_mode() != diting::routing::ProxyMode::All
+            {
+                base_starve_ms.min(10_000)
             } else {
                 0
             };
@@ -238,6 +262,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // the worker's retry budget is alive; anything else resumes
             // the SAME future under the full ceiling.
             let nav_progress = page.inner.nav_progress();
+            let mut fell_back_from_proxy = false;
             let nav_result = if starve_ms > 0 {
                 let mut goto_fut = Box::pin(page.goto(&req.url));
                 let finished = tokio::select! {
@@ -284,6 +309,47 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         tracing::info!(
                             url = %req.url,
                             "fetch: direct leg progressing at the {starve_ms}ms checkpoint; holding the navigation to the full ceiling"
+                        );
+                        goto_fut.await
+                    }
+                }
+            } else if proxy_starve_ms > 0 {
+                let mut goto_fut = Box::pin(page.goto(&req.url));
+                let finished = tokio::select! {
+                    r = goto_fut.as_mut() => Some(r),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(proxy_starve_ms)) => None,
+                };
+                match finished {
+                    Some(r) => r,
+                    None if !nav_progress.committed() => {
+                        tracing::info!(
+                            url = %req.url,
+                            "fetch: proxy leg starving pre-commit at the {proxy_starve_ms}ms checkpoint; retrying direct"
+                        );
+                        if let Some(host) = diting::route_table::host_of(&req.url) {
+                            diting::route_table::note_direct(&host, true);
+                        }
+                        drop(goto_fut);
+                        drop(page);
+                        drop(browser);
+                        let (page2, browser2) = direct_retry_pair(
+                            &req,
+                            &format!(
+                                "proxy navigation starved {proxy_starve_ms}ms before document commit"
+                            ),
+                            started,
+                        )
+                        .await?;
+                        page = page2;
+                        browser = browser2;
+                        direct_leg = true;
+                        fell_back_from_proxy = true;
+                        Ok(())
+                    }
+                    None => {
+                        tracing::info!(
+                            url = %req.url,
+                            "fetch: proxy leg committed before {proxy_starve_ms}ms checkpoint; holding the navigation to the full ceiling"
                         );
                         goto_fut.await
                     }
@@ -415,6 +481,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // (e.g. microsoft.com, canva.com, elsevier.com/en-us) and was 30x'd
             // to .cn or /zh-cn. Retry through the proxy when available.
             if direct_leg
+                && !fell_back_from_proxy
                 && proxy_configured
                 && !req.use_proxy
                 && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
