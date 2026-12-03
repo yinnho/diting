@@ -206,7 +206,7 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let parent_item_block = parent_style.and_then(|ps| {
                 if ps.display_flex_col || ps.display_grid {
                     Some(true)
-                } else if ps.display_flex_row {
+                } else if ps.display_flex_row || ps.display_inline_grid {
                     Some(false)
                 } else {
                     None

@@ -28,6 +28,10 @@ pub struct ComputedStyle {
     /// UA display for those tags (table→table, li→list-item, ...) without
     /// the layout engine needing table/list box types (obscura #771).
     pub display_from_ua: bool,
+    /// True when authored `display: inline-grid` mapped onto `Display::Grid`
+    /// so Markdown export can distinguish inline-grid (inline boundaries) from
+    /// block-level grid (block children) without changing taffy layout.
+    pub display_inline_grid: bool,
     pub color: Option<Color>,
     /// Authored-space twins of the three colour slots (#17): Chrome's
     /// computed value keeps modern colour functions in their own space

@@ -395,6 +395,7 @@ pub struct MarkdownStyle {
     pub display_flex_col: bool,
     pub display_flex_row: bool,
     pub display_grid: bool,
+    pub display_inline_grid: bool,
     pub out_of_flow_positioned: bool,
     pub floated: bool,
     pub visibility_hidden: bool,
@@ -411,7 +412,7 @@ impl MarkdownStyle {
         use diting_css::{
             ContentVisibility, Display, FlexDirection, PositionMode, VerticalAlign, Visibility,
         };
-        let display = s.display.unwrap_or(Display::Block);
+        let display = s.display.unwrap_or(Display::Inline);
         let is_flex_col = display == Display::Flex
             && matches!(
                 s.flex_direction,
@@ -423,7 +424,8 @@ impl MarkdownStyle {
             display_inline_block: display == Display::InlineBlock,
             display_flex_col: is_flex_col,
             display_flex_row: display == Display::Flex && !is_flex_col,
-            display_grid: display == Display::Grid,
+            display_grid: display == Display::Grid && !s.display_inline_grid,
+            display_inline_grid: display == Display::Grid && s.display_inline_grid,
             out_of_flow_positioned: matches!(
                 s.position,
                 Some(PositionMode::Absolute | PositionMode::Fixed)

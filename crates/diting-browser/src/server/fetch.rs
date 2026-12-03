@@ -666,43 +666,35 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     }
                 }
             }
-            let use_dom_md = req.format == OutputFormat::Markdown
-                && !std::env::var("DITING_MD_PIPELINE")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("legacy"));
-
-            let rendered = if matches!(req.format, OutputFormat::Html) {
-                String::new()
-            } else if use_dom_md {
-                let mut md = page.export_rendered_markdown(req.selector.as_deref());
-                if md.trim().is_empty() {
-                    page.settle(500).await;
-                    md = page.export_rendered_markdown(req.selector.as_deref());
+            let rendered = match req.format {
+                OutputFormat::Html => String::new(),
+                OutputFormat::Markdown => {
+                    let mut md = page.export_rendered_markdown(req.selector.as_deref());
+                    if md.trim().is_empty() {
+                        page.settle(500).await;
+                        md = page.export_rendered_markdown(req.selector.as_deref());
+                    }
+                    if md.trim().is_empty() {
+                        tracing::warn!(
+                            url = %req.url,
+                            html_bytes = page.content().len(),
+                            "browser tier: page still has no markdown after grace"
+                        );
+                    }
+                    md
                 }
-                if md.trim().is_empty() {
-                    tracing::warn!(
-                        url = %req.url,
-                        html_bytes = page.content().len(),
-                        "browser tier: page still has no markdown after grace"
-                    );
+                OutputFormat::Text => {
+                    let text =
+                        wait_for_rendered_text(&mut page, req.selector.as_deref(), false).await;
+                    if text.trim().is_empty() {
+                        tracing::warn!(
+                            url = %req.url,
+                            html_bytes = page.content().len(),
+                            "browser tier: page still has no text after grace"
+                        );
+                    }
+                    text
                 }
-                md
-            } else {
-                // Legacy innerText + MARKDOWN_SPLICE_JS path (retained behind
-                // DITING_MD_PIPELINE=legacy for A/B comparison).
-                let text = wait_for_rendered_text(
-                    &mut page,
-                    req.selector.as_deref(),
-                    req.format == OutputFormat::Markdown,
-                )
-                .await;
-                if text.trim().is_empty() {
-                    tracing::warn!(
-                        url = %req.url,
-                        html_bytes = page.content().len(),
-                        "browser tier: page still has no text after grace"
-                    );
-                }
-                text
             };
 
             // Cost knobs (#279) — the explicit opt-in for expensive work,
