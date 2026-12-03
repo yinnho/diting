@@ -513,75 +513,30 @@ pub(crate) async fn op_fetch_url_body(
                     headers: h,
                     body: b,
                 })) => {
-                    // Chrome emits network events for fulfilled requests
-                    // too — a fulfilled fetch must not read as "never
-                    // happened" in the network log (#252); Fail already
-                    // replays through record_failed_fetch.
-                    let body_b64 = BASE64.encode(&b);
-                    let recorded = record_fetch_network_event(
-                        &state.borrow(),
-                        &FetchNetworkEvent {
-                            url: url.clone(),
-                            method: method.clone(),
-                            status,
-                            response_headers: h.clone(),
-                            request_headers: request_headers_view.clone(),
-                            body_size: b.len(),
-                            stored_text: None,
-                            resp_body_base64: body_b64.clone(),
-                            final_url: url.clone(),
-                            redirects: Vec::new(),
-                            started: started_unix,
-                            post_data: if body.is_empty() {
-                                None
-                            } else {
-                                Some(body.clone())
-                            },
-                        },
-                    );
-                    if let Some(pre) = &intercept_row_id {
-                        rekey_js_network_row(&state.borrow(), &recorded, pre);
-                    }
-                    // Byte-native: the synthetic body rides the same base64
-                    // channel as real network responses (binary payloads
-                    // survive; text is reconstructed on the JS side).
-                    let resp = serde_json::json!({
-                        "status": status,
-                        "bodyBase64": body_b64,
-                        "url": url,
-                        "headers": h,
-                    })
-                    .to_string();
-                    push_fetch_settlement(&state, &settle_key, resp.clone());
-                    return Ok(resp);
+                    return Ok(finish_fulfilled_fetch(
+                        &state,
+                        &settle_key,
+                        intercept_row_id.as_deref(),
+                        url,
+                        method,
+                        status,
+                        h,
+                        request_headers_view,
+                        b,
+                        started_unix,
+                        (!body.is_empty()).then_some(body),
+                    ));
                 }
                 Ok(Ok(InterceptResolution::Fail { reason })) => {
-                    let recorded = record_failed_fetch(
-                        &state.borrow(),
-                        &FetchFailure {
-                            url: url.clone(),
-                            method: method.clone(),
-                            reason: reason.clone(),
-                            kind: diting_net::NetFailure::Other,
-                            final_url: url.clone(),
-                            redirects: Vec::new(),
-                            started: started_unix,
-                        },
-                    );
-                    if let Some(pre) = &intercept_row_id {
-                        rekey_js_network_row(&state.borrow(), &recorded, pre);
-                    }
-                    let resp = serde_json::json!({
-                        "status": 0,
-                        "body": "",
-                        "url": url,
-                        "headers": {},
-                        "blocked": true,
-                        "error": reason,
-                    })
-                    .to_string();
-                    push_fetch_settlement(&state, &settle_key, resp.clone());
-                    return Ok(resp);
+                    return Ok(finish_blocked_fetch(
+                        &state,
+                        &settle_key,
+                        intercept_row_id.as_deref(),
+                        url,
+                        method,
+                        reason,
+                        started_unix,
+                    ));
                 }
                 Ok(Ok(InterceptResolution::Continue {
                     url: new_url,
@@ -604,72 +559,25 @@ pub(crate) async fn op_fetch_url_body(
     // Apply interception overrides (shadow the params for the rest of the op).
     // A Continue rewrite of the URL must pass the same SSRF / private-network
     // gate as the original request (checked above) and as redirects (checked
-    // below). Without this re-validation a rewrite to an internal address would
-    // bypass validate_fetch_url entirely — and an *unparseable* rewrite must
-    // fail closed (#70): passing the raw string through would hand the request
-    // to the network layer with no validation at all.
+    // below). An unparseable rewrite fails closed (#70).
     let url = match override_url {
         Some(new_url) => {
-            match url::Url::parse(&new_url) {
-                Ok(parsed) => {
-                    if let Err(reason) = validate_fetch_url(&parsed) {
-                        let error =
-                            format!("Intercept rewrite to forbidden URL blocked: {}", reason);
-                        let recorded = record_failed_fetch(
-                            &state.borrow(),
-                            &FetchFailure {
-                                url: new_url.clone(),
-                                method: method.clone(),
-                                reason: error.clone(),
-                                kind: diting_net::NetFailure::Other,
-                                final_url: new_url.clone(),
-                                redirects: Vec::new(),
-                                started: started_unix,
-                            },
-                        );
-                        if let Some(pre) = &intercept_row_id {
-                            rekey_js_network_row(&state.borrow(), &recorded, pre);
-                        }
-                        let resp = serde_json::json!({
-                            "status": 0,
-                            "body": "",
-                            "url": new_url,
-                            "blocked": true,
-                            "error": error,
-                        })
-                        .to_string();
-                        push_fetch_settlement(&state, &settle_key, resp.clone());
-                        return Ok(resp);
-                    }
-                }
-                Err(_) => {
-                    let error = "Intercept rewrite to unparseable URL blocked".to_string();
-                    let recorded = record_failed_fetch(
-                        &state.borrow(),
-                        &FetchFailure {
-                            url: new_url.clone(),
-                            method: method.clone(),
-                            reason: error.clone(),
-                            kind: diting_net::NetFailure::Other,
-                            final_url: new_url.clone(),
-                            redirects: Vec::new(),
-                            started: started_unix,
-                        },
-                    );
-                    if let Some(pre) = &intercept_row_id {
-                        rekey_js_network_row(&state.borrow(), &recorded, pre);
-                    }
-                    let resp = serde_json::json!({
-                        "status": 0,
-                        "body": "",
-                        "url": new_url,
-                        "blocked": true,
-                        "error": error,
-                    })
-                    .to_string();
-                    push_fetch_settlement(&state, &settle_key, resp.clone());
-                    return Ok(resp);
-                }
+            let block_err = match url::Url::parse(&new_url) {
+                Ok(parsed) => validate_fetch_url(&parsed)
+                    .err()
+                    .map(|reason| format!("Intercept rewrite to forbidden URL blocked: {reason}")),
+                Err(_) => Some("Intercept rewrite to unparseable URL blocked".to_string()),
+            };
+            if let Some(error) = block_err {
+                return Ok(finish_blocked_fetch(
+                    &state,
+                    &settle_key,
+                    intercept_row_id.as_deref(),
+                    new_url,
+                    method,
+                    error,
+                    started_unix,
+                ));
             }
             new_url
         }
@@ -804,67 +712,30 @@ pub(crate) async fn op_fetch_url_body(
                         headers: h,
                         body: b,
                     })) => {
-                        let body_b64 = BASE64.encode(&b);
-                        let url_copy = ev.final_url.clone();
-                        let method_copy = ev.method.clone();
-                        let req_hdrs = ev.request_headers.clone();
-                        let recorded = record_fetch_network_event(
-                            &state.borrow(),
-                            &FetchNetworkEvent {
-                                url: url_copy.clone(),
-                                method: method_copy,
-                                status,
-                                response_headers: h.clone(),
-                                request_headers: req_hdrs,
-                                body_size: b.len(),
-                                stored_text: None,
-                                resp_body_base64: body_b64.clone(),
-                                final_url: url_copy.clone(),
-                                redirects: Vec::new(),
-                                started: started_unix,
-                                post_data: ev.post_data.clone(),
-                            },
-                        );
-                        if let Some(pre) = &intercept_row_id {
-                            rekey_js_network_row(&state.borrow(), &recorded, pre);
-                        }
-                        let resp = serde_json::json!({
-                            "status": status,
-                            "bodyBase64": body_b64,
-                            "url": url_copy,
-                            "headers": h,
-                        })
-                        .to_string();
-                        push_fetch_settlement(&state, &settle_key, resp.clone());
-                        return Ok(resp);
+                        return Ok(finish_fulfilled_fetch(
+                            &state,
+                            &settle_key,
+                            intercept_row_id.as_deref(),
+                            ev.final_url.clone(),
+                            ev.method.clone(),
+                            status,
+                            h,
+                            ev.request_headers.clone(),
+                            b,
+                            started_unix,
+                            ev.post_data.clone(),
+                        ));
                     }
                     Ok(Ok(InterceptResolution::Fail { reason })) => {
-                        let error = format!("request blocked by client, reason: {reason}");
-                        let recorded = record_failed_fetch(
-                            &state.borrow(),
-                            &FetchFailure {
-                                url: ev.final_url.clone(),
-                                method: ev.method.clone(),
-                                reason: error.clone(),
-                                kind: diting_net::NetFailure::Other,
-                                final_url: ev.final_url.clone(),
-                                redirects: Vec::new(),
-                                started: started_unix,
-                            },
-                        );
-                        if let Some(pre) = &intercept_row_id {
-                            rekey_js_network_row(&state.borrow(), &recorded, pre);
-                        }
-                        let resp = serde_json::json!({
-                            "status": 0,
-                            "body": "",
-                            "url": ev.final_url,
-                            "blocked": true,
-                            "error": error,
-                        })
-                        .to_string();
-                        push_fetch_settlement(&state, &settle_key, resp.clone());
-                        return Ok(resp);
+                        return Ok(finish_blocked_fetch(
+                            &state,
+                            &settle_key,
+                            intercept_row_id.as_deref(),
+                            ev.final_url.clone(),
+                            ev.method.clone(),
+                            format!("request blocked by client, reason: {reason}"),
+                            started_unix,
+                        ));
                     }
                     _ => {}
                 }
@@ -893,6 +764,89 @@ pub(crate) async fn op_fetch_url_body(
         push_fetch_settlement(&state, &settle_key, outcome.json.clone());
     }
     Ok(outcome.json)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_fulfilled_fetch(
+    state: &Rc<RefCell<OpState>>,
+    settle_key: &str,
+    intercept_row_id: Option<&str>,
+    url: String,
+    method: String,
+    status: u16,
+    headers: HashMap<String, String>,
+    request_headers: HashMap<String, String>,
+    body: Vec<u8>,
+    started: f64,
+    post_data: Option<String>,
+) -> String {
+    let body_b64 = BASE64.encode(&body);
+    let recorded = record_fetch_network_event(
+        &state.borrow(),
+        &FetchNetworkEvent {
+            url: url.clone(),
+            method,
+            status,
+            response_headers: headers.clone(),
+            request_headers,
+            body_size: body.len(),
+            stored_text: None,
+            resp_body_base64: body_b64.clone(),
+            final_url: url.clone(),
+            redirects: Vec::new(),
+            started,
+            post_data,
+        },
+    );
+    if let Some(pre) = intercept_row_id {
+        rekey_js_network_row(&state.borrow(), &recorded, pre);
+    }
+    let resp = serde_json::json!({
+        "status": status,
+        "bodyBase64": body_b64,
+        "url": url,
+        "headers": headers,
+    })
+    .to_string();
+    push_fetch_settlement(state, settle_key, resp.clone());
+    resp
+}
+
+fn finish_blocked_fetch(
+    state: &Rc<RefCell<OpState>>,
+    settle_key: &str,
+    intercept_row_id: Option<&str>,
+    url: String,
+    method: String,
+    reason: String,
+    started: f64,
+) -> String {
+    let recorded = record_failed_fetch(
+        &state.borrow(),
+        &FetchFailure {
+            url: url.clone(),
+            method,
+            reason: reason.clone(),
+            kind: diting_net::NetFailure::Other,
+            final_url: url.clone(),
+            redirects: Vec::new(),
+            started,
+        },
+    );
+    if let Some(pre) = intercept_row_id {
+        rekey_js_network_row(&state.borrow(), &recorded, pre);
+    }
+    let resp = serde_json::json!({
+        "status": 0,
+        "body": "",
+        "url": url,
+        "headers": {},
+        "blocked": true,
+        "error": reason,
+    })
+    .to_string();
+    push_fetch_settlement(state, settle_key, resp.clone());
+    resp
 }
 
 /// The seven Referrer Policy tokens ("" is the "unset" marker, not a policy).

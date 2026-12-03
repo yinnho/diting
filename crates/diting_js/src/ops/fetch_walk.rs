@@ -500,9 +500,6 @@ pub(crate) async fn fetch_url_walk(
             .unwrap_or(false);
         let method_needs_origin = current_method != diting_net::wire::Method::GET
             && current_method != diting_net::wire::Method::HEAD;
-        if method_needs_origin || current_is_cross_origin {
-            req = req.header("Origin", &page_origin);
-        }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
         let mut hop_cookie_header: Option<String> = None;
@@ -516,10 +513,9 @@ pub(crate) async fn fetch_url_walk(
                     );
                     let cookie_header = jar.get_cookie_header_for(&parsed_url, &send_ctx);
                     if !cookie_header.is_empty() {
-                        // #228: the cookie rides `req` only — the JS-shaped
-                        // `hop_headers` map (and everything derived from it,
-                        // e.g. the stealth hop's args) must not carry it or
-                        // the stealth stack would double-send its own jar copy.
+                        // #228: the cookie rides `req` only — `hop_headers`
+                        // (fed to the stealth hop) must not carry it or the
+                        // stealth stack would double-send its own jar copy.
                         hop_cookie_header = Some(cookie_header.clone());
                         req = req.header("Cookie", &cookie_header);
                     }
@@ -527,94 +523,10 @@ pub(crate) async fn fetch_url_walk(
             }
         }
 
-        // Send browser-default headers on fetch()/XHR requests. The navigation
-        // path sets these, but this op did not: scripted requests went out bare
-        // (no UA, no Accept, no Fetch-Metadata / client-hint headers) and WAFs
-        // that key on `sec-fetch-site: same-origin` (mcpservers.org /submit
-        // 403s without it) rejected them. Honor explicit overrides.
-        const DEFAULT_UA: &str = diting_env::chrome_target::UA_DEFAULT;
-        let ua_override = custom_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-            .map(|(_, v)| v.clone());
-        // Scripted hops used to hardcode this macOS-Chrome UA while the
-        // document hop carried the context persona's (import_curl sessions
-        // and per-account personas ride their own) — one more identity
-        // mismatch for WAFs to key on. Prefer the context client's UA;
-        // DEFAULT_UA stays the floor for bare runtimes with no owning
-        // client (identical string under the default persona, so pinned
-        // header expectations don't move).
-        let client_ua = match http_client.as_ref() {
-            Some(hc) => hc.user_agent.read().await.clone(),
-            None => DEFAULT_UA.to_string(),
-        };
-        let effective_ua = ua_override.clone().unwrap_or(client_ua);
-        let (sec_ch_ua, sec_ch_ua_platform) =
-            diting_net::client::derive_client_hints(&effective_ua);
-        if ua_override.is_none() {
-            req = req.header("User-Agent", &effective_ua);
-        }
-        for (name, value) in [
-            ("sec-ch-ua", sec_ch_ua.clone()),
-            ("sec-ch-ua-mobile", "?0".to_string()),
-            ("sec-ch-ua-platform", sec_ch_ua_platform.clone()),
-            ("accept", "*/*".to_string()),
-        ] {
-            if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
-                req = req.header(name, value);
-            }
-        }
-        // Fetch Metadata: derived per-hop because a redirect can change
-        // same/cross-site. fetch()/XHR are always dest "empty". The value
-        // follows the Fetch spec's four-value vocabulary against the
-        // initiator's SITE (registrable domain), not full-origin equality —
-        // a sibling-subdomain request (item.upload.taobao.com →
-        // everyhelp.taobao.com) is `same-site`, a label Chrome can produce
-        // while carrying that site's Lax login cookies; `cross-site` there
-        // is an impossible-in-Chrome combination taobao risk control reads
-        // as cookie theft (#203).
-        let sec_fetch_site = diting_net::site::sec_fetch_site(
-            Some(&fetch_initiator),
-            &url::Url::parse(&current_url).unwrap_or_else(|_| fetch_initiator.clone()),
-        );
-        let sec_fetch_mode = if mode.is_empty() {
-            "cors"
-        } else {
-            mode.as_str()
-        };
-        for (name, value) in [
-            ("sec-fetch-site", sec_fetch_site.to_string()),
-            ("sec-fetch-mode", sec_fetch_mode.to_string()),
-            ("sec-fetch-dest", "empty".to_string()),
-        ] {
-            if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
-                req = req.header(name, value);
-            }
-        }
-
-        // The Referer honors RequestInit's referrerPolicy/referrer when the
-        // fetch carried them (obscura#875); the default
-        // strict-origin-when-cross-origin trims per hop like client.rs.
-        // Domain-whitelist APIs (e.g. AMap keys bound to a domain) reject
-        // bare requests. Explicit Referer in fetch init still wins.
-        if !custom_headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("referer"))
-            && (!document_url.is_empty() || referrer_init != "about:client")
-        {
-            if let Ok(target) = Url::parse(&current_url) {
-                let doc = Url::parse(&document_url).unwrap_or_else(|_| target.clone());
-                let ref_val = fetch_referer(&referrer_policy, &referrer_init, &doc, &target);
-                if !ref_val.is_empty() {
-                    req = req.header(diting_net::wire::header::REFERER, ref_val);
-                }
-            }
-        }
-
         // Per-hop effective scripted headers: the first hop sends everything
         // as the script shaped it; after a credential-triggering or
         // method-downgrading redirect the stripped subset rides instead.
-        let effective_headers: HashMap<String, String> = custom_headers
+        let mut hop_headers: HashMap<String, String> = custom_headers
             .iter()
             .filter(|(k, _)| {
                 let lower = k.to_ascii_lowercase();
@@ -642,29 +554,42 @@ pub(crate) async fn fetch_url_walk(
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        for (k, v) in &effective_headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
 
-        // #116: the hop's full outbound header set as one map. The
-        // stealth-first attempt below sends THIS — the same request on
-        // another stack, not a near-copy rebuilt per site. Custom (filtered) headers ride as
-        // the script shaped them; each browser default joins only when
-        // the script didn't set its own (the same gates the plain hop's
-        // .header() calls above apply).
-        let mut hop_headers: HashMap<String, String> = effective_headers.clone();
+        // Build the hop's complete browser-default header set ONCE so both the
+        // stealth-first hop and the plain wire request send identical headers.
         if (method_needs_origin || current_is_cross_origin)
             && !header_present(&hop_headers, "origin")
         {
             hop_headers.insert("Origin".into(), page_origin.clone());
         }
-        if ua_override.is_none() && !header_present(&hop_headers, "user-agent") {
-            hop_headers.insert("User-Agent".into(), effective_ua.clone());
+        const DEFAULT_UA: &str = diting_env::chrome_target::UA_DEFAULT;
+        let ua_override = hop_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.clone());
+        let client_ua = match http_client.as_ref() {
+            Some(hc) => hc.user_agent.read().await.clone(),
+            None => DEFAULT_UA.to_string(),
+        };
+        let effective_ua = ua_override.clone().unwrap_or(client_ua);
+        let (sec_ch_ua, sec_ch_ua_platform) =
+            diting_net::client::derive_client_hints(&effective_ua);
+        if ua_override.is_none() {
+            hop_headers.insert("User-Agent".into(), effective_ua);
         }
+        let sec_fetch_site = diting_net::site::sec_fetch_site(
+            Some(&fetch_initiator),
+            &url::Url::parse(&current_url).unwrap_or_else(|_| fetch_initiator.clone()),
+        );
+        let sec_fetch_mode = if mode.is_empty() {
+            "cors"
+        } else {
+            mode.as_str()
+        };
         for (name, value) in [
-            ("sec-ch-ua", sec_ch_ua.clone()),
+            ("sec-ch-ua", sec_ch_ua),
             ("sec-ch-ua-mobile", "?0".to_string()),
-            ("sec-ch-ua-platform", sec_ch_ua_platform.clone()),
+            ("sec-ch-ua-platform", sec_ch_ua_platform),
             ("accept", "*/*".to_string()),
             ("sec-fetch-site", sec_fetch_site.to_string()),
             ("sec-fetch-mode", sec_fetch_mode.to_string()),
@@ -677,12 +602,16 @@ pub(crate) async fn fetch_url_walk(
         if !header_present(&hop_headers, "referer")
             && (!document_url.is_empty() || referrer_init != "about:client")
         {
-            if let (Ok(target), Ok(doc)) = (Url::parse(&current_url), Url::parse(&document_url)) {
+            if let Ok(target) = Url::parse(&current_url) {
+                let doc = Url::parse(&document_url).unwrap_or_else(|_| target.clone());
                 let ref_val = fetch_referer(&referrer_policy, &referrer_init, &doc, &target);
                 if !ref_val.is_empty() {
                     hop_headers.insert("Referer".into(), ref_val);
                 }
             }
+        }
+        for (k, v) in &hop_headers {
+            req = req.header(k.as_str(), v.as_str());
         }
         let hop_ctype = hop_headers
             .iter()
@@ -690,8 +619,7 @@ pub(crate) async fn fetch_url_walk(
             .map(|(_, v)| v.clone());
         final_hop_headers = hop_headers.clone();
         // #228: HAR/network faces read the wire set — the hop's headers plus
-        // the Cookie the transport sent. Nav rows always had it; script rows
-        // lost it because the cookie only ever touched the request builder.
+        // the Cookie the transport sent.
         if let Some(ck) = &hop_cookie_header {
             final_hop_headers.insert("Cookie".to_string(), ck.clone());
         }

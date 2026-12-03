@@ -78,11 +78,10 @@ pub struct DitingModuleLoader {
     /// unreachable from here, so createObjectURL mirrors each entry in via
     /// `op_blob_register` and `import("blob:…")` resolves through this map.
     pub blob_store: Rc<RefCell<crate::ops::BlobStoreMap>>,
-    /// The page's context client when it rides the stealth transport
-    /// (`rides_stealth`): module scripts then go through it, so an import
-    /// presents the same handshake as the document. `None` keeps the shared
-    /// plain client below. Set via `JsRuntime::set_http_client`.
-    pub(crate) stealth_client: RefCell<Option<std::sync::Arc<diting_net::HttpClient>>>,
+    /// The page's context `HttpClient` (handles both plain and stealth pages,
+    /// cookies, redirects, and auto-proxy routing). `None` only in standalone
+    /// `JsRuntime` unit tests with no owning page.
+    pub(crate) http_client: RefCell<Option<std::sync::Arc<diting_net::HttpClient>>>,
     /// Per-document module source cache + in-flight singleflight dedup table.
     cache: Rc<RefCell<ModuleCache>>,
 }
@@ -109,13 +108,13 @@ impl DitingModuleLoader {
             proxy_url,
             import_map,
             blob_store,
-            stealth_client: RefCell::new(None),
+            http_client: RefCell::new(None),
             cache: Rc::new(RefCell::new(ModuleCache::default())),
         }
     }
 
     pub(crate) fn set_http_client(&self, client: std::sync::Arc<diting_net::HttpClient>) {
-        *self.stealth_client.borrow_mut() = client.rides_stealth.then_some(client);
+        *self.http_client.borrow_mut() = Some(client);
     }
 
     pub(crate) fn seed_cache(&self, url: String, code: String) {
@@ -377,7 +376,7 @@ impl ModuleLoader for DitingModuleLoader {
         // Capture the loader's proxy here so the async closure below owns a
         // plain Option<String> rather than borrowing &self across an `await`.
         let proxy_url = self.proxy_url.clone();
-        let stealth_client = self.stealth_client.borrow().clone();
+        let http_client = self.http_client.borrow().clone();
         let referrer = self.base_url.clone();
         let cache = self.cache.clone();
 
@@ -388,7 +387,7 @@ impl ModuleLoader for DitingModuleLoader {
                 finished: false,
             };
             let result =
-                fetch_module_code(&url, &referrer, proxy_url.as_deref(), stealth_client).await;
+                fetch_module_code(&url, &referrer, proxy_url.as_deref(), http_client).await;
             guard.finish(&result);
             match result {
                 Ok(code) => Ok(format_module_source(&url, code)),
@@ -402,7 +401,7 @@ async fn fetch_module_code(
     url: &str,
     referrer: &str,
     proxy_url: Option<&str>,
-    stealth_client: Option<std::sync::Arc<diting_net::HttpClient>>,
+    http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
 ) -> Result<String, String> {
     // Same page-reachable policy as fetch()/XHR (obscura #849):
     // dynamic import() must not reach file:// or private/internal
@@ -413,7 +412,7 @@ async fn fetch_module_code(
         return Err(format!("Failed to fetch module {}: {}", url, reason));
     }
 
-    if let Some(hc) = stealth_client {
+    if let Some(hc) = http_client {
         let resp = hc
             .fetch_with_callbacks(
                 &specifier,
