@@ -326,8 +326,10 @@ pub(super) fn session_thread(
                         break;
                     }
                     if actor.recorder.len() > 2000 {
+                        // Keep entry 0 (RecordedAction::Create): replay/export
+                        // needs it to rebuild the session.
                         let drop_n = actor.recorder.len() - 2000;
-                        actor.recorder.drain(..drop_n);
+                        actor.recorder.drain(1..1 + drop_n);
                     }
                     let cmd = if let Some(replay) = actor.pending_replay.pop_front() {
                         replay

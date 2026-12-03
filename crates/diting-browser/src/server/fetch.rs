@@ -100,7 +100,7 @@ pub(crate) fn fetch_url_text_with_cookies(
             maybe_bypass_byte_waf(&mut page).await?;
 
             if wait_secs > 0 {
-                page.settle(wait_secs * 1000).await;
+                page.settle(user_wait_ms(wait_secs)).await;
             }
 
             // Check if we landed on an antispider/CAPTCHA page.
@@ -141,15 +141,31 @@ pub(crate) fn fetch_url_text_with_cookies(
     })
 }
 
+/// Ceiling on any caller-supplied wait / timeout (wait_secs, js_extract
+/// timeout_ms, firecrawl `wait` actions): 60 s.
+pub(crate) const MAX_USER_WAIT_MS: u64 = 60_000;
+
+/// Caller-supplied `wait_secs` → milliseconds, clamped to
+/// [`MAX_USER_WAIT_MS`] (no `secs * 1000` overflow, no multi-day settle).
+pub(crate) fn user_wait_ms(secs: u64) -> u64 {
+    secs.saturating_mul(1000).min(MAX_USER_WAIT_MS)
+}
+
 /// Evaluate a JS expression on a page, retrying until it returns non-null
 /// or the timeout expires. Used for extracting `window.__INITIAL_STATE__`
 /// and similar JS globals from SPA pages.
-pub(crate) fn extract_js_global(
+pub(crate) async fn extract_js_global(
     page: &mut crate::page::Page,
     expression: &str,
     timeout_ms: u64,
 ) -> serde_json::Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    // Caller-supplied: an unbounded value overflows `Instant + Duration`
+    // (panic) or pins the worker for days.
+    let timeout_ms = timeout_ms.min(MAX_USER_WAIT_MS);
+    let start = std::time::Instant::now();
+    let deadline = start
+        .checked_add(std::time::Duration::from_millis(timeout_ms))
+        .unwrap_or(start);
     let mut interval = 200u64;
     loop {
         let js = format!(
@@ -170,11 +186,10 @@ pub(crate) fn extract_js_global(
         if std::time::Instant::now() >= deadline {
             return serde_json::Value::Null;
         }
-        // Synchronous sleep — we're inside run_on_local_runtime.
-        std::thread::sleep(std::time::Duration::from_millis(interval));
+        // Drive the page's event loop for the backoff interval instead of
+        // blocking the runtime thread (timers / fetches keep progressing).
+        page.pump_event_loop_slice(interval).await;
         interval = (interval * 2).min(2000);
-        // Also pump the JS event loop.
-        let _ = page.evaluate("1+1");
     }
 }
 
@@ -658,12 +673,13 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     page.settle(200).await;
                 }
                 Some(FetchWaitUntil::DomStable) | Some(FetchWaitUntil::NetworkIdle) => {
-                    let floor_ms = req.wait_secs.unwrap_or(0) * 1000;
+                    let floor_ms = user_wait_ms(req.wait_secs.unwrap_or(0));
                     page.wait_dom_stable(floor_ms, tail_budget).await;
                 }
                 Some(FetchWaitUntil::Done) | None => {
                     if let Some(wait) = req.wait_secs {
-                        page.settle_content_stable(wait * 1000, tail_budget).await;
+                        page.settle_content_stable(user_wait_ms(wait), tail_budget)
+                            .await;
                     }
                 }
             }
@@ -821,10 +837,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
 
             // JS extraction: evaluate the user-specified expression after page
             // has settled and content is extracted.
-            let js_extract_result = req
-                .js_extract
-                .as_ref()
-                .map(|cfg| extract_js_global(&mut page, &cfg.expression, cfg.timeout_ms));
+            let js_extract_result = match req.js_extract.as_ref() {
+                Some(cfg) => {
+                    Some(extract_js_global(&mut page, &cfg.expression, cfg.timeout_ms).await)
+                }
+                None => None,
+            };
 
             // CAPTCHA detection and optional auto-solve.
             let captcha_event = {
@@ -892,7 +910,7 @@ pub fn do_click(req: ClickRequest) -> Result<ClickResponse> {
             page.goto(&req.url).await?;
 
             if let Some(wait) = req.wait_secs {
-                page.settle(wait * 1000).await;
+                page.settle(user_wait_ms(wait)).await;
             }
 
             let clicked = if let Some(element) = page.query_selector(&req.selector) {
@@ -940,7 +958,7 @@ pub fn do_eval(req: EvalRequest) -> Result<EvalResponse> {
             page.goto(&req.url).await?;
 
             if let Some(wait) = req.wait_secs {
-                page.settle(wait * 1000).await;
+                page.settle(user_wait_ms(wait)).await;
             }
 
             let result = page.evaluate_async(&req.script).await;

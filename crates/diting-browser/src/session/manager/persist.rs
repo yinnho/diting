@@ -674,7 +674,11 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
             state["persistent"] = serde_json::json!(true);
             let serialized = state.to_string();
             let mgr = super::SESSIONS.lock().await;
-            mgr.snapshots.save(session_id, &serialized);
+            // The RPCs ran unlocked: if the session was closed meanwhile its
+            // snapshot was deleted on purpose — don't resurrect it.
+            if mgr.sessions.contains_key(session_id) {
+                mgr.snapshots.save(session_id, &serialized);
+            }
         }
         None => {}
     }

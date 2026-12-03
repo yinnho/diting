@@ -119,10 +119,10 @@ pub(super) async fn screenshot(
     let vh = page.evaluate_with_timeout("innerHeight", crate::page::INTERACTION_EVAL_TIMEOUT);
     let w = width
         .unwrap_or_else(|| vw.as_f64().unwrap_or(1280.0) as u32)
-        .max(1);
+        .clamp(1, 16384);
     let h = height
         .unwrap_or_else(|| vh.as_f64().unwrap_or(800.0) as u32)
-        .max(1);
+        .clamp(1, 16384);
 
     let html = page.content();
     // Canvas pixels live only in the JS realm; the re-parse below builds a

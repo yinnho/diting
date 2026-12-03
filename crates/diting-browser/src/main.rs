@@ -31,6 +31,7 @@ mod error;
 mod firecrawl_compat;
 mod flow;
 mod har;
+mod host_guard;
 mod html_md;
 mod htmlq;
 mod legacy_data;
@@ -497,16 +498,6 @@ async fn main() -> anyhow::Result<()> {
     // wraps the whole face; /health stays open inside the middleware.
     // Unset env = no layer at all — the open-loopback default keeps its
     // exact behavior (dogfood, install.sh, DSH, carrier untouched).
-    let auth_gate_on = auth_token.is_some();
-    let app = match auth_token {
-        Some(t) => app.layer(axum::middleware::from_fn(move |req, next| {
-            auth::gate(t.clone(), req, next)
-        })),
-        None => app,
-    };
-    // Outermost: a handler panic (auth gate included) answers JSON 500.
-    let app = app.layer(panic_guard::layer());
-
     // #246: loopback by default — the binary's own dogfood shape (curl
     // 127.0.0.1:8089) never needs the LAN, and a default 0.0.0.0 with the
     // opt-in token gate meant every fresh install was an open driving
@@ -514,6 +505,24 @@ async fn main() -> anyhow::Result<()> {
     // LAN/container deployments set DITING_BIND explicitly.
     let bind_addr = std::env::var("DITING_BIND").unwrap_or_else(|_| "127.0.0.1:8089".to_string());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+
+    let auth_gate_on = auth_token.is_some();
+    let app = match auth_token {
+        Some(t) => app.layer(axum::middleware::from_fn(move |req, next| {
+            auth::gate(t.clone(), req, next)
+        })),
+        // No token: a web page in the user's browser must not be able to
+        // drive the open face via CSRF or DNS rebinding (Host/Origin guard).
+        None if !host_guard::disabled_by_env() => {
+            let loopback_bind = listener.local_addr()?.ip().is_loopback();
+            app.layer(axum::middleware::from_fn(move |req, next| {
+                host_guard::guard(loopback_bind, req, next)
+            }))
+        }
+        None => app,
+    };
+    // Outermost: a handler panic (auth gate included) answers JSON 500.
+    let app = app.layer(panic_guard::layer());
 
     // #88: sessions the previous process flushed at ITS shutdown revive
     // here, under their own ids, before the listener opens — a binary swap

@@ -275,6 +275,13 @@ pub async fn prefetch_render_resources(
     map
 }
 
+/// Largest CSS-px edge a screenshot canvas may take (request width/height
+/// and the full-page / crop height are clamped to it).
+const MAX_CANVAS_DIM: u32 = 16384;
+/// Device-pixel cap on one canvas (mirrors `cdp/screenshot.rs` MAX_PIXELS):
+/// 2^28 px = 1 GiB RGBA; anything larger is refused instead of allocated.
+const MAX_CANVAS_PIXELS: u64 = 1 << 28;
+
 /// `scale` is the device pixel ratio (#185): the canvas is allocated at
 /// width·scale × page_h·scale and the item stream folds the scale in via
 /// [`diting::diting_layout::paint::scale_items`], so edges, gradients and
@@ -311,6 +318,9 @@ pub fn render_html_to_png_diting(
     } else {
         1.0
     };
+    // Request-supplied viewport: bound it before anything sizes a buffer.
+    let width = width.min(MAX_CANVAS_DIM);
+    let height = height.min(MAX_CANVAS_DIM);
 
     let tree = diting::diting_dom::tree_sink::parse_html(html);
 
@@ -501,13 +511,19 @@ pub fn render_html_to_png_diting(
         Some((_, cy, _, ch)) => page_h.max(cy + ch),
         None => page_h,
     }
-    .max(1.0);
+    .clamp(1.0, MAX_CANVAS_DIM as f32);
     let canvas_w = width.max(1) as f32;
-    let mut canvas = paint::Canvas::new_filled(
-        (canvas_w * scale) as usize,
-        (canvas_h * scale) as usize,
-        [255, 255, 255, 255],
-    );
+    let (dev_w, dev_h) = ((canvas_w * scale) as usize, (canvas_h * scale) as usize);
+    if dev_w
+        .checked_mul(dev_h)
+        .is_none_or(|px| px as u64 > MAX_CANVAS_PIXELS)
+    {
+        anyhow::bail!(
+            "render_html_to_png_diting: {dev_w}x{dev_h} device px exceeds the \
+             {MAX_CANVAS_PIXELS}-pixel screenshot cap"
+        );
+    }
+    let mut canvas = paint::Canvas::new_filled(dev_w, dev_h, [255, 255, 255, 255]);
     // DPR (#185): fold the scale into the item stream — the pixel loops and
     // the text rasterizer then resolve at device resolution directly.
     if (scale - 1.0).abs() > f32::EPSILON {
@@ -531,9 +547,11 @@ pub fn render_html_to_png_diting(
             );
             let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
             let mut out = Vec::with_capacity(w * h * 4);
-            for row in y0..y1 {
-                let start = (row * canvas.width + x0) * 4;
-                out.extend_from_slice(&canvas.data[start..start + w * 4]);
+            if w > 0 {
+                for row in y0..y1 {
+                    let start = (row * canvas.width + x0) * 4;
+                    out.extend_from_slice(&canvas.data[start..start + w * 4]);
+                }
             }
             (w as u32, h as u32, out)
         }

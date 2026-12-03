@@ -451,7 +451,9 @@ async fn scrape_with_session(
                         }
                     }
                     ScrapeAction::Wait { milliseconds } => {
-                        tokio::time::sleep(std::time::Duration::from_millis(*milliseconds as u64)).await;
+                        // Caller-supplied (u32 ≈ 49 days): cap one wait at 60 s.
+                        let ms = u64::from(*milliseconds).min(60_000);
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                     }
                     ScrapeAction::WriteText { text, selector } => {
                         if let Some(sel) = selector {

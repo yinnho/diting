@@ -371,8 +371,12 @@ pub struct ScreenshotResponse {
 
 #[cfg(feature = "screenshot")]
 pub(crate) async fn screenshot_handler(
-    Json(req): Json<ScreenshotRequest>,
+    Json(mut req): Json<ScreenshotRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    // Request-supplied viewport sizes buffers downstream (viewport pin,
+    // band paint, canvas): bound it at the edge.
+    req.width = req.width.clamp(1, 16384);
+    req.height = req.height.clamp(1, 16384);
     // Literal-HTML renders never touch the network — the robots contract
     // (autonomous fetching of a URL) can't apply and the data: URL would
     // trip the scheme gate anyway.

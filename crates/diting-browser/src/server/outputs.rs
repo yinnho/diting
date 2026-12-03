@@ -59,7 +59,7 @@ pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
             page.goto(&target).await?;
 
             if let Some(wait) = req.wait_secs {
-                page.settle(wait * 1000).await;
+                page.settle(super::fetch::user_wait_ms(wait)).await;
             }
 
             let final_url = page.url();

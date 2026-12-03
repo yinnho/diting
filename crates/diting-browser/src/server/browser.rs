@@ -186,15 +186,81 @@ where
         + 'static,
     T: Send + 'static,
 {
+    // Global cap on live stateless V8 page threads: every /fetch, /click,
+    // /eval, /screenshot, /v1/scrape and search fetch_top lands here, and
+    // each one costs an isolate plus a 32 MB-stack thread. Without a cap a
+    // burst of N requests built N isolates at once (OOM). Nested calls from
+    // inside a page thread (e.g. a probe fetch) skip the gate so a full
+    // gate can never deadlock on itself.
+    let _permit = if IN_V8_PAGE.with(|f| f.get()) {
+        None
+    } else {
+        Some(V8_PAGE_GATE.acquire())
+    };
     let handle = std::thread::Builder::new()
         .stack_size(v8_stack_size())
         .name("v8-page".to_string())
-        .spawn(move || run_on_local_runtime_on_thread(f))
+        .spawn(move || {
+            IN_V8_PAGE.with(|flag| flag.set(true));
+            run_on_local_runtime_on_thread(f)
+        })
         .context("failed to spawn V8 runtime thread")?;
     handle
         .join()
         .unwrap_or_else(|panic| Err(anyhow::anyhow!("V8 runtime thread panicked: {panic:?}")))
 }
+
+thread_local! {
+    static IN_V8_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counting gate for [`run_on_local_runtime`]. Blocking (callers are already
+/// on `spawn_blocking` threads); `DITING_MAX_PAGES` sizes it (default:
+/// 2 × available cores, min 4).
+struct PageGate {
+    used: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    max: usize,
+}
+
+struct PagePermit(&'static PageGate);
+
+impl PageGate {
+    fn acquire(&'static self) -> PagePermit {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used >= self.max {
+            used = self.cv.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += 1;
+        PagePermit(self)
+    }
+}
+
+impl Drop for PagePermit {
+    fn drop(&mut self) {
+        let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+static V8_PAGE_GATE: std::sync::LazyLock<PageGate> = std::sync::LazyLock::new(|| {
+    let max = std::env::var("DITING_MAX_PAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() * 2)
+                .unwrap_or(8)
+                .max(4)
+        });
+    PageGate {
+        used: std::sync::Mutex::new(0),
+        cv: std::sync::Condvar::new(),
+        max,
+    }
+});
 
 fn run_on_local_runtime_on_thread<F, T>(f: F) -> Result<T>
 where
