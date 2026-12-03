@@ -379,6 +379,60 @@ impl HttpClient {
         }
     }
 
+    /// Build a sibling `HttpClient` that preserves this client's configuration,
+    /// shared cookie jar, and in-flight tracking, but starts with empty
+    /// connection pools (`OnceCell::new()`). Required when driving a request on
+    /// a separate `current_thread` Tokio runtime (e.g. synchronous XHR) while
+    /// the owning runtime is parked: reusing a pooled HTTP/2 connection whose
+    /// driver task lives on the parked runtime would deadlock until timeout.
+    pub fn clone_fresh_pool(&self) -> Self {
+        let ua = self
+            .user_agent
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| diting_env::chrome_target::UA_DEFAULT.to_string());
+        let lang = self
+            .accept_language
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| diting_env::locale::default_accept_language());
+        let extra = self
+            .extra_headers
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        HttpClient {
+            client: tokio::sync::OnceCell::new(),
+            direct_client: tokio::sync::OnceCell::new(),
+            auto_proxy_client: tokio::sync::OnceCell::new(),
+            proxy_url: self.proxy_url.clone(),
+            cookie_jar: self.cookie_jar.clone(),
+            user_agent: RwLock::new(ua),
+            accept_language: RwLock::new(lang),
+            lang_pinned: std::sync::atomic::AtomicBool::new(
+                self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            extra_headers: RwLock::new(extra),
+            in_flight: self.in_flight.clone(),
+            in_flight_list: self.in_flight_list.clone(),
+            block_trackers: self.block_trackers,
+            allow_private_network: self.allow_private_network,
+            rides_stealth: self.rides_stealth,
+            tls_fingerprint: self.tls_fingerprint.clone(),
+            emulate_chrome: self.emulate_chrome,
+            stealth_transport: tokio::sync::OnceCell::new(),
+            http_cache: cache::HttpCache::new(),
+            ignore_cert_errors: std::sync::atomic::AtomicBool::new(
+                self.ignore_cert_errors
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            offline: std::sync::atomic::AtomicBool::new(
+                self.offline.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            insecure_client: tokio::sync::OnceCell::new(),
+        }
+    }
+
     pub fn set_ignore_cert_errors(&self, ignore: bool) {
         self.ignore_cert_errors
             .store(ignore, std::sync::atomic::Ordering::Relaxed);

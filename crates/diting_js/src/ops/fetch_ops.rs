@@ -1081,7 +1081,11 @@ pub(super) fn op_fetch_url_sync(
         cookie_jar,
         in_flight,
         in_flight_list,
-        http_client,
+        // Sync XHR runs on a separate `current_thread` Tokio runtime while the
+        // V8 thread's runtime is parked. Fork fresh connection pools so we never
+        // reuse an HTTP/2 connection whose driver task is frozen on the parked
+        // runtime (which otherwise deadlocks same-origin sync XHR until timeout).
+        http_client: http_client.map(|c| std::sync::Arc::new(c.clone_fresh_pool())),
         proxy_url,
         document_url,
         // XHR has no referrerPolicy surface (Fetch-only RequestInit); the

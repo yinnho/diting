@@ -648,6 +648,11 @@ impl Page {
         // ordinary timer noise, while a queue this deep is real delivery work
         // whose final tasks commonly carry the hydration commit.
         const DEEP_MACROTASK_BACKLOG: u64 = 20;
+        // A young in-flight scripted fetch/XHR is an active data request (e.g.
+        // API/price/search payload whose callback will populate the DOM), not
+        // a hung long-poll or SSE stream. Keep settling while any scripted
+        // request is younger than this age, bounded by `MAX_TAIL_MS`.
+        const ACTIVE_FETCH_MAX_AGE_MS: u64 = 6_000;
         if min_ms > 0 {
             self.settle(min_ms).await;
         }
@@ -672,11 +677,17 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            let busy = self.js.as_mut().is_some_and(|js| {
-                js.has_pending_module_load()
-                    || js.has_pending_dynamic_scripts()
-                    || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
-            });
+            let now_ms = diting_net::client::epoch_ms();
+            let has_active_fetch = self
+                .scripted_in_flight()
+                .iter()
+                .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < ACTIVE_FETCH_MAX_AGE_MS);
+            let busy = has_active_fetch
+                || self.js.as_mut().is_some_and(|js| {
+                    js.has_pending_module_load()
+                        || js.has_pending_dynamic_scripts()
+                        || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
+                });
             let epoch = self.dom_epoch();
             let now = tokio::time::Instant::now();
             if epoch != last_epoch || busy {
