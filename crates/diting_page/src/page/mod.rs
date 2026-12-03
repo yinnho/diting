@@ -180,6 +180,11 @@ pub struct Page {
     /// Box-tree posture. `Mock` until a face that paints or hits real
     /// geometry opts into `OnDemand`. Replayed onto each new realm.
     layout_policy: LayoutPolicy,
+    /// Optional per-task V8 watchdog budget for bounded event-loop pumps,
+    /// replayed onto each new realm. `None` keeps `PUMP_TASK_WATCHDOG_MS`
+    /// (5 minutes for interactive sessions); stateless `/fetch` lowers it so
+    /// a single runaway JS task cannot ignore the fetch timeout.
+    pump_task_watchdog_ms: Option<u64>,
     /// devicePixelRatio pin from the same override (CDP deviceScaleFactor
     /// above zero); None keeps the persona's dpr reporting through. Rides
     /// the same replay as `viewport_override`.
@@ -458,6 +463,7 @@ impl Page {
             suspended_console: Vec::new(),
             viewport_override: None,
             layout_policy: LayoutPolicy::Mock,
+            pump_task_watchdog_ms: None,
             dpr_override: None,
             screen_override: None,
             platform_override: None,
@@ -543,6 +549,13 @@ impl Page {
         self.layout_policy = policy;
         if let Some(js) = &self.js {
             js.set_layout_policy(policy);
+        }
+    }
+
+    pub fn set_pump_task_watchdog_ms(&mut self, ms: Option<u64>) {
+        self.pump_task_watchdog_ms = ms;
+        if let (Some(js), Some(budget)) = (&self.js, ms) {
+            js.set_pump_task_watchdog_ms(budget);
         }
     }
 }

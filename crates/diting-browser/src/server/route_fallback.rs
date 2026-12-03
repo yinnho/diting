@@ -279,6 +279,7 @@ pub(super) async fn proxy_retry_pair(
         .await
         .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to open a page: {e}"))?;
     page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
+    page2.inner.set_pump_task_watchdog_ms(Some(8_000));
     if req.layout {
         page2
             .inner
@@ -334,6 +335,7 @@ pub(super) async fn direct_retry_pair(
         .await
         .map_err(|e| anyhow::anyhow!("{cause}; direct retry failed to open a page: {e}"))?;
     page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
+    page2.inner.set_pump_task_watchdog_ms(Some(8_000));
     if req.layout {
         page2
             .inner

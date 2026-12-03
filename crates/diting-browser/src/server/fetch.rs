@@ -244,6 +244,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // navigation so virtualized grids/scrollers (MUI DataGrid,
             // PrimeVue, Vuetify) read real container width/height during
             // mount instead of Mock's synthetic 100x20 fallback.
+            page.inner.set_pump_task_watchdog_ms(Some(8_000));
             if req.layout {
                 page.inner
                     .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);

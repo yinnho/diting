@@ -135,6 +135,9 @@ impl Page {
         self.document = doc.clone();
         rt.attach_document(doc);
         rt.adopt_layout_policy(self.layout_policy);
+        if let Some(ms) = self.pump_task_watchdog_ms {
+            rt.set_pump_task_watchdog_ms(ms);
+        }
         // Re-pin this page's hardware persona before anything else reads it
         // (the fresh realm just drew a throwaway identity at construction).
         rt.set_fingerprint_seed(self.fp_seed);

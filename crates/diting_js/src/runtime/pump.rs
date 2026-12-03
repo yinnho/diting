@@ -10,10 +10,22 @@ impl super::JsRuntime {
     /// storm that pins the thread is terminated only at the pump family's
     /// minute-scale spin fence; a well-behaved page returns as soon as the loop
     /// goes idle.
+    /// Override the per-task V8 watchdog budget for bounded/idle event-loop
+    /// pumps on this realm. Interactive sessions keep `PUMP_TASK_WATCHDOG_MS`
+    /// (5 minutes); stateless `/fetch` lowers this so a runaway JS task is cut
+    /// inside the caller's fetch budget instead of pinning the thread.
+    pub fn set_pump_task_watchdog_ms(&self, ms: u64) {
+        self.pump_task_watchdog_ms.set(ms.max(500));
+    }
+
+    pub fn pump_task_watchdog_ms(&self) -> u64 {
+        self.pump_task_watchdog_ms.get()
+    }
+
     pub async fn run_event_loop_bounded(&mut self, budget_ms: u64) -> Result<(), String> {
         self.run_event_loop_bounded_with_task_watchdog(
             budget_ms,
-            std::time::Duration::from_millis(Self::PUMP_TASK_WATCHDOG_MS),
+            std::time::Duration::from_millis(self.pump_task_watchdog_ms()),
         )
         .await
     }
@@ -35,7 +47,7 @@ impl super::JsRuntime {
     pub async fn run_event_loop_bounded_throttled(&mut self, budget_ms: u64) -> Result<(), String> {
         self.run_event_loop_bounded_with_task_watchdog(
             budget_ms,
-            std::time::Duration::from_millis(Self::PUMP_TASK_WATCHDOG_MS),
+            std::time::Duration::from_millis(self.pump_task_watchdog_ms()),
         )
         .await
     }
@@ -88,7 +100,7 @@ impl super::JsRuntime {
         // pump calls this with short slices, and short fences terminated
         // legitimate multi-second React commits mid-flight (#100). The watchdog
         // is re-armed at every pass instead of measuring the whole window.
-        let task_budget = std::time::Duration::from_millis(Self::PUMP_TASK_WATCHDOG_MS);
+        let task_budget = std::time::Duration::from_millis(self.pump_task_watchdog_ms());
         self.set_host_wait(true);
         let token = self.arm_watchdog_pump(task_budget);
         let result = {

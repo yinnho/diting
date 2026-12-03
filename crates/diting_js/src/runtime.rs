@@ -83,6 +83,12 @@ pub struct JsRuntime {
     /// microtask loop re-queues itself on the next pump, so pumping it again
     /// just re-feeds the storm).
     watchdog_fired_total: std::cell::Cell<u64>,
+    /// Per-task V8 watchdog budget for `run_event_loop_bounded` /
+    /// `run_event_loop_until_idle`. Defaults to `Self::PUMP_TASK_WATCHDOG_MS`
+    /// (5 minutes for interactive sessions); stateless `/fetch` lowers it
+    /// (e.g. 8s) so a runaway recursive/allocation loop cannot ignore the
+    /// fetch deadline and pin a V8 thread for 5 minutes.
+    pump_task_watchdog_ms: std::cell::Cell<u64>,
     /// #71: when the last #240 stall post-mortem was written, and how many
     /// hits were folded since — the dump is rate-limited per realm.
     stall_log_at: std::cell::Cell<Option<std::time::Instant>>,
@@ -423,6 +429,7 @@ impl JsRuntime {
             isolate_handle,
             heap_limit_state,
             watchdog_fired_total: std::cell::Cell::new(0),
+            pump_task_watchdog_ms: std::cell::Cell::new(Self::PUMP_TASK_WATCHDOG_MS),
             stall_log_at: std::cell::Cell::new(None),
             stall_log_folded: std::cell::Cell::new(0),
             v8_active_ns: std::cell::Cell::new(0),
