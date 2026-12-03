@@ -206,6 +206,8 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let parent_item_block = parent_style.and_then(|ps| {
                 if ps.display_flex_col || ps.display_grid {
                     Some(true)
+                } else if ps.display_flex_row {
+                    Some(false)
                 } else {
                     None
                 }
@@ -220,6 +222,8 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             if let Some(block) = item_block {
                 if block {
                     blocks.insert(node);
+                } else {
+                    inline_boundaries.insert(node);
                 }
             } else if !out_of_flow && !values.display_none && !values.display_inline {
                 if values.display_inline_block {

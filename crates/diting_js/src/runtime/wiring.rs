@@ -384,6 +384,7 @@ pub struct MarkdownStyle {
     pub display_inline: bool,
     pub display_inline_block: bool,
     pub display_flex_col: bool,
+    pub display_flex_row: bool,
     pub display_grid: bool,
     pub out_of_flow_positioned: bool,
     pub floated: bool,
@@ -402,15 +403,17 @@ impl MarkdownStyle {
             ContentVisibility, Display, FlexDirection, PositionMode, VerticalAlign, Visibility,
         };
         let display = s.display.unwrap_or(Display::Block);
+        let is_flex_col = display == Display::Flex
+            && matches!(
+                s.flex_direction,
+                Some(FlexDirection::Column | FlexDirection::ColumnReverse)
+            );
         Self {
             display_none: display == Display::None,
             display_inline: display == Display::Inline,
             display_inline_block: display == Display::InlineBlock,
-            display_flex_col: display == Display::Flex
-                && matches!(
-                    s.flex_direction,
-                    Some(FlexDirection::Column | FlexDirection::ColumnReverse)
-                ),
+            display_flex_col: is_flex_col,
+            display_flex_row: display == Display::Flex && !is_flex_col,
             display_grid: display == Display::Grid,
             out_of_flow_positioned: matches!(
                 s.position,

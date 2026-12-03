@@ -25,31 +25,6 @@ pub(crate) fn is_presentational<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bo
     })
 }
 
-pub(crate) fn is_aria_table<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
-    dom.attribute(node, "role").is_some_and(|role| {
-        let role = role.trim_matches(is_space);
-        role.eq_ignore_ascii_case("table")
-            || role.eq_ignore_ascii_case("grid")
-            || role.eq_ignore_ascii_case("treegrid")
-    })
-}
-
-fn is_aria_row<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
-    dom.attribute(node, "role")
-        .is_some_and(|role| role.trim_matches(is_space).eq_ignore_ascii_case("row"))
-}
-
-fn aria_cell_kind<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<bool> {
-    let role = dom.attribute(node, "role")?.trim_matches(is_space);
-    if role.eq_ignore_ascii_case("columnheader") {
-        Some(true)
-    } else if role.eq_ignore_ascii_case("cell") || role.eq_ignore_ascii_case("gridcell") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 impl<Id: Copy> Table<Id> {
     pub(crate) fn from_dom<D: Dom<NodeId = Id> + ?Sized>(
         dom: &D,
@@ -59,9 +34,6 @@ impl<Id: Copy> Table<Id> {
     ) -> Option<Self> {
         if is_presentational(dom, node) {
             return None;
-        }
-        if is_aria_table(dom, node) {
-            return Self::from_aria_dom(dom, node, depth, max_depth);
         }
         let mut table = Self {
             captions: Vec::new(),
@@ -108,59 +80,6 @@ impl<Id: Copy> Table<Id> {
                 }
                 kind if ignorable(kind) => {}
                 _ => return None,
-            }
-        }
-        if table.rows.is_empty() {
-            return None;
-        }
-        table.cells = cells.into_iter();
-        Some(table)
-    }
-
-    fn from_aria_dom<D: Dom<NodeId = Id> + ?Sized>(
-        dom: &D,
-        root: Id,
-        depth: usize,
-        max_depth: usize,
-    ) -> Option<Self> {
-        let mut table = Self {
-            captions: Vec::new(),
-            cells: Vec::new().into_iter(),
-            content: Vec::new(),
-            in_cell: false,
-            rows: Vec::new(),
-            separators: Vec::new(),
-            has_header: false,
-            targets: VecDeque::new(),
-        };
-        let mut row_nodes = Vec::new();
-        collect_aria_rows(dom, root, depth + 1, max_depth, &mut row_nodes);
-        if row_nodes.is_empty() {
-            return None;
-        }
-        let mut cells = Vec::new();
-        for (rnode, rdepth) in row_nodes {
-            let start = cells.len();
-            let mut cell_nodes = Vec::new();
-            collect_aria_cells(dom, rnode, rdepth + 1, max_depth, &mut cell_nodes);
-            let mut all_headers = !cell_nodes.is_empty();
-            for (cnode, cdepth, is_header) in cell_nodes {
-                all_headers &= is_header;
-                cells.push(Cell {
-                    node: cnode,
-                    depth: cdepth,
-                    row: (cells.len() == start).then_some(rnode),
-                });
-                if !table.has_header && cells.len() - start > table.separators.len() {
-                    table.separators.push("---");
-                }
-            }
-            let count = cells.len() - start;
-            if count > 0 {
-                if table.rows.is_empty() {
-                    table.has_header = all_headers;
-                }
-                table.rows.push(count);
             }
         }
         if table.rows.is_empty() {
@@ -308,56 +227,6 @@ impl<Id: Copy> Table<Id> {
             }
         }
         output.into()
-    }
-}
-
-fn collect_aria_rows<D: Dom + ?Sized>(
-    dom: &D,
-    root: D::NodeId,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<(D::NodeId, usize)>,
-) {
-    if depth >= max_depth {
-        return;
-    }
-    for child in dom.children(root) {
-        if matches!(dom.node_kind(child), NodeKind::Element(tag) if tag == "table" || is_aria_table(dom, child))
-        {
-            continue;
-        }
-        if is_aria_row(dom, child) {
-            out.push((child, depth));
-            continue;
-        }
-        if matches!(dom.node_kind(child), NodeKind::Element(_)) {
-            collect_aria_rows(dom, child, depth + 1, max_depth, out);
-        }
-    }
-}
-
-fn collect_aria_cells<D: Dom + ?Sized>(
-    dom: &D,
-    row: D::NodeId,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<(D::NodeId, usize, bool)>,
-) {
-    if depth >= max_depth {
-        return;
-    }
-    for child in dom.children(row) {
-        if matches!(dom.node_kind(child), NodeKind::Element(tag) if tag == "table" || is_aria_table(dom, child))
-        {
-            continue;
-        }
-        if let Some(is_header) = aria_cell_kind(dom, child) {
-            out.push((child, depth, is_header));
-            continue;
-        }
-        if matches!(dom.node_kind(child), NodeKind::Element(_)) {
-            collect_aria_cells(dom, child, depth + 1, max_depth, out);
-        }
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::output::Output;
 use crate::structure::{is_block, is_structural_block, owns_boundaries};
-use crate::table::{is_aria_table, Table};
+use crate::table::Table;
 use crate::visibility::{is_math_visual_duplicate, nonrendered_serialized_state};
 use crate::writer::{longest_run, Style, Writer};
 use crate::{Dom, NodeKind, Options};
@@ -504,22 +504,6 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     )
                 {
                     self.html(node, depth, true);
-                    return;
-                }
-                self.writer().boundary(2);
-                self.tasks.push(Task::Boundary);
-            }
-            _ if is_aria_table(self.dom, node) => {
-                self.emit_own_targets(node);
-                if let Some(mut table) =
-                    Table::from_dom(self.dom, node, depth, self.options.max_depth)
-                {
-                    let captions = table.take_captions();
-                    self.tables.push(table);
-                    self.tasks.push(Task::TableCell);
-                    for caption in captions.into_iter().rev() {
-                        self.tasks.push(Task::Visit(caption.node, caption.depth));
-                    }
                     return;
                 }
                 self.writer().boundary(2);

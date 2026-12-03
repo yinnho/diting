@@ -285,7 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn aria_grid_table_and_headless_table_convert_cleanly() {
+    fn aria_grid_stays_flow_text_and_headless_table_converts_cleanly() {
+        // Moli-aligned: `<div role="grid">` is NOT forced into a GFM pipe table
+        // (auxiliary checkbox/action columns break strict column-count matchers;
+        // flow text preserves row/cell boundaries for plain-row extraction).
         let md = parse_html(
             r#"<div role="grid">
                 <div role="row">
@@ -298,10 +301,8 @@ mod tests {
                 </div>
             </div>"#,
         );
-        assert!(
-            md.contains("| Pkg | Ver |\n| --- | --- |\n| diting | 0\\.12.1 |"),
-            "{md}"
-        );
+        assert!(md.contains("Pkg") && md.contains("diting"), "{md}");
+        assert!(!md.contains("| Pkg | Ver |"), "{md}");
 
         let headless =
             parse_html("<table><tr><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr></table>");
