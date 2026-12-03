@@ -561,11 +561,10 @@ impl Page {
             })
             .collect();
 
-        // Bound concurrency: a page with 100 external scripts would
-        // otherwise open 100 sockets at once, exhausting the connection
-        // pool / ephemeral ports and triggering OS-level backpressure.
-        // 16 is well above the per-host pool ceiling most browsers use
-        // and matches what real Chrome does for a given origin.
+        // Bound concurrency: HTTP/2 CDNs multiplex up to ~100 streams over a
+        // single socket, so modern Next.js/Vite pages with 100-160 chunks
+        // finish in 2-3 waves at 48 instead of 10 serial waves at 16 (which
+        // exceeded the 10s fetch deadline on heavy apps like grok.com).
         use futures::StreamExt as _;
         let external_total = fetch_futures.len();
         // Per fetch: does it block parsing (classic sync / defer — Chrome
@@ -599,7 +598,7 @@ impl Page {
         self.nav_progress.note_script_phase(external_total);
         let arrivals_counter = std::sync::Arc::clone(&self.nav_progress);
         let fetch_stream = futures::stream::iter(fetch_futures)
-            .buffer_unordered(16)
+            .buffer_unordered(48)
             .inspect(move |(_, result)| {
                 if result.is_some() {
                     arrivals_counter.note_script_arrival();
@@ -1272,7 +1271,7 @@ async fn prefetch_module_sources(
         }
     });
     use futures::StreamExt as _;
-    let mut stream = std::pin::pin!(futures::stream::iter(fetches).buffer_unordered(24));
+    let mut stream = std::pin::pin!(futures::stream::iter(fetches).buffer_unordered(48));
     let mut out = std::collections::HashMap::with_capacity(total);
     let mut cut = false;
     loop {
