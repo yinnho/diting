@@ -3,6 +3,8 @@
 // hidden prop (house style — see ctor_ladders.js) so no cross-file load
 // edge appears in the dependency ratchet.
 const _markNative = globalThis.__diting_markNative;
+// Native ShadowRoot brand set (immune to ShadyDOM replacing window.ShadowRoot).
+const _nativeShadowRoots = new WeakSet();
 
 class Node {
   static ELEMENT_NODE = 1;
@@ -44,6 +46,13 @@ class Node {
   }
   get textContent() { return _OPS.op_text_content(this._nid) ?? ""; }
   set textContent(v) {
+    const t = this.nodeType;
+    if (t === 3 || t === 4 || t === 7 || t === 8) {
+      _ditingMutationEpoch++;
+      if (_OPS.op_set_text_content(this._nid, String(v ?? ""))) globalThis.__moArm();
+      return;
+    }
+    if (t !== 1 && t !== 11) return;
     // Spec "replace all" (Phase 5 刀14): every child leaves in tree order,
     // then a single fresh text node enters when the value is non-empty.
     // Chrome truth (chrome-textcontent probe): ONE combined childList
@@ -125,7 +134,7 @@ class Node {
     // unwrapped — splicing its children out would destructively move the
     // whole shadow tree into the light parent. The guard falls it through
     // to the plain append path, which the tree side rejects.
-    if (c.nodeType === 11 && c.nodeName === '#document-fragment' && !(c instanceof globalThis.ShadowRoot)) {
+    if (c.nodeType === 11 && c.nodeName === '#document-fragment' && !_nativeShadowRoots.has(c)) {
       const kids = Array.from(c.childNodes);
       // Spec insertion steps splice the fragment's children as one unit:
       // Chrome emits a SINGLE childList record carrying them all, so the
@@ -204,7 +213,7 @@ class Node {
     // A DocumentFragment is replaced by its children, in order (DOM spec).
     // A ShadowRoot (same nodeType/nodeName) must not be unwrapped — see
     // appendChild; the plain path below is rejected by the tree.
-    if (newChild.nodeType === 11 && newChild.nodeName === '#document-fragment' && !(newChild instanceof globalThis.ShadowRoot)) {
+    if (newChild.nodeType === 11 && newChild.nodeName === '#document-fragment' && !_nativeShadowRoots.has(newChild)) {
       const kids = Array.from(newChild.childNodes);
       for (const k of kids) this.insertBefore(k, oldChild);
       this.removeChild(oldChild);
@@ -236,7 +245,7 @@ class Node {
   insertBefore(n, ref, _batchInsert) {
     if (!n) return n;
     if (!ref) { this.appendChild(n, _batchInsert); return n; }
-    if (n.nodeType === 11 && n.nodeName === '#document-fragment' && !(n instanceof globalThis.ShadowRoot)) {
+    if (n.nodeType === 11 && n.nodeName === '#document-fragment' && !_nativeShadowRoots.has(n)) {
       const kids = Array.from(n.childNodes);
       // Same single-record unit as the append path (shared spec insert steps).
       for (const k of kids) this.insertBefore(k, ref, true);
@@ -2196,10 +2205,11 @@ if (!CharacterData.prototype.remove) CharacterData.prototype.remove = Element.pr
 // so the inherited nid-based Node methods (innerHTML, appendChild,
 // querySelector, ...) operate on the shadow tree directly. Constructed only
 // by Element.prototype.attachShadow; there is no public constructor.
-globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
+const ShadowRoot = globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
   constructor(nid, host, options) {
     if (host == null) throw new TypeError("Failed to construct '" + ((new.target && new.target.name) || "?") + "': Illegal constructor");
     super(nid);
+    _nativeShadowRoots.add(this);
     this._host = host;
     this._mode = options && options.mode === 'closed' ? 'closed' : 'open';
     this._delegatesFocus = !!(options && options.delegatesFocus);
@@ -2241,7 +2251,7 @@ Object.defineProperty(globalThis.ShadowRoot.prototype, 'adoptedStyleSheets', {
 // starting empty (anchorNode null, type 'None').
 (() => {
   const SRP = globalThis.ShadowRoot.prototype;
-  const guard = function () { if (!(this instanceof globalThis.ShadowRoot)) throw new TypeError('Illegal invocation'); };
+  const guard = function () { if (!_nativeShadowRoots.has(this)) throw new TypeError('Illegal invocation'); };
   const g = (name, get, set) => {
     Object.defineProperty(get, 'name', { value: 'get ' + name, configurable: true });
     if (set) { Object.defineProperty(set, 'name', { value: 'set ' + name, configurable: true }); Object.defineProperty(set, 'length', { value: 1, configurable: true }); }

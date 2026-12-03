@@ -512,11 +512,11 @@ pub(crate) fn ensure_layout_run_needed(
         // documents (<= 600 nodes, including all unit/WPT tests) always solve
         // per epoch.
         const LAYOUT_BURST_FREEZE_NODES: usize = 600;
+        const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+        const LAYOUT_BURST_THRESHOLD: u32 = 3;
+        let prev = gs.last_layout_solve_at.get();
         if dom.len() > LAYOUT_BURST_FREEZE_NODES
-            && gs
-                .last_layout_solve_at
-                .get()
-                .is_some_and(|(t, cooldown)| t.elapsed() < cooldown)
+            && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown)
         {
             let taken = gs.layout_cache.borrow_mut().take();
             if let Some((_, run)) = taken {
@@ -527,13 +527,21 @@ pub(crate) fn ensure_layout_run_needed(
         let solve_start = std::time::Instant::now();
         let run = layout_run_all(gs, dom, true);
         let solve_elapsed = solve_start.elapsed();
-        let cooldown = solve_elapsed.saturating_mul(8).clamp(
-            std::time::Duration::from_millis(80),
-            std::time::Duration::from_millis(1200),
-        );
+        let burst_count = match prev {
+            Some((t, _, count)) if t.elapsed() < LAYOUT_BURST_WINDOW => count.saturating_add(1),
+            _ => 1,
+        };
+        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
+            solve_elapsed.saturating_mul(8).clamp(
+                std::time::Duration::from_millis(80),
+                std::time::Duration::from_millis(1200),
+            )
+        } else {
+            std::time::Duration::ZERO
+        };
         *gs.layout_cache.borrow_mut() = Some((epoch, run));
         gs.last_layout_solve_at
-            .set(Some((std::time::Instant::now(), cooldown)));
+            .set(Some((std::time::Instant::now(), cooldown, burst_count)));
     }
 }
 

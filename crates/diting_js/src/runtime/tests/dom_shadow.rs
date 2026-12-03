@@ -1034,3 +1034,80 @@ fn custom_element_upgrade_attribute_enumeration_is_lazy() {
         )
     );
 }
+
+/// Polyfills such as Polymer/ShadyDOM overwrite `window.ShadowRoot` with a
+/// `DocumentFragment` subclass and then pass those fragments to
+/// `appendChild` / `insertBefore` / `replaceChild`. Native insertion must
+/// still unwrap any non-native `DocumentFragment` instead of inserting a
+/// `#document-fragment` node into the tree, while real native `ShadowRoot`
+/// instances remain protected from unwrapping.
+#[test]
+fn shadow_root_global_override_still_unwraps_document_fragments() {
+    let mut rt = setup_runtime("<html><body><div id=\"host\"></div></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            function FakeShadowRoot() {}
+            FakeShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+            FakeShadowRoot.prototype.constructor = FakeShadowRoot;
+            window.ShadowRoot = FakeShadowRoot;
+
+            const host = document.getElementById('host');
+            const frag = document.createDocumentFragment();
+            Object.setPrototypeOf(frag, FakeShadowRoot.prototype);
+            const span = document.createElement('span');
+            span.textContent = 'unwrapped';
+            frag.appendChild(span);
+            host.appendChild(frag);
+
+            const nativeHost = document.createElement('div');
+            const realSr = nativeHost.attachShadow({ mode: 'open' });
+            const p = document.createElement('p');
+            p.textContent = 'stay';
+            realSr.appendChild(p);
+            try { host.appendChild(realSr); } catch (_) {}
+
+            [
+              frag instanceof window.ShadowRoot,
+              host.childNodes.length,
+              host.children.length,
+              host.firstChild.tagName,
+              host.textContent,
+              frag.childNodes.length,
+              realSr.childNodes.length
+            ].join('|')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, serde_json::json!("true|1|1|SPAN|unwrapped|0|1"));
+}
+
+/// Per WHATWG DOM §4.4, setting `Node.prototype.textContent` on a
+/// `CharacterData` node (such as `Text`) replaces its data in place and
+/// queues a `characterData` `MutationObserver` record — the mechanism
+/// Polymer's `microTask` scheduler and text bindings rely on.
+#[test]
+fn text_node_text_content_updates_data_and_fires_character_data_observer() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            const t = document.createTextNode('init');
+            const events = [];
+            const mo = new MutationObserver((recs) => {
+              for (const r of recs) events.push(r.type + ':' + r.oldValue + '>' + r.target.data);
+            });
+            mo.observe(t, { characterData: true, characterDataOldValue: true });
+            t.textContent = '1';
+            t.textContent = '2';
+            const recs = mo.takeRecords();
+            for (const r of recs) events.push(r.type + ':' + r.oldValue + '>' + r.target.data);
+            [t.data, t.textContent, t.childNodes.length, events.join(',')].join('|')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!("2|2|0|characterData:init>2,characterData:1>2")
+    );
+}

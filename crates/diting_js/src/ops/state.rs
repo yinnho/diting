@@ -273,14 +273,15 @@ pub struct JsState {
     /// rebuild it on every later scrollHeight (see `ensure_layout_run`).
     #[cfg(feature = "screenshot")]
     pub(super) mock_cascade_done: std::cell::Cell<bool>,
-    /// `(finished_at, cooldown)` of the last full real-layout solve on this
-    /// realm so rapid mutate+read bursts on large trees (e.g. Tabulator's
-    /// row-insert loop) reuse the fresh layout box tree within an adaptive
-    /// burst window proportional to the solve cost instead of flushing taffy
-    /// dozens of times in one synchronous JS turn.
+    /// `(finished_at, cooldown, burst_count)` of the last full real-layout
+    /// solve on this realm so rapid mutate+read bursts (>= 3 consecutive
+    /// solves within 500ms) on large trees (e.g. Tabulator's row-insert loop)
+    /// reuse the fresh layout box tree within an adaptive burst window
+    /// proportional to the solve cost instead of flushing taffy dozens of
+    /// times in one synchronous JS turn.
     #[cfg(feature = "screenshot")]
     pub(super) last_layout_solve_at:
-        std::cell::Cell<Option<(std::time::Instant, std::time::Duration)>>,
+        std::cell::Cell<Option<(std::time::Instant, std::time::Duration, u32)>>,
     /// Memoized diting-layout run for the live DOM tree, keyed by the
     /// tree's epoch (see DomTree::epoch): element rects, the paint order,
     /// and the cascaded ComputedStyle per element. Filled on the first
@@ -566,7 +567,7 @@ impl JsState {
             && self
                 .last_layout_solve_at
                 .get()
-                .is_some_and(|(t, cooldown)| t.elapsed() < cooldown);
+                .is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
         if keep_for_burst {
             if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
                 *e = u64::MAX;
@@ -598,7 +599,7 @@ impl JsState {
             && self
                 .last_layout_solve_at
                 .get()
-                .is_some_and(|(t, cooldown)| t.elapsed() < cooldown);
+                .is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
         if keep_for_burst {
             if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
                 *e = u64::MAX;
