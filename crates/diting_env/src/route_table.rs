@@ -342,7 +342,20 @@ pub fn skip_direct_remaining(host: &str) -> u64 {
 pub fn note_direct(host: &str, ok: bool) {
     let body = with_table(|m| {
         let changed = if ok {
-            m.remove(host).is_some()
+            match m.get_mut(host) {
+                // A per-hop hedge/failover already measured this host and
+                // recorded the winning leg. The caller's "direct leg ok" is a
+                // page-level classification that cannot see which leg the
+                // document hop actually rode, so it must not erase that
+                // evidence — only the failure streak resets.
+                Some(st) if st.preferred.is_some() => {
+                    let had = st.fails != 0;
+                    st.fails = 0;
+                    had
+                }
+                Some(_) => m.remove(host).is_some(),
+                None => false,
+            }
         } else {
             note_direct_outcome(m, host, false, now_secs());
             true

@@ -30,24 +30,35 @@ pub(super) fn op_blob_register(
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
     let mut store = gs.blob_store.borrow_mut();
+    let mut order = gs.blob_order.borrow_mut();
+    // Re-registering an id moves it to the young end.
+    if store.remove(&id).is_some() {
+        order.retain(|k| k != &id);
+    }
     let mut total_bytes: usize = store.values().map(|(b, _)| b.len()).sum();
     while store.len() >= MAX_BLOBS || total_bytes.saturating_add(bytes.len()) > MAX_BLOB_TOTAL_BYTES
     {
-        let Some(evict) = store.keys().next().cloned() else {
+        // Oldest first; ids revoked meanwhile are already gone from `order`,
+        // and any stray (not in the store) is just skipped.
+        let Some(evict) = order.pop_front() else {
             break;
         };
         if let Some((old, _)) = store.remove(&evict) {
             total_bytes = total_bytes.saturating_sub(old.len());
         }
     }
-    store.insert(id, (bytes.to_vec(), mime));
+    store.insert(id.clone(), (bytes.to_vec(), mime));
+    order.push_back(id);
 }
 
 /// Drop a mirrored blob registration (`URL.revokeObjectURL`).
 #[diting_op]
 pub(super) fn op_blob_revoke(state: &OpState, #[string] id: String) {
     let shared = state.borrow::<SharedState>().clone();
-    shared.borrow().blob_store.borrow_mut().remove(&id);
+    let gs = shared.borrow();
+    if gs.blob_store.borrow_mut().remove(&id).is_some() {
+        gs.blob_order.borrow_mut().retain(|k| k != &id);
+    }
 }
 
 /// Insert a fetched image body into [`JsState::image_bytes`] (FIFO eviction
@@ -106,8 +117,9 @@ pub(super) fn op_set_cookie(state: &OpState, #[string] cookie_str: &str) {
 // localStorage persistence (obscura#629 class): the bootstrap store is a
 // plain JS map, so logins/flags a page keeps in localStorage died with the
 // process. The store now loads through op_storage_read on first access and
-// flushes per-key mutations through op_storage_write; the authoritative copy
-// lives in this process-global map, mirrored to one JSON file per origin
+// applies per-key mutations through op_storage_write; the authoritative copy
+// lives in this process-global map, mirrored (by a debounced background
+// flusher, see flush_local_storage_now) to one JSON file per origin
 // under DITING_STORAGE_DIR (falling back to the cookie store dir). Mutation
 // writes, not whole-object snapshots, keep same-origin realms from clobbering
 // each other. sessionStorage deliberately stays memory-only — per-tab
@@ -260,11 +272,97 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
     } else {
         storage_file(origin)
     };
-    let Some(path) = storage_path else {
+    {
         let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-        apply_storage_write_locked(&mut map, &key, &write);
-        return;
-    };
+        if !apply_storage_write_locked(&mut map, &key, &write) {
+            return;
+        }
+    }
+    // Disk is the flusher's job: a setItem storm used to serialize the whole
+    // origin and tmp+rename it on THIS thread, under the process-wide map
+    // lock, once per call. Marked after the mutation so the next flush pass
+    // serializes a map that already holds it.
+    if let Some(path) = storage_path {
+        mark_storage_dirty(&key, path);
+    }
+}
+
+/// Origins whose in-memory map is ahead of disk → the file to write.
+/// The path is captured at mutation time (the storage dir is env-derived).
+static STORAGE_DIRTY: std::sync::LazyLock<(
+    std::sync::Mutex<HashMap<String, std::path::PathBuf>>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(|| {
+    (
+        std::sync::Mutex::new(HashMap::new()),
+        std::sync::Condvar::new(),
+    )
+});
+/// Serializes whole flush passes (the background thread vs
+/// [`flush_local_storage_now`]). Taking the dirty set and serializing both
+/// happen inside it, so a later pass always writes a newer-or-equal payload
+/// — the ordering the old hold-the-map-lock-through-rename gave, without
+/// holding the map lock across file IO.
+static STORAGE_FLUSH_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Debounce window: writes landing inside it coalesce into one file swap.
+const STORAGE_FLUSH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
+    static FLUSHER: std::sync::Once = std::sync::Once::new();
+    FLUSHER.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("localstorage-flush".to_string())
+            .spawn(|| loop {
+                let (lock, cvar) = &*STORAGE_DIRTY;
+                let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let guard = cvar
+                    .wait_while(guard, |dirty| dirty.is_empty())
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(guard);
+                std::thread::sleep(STORAGE_FLUSH_DEBOUNCE);
+                flush_local_storage_now();
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("localStorage persist: flusher thread spawn failed: {}", e);
+        }
+    });
+    let (lock, cvar) = &*STORAGE_DIRTY;
+    lock.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(origin.to_string(), path);
+    cvar.notify_one();
+}
+
+/// Synchronously write every dirty localStorage origin to disk. The
+/// background flusher calls this after its debounce; shutdown paths (and
+/// tests that read the file right after a setItem) call it directly.
+pub fn flush_local_storage_now() {
+    let _io = STORAGE_FLUSH_IO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dirty = std::mem::take(
+        &mut *STORAGE_DIRTY
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for (origin, path) in dirty {
+        // Short lock: serialize this origin only. A missing entry (the map
+        // was reset) is skipped — writing "{}" would wipe the disk copy.
+        let payload = {
+            let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            match map.get(&origin) {
+                Some(entries) => {
+                    serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string())
+                }
+                None => continue,
+            }
+        };
+        write_storage_file(&path, &payload);
+    }
+}
+
+fn write_storage_file(path: &std::path::Path, payload: &str) {
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             // An unwritable store must be loud (obscura#855 item 1 shape):
@@ -278,17 +376,6 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
             return;
         }
     }
-    // Keep the map lock through the file swap. The lock is what orders both
-    // the in-memory mutation and its serialized payload; dropping it before
-    // the write lets an older payload rename after a newer one.
-    let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    if !apply_storage_write_locked(&mut map, &key, &write) {
-        return;
-    }
-    let payload = map
-        .get(&key)
-        .map(|entries| serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string()))
-        .unwrap_or_else(|| "{}".to_string());
     // tmp + rename so a mid-write kill never leaves a truncated store;
     // 0600 to match the cookie store — this file carries login tokens too
     // (the xinzao-class session shape).
@@ -317,7 +404,7 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
         .and_then(|mut f| f.write_all(payload.as_bytes()))
         .is_ok();
     if write_ok {
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+        if let Err(e) = std::fs::rename(&tmp, path) {
             tracing::warn!(
                 "localStorage persist: rename to {} failed: {}",
                 path.display(),
@@ -345,6 +432,11 @@ pub(crate) fn reset_local_storage_for_tests() {
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
     LOCAL_STORAGE_LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    STORAGE_DIRTY
+        .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();

@@ -82,6 +82,16 @@ impl HostGate {
     /// window there instead of per fast-fail (the storm shape is hundreds
     /// of fast-fails a minute; one line per closure is the observable).
     pub fn record_failure(&mut self, host: &str, kind: NetFailure) -> bool {
+        // Bound the table: hosts that failed once and were never contacted
+        // again would otherwise live for the client's whole lifetime.
+        if self.hosts.len() >= 1024 && !self.hosts.contains_key(host) {
+            let now = Instant::now();
+            self.hosts
+                .retain(|_, s| s.open_until.is_some_and(|until| until > now));
+            if self.hosts.len() >= 1024 {
+                self.hosts.clear();
+            }
+        }
         let state = self
             .hosts
             .entry(host.to_string())

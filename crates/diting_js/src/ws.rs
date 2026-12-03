@@ -610,7 +610,15 @@ pub(crate) async fn op_ws_open_body(
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
                 c.allow_private_network,
-                c.proxy_url().map(|s| s.to_string()),
+                // Browsers are no longer pinned to the proxy for auto-proxy
+                // hosts (per-host routing), so the socket must pick its own
+                // route the same way the HTTP legs do — otherwise a wss://
+                // to a blocked host goes direct and dies.
+                c.proxy_url().map(|s| s.to_string()).or_else(|| {
+                    diting_env::env_knobs::should_auto_proxy(parsed.as_str())
+                        .then(diting_env::env_knobs::proxy_from_env)
+                        .flatten()
+                }),
             )
         }
         None => (String::new(), String::new(), Vec::new(), false, None),

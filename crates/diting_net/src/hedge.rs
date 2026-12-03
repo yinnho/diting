@@ -94,7 +94,10 @@ pub fn plan_auto_hop(url: &str, is_idempotent: bool, has_auto_proxy: bool) -> Ho
     let hedge_ms = route_hedge_ms();
     match decision {
         RouteDecision::RacePreferDirect | RouteDecision::RacePreferProxy => {
-            if hedge_ms > 0 {
+            // A concurrent second GET would consume one-time credentials
+            // twice (OAuth `?code=`, magic links, email confirms) and drop the
+            // loser's Set-Cookie: such URLs only fail over, never race.
+            if hedge_ms > 0 && !looks_single_use(url) {
                 HopPlan::Hedge {
                     primary_via_proxy,
                     hedge_delay: Duration::from_millis(hedge_ms),
@@ -122,6 +125,22 @@ pub fn plan_auto_hop(url: &str, is_idempotent: bool, has_auto_proxy: bool) -> Ho
             }
         }
     }
+}
+
+/// True when the URL's query carries a parameter that is typically a
+/// single-use credential, so the request must not be duplicated by a hedge.
+fn looks_single_use(url: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "code", "token", "ticket", "otp", "nonce", "state", "magic", "confirm", "verify", "auth",
+    ];
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.query_pairs().any(|(k, _)| {
+        let k = k.to_ascii_lowercase();
+        KEYS.iter()
+            .any(|key| k == *key || k.ends_with(&format!("_{key}")))
+    })
 }
 
 /// True when a `diting_wire::Error` represents a pre-response transport
@@ -274,6 +293,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn single_use_urls_are_detected() {
+        assert!(looks_single_use("https://a.example/cb?code=abc&scope=x"));
+        assert!(looks_single_use("https://a.example/v?access_token=1"));
+        assert!(looks_single_use("https://a.example/l?ticket=ST-1"));
+        assert!(!looks_single_use("https://a.example/app.js?v=3"));
+        assert!(!looks_single_use("https://a.example/search?q=code"));
+    }
 
     #[tokio::test]
     async fn fast_primary_wins_without_launching_backup() {

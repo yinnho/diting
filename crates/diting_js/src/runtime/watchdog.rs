@@ -825,6 +825,23 @@ impl super::JsRuntime {
 }
 
 impl super::JsRuntime {
+    /// One entry heal for every watchdog-bound JS entry (eval, remote eval,
+    /// callFunctionOn, module evaluate): restore a heap limit a near-OOM
+    /// raised, forward a stale watchdog fire as an unwind (#227) so the next
+    /// loop entry resets leaked brackets, and clear any pending termination
+    /// so this entry is not beheaded by an earlier fire.
+    pub(crate) fn heal_before_entry(&mut self) {
+        self.recover_heap_limit();
+        if self
+            .stale_termination
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.termination_unwound
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.runtime.revive();
+    }
+
     pub fn execute_script_guarded(&mut self, _name: &str, source: &str) -> Result<(), String> {
         // Every classic script, not only sources ≥10KB. A 1KB file can
         // still park the thread in a synchronous XHR (Nintendo
@@ -839,6 +856,7 @@ impl super::JsRuntime {
         source: &str,
         timeout: std::time::Duration,
     ) -> Result<(), String> {
+        self.recover_heap_limit();
         if timeout.is_zero() {
             self.runtime
                 .execute_script("<script>", source)
@@ -846,59 +864,16 @@ impl super::JsRuntime {
             return Ok(());
         }
 
-        let isolate_handle = self.runtime.isolate_handle();
-        let stale = self.stale_termination.clone();
-
-        let pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let pair_clone = pair.clone();
-
-        let watchdog = std::thread::spawn(move || {
-            let (lock, cvar) = &*pair_clone;
-            let mut cancelled = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = std::time::Instant::now() + timeout;
-
-            loop {
-                // A tiny script finishes before this thread reaches
-                // wait_timeout. The cancel notify is then lost, and we
-                // would sit out the whole budget (5s) on every short
-                // script — long enough to blow the classic-phase
-                // deadline and skip the scripts after it.
-                if *cancelled {
-                    return;
-                }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    // Visible to a sync XHR parked in Rust. terminate_execution
-                    // alone does not flip is_execution_terminating() until
-                    // the op returns and V8 starts unwinding.
-                    stale.store(true, std::sync::atomic::Ordering::SeqCst);
-                    watchdog_terminate(&isolate_handle);
-                    return;
-                }
-
-                let result = cvar
-                    .wait_timeout(cancelled, remaining)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cancelled = result.0;
-                if *cancelled {
-                    return;
-                }
-            }
-        });
-
+        // The token API, not a hand-rolled thread: its cancel is the #332
+        // bounded ceremony (try_lock + polled join, wedge flag on a stuck
+        // holder). A private thread holding the pair across
+        // terminate_execution, followed by a blocking lock() + join() here,
+        // pinned the V8 thread on exactly that wedge. `stop()` rather than
+        // `disarm_watchdog`: the heal below is this guard's own (and a
+        // classic-script kill is not a watchdog_fired_total pump fire).
+        let token = self.arm_watchdog(timeout);
         let result = self.runtime.execute_script("<script>", source);
-
-        {
-            let (lock, cvar) = &*pair;
-            let mut cancelled = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *cancelled = true;
-            cvar.notify_one();
-        }
-        let _ = watchdog.join();
+        let _ = token.stop();
         // The 5s thread may have armed a termination the script's own
         // catch already absorbed (sync XHR throws, then the script
         // returns Ok). Clear it before the next script, or that script's
@@ -916,7 +891,7 @@ impl super::JsRuntime {
             Ok(_) => Ok(()),
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("Uncaught Error: execution terminated") {
+                if msg.contains("execution terminated") {
                     // Clear the termination NOW. The isolate was terminated by
                     // a watchdog (usually this guard's own 5s one, possibly a
                     // phase watchdog that fired mid-script) — and V8 keeps

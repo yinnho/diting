@@ -117,6 +117,21 @@ impl HttpClient {
             crate::hedge::HopPlan::Hedge { hedge_delay, .. } => Some(hedge_delay),
             _ => None,
         };
+        // Route-following language for the backup leg — but only when the
+        // primary's value is the auto-computed one. A caller/CDP-set
+        // Accept-Language (extra_headers, intercept Continue) must survive a
+        // backup-leg win untouched.
+        let primary_auto_lang = if wants_international_language(current_url.as_str(), via_proxy)
+            && !self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            INTERNATIONAL_LANGUAGE.to_string()
+        } else {
+            self.accept_language.read().await.clone()
+        };
+        let primary_is_auto = b_headers
+            .get(diting_wire::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|v| v == primary_auto_lang);
         let backup_lang = if wants_international_language(current_url.as_str(), !via_proxy)
             && !self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -124,8 +139,10 @@ impl HttpClient {
         } else {
             self.accept_language.read().await.clone()
         };
-        if let Ok(v) = HeaderValue::from_str(&backup_lang) {
-            b_headers.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
+        if primary_is_auto {
+            if let Ok(v) = HeaderValue::from_str(&backup_lang) {
+                b_headers.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
+            }
         }
         let b_method = method.clone();
         let b_url = current_url.clone();

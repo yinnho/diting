@@ -330,6 +330,7 @@ impl Page {
         let dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
         let mut idle_count = 0u32;
         let mut idle_sleep_ms = 1u64;
+        let mut import_stall_since: Option<tokio::time::Instant> = None;
         loop {
             let now = tokio::time::Instant::now();
             // ES import() only. A dead <link rel=stylesheet> re-fetch also
@@ -348,6 +349,21 @@ impl Page {
                 break;
             }
             let idle = js.run_event_loop_until_idle(10).await;
+            // No-progress cap for a pending import(): a module stuck on a
+            // never-settling top-level await keeps `import_pending` true with
+            // an idle loop and an idle network, which used to pin this loop
+            // until the outer 30s nav deadline. Chained imports (Angular)
+            // keep the network busy, so they reset the stall clock.
+            if import_pending && idle && self.http_client.active_requests() == 0 {
+                let since = *import_stall_since.get_or_insert(now);
+                if now.duration_since(since)
+                    >= tokio::time::Duration::from_millis(dynamic_settle_ms)
+                {
+                    break;
+                }
+            } else {
+                import_stall_since = None;
+            }
             if idle {
                 if self.http_client.active_requests() == 0 && !js.has_pending_module_load() {
                     idle_count += 1;

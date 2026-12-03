@@ -687,23 +687,27 @@ impl StealthHttpClient {
             // reader behind it: one stalled fetch wedges the whole session
             // (the fxg mcs-beacon shape).
             let extra = self.extra_headers.read().await.clone();
-            if !request_local("user-agent") {
+            // Case-insensitive: CDP clients (Puppeteer) send lowercase keys,
+            // and RequestBuilder::header APPENDS, so a case-sensitive check
+            // emitted duplicate headers (a WAF fingerprint).
+            let extra_has = |name: &str| extra.keys().any(|k| k.eq_ignore_ascii_case(name));
+            if !request_local("user-agent") && !extra_has("user-agent") {
                 req = req.header("User-Agent", &ua);
             }
             // Only set Accept-Language automatically if not overridden in extra_headers.
-            if !request_local("accept-language") && !extra.contains_key("Accept-Language") {
+            if !request_local("accept-language") && !extra_has("accept-language") {
                 req = req.header("Accept-Language", &lang);
             }
             // Override Sec-Ch-Ua / Mobile / Platform when not scripted.
             // Some engines (e.g. Google with GSA UA) set platform to "" in
             // extra_headers to suppress it — honour that.
-            if !request_local("sec-ch-ua") && !extra.contains_key("Sec-Ch-Ua") {
+            if !request_local("sec-ch-ua") && !extra_has("sec-ch-ua") {
                 req = req.header("Sec-Ch-Ua", &sec_ch_ua);
             }
-            if !request_local("sec-ch-ua-mobile") && !extra.contains_key("Sec-Ch-Ua-Mobile") {
+            if !request_local("sec-ch-ua-mobile") && !extra_has("sec-ch-ua-mobile") {
                 req = req.header("Sec-Ch-Ua-Mobile", "?0");
             }
-            if !request_local("sec-ch-ua-platform") && !extra.contains_key("Sec-Ch-Ua-Platform") {
+            if !request_local("sec-ch-ua-platform") && !extra_has("sec-ch-ua-platform") {
                 req = req.header("Sec-Ch-Ua-Platform", &platform);
             }
 
@@ -741,7 +745,7 @@ impl StealthHttpClient {
                     req = req.header("upgrade-insecure-requests", "1");
                 }
             }
-            if !scripted_this_hop("accept") && !extra.contains_key("Accept") {
+            if !scripted_this_hop("accept") && !extra_has("accept") {
                 req = req.header("Accept", metadata.default_accept);
             }
 
@@ -749,7 +753,7 @@ impl StealthHttpClient {
             // Referer — recomputed per hop (a redirect can change the
             // same/cross-origin answer); extra_headers overrides it.
             if let Some(src) = referrer {
-                if !request_local("referer") && !extra.contains_key("Referer") {
+                if !request_local("referer") && !extra_has("referer") {
                     if let Ok(source) = url::Url::parse(src) {
                         let ref_value =
                             crate::client::HttpClient::navigation_referrer(&source, &current_url);
@@ -794,7 +798,7 @@ impl StealthHttpClient {
                 req = req.header("Cookie", &cookie_header);
             }
 
-            for (k, v) in self.extra_headers.read().await.iter() {
+            for (k, v) in extra.iter() {
                 if !request_local(k) {
                     req = req.header(k.as_str(), v.as_str());
                 }
@@ -830,10 +834,10 @@ impl StealthHttpClient {
             // accept-encoding, and wreq's decompression layer then appends
             // its own "zstd,gzip,deflate,br" last; navigation/fetch priority
             // also differs (`u=0, i` is only the top-level document).
-            if !request_local("accept-encoding") && !extra.contains_key("Accept-Encoding") {
+            if !request_local("accept-encoding") && !extra_has("accept-encoding") {
                 req = req.header("Accept-Encoding", crate::chrome_headers::ACCEPT_ENCODING);
             }
-            if !request_local("priority") && !extra.contains_key("Priority") {
+            if !request_local("priority") && !extra_has("priority") {
                 req = req.header("Priority", crate::chrome_headers::priority(resource_type));
             }
             if method != diting_wire::Method::GET
@@ -911,7 +915,7 @@ impl StealthHttpClient {
                         self.accept_language.read().await.clone()
                     };
                     let backup_override_lang =
-                        !request_local("accept-language") && !extra.contains_key("Accept-Language");
+                        !request_local("accept-language") && !extra_has("accept-language");
                     let primary_fut = send_get_with_connection_reset_retry(req, &current_url);
                     let backup_url = current_url.clone();
                     let backup_method = method.clone();
@@ -978,6 +982,8 @@ impl StealthHttpClient {
                     let unreachable = e.is_connect() || e.is_proxy_connect();
                     if unreachable
                         && !connect_retried
+                        // A hedged/failover hop already tried the other leg.
+                        && backup_client.is_none()
                         && matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD)
                     {
                         connect_retried = true;

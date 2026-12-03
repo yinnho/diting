@@ -1124,6 +1124,12 @@ pub(super) fn op_fetch_url_sync(
     let watchdog_fired = state
         .try_borrow::<crate::runtime::StaleTerminationFlag>()
         .map(|flag| flag.0.clone());
+    // Cancels the worker's walk when this op returns on ANY path (result,
+    // watchdog, deadline): the sender is dropped with the op frame. Without
+    // it an abandoned sync XHR kept its thread, runtime and socket alive for
+    // the walk's own (multi-hop) timeouts.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let walk_budget = std::time::Duration::from_millis(timeout_ms.saturating_add(1_000));
     std::thread::Builder::new()
         .name("sync-xhr".to_string())
         .spawn(move || {
@@ -1131,7 +1137,17 @@ pub(super) fn op_fetch_url_sync(
                 .enable_all()
                 .build()
             {
-                Ok(rt) => rt.block_on(fetch_url_walk(&mut deps)),
+                Ok(rt) => rt.block_on(async {
+                    tokio::select! {
+                        r = fetch_url_walk(&mut deps) => r,
+                        _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
+                            "sync XHR abandoned by the page thread",
+                        )),
+                        _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
+                            "sync XHR walk timed out",
+                        )),
+                    }
+                }),
                 Err(e) => Err(deno_error::JsErrorBox::generic(format!(
                     "sync XHR transport runtime: {}",
                     e
@@ -1141,6 +1157,7 @@ pub(super) fn op_fetch_url_sync(
             let _ = tx.send((result, failures));
         })
         .map_err(|e| deno_error::JsErrorBox::generic(format!("sync XHR worker: {}", e)))?;
+    let _cancel_on_return = cancel_tx;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let (result, failures) = loop {

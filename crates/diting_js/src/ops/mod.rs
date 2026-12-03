@@ -15,6 +15,7 @@ pub use state::{
     ResourceTimingRecord, SharedState, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 pub use storage::clear_storage_partition;
+pub use storage::flush_local_storage_now;
 #[cfg(test)]
 pub(crate) use storage::reset_local_storage_for_tests;
 #[cfg(test)]

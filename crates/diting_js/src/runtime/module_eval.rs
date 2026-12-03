@@ -126,6 +126,7 @@ impl JsRuntime {
         // budget; disarm cancels/heals a fired termination so the phases after
         // this module still run. Chrome semantics: a killed module ends the
         // module, never the page's load lifecycle.
+        self.heal_before_entry();
         let eval_wd = self.arm_watchdog(budget + tokio::time::Duration::from_millis(250));
         // Contained-panic belt (module machinery panics stay module errors,
         // never page-process deaths). The deno_core 0.350 "Module already

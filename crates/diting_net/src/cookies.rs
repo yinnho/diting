@@ -313,6 +313,9 @@ impl CookieJar {
                 let mut cookies = self.jar_write();
                 if let Some(domain_cookies) = cookies.get_mut(&domain) {
                     domain_cookies.remove(&(name.clone(), path.clone()));
+                    if domain_cookies.is_empty() {
+                        cookies.remove(&domain);
+                    }
                 }
                 drop(cookies);
                 self.record_trace(
@@ -353,6 +356,19 @@ impl CookieJar {
                 .entry(domain.clone())
                 .or_default()
                 .insert((name.clone(), path.clone()), entry.clone());
+            // Amortised sweep: expired cookies were only skipped on read, so
+            // a long-lived shared jar grew forever and every request scanned
+            // every dead domain. Sweep once the jar passes a size mark.
+            if cookies.len() > 512 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                cookies.retain(|_, dc| {
+                    dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
+                    !dc.is_empty()
+                });
+            }
         }
         self.record_trace(source, url.as_str(), &entry, false);
     }

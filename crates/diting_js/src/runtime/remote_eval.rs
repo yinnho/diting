@@ -269,7 +269,7 @@ impl JsRuntime {
         // retries once, which would just re-enter the spin - the watchdog
         // becomes useless. Pre-clear any stray flag from an earlier watchdog
         // instead, then run the plain one-shot execute.
-        self.runtime.revive();
+        self.heal_before_entry();
         let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
         let result = self.runtime.execute_script("<eval-remote>", &meta_code);
         let eval_fired = self.disarm_watchdog(eval_wd);
@@ -575,7 +575,7 @@ impl JsRuntime {
         // (`function () { while (1) {} }`) pins the page's thread inside V8,
         // where no caller's timeout reaches — and the call is never
         // answered. The same wall and the same words as an evaluate's.
-        self.runtime.revive();
+        self.heal_before_entry();
         let call_wd = self.arm_watchdog(Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS));
         let result = self.runtime.execute_script(name, &code);
         let call_fired = self.disarm_watchdog(call_wd);

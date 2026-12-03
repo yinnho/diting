@@ -1234,6 +1234,8 @@ impl HttpClient {
                     let unreachable = e.is_connect() || e.is_proxy_connect();
                     if unreachable
                         && !connect_retried
+                        // A hedged/failover hop already tried the other leg.
+                        && backup_client.is_none()
                         && matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD)
                     {
                         connect_retried = true;

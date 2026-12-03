@@ -57,15 +57,33 @@ pub(super) fn op_dialog(state: &OpState, #[string] kind: &str, #[string] message
             url: dialog_url.clone(),
             resolver: res_tx,
         };
-        if tx.send(pause).is_ok() {
-            match res_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok((a, v)) => (a, v),
-                Err(_) => match kind {
-                    "confirm" => (fallback_accept, None),
-                    "prompt" => (fallback_accept, fallback_prompt),
-                    _ => (true, None),
-                },
+        // Polled, not one 5s recv: a watchdog fire (script guard, phase
+        // wall) cannot unwind a thread parked in recv — V8's own flag stays
+        // false until the op returns — so watch the fire-time stale bit like
+        // the sync XHR wait does and give up early with the fallback.
+        let watchdog_fired = state
+            .try_borrow::<crate::runtime::StaleTerminationFlag>()
+            .map(|flag| flag.0.clone());
+        let answer = if tx.send(pause).is_ok() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match res_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(answer) => break Some(answer),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let fired = watchdog_fired
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+                if fired || std::time::Instant::now() >= deadline {
+                    break None;
+                }
             }
+        } else {
+            None
+        };
+        if let Some((a, v)) = answer {
+            (a, v)
         } else {
             match kind {
                 "confirm" => (fallback_accept, None),

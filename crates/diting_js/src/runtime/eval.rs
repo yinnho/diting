@@ -32,7 +32,7 @@ impl super::JsRuntime {
         if timeout.is_zero() {
             return self.evaluate(expression);
         }
-        self.recover_heap_limit();
+        self.heal_before_entry();
         let wrapped = Self::wrap_expression(expression);
         let token = self.arm_watchdog(timeout);
         let result = self.runtime.execute_script("<eval>", &wrapped);

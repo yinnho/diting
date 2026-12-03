@@ -61,6 +61,7 @@ async fn local_storage_persists_across_realms_and_session_storage_does_not() {
             .unwrap();
     assert_eq!(result.value.unwrap(), serde_json::json!("ok"));
 
+    crate::ops::flush_local_storage_now();
     let ls_dir = dir.join("localStorage");
     let files: Vec<_> = std::fs::read_dir(&ls_dir)
         .unwrap()
@@ -105,6 +106,7 @@ async fn local_storage_persists_across_realms_and_session_storage_does_not() {
             .await
             .unwrap();
     assert_eq!(result.value.unwrap(), serde_json::json!("ok"));
+    crate::ops::flush_local_storage_now();
     let on_disk = std::fs::read_to_string(files[0].path()).unwrap();
     assert!(
         !on_disk.contains("token"),
