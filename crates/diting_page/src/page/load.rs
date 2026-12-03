@@ -11,7 +11,86 @@ use base64::Engine as _;
 use url::Url;
 
 use diting_dom::DomTree;
-use diting_net::{CallbackRegistry, HttpClient, Response, StealthHttpClient};
+use diting_net::{
+    CallbackRegistry, HttpClient, NetError, ResourceType, Response, StealthHttpClient,
+};
+
+/// Single unified subresource transport for a `Page`.
+///
+/// Every subresource fetch (stylesheets, classic scripts, ES modules, images,
+/// and the preload scanner) routes through this one door so stealth HTTP/2
+/// connection reuse, response caching, and observer callbacks stay consistent.
+#[derive(Clone)]
+pub(super) struct SubresourceTransport {
+    pub(super) client: Arc<HttpClient>,
+    pub(super) stealth: Option<Arc<StealthHttpClient>>,
+    pub(super) callbacks: Arc<CallbackRegistry>,
+}
+
+impl SubresourceTransport {
+    /// Fetch a subresource through the warm stealth HTTP/2 stack when available
+    /// (and no CDP Fetch interception is armed), falling back to `HttpClient`.
+    pub(super) async fn fetch(
+        &self,
+        parsed: &Url,
+        resource_type: ResourceType,
+        referrer: Option<&str>,
+        fire_observers: bool,
+    ) -> Result<Response, NetError> {
+        let use_stealth = self
+            .stealth
+            .as_ref()
+            .filter(|_| !fire_observers || self.callbacks.intercept_tx().is_none());
+        if let Some(s) = use_stealth {
+            if let Some(cached) = self.client.cache_get(parsed.as_str()) {
+                return Ok(cached);
+            }
+            let res = match resource_type {
+                ResourceType::Stylesheet => s.fetch_stylesheet(parsed, referrer).await,
+                ResourceType::Script | ResourceType::ModuleScript => {
+                    s.fetch_script(parsed, referrer).await
+                }
+                _ => s.fetch_subresource(parsed, referrer).await,
+            };
+            if let Ok(ref resp) = res {
+                self.client.cache_maybe_store(parsed.as_str(), resp);
+                if fire_observers {
+                    self.notify_observers(parsed, resource_type, resp).await;
+                }
+            }
+            res
+        } else {
+            self.client
+                .fetch_with_callbacks(
+                    parsed,
+                    fire_observers.then_some(self.callbacks.as_ref()),
+                    resource_type,
+                    referrer,
+                )
+                .await
+        }
+    }
+
+    pub(super) async fn notify_observers(
+        &self,
+        parsed: &Url,
+        resource_type: ResourceType,
+        resp: &Response,
+    ) {
+        if self.callbacks.has_request_callbacks().await
+            || self.callbacks.has_response_callbacks().await
+        {
+            let info = diting_net::RequestInfo {
+                url: parsed.clone(),
+                method: "GET".to_string(),
+                headers: resp.request_headers.clone(),
+                resource_type,
+            };
+            self.callbacks.fire_request(&info).await;
+            self.callbacks.fire_response(&info, resp).await;
+        }
+    }
+}
 
 /// Sub-resource fetch policy. http(s) is always fine; data: is allowed
 /// because the bytes are inline in the URI (no network fetch, no SSRF);
@@ -204,21 +283,17 @@ impl Drop for PreloadedScript {
 /// `execute_scripts` with their row ids.
 pub(super) fn spawn_script_prefetches(
     urls: Vec<String>,
-    client: Arc<HttpClient>,
-    stealth: Option<Arc<StealthHttpClient>>,
-    callbacks: Arc<CallbackRegistry>,
+    transport: SubresourceTransport,
     doc_referrer: Option<String>,
     budget_ms: u64,
 ) -> HashMap<String, PreloadedScript> {
-    if urls.is_empty() || callbacks.intercept_tx().is_some() {
+    if urls.is_empty() || transport.callbacks.intercept_tx().is_some() {
         return HashMap::new();
     }
     let sem = Arc::new(tokio::sync::Semaphore::new(32));
     let mut out = HashMap::with_capacity(urls.len());
     for url_str in urls {
-        let client = client.clone();
-        let stealth = stealth.clone();
-        let callbacks = callbacks.clone();
+        let transport = transport.clone();
         let doc_referrer = doc_referrer.clone();
         let sem = sem.clone();
         let key = url_str.clone();
@@ -227,31 +302,22 @@ pub(super) fn spawn_script_prefetches(
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok()?;
             let parsed = Url::parse(&url_str).ok()?;
-            if let Some(cached) = client.cache_get(parsed.as_str()) {
+            if let Some(cached) = transport.client.cache_get(parsed.as_str()) {
                 started_bg.store(true, std::sync::atomic::Ordering::Release);
                 return Some((cached, 0.0));
             }
             let rt_t0 = std::time::Instant::now();
             let fetched = diting_net::progress::track_response_start(
                 started_bg,
-                tokio::time::timeout(tokio::time::Duration::from_millis(budget_ms), async {
-                    if let Some(s) = stealth.as_ref() {
-                        let r = s.fetch_script(&parsed, doc_referrer.as_deref()).await;
-                        if let Ok(ref resp) = r {
-                            client.cache_maybe_store(parsed.as_str(), resp);
-                        }
-                        r
-                    } else {
-                        client
-                            .fetch_with_callbacks(
-                                &parsed,
-                                Some(callbacks.as_ref()),
-                                diting_net::ResourceType::Script,
-                                doc_referrer.as_deref(),
-                            )
-                            .await
-                    }
-                }),
+                tokio::time::timeout(
+                    tokio::time::Duration::from_millis(budget_ms),
+                    transport.fetch(
+                        &parsed,
+                        ResourceType::Script,
+                        doc_referrer.as_deref(),
+                        false,
+                    ),
+                ),
             )
             .await;
             match fetched {
@@ -268,45 +334,4 @@ pub(super) fn spawn_script_prefetches(
         );
     }
     out
-}
-
-/// Fetch one `<link rel=stylesheet>` body, riding `stealth` when present (and
-/// no CDP Fetch interception is armed) so stylesheets reuse the document's warm
-/// HTTP/2 connection instead of opening a second cold TLS stack on `http_client`.
-pub(super) async fn fetch_stylesheet_body(
-    parsed: &Url,
-    client: &HttpClient,
-    stealth: Option<&Arc<StealthHttpClient>>,
-    callbacks: &CallbackRegistry,
-    doc_referrer: Option<&str>,
-) -> Result<Response, diting_net::NetError> {
-    if let Some(s) = stealth.filter(|_| callbacks.intercept_tx().is_none()) {
-        if let Some(cached) = client.cache_get(parsed.as_str()) {
-            return Ok(cached);
-        }
-        let r = s.fetch_stylesheet(parsed, doc_referrer).await;
-        if let Ok(ref resp) = r {
-            client.cache_maybe_store(parsed.as_str(), resp);
-            if callbacks.has_request_callbacks().await || callbacks.has_response_callbacks().await {
-                let info = diting_net::RequestInfo {
-                    url: parsed.clone(),
-                    method: "GET".to_string(),
-                    headers: resp.request_headers.clone(),
-                    resource_type: diting_net::ResourceType::Stylesheet,
-                };
-                callbacks.fire_request(&info).await;
-                callbacks.fire_response(&info, resp).await;
-            }
-        }
-        r
-    } else {
-        client
-            .fetch_with_callbacks(
-                parsed,
-                Some(callbacks),
-                diting_net::ResourceType::Stylesheet,
-                doc_referrer,
-            )
-            .await
-    }
 }

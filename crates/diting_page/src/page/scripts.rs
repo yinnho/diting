@@ -440,9 +440,8 @@ impl Page {
                             Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
                         if let Some(handle) = preloaded {
                             if let Some((resp, dur_ms)) = handle.finish().await {
-                                if stealth.is_some()
-                                    && (script_callbacks.has_request_callbacks().await
-                                        || script_callbacks.has_response_callbacks().await)
+                                if script_callbacks.has_request_callbacks().await
+                                    || script_callbacks.has_response_callbacks().await
                                 {
                                     let info = diting_net::RequestInfo {
                                         url: parsed.clone(),
@@ -1150,7 +1149,7 @@ impl Page {
         let (preloaded_mod_res, fetched_mod_res) = futures::future::join(
             futures::future::join_all(preloaded_mod_futs),
             prefetch_module_sources(
-                self.http_client.clone(),
+                self.subresource_transport(),
                 remaining_mod_urls,
                 referrer,
                 script_deadline_ms,
@@ -1296,7 +1295,7 @@ impl Page {
 /// bodies that already arrived and drops the rest; one hung URL must not
 /// throw away the entry chunk that finished beside it.
 async fn prefetch_module_sources(
-    client: std::sync::Arc<diting_net::HttpClient>,
+    transport: super::load::SubresourceTransport,
     urls: Vec<String>,
     referrer: Option<String>,
     budget_ms: u64,
@@ -1307,16 +1306,16 @@ async fn prefetch_module_sources(
     }
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(budget_ms);
     let fetches = urls.into_iter().map(|url| {
-        let client = client.clone();
+        let transport = transport.clone();
         let referrer = referrer.clone();
         async move {
             let result = match Url::parse(&url) {
-                Ok(spec) => match client
-                    .fetch_with_callbacks(
+                Ok(spec) => match transport
+                    .fetch(
                         &spec,
-                        None,
                         diting_net::ResourceType::ModuleScript,
                         referrer.as_deref(),
+                        false,
                     )
                     .await
                 {

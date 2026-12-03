@@ -316,12 +316,10 @@ impl Page {
             })
             .collect();
         let base = self.url_string();
-        let client = self.http_client.clone();
-        let stealth = self.stealth_client.clone();
+        let transport = self.subresource_transport();
         let futs = urls.into_iter().map(|u| {
-            let client = client.clone();
+            let transport = transport.clone();
             let base = base.clone();
-            let stealth = stealth.clone();
             async move {
                 let Ok(parsed) = url::Url::parse(&u) else {
                     return None;
@@ -329,19 +327,18 @@ impl Page {
                 if diting_js::ops::validate_fetch_url(&parsed).is_err() {
                     return None;
                 }
-                let resp = tokio::time::timeout(PER_REQUEST_TIMEOUT, async {
-                    if let Some(ref s) = stealth {
-                        return s.fetch_subresource(&parsed, Some(base.as_str())).await.ok();
-                    }
-                    #[allow(unreachable_code)]
-                    client
-                        .fetch_subresource(&parsed, Some(base.as_str()))
-                        .await
-                        .ok()
-                })
+                let resp = tokio::time::timeout(
+                    PER_REQUEST_TIMEOUT,
+                    transport.fetch(
+                        &parsed,
+                        diting_net::ResourceType::Image,
+                        Some(base.as_str()),
+                        false,
+                    ),
+                )
                 .await
-                .ok()
-                .flatten()?;
+                .ok()?
+                .ok()?;
                 if resp.status != 200 || resp.body.is_empty() || resp.body.len() > MAX_BODY_BYTES {
                     return None;
                 }

@@ -306,96 +306,6 @@ impl Page {
         }
     }
 
-    /// Pump the event loop until pending work settles: dynamic external
-    /// script fetches land and execute, inflight XHR/fetch resolve, and
-    /// timers tick. A page with nothing pending leaves on the 500ms fast
-    /// path (upstream a6bb741). `DITING_DYNAMIC_SCRIPT_SETTLE_MS`
-    /// (default 3s) still caps a dynamic script or stylesheet fetch. A
-    /// live ES `import()` keeps the loop turning until that graph finishes;
-    /// synchronous work inside the pump is bounded separately per task.
-    pub(super) async fn settle_pending_work(&mut self) {
-        let Some(js) = self.js.as_mut() else { return };
-        let dynamic_settle_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(3_000)
-            .max(500);
-        // Synchronous work inside each pump is bounded by the pump family's
-        // per-task watchdog (#224/#100): legitimate commerce-SPA commits may
-        // chain for minutes at task boundaries, while one never-ending task
-        // is still cut. `dynamic_settle_ms` remains an ASYNC module/script
-        // patience below; it is no longer also miscast as a sync wall.
-        let started = tokio::time::Instant::now();
-        let deadline = started + tokio::time::Duration::from_millis(500);
-        let dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
-        let mut idle_count = 0u32;
-        let mut idle_sleep_ms = 1u64;
-        let mut import_stall_since: Option<tokio::time::Instant> = None;
-        loop {
-            let now = tokio::time::Instant::now();
-            // ES import() only. A dead <link rel=stylesheet> re-fetch also
-            // bumps the dynamic-script counter; treating that as "keep
-            // pumping" held navigation until the 30s deadline (#203).
-            let import_pending = js.has_pending_dynamic_imports();
-            // 500ms fast path when nothing is in flight. A dynamic script
-            // fetch still stops at `dynamic_settle_ms`. A live import() does
-            // not: Angular's component route downloads the sidenav graph,
-            // then starts the examples import only after that graph
-            // evaluates, and the 3s cap returned the toolbar first.
-            if now >= deadline
-                && !import_pending
-                && (now >= dynamic_deadline || !js.has_pending_module_load())
-            {
-                break;
-            }
-            let idle = js.run_event_loop_until_idle(10).await;
-            // No-progress cap for a pending import(): a module stuck on a
-            // never-settling top-level await keeps `import_pending` true with
-            // an idle loop and an idle network, which used to pin this loop
-            // until the outer 30s nav deadline. Chained imports (Angular)
-            // keep the network busy, so they reset the stall clock.
-            if import_pending && idle && self.http_client.active_requests() == 0 {
-                let since = *import_stall_since.get_or_insert(now);
-                if now.duration_since(since)
-                    >= tokio::time::Duration::from_millis(dynamic_settle_ms)
-                {
-                    break;
-                }
-            } else {
-                import_stall_since = None;
-            }
-            if idle {
-                if self.http_client.active_requests() == 0 && !js.has_pending_module_load() {
-                    idle_count += 1;
-                    if idle_count >= 2 {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                } else {
-                    idle_count = 0;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(idle_sleep_ms)).await;
-                    idle_sleep_ms = (idle_sleep_ms * 2).min(16);
-                }
-            } else {
-                idle_count = 0;
-                idle_sleep_ms = 1;
-                // The loop is parked on a far-off timer, not on work:
-                // when nothing is in flight and nothing fires inside
-                // the rest of the fast-path window, waiting it out
-                // only adds latency.
-                if self.http_client.active_requests() == 0 && !js.has_pending_module_load() {
-                    let left = deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .as_millis() as u64;
-                    if js.settle_quiet(left) {
-                        break;
-                    }
-                }
-            }
-        }
-        js.trim_heap();
-    }
-
     pub async fn navigate(&mut self, url_str: &str) -> Result<(), PageError> {
         self.navigate_with_wait(url_str, crate::lifecycle::WaitUntil::Load)
             .await
@@ -537,204 +447,6 @@ impl Page {
             self.push_history(self.url_string());
         }
         result
-    }
-
-    /// Drive the JS event loop after navigation so deferred work can run:
-    /// pending timers (setTimeout / setInterval), queued microtasks, in-flight
-    /// fetches, and completion callbacks such as testharness's
-    /// `add_completion_callback`. Returns as soon as the loop goes idle, or
-    /// after `max_ms`. Without this the page is observed exactly as it stood at
-    /// the load event, before any async work settles, which silently strands
-    /// timer-driven tests and dynamic pages.
-    pub async fn settle(&mut self, max_ms: u64) {
-        if max_ms == 0 {
-            return;
-        }
-        if let Some(js) = &mut self.js {
-            // Bounded against both async idle and synchronous microtask storms:
-            // a plain tokio timeout cannot preempt a page that pins the thread
-            // inside V8 (the real-world SPA hang), so settle drives the loop
-            // through the watchdog-guarded path.
-            let _ = js.run_event_loop_bounded(max_ms).await;
-        }
-    }
-
-    /// Drive the JS event loop until it goes idle, capped at `max_ms`. Use
-    /// after interactions that kick off async work whose completion matters
-    /// (client-side route transitions: the RSC fetch → flight parse → render →
-    /// pushState chain). Returns `true` if the page quiesced within the
-    /// budget; `false` means still busy (or capped by an interval timer).
-    pub async fn settle_until_idle(&mut self, max_ms: u64) -> bool {
-        if max_ms == 0 {
-            return true;
-        }
-        if let Some(js) = &mut self.js {
-            let fired_before = js.watchdog_fired_total();
-            let idle = js.run_event_loop_until_idle(max_ms).await;
-            if js.watchdog_fired_total() > fired_before {
-                self.storm_backoff_ms = (self.storm_backoff_ms.max(200) * 2).min(5000);
-                self.storm_hot_until = Some(
-                    tokio::time::Instant::now()
-                        + tokio::time::Duration::from_millis(self.storm_backoff_ms),
-                );
-            } else if idle {
-                self.storm_backoff_ms = 0;
-                self.storm_hot_until = None;
-            }
-            return idle;
-        }
-        true
-    }
-
-    fn is_settle_busy(&mut self, active_fetch_max_age_ms: u64, deep_backlog: u64) -> bool {
-        let now_ms = diting_net::client::epoch_ms();
-        self.scripted_in_flight()
-            .iter()
-            .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < active_fetch_max_age_ms)
-            || self.js.as_mut().is_some_and(|js| {
-                js.has_pending_module_load()
-                    || js.has_pending_dynamic_scripts()
-                    || js.realm_macrotask_backlog() > deep_backlog
-            })
-    }
-
-    /// Wait until the page stops producing content. `settle(max_ms)` pumps
-    /// by duration, and on a slow tunnel the event loop goes idle between
-    /// chunk fetches (each 3-8s in flight with nothing to run), so a
-    /// short-wait extract caught pages mid-hydration — eui's demo tables
-    /// read "Loading..." at wait_secs≤5 but all render by 8s. Stability is
-    /// two signals agreeing across a whole quiet window: nothing in flight
-    /// (HTTP requests, module loads) and the body text length unchanged.
-    /// `min_ms` is the caller's floor (`wait_secs`) — never cut, whatever
-    /// the clocks say. The open-ended tail is capped at `TAIL_MS`, further
-    /// clamped by `tail_budget_ms` so a page whose navigation already ate
-    /// the caller's overall deadline (benchmark worker kills at 27s) spends
-    /// only what's left, not a fresh 9s on top.
-    pub async fn settle_content_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
-        const TAIL_MS: u64 = 9_000;
-        const WINDOW_MS: u64 = 600;
-        const DEEP_MACROTASK_BACKLOG: u64 = 20;
-        // Same young-fetch heuristic as `wait_dom_stable`: active API/data
-        // fetches (< 4s old) hold the settle loop until they land, while hung
-        // long-polls/SSE/analytics beacons age out cleanly and never stall.
-        const ACTIVE_FETCH_MAX_AGE_MS: u64 = 4_000;
-        self.settle(min_ms).await;
-        let tail = TAIL_MS.min(tail_budget_ms);
-        let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
-        let window = tokio::time::Duration::from_millis(WINDOW_MS);
-        let mut last = self.body_text_len().await;
-        let mut quiet_since: Option<tokio::time::Instant> = None;
-        loop {
-            if tokio::time::Instant::now() >= cap {
-                return;
-            }
-            if !self.has_pending_navigation()
-                && !self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG)
-                && self.js.as_mut().is_none_or(|js| js.settle_quiet(WINDOW_MS))
-            {
-                return;
-            }
-            let iter_start = tokio::time::Instant::now();
-            let idle = self.settle_until_idle(WINDOW_MS).await;
-            if self.has_pending_navigation() {
-                if let Err(e) = self.process_pending_navigation().await {
-                    tracing::warn!("settle tail: JS navigation failed: {}", e);
-                }
-                last = self.body_text_len().await;
-                quiet_since = None;
-                continue;
-            }
-            let busy = self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG);
-            let len = self.body_text_len().await;
-            let now = tokio::time::Instant::now();
-            if len != last || busy {
-                last = len;
-                quiet_since = None;
-                continue;
-            }
-            if idle || now.duration_since(*quiet_since.get_or_insert(iter_start)) >= window {
-                return;
-            }
-        }
-    }
-
-    /// Event-driven DOM stability wait (`wait_until: "domstable"`): watches
-    /// `dom_epoch()` (every DOM/attribute/shadow mutation without walking
-    /// `innerText`), pending ES module loads, deep macrotask backlogs, and
-    /// queued JS navigations until mutations stay quiet for `WINDOW_MS` or
-    /// `tail_budget_ms` expires. The backlog witness matters because a heavy
-    /// hydration can keep the DOM byte-identical for a quiet window while its
-    /// already-queued tasks still hold the mutations that finish the render.
-    pub async fn wait_dom_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
-        const MAX_TAIL_MS: u64 = 12_000;
-        const WINDOW_MS: u64 = 500;
-        // Same depth as the #66 work-conservation witness: shallow churn is
-        // ordinary timer noise, while a queue this deep is real delivery work
-        // whose final tasks commonly carry the hydration commit.
-        const DEEP_MACROTASK_BACKLOG: u64 = 20;
-        // A young in-flight scripted fetch/XHR is an active data request (e.g.
-        // API/price/search payload whose callback will populate the DOM), not
-        // a hung long-poll or SSE stream. Keep settling while any scripted
-        // request is younger than this age, bounded by `MAX_TAIL_MS`.
-        const ACTIVE_FETCH_MAX_AGE_MS: u64 = 6_000;
-        if min_ms > 0 {
-            self.settle(min_ms).await;
-        }
-        let tail = MAX_TAIL_MS.min(tail_budget_ms);
-        if tail == 0 {
-            return;
-        }
-        let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
-        let window = tokio::time::Duration::from_millis(WINDOW_MS);
-        let mut last_epoch = self.dom_epoch();
-        let mut quiet_since: Option<tokio::time::Instant> = None;
-        loop {
-            if tokio::time::Instant::now() >= cap {
-                return;
-            }
-            if !self.has_pending_navigation()
-                && !self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG)
-                && self.js.as_mut().is_none_or(|js| js.settle_quiet(WINDOW_MS))
-            {
-                return;
-            }
-            let iter_start = tokio::time::Instant::now();
-            let idle = self.settle_until_idle(WINDOW_MS).await;
-            if self.has_pending_navigation() {
-                if let Err(e) = self.process_pending_navigation().await {
-                    tracing::warn!("wait_dom_stable: JS navigation failed: {}", e);
-                }
-                last_epoch = self.dom_epoch();
-                quiet_since = None;
-                continue;
-            }
-            let busy = self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG);
-            let epoch = self.dom_epoch();
-            let now = tokio::time::Instant::now();
-            if epoch != last_epoch || busy {
-                last_epoch = epoch;
-                quiet_since = None;
-                continue;
-            }
-            if idle || now.duration_since(*quiet_since.get_or_insert(iter_start)) >= window {
-                return;
-            }
-        }
-    }
-
-    /// `document.body.innerText.length` as a cheap content fingerprint for
-    /// [`settle_content_stable`]. Errors (no body / wedged realm) read as 0,
-    /// which is as comparable as any other constant.
-    async fn body_text_len(&mut self) -> usize {
-        self.evaluate_remote(
-            "(document.body && document.body.innerText || '').length",
-            true,
-            false,
-        )
-        .await
-        .value
-        .and_then(|v| v.as_u64().map(|n| n as usize))
-        .unwrap_or(0)
     }
 
     async fn navigate_with_wait_post_inner(
@@ -1171,9 +883,7 @@ impl Page {
             css_fetch_urls.push(full_url);
         }
 
-        let client = self.http_client.clone();
-        let css_stealth = self.stealth_client.clone();
-        let css_callbacks = self.callbacks.clone();
+        let transport = self.subresource_transport();
         let doc_referrer = self.url.as_ref().map(|u| u.to_string());
         // A stylesheet whose connection silently dies must not hold the
         // commit hostage: the collect() below waits for every sheet, and a
@@ -1189,17 +899,12 @@ impl Page {
         let css_futures: Vec<_> = css_fetch_urls
             .iter()
             .map(|full_url| {
-                let client = client.clone();
-                let css_stealth = css_stealth.clone();
-                let css_callbacks = css_callbacks.clone();
+                let transport = transport.clone();
                 let url_str = full_url.clone();
                 let doc_referrer = doc_referrer.clone();
                 async move {
                     let parsed =
                         Url::parse(&url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                    // #126: real resource-timing capture — epoch stamp for the
-                    // resource clock, monotonic Instant for the duration. The
-                    // record only lands on a completed fetch; failures stay out.
                     let rt_start_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs_f64() * 1000.0)
@@ -1207,12 +912,11 @@ impl Page {
                     let rt_t0 = std::time::Instant::now();
                     let fetched = tokio::time::timeout(
                         tokio::time::Duration::from_millis(sheet_budget_ms),
-                        super::load::fetch_stylesheet_body(
+                        transport.fetch(
                             &parsed,
-                            &client,
-                            css_stealth.as_ref(),
-                            css_callbacks.as_ref(),
+                            diting_net::ResourceType::Stylesheet,
                             doc_referrer.as_deref(),
+                            true,
                         ),
                     )
                     .await;
@@ -1238,9 +942,9 @@ impl Page {
             })
             .collect();
 
-        // Preload external `<script src>` in the background while stylesheets
-        // download (Chrome HTML preload scanner), without blocking document
-        // commit if a script is slow.
+        // Preload external `<script src>` and `<link rel="modulepreload">` in
+        // the background while stylesheets download (Chrome HTML preload
+        // scanner), without blocking document commit if a script is slow.
         let preload_script_urls = super::load::collect_preload_script_urls(
             &dom,
             self.url.as_ref(),
@@ -1249,9 +953,7 @@ impl Page {
         );
         self.preloaded_scripts = super::load::spawn_script_prefetches(
             preload_script_urls,
-            self.http_client.clone(),
-            self.stealth_client.clone(),
-            self.callbacks.clone(),
+            transport,
             doc_referrer.clone(),
             30_000,
         );

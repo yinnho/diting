@@ -16,6 +16,8 @@ use super::route_fallback::{
     navigation_uses_direct, note_direct_navigation_outcome, note_proxy_fallback_started,
     proxy_retry_pair, starve_bail_ms, wait_for_load_or_deadline,
 };
+use crate::browser::Browser;
+use crate::page::Page;
 use crate::{
     ClickRequest, ClickResponse, EvalRequest, EvalResponse, FetchRequest, FetchResponse,
     OutputFormat,
@@ -193,349 +195,237 @@ pub(crate) async fn extract_js_global(
     }
 }
 
+/// Drop the outgoing `(page, browser)` pair in reverse V8-isolate creation
+/// order, record the direct failure / proxy sentence, and open a fresh proxied
+/// pair on the remaining request budget.
+async fn failover_to_proxy(
+    page: Page,
+    browser: Browser,
+    req: &FetchRequest,
+    direct_leg: bool,
+    note_direct_fail: bool,
+    cause: &str,
+    started: std::time::Instant,
+) -> Result<(Page, Browser)> {
+    if note_direct_fail {
+        note_direct_navigation_outcome(&req.url, direct_leg, false);
+    }
+    note_proxy_fallback_started(&req.url, |host| {
+        diting::route_table::note_proxy_pending(host);
+    });
+    drop(page);
+    drop(browser);
+    proxy_retry_pair(req, cause, started).await
+}
+
+/// Drop the outgoing `(page, browser)` pair, record direct preference, and
+/// open a fresh direct pair on the remaining request budget.
+async fn failover_to_direct(
+    page: Page,
+    browser: Browser,
+    req: &FetchRequest,
+    cause: &str,
+    started: std::time::Instant,
+) -> Result<(Page, Browser)> {
+    if let Some(host) = diting::route_table::host_of(&req.url) {
+        diting::route_table::note_direct(&host, true);
+    }
+    drop(page);
+    drop(browser);
+    direct_retry_pair(req, cause, started).await
+}
+
+/// Open a browser+page and navigate to `req.url`, applying starvation
+/// checkpoints, transport failover (direct <-> proxy), and CN geo-redirect
+/// rescue. Returns `(page, browser, direct_leg)`.
+async fn navigate_with_recovery(
+    req: &FetchRequest,
+    proxy_configured: bool,
+    started: std::time::Instant,
+) -> Result<(Page, Browser, bool)> {
+    let mut direct_leg = navigation_uses_direct(&req.url, req.use_proxy, proxy_configured);
+    let mut browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
+    inject_cookies(&browser, &req.cookies, &req.url);
+    let mut page = browser.new_page().await?;
+
+    let cn_direct_host = diting::route_table::host_of(&req.url)
+        .is_some_and(|h| diting::routing::is_cn_direct_host(&h));
+    let base_starve_ms = starve_bail_ms(std::env::var("DITING_STARVE_BAIL_MS").ok().as_deref());
+    let starve_ms = if direct_leg
+        && proxy_configured
+        && !(cn_direct_host && diting::routing::proxy_mode() == diting::routing::ProxyMode::Foreign)
+    {
+        base_starve_ms
+    } else {
+        0
+    };
+    let proxy_starve_ms = if !direct_leg
+        && !req.use_proxy
+        && base_starve_ms > 0
+        && !diting::env_knobs::is_known_proxy_domain(&req.url)
+        && diting::routing::proxy_mode() != diting::routing::ProxyMode::All
+    {
+        std::env::var("DITING_PROXY_STARVE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| base_starve_ms.min(8_000))
+    } else {
+        0
+    };
+    let nav_ceiling_ms = effective_nav_ceiling_ms(
+        std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
+        &req.url,
+        req.timeout_ms,
+    );
+    page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
+    page.inner.set_pump_task_watchdog_ms(Some(8_000));
+    if req.layout {
+        page.inner
+            .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+    }
+
+    let nav_progress = page.inner.nav_progress();
+    let mut fell_back_from_proxy = false;
+    let nav_result = if starve_ms > 0 {
+        let mut goto_fut = Box::pin(page.goto(&req.url));
+        match tokio::select! {
+            r = goto_fut.as_mut() => Some(r),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(starve_ms)) => None,
+        } {
+            Some(r) => r,
+            None if !nav_progress.committed() || nav_progress.script_zero_progress() => {
+                let why = if !nav_progress.committed() {
+                    "document not committed"
+                } else {
+                    "script wave delivered no bodies"
+                };
+                tracing::info!(url = %req.url, "fetch: direct leg starving at {starve_ms}ms ({why}); retrying through proxy");
+                drop(goto_fut);
+                let cause =
+                    format!("direct navigation starved {starve_ms}ms at the checkpoint ({why})");
+                (page, browser) =
+                    failover_to_proxy(page, browser, req, direct_leg, true, &cause, started)
+                        .await?;
+                direct_leg = false;
+                Ok(())
+            }
+            None => {
+                tracing::info!(url = %req.url, "fetch: direct leg progressing at {starve_ms}ms; holding to full ceiling");
+                goto_fut.await
+            }
+        }
+    } else if proxy_starve_ms > 0 {
+        let mut goto_fut = Box::pin(page.goto(&req.url));
+        match tokio::select! {
+            r = goto_fut.as_mut() => Some(r),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(proxy_starve_ms)) => None,
+        } {
+            Some(r) => r,
+            None if !nav_progress.doc_received() && !nav_progress.committed() => {
+                tracing::info!(url = %req.url, "fetch: proxy leg starving at {proxy_starve_ms}ms; retrying direct");
+                drop(goto_fut);
+                let cause =
+                    format!("proxy navigation starved {proxy_starve_ms}ms before document commit");
+                (page, browser) = failover_to_direct(page, browser, req, &cause, started).await?;
+                direct_leg = true;
+                fell_back_from_proxy = true;
+                Ok(())
+            }
+            None => {
+                tracing::info!(url = %req.url, "fetch: proxy leg committed before {proxy_starve_ms}ms; holding to full ceiling");
+                goto_fut.await
+            }
+        }
+    } else {
+        page.goto(&req.url).await
+    };
+
+    if let Err(e) = nav_result {
+        let msg = e.to_string();
+        if msg.contains("document committed") {
+            tracing::warn!(url = %req.url, "fetch: navigation deadline after commit; reading live page");
+            note_direct_navigation_outcome(&req.url, direct_leg, true);
+            if starve_ms > 0 {
+                wait_for_load_or_deadline(
+                    &mut page,
+                    started + std::time::Duration::from_millis(nav_ceiling_ms),
+                )
+                .await;
+            }
+        } else if starve_ms > 0 && direct_leg && nav_deadline_hit_before_commit(&msg) {
+            tracing::info!(url = %req.url, "fetch: direct leg starved before commit; retrying through proxy");
+            let cause =
+                format!("direct navigation starved {starve_ms}ms before the document committed");
+            (page, browser) =
+                failover_to_proxy(page, browser, req, direct_leg, true, &cause, started).await?;
+            direct_leg = false;
+        } else {
+            note_direct_navigation_outcome(&req.url, direct_leg, false);
+            let nav_deadline =
+                msg.contains("navigation timed out") || nav_deadline_hit_before_commit(&msg);
+            let transport = msg.contains("Connect")
+                || msg.contains("TimedOut")
+                || msg.contains("timed out")
+                || msg.contains("Connection refused")
+                || msg.contains("error sending request")
+                || msg.contains("upstream proxy");
+            if !transport {
+                return Err(e.into());
+            }
+            if direct_leg && proxy_configured {
+                tracing::info!(url = %req.url, "fetch: direct transport error; retrying through proxy");
+                let cause = format!("direct navigation failed ({msg})");
+                (page, browser) =
+                    failover_to_proxy(page, browser, req, direct_leg, false, &cause, started)
+                        .await?;
+                direct_leg = false;
+            } else if !direct_leg && !req.use_proxy && !nav_deadline {
+                tracing::info!(url = %req.url, "fetch: proxy transport error ({msg}); retrying direct");
+                let cause = format!("proxy navigation failed ({msg})");
+                (page, browser) = failover_to_direct(page, browser, req, &cause, started).await?;
+                direct_leg = true;
+            } else {
+                return Err(e.into());
+            }
+        }
+    } else {
+        note_direct_navigation_outcome(&req.url, direct_leg, true);
+    }
+
+    // CN-IP geo-redirect rescue: a direct leg requested a non-CN URL and was
+    // 30x'd to .cn or /zh-cn. Retry through the proxy when available.
+    if direct_leg
+        && !fell_back_from_proxy
+        && proxy_configured
+        && !req.use_proxy
+        && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
+    {
+        let landed = page.url();
+        tracing::info!(url = %req.url, landed = %landed, "fetch: CN geo-redirect on direct leg; retrying through proxy");
+        let cause = format!("direct leg geo-redirected to {landed}");
+        match failover_to_proxy(page, browser, req, direct_leg, false, &cause, started).await {
+            Ok((p2, b2)) => {
+                page = p2;
+                browser = b2;
+                direct_leg = false;
+            }
+            Err(_) => {
+                (page, browser) = direct_retry_pair(req, &cause, started).await?;
+            }
+        }
+    }
+
+    Ok((page, browser, direct_leg))
+}
+
 /// Fetch a page and return content in the requested format.
 pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
-            // Request clock: the content-stability tail below budgets itself
-            // against what navigation already spent of the caller's deadline.
             let started = std::time::Instant::now();
-            // Freeze the route decision before build_browser: an explicit
-            // use_proxy=false may still be auto-proxied by a domain rule or
-            // an existing route-table sentence.
             let proxy_configured = crate::config::proxy_from_env().is_some();
-            let mut direct_leg = navigation_uses_direct(&req.url, req.use_proxy, proxy_configured);
-            let mut browser =
-                build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
-            inject_cookies(&browser, &req.cookies, &req.url);
-            let mut page = browser.new_page().await?;
-            // Starvation checkpoint window: only a true direct leg with a
-            // proxy behind it. The nav ceiling itself stays at the full
-            // default (or the operator's explicit DITING_NAV_TIMEOUT_MS) —
-            // the checkpoint below is an observer, not a deadline.
-            let cn_direct_host = diting::route_table::host_of(&req.url)
-                .is_some_and(|h| diting::routing::is_cn_direct_host(&h));
-            let base_starve_ms =
-                starve_bail_ms(std::env::var("DITING_STARVE_BAIL_MS").ok().as_deref());
-            // Direct leg -> proxy bail: disabled for domestic CN hosts under
-            // ProxyMode::Foreign so CN sites are never thrown onto an overseas
-            // proxy when a script wave is slow.
-            let starve_ms = if direct_leg
-                && proxy_configured
-                && !(cn_direct_host
-                    && diting::routing::proxy_mode() == diting::routing::ProxyMode::Foreign)
-            {
-                base_starve_ms
-            } else {
-                0
-            };
-            // Symmetric proxy leg -> direct pre-commit bail: TCP/TLS connect
-            // already fails fast at 5s in wreq_client; if an automatic proxy
-            // leg still has not committed the HTML document after 8s (e.g.
-            // local proxy accepted TCP then stalled on remote CONNECT/TTFB),
-            // bail early and retry direct while the caller budget is alive.
-            // (8s avoids false-killing healthy 1MB+ HTML streams over a proxy.)
-            let proxy_starve_ms = if !direct_leg
-                && !req.use_proxy
-                && base_starve_ms > 0
-                && !diting::env_knobs::is_known_proxy_domain(&req.url)
-                && diting::routing::proxy_mode() != diting::routing::ProxyMode::All
-            {
-                std::env::var("DITING_PROXY_STARVE_MS")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or_else(|| base_starve_ms.min(8_000))
-            } else {
-                0
-            };
-            let nav_ceiling_ms = effective_nav_ceiling_ms(
-                std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
-                &req.url,
-                req.timeout_ms,
-            );
-            page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
-            // When the caller opts into real layout (`req.layout`, matching
-            // Moli's `--layout` on dynamic pages), enable OnDemand BEFORE
-            // navigation so virtualized grids/scrollers (MUI DataGrid,
-            // PrimeVue, Vuetify) read real container width/height during
-            // mount instead of Mock's synthetic 100x20 fallback.
-            page.inner.set_pump_task_watchdog_ms(Some(8_000));
-            if req.layout {
-                page.inner
-                    .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
-            }
-            // GitHub-class pages commit the document and then keep scripts
-            // running past the navigation deadline. The live document is the
-            // page; dropping it turns a finished read into a 500. A deadline
-            // before commit is still a hard error.
-            //
-            // Starvation checkpoint (starve_ms > 0): poll the page's shared
-            // NavProgress cell at the window WITHOUT consuming the
-            // navigation future. The engine-side counters are the only
-            // honest progress signal — a JS probe cannot see deliveries on
-            // a live navigation (our resource timings are only pushed when
-            // a whole fetch phase completes), and the old design that
-            // SWAPPED the nav ceiling down to the bail dropped the whole
-            // goto future at the deadline, killing every in-flight script
-            // fetch with it, so a progressing trickle (run14 melon: 19/20
-            // script bodies landed by 10s, the last at ~17s; microsoft
-            // ~21.6s; shopify's stylesheet wave ~17.2s) could never finish
-            // on the leg that was already carrying it. Zero progress —
-            // the document never committed, or a discovered script wave
-            // delivered not one body (petstore3's single 420KB bundle
-            // trickling at ~11KB/s) — still jumps ship for the proxy while
-            // the worker's retry budget is alive; anything else resumes
-            // the SAME future under the full ceiling.
-            let nav_progress = page.inner.nav_progress();
-            let mut fell_back_from_proxy = false;
-            let nav_result = if starve_ms > 0 {
-                let mut goto_fut = Box::pin(page.goto(&req.url));
-                let finished = tokio::select! {
-                    r = goto_fut.as_mut() => Some(r),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(starve_ms)) => None,
-                };
-                match finished {
-                    Some(r) => r,
-                    None if !nav_progress.committed() || nav_progress.script_zero_progress() => {
-                        let why = if !nav_progress.committed() {
-                            "document not committed"
-                        } else {
-                            "script wave delivered no bodies"
-                        };
-                        tracing::info!(
-                            url = %req.url,
-                            "fetch: direct leg starving at the {starve_ms}ms checkpoint ({why}); retrying through the proxy"
-                        );
-                        note_direct_navigation_outcome(&req.url, direct_leg, false);
-                        note_proxy_fallback_started(&req.url, |host| {
-                            diting::route_table::note_proxy_pending(host);
-                        });
-                        // Drop the pinned future first: it holds the &mut
-                        // borrow of `page`, and the direct pair must be
-                        // fully gone before the proxied pair exists (V8
-                        // isolates drop in reverse creation order).
-                        drop(goto_fut);
-                        drop(page);
-                        drop(browser);
-                        let (page2, browser2) = proxy_retry_pair(
-                            &req,
-                            &format!(
-                                "direct navigation starved {starve_ms}ms at the checkpoint ({why})"
-                            ),
-                            started,
-                        )
-                        .await?;
-                        page = page2;
-                        browser = browser2;
-                        direct_leg = false;
-                        Ok(())
-                    }
-                    None => {
-                        tracing::info!(
-                            url = %req.url,
-                            "fetch: direct leg progressing at the {starve_ms}ms checkpoint; holding the navigation to the full ceiling"
-                        );
-                        goto_fut.await
-                    }
-                }
-            } else if proxy_starve_ms > 0 {
-                let mut goto_fut = Box::pin(page.goto(&req.url));
-                let finished = tokio::select! {
-                    r = goto_fut.as_mut() => Some(r),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(proxy_starve_ms)) => None,
-                };
-                match finished {
-                    Some(r) => r,
-                    None if !nav_progress.doc_received() && !nav_progress.committed() => {
-                        tracing::info!(
-                            url = %req.url,
-                            "fetch: proxy leg starving pre-response at the {proxy_starve_ms}ms checkpoint; retrying direct"
-                        );
-                        if let Some(host) = diting::route_table::host_of(&req.url) {
-                            diting::route_table::note_direct(&host, true);
-                        }
-                        drop(goto_fut);
-                        drop(page);
-                        drop(browser);
-                        let (page2, browser2) = direct_retry_pair(
-                            &req,
-                            &format!(
-                                "proxy navigation starved {proxy_starve_ms}ms before document commit"
-                            ),
-                            started,
-                        )
-                        .await?;
-                        page = page2;
-                        browser = browser2;
-                        direct_leg = true;
-                        fell_back_from_proxy = true;
-                        Ok(())
-                    }
-                    None => {
-                        tracing::info!(
-                            url = %req.url,
-                            "fetch: proxy leg committed before {proxy_starve_ms}ms checkpoint; holding the navigation to the full ceiling"
-                        );
-                        goto_fut.await
-                    }
-                }
-            } else {
-                page.goto(&req.url).await
-            };
-            if let Err(e) = nav_result {
-                let msg = e.to_string();
-                if msg.contains("document committed") {
-                    // Full-ceiling deadline after the document committed:
-                    // the live document is the page (GitHub-class, a PoW
-                    // challenge riding inline scripts, or a progressing
-                    // trickle that outlived the ceiling) — read it.
-                    tracing::warn!(
-                        url = %req.url,
-                        "fetch: navigation deadline after the document committed; reading the live page"
-                    );
-                    note_direct_navigation_outcome(&req.url, direct_leg, true);
-                    // Hand the SAME ceiling to the wait pump before
-                    // reading: a cancelled pipeline reports readyState
-                    // "complete" long before its subresources land, so
-                    // the pump also waits out pending scripts and
-                    // stylesheets (run14 shopify's stylesheet wave) — but
-                    // never past the ceiling that already cut goto (the
-                    // pump deadline and the page timeout are one number,
-                    // see fetch_nav_ceiling_ms).
-                    if starve_ms > 0 {
-                        wait_for_load_or_deadline(
-                            &mut page,
-                            started + std::time::Duration::from_millis(nav_ceiling_ms),
-                        )
-                        .await;
-                    }
-                } else if starve_ms > 0 && direct_leg && nav_deadline_hit_before_commit(&msg) {
-                    // The starvation bail's pre-commit face, after the fact:
-                    // the deadline fired before the document committed (slow
-                    // TTFB, first bytes trickling). The checkpoint above
-                    // usually catches this face at `starve_ms` with the
-                    // engine-side progress cell; this arm remains for the
-                    // one window it cannot cover — an operator ceiling
-                    // (`DITING_NAV_TIMEOUT_MS`) shorter than the checkpoint.
-                    // `about:blank` gives nothing to read and the transport
-                    // arm below does not match a deadline error, so without
-                    // this arm the fetch is a bare 500. Same cure: jump for
-                    // the proxy while the worker's retry budget is alive.
-                    tracing::info!(
-                        url = %req.url,
-                        "fetch: direct leg starved before the document committed; retrying through the proxy"
-                    );
-                    note_direct_navigation_outcome(&req.url, direct_leg, false);
-                    note_proxy_fallback_started(&req.url, |host| {
-                        diting::route_table::note_proxy_pending(host);
-                    });
-                    drop(page);
-                    drop(browser);
-                    let (page2, browser2) = proxy_retry_pair(
-                        &req,
-                        &format!(
-                            "direct navigation starved {starve_ms}ms before the document committed"
-                        ),
-                        started,
-                    )
-                    .await?;
-                    page = page2;
-                    browser = browser2;
-                    direct_leg = false;
-                    // The live proxy pair replaces the dropped direct pair:
-                    // the geo-stub retry below drops `browser` again, so the
-                    // binding stays owned across this fallback, like the two
-                    // arms above.
-                } else {
-                    // Transport-class death (connect/timeout/refused) on the
-                    // direct route: the wall is a property of the box, not of
-                    // the request — note it in the route table, then retry the
-                    // navigation through the tunnel once when a proxy exists
-                    // and this leg wasn't already proxied. A proxy leg that
-                    // carries the page sentences the host (note_proxy_win), so
-                    // the next fetch goes straight to the proxy. The geo-stub
-                    // retry below is the content-level sibling of this block.
-                    note_direct_navigation_outcome(&req.url, direct_leg, false);
-                    let nav_deadline = msg.contains("navigation timed out")
-                        || nav_deadline_hit_before_commit(&msg);
-                    let transport = msg.contains("Connect")
-                        || msg.contains("TimedOut")
-                        || msg.contains("timed out")
-                        || msg.contains("Connection refused")
-                        || msg.contains("error sending request")
-                        || msg.contains("upstream proxy");
-                    if !transport {
-                        return Err(e.into());
-                    }
-                    if direct_leg && proxy_configured {
-                        tracing::info!(url = %req.url, "fetch: direct navigation died at transport; retrying through the proxy");
-                        note_proxy_fallback_started(&req.url, |host| {
-                            diting::route_table::note_proxy_pending(host);
-                        });
-                        drop(page);
-                        drop(browser);
-                        let cause = format!("direct navigation failed ({msg})");
-                        let (page2, browser2) = proxy_retry_pair(&req, &cause, started).await?;
-                        page = page2;
-                        browser = browser2;
-                        direct_leg = false;
-                    } else if !direct_leg && !req.use_proxy && !nav_deadline {
-                        // Bidirectional self-healing: proxy leg failed on an
-                        // upstream proxy / transport error (not our own nav
-                        // deadline) — clear any stale proxy sentence and retry
-                        // direct once within the remaining caller budget.
-                        tracing::info!(url = %req.url, "fetch: proxy navigation died at transport ({msg}); retrying direct");
-                        if let Some(host) = diting::route_table::host_of(&req.url) {
-                            diting::route_table::note_direct(&host, true);
-                        }
-                        drop(page);
-                        drop(browser);
-                        let cause = format!("proxy navigation failed ({msg})");
-                        let (page2, browser2) = direct_retry_pair(&req, &cause, started).await?;
-                        page = page2;
-                        browser = browser2;
-                        direct_leg = true;
-                    } else {
-                        return Err(e.into());
-                    }
-                }
-            } else {
-                note_direct_navigation_outcome(&req.url, direct_leg, true);
-            }
-
-            // CN-IP geo-redirect rescue: a direct leg requested a non-CN URL
-            // (e.g. microsoft.com, canva.com, elsevier.com/en-us) and was 30x'd
-            // to .cn or /zh-cn. Retry through the proxy when available.
-            if direct_leg
-                && !fell_back_from_proxy
-                && proxy_configured
-                && !req.use_proxy
-                && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
-            {
-                let landed = page.url();
-                tracing::info!(
-                    url = %req.url,
-                    landed = %landed,
-                    "fetch: direct leg geo-redirected to CN variant; retrying through the proxy"
-                );
-                note_proxy_fallback_started(&req.url, |host| {
-                    diting::route_table::note_proxy_pending(host);
-                });
-                drop(page);
-                drop(browser);
-                let cause = format!("direct leg geo-redirected to {landed}");
-                if let Ok((page2, browser2)) = proxy_retry_pair(&req, &cause, started).await {
-                    page = page2;
-                    browser = browser2;
-                    direct_leg = false;
-                } else {
-                    // Best-effort: if proxy fails on geo-redirect, re-open direct
-                    // so caller still gets the page rather than a hard error.
-                    let (page2, browser2) = direct_retry_pair(&req, &cause, started).await?;
-                    page = page2;
-                    browser = browser2;
-                }
-            }
+            let (mut page, browser, direct_leg) =
+                navigate_with_recovery(&req, proxy_configured, started).await?;
 
             // Non-text documents (PDF/DOCX/…) must not reach the renderer:
             // the HTML parser accepts the binary and every text face then
@@ -630,15 +520,17 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     url = %req.url,
                     "fetch: geo-block stub on the direct route; retrying through the proxy"
                 );
-                note_proxy_fallback_started(&req.url, |host| {
-                    diting::route_table::note_proxy_pending(host);
-                });
-                drop(page);
-                drop(browser);
-                let (page2, _browser2) = proxy_retry_pair(&req, "geo-block stub", started).await?;
+                let (page2, _browser2) = failover_to_proxy(
+                    page,
+                    browser,
+                    &req,
+                    direct_leg,
+                    false,
+                    "geo-block stub",
+                    started,
+                )
+                .await?;
                 page = page2;
-                // _browser2 may drop here: Page owns its Arc<BrowserContext>,
-                // the page outlives the factory that built it.
             }
 
             // Meta-refresh stub (hao123 class): a bare redirect page whose

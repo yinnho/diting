@@ -26,6 +26,7 @@ mod navigate;
 mod net;
 mod pump;
 mod realm;
+mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
@@ -507,6 +508,14 @@ impl Page {
     /// before `goto` and polls it without touching the page).
     pub fn nav_progress(&self) -> std::sync::Arc<NavProgress> {
         std::sync::Arc::clone(&self.nav_progress)
+    }
+
+    fn subresource_transport(&self) -> load::SubresourceTransport {
+        load::SubresourceTransport {
+            client: self.http_client.clone(),
+            stealth: self.stealth_client.clone(),
+            callbacks: self.callbacks.clone(),
+        }
     }
 
     /// In-flight navigation draft. The first staging write creates it so
