@@ -702,4 +702,39 @@ mod tests {
             "expected GFM pipe table row: {md}"
         );
     }
+
+    #[test]
+    fn aria_split_dom_presentation_table_renders_as_markdown_pipe_table() {
+        let html = r#"<!doctype html><html><body>
+            <div role="grid">
+                <table role="presentation">
+                    <tbody>
+                        <tr role="row">
+                            <td role="gridcell">10248</td>
+                            <td role="gridcell">Paul Henriot</td>
+                            <td role="gridcell">France</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <table role="presentation">
+                <tbody><tr><td>Layout A</td><td>Layout B</td></tr></tbody>
+            </table>
+        </body></html>"#;
+        let dom = parse_html(html);
+        let view = dom.read_view();
+        let doc = view.document();
+        let frame_map = HashMap::new();
+        let roots = vec![doc];
+        let live = LiveDom::new(&view, &frame_map, None, &roots);
+        let md = Converter::new(Options::default()).convert(&live, doc);
+        assert!(
+            md.contains("| 10248 | Paul Henriot | France |"),
+            "ARIA grid presentation table must render as GFM pipe table: {md}"
+        );
+        assert!(
+            !md.contains("| Layout A | Layout B |"),
+            "plain layout table with role=presentation must stay flattened: {md}"
+        );
+    }
 }

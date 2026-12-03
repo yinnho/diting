@@ -10,7 +10,7 @@ use super::fetch_documents::{binary_document_text, embedded_documents_text};
 use super::fetch_facts::{
     media_from_eval, parse_layout_facts, prefetch_resource_facts, MEDIA_PROBE,
 };
-use super::fetch_text::{rendered_text, wait_for_rendered_text};
+use super::fetch_text::{rendered_text, wait_for_rendered_markdown, wait_for_rendered_text};
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
     note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair, starve_bail_ms,
@@ -112,7 +112,7 @@ pub(crate) fn fetch_url_text_with_cookies(
                 || final_url.contains("wappass.baidu.com")
                 || final_url.contains("sorry.google.com")
                 || final_url.contains("challenge-platform");
-            let mut content = rendered_text(&mut page, None, false);
+            let mut content = rendered_text(&mut page, None);
             // Search bodies always get the stripper — there is no per-item
             // knob to turn it off, and a result list is exactly where a
             // poisoned page meets a model with no human in the loop.
@@ -508,11 +508,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             let rendered = match req.format {
                 OutputFormat::Html => String::new(),
                 OutputFormat::Markdown => {
-                    let mut md = page.export_rendered_markdown(req.selector.as_deref());
-                    if md.trim().is_empty() {
-                        page.settle(500).await;
-                        md = page.export_rendered_markdown(req.selector.as_deref());
-                    }
+                    let md = wait_for_rendered_markdown(&mut page, req.selector.as_deref()).await;
                     if md.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,
@@ -523,8 +519,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     md
                 }
                 OutputFormat::Text => {
-                    let text =
-                        wait_for_rendered_text(&mut page, req.selector.as_deref(), false).await;
+                    let text = wait_for_rendered_text(&mut page, req.selector.as_deref()).await;
                     if text.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,

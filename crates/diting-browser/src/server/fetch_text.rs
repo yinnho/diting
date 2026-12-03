@@ -2,7 +2,7 @@
 //! a page whose text is still empty, the SPA-shell probes, and the innerText
 //! read itself.
 
-use super::fetch_splice::{collapse_whitespace, MARKDOWN_SPLICE_JS};
+use super::fetch_splice::collapse_whitespace;
 
 /// Read the rendered text content from the live DOM (after JS has run).
 /// When `selector` is given, return that element's innerText; otherwise the
@@ -118,17 +118,16 @@ fn main_outlet_unfilled(page: &mut crate::page::Page) -> bool {
     .unwrap_or(false)
 }
 
-pub(super) async fn wait_for_rendered_text(
+async fn wait_for_rendered_content(
     page: &mut crate::page::Page,
-    selector: Option<&str>,
-    links: bool,
+    mut extract: impl FnMut(&mut crate::page::Page) -> String,
 ) -> String {
     let started = std::time::Instant::now();
     loop {
-        // Keep this string. A second innerText walk of the same document
+        // Keep this string. A second DOM walk of the same document
         // (GitHub, WHATWG) is what pushes the response past the client
         // read timeout after the navigation deadline already fired.
-        let text = rendered_text(page, selector, links);
+        let text = extract(page);
         let outlet_empty = main_outlet_unfilled(page);
         let unfilled = router_outlet_unfilled(page) || outlet_empty;
         let soon = page_has_soon_work(page);
@@ -155,12 +154,21 @@ pub(super) async fn wait_for_rendered_text(
     }
 }
 
-/// Inline link splice for the markdown body read (see `rendered_text`).
-pub(super) fn rendered_text(
+pub(super) async fn wait_for_rendered_markdown(
     page: &mut crate::page::Page,
     selector: Option<&str>,
-    links: bool,
 ) -> String {
+    wait_for_rendered_content(page, |p| p.export_rendered_markdown(selector)).await
+}
+
+pub(super) async fn wait_for_rendered_text(
+    page: &mut crate::page::Page,
+    selector: Option<&str>,
+) -> String {
+    wait_for_rendered_content(page, |p| rendered_text(p, selector)).await
+}
+
+pub(super) fn rendered_text(page: &mut crate::page::Page, selector: Option<&str>) -> String {
     // innerText now carries rendered-text semantics itself (script/style/
     // display:none excluded, block boundaries as newlines), so no DOM
     // mutation is needed here — the old workaround blanked script text by
@@ -187,52 +195,7 @@ pub(super) fn rendered_text(
             // Append any such container the body text does not already
             // contain, and put document.title on the front when the heading
             // never made it into the rendered text (example.com's h1).
-            //
-            // With `links` (the markdown format), MARKDOWN_SPLICE_JS runs
-            // right after the body read so `[label](url)` lands at each
-            // label's own position and `<table>`s replace their own text
-            // span with a pipe table — scoped list sections keep owning
-            // their records — before the container/nav/footer appends
-            // below.
-            let mut js = "(function(){var b=document.body?document.body.innerText:'';".to_string();
-            if links {
-                // Pristine innerText snapshot for the containment probes
-                // below (nav/footer/container appends): ATX prefixes and
-                // [label](url) splices both break substring containment, so
-                // comparing a raw probe against the rewritten body would
-                // append whole <main>/<footer> duplicates of content that is
-                // already there. Captured BEFORE the ATX pass for the same
-                // reason, and overwritten on every evaluate so a retry on a
-                // mutated DOM never probes against a stale snapshot.
-                js.push_str("try{window.__dsOrig=b;}catch(e){}");
-                // ATX headings: innerText flattens h1-h6 into plain lines, so
-                // a markdown consumer loses the document outline entirely —
-                // card-shaped contracts ("^#{2,3}\\s+(?<title>.+)$") then find
-                // zero records on a page whose tiles are all headings
-                // (apple.com). Prefix every body line that IS a heading's own
-                // text with its level markers, BEFORE the splice so a heading
-                // that is itself a link still becomes "## [Title](url)". Full
-                // line equality (whitespace-collapsed) — partial matches stay
-                // untouched; plain-text format keeps its bare lines.
-                js.push_str(
-                    "\
-                 var __hs=document.querySelectorAll('h1,h2,h3,h4,h5,h6');\
-                 if(__hs.length&&__hs.length<=400){var __hm={};\
-                 for(var __hi=0;__hi<__hs.length;__hi++){\
-                 var __ht=(__hs[__hi].innerText||'').replace(/\\s+/g,' ').trim();\
-                 if(__ht&&__ht.length<=200&&!__hm[__ht])__hm[__ht]=parseInt(__hs[__hi].tagName.slice(1),10);}\
-                 var __bl=b.split('\\n'),__ol=[];\
-                 for(var __li=0;__li<__bl.length;__li++){\
-                 var __lk=__bl[__li].replace(/\\s+/g,' ').trim();\
-                 if(__lk&&__hm[__lk]&&!/^#{1,6}\\s/.test(__lk)){\
-                 __ol.push(new Array(__hm[__lk]+1).join('#')+' '+__lk);}\
-                 else{__ol.push(__bl[__li]);}}\
-                 b=__ol.join('\\n');}",
-                );
-                js.push_str(MARKDOWN_SPLICE_JS);
-            }
-            js.push_str(
-                "\
+            "(function(){var b=document.body?document.body.innerText:'';\
              function addFrames(doc,depth){if(!doc||depth>3)return;\
              var frames=doc.querySelectorAll('iframe');var n=frames.length<8?frames.length:8;\
              for(var i=0;i<n;i++){var child=null;try{child=frames[i].contentDocument;}catch(e){}\
@@ -250,20 +213,18 @@ pub(super) fn rendered_text(
              for(var f=0;f<fm;f++){\
              var ft=(feet[f].innerText||feet[f].textContent||'').replace(/^[ \\t\\r\\n\\f]+|[ \\t\\r\\n\\f]+$/g,'');\
              if(!ft)continue;\
-             if(nb===null)nb=((typeof window!=='undefined'&&window.__dsOrig)||b).replace(/[ \\t\\n\\r\\f]+/g,' ').toLowerCase();\
+             if(nb===null)nb=b.replace(/[ \\t\\n\\r\\f]+/g,' ').toLowerCase();\
              var fn=ft.replace(/[ \\t\\n\\r\\f]+/g,' ').toLowerCase();\
              var head=fn.slice(0,60);var tail=fn.slice(Math.max(0,fn.length-60));\
              if(nb.indexOf(head)<0||(tail!==head&&nb.indexOf(tail)<0))b+='\\n'+ft;}\
              var nodes=document.querySelectorAll('article.markdown-body,.markdown-body,#readme,#js_content,article,main,.theme-doc-markdown');\
              if(nodes.length>8)nodes=Array.prototype.slice.call(nodes,0,8);\
-             var orig=(typeof window!=='undefined'&&window.__dsOrig)||null;\
              for(var i=0;i<nodes.length;i++){var a=nodes[i].innerText||'';var probe=a.trim().slice(0,80);\
-             if(probe&&b.indexOf(probe)<0&&(!orig||orig.indexOf(probe)<0))b+='\\n'+a;}\
+             if(probe&&b.indexOf(probe)<0)b+='\\n'+a;}\
              var title=(document.title||'').trim();\
              if(title&&b.indexOf(title)<0)b=title+'\\n'+b;\
-             return b;})()",
-            );
-            js
+             return b;})()"
+                .to_string()
         }
     };
     let raw = page.evaluate(&js).as_str().unwrap_or("").to_string();

@@ -19,10 +19,53 @@ pub(crate) struct Table<Id> {
 }
 
 pub(crate) fn is_presentational<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
-    dom.attribute(node, "role").is_some_and(|role| {
+    let explicit_presentation = dom.attribute(node, "role").is_some_and(|role| {
         let role = role.trim_matches(is_space);
         role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none")
-    })
+    });
+    if !explicit_presentation {
+        return false;
+    }
+    // Split-DOM ARIA data grids (Syncfusion EJ2, Kendo, AG Grid) place
+    // `role="grid"` on a wrapper `<div>` and `role="presentation"` on the
+    // inner header/body `<table>`s while giving their `<tr>`/`<th>`/`<td>`
+    // explicit ARIA table roles (`row`, `gridcell`, `columnheader`,
+    // `rowheader`, `cell`). Those carry real tabular semantics and must
+    // render as tables rather than flattened paragraphs.
+    !has_aria_table_semantics(dom, node)
+}
+
+fn has_aria_table_semantics<D: Dom + ?Sized>(dom: &D, table: D::NodeId) -> bool {
+    let is_aria_row_or_cell = |n: D::NodeId| {
+        dom.attribute(n, "role").is_some_and(|role| {
+            let role = role.trim_matches(is_space);
+            role.eq_ignore_ascii_case("row")
+                || role.eq_ignore_ascii_case("gridcell")
+                || role.eq_ignore_ascii_case("columnheader")
+                || role.eq_ignore_ascii_case("rowheader")
+                || role.eq_ignore_ascii_case("cell")
+        })
+    };
+    for child in dom.children(table) {
+        match dom.node_kind(child) {
+            NodeKind::Element("tr") => {
+                if is_aria_row_or_cell(child) || dom.children(child).any(is_aria_row_or_cell) {
+                    return true;
+                }
+            }
+            NodeKind::Element("thead" | "tbody" | "tfoot") => {
+                for row in dom.children(child) {
+                    if dom.node_kind(row) == NodeKind::Element("tr")
+                        && (is_aria_row_or_cell(row) || dom.children(row).any(is_aria_row_or_cell))
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 impl<Id: Copy> Table<Id> {
