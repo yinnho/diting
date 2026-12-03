@@ -12,7 +12,7 @@ impl Converter {
     }
 
     pub fn convert<D: Dom + ?Sized>(&self, dom: &D, root: D::NodeId) -> String {
-        machine::convert(dom, root, &self.options)
+        crate::table::merge_split_header_tables(machine::convert(dom, root, &self.options))
     }
 }
 

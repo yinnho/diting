@@ -362,3 +362,86 @@ pub(crate) fn has_cell_span(name: &str, value: &str) -> bool {
     });
     count > 1 || (name == "rowspan" && count == 0)
 }
+
+/// Merge adjacent split-DOM header + body GFM pipe tables (e.g. Syncfusion
+/// EJ2, Ant Design, Element Plus, Kendo split-scroll grids) where a
+/// header-only table (`| H1 | H2 |\n| --- | --- |`) is immediately followed by
+/// a headerless body table (`|  |  |\n| --- | --- |\n| ... |`) of the exact
+/// same column count.
+pub(crate) fn merge_split_header_tables(md: String) -> String {
+    if !md.contains("\n|  |") {
+        return md;
+    }
+    let lines: Vec<&str> = md.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        out.push(lines[i]);
+        if i + 1 < lines.len() {
+            if let Some(cols) = separator_cols(lines[i + 1]) {
+                if pipe_row_cols(lines[i]) == Some(cols) && !is_empty_header_row(lines[i], cols) {
+                    out.push(lines[i + 1]);
+                    let mut j = i + 2;
+                    while j < lines.len() && lines[j].trim().is_empty() {
+                        j += 1;
+                    }
+                    if j + 2 < lines.len()
+                        && is_empty_header_row(lines[j], cols)
+                        && separator_cols(lines[j + 1]) == Some(cols)
+                        && lines[j + 2].starts_with('|')
+                    {
+                        i = j + 2;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.join("\n")
+}
+
+fn pipe_row_cols(line: &str) -> Option<usize> {
+    let inner = line.strip_prefix('|')?.strip_suffix('|')?;
+    let mut cols = 1usize;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cols += 1;
+        }
+    }
+    Some(cols)
+}
+
+fn separator_cols(line: &str) -> Option<usize> {
+    let inner = line.strip_prefix('|')?.strip_suffix('|')?;
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        let t = cell.trim();
+        if t.len() < 3 || !t.bytes().all(|b| b == b'-' || b == b':') {
+            return None;
+        }
+        cols += 1;
+    }
+    (cols > 0).then_some(cols)
+}
+
+fn is_empty_header_row(line: &str, expected_cols: usize) -> bool {
+    let Some(inner) = line.strip_prefix('|').and_then(|s| s.strip_suffix('|')) else {
+        return false;
+    };
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        if !cell.trim().is_empty() {
+            return false;
+        }
+        cols += 1;
+    }
+    cols == expected_cols
+}

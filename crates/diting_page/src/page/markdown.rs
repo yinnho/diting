@@ -708,6 +708,15 @@ mod tests {
         let html = r#"<!doctype html><html><body>
             <div role="grid">
                 <table role="presentation">
+                    <thead>
+                        <tr role="row">
+                            <th role="columnheader">Order ID</th>
+                            <th role="columnheader">Customer</th>
+                            <th role="columnheader">Country</th>
+                        </tr>
+                    </thead>
+                </table>
+                <table role="presentation">
                     <tbody>
                         <tr role="row">
                             <td role="gridcell">10248</td>
@@ -729,8 +738,10 @@ mod tests {
         let live = LiveDom::new(&view, &frame_map, None, &roots);
         let md = Converter::new(Options::default()).convert(&live, doc);
         assert!(
-            md.contains("| 10248 | Paul Henriot | France |"),
-            "ARIA grid presentation table must render as GFM pipe table: {md}"
+            md.contains(
+                "| Order ID | Customer | Country |\n| --- | --- | --- |\n| 10248 | Paul Henriot | France |"
+            ),
+            "ARIA split-DOM header+body grid must merge into one GFM pipe table: {md}"
         );
         assert!(
             !md.contains("| Layout A | Layout B |"),
