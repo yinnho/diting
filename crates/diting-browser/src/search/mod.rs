@@ -1007,14 +1007,51 @@ pub(crate) fn strip_tags(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Process-cached Chrome-emulating search client (no auto-redirect, bounded
+/// at 32 `(timeout_secs, proxy)` entries) so `/search` reuses TLS contexts and
+/// HTTP/2 pools instead of rebuilding BoringSSL roots on every engine query.
+fn cached_search_client(
+    timeout_secs: u64,
+    proxy_url: Option<&str>,
+) -> diting::diting_net::wire::Client {
+    const MAX_CLIENTS: usize = 32;
+    type Pool = std::sync::Mutex<HashMap<(u64, String), diting::diting_net::wire::Client>>;
+    static POOL: std::sync::LazyLock<Pool> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (timeout_secs, proxy_url.unwrap_or("").to_string());
+    {
+        let guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return existing.clone();
+        }
+    }
+    let mut builder = diting::diting_net::chrome_client_builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(diting::diting_net::wire::redirect::Policy::none());
+    if let Some(proxy_str) = proxy_url {
+        match diting::diting_net::wire::Proxy::all(proxy_str) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(e) => tracing::warn!("search: proxy scheme rejected: {}", e),
+        }
+    }
+    let built = builder.build().expect("failed to build search client");
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return existing.clone();
+    }
+    if guard.len() >= MAX_CLIENTS {
+        if let Some(evict) = guard.keys().next().cloned() {
+            guard.remove(&evict);
+        }
+    }
+    guard.insert(key, built.clone());
+    built
+}
+
 /// One-shot search client: Chrome-emulating, no auto-redirect, total
 /// `timeout_secs` cap.
 pub fn build_plain_client(timeout_secs: u64) -> diting::diting_net::wire::Client {
-    diting::diting_net::chrome_client_builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(diting::diting_net::wire::redirect::Policy::none())
-        .build()
-        .expect("failed to build search client")
+    cached_search_client(timeout_secs, None)
 }
 
 /// Resolve the proxy URL used by search engines' retry / proxy-first legs.
@@ -1084,18 +1121,7 @@ pub(crate) fn proxied_plain_client() -> Option<diting::diting_net::wire::Client>
 pub(crate) fn proxied_plain_client_timeout(
     timeout_secs: u64,
 ) -> Option<diting::diting_net::wire::Client> {
-    search_proxy_url().map(|proxy_str| {
-        let mut builder = diting::diting_net::chrome_client_builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .redirect(diting::diting_net::wire::redirect::Policy::none());
-        match diting::diting_net::wire::Proxy::all(&proxy_str) {
-            Ok(p) => builder = builder.proxy(p),
-            Err(e) => tracing::warn!("search: proxy scheme rejected: {}", e),
-        }
-        builder
-            .build()
-            .expect("failed to build proxied search client")
-    })
+    search_proxy_url().map(|proxy_str| cached_search_client(timeout_secs, Some(&proxy_str)))
 }
 
 /// socks5:// resolves the TARGET hostname locally — on a walled box that
@@ -1131,6 +1157,12 @@ pub fn build_stealth_client(
     Arc::new(client)
 }
 
+fn is_captcha_redirect_target(url: &str) -> bool {
+    url.contains("/antispider")
+        || url.contains("wappass.baidu.com")
+        || url.contains("sorry.google.com")
+}
+
 /// Fetch a URL via the stealth client, returning the decoded text and the
 /// final URL. Handles CAPTCHA detection via 302 redirects.
 pub async fn stealth_fetch(
@@ -1159,24 +1191,12 @@ pub async fn stealth_fetch(
             .collect::<Vec<_>>(),
         resp.status,
     );
-    if final_url.contains("/antispider")
-        || final_url.contains("wappass.baidu.com")
-        || final_url.contains("sorry.google.com")
+    for candidate in std::iter::once(final_url).chain(resp.redirected_from.iter().map(Url::as_str))
     {
-        return Err(SearchEngineError::Captcha {
-            url: final_url.to_string(),
-            captcha_type: crate::captcha::detect_captcha_type(final_url, None),
-        });
-    }
-    for redirected in &resp.redirected_from {
-        let next = redirected.as_str();
-        if next.contains("/antispider")
-            || next.contains("wappass.baidu.com")
-            || next.contains("sorry.google.com")
-        {
+        if is_captcha_redirect_target(candidate) {
             return Err(SearchEngineError::Captcha {
-                url: next.to_string(),
-                captcha_type: crate::captcha::detect_captcha_type(next, None),
+                url: candidate.to_string(),
+                captcha_type: crate::captcha::detect_captcha_type(candidate, None),
             });
         }
     }
@@ -1222,10 +1242,7 @@ pub async fn plain_fetch_with(
         if resp.status().is_redirection() {
             if let Some(location) = resp.headers().get("location") {
                 let loc = location.to_str().unwrap_or("");
-                if loc.contains("/antispider")
-                    || loc.contains("wappass.baidu.com")
-                    || loc.contains("sorry.google.com")
-                {
+                if is_captcha_redirect_target(loc) {
                     return Err(SearchEngineError::Captcha {
                         url: current_url.clone(),
                         captcha_type: crate::captcha::detect_captcha_type(loc, None),

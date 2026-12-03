@@ -1,7 +1,6 @@
 //! Stateless acquisition routes (ARCHITECTURE.md P2): fetch/click/eval/
 //! search/download plus the engine-vocabulary /engines endpoint and the
 //! /fetch response cache. Split from the crate root; behavior unchanged.
-use std::collections::HashMap;
 
 use axum::extract::Json;
 use axum::http::StatusCode;
@@ -12,7 +11,7 @@ use crate::render::smart_fetch;
 use crate::robots;
 use crate::server::{self, do_click, do_eval, do_search, SearchError};
 use crate::store;
-use crate::{cache_ttl_secs, download, now_secs, spawn_blocking, AppError};
+use crate::{cache_ttl_secs, download, spawn_blocking, AppError};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct FetchRequest {
@@ -478,72 +477,22 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
     )
 }
 
-type FetchCache = std::sync::Mutex<HashMap<String, (u64, FetchResponse)>>;
-
-static FETCH_CACHE: std::sync::LazyLock<FetchCache> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
 /// Max entries before triggering eviction.
 const CACHE_CAPACITY: usize = 256;
 
+static FETCH_CACHE: std::sync::LazyLock<crate::server::TtlCache<FetchResponse>> =
+    std::sync::LazyLock::new(|| crate::server::TtlCache::new(CACHE_CAPACITY));
+
 fn fetch_cache_get(key: &str) -> Option<FetchResponse> {
-    let ttl = cache_ttl_secs();
-    if ttl == 0 {
-        return None;
-    }
-    let now = now_secs();
-    let Ok(mut cache) = FETCH_CACHE.lock() else {
-        return None;
-    };
-    let (ts, resp) = cache.get(key)?;
-    if now.saturating_sub(*ts) < ttl {
-        Some(resp.clone())
-    } else {
-        // Lazily remove expired entry on miss (avoids stale buildup).
-        cache.remove(key);
-        None
-    }
+    FETCH_CACHE.get(key, cache_ttl_secs())
 }
 
 fn fetch_cache_put(key: &str, resp: &FetchResponse) {
     const MAX_CACHED_CONTENT_BYTES: usize = 2 * 1024 * 1024;
-    let ttl = cache_ttl_secs();
-    if ttl == 0 || resp.content.len() > MAX_CACHED_CONTENT_BYTES {
+    if resp.content.len() > MAX_CACHED_CONTENT_BYTES {
         return;
     }
-    if let Ok(mut cache) = FETCH_CACHE.lock() {
-        // Evict when over capacity.
-        if cache.len() >= CACHE_CAPACITY {
-            let now = now_secs();
-            // First pass: drop expired entries.
-            cache.retain(|_, (ts, _)| now.saturating_sub(*ts) < ttl);
-            // Second pass: if still over capacity, evict oldest entries one-by-one
-            // until we're under the limit. This preserves recent/hot entries better
-            // than the old "keep newest half" approach.
-            while cache.len() >= CACHE_CAPACITY {
-                if let Some(oldest) = cache
-                    .iter()
-                    .filter(|(_, (ts, _))| now.saturating_sub(*ts) >= ttl)
-                    .map(|(k, _)| k.clone())
-                    .next()
-                {
-                    cache.remove(&oldest);
-                } else {
-                    // All entries are within TTL; evict the single oldest.
-                    let oldest = cache
-                        .iter()
-                        .min_by_key(|(_, (ts, _))| *ts)
-                        .map(|(k, _)| k.clone());
-                    if let Some(k) = oldest {
-                        cache.remove(&k);
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        cache.insert(key.to_string(), (now_secs(), resp.clone()));
-    }
+    FETCH_CACHE.put(key, resp, cache_ttl_secs());
 }
 
 pub(crate) async fn click_handler(
@@ -741,7 +690,7 @@ mod tests {
 
     #[test]
     fn cache_put_then_get_hits() {
-        let key = format!("test_put_get:{}", now_secs());
+        let key = format!("test_put_get:{}", crate::now_secs());
         fetch_cache_put(&key, &resp("https://e.com"));
         let got = fetch_cache_get(&key);
         assert!(got.is_some());
@@ -750,24 +699,24 @@ mod tests {
 
     #[test]
     fn cache_get_miss_for_unknown_key() {
-        let key = format!("test_miss:{}:{}", now_secs(), std::process::id());
+        let key = format!("test_miss:{}:{}", crate::now_secs(), std::process::id());
         assert!(fetch_cache_get(&key).is_none());
     }
 
     #[test]
     fn cache_evicts_oldest_when_over_capacity() {
         // Clear the shared global cache so other tests' entries don't interfere.
-        if let Ok(mut cache) = FETCH_CACHE.lock() {
+        if let Ok(mut cache) = FETCH_CACHE.entries.lock() {
             cache.clear();
         }
         // Insert well over CACHE_CAPACITY entries.
-        let base = now_secs();
+        let base = crate::now_secs();
         for i in 0..CACHE_CAPACITY + 10 {
             let key = format!("test_evict:{i}:{base}");
             fetch_cache_put(&key, &resp(&format!("https://e.com/{i}")));
         }
         // The cache should stay at or below CACHE_CAPACITY (not grow unbounded).
-        if let Ok(cache) = FETCH_CACHE.lock() {
+        if let Ok(cache) = FETCH_CACHE.entries.lock() {
             assert!(
                 cache.len() <= CACHE_CAPACITY,
                 "cache grew to {} entries (capacity {})",
@@ -780,14 +729,14 @@ mod tests {
     #[test]
     fn cache_expired_entry_removed_on_get() {
         // Insert with a timestamp far in the past to simulate expiry.
-        let key = format!("test_expired:{}", now_secs());
-        if let Ok(mut cache) = FETCH_CACHE.lock() {
+        let key = format!("test_expired:{}", crate::now_secs());
+        if let Ok(mut cache) = FETCH_CACHE.entries.lock() {
             cache.insert(key.clone(), (0, resp("https://expired.com")));
         }
         // get should return None and remove the stale entry.
         assert!(fetch_cache_get(&key).is_none());
         // Confirm it was actually removed from the map.
-        if let Ok(cache) = FETCH_CACHE.lock() {
+        if let Ok(cache) = FETCH_CACHE.entries.lock() {
             assert!(!cache.contains_key(&key));
         }
     }

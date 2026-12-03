@@ -72,6 +72,62 @@ pub(crate) use search::do_search_with_registry;
 pub(crate) use search::search_engine_health;
 pub use search::{do_search, SearchError};
 
+/// Bounded TTL cache shared by `/fetch` and `/search`.
+pub(crate) struct TtlCache<V> {
+    capacity: usize,
+    pub(crate) entries: std::sync::Mutex<std::collections::HashMap<String, (u64, V)>>,
+}
+
+impl<V: Clone> TtlCache<V> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str, ttl: u64) -> Option<V> {
+        if ttl == 0 {
+            return None;
+        }
+        let now = crate::now_secs();
+        let mut cache = self.entries.lock().ok()?;
+        let (ts, val) = cache.get(key)?;
+        if now.saturating_sub(*ts) < ttl {
+            Some(val.clone())
+        } else {
+            cache.remove(key);
+            None
+        }
+    }
+
+    pub(crate) fn put(&self, key: &str, val: &V, ttl: u64) {
+        if ttl == 0 {
+            return;
+        }
+        let Ok(mut cache) = self.entries.lock() else {
+            return;
+        };
+        if cache.len() >= self.capacity {
+            let now = crate::now_secs();
+            cache.retain(|_, (ts, _)| now.saturating_sub(*ts) < ttl);
+            while cache.len() >= self.capacity {
+                let oldest = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        cache.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        cache.insert(key.to_string(), (crate::now_secs(), val.clone()));
+    }
+}
+
 /// Shared test plumbing for handler-level tests that need a real local
 /// origin: an env guard that opens the private-network door under the same
 /// process-wide lock diting_net uses, and a request-recording HTTP server.

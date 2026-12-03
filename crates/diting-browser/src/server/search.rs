@@ -348,56 +348,17 @@ fn search_cache_key(req: &SearchRequest) -> String {
     )
 }
 
-type SearchCache = std::sync::Mutex<std::collections::HashMap<String, (u64, SearchResponse)>>;
-
-static SEARCH_CACHE: std::sync::LazyLock<SearchCache> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
 /// Max cached searches before eviction. Search responses (with fetch_top
 /// bodies) are large, so this stays well under the /fetch cache's 256.
 const SEARCH_CACHE_CAPACITY: usize = 64;
 
+static SEARCH_CACHE: std::sync::LazyLock<super::TtlCache<SearchResponse>> =
+    std::sync::LazyLock::new(|| super::TtlCache::new(SEARCH_CACHE_CAPACITY));
+
 fn search_cache_get(key: &str) -> Option<SearchResponse> {
-    let ttl = crate::cache_ttl_secs();
-    if ttl == 0 {
-        return None;
-    }
-    let now = crate::now_secs();
-    let Ok(mut cache) = SEARCH_CACHE.lock() else {
-        return None;
-    };
-    let (ts, resp) = cache.get(key)?;
-    if now.saturating_sub(*ts) < ttl {
-        Some(resp.clone())
-    } else {
-        cache.remove(key);
-        None
-    }
+    SEARCH_CACHE.get(key, crate::cache_ttl_secs())
 }
 
 fn search_cache_put(key: &str, resp: &SearchResponse) {
-    let ttl = crate::cache_ttl_secs();
-    if ttl == 0 {
-        return;
-    }
-    if let Ok(mut cache) = SEARCH_CACHE.lock() {
-        if cache.len() >= SEARCH_CACHE_CAPACITY {
-            let now = crate::now_secs();
-            // First pass: drop expired entries.
-            cache.retain(|_, (ts, _)| now.saturating_sub(*ts) < ttl);
-            // Still over: evict the oldest entry.
-            while cache.len() >= SEARCH_CACHE_CAPACITY {
-                let oldest = cache
-                    .iter()
-                    .min_by_key(|(_, (ts, _))| *ts)
-                    .map(|(k, _)| k.clone());
-                if let Some(k) = oldest {
-                    cache.remove(&k);
-                } else {
-                    break;
-                }
-            }
-        }
-        cache.insert(key.to_string(), (crate::now_secs(), resp.clone()));
-    }
+    SEARCH_CACHE.put(key, resp, crate::cache_ttl_secs());
 }
