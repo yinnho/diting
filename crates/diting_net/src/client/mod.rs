@@ -818,26 +818,10 @@ impl HttpClient {
                 return Ok(cached);
             }
         }
-        if self.block_trackers {
-            if let Some(host) = url.host_str() {
-                if crate::blocklist::is_blocked(host) {
-                    if crate::neuter::tracker_neuter_enabled() {
-                        tracing::debug!("Neutered tracker: {}", url);
-                        return Ok(crate::neuter::neutered_tracker_response(url, resource_type));
-                    }
-                    tracing::debug!("Blocked tracker: {}", url);
-                    return Ok(Response {
-                        status: 0,
-                        url: url.clone(),
-                        headers: HashMap::new(),
-                        body: Vec::new(),
-                        redirected_from: Vec::new(),
-                        redirect_hops: Vec::new(),
-                        request_headers: HashMap::new(),
-                        from_cache: false,
-                    });
-                }
-            }
+        if let Some(resp) =
+            crate::pipeline::maybe_block_tracker(self.block_trackers, url, resource_type)
+        {
+            return Ok(resp);
         }
 
         let mut current_url = url.clone();
@@ -875,17 +859,13 @@ impl HttpClient {
                 self.plan_and_clients_for(&current_url, is_idempotent).await;
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, platform) = derive_client_hints(&ua);
-            // Route-following language: the proxy exit carries the
-            // international variant (openai/shopify/canva redirect zh-CN
-            // straight into a localized page), the direct CN exit the
-            // localized one — unless an explicit choice pinned it.
-            let lang = if wants_international_language(current_url.as_str(), via_proxy)
-                && !self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                INTERNATIONAL_LANGUAGE.to_string()
-            } else {
-                self.accept_language.read().await.clone()
-            };
+            let lang = crate::pipeline::effective_accept_language(
+                current_url.as_str(),
+                via_proxy,
+                &self.lang_pinned,
+                &self.accept_language,
+            )
+            .await;
             let mut headers = HeaderMap::new();
             headers.insert(
                 USER_AGENT,
@@ -1061,15 +1041,7 @@ impl HttpClient {
             // `Response.headers`. Computed unconditionally: the response
             // carries it to the network-event faces even when no passive
             // on_request observer listens.
-            let mut wire_headers: HashMap<String, String> = headers
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_lowercase(),
-                        v.to_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect();
+            let mut wire_headers = crate::pipeline::snapshot_wire_headers(&headers);
             // Passive on_request observers (upstream #408): fire with the
             // same snapshot just before the request goes out. Skipped
             // entirely when nobody listens.
@@ -1144,15 +1116,7 @@ impl HttpClient {
                                             headers.insert(name, val);
                                         }
                                     }
-                                    wire_headers = headers
-                                        .iter()
-                                        .map(|(k, v)| {
-                                            (
-                                                k.as_str().to_lowercase(),
-                                                v.to_str().unwrap_or("").to_string(),
-                                            )
-                                        })
-                                        .collect();
+                                    wire_headers = crate::pipeline::snapshot_wire_headers(&headers);
                                 }
                                 if let Some(m) = new_method {
                                     method = m.parse().unwrap_or(Method::GET);
@@ -1227,17 +1191,12 @@ impl HttpClient {
                 }
                 Err(e) => {
                     drop(_in_flight);
-                    // Name the culprit when the configured upstream proxy is
-                    // the part that cannot be reached: the target URL alone
-                    // reads as "site down" and sends the operator debugging
-                    // the wrong layer (obscura#491's debugging cost).
-                    let unreachable = e.is_connect() || e.is_proxy_connect();
-                    if unreachable
-                        && !connect_retried
-                        // A hedged/failover hop already tried the other leg.
-                        && backup_client.is_none()
-                        && matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD)
-                    {
+                    if crate::pipeline::should_retry_connect(
+                        &e,
+                        connect_retried,
+                        backup_client.is_some(),
+                        &method,
+                    ) {
                         connect_retried = true;
                         tracing::info!(
                             url = %current_url,
@@ -1248,59 +1207,44 @@ impl HttpClient {
                         continue;
                     }
                     let kind = crate::classify_transport(&e);
-                    return Err(match (&self.proxy_url, unreachable) {
-                        (Some(proxy), true) => NetError::Transport {
-                            kind,
-                            message: format!(
-                                "upstream proxy {} unreachable while fetching {}: {} — unset DITING_PROXY to connect directly",
-                                proxy, current_url, e
-                            ),
-                        },
-                        _ => NetError::Transport {
-                            kind,
-                            message: format!("{}: {}", current_url, e),
-                        },
-                    });
+                    return Err(crate::pipeline::transport_error(
+                        &e,
+                        kind,
+                        &current_url,
+                        self.proxy_url.as_deref(),
+                        false,
+                    ));
                 }
             };
             drop(_in_flight);
 
             let status = resp.status();
 
-            for val in resp.headers().get_all(diting_wire::header::SET_COOKIE) {
-                if let Ok(s) = val.to_str() {
-                    self.cookie_jar
-                        .set_cookie_in_context(s, &current_url, &cookie_ctx, "http");
-                }
-            }
+            crate::pipeline::absorb_set_cookies(
+                &self.cookie_jar,
+                resp.headers(),
+                &current_url,
+                &cookie_ctx,
+                true,
+            );
 
             let response_headers = crate::collect_response_headers(resp.headers());
 
-            if status.is_redirection() {
-                if let Some(location) = resp.headers().get(diting_wire::header::LOCATION) {
-                    let location_str = location.to_str().map_err(|_| {
-                        NetError::Network("Invalid redirect Location header".into())
-                    })?;
-                    let next_url = current_url
-                        .join(location_str)
-                        .map_err(|e| NetError::Network(format!("Invalid redirect URL: {}", e)))?;
-                    validate_url(&next_url, self.allow_private_network)?;
-                    redirects.push(current_url.clone());
-                    redirect_hops.push(RedirectHop {
-                        url: next_url.to_string(),
-                        status: status.as_u16(),
-                    });
-                    current_url = next_url;
-                    if status == diting_wire::StatusCode::MOVED_PERMANENTLY
-                        || status == diting_wire::StatusCode::FOUND
-                        || status == diting_wire::StatusCode::SEE_OTHER
-                    {
-                        method = Method::GET;
-                        body = None;
-                        body_override = None;
-                    }
-                    continue;
+            if let Some(redirect) = crate::pipeline::resolve_redirect(
+                status,
+                resp.headers(),
+                &current_url,
+                self.allow_private_network,
+                &mut redirects,
+                &mut redirect_hops,
+            )? {
+                current_url = redirect.next_url;
+                if redirect.downgrade_to_get {
+                    method = Method::GET;
+                    body = None;
+                    body_override = None;
                 }
+                continue;
             }
 
             let body_bytes = resp

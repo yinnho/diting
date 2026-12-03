@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -622,29 +621,10 @@ impl StealthHttpClient {
 
         let mut current_url = url.clone();
 
-        if self.block_trackers {
-            if let Some(host) = current_url.host_str() {
-                if crate::blocklist::is_blocked(host) {
-                    if crate::neuter::tracker_neuter_enabled() {
-                        tracing::debug!("Neutered tracker: {}", current_url);
-                        return Ok(crate::neuter::neutered_tracker_response(
-                            &current_url,
-                            resource_type,
-                        ));
-                    }
-                    tracing::debug!("Blocked tracker: {}", current_url);
-                    return Ok(Response {
-                        status: 0,
-                        url: current_url,
-                        headers: HashMap::new(),
-                        body: Vec::new(),
-                        redirected_from: Vec::new(),
-                        redirect_hops: Vec::new(),
-                        request_headers: HashMap::new(),
-                        from_cache: false,
-                    });
-                }
-            }
+        if let Some(resp) =
+            crate::pipeline::maybe_block_tracker(self.block_trackers, &current_url, resource_type)
+        {
+            return Ok(resp);
         }
 
         let mut redirects = Vec::new();
@@ -710,18 +690,13 @@ impl StealthHttpClient {
             // advertised identity is internally consistent (UA platform must
             // match sec-ch-ua-platform; Chinese sites expect zh-CN).
             let ua = self.user_agent.read().await.clone();
-            // Route-following language: the proxy exit carries the
-            // international variant (openai/shopify/canva redirect zh-CN
-            // straight into a localized page), the direct CN exit the
-            // localized one — unless an explicit choice pinned it.
-            let lang =
-                if crate::client::wants_international_language(current_url.as_str(), via_proxy)
-                    && !self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    crate::client::INTERNATIONAL_LANGUAGE.to_string()
-                } else {
-                    self.accept_language.read().await.clone()
-                };
+            let lang = crate::pipeline::effective_accept_language(
+                current_url.as_str(),
+                via_proxy,
+                &self.lang_pinned,
+                &self.accept_language,
+            )
+            .await;
             // The emulation preset bakes its own major into Sec-Ch-Ua (the
             // preset the profile table pins). The fleet UA follows
             // chrome-target — override brands to match the UA, same as the
@@ -938,18 +913,9 @@ impl StealthHttpClient {
                 .try_clone()
                 .and_then(|b| b.build().ok())
                 .map(|r| r.headers().clone());
-            let wire_headers: HashMap<String, String> = built_headers
+            let wire_headers = built_headers
                 .as_ref()
-                .map(|hdrs| {
-                    hdrs.iter()
-                        .map(|(k, v)| {
-                            (
-                                k.as_str().to_lowercase(),
-                                v.to_str().unwrap_or("").to_string(),
-                            )
-                        })
-                        .collect()
-                })
+                .map(crate::pipeline::snapshot_wire_headers)
                 .unwrap_or_default();
 
             // GET/HEAD are idempotent, so hedged dual-path racing / instant
@@ -957,20 +923,13 @@ impl StealthHttpClient {
             // methods send once on the decided leg.
             let resp =
                 if let (Some(backup_client), Some(ref hdrs)) = (backup_client, &built_headers) {
-                    let hedge_delay = match hop_plan {
-                        crate::hedge::HopPlan::Hedge { hedge_delay, .. } => Some(hedge_delay),
-                        _ => None,
-                    };
-                    let lang_pinned = self.lang_pinned.load(Ordering::Relaxed);
-                    let backup_lang = if crate::client::wants_international_language(
+                    let backup_lang = crate::pipeline::effective_accept_language(
                         current_url.as_str(),
                         !via_proxy,
-                    ) && !lang_pinned
-                    {
-                        crate::client::INTERNATIONAL_LANGUAGE.to_string()
-                    } else {
-                        self.accept_language.read().await.clone()
-                    };
+                        &self.lang_pinned,
+                        &self.accept_language,
+                    )
+                    .await;
                     let backup_override_lang =
                         !request_local("accept-language") && !extra_has("accept-language");
                     let primary_fut = send_get_with_connection_reset_retry(req, &current_url);
@@ -988,33 +947,14 @@ impl StealthHttpClient {
                         b = b.orig_headers(orig_order);
                         async move { send_get_with_connection_reset_retry(b, &backup_url).await }
                     };
-                    match crate::hedge::race_or_failover(
+                    crate::pipeline::run_hedged_hop(
+                        &current_url,
+                        hop_plan,
                         via_proxy,
-                        hedge_delay,
                         primary_fut,
                         make_backup,
-                        crate::hedge::is_failover_worthy,
                     )
                     .await
-                    {
-                        Ok(outcome) => {
-                            crate::hedge::record_hop_outcome(
-                                current_url.as_str(),
-                                hop_plan,
-                                outcome.via_proxy,
-                                outcome.ttfb_ms,
-                            );
-                            Ok(outcome.value)
-                        }
-                        Err(e) => {
-                            if via_proxy && (e.is_proxy_connect() || e.is_connect()) {
-                                if let Some(h) = current_url.host_str() {
-                                    diting_env::route_table::note_proxy_fail(h);
-                                }
-                            }
-                            Err(e)
-                        }
-                    }
                 } else if is_idempotent {
                     send_get_with_connection_reset_retry(req, &current_url).await
                 } else {
@@ -1033,16 +973,12 @@ impl StealthHttpClient {
                     resp
                 }
                 Err(e) => {
-                    // Mirror the plain path: name an unreachable configured
-                    // proxy instead of folding it into "error sending request"
-                    // (obscura#491).
-                    let unreachable = e.is_connect() || e.is_proxy_connect();
-                    if unreachable
-                        && !connect_retried
-                        // A hedged/failover hop already tried the other leg.
-                        && backup_client.is_none()
-                        && matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD)
-                    {
+                    if crate::pipeline::should_retry_connect(
+                        &e,
+                        connect_retried,
+                        backup_client.is_some(),
+                        &method,
+                    ) {
                         connect_retried = true;
                         tracing::info!(
                             %current_url,
@@ -1067,89 +1003,45 @@ impl StealthHttpClient {
                             );
                         }
                     }
-                    return Err(match (&self.proxy_url, unreachable) {
-                        (Some(proxy), true) => NetError::Transport {
-                            kind,
-                            message: format!(
-                                "upstream proxy {} unreachable while fetching {}: {} — unset DITING_PROXY to connect directly",
-                                proxy, current_url, e
-                            ),
-                        },
-                        _ => NetError::Transport {
-                            kind,
-                            message: format!(
-                                "{}: {} (source: {:?})",
-                                current_url,
-                                e,
-                                e.source()
-                            ),
-                        },
-                    });
+                    return Err(crate::pipeline::transport_error(
+                        &e,
+                        kind,
+                        &current_url,
+                        self.proxy_url.as_deref(),
+                        true,
+                    ));
                 }
             };
 
             let status = resp.status();
             tracing::info!("stealth fetch {} -> status {}", current_url, status);
 
-            for val in resp.headers().get_all("set-cookie") {
-                if let Ok(s) = val.to_str() {
-                    // #234: the credentials policy gates the response side
-                    // too — an `credentials:'omit'` /
-                    // withCredentials=false scripted fetch must not absorb
-                    // the response's Set-Cookie into the jar. The plain
-                    // path already dropped these; the stealth walk
-                    // applied them unconditionally, on every redirect hop.
-                    if include_cookies {
-                        self.cookie_jar
-                            .set_cookie_in_context(s, &current_url, &cookie_ctx, "http");
-                    }
-                }
-            }
+            crate::pipeline::absorb_set_cookies(
+                &self.cookie_jar,
+                resp.headers(),
+                &current_url,
+                &cookie_ctx,
+                include_cookies,
+            );
 
             let response_headers = crate::collect_response_headers(resp.headers());
 
-            if status.is_redirection() {
-                if let Some(location) = resp.headers().get("location") {
-                    let location_str = location
-                        .to_str()
-                        .map_err(|_| NetError::Network("Invalid redirect Location".into()))?;
-                    let next_url = current_url
-                        .join(location_str)
-                        .map_err(|e| NetError::Network(format!("Invalid redirect URL: {}", e)))?;
-                    // A redirect must not be able to bounce the stealth client
-                    // to a forbidden target (e.g. 302 -> http://127.0.0.1/).
-                    crate::client::validate_url(
-                        &next_url,
-                        self.allow_private_network.load(Ordering::Relaxed),
-                    )?;
-                    // Never allow a remote HTTP(S) redirect to cross into
-                    // `file://` (local file disclosure when --allow-file-access
-                    // is enabled).
-                    if next_url.scheme() == "file" {
-                        return Err(NetError::Network(
-                            "redirect to file:// scheme is forbidden".into(),
-                        ));
-                    }
-                    redirects.push(current_url.clone());
-                    redirect_hops.push(crate::RedirectHop {
-                        url: next_url.to_string(),
-                        status: status.as_u16(),
-                    });
-                    tracing::info!("stealth redirect {} -> {}", current_url, next_url);
-                    current_url = next_url;
-                    // Mirror the plain client (and Chrome): 301/302/303
-                    // rewrite the method to GET and drop body + content-type;
-                    // 307/308 preserve both.
-                    if status == diting_wire::StatusCode::MOVED_PERMANENTLY
-                        || status == diting_wire::StatusCode::FOUND
-                        || status == diting_wire::StatusCode::SEE_OTHER
-                    {
-                        method = diting_wire::Method::GET;
-                        body = None;
-                        content_type = None;
-                    }
-                    continue;
+            if let Some(redirect) = crate::pipeline::resolve_redirect(
+                status,
+                resp.headers(),
+                &current_url,
+                self.allow_private_network.load(Ordering::Relaxed),
+                &mut redirects,
+                &mut redirect_hops,
+            )? {
+                tracing::info!("stealth redirect {} -> {}", current_url, redirect.next_url);
+                current_url = redirect.next_url;
+                if redirect.downgrade_to_get {
+                    method = diting_wire::Method::GET;
+                    body = None;
+                    content_type = None;
                 }
+                continue;
             }
 
             let body = match resp.bytes().await {

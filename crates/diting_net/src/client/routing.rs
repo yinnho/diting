@@ -4,9 +4,7 @@ use diting_wire::header::{HeaderMap, HeaderValue};
 use diting_wire::{Client, Method};
 use url::Url;
 
-use super::{
-    shared_pool, tuned_builder, wants_international_language, HttpClient, INTERNATIONAL_LANGUAGE,
-};
+use super::{shared_pool, tuned_builder, HttpClient};
 
 impl HttpClient {
     pub(super) async fn get_auto_proxy_client_raw(&self) -> Option<&Client> {
@@ -113,32 +111,28 @@ impl HttpClient {
         let (Some(backup_client), Some(mut b_headers)) = (backup_client, backup_headers) else {
             return req_builder.send().await;
         };
-        let hedge_delay = match hop_plan {
-            crate::hedge::HopPlan::Hedge { hedge_delay, .. } => Some(hedge_delay),
-            _ => None,
-        };
         // Route-following language for the backup leg — but only when the
         // primary's value is the auto-computed one. A caller/CDP-set
         // Accept-Language (extra_headers, intercept Continue) must survive a
         // backup-leg win untouched.
-        let primary_auto_lang = if wants_international_language(current_url.as_str(), via_proxy)
-            && !self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            INTERNATIONAL_LANGUAGE.to_string()
-        } else {
-            self.accept_language.read().await.clone()
-        };
+        let primary_auto_lang = crate::pipeline::effective_accept_language(
+            current_url.as_str(),
+            via_proxy,
+            &self.lang_pinned,
+            &self.accept_language,
+        )
+        .await;
         let primary_is_auto = b_headers
             .get(diting_wire::header::ACCEPT_LANGUAGE)
             .and_then(|v| v.to_str().ok())
             .is_none_or(|v| v == primary_auto_lang);
-        let backup_lang = if wants_international_language(current_url.as_str(), !via_proxy)
-            && !self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            INTERNATIONAL_LANGUAGE.to_string()
-        } else {
-            self.accept_language.read().await.clone()
-        };
+        let backup_lang = crate::pipeline::effective_accept_language(
+            current_url.as_str(),
+            !via_proxy,
+            &self.lang_pinned,
+            &self.accept_language,
+        )
+        .await;
         if primary_is_auto {
             if let Ok(v) = HeaderValue::from_str(&backup_lang) {
                 b_headers.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
@@ -152,32 +146,13 @@ impl HttpClient {
                 .headers(b_headers)
                 .send()
         };
-        match crate::hedge::race_or_failover(
+        crate::pipeline::run_hedged_hop(
+            current_url,
+            hop_plan,
             via_proxy,
-            hedge_delay,
             req_builder.send(),
             make_backup,
-            crate::hedge::is_failover_worthy,
         )
         .await
-        {
-            Ok(outcome) => {
-                crate::hedge::record_hop_outcome(
-                    current_url.as_str(),
-                    hop_plan,
-                    outcome.via_proxy,
-                    outcome.ttfb_ms,
-                );
-                Ok(outcome.value)
-            }
-            Err(e) => {
-                if via_proxy && (e.is_proxy_connect() || e.is_connect()) {
-                    if let Some(h) = current_url.host_str() {
-                        diting_env::route_table::note_proxy_fail(h);
-                    }
-                }
-                Err(e)
-            }
-        }
     }
 }

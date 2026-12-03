@@ -7,6 +7,7 @@ pub mod failure;
 pub mod hedge;
 pub mod host_gate;
 pub mod neuter;
+pub(crate) mod pipeline;
 pub mod port;
 pub mod progress;
 pub mod site;
