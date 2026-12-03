@@ -71,16 +71,66 @@ globalThis.__diting_mqRecompute = function () {
   if (emu) for (const k in emu) t[k] = emu[k];
   globalThis.__diting_mq_overrides = t;
 };
+function _mqParsePx(value) {
+  if (value == null) return NaN;
+  const s = value.trim().toLowerCase();
+  const num = parseFloat(s);
+  if (!Number.isFinite(num)) return NaN;
+  if (s.endsWith('rem') || s.endsWith('em') || s.endsWith('pc')) return num * 16;
+  if (s.endsWith('pt')) return num * (96 / 72);
+  if (s.endsWith('in')) return num * 96;
+  if (s.endsWith('cm')) return num * (96 / 2.54);
+  if (s.endsWith('mm')) return num * (96 / 25.4);
+  return num;
+}
+function _mqCmp(a, op, b) {
+  if (op === '<') return a < b;
+  if (op === '<=') return a <= b;
+  if (op === '>') return a > b;
+  if (op === '>=') return a >= b;
+  return Math.abs(a - b) < 1e-6;
+}
+function _mqRange(expr, vw, vh) {
+  const m2 = expr.match(/^([^\s<>=]+)\s*(<=|<|>=|>)\s*(width|height)\s*(<=|<|>=|>)\s*([^\s<>=]+)$/i);
+  if (m2) {
+    const op1 = m2[2], op2 = m2[4];
+    const sameDir = ((op1[0] === '<') && (op2[0] === '<')) || ((op1[0] === '>') && (op2[0] === '>'));
+    if (!sameDir) return false;
+    const lhs = _mqParsePx(m2[1]), rhs = _mqParsePx(m2[5]);
+    const mid = m2[3].toLowerCase() === 'width' ? vw : vh;
+    return Number.isFinite(lhs) && Number.isFinite(rhs) && _mqCmp(lhs, op1, mid) && _mqCmp(mid, op2, rhs);
+  }
+  const m1 = expr.match(/^([^\s<>=]+)\s*(<=|>=|<|>|=)\s*([^\s<>=]+)$/);
+  if (!m1) return false;
+  const l = m1[1].toLowerCase(), op = m1[2], r = m1[3].toLowerCase();
+  if (l === 'width' || l === 'height') {
+    const rhs = _mqParsePx(r);
+    return Number.isFinite(rhs) && _mqCmp(l === 'width' ? vw : vh, op, rhs);
+  }
+  if (r === 'width' || r === 'height') {
+    const lhs = _mqParsePx(l);
+    return Number.isFinite(lhs) && _mqCmp(lhs, op, r === 'width' ? vw : vh);
+  }
+  return false;
+}
 function _mqExpr(inner) {
-  const colon = inner.indexOf(':');
-  const feature = (colon < 0 ? inner : inner.slice(0, colon)).trim().toLowerCase();
-  const value = colon < 0 ? null : inner.slice(colon + 1).trim().toLowerCase();
+  const trimmed = inner.trim();
+  if (/^not\s*\(/i.test(trimmed) && trimmed.endsWith(')')) {
+    return !_mqExpr(trimmed.replace(/^not\s*\(/i, '').slice(0, -1));
+  }
+  const colon = trimmed.indexOf(':');
+  const vw = globalThis.innerWidth || 0, vh = globalThis.innerHeight || 0;
+  if (colon < 0) {
+    if (/[<>=]/.test(trimmed)) return _mqRange(trimmed, vw, vh);
+    return false;
+  }
+  const feature = trimmed.slice(0, colon).trim().toLowerCase();
+  const value = trimmed.slice(colon + 1).trim().toLowerCase();
   const ov = globalThis.__diting_mq_overrides;
   if (ov && feature in ov) return value != null && ov[feature][value] === true;
   if (feature in _MQ_PERSONA_BOOL) return value != null && _MQ_PERSONA_BOOL[feature][value] === true;
   if (value == null) return false;
-  const num = parseFloat(value);
-  const vw = globalThis.innerWidth || 0, vh = globalThis.innerHeight || 0;
+  const num = _mqParsePx(value);
   switch (feature) {
     case 'min-width': return num <= vw;
     case 'max-width': return num >= vw;
@@ -100,10 +150,11 @@ function _mqExpr(inner) {
     case 'resolution': case 'min-resolution': case 'max-resolution': {
       // Normalize the value to device px per css px (dppx) and compare
       // against the persona's devicePixelRatio.
+      const rnum = parseFloat(value);
       let dppx;
-      if (/dppx|x$/.test(value)) dppx = num;
-      else if (/dpcm$/.test(value)) dppx = (num * 96) / 2.54;
-      else dppx = num / 96; // dpi; a unitless number is invalid CSS, dpi is the least-wrong read
+      if (/dppx|x$/.test(value)) dppx = rnum;
+      else if (/dpcm$/.test(value)) dppx = (rnum * 96) / 2.54;
+      else dppx = rnum / 96; // dpi; a unitless number is invalid CSS, dpi is the least-wrong read
       const dpr = globalThis.devicePixelRatio || 1;
       return feature === 'resolution' ? Math.abs(dppx - dpr) < 1e-6
         : feature === 'min-resolution' ? dppx <= dpr : dppx >= dpr;

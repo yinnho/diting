@@ -663,4 +663,43 @@ mod tests {
         assert!(md.contains("<sub>2</sub>"), "sub preserved: {md}");
         assert!(md.contains("<sup>2</sup>"), "sup preserved: {md}");
     }
+
+    #[test]
+    fn table_with_hidden_list_in_cell_renders_as_markdown_pipe_table() {
+        let html = r#"<!doctype html><html><body>
+            <table>
+                <thead><tr><th>Rank</th><th>Song</th><th>Artist</th></tr></thead>
+                <tbody>
+                    <tr>
+                        <td>1</td>
+                        <td>First Song</td>
+                        <td>
+                            <a href="https://example.com/a">Artist A</a>
+                            <div style="display:none;"><ul><li>Hidden Popup</li></ul></div>
+                            <template><ul><li>Template Popup</li></ul></template>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </body></html>"#;
+        let dom = parse_html(html);
+        let view = dom.read_view();
+        let doc = view.document();
+        let frame_map = HashMap::new();
+        let roots = vec![doc];
+        let live = LiveDom::new(&view, &frame_map, None, &roots);
+        let md = Converter::new(Options::default()).convert(&live, doc);
+        assert!(
+            !md.contains("<table>") && !md.contains("<td>"),
+            "hidden <ul> inside <td> must not force raw HTML table fallback: {md}"
+        );
+        assert!(
+            md.contains("| Rank | Song | Artist |"),
+            "expected GFM pipe table header: {md}"
+        );
+        assert!(
+            md.contains("| 1 | First Song | [Artist A](https://example.com/a) |"),
+            "expected GFM pipe table row: {md}"
+        );
+    }
 }

@@ -3,6 +3,17 @@ use std::fmt::Write as _;
 
 use crate::{Dom, NodeKind};
 
+/// True when a DOM node is non-rendered (hidden / comment / script / template)
+/// so table-inspection passes must not descend into its children.
+fn skip_subtree(kind: NodeKind<'_>) -> bool {
+    matches!(
+        kind,
+        NodeKind::Other
+            | NodeKind::Text(_)
+            | NodeKind::Element("head" | "script" | "style" | "noscript" | "template")
+    )
+}
+
 pub(crate) fn needed<D: Dom + ?Sized>(
     dom: &D,
     root: D::NodeId,
@@ -18,7 +29,11 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             continue;
         };
         stack.push((children, depth));
-        if let NodeKind::Element(tag) = dom.node_kind(node) {
+        let kind = dom.node_kind(node);
+        if skip_subtree(kind) {
+            continue;
+        }
+        if let NodeKind::Element(tag) = kind {
             if tag == "tr" && crate::table::is_empty_spacer_row(dom, node) {
                 continue;
             }
@@ -79,7 +94,11 @@ pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
             continue;
         };
         stack.push((children, depth));
-        if let NodeKind::Element(tag) = dom.node_kind(node) {
+        let kind = dom.node_kind(node);
+        if skip_subtree(kind) {
+            continue;
+        }
+        if let NodeKind::Element(tag) = kind {
             if tag == "table" {
                 continue;
             }
@@ -123,10 +142,14 @@ pub(crate) fn has_cells<D: Dom + ?Sized>(
         let Some(node) = children.next() else {
             continue;
         };
-        if matches!(dom.node_kind(node), NodeKind::Element("th" | "td")) {
+        stack.push((children, depth));
+        let kind = dom.node_kind(node);
+        if skip_subtree(kind) {
+            continue;
+        }
+        if matches!(kind, NodeKind::Element("th" | "td")) {
             return true;
         }
-        stack.push((children, depth));
         stack.push((dom.children(node), depth + 1));
     }
     false

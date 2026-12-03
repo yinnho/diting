@@ -8,6 +8,29 @@ use super::common::setup_runtime;
 /// cross-check the two). The evaluator now reads the live window
 /// viewport, so the two cannot drift.
 #[test]
+fn match_media_supports_level4_ranges_and_rem_em_units() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let checks = rt
+        .evaluate(
+            r#"
+            const vw = innerWidth;
+            return [
+                matchMedia("(width >= 48rem)").matches === (vw >= 768),
+                matchMedia("(width < 48rem)").matches === (vw < 768),
+                matchMedia("(48em <= width < 200em)").matches === (vw >= 768 && vw < 3200),
+                matchMedia("(min-width: 62.5em)").matches === (vw >= 1000),
+                matchMedia("(max-width: 10rem)").matches === (vw <= 160),
+                matchMedia("(not (width < 48rem))").matches === (vw >= 768),
+            ];
+            "#,
+        )
+        .unwrap();
+    for (idx, val) in checks.as_array().expect("array").iter().enumerate() {
+        assert_eq!(val, &serde_json::json!(true), "check {idx} failed");
+    }
+}
+
+#[test]
 fn match_media_agrees_with_published_viewport() {
     let mut rt = setup_runtime("<html><body></body></html>");
     let checks = rt

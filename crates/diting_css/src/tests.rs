@@ -1441,6 +1441,69 @@ fn media_list_is_or_and_function_commas_survive() {
     ));
 }
 
+#[test]
+fn media_level4_range_syntax_and_rem_em_units() {
+    // Tailwind v4 compiles `md:` / `lg:` to `@media (width >= 48rem)` (768px) / `64rem` (1024px).
+    assert!(media_query_applies(
+        "(width >= 48rem)",
+        (1280.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(!media_query_applies(
+        "(width >= 48rem)",
+        (767.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(media_query_applies(
+        "(width < 48rem)",
+        (767.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(!media_query_applies(
+        "(width < 48rem)",
+        (768.0, 720.0),
+        CssMediaType::Screen
+    ));
+    // Reversed & double-bounded ranges with em/rem/px.
+    assert!(media_query_applies(
+        "(48em <= width < 90em)",
+        (1280.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(!media_query_applies(
+        "(48em <= width < 64em)",
+        (1280.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(media_query_applies(
+        "(min-width: 62.5em)",
+        (1000.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(!media_query_applies(
+        "(min-width: 62.5em)",
+        (999.0, 720.0),
+        CssMediaType::Screen
+    ));
+    // Mismatched range directions must fail per CSS MQ4.
+    assert!(!media_query_applies(
+        "(48rem <= width >= 64rem)",
+        (1280.0, 720.0),
+        CssMediaType::Screen
+    ));
+    // Negated parenthesized range + desktop hover/pointer defaults.
+    assert!(media_query_applies(
+        "(not (width < 48rem)) and (hover: hover) and (pointer: fine)",
+        (1280.0, 720.0),
+        CssMediaType::Screen
+    ));
+    assert!(!media_query_applies(
+        "(pointer: coarse)",
+        (1280.0, 720.0),
+        CssMediaType::Screen
+    ));
+}
+
 /// `(orientation: …)` is the viewport's shape, and a square hangs
 /// portrait — the height is not below the width. Chrome 158 answers
 /// portrait at 100x100 and at 50x50; the cascade had no `orientation`

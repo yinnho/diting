@@ -34,6 +34,11 @@ fn media_pref_default(name: &str) -> Option<&'static str> {
         "prefers-color-scheme" => Some("light"),
         "prefers-reduced-motion" => Some("no-preference"),
         "prefers-reduced-transparency" => Some("no-preference"),
+        "color-gamut" => Some("srgb"),
+        "dynamic-range" => Some("standard"),
+        "display-mode" => Some("browser"),
+        "pointer" | "any-pointer" => Some("fine"),
+        "hover" | "any-hover" => Some("hover"),
         _ => None,
     }
 }
@@ -164,41 +169,152 @@ fn and_chain(compact: &str) -> Vec<String> {
 /// height not below the width — the same reading the script face
 /// (`matchMedia`) gives, so the two cannot disagree.
 fn media_feature_applies(feature: &str, viewport: (f32, f32), overrides: &MediaOverrides) -> bool {
-    let feature = feature
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim();
-    let Some((name, value)) = feature.split_once(':') else {
-        // Boolean feature without a value: unsupported → conservative false.
-        return false;
-    };
-    let name = name.trim();
-    let value = value.trim();
-    if let Some(answer) = media_pref_answer(name, value, overrides) {
-        return answer;
+    let feature = strip_outer_parens(feature.trim());
+    if let Some(negated) = feature.strip_prefix("not").filter(|r| r.starts_with('(')) {
+        return !media_feature_applies(negated, viewport, overrides);
     }
-    if name.eq_ignore_ascii_case("orientation") {
-        let hung = if viewport.1 >= viewport.0 {
-            "portrait"
-        } else {
-            "landscape"
+    if let Some((name, value)) = feature.split_once(':') {
+        let name = name.trim();
+        let value = value.trim();
+        if let Some(answer) = media_pref_answer(name, value, overrides) {
+            return answer;
+        }
+        if name.eq_ignore_ascii_case("orientation") {
+            let hung = if viewport.1 >= viewport.0 {
+                "portrait"
+            } else {
+                "landscape"
+            };
+            return value.eq_ignore_ascii_case(hung);
+        }
+        let Some(value_px) = parse_px(value) else {
+            return false;
         };
-        return value.eq_ignore_ascii_case(hung);
+        return match name {
+            "min-width" => viewport.0 >= value_px,
+            "max-width" => viewport.0 <= value_px,
+            "min-height" => viewport.1 >= value_px,
+            "max-height" => viewport.1 <= value_px,
+            "width" => (viewport.0 - value_px).abs() < f32::EPSILON,
+            "height" => (viewport.1 - value_px).abs() < f32::EPSILON,
+            _ => false,
+        };
     }
-    let value_px = parse_px(value);
-    let value_px = match value_px {
-        Some(v) => v,
-        None => return false,
+    eval_media_range(feature, viewport).unwrap_or(false)
+}
+
+/// Strip one balanced outer `(...)` pair if it wraps the entire slice.
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !(t.starts_with('(') && t.ends_with(')') && t.len() >= 2) {
+            return t;
+        }
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (i, c) in t.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < t.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = &t[1..t.len() - 1];
+        } else {
+            return t;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl RangeOp {
+    fn eval(self, a: f32, b: f32) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            Self::Eq => (a - b).abs() < f32::EPSILON,
+        }
+    }
+
+    fn is_less(self) -> bool {
+        matches!(self, Self::Lt | Self::Le)
+    }
+
+    fn is_greater(self) -> bool {
+        matches!(self, Self::Gt | Self::Ge)
+    }
+}
+
+/// Evaluate CSS Media Queries Level 4 range syntax against `viewport`:
+/// single comparisons (`width >= 48rem`, `48rem <= width`) and double-bounded
+/// ranges (`40rem <= width < 64rem`, `1024px >= height >= 600px`).
+fn eval_media_range(expr: &str, viewport: (f32, f32)) -> Option<bool> {
+    let bytes = expr.as_bytes();
+    let mut ops: Vec<(usize, usize, RangeOp)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = match bytes[i] {
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => Some((2, RangeOp::Le)),
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => Some((2, RangeOp::Ge)),
+            b'<' => Some((1, RangeOp::Lt)),
+            b'>' => Some((1, RangeOp::Gt)),
+            b'=' => Some((1, RangeOp::Eq)),
+            _ => None,
+        };
+        if let Some((len, op)) = matched {
+            ops.push((i, i + len, op));
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    let axis_val = |s: &str| match s.trim() {
+        "width" => Some(viewport.0),
+        "height" => Some(viewport.1),
+        _ => None,
     };
-    match name {
-        "min-width" => viewport.0 >= value_px,
-        "max-width" => viewport.0 <= value_px,
-        "min-height" => viewport.1 >= value_px,
-        "max-height" => viewport.1 <= value_px,
-        "width" => (viewport.0 - value_px).abs() < f32::EPSILON,
-        "height" => (viewport.1 - value_px).abs() < f32::EPSILON,
-        _ => false,
+    match ops.as_slice() {
+        [(s0, e0, op)] => {
+            let lhs = expr[..*s0].trim();
+            let rhs = expr[*e0..].trim();
+            if let Some(v) = axis_val(lhs) {
+                return Some(op.eval(v, parse_px(rhs)?));
+            }
+            if let Some(v) = axis_val(rhs) {
+                return Some(op.eval(parse_px(lhs)?, v));
+            }
+            None
+        }
+        [(s0, e0, op1), (s1, e1, op2)] => {
+            // CSS MQ4: chained range operators must point in the same direction.
+            let same_dir =
+                (op1.is_less() && op2.is_less()) || (op1.is_greater() && op2.is_greater());
+            if !same_dir {
+                return None;
+            }
+            let lhs = parse_px(expr[..*s0].trim())?;
+            let mid = axis_val(expr[*e0..*s1].trim())?;
+            let rhs = parse_px(expr[*e1..].trim())?;
+            Some(op1.eval(lhs, mid) && op2.eval(mid, rhs))
+        }
+        _ => None,
     }
 }
 
@@ -218,7 +334,35 @@ fn media_pref_answer(name: &str, value: &str, overrides: &MediaOverrides) -> Opt
     Some(truth.eq_ignore_ascii_case(value))
 }
 
+/// Parse a CSS length in a `@media` or `@container` feature into CSS pixels.
+/// Per CSS Media Queries §4, `em` and `rem` resolve against the initial font
+/// size (`16px`), never the author's root `font-size`.
 pub(crate) fn parse_px(value: &str) -> Option<f32> {
-    let v = value.trim().strip_suffix("px").unwrap_or(value.trim());
-    v.css_f32()
+    let v = value.trim();
+    let lower = v.to_ascii_lowercase();
+    if let Some(n) = lower.strip_suffix("px") {
+        return n.trim().css_f32();
+    }
+    if let Some(n) = lower.strip_suffix("rem") {
+        return n.trim().css_f32().map(|x| x * 16.0);
+    }
+    if let Some(n) = lower.strip_suffix("em") {
+        return n.trim().css_f32().map(|x| x * 16.0);
+    }
+    if let Some(n) = lower.strip_suffix("pt") {
+        return n.trim().css_f32().map(|x| x * (96.0 / 72.0));
+    }
+    if let Some(n) = lower.strip_suffix("pc") {
+        return n.trim().css_f32().map(|x| x * 16.0);
+    }
+    if let Some(n) = lower.strip_suffix("in") {
+        return n.trim().css_f32().map(|x| x * 96.0);
+    }
+    if let Some(n) = lower.strip_suffix("cm") {
+        return n.trim().css_f32().map(|x| x * (96.0 / 2.54));
+    }
+    if let Some(n) = lower.strip_suffix("mm") {
+        return n.trim().css_f32().map(|x| x * (96.0 / 25.4));
+    }
+    lower.css_f32()
 }
