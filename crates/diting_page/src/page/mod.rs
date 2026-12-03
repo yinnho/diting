@@ -4,7 +4,7 @@ use std::sync::Arc;
 use diting_dom::DomTree;
 use diting_js::runtime::JsRuntime;
 use diting_js::{Document, LayoutPolicy};
-use diting_net::{HttpClient, NetError, StealthHttpClient};
+use diting_net::{HttpClient, NetError};
 use url::Url;
 
 use crate::context::BrowserContext;
@@ -143,8 +143,7 @@ impl Drop for Page {
 /// puts back.
 #[derive(Clone)]
 struct IdentityDefaults {
-    /// The plain transport's UA and the stealth transport's.
-    user_agent: (String, Option<String>),
+    user_agent: String,
     /// The language, and whether it was pinned (`DITING_ACCEPT_LANGUAGE`).
     language: (String, bool),
 }
@@ -395,7 +394,6 @@ pub struct Page {
     /// during `navigate_single` (Chrome preload-scanner pattern), consumed by
     /// `execute_scripts` so CSS and JS never download serially.
     preloaded_scripts: std::collections::HashMap<String, load::PreloadedScript>,
-    pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
 
 impl Page {
@@ -407,40 +405,6 @@ impl Page {
         // Page.getFrameTree return a frame the client cannot match,
         // triggering a Target.closeTarget and "Frame has been detached".
         let frame_id = id.clone();
-        let stealth_client = if context.stealth {
-            let emulation = context
-                .tls_fingerprint
-                .as_deref()
-                .and_then(diting_net::parse_tls_fingerprint)
-                .unwrap_or_else(diting_env::chrome_target::target_tls_profile);
-            // Single source of truth for the page's identity: the context's
-            // resolved UA drives every surface. Left to itself the stealth
-            // client falls back to DITING_UA / a Linux default, which
-            // put a Linux User-Agent and a Linux TLS fingerprint on stealth
-            // document requests behind a macOS navigator/platform persona —
-            // a one-glance bot tell (obscura #481 class).
-            let os = diting_net::emulation_os_for_ua(&context.user_agent);
-            let client = StealthHttpClient::with_proxy_and_emulation(
-                context.cookie_jar.clone(),
-                context.proxy_url.as_deref(),
-                Some(os),
-                emulation,
-            );
-            // The context's private-network opt-in must reach the stealth
-            // transport too, or a context that allows RFC1918 targets opens
-            // its document requests on a client that rejects them (the
-            // half-threaded-flag shape of obscura#793).
-            client.allow_private_network.store(
-                context.allow_private_network,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            if let Ok(mut guard) = client.user_agent.try_write() {
-                *guard = context.user_agent.clone();
-            }
-            Some(Arc::new(client))
-        } else {
-            None
-        };
 
         Page {
             id,
@@ -499,7 +463,6 @@ impl Page {
             throttled_burst_mark: None,
             nav_progress: std::sync::Arc::new(NavProgress::default()),
             preloaded_scripts: std::collections::HashMap::new(),
-            stealth_client,
         }
     }
 
@@ -513,7 +476,6 @@ impl Page {
     fn subresource_transport(&self) -> load::SubresourceTransport {
         load::SubresourceTransport {
             client: self.http_client.clone(),
-            stealth: self.stealth_client.clone(),
             callbacks: self.callbacks.clone(),
         }
     }

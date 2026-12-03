@@ -11,25 +11,20 @@ use base64::Engine as _;
 use url::Url;
 
 use diting_dom::DomTree;
-use diting_net::{
-    CallbackRegistry, HttpClient, NetError, ResourceType, Response, StealthHttpClient,
-};
+use diting_net::{CallbackRegistry, HttpClient, NetError, ResourceType, Response};
 
 /// Single unified subresource transport for a `Page`.
 ///
 /// Every subresource fetch (stylesheets, classic scripts, ES modules, images,
-/// and the preload scanner) routes through this one door so stealth HTTP/2
-/// connection reuse, response caching, and observer callbacks stay consistent.
+/// and the preload scanner) routes through `HttpClient`, which transparently
+/// rides its shared stealth HTTP/2 transport when `rides_stealth` is enabled.
 #[derive(Clone)]
 pub(super) struct SubresourceTransport {
     pub(super) client: Arc<HttpClient>,
-    pub(super) stealth: Option<Arc<StealthHttpClient>>,
     pub(super) callbacks: Arc<CallbackRegistry>,
 }
 
 impl SubresourceTransport {
-    /// Fetch a subresource through the warm stealth HTTP/2 stack when available
-    /// (and no CDP Fetch interception is armed), falling back to `HttpClient`.
     pub(super) async fn fetch(
         &self,
         parsed: &Url,
@@ -37,38 +32,14 @@ impl SubresourceTransport {
         referrer: Option<&str>,
         fire_observers: bool,
     ) -> Result<Response, NetError> {
-        let use_stealth = self
-            .stealth
-            .as_ref()
-            .filter(|_| !fire_observers || self.callbacks.intercept_tx().is_none());
-        if let Some(s) = use_stealth {
-            if let Some(cached) = self.client.cache_get(parsed.as_str()) {
-                return Ok(cached);
-            }
-            let res = match resource_type {
-                ResourceType::Stylesheet => s.fetch_stylesheet(parsed, referrer).await,
-                ResourceType::Script | ResourceType::ModuleScript => {
-                    s.fetch_script(parsed, referrer).await
-                }
-                _ => s.fetch_subresource(parsed, referrer).await,
-            };
-            if let Ok(ref resp) = res {
-                self.client.cache_maybe_store(parsed.as_str(), resp);
-                if fire_observers {
-                    self.notify_observers(parsed, resource_type, resp).await;
-                }
-            }
-            res
-        } else {
-            self.client
-                .fetch_with_callbacks(
-                    parsed,
-                    fire_observers.then_some(self.callbacks.as_ref()),
-                    resource_type,
-                    referrer,
-                )
-                .await
-        }
+        self.client
+            .fetch_with_callbacks(
+                parsed,
+                fire_observers.then_some(self.callbacks.as_ref()),
+                resource_type,
+                referrer,
+            )
+            .await
     }
 
     pub(super) async fn notify_observers(
@@ -98,56 +69,21 @@ impl SubresourceTransport {
         parsed: &Url,
         referrer: Option<&str>,
     ) -> (Result<Response, NetError>, Option<String>) {
-        if let Some(stealth) = self.stealth.as_ref() {
-            let minted = self.callbacks.mint_intercept_row_id();
-            let pause = super::net::intercept_pause(
-                self.callbacks.as_ref(),
+        let minted = self
+            .callbacks
+            .intercept_tx()
+            .map(|_| self.callbacks.mint_intercept_row_id());
+        let fetched = self
+            .client
+            .fetch_with_callbacks_and_request_id(
                 parsed,
-                "GET",
-                "Script",
-                minted.clone(),
+                Some(self.callbacks.as_ref()),
+                ResourceType::Script,
+                referrer,
+                minted.as_deref(),
             )
             .await;
-            let fetched = match super::net::intercept_outcome(
-                pause,
-                parsed,
-                self.client.allow_private_network,
-            ) {
-                super::net::InterceptOutcome::Fulfilled(resp) => Ok(resp),
-                super::net::InterceptOutcome::Failed(err) => Err(err),
-                super::net::InterceptOutcome::Fetch(target) => {
-                    if self.callbacks.intercept_tx().is_none() {
-                        if let Some(cached) = self.client.cache_get(target.as_str()) {
-                            Ok(cached)
-                        } else {
-                            let r = stealth.fetch_script(&target, referrer).await;
-                            if let Ok(ref resp) = r {
-                                self.client.cache_maybe_store(target.as_str(), resp);
-                            }
-                            r
-                        }
-                    } else {
-                        stealth.fetch_script(&target, referrer).await
-                    }
-                }
-            };
-            if let Ok(ref resp) = fetched {
-                self.notify_observers(parsed, ResourceType::Script, resp)
-                    .await;
-            }
-            (fetched, Some(minted))
-        } else {
-            let fetched = self
-                .client
-                .fetch_with_callbacks(
-                    parsed,
-                    Some(self.callbacks.as_ref()),
-                    ResourceType::Script,
-                    referrer,
-                )
-                .await;
-            (fetched, None)
-        }
+        (fetched, minted)
     }
 }
 

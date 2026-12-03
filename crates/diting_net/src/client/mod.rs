@@ -456,10 +456,6 @@ impl HttpClient {
         self.http_cache.get(url)
     }
 
-    pub fn cache_maybe_store(&self, url: &str, response: &Response) {
-        self.http_cache.maybe_store(url, response);
-    }
-
     fn base_builder(&self) -> diting_wire::ClientBuilder {
         if self.emulate_chrome {
             crate::chrome_client_builder()
@@ -660,8 +656,16 @@ impl HttpClient {
         url: &Url,
         referrer: Option<&str>,
     ) -> Result<Response, NetError> {
-        self.fetch_with_method_traced(Method::GET, url, None, None, ResourceType::Image, referrer)
-            .await
+        self.fetch_with_method_traced(
+            Method::GET,
+            url,
+            None,
+            None,
+            ResourceType::Image,
+            referrer,
+            None,
+        )
+        .await
     }
 
     /// Passive-observer variants (upstream issue #408): fire the registry's
@@ -676,8 +680,39 @@ impl HttpClient {
         resource_type: ResourceType,
         referrer: Option<&str>,
     ) -> Result<Response, NetError> {
-        self.fetch_with_method_traced(Method::GET, url, None, callbacks, resource_type, referrer)
-            .await
+        self.fetch_with_method_traced(
+            Method::GET,
+            url,
+            None,
+            callbacks,
+            resource_type,
+            referrer,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`fetch_with_callbacks`], attaching a pre-minted `request_id` to
+    /// any CDP `Fetch.requestPaused` event so the caller can pair the pause
+    /// with its recorded network row.
+    pub async fn fetch_with_callbacks_and_request_id(
+        &self,
+        url: &Url,
+        callbacks: Option<&CallbackRegistry>,
+        resource_type: ResourceType,
+        referrer: Option<&str>,
+        intercept_request_id: Option<&str>,
+    ) -> Result<Response, NetError> {
+        self.fetch_with_method_traced(
+            Method::GET,
+            url,
+            None,
+            callbacks,
+            resource_type,
+            referrer,
+            intercept_request_id,
+        )
+        .await
     }
 
     /// See `fetch_with_callbacks`.
@@ -720,6 +755,7 @@ impl HttpClient {
                     callbacks,
                     resource_type,
                     referrer,
+                    None,
                 )
                 .await;
         }
@@ -731,6 +767,7 @@ impl HttpClient {
             callbacks,
             resource_type,
             referrer,
+            None,
         )
         .await
     }
@@ -748,10 +785,12 @@ impl HttpClient {
             None,
             ResourceType::Document,
             None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_with_method_traced(
         &self,
         initial_method: Method,
@@ -760,6 +799,7 @@ impl HttpClient {
         callbacks: Option<&CallbackRegistry>,
         resource_type: ResourceType,
         referrer: Option<&str>,
+        intercept_request_id: Option<&str>,
     ) -> Result<Response, NetError> {
         if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
             return Err(NetError::Transport {
@@ -777,6 +817,7 @@ impl HttpClient {
                     callbacks,
                     resource_type,
                     referrer,
+                    intercept_request_id,
                 )
                 .await;
         }
@@ -788,6 +829,7 @@ impl HttpClient {
             callbacks,
             resource_type,
             referrer,
+            intercept_request_id,
         )
         .await
     }
@@ -803,6 +845,7 @@ impl HttpClient {
         callbacks: Option<&CallbackRegistry>,
         resource_type: ResourceType,
         referrer: Option<&str>,
+        intercept_request_id: Option<&str>,
     ) -> Result<Response, NetError> {
         validate_url(url, self.allow_private_network)?;
 
@@ -1060,30 +1103,24 @@ impl HttpClient {
             // is not hooked: its transport builds headers internally, so a
             // pause there could not report the wire set honestly.
             if resource_type != ResourceType::Document {
-                if let Some(tx) = callbacks.and_then(|cbs| cbs.intercept_tx()) {
-                    let (resolver, rx) = tokio::sync::oneshot::channel();
-                    let request = InterceptedRequest {
-                        url: current_url.to_string(),
-                        method: method.as_str().to_string(),
-                        headers: wire_headers.clone(),
-                        post_data: body.map(|b| b.to_vec()),
-                        resource_type: resource_type.as_str().to_string(),
-                        // See the plain-arm hook above: no row id here.
-                        request_id: String::new(),
-                        response_status: None,
-                        response_headers: None,
-                        response_body: None,
-                        resolver,
-                    };
-                    if tx.send(request).is_ok() {
-                        let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                            Ok(Ok(InterceptResolution::Fulfill {
+                if let Some(cbs) = callbacks {
+                    if let Some(resolution) = cbs
+                        .pause_for_intercept(
+                            &current_url,
+                            method.as_str(),
+                            wire_headers.clone(),
+                            body.map(|b| b.to_vec()),
+                            resource_type,
+                            intercept_request_id.unwrap_or_default().to_string(),
+                        )
+                        .await
+                    {
+                        match resolution {
+                            InterceptResolution::Fulfill {
                                 status,
                                 headers: h,
                                 body: b,
-                            })) => {
+                            } => {
                                 return Ok(Response {
                                     url: current_url,
                                     status,
@@ -1095,17 +1132,17 @@ impl HttpClient {
                                     from_cache: false,
                                 });
                             }
-                            Ok(Ok(InterceptResolution::Fail { reason })) => {
+                            InterceptResolution::Fail { reason } => {
                                 return Err(NetError::Network(format!(
                                     "request blocked by client, reason: {reason}"
                                 )));
                             }
-                            Ok(Ok(InterceptResolution::Continue {
+                            InterceptResolution::Continue {
                                 url: new_url,
                                 method: new_method,
                                 headers: new_headers,
                                 body: new_body,
-                            })) => {
+                            } => {
                                 if let Some(h) = new_headers {
                                     headers = HeaderMap::new();
                                     for (k, v) in h {
@@ -1125,9 +1162,6 @@ impl HttpClient {
                                     body_override = Some(b);
                                 }
                                 if let Some(u) = new_url {
-                                    // A rewrite is a new request target:
-                                    // the SSRF gate applies to it exactly
-                                    // like the original URL did.
                                     let parsed = Url::parse(&u).map_err(|e| {
                                         NetError::Network(format!(
                                             "Intercept rewrite to unparseable URL: {e}"
@@ -1138,10 +1172,7 @@ impl HttpClient {
                                     continue;
                                 }
                             }
-                            // Client answered nothing in time (or dropped
-                            // the resolver): fall through to the real
-                            // request — Continue semantics.
-                            Ok(Ok(InterceptResolution::Auth { .. })) | Ok(Err(_)) | Err(_) => {}
+                            InterceptResolution::Auth { .. } => {}
                         }
                     }
                 }

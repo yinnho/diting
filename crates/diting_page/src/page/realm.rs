@@ -152,7 +152,7 @@ impl Page {
             ua.clone()
         } else {
             {
-                if self.stealth_client.is_some() {
+                if self.context.stealth {
                     diting_net::STEALTH_USER_AGENT.to_string()
                 } else {
                     String::new()

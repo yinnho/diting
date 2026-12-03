@@ -3,15 +3,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use diting_wire::Method;
 use url::Url;
 
 use super::{
-    validate_url, CallbackRegistry, HttpClient, InFlightDecrement, InterceptResolution,
-    InterceptedRequest, NetError, RequestInfo, ResourceType, Response,
-    INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    validate_url, CallbackRegistry, HttpClient, InFlightDecrement, InterceptResolution, NetError,
+    RequestInfo, ResourceType, Response,
 };
 
 impl HttpClient {
@@ -32,45 +30,31 @@ impl HttpClient {
         callbacks: Option<&CallbackRegistry>,
         resource_type: ResourceType,
         referrer: Option<&str>,
+        intercept_request_id: Option<&str>,
     ) -> Result<Response, NetError> {
         let mut method = method;
         let mut current_url = url.clone();
         let mut body_override: Option<Vec<u8>> = None;
         let mut header_override: Option<HashMap<String, String>> = None;
-        // Fetch-domain interception, stealth arm: same contract as the
-        // plain-path hook inside `fetch_with_method_traced_inner`, with
-        // two documented deviations — the pause is once per logical
-        // request (redirects walk inside the stealth transport, out of
-        // sight), and the paused header view is empty because the stealth
-        // stack builds its Chrome headers below this point. Fulfill/fail/
-        // rewrite decisions themselves apply fully.
         if resource_type != ResourceType::Document {
-            if let Some(tx) = callbacks.and_then(|cbs| cbs.intercept_tx()) {
-                let (resolver, rx) = tokio::sync::oneshot::channel();
-                let request = InterceptedRequest {
-                    url: current_url.to_string(),
-                    method: method.as_str().to_string(),
-                    headers: HashMap::new(),
-                    post_data: body.map(|b| b.to_vec()),
-                    resource_type: resource_type.as_str().to_string(),
-                    // Transport-level pauses sit below the row-recording
-                    // scope, so no row id can be pre-minted here: the pause
-                    // pairs with no network row and clients auto-continue it.
-                    request_id: String::new(),
-                    response_status: None,
-                    response_headers: None,
-                    response_body: None,
-                    resolver,
-                };
-                if tx.send(request).is_ok() {
-                    let timeout_ms =
-                        INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
-                    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                        Ok(Ok(InterceptResolution::Fulfill {
+            if let Some(cbs) = callbacks {
+                if let Some(resolution) = cbs
+                    .pause_for_intercept(
+                        &current_url,
+                        method.as_str(),
+                        HashMap::new(),
+                        body.map(|b| b.to_vec()),
+                        resource_type,
+                        intercept_request_id.unwrap_or_default().to_string(),
+                    )
+                    .await
+                {
+                    match resolution {
+                        InterceptResolution::Fulfill {
                             status,
                             headers: h,
                             body: b,
-                        })) => {
+                        } => {
                             return Ok(Response {
                                 url: current_url,
                                 status,
@@ -82,17 +66,17 @@ impl HttpClient {
                                 from_cache: false,
                             });
                         }
-                        Ok(Ok(InterceptResolution::Fail { reason })) => {
+                        InterceptResolution::Fail { reason } => {
                             return Err(NetError::Network(format!(
                                 "request blocked by client, reason: {reason}"
                             )));
                         }
-                        Ok(Ok(InterceptResolution::Continue {
+                        InterceptResolution::Continue {
                             url: new_url,
                             method: new_method,
                             headers: new_headers,
                             body: new_body,
-                        })) => {
+                        } => {
                             if let Some(m) = new_method {
                                 method = m.parse().unwrap_or(Method::GET);
                             }
@@ -103,9 +87,6 @@ impl HttpClient {
                                 body_override = Some(b);
                             }
                             if let Some(u) = new_url {
-                                // A rewrite is a new request target: the
-                                // SSRF gate applies to it exactly like the
-                                // original URL did.
                                 let parsed = Url::parse(&u).map_err(|e| {
                                     NetError::Network(format!(
                                         "Intercept rewrite to unparseable URL: {e}"
@@ -115,9 +96,7 @@ impl HttpClient {
                                 current_url = parsed;
                             }
                         }
-                        // Client answered nothing in time (or dropped the
-                        // resolver): fall through — Continue semantics.
-                        Ok(Ok(InterceptResolution::Auth { .. })) | Ok(Err(_)) | Err(_) => {}
+                        InterceptResolution::Auth { .. } => {}
                     }
                 }
             }
@@ -183,11 +162,14 @@ impl HttpClient {
             stealth.set_user_agent(&ua).await;
         }
         let lang = self.accept_language.read().await.clone();
-        if *stealth.accept_language.read().await != lang {
-            // Non-pinning copy: the source language itself may be unpinned
-            // (route-following), and pinning here would freeze the stealth
-            // transport's proxied legs back onto zh-CN.
-            stealth.sync_accept_language(&lang).await;
+        let pinned = self.lang_pinned.load(std::sync::atomic::Ordering::Relaxed);
+        if *stealth.accept_language.read().await != lang
+            || stealth
+                .lang_pinned
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != pinned
+        {
+            stealth.restore_accept_language(&lang, pinned).await;
         }
         let extra = self.extra_headers.read().await.clone();
         if *stealth.extra_headers.read().await != extra {

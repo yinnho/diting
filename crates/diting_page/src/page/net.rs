@@ -545,45 +545,16 @@ impl Page {
         self.callbacks.remove_request(id)
     }
 
-    /// Fan `Network.setExtraHTTPHeaders` out to every transport this page
-    /// can issue requests from. A stealth page fetches its main document
-    /// through the wreq stealth client (`fetch_document`) while JS
-    /// fetch()/XHR keep using the plain one — writing the extras to
-    /// the plain client alone silently drops them from document requests,
-    /// which is exactly the header a CDP client set them to control
-    /// (obscura #571).
+    /// Apply `Network.setExtraHTTPHeaders` on this page's `HttpClient` (which
+    /// automatically syncs them into its stealth transport when `rides_stealth`
+    /// is enabled).
     pub async fn set_extra_headers(&self, headers: std::collections::HashMap<String, String>) {
-        self.http_client.set_extra_headers(headers.clone()).await;
-        if let Some(ref stealth) = self.stealth_client {
-            stealth.set_extra_headers(headers).await;
-        }
+        self.http_client.set_extra_headers(headers).await;
     }
 
     /// Apply a CDP `setUserAgentOverride` (Network + Emulation domains) to
-    /// every surface that advertises an identity: both HTTP transports, and
-    /// the live JS persona so navigator.userAgent / platform / fonts follow
-    /// immediately instead of on the next navigation. One source of truth
-    /// for the whole identity (obscura #481 class). The TLS fingerprint's
-    /// OS is baked into the wreq client at construction and is deliberately
-    /// not rebuilt here — matching Chrome, where a UA override does not
-    /// re-handshake the TLS stack.
-    ///
-    /// `lang` carries the override's `acceptLanguage`, `platform` its
-    /// `platform` field (navigator.platform only — obscura #777 class).
-    /// Each sent field applies on its own — a locale-only call must not
-    /// touch the UA and vice versa (Chrome's only-sent-fields semantics) —
-    /// and one sent empty puts the page's own value back, as in Chrome: an
-    /// empty `ua` is the UA the transports and the page had before the
-    /// first override, a `lang` left out or empty the language they had,
-    /// its pin included. The language moves navigator.language immediately
-    /// and the transport headers, but never re-pins the ICU default
-    /// (process-global, sticky per-isolate — see [`diting_js::runtime`]).
-    /// A `setLocaleOverride` pin stands elsewhere (Intl's default locale),
-    /// so there is nothing to put back on top of it here.
-    ///
-    /// `platform` is the one field that replaces: left out or empty puts
-    /// navigator.platform back on what the UA says, as it does in Chrome.
-    /// The pin rides every realm rebuild after it.
+    /// the page's HTTP transport and live JS persona so navigator.userAgent /
+    /// platform / fonts follow immediately instead of on the next navigation.
     pub async fn set_user_agent_override(
         &mut self,
         ua: &str,
@@ -591,19 +562,14 @@ impl Page {
         platform: Option<&str>,
     ) {
         let defaults = self.identity_defaults().await;
-        // An empty UA is each transport's own again.
-        let own = ua.is_empty();
-        let plain = if own { &defaults.user_agent.0 } else { ua };
-        let stealth = match (own, defaults.user_agent.1.as_deref()) {
-            (true, Some(ua)) => ua,
-            _ => plain,
+        let effective_ua = if ua.is_empty() {
+            defaults.user_agent.as_str()
+        } else {
+            ua
         };
-        self.http_client.set_user_agent(plain).await;
-        if let Some(ref client) = self.stealth_client {
-            client.set_user_agent(stealth).await;
-        }
+        self.http_client.set_user_agent(effective_ua).await;
         if let Some(ref mut rt) = self.js {
-            rt.set_user_agent(plain);
+            rt.set_user_agent(effective_ua);
         }
         // set_user_agent republished the persona viewport; put the
         // override back on top of it.
@@ -620,11 +586,6 @@ impl Page {
         self.http_client
             .restore_accept_language(&language.0, language.1)
             .await;
-        if let Some(ref client) = self.stealth_client {
-            client
-                .restore_accept_language(&language.0, language.1)
-                .await;
-        }
         // Unpinned, the page speaks what its route calls for, as a new
         // realm does.
         let spoken = if language.1 {
@@ -651,107 +612,17 @@ impl Page {
         if let Some(defaults) = &self.identity_defaults {
             return defaults.clone();
         }
-        let plain = self.http_client.user_agent.read().await.clone();
-        let stealth = match &self.stealth_client {
-            Some(client) => Some(client.user_agent.read().await.clone()),
-            None => None,
-        };
+        let user_agent = self.http_client.user_agent.read().await.clone();
         let language = self.http_client.accept_language.read().await.clone();
         let pinned = self
             .http_client
             .lang_pinned
             .load(std::sync::atomic::Ordering::Relaxed);
         let defaults = IdentityDefaults {
-            user_agent: (plain, stealth),
+            user_agent,
             language: (language, pinned),
         };
         self.identity_defaults = Some(defaults.clone());
         defaults
-    }
-}
-
-/// Fetch-domain interception pause for a subresource the stealth client
-/// fetches directly (`stealth.fetch_script` and kin), which bypasses the
-/// `HttpClient` hooks. Returns the client's resolution when interception
-/// is armed and answered; `None` when unarmed or unanswered in time —
-/// callers treat `None` as an unmodified continue.
-pub(crate) async fn intercept_pause(
-    callbacks: &diting_net::CallbackRegistry,
-    url: &url::Url,
-    method: &str,
-    resource_type: &str,
-    request_id: String,
-) -> Option<diting_net::InterceptResolution> {
-    let tx = callbacks.intercept_tx()?;
-    let (resolver, rx) = tokio::sync::oneshot::channel();
-    let request = diting_net::InterceptedRequest {
-        url: url.to_string(),
-        method: method.to_string(),
-        // The stealth stack builds its Chrome headers inside the transport,
-        // below this point — the paused view is empty rather than a lie.
-        headers: std::collections::HashMap::new(),
-        post_data: None,
-        resource_type: resource_type.to_string(),
-        request_id,
-        response_status: None,
-        response_headers: None,
-        response_body: None,
-        resolver,
-    };
-    tx.send(request).ok()?;
-    let timeout_ms =
-        diting_net::INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
-    match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
-        Ok(Ok(resolution)) => Some(resolution),
-        Ok(Err(_)) | Err(_) => None,
-    }
-}
-
-/// What a subresource call site does with an interception resolution:
-/// either the short-circuit outcome (fulfilled response / failure) or the
-/// possibly-rewritten URL to actually fetch.
-pub(crate) enum InterceptOutcome {
-    Fetch(url::Url),
-    Fulfilled(diting_net::Response),
-    Failed(diting_net::NetError),
-}
-
-/// Apply the resolution of [`intercept_pause`] at a subresource call
-/// site: Fulfill becomes a synthetic response, Fail an error, a Continue
-/// url override is SSRF-revalidated and becomes the fetch target, and any
-/// other shape (bare continue, timeout) leaves the original URL.
-pub(crate) fn intercept_outcome(
-    resolution: Option<diting_net::InterceptResolution>,
-    url: &url::Url,
-    allow_private_network: bool,
-) -> InterceptOutcome {
-    use diting_net::InterceptResolution as R;
-    match resolution {
-        Some(R::Fulfill {
-            status,
-            headers,
-            body,
-        }) => InterceptOutcome::Fulfilled(diting_net::Response {
-            url: url.clone(),
-            status,
-            headers,
-            body,
-            redirected_from: Vec::new(),
-            redirect_hops: Vec::new(),
-            request_headers: std::collections::HashMap::new(),
-            from_cache: false,
-        }),
-        Some(R::Fail { reason }) => InterceptOutcome::Failed(diting_net::NetError::Network(
-            format!("request blocked by client, reason: {reason}"),
-        )),
-        Some(R::Continue {
-            url: Some(new_url), ..
-        }) => {
-            let parsed = url::Url::parse(&new_url)
-                .ok()
-                .filter(|p| diting_net::client::validate_url(p, allow_private_network).is_ok());
-            InterceptOutcome::Fetch(parsed.unwrap_or_else(|| url.clone()))
-        }
-        _ => InterceptOutcome::Fetch(url.clone()),
     }
 }

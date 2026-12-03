@@ -221,6 +221,41 @@ impl CallbackRegistry {
             cb(info, resp);
         }
     }
+
+    /// Pause a non-document request on the armed CDP Fetch interception
+    /// channel, waiting up to [`INTERCEPT_RESOLUTION_TIMEOUT_MS`] for a
+    /// client decision. Returns `None` when unarmed, send fails, or the
+    /// client does not answer in time (Continue semantics).
+    pub(super) async fn pause_for_intercept(
+        &self,
+        url: &Url,
+        method: &str,
+        headers: HashMap<String, String>,
+        post_data: Option<Vec<u8>>,
+        resource_type: ResourceType,
+        request_id: String,
+    ) -> Option<InterceptResolution> {
+        let tx = self.intercept_tx()?;
+        let (resolver, rx) = tokio::sync::oneshot::channel();
+        let request = InterceptedRequest {
+            url: url.to_string(),
+            method: method.to_string(),
+            headers,
+            post_data,
+            resource_type: resource_type.as_str().to_string(),
+            request_id,
+            response_status: None,
+            response_headers: None,
+            response_body: None,
+            resolver,
+        };
+        tx.send(request).ok()?;
+        let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(resolution)) => Some(resolution),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
 }
 
 impl Default for CallbackRegistry {

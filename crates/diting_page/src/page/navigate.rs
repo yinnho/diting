@@ -186,9 +186,6 @@ impl Page {
         } else {
             Some(staged_referrer.as_str())
         };
-        if let Some(ref stealth) = self.stealth_client {
-            return stealth.fetch_navigation(url, referrer).await;
-        }
         self.http_client
             .fetch_with_callbacks(
                 url,
