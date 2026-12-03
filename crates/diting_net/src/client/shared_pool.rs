@@ -49,16 +49,31 @@ pub(crate) fn enabled() -> bool {
 /// Lookup (or first-build) a shared wire client for this flavor. `None`
 /// when the knob is off — callers then build their private one as before.
 pub(crate) fn shared_client(flavor: Flavor, chrome: bool) -> Option<Arc<Client>> {
+    const MAX_POOLS: usize = 64;
     if !enabled() {
         return None;
     }
+    let key = (flavor.clone(), chrome);
+    {
+        let pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = pools.get(&key) {
+            return Some(existing.clone());
+        }
+    }
+    // Build outside the global mutex so TLS/connector construction never
+    // blocks concurrent lookups on other flavors.
+    let built = Arc::new(build(flavor, chrome));
     let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-    Some(
-        pools
-            .entry((flavor.clone(), chrome))
-            .or_insert_with(|| Arc::new(build(flavor, chrome)))
-            .clone(),
-    )
+    if let Some(existing) = pools.get(&key) {
+        return Some(existing.clone());
+    }
+    if pools.len() >= MAX_POOLS {
+        if let Some(evict) = pools.keys().next().cloned() {
+            pools.remove(&evict);
+        }
+    }
+    pools.insert(key, built.clone());
+    Some(built)
 }
 
 /// Same recipe as the private builders (`tuned_builder` is the single
@@ -75,7 +90,13 @@ fn build(flavor: Flavor, chrome: bool) -> Client {
             if let Ok(p) = diting_wire::Proxy::all(proxy.as_str()) {
                 builder.proxy(p)
             } else {
-                builder
+                tracing::warn!(
+                    "shared_pool: invalid proxy '{}' — falling back to SSRF-guarded direct client",
+                    proxy
+                );
+                builder.dns_resolver(Arc::new(crate::client::ssrf::SsrfGuardResolver::new(
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )))
             }
         }
         Flavor::Direct { ssrf_private } => {

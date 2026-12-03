@@ -19,10 +19,11 @@ impl HttpClient {
                 ) {
                     return Some(shared);
                 }
-                let mut builder = tuned_builder(self.base_builder());
-                if let Ok(p) = diting_wire::Proxy::all(&proxy) {
-                    builder = builder.proxy(p);
-                }
+                let Ok(p) = diting_wire::Proxy::all(&proxy) else {
+                    tracing::warn!("auto-proxy URL '{}' is invalid; ignoring", proxy);
+                    return None;
+                };
+                let builder = tuned_builder(self.base_builder()).proxy(p);
                 Some(std::sync::Arc::new(
                     builder
                         .build()
@@ -104,6 +105,11 @@ impl HttpClient {
         method: &Method,
         current_url: &Url,
     ) -> Result<diting_wire::Response, diting_wire::Error> {
+        // Never hedge or fail over non-idempotent methods (e.g. if CDP
+        // Fetch.continueRequest rewrote a GET to a POST with a body).
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return req_builder.send().await;
+        }
         let (Some(backup_client), Some(mut b_headers)) = (backup_client, backup_headers) else {
             return req_builder.send().await;
         };

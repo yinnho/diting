@@ -22,12 +22,25 @@ pub(super) fn op_blob_register(
     #[buffer] bytes: &[u8],
     #[string] mime: String,
 ) {
+    const MAX_BLOBS: usize = 512;
+    const MAX_BLOB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.len() > MAX_BLOB_TOTAL_BYTES {
+        return;
+    }
     let shared = state.borrow::<SharedState>().clone();
-    shared
-        .borrow()
-        .blob_store
-        .borrow_mut()
-        .insert(id, (bytes.to_vec(), mime));
+    let gs = shared.borrow();
+    let mut store = gs.blob_store.borrow_mut();
+    let mut total_bytes: usize = store.values().map(|(b, _)| b.len()).sum();
+    while store.len() >= MAX_BLOBS || total_bytes.saturating_add(bytes.len()) > MAX_BLOB_TOTAL_BYTES
+    {
+        let Some(evict) = store.keys().next().cloned() else {
+            break;
+        };
+        if let Some((old, _)) = store.remove(&evict) {
+            total_bytes = total_bytes.saturating_sub(old.len());
+        }
+    }
+    store.insert(id, (bytes.to_vec(), mime));
 }
 
 /// Drop a mirrored blob registration (`URL.revokeObjectURL`).

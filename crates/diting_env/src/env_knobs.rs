@@ -161,7 +161,11 @@ fn is_known_proxy_host(host: &str) -> bool {
     ];
 
     for domain in BLOCKED_DOMAINS {
-        if host == *domain || host.ends_with(&format!(".{}", domain)) {
+        if host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        {
             return true;
         }
     }

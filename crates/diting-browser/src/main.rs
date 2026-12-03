@@ -562,14 +562,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Periodically persist the process-global shared cookie jar (stateless
-    // handlers mutate it in place; a crash shouldn't cost returning-client
-    // cookies that keep anti-bot CAPTCHA rates down).
+    // Periodically persist the process-global shared cookie jar and reap
+    // expired/dead sessions so idle 32 MB-stack V8 threads cannot accumulate.
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            server::persist_shared_cookies();
+            let _ = tokio::task::spawn_blocking(server::persist_shared_cookies).await;
+            session::SESSIONS.lock().await.evict_expired();
         }
     });
 

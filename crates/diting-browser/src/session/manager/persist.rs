@@ -538,6 +538,7 @@ impl SessionManager {
     /// post-success tail of [`Self::dispatch`] — an account session's login
     /// state writes back to the account store, a persistent anonymous one
     /// snapshots to its session-id slot.
+    #[allow(dead_code)]
     pub(super) async fn persist_after_success(&mut self, session_id: &str) {
         match self
             .sessions
@@ -552,6 +553,130 @@ impl SessionManager {
             }
             _ => {}
         }
+    }
+}
+
+async fn raw_send_detached<T>(
+    session_id: &str,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+    thread: std::thread::ThreadId,
+    make_cmd: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
+) -> Option<T> {
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    cmd_tx.send(make_cmd(reply_tx)).ok()?;
+    super::await_reply(session_id, thread, &mut reply_rx)
+        .await
+        .ok()
+}
+
+/// Lock-free variant of [`SessionManager::persist_after_success`]: reads
+/// cookies/storage/dialog/viewport from the session actor *without* holding
+/// the global `SESSIONS` mutex across the 4 RPC round-trips, so a slow or
+/// stalled session never blocks unrelated sessions.
+pub(super) async fn persist_after_success_unlocked(session_id: &str) {
+    let meta = {
+        let mgr = super::SESSIONS.lock().await;
+        mgr.sessions.get(session_id).and_then(|s| {
+            if s.account.is_none() && !s.persistent {
+                return None;
+            }
+            Some((
+                s.account.clone(),
+                s.persistent,
+                s.cmd_tx.clone(),
+                s.thread,
+                s.use_proxy,
+                s.keepalive,
+                s.timeout.as_secs(),
+            ))
+        })
+    };
+    let Some((account, persistent, cmd_tx, thread, use_proxy, keepalive, ttl)) = meta else {
+        return;
+    };
+
+    let cookies = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
+        SessionCommand::Cookies { reply }
+    })
+    .await
+    .and_then(Result::ok);
+    let storage = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
+        SessionCommand::Storage { reply }
+    })
+    .await
+    .and_then(Result::ok);
+    let dialog = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
+        SessionCommand::Dialog {
+            action: "list".to_string(),
+            prompt_text: None,
+            reply,
+        }
+    })
+    .await
+    .and_then(Result::ok);
+    let viewport: Option<Option<(f32, f32, bool)>> =
+        raw_send_detached(session_id, &cmd_tx, thread, |reply| {
+            SessionCommand::GetViewport { reply }
+        })
+        .await
+        .and_then(Result::ok);
+
+    let (Some(cookies), Some(storage), Some(dialog)) = (cookies, storage, dialog) else {
+        return;
+    };
+    let parse = |text: String| serde_json::from_str::<Value>(&text).ok();
+    let (Some(cookies), Some(storage), Some(dialog)) =
+        (parse(cookies), parse(storage), parse(dialog))
+    else {
+        return;
+    };
+    let cookie_list: Vec<String> = cookies["cookies"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut state = serde_json::json!({
+        "version": 1,
+        "url": cookies["url"].as_str().unwrap_or("about:blank"),
+        "cookies": cookie_list,
+        "local_storage": storage["local_storage"],
+        "session_storage": storage["session_storage"],
+        "viewport": viewport.flatten().map(|(w, h, mobile)| serde_json::json!(
+            {"width": w as u32, "height": h as u32, "mobile": mobile}
+        )).unwrap_or(Value::Null),
+        "dialog": {
+            "policy": dialog["policy"].as_str().unwrap_or("dismiss"),
+            "prompt_text": dialog["prompt_text"],
+        },
+        "use_proxy": use_proxy,
+        "keepalive": keepalive,
+        "ttl_secs": ttl,
+    });
+
+    match account {
+        Some((owner, name)) => {
+            if let Err(e) = crate::store::mutate_account(&owner, &name, |rec| {
+                if rec.get("verify").is_some_and(|v| v.is_object()) {
+                    state["verify"] = rec["verify"].clone();
+                }
+                if rec.get("persona").is_some_and(|v| v.is_object()) {
+                    state["persona"] = rec["persona"].clone();
+                }
+                *rec = state;
+            }) {
+                tracing::debug!("account save failed for {name}: {e}");
+            }
+        }
+        None if persistent => {
+            state["persistent"] = serde_json::json!(true);
+            let serialized = state.to_string();
+            let mgr = super::SESSIONS.lock().await;
+            mgr.snapshots.save(session_id, &serialized);
+        }
+        None => {}
     }
 }
 

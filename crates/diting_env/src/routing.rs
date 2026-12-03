@@ -159,7 +159,11 @@ pub fn matches_no_proxy_list(host_lower: &str, list: &str) -> bool {
         if clean.is_empty() {
             continue;
         }
-        if host_lower == clean || host_lower.ends_with(&format!(".{clean}")) {
+        if host_lower == clean
+            || host_lower
+                .strip_suffix(clean)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        {
             return true;
         }
     }
@@ -245,9 +249,11 @@ pub fn is_cn_direct_host(host: &str) -> bool {
         "tbcdn.cn",
         "mmcdn.cn",
     ];
-    CN_APEX_DOMAINS
-        .iter()
-        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+    CN_APEX_DOMAINS.iter().any(|d| {
+        h == *d
+            || h.strip_suffix(d)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 /// Detect CN-IP geo-redirect on a direct leg: the caller requested a non-`.cn`

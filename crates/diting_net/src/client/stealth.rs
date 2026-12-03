@@ -176,18 +176,23 @@ impl HttpClient {
     /// the transport was built.
     async fn synced_stealth_transport(&self) -> &Arc<crate::StealthHttpClient> {
         let stealth = self.stealth_transport().await;
-        stealth
-            .set_user_agent(&self.user_agent.read().await.clone())
-            .await;
-        // Non-pinning copy: the source language itself may be unpinned
-        // (route-following), and pinning here would freeze the stealth
-        // transport's proxied legs back onto zh-CN.
-        stealth
-            .sync_accept_language(&self.accept_language.read().await.clone())
-            .await;
-        stealth
-            .set_extra_headers(self.extra_headers.read().await.clone())
-            .await;
+        // Fast read-only checks avoid taking 3 exclusive write locks on every
+        // concurrent stealth request when identity/headers are unchanged.
+        let ua = self.user_agent.read().await.clone();
+        if *stealth.user_agent.read().await != ua {
+            stealth.set_user_agent(&ua).await;
+        }
+        let lang = self.accept_language.read().await.clone();
+        if *stealth.accept_language.read().await != lang {
+            // Non-pinning copy: the source language itself may be unpinned
+            // (route-following), and pinning here would freeze the stealth
+            // transport's proxied legs back onto zh-CN.
+            stealth.sync_accept_language(&lang).await;
+        }
+        let extra = self.extra_headers.read().await.clone();
+        if *stealth.extra_headers.read().await != extra {
+            stealth.set_extra_headers(extra).await;
+        }
         stealth
     }
 

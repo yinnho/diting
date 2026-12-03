@@ -4,6 +4,8 @@ use diting_runtime::state::OpState;
 
 use super::SharedState;
 
+const MAX_PENDING_CONSOLE_CALLS: usize = 2048;
+
 #[diting_op]
 pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] msg: &str) {
     match level {
@@ -17,6 +19,10 @@ pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] m
     // the page elsewhere, and per-entry URLs make session_console's
     // url_contains filter truthful.
     let log_url = gs.document.url();
+    if gs.pending_console_calls.len() >= MAX_PENDING_CONSOLE_CALLS {
+        let drop_n = gs.pending_console_calls.len() - MAX_PENDING_CONSOLE_CALLS + 1;
+        gs.pending_console_calls.drain(..drop_n);
+    }
     gs.pending_console_calls
         .push((level.to_string(), msg.to_string(), log_url));
 }

@@ -325,6 +325,10 @@ pub(super) fn session_thread(
                         );
                         break;
                     }
+                    if actor.recorder.len() > 2000 {
+                        let drop_n = actor.recorder.len() - 2000;
+                        actor.recorder.drain(..drop_n);
+                    }
                     let cmd = if let Some(replay) = actor.pending_replay.pop_front() {
                         replay
                     } else {
@@ -645,10 +649,11 @@ impl SessionActor {
                             r = &mut goto => break r,
                             incoming = cmd_rx.recv() => {
                                 match incoming {
-                                    // Channel closed: the session is dropping.
-                                    // Finish the load so the page state is
-                                    // consistent; the replies go nowhere.
-                                    None => break goto.as_mut().await,
+                                    None => break Err(crate::error::Error::Navigation("session closed".into())),
+                                    Some(SessionCommand::Close { reply }) => {
+                                        nav_deferred.push(SessionCommand::Close { reply });
+                                        break Err(crate::error::Error::Navigation("session closed".into()));
+                                    }
                                     #[cfg(feature = "screenshot")]
                                     Some(SessionCommand::Screenshot { width: None, height: None, full_page: false, selector: None, selector_all: false, dpr, reply }) => {
                                         // Same shape and dpr as the cached frame:

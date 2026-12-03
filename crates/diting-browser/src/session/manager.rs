@@ -154,8 +154,7 @@ where
     };
     let result: Result<T, SessionError> = reply.map_err(Into::into);
     if result.is_ok() {
-        let mut mgr = SESSIONS.lock().await;
-        mgr.persist_after_success(session_id).await;
+        persist::persist_after_success_unlocked(session_id).await;
     }
     result
 }
@@ -692,7 +691,7 @@ impl SessionManager {
         let expired: Vec<(String, bool)> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.is_expired())
+            .filter(|(_, s)| s.is_expired() || s.cmd_tx.is_closed())
             .map(|(id, s)| (id.clone(), s.persistent))
             .collect();
         for (id, persistent) in expired {
