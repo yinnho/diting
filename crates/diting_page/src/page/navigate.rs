@@ -582,6 +582,11 @@ impl Page {
     pub async fn settle_content_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
         const TAIL_MS: u64 = 9_000;
         const WINDOW_MS: u64 = 600;
+        const DEEP_MACROTASK_BACKLOG: u64 = 20;
+        // Same young-fetch heuristic as `wait_dom_stable`: active API/data
+        // fetches (< 4s old) hold the settle loop until they land, while hung
+        // long-polls/SSE/analytics beacons age out cleanly and never stall.
+        const ACTIVE_FETCH_MAX_AGE_MS: u64 = 4_000;
         self.settle(min_ms).await;
         let tail = TAIL_MS.min(tail_budget_ms);
         let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
@@ -611,14 +616,21 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            // Script graph pending = content is on its way (webpack chunk
-            // fetches). Arbitrary network activity is NOT a hold signal —
-            // analytics beacons keep python.org's request count above zero
-            // for the whole tail while its text stopped changing at 1s.
-            let busy = self
-                .js
-                .as_ref()
-                .is_some_and(|js| js.has_pending_module_load());
+            // Hold while script graphs, young API/data fetches, or deep
+            // hydration macrotask backlogs are actively in flight. Hung
+            // beacons/long-polls (> ACTIVE_FETCH_MAX_AGE_MS) age out so
+            // static pages with background pings still exit promptly.
+            let now_ms = diting_net::client::epoch_ms();
+            let has_active_fetch = self
+                .scripted_in_flight()
+                .iter()
+                .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < ACTIVE_FETCH_MAX_AGE_MS);
+            let busy = has_active_fetch
+                || self.js.as_mut().is_some_and(|js| {
+                    js.has_pending_module_load()
+                        || js.has_pending_dynamic_scripts()
+                        || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
+                });
             let len = self.body_text_len().await;
             let now = tokio::time::Instant::now();
             if len != last || busy {
