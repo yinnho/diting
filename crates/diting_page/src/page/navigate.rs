@@ -586,6 +586,18 @@ impl Page {
         true
     }
 
+    fn is_settle_busy(&mut self, active_fetch_max_age_ms: u64, deep_backlog: u64) -> bool {
+        let now_ms = diting_net::client::epoch_ms();
+        self.scripted_in_flight()
+            .iter()
+            .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < active_fetch_max_age_ms)
+            || self.js.as_mut().is_some_and(|js| {
+                js.has_pending_module_load()
+                    || js.has_pending_dynamic_scripts()
+                    || js.realm_macrotask_backlog() > deep_backlog
+            })
+    }
+
     /// Wait until the page stops producing content. `settle(max_ms)` pumps
     /// by duration, and on a slow tunnel the event loop goes idle between
     /// chunk fetches (each 3-8s in flight with nothing to run), so a
@@ -616,40 +628,23 @@ impl Page {
             if tokio::time::Instant::now() >= cap {
                 return;
             }
-            self.settle(WINDOW_MS).await;
-            // A JS navigation queued during the settle (delayed redirect,
-            // challenge pass-through) must not rot in the queue: nothing
-            // downstream of this loop drains it in the stateless fetch
-            // path. Running it here lets the landing document join the
-            // same stability measurement; its own text length resets the
-            // quiet window. The navigation carries the page-scoped nav
-            // timeout for hang protection, like the byte-WAF drain.
+            if !self.has_pending_navigation()
+                && !self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG)
+                && self.js.as_mut().is_none_or(|js| js.settle_quiet(WINDOW_MS))
+            {
+                return;
+            }
+            let iter_start = tokio::time::Instant::now();
+            let idle = self.settle_until_idle(WINDOW_MS).await;
             if self.has_pending_navigation() {
-                match self.process_pending_navigation().await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("settle tail: JS navigation failed: {}", e);
-                    }
+                if let Err(e) = self.process_pending_navigation().await {
+                    tracing::warn!("settle tail: JS navigation failed: {}", e);
                 }
                 last = self.body_text_len().await;
                 quiet_since = None;
                 continue;
             }
-            // Hold while script graphs, young API/data fetches, or deep
-            // hydration macrotask backlogs are actively in flight. Hung
-            // beacons/long-polls (> ACTIVE_FETCH_MAX_AGE_MS) age out so
-            // static pages with background pings still exit promptly.
-            let now_ms = diting_net::client::epoch_ms();
-            let has_active_fetch = self
-                .scripted_in_flight()
-                .iter()
-                .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < ACTIVE_FETCH_MAX_AGE_MS);
-            let busy = has_active_fetch
-                || self.js.as_mut().is_some_and(|js| {
-                    js.has_pending_module_load()
-                        || js.has_pending_dynamic_scripts()
-                        || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
-                });
+            let busy = self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG);
             let len = self.body_text_len().await;
             let now = tokio::time::Instant::now();
             if len != last || busy {
@@ -657,10 +652,8 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            match quiet_since {
-                None => quiet_since = Some(now),
-                Some(t) if now.duration_since(t) >= window => return,
-                Some(_) => {}
+            if idle || now.duration_since(*quiet_since.get_or_insert(iter_start)) >= window {
+                return;
             }
         }
     }
@@ -699,7 +692,14 @@ impl Page {
             if tokio::time::Instant::now() >= cap {
                 return;
             }
-            self.settle(WINDOW_MS).await;
+            if !self.has_pending_navigation()
+                && !self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG)
+                && self.js.as_mut().is_none_or(|js| js.settle_quiet(WINDOW_MS))
+            {
+                return;
+            }
+            let iter_start = tokio::time::Instant::now();
+            let idle = self.settle_until_idle(WINDOW_MS).await;
             if self.has_pending_navigation() {
                 if let Err(e) = self.process_pending_navigation().await {
                     tracing::warn!("wait_dom_stable: JS navigation failed: {}", e);
@@ -708,17 +708,7 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            let now_ms = diting_net::client::epoch_ms();
-            let has_active_fetch = self
-                .scripted_in_flight()
-                .iter()
-                .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < ACTIVE_FETCH_MAX_AGE_MS);
-            let busy = has_active_fetch
-                || self.js.as_mut().is_some_and(|js| {
-                    js.has_pending_module_load()
-                        || js.has_pending_dynamic_scripts()
-                        || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
-                });
+            let busy = self.is_settle_busy(ACTIVE_FETCH_MAX_AGE_MS, DEEP_MACROTASK_BACKLOG);
             let epoch = self.dom_epoch();
             let now = tokio::time::Instant::now();
             if epoch != last_epoch || busy {
@@ -726,10 +716,8 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            match quiet_since {
-                None => quiet_since = Some(now),
-                Some(t) if now.duration_since(t) >= window => return,
-                Some(_) => {}
+            if idle || now.duration_since(*quiet_since.get_or_insert(iter_start)) >= window {
+                return;
             }
         }
     }
@@ -1179,6 +1167,7 @@ impl Page {
         }
 
         let client = self.http_client.clone();
+        let css_stealth = self.stealth_client.clone();
         let css_callbacks = self.callbacks.clone();
         let doc_referrer = self.url.as_ref().map(|u| u.to_string());
         // A stylesheet whose connection silently dies must not hold the
@@ -1196,6 +1185,7 @@ impl Page {
             .iter()
             .map(|full_url| {
                 let client = client.clone();
+                let css_stealth = css_stealth.clone();
                 let css_callbacks = css_callbacks.clone();
                 let url_str = full_url.clone();
                 let doc_referrer = doc_referrer.clone();
@@ -1212,10 +1202,11 @@ impl Page {
                     let rt_t0 = std::time::Instant::now();
                     let fetched = tokio::time::timeout(
                         tokio::time::Duration::from_millis(sheet_budget_ms),
-                        client.fetch_with_callbacks(
+                        super::load::fetch_stylesheet_body(
                             &parsed,
-                            Some(css_callbacks.as_ref()),
-                            diting_net::ResourceType::Stylesheet,
+                            &client,
+                            css_stealth.as_ref(),
+                            css_callbacks.as_ref(),
                             doc_referrer.as_deref(),
                         ),
                     )
@@ -1242,7 +1233,23 @@ impl Page {
             })
             .collect();
 
-        // Same concurrency cap as script fetches.
+        // Preload external `<script src>` in the background while stylesheets
+        // download (Chrome HTML preload scanner), without blocking document
+        // commit if a script is slow.
+        let preload_script_urls = super::load::collect_preload_script_urls(
+            &dom,
+            self.url.as_ref(),
+            sheet_base.as_ref(),
+            |u| self.url_blocked(u),
+        );
+        self.preloaded_scripts = super::load::spawn_script_prefetches(
+            preload_script_urls,
+            self.http_client.clone(),
+            self.stealth_client.clone(),
+            self.callbacks.clone(),
+            doc_referrer.clone(),
+            30_000,
+        );
         use futures::StreamExt as _;
         let css_results: Vec<_> = futures::stream::iter(css_futures)
             .buffer_unordered(16)

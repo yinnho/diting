@@ -509,6 +509,27 @@ impl StealthHttpClient {
         .await
     }
 
+    /// `<link rel=stylesheet>` on a stealth page. Uses the same `diting_wire::Client`
+    /// as [`fetch_navigation`] and [`fetch_script`], so stylesheets reuse the
+    /// document/CDN HTTP/2 connection instead of opening a second cold TLS stack.
+    pub async fn fetch_stylesheet(
+        &self,
+        url: &Url,
+        referrer: Option<&str>,
+    ) -> Result<Response, NetError> {
+        self.fetch_inner(
+            url,
+            referrer,
+            diting_wire::Method::GET,
+            None,
+            None,
+            None,
+            true,
+            ResourceType::Stylesheet,
+        )
+        .await
+    }
+
     /// Any-method transport for the scripted stealth hop
     /// (`HttpClient::scripted_stealth_hop`): body and Content-Type ride
     /// along. `request_headers` is the hop's scripted header set (Origin,

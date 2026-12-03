@@ -24,7 +24,7 @@ pub enum RouteDecision {
 }
 
 /// Default delay (ms) before launching the backup leg in a hedged race.
-pub const DEFAULT_ROUTE_HEDGE_MS: u64 = 1_200;
+pub const DEFAULT_ROUTE_HEDGE_MS: u64 = 600;
 
 /// Configured hedged-race delay in milliseconds (`DITING_ROUTE_HEDGE_MS`).
 /// `0` disables concurrent hedging (falls back to pure single-leg + failover).

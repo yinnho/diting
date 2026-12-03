@@ -390,6 +390,10 @@ pub struct Page {
     /// by the `/fetch` starvation checkpoint while `goto` still runs. See
     /// [`NavProgress`].
     nav_progress: std::sync::Arc<NavProgress>,
+    /// External `<script src>` bodies prefetched concurrently with stylesheets
+    /// during `navigate_single` (Chrome preload-scanner pattern), consumed by
+    /// `execute_scripts` so CSS and JS never download serially.
+    preloaded_scripts: std::collections::HashMap<String, load::PreloadedScript>,
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
 
@@ -493,6 +497,7 @@ impl Page {
             probe_tick: None,
             throttled_burst_mark: None,
             nav_progress: std::sync::Arc::new(NavProgress::default()),
+            preloaded_scripts: std::collections::HashMap::new(),
             stealth_client,
         }
     }

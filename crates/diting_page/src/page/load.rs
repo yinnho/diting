@@ -3,9 +3,15 @@
 //! Navigation and script loading both use this. `http`/`https`/`data` are
 //! allowed; `file` only when the page itself came from `file:`.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use url::Url;
+
+use diting_dom::DomTree;
+use diting_net::{CallbackRegistry, HttpClient, Response, StealthHttpClient};
 
 /// Sub-resource fetch policy. http(s) is always fine; data: is allowed
 /// because the bytes are inline in the URI (no network fetch, no SSRF);
@@ -66,5 +72,197 @@ pub(super) fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Chrome-style HTML preload scanner: collect deduplicated external `<script src>`
+/// URLs from the parsed DOM so they can be downloaded concurrently with
+/// `<link rel=stylesheet>` instead of waiting for every stylesheet to finish.
+pub(super) fn collect_preload_script_urls(
+    dom: &DomTree,
+    page_url: Option<&Url>,
+    sheet_base: Option<&Url>,
+    blocked: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for nid in dom.query_selector_all("script[src]").unwrap_or_default() {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        // Skip non-JS data blocks (`application/ld+json`, `importmap`, etc.).
+        if let Some(ty) = node.get_attribute("type") {
+            let t = ty.split(';').next().unwrap_or("").trim();
+            if !t.is_empty()
+                && !t.eq_ignore_ascii_case("text/javascript")
+                && !t.eq_ignore_ascii_case("application/javascript")
+                && !t.eq_ignore_ascii_case("application/x-javascript")
+                && !t.eq_ignore_ascii_case("text/ecmascript")
+                && !t.eq_ignore_ascii_case("application/ecmascript")
+                && !t.eq_ignore_ascii_case("module")
+            {
+                continue;
+            }
+        }
+        let Some(src) = node.get_attribute("src").map(str::trim) else {
+            continue;
+        };
+        if src.is_empty() || src.starts_with("data:") {
+            continue;
+        }
+        let full_url = if src.starts_with("http://") || src.starts_with("https://") {
+            src.to_string()
+        } else if let Some(base) = sheet_base.or(page_url) {
+            base.join(src)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| src.to_string())
+        } else {
+            src.to_string()
+        };
+        if !subresource_allowed(page_url, &full_url) || blocked(&full_url) {
+            continue;
+        }
+        if seen.insert(full_url.clone()) {
+            out.push(full_url);
+        }
+    }
+    out
+}
+
+/// Handle to a background `<script src>` prefetch spawned alongside CSS fetches.
+/// Aborts the background task on drop so timed-out navigations never leak tasks.
+pub(super) struct PreloadedScript {
+    handle: Option<tokio::task::JoinHandle<Option<(Response, f64)>>>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PreloadedScript {
+    pub(super) fn started_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.started.clone()
+    }
+
+    pub(super) async fn finish(mut self) -> Option<(Response, f64)> {
+        self.handle.take()?.await.ok().flatten()
+    }
+}
+
+impl Drop for PreloadedScript {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Spawn background prefetches for external `<script src>` bodies in parallel
+/// with stylesheet fetches, without blocking document commit. Skipped when CDP
+/// Fetch interception is armed so intercept pauses still happen inside
+/// `execute_scripts` with their row ids.
+pub(super) fn spawn_script_prefetches(
+    urls: Vec<String>,
+    client: Arc<HttpClient>,
+    stealth: Option<Arc<StealthHttpClient>>,
+    callbacks: Arc<CallbackRegistry>,
+    doc_referrer: Option<String>,
+    budget_ms: u64,
+) -> HashMap<String, PreloadedScript> {
+    if urls.is_empty() || callbacks.intercept_tx().is_some() {
+        return HashMap::new();
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(32));
+    let mut out = HashMap::with_capacity(urls.len());
+    for url_str in urls {
+        let client = client.clone();
+        let stealth = stealth.clone();
+        let callbacks = callbacks.clone();
+        let doc_referrer = doc_referrer.clone();
+        let sem = sem.clone();
+        let key = url_str.clone();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_bg = started.clone();
+        let handle = tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let parsed = Url::parse(&url_str).ok()?;
+            if let Some(cached) = client.cache_get(parsed.as_str()) {
+                started_bg.store(true, std::sync::atomic::Ordering::Release);
+                return Some((cached, 0.0));
+            }
+            let rt_t0 = std::time::Instant::now();
+            let fetched = diting_net::progress::track_response_start(
+                started_bg,
+                tokio::time::timeout(tokio::time::Duration::from_millis(budget_ms), async {
+                    if let Some(s) = stealth.as_ref() {
+                        let r = s.fetch_script(&parsed, doc_referrer.as_deref()).await;
+                        if let Ok(ref resp) = r {
+                            client.cache_maybe_store(parsed.as_str(), resp);
+                        }
+                        r
+                    } else {
+                        client
+                            .fetch_with_callbacks(
+                                &parsed,
+                                Some(callbacks.as_ref()),
+                                diting_net::ResourceType::Script,
+                                doc_referrer.as_deref(),
+                            )
+                            .await
+                    }
+                }),
+            )
+            .await;
+            match fetched {
+                Ok(Ok(resp)) => Some((resp, rt_t0.elapsed().as_secs_f64() * 1000.0)),
+                _ => None,
+            }
+        });
+        out.insert(
+            key,
+            PreloadedScript {
+                handle: Some(handle),
+                started,
+            },
+        );
+    }
+    out
+}
+
+/// Fetch one `<link rel=stylesheet>` body, riding `stealth` when present (and
+/// no CDP Fetch interception is armed) so stylesheets reuse the document's warm
+/// HTTP/2 connection instead of opening a second cold TLS stack on `http_client`.
+pub(super) async fn fetch_stylesheet_body(
+    parsed: &Url,
+    client: &HttpClient,
+    stealth: Option<&Arc<StealthHttpClient>>,
+    callbacks: &CallbackRegistry,
+    doc_referrer: Option<&str>,
+) -> Result<Response, diting_net::NetError> {
+    if let Some(s) = stealth.filter(|_| callbacks.intercept_tx().is_none()) {
+        if let Some(cached) = client.cache_get(parsed.as_str()) {
+            return Ok(cached);
+        }
+        let r = s.fetch_stylesheet(parsed, doc_referrer).await;
+        if let Ok(ref resp) = r {
+            client.cache_maybe_store(parsed.as_str(), resp);
+            if callbacks.has_request_callbacks().await || callbacks.has_response_callbacks().await {
+                let info = diting_net::RequestInfo {
+                    url: parsed.clone(),
+                    method: "GET".to_string(),
+                    headers: resp.request_headers.clone(),
+                    resource_type: diting_net::ResourceType::Stylesheet,
+                };
+                callbacks.fire_request(&info).await;
+                callbacks.fire_response(&info, resp).await;
+            }
+        }
+        r
+    } else {
+        client
+            .fetch_with_callbacks(
+                parsed,
+                Some(callbacks),
+                diting_net::ResourceType::Stylesheet,
+                doc_referrer,
+            )
+            .await
     }
 }
