@@ -114,9 +114,9 @@ function _getFp() {
         'Google Inc. (Intel)',
       ],
       platformVersion: '15.2.0',
-      screens: [[1512,982],[1728,1117],[1440,900],[1920,1080],[2560,1440],[1170,2532]],
+      screens: [[1512,982],[1728,1117],[1440,900],[1920,1080],[2560,1440]],
       // Built-in retina panels run at 2x; the two external sizes run at 1x.
-      dprs: [2,2,2,1,1,3],
+      dprs: [2,2,2,1,1],
     },
     linux: {
       gpu: [

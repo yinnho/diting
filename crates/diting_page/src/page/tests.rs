@@ -2746,7 +2746,7 @@ async fn screen_override_rides_the_viewport_pin() {
     };
     let persona = panel(&mut p);
     let persona_size = size(&mut p);
-    // The pool draws a panel hung either way: 1170x2532 is in it.
+    // Capture the persona's default orientation/angle before overriding.
     let hung = persona
         .rsplit(' ')
         .take(2)
