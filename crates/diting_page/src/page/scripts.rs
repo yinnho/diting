@@ -413,181 +413,95 @@ impl Page {
             }
         }
 
-        let client = self.http_client.clone();
-        // Stealth pages already fetched the document on this client. Classic
-        // script src joins it so load.js does not open a second HTTP stack.
-        let stealth = self.stealth_client.clone();
-        let script_callbacks = self.callbacks.clone();
+        let transport = self.subresource_transport();
         let doc_referrer = self.url.as_ref().map(|u| u.to_string());
         let mut started: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> =
             Vec::with_capacity(fetch_tasks.len());
-        let fetch_futures: Vec<_> =
-            fetch_tasks
-                .iter()
-                .map(|(idx, url)| {
-                    let client = client.clone();
-                    let stealth = stealth.clone();
-                    let script_callbacks = script_callbacks.clone();
-                    let url = url.clone();
-                    let idx = *idx;
-                    let doc_referrer = doc_referrer.clone();
-                    let preloaded = self.preloaded_scripts.remove(&url);
-                    started.push(preloaded.as_ref().map(|p| p.started_flag()).unwrap_or_else(
-                        || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    ));
-                    async move {
-                        let parsed =
-                            Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                        if let Some(handle) = preloaded {
-                            if let Some((resp, dur_ms)) = handle.finish().await {
-                                if script_callbacks.has_request_callbacks().await
-                                    || script_callbacks.has_response_callbacks().await
-                                {
-                                    let info = diting_net::RequestInfo {
-                                        url: parsed.clone(),
-                                        method: "GET".to_string(),
-                                        headers: resp.request_headers.clone(),
-                                        resource_type: diting_net::ResourceType::Script,
-                                    };
-                                    script_callbacks.fire_request(&info).await;
-                                    script_callbacks.fire_response(&info, &resp).await;
-                                }
-                                let rt_start_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs_f64() * 1000.0)
-                                    .unwrap_or(0.0);
-                                return Some((idx, url, resp, Some((rt_start_ms, dur_ms)), None));
-                            }
-                        }
-                        if parsed.scheme() == "data" {
-                            // data: URIs are inline; decode locally, no network fetch.
-                            // Instagram and other Meta properties serve their bootstrap
-                            // as <script src="data:application/x-javascript;base64,...">.
-                            let body = decode_data_uri(&url).unwrap_or_default();
-                            let content_type = url
-                                .strip_prefix("data:")
-                                .and_then(|s| s.split(',').next())
-                                .unwrap_or("application/javascript")
-                                .split(';')
-                                .next()
-                                .unwrap_or("application/javascript")
-                                .to_string();
-                            let mut headers = std::collections::HashMap::new();
-                            headers.insert("content-type".to_string(), content_type);
-                            let resp = diting_net::Response {
-                                url: parsed,
-                                status: 200,
-                                headers,
-                                body,
-                                redirected_from: Vec::new(),
-                                redirect_hops: Vec::new(),
-                                request_headers: std::collections::HashMap::new(),
-                                from_cache: false,
-                            };
-                            return Some((idx, url, resp, None, None));
-                        }
-                        // #126: monotonic anchor for the live-fetch duration below.
-                        let rt_t0 = std::time::Instant::now();
-                        // The pause's row id, minted only on the stealth arm —
-                        // the plain arm pauses inside the transport, where no
-                        // row id can be pre-minted.
-                        let mut intercept_row_id: Option<String> = None;
-                        let fetched = if let Some(stealth) = stealth.as_ref() {
-                            // The stealth client fetches below the HttpClient
-                            // hooks, so the Fetch-domain pause lives here: it
-                            // is armed (or not) on the same callback registry
-                            // the plain path reads inside the transport.
-                            // Minted before the pause so the pause can carry it:
-                            // the row written when this body is recorded rekeys
-                            // to it, and the CDP pause pairing holds.
-                            let minted = script_callbacks.mint_intercept_row_id();
-                            let pause = super::net::intercept_pause(
-                                script_callbacks.as_ref(),
-                                &parsed,
-                                "GET",
-                                "Script",
-                                minted.clone(),
-                            )
-                            .await;
-                            intercept_row_id = Some(minted);
-                            match super::net::intercept_outcome(
-                                pause,
-                                &parsed,
-                                client.allow_private_network,
-                            ) {
-                                super::net::InterceptOutcome::Fulfilled(resp) => Ok(resp),
-                                super::net::InterceptOutcome::Failed(err) => Err(err),
-                                super::net::InterceptOutcome::Fetch(target) => {
-                                    if script_callbacks.intercept_tx().is_none() {
-                                        if let Some(cached) = client.cache_get(target.as_str()) {
-                                            Ok(cached)
-                                        } else {
-                                            let r = stealth
-                                                .fetch_script(&target, doc_referrer.as_deref())
-                                                .await;
-                                            if let Ok(ref resp) = r {
-                                                client.cache_maybe_store(target.as_str(), resp);
-                                            }
-                                            r
-                                        }
-                                    } else {
-                                        stealth.fetch_script(&target, doc_referrer.as_deref()).await
-                                    }
-                                }
-                            }
-                        } else {
-                            client
-                                .fetch_with_callbacks(
-                                    &parsed,
-                                    Some(script_callbacks.as_ref()),
-                                    diting_net::ResourceType::Script,
-                                    doc_referrer.as_deref(),
-                                )
-                                .await
-                        };
-                        match fetched {
-                            Ok(resp) => {
-                                // The plain path already notified observers. The
-                                // wreq path has no callback hook, so fire them here
-                                // with the headers that actually went out.
-                                if stealth.is_some()
-                                    && (script_callbacks.has_request_callbacks().await
-                                        || script_callbacks.has_response_callbacks().await)
-                                {
-                                    let info = diting_net::RequestInfo {
-                                        url: parsed.clone(),
-                                        method: "GET".to_string(),
-                                        headers: resp.request_headers.clone(),
-                                        resource_type: diting_net::ResourceType::Script,
-                                    };
-                                    script_callbacks.fire_request(&info).await;
-                                    script_callbacks.fire_response(&info, &resp).await;
-                                }
-                                // #126: real timing around the live fetch only —
-                                // data: URIs never touched the wire, so they carry
-                                // no record. Epoch stamp feeds the JS resource
-                                // clock; Instant gives the monotonic duration.
-                                let rt_start_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs_f64() * 1000.0)
-                                    .unwrap_or(0.0);
-                                let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
-                                Some((
-                                    idx,
-                                    url,
-                                    resp,
-                                    Some((rt_start_ms, dur_ms)),
-                                    intercept_row_id,
-                                ))
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to fetch script {}: {}", url, e);
-                                None
-                            }
+        let fetch_futures: Vec<_> = fetch_tasks
+            .iter()
+            .map(|(idx, url)| {
+                let transport = transport.clone();
+                let url = url.clone();
+                let idx = *idx;
+                let doc_referrer = doc_referrer.clone();
+                let preloaded = self.preloaded_scripts.remove(&url);
+                started.push(
+                    preloaded
+                        .as_ref()
+                        .map(|p| p.started_flag())
+                        .unwrap_or_else(|| {
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                        }),
+                );
+                async move {
+                    let parsed =
+                        Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                    if let Some(handle) = preloaded {
+                        if let Some((resp, dur_ms)) = handle.finish().await {
+                            transport
+                                .notify_observers(&parsed, diting_net::ResourceType::Script, &resp)
+                                .await;
+                            let rt_start_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64() * 1000.0)
+                                .unwrap_or(0.0);
+                            return Some((idx, url, resp, Some((rt_start_ms, dur_ms)), None));
                         }
                     }
-                })
-                .collect();
+                    if parsed.scheme() == "data" {
+                        // data: URIs are inline; decode locally, no network fetch.
+                        // Instagram and other Meta properties serve their bootstrap
+                        // as <script src="data:application/x-javascript;base64,...">.
+                        let body = decode_data_uri(&url).unwrap_or_default();
+                        let content_type = url
+                            .strip_prefix("data:")
+                            .and_then(|s| s.split(',').next())
+                            .unwrap_or("application/javascript")
+                            .split(';')
+                            .next()
+                            .unwrap_or("application/javascript")
+                            .to_string();
+                        let mut headers = std::collections::HashMap::new();
+                        headers.insert("content-type".to_string(), content_type);
+                        let resp = diting_net::Response {
+                            url: parsed,
+                            status: 200,
+                            headers,
+                            body,
+                            redirected_from: Vec::new(),
+                            redirect_hops: Vec::new(),
+                            request_headers: std::collections::HashMap::new(),
+                            from_cache: false,
+                        };
+                        return Some((idx, url, resp, None, None));
+                    }
+                    let rt_t0 = std::time::Instant::now();
+                    let (fetched, intercept_row_id) = transport
+                        .fetch_script_with_intercept(&parsed, doc_referrer.as_deref())
+                        .await;
+                    match fetched {
+                        Ok(resp) => {
+                            let rt_start_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64() * 1000.0)
+                                .unwrap_or(0.0);
+                            let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
+                            Some((
+                                idx,
+                                url,
+                                resp,
+                                Some((rt_start_ms, dur_ms)),
+                                intercept_row_id,
+                            ))
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to fetch script {}: {}", url, e);
+                            None
+                        }
+                    }
+                }
+            })
+            .collect();
 
         // Bound concurrency: HTTP/2 CDNs multiplex up to ~100 streams over a
         // single socket, so modern Next.js/Vite pages with 100-160 chunks

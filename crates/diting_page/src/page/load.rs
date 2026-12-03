@@ -90,6 +90,65 @@ impl SubresourceTransport {
             self.callbacks.fire_response(&info, resp).await;
         }
     }
+
+    /// Fetch a classic `<script src>` with full CDP Fetch-domain interception
+    /// support, returning `(result, optional_intercept_row_id)`.
+    pub(super) async fn fetch_script_with_intercept(
+        &self,
+        parsed: &Url,
+        referrer: Option<&str>,
+    ) -> (Result<Response, NetError>, Option<String>) {
+        if let Some(stealth) = self.stealth.as_ref() {
+            let minted = self.callbacks.mint_intercept_row_id();
+            let pause = super::net::intercept_pause(
+                self.callbacks.as_ref(),
+                parsed,
+                "GET",
+                "Script",
+                minted.clone(),
+            )
+            .await;
+            let fetched = match super::net::intercept_outcome(
+                pause,
+                parsed,
+                self.client.allow_private_network,
+            ) {
+                super::net::InterceptOutcome::Fulfilled(resp) => Ok(resp),
+                super::net::InterceptOutcome::Failed(err) => Err(err),
+                super::net::InterceptOutcome::Fetch(target) => {
+                    if self.callbacks.intercept_tx().is_none() {
+                        if let Some(cached) = self.client.cache_get(target.as_str()) {
+                            Ok(cached)
+                        } else {
+                            let r = stealth.fetch_script(&target, referrer).await;
+                            if let Ok(ref resp) = r {
+                                self.client.cache_maybe_store(target.as_str(), resp);
+                            }
+                            r
+                        }
+                    } else {
+                        stealth.fetch_script(&target, referrer).await
+                    }
+                }
+            };
+            if let Ok(ref resp) = fetched {
+                self.notify_observers(parsed, ResourceType::Script, resp)
+                    .await;
+            }
+            (fetched, Some(minted))
+        } else {
+            let fetched = self
+                .client
+                .fetch_with_callbacks(
+                    parsed,
+                    Some(self.callbacks.as_ref()),
+                    ResourceType::Script,
+                    referrer,
+                )
+                .await;
+            (fetched, None)
+        }
+    }
 }
 
 /// Sub-resource fetch policy. http(s) is always fine; data: is allowed

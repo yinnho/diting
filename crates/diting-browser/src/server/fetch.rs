@@ -12,9 +12,9 @@ use super::fetch_facts::{
 };
 use super::fetch_text::{rendered_text, wait_for_rendered_text};
 use super::route_fallback::{
-    direct_retry_pair, effective_nav_ceiling_ms, nav_deadline_hit_before_commit,
-    navigation_uses_direct, note_direct_navigation_outcome, note_proxy_fallback_started,
-    proxy_retry_pair, starve_bail_ms, wait_for_load_or_deadline,
+    effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
+    note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair, starve_bail_ms,
+    wait_for_load_or_deadline,
 };
 use crate::browser::Browser;
 use crate::page::Page;
@@ -218,26 +218,10 @@ async fn failover_to_proxy(
     proxy_retry_pair(req, cause, started).await
 }
 
-/// Drop the outgoing `(page, browser)` pair, record direct preference, and
-/// open a fresh direct pair on the remaining request budget.
-async fn failover_to_direct(
-    page: Page,
-    browser: Browser,
-    req: &FetchRequest,
-    cause: &str,
-    started: std::time::Instant,
-) -> Result<(Page, Browser)> {
-    if let Some(host) = diting::route_table::host_of(&req.url) {
-        diting::route_table::note_direct(&host, true);
-    }
-    drop(page);
-    drop(browser);
-    direct_retry_pair(req, cause, started).await
-}
-
-/// Open a browser+page and navigate to `req.url`, applying starvation
-/// checkpoints, transport failover (direct <-> proxy), and CN geo-redirect
-/// rescue. Returns `(page, browser, direct_leg)`.
+/// Open a browser+page and navigate to `req.url`, applying the direct
+/// script-wave starvation checkpoint and CN geo-redirect rescue (per-hop
+/// transport racing/failover lives in `diting_net::hedge`).
+/// Returns `(page, browser, direct_leg)`.
 async fn navigate_with_recovery(
     req: &FetchRequest,
     proxy_configured: bool,
@@ -259,19 +243,6 @@ async fn navigate_with_recovery(
     } else {
         0
     };
-    let proxy_starve_ms = if !direct_leg
-        && !req.use_proxy
-        && base_starve_ms > 0
-        && !diting::env_knobs::is_known_proxy_domain(&req.url)
-        && diting::routing::proxy_mode() != diting::routing::ProxyMode::All
-    {
-        std::env::var("DITING_PROXY_STARVE_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| base_starve_ms.min(8_000))
-    } else {
-        0
-    };
     let nav_ceiling_ms = effective_nav_ceiling_ms(
         std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
         &req.url,
@@ -285,7 +256,6 @@ async fn navigate_with_recovery(
     }
 
     let nav_progress = page.inner.nav_progress();
-    let mut fell_back_from_proxy = false;
     let nav_result = if starve_ms > 0 {
         let mut goto_fut = Box::pin(page.goto(&req.url));
         match tokio::select! {
@@ -314,28 +284,6 @@ async fn navigate_with_recovery(
                 goto_fut.await
             }
         }
-    } else if proxy_starve_ms > 0 {
-        let mut goto_fut = Box::pin(page.goto(&req.url));
-        match tokio::select! {
-            r = goto_fut.as_mut() => Some(r),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(proxy_starve_ms)) => None,
-        } {
-            Some(r) => r,
-            None if !nav_progress.doc_received() && !nav_progress.committed() => {
-                tracing::info!(url = %req.url, "fetch: proxy leg starving at {proxy_starve_ms}ms; retrying direct");
-                drop(goto_fut);
-                let cause =
-                    format!("proxy navigation starved {proxy_starve_ms}ms before document commit");
-                (page, browser) = failover_to_direct(page, browser, req, &cause, started).await?;
-                direct_leg = true;
-                fell_back_from_proxy = true;
-                Ok(())
-            }
-            None => {
-                tracing::info!(url = %req.url, "fetch: proxy leg committed before {proxy_starve_ms}ms; holding to full ceiling");
-                goto_fut.await
-            }
-        }
     } else {
         page.goto(&req.url).await
     };
@@ -361,29 +309,19 @@ async fn navigate_with_recovery(
             direct_leg = false;
         } else {
             note_direct_navigation_outcome(&req.url, direct_leg, false);
-            let nav_deadline =
-                msg.contains("navigation timed out") || nav_deadline_hit_before_commit(&msg);
             let transport = msg.contains("Connect")
                 || msg.contains("TimedOut")
                 || msg.contains("timed out")
                 || msg.contains("Connection refused")
                 || msg.contains("error sending request")
                 || msg.contains("upstream proxy");
-            if !transport {
-                return Err(e.into());
-            }
-            if direct_leg && proxy_configured {
+            if transport && direct_leg && proxy_configured {
                 tracing::info!(url = %req.url, "fetch: direct transport error; retrying through proxy");
                 let cause = format!("direct navigation failed ({msg})");
                 (page, browser) =
                     failover_to_proxy(page, browser, req, direct_leg, false, &cause, started)
                         .await?;
                 direct_leg = false;
-            } else if !direct_leg && !req.use_proxy && !nav_deadline {
-                tracing::info!(url = %req.url, "fetch: proxy transport error ({msg}); retrying direct");
-                let cause = format!("proxy navigation failed ({msg})");
-                (page, browser) = failover_to_direct(page, browser, req, &cause, started).await?;
-                direct_leg = true;
             } else {
                 return Err(e.into());
             }
@@ -395,7 +333,6 @@ async fn navigate_with_recovery(
     // CN-IP geo-redirect rescue: a direct leg requested a non-CN URL and was
     // 30x'd to .cn or /zh-cn. Retry through the proxy when available.
     if direct_leg
-        && !fell_back_from_proxy
         && proxy_configured
         && !req.use_proxy
         && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
@@ -403,16 +340,9 @@ async fn navigate_with_recovery(
         let landed = page.url();
         tracing::info!(url = %req.url, landed = %landed, "fetch: CN geo-redirect on direct leg; retrying through proxy");
         let cause = format!("direct leg geo-redirected to {landed}");
-        match failover_to_proxy(page, browser, req, direct_leg, false, &cause, started).await {
-            Ok((p2, b2)) => {
-                page = p2;
-                browser = b2;
-                direct_leg = false;
-            }
-            Err(_) => {
-                (page, browser) = direct_retry_pair(req, &cause, started).await?;
-            }
-        }
+        (page, browser) =
+            failover_to_proxy(page, browser, req, direct_leg, false, &cause, started).await?;
+        direct_leg = false;
     }
 
     Ok((page, browser, direct_leg))
