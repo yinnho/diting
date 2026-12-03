@@ -1038,3 +1038,32 @@ async fn attached_of(client: &mut Client, target: &str) -> bool {
         .as_bool()
         .unwrap()
 }
+
+#[tokio::test]
+async fn browser_set_window_bounds_accepts_bounds_and_validates_params() {
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let res = client
+        .run(
+            "Browser.setWindowBounds",
+            json!({ "windowId": 1, "bounds": { "width": 1280, "height": 720 } }),
+            None,
+        )
+        .await;
+    assert_eq!(res, json!({}));
+    assert_eq!(
+        client
+            .invalid("Browser.setWindowBounds", json!({ "windowId": 1 }), None)
+            .await,
+        "Invalid parameters"
+    );
+    assert_eq!(
+        client
+            .invalid(
+                "Browser.setWindowBounds",
+                json!({ "bounds": { "width": 800 } }),
+                None
+            )
+            .await,
+        "Invalid parameters"
+    );
+}

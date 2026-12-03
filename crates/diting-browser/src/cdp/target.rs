@@ -15,7 +15,8 @@
 use serde_json::{json, Value};
 
 use super::params::{
-    boolean, integer, invalid, kinds, optional_boolean, optional_string, string, Kind,
+    boolean, integer, invalid, invalid_params, kinds, object, optional_boolean, optional_string,
+    string, Kind,
 };
 use super::runtime::engine_failure;
 use super::{
@@ -81,6 +82,11 @@ pub(super) async fn browser_method(
                     }
                 }),
             )]))
+        }
+        "Browser.setWindowBounds" => {
+            let _win = integer(params, "windowId")?;
+            let _bounds = object(params, "bounds")?.ok_or_else(invalid_params)?;
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Browser.getBrowserCommandLine"
         | "Browser.grantPermissions"
