@@ -123,6 +123,15 @@ impl HttpClient {
             }
         }
         let eff_body: Option<&[u8]> = body_override.as_deref().or(body);
+        let is_cacheable_get = method == Method::GET
+            && eff_body.is_none()
+            && header_override.is_none()
+            && callbacks.and_then(|c| c.intercept_tx()).is_none();
+        if is_cacheable_get {
+            if let Some(cached) = self.http_cache.get(current_url.as_str()) {
+                return Ok(cached);
+            }
+        }
         // Mirror the plain path's default for a POST with a body.
         let content_type = (eff_body.is_some() && method == Method::POST)
             .then(|| content_type.unwrap_or("application/x-www-form-urlencoded"));
@@ -144,6 +153,9 @@ impl HttpClient {
             .await;
         drop(in_flight);
         let resp = resp?;
+        if is_cacheable_get {
+            self.http_cache.maybe_store(current_url.as_str(), &resp);
+        }
         if let Some(cbs) = callbacks {
             if cbs.has_request_callbacks().await || cbs.has_response_callbacks().await {
                 let info = RequestInfo {
@@ -209,20 +221,31 @@ impl HttpClient {
             // gate error surfaces keep their shape.
             return None;
         }
+        let is_cacheable_get =
+            *method == Method::GET && body.is_none() && !request_bypasses_cache(request_headers);
+        if is_cacheable_get {
+            if let Some(cached) = self.http_cache.get(url.as_str()) {
+                return Some(Ok(cached));
+            }
+        }
         let stealth = self.synced_stealth_transport().await;
-        Some(
-            stealth
-                .fetch_with_body(
-                    url,
-                    None,
-                    method.as_str(),
-                    body,
-                    content_type,
-                    request_headers,
-                    include_cookies,
-                )
-                .await,
-        )
+        let res = stealth
+            .fetch_with_body(
+                url,
+                None,
+                method.as_str(),
+                body,
+                content_type,
+                request_headers,
+                include_cookies,
+            )
+            .await;
+        if is_cacheable_get {
+            if let Ok(ref resp) = res {
+                self.http_cache.maybe_store(url.as_str(), resp);
+            }
+        }
+        Some(res)
     }
 
     /// Build the stealth transport on first need, mirroring this client's
@@ -254,4 +277,29 @@ impl HttpClient {
             })
             .await
     }
+}
+
+/// True when caller-supplied request headers carry auth, range, or explicit
+/// cache-bypass directives so scripted GETs never serve stale/private cached
+/// responses.
+fn request_bypasses_cache(headers: Option<&HashMap<String, String>>) -> bool {
+    let Some(headers) = headers else {
+        return false;
+    };
+    for (k, v) in headers {
+        let key = k.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "authorization" | "range" | "if-none-match" | "if-modified-since"
+        ) {
+            return true;
+        }
+        if key == "cache-control" || key == "pragma" {
+            let val = v.to_ascii_lowercase();
+            if val.contains("no-cache") || val.contains("no-store") || val.contains("max-age=0") {
+                return true;
+            }
+        }
+    }
+    false
 }

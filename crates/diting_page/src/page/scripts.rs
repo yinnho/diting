@@ -1015,6 +1015,7 @@ impl Page {
         let mut module_sources: std::collections::HashMap<String, Result<String, String>> =
             std::collections::HashMap::new();
         let mut network_urls: Vec<String> = Vec::new();
+        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         for script in &module_scripts {
             let Some(src) = script.src.as_deref() else {
                 continue;
@@ -1039,7 +1040,9 @@ impl Page {
                 continue;
             }
             if full_url.starts_with("http://") || full_url.starts_with("https://") {
-                network_urls.push(full_url);
+                if seen_urls.insert(full_url.clone()) {
+                    network_urls.push(full_url);
+                }
             } else {
                 module_sources.insert(
                     full_url.clone(),
@@ -1047,8 +1050,50 @@ impl Page {
                 );
             }
         }
-        network_urls.sort();
-        network_urls.dedup();
+        // Also prefetch `<link rel="modulepreload" href="...">` hints declared
+        // in the document (Vite/Nuxt/SvelteKit/Astro emit 20-80 modulepreload
+        // tags in `<head>`). Fetching them in the same parallel burst avoids
+        // multi-RTT sequential import waterfalls; entry scripts stay first in
+        // `network_urls` so they are never starved by preload hints.
+        if let Some(first_mod) = module_scripts.first() {
+            const MAX_MODULEPRELOAD_HINTS: usize = 128;
+            let doc_base = first_mod.base_url.clone();
+            let preload_hrefs: Vec<String> = self
+                .js
+                .as_ref()
+                .and_then(|js| {
+                    js.with_dom(|dom| {
+                        dom.query_selector_all("link[href]")
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|nid| {
+                                let node = dom.get_node(nid)?;
+                                let rel = node.get_attribute("rel")?;
+                                if !rel
+                                    .split_ascii_whitespace()
+                                    .any(|t| t.eq_ignore_ascii_case("modulepreload"))
+                                {
+                                    return None;
+                                }
+                                let href = node.get_attribute("href")?.trim();
+                                (!href.is_empty()).then(|| href.to_string())
+                            })
+                            .take(MAX_MODULEPRELOAD_HINTS)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            for href in preload_hrefs {
+                let full_url = resolve_module_specifier(&href, &doc_base);
+                if (full_url.starts_with("http://") || full_url.starts_with("https://"))
+                    && subresource_allowed(self.url.as_ref(), &full_url)
+                    && !self.url_blocked(&full_url)
+                    && seen_urls.insert(full_url.clone())
+                {
+                    network_urls.push(full_url);
+                }
+            }
+        }
         let referrer = self.url.as_ref().map(|u| u.to_string());
         module_sources.extend(
             prefetch_module_sources(
@@ -1059,6 +1104,16 @@ impl Page {
             )
             .await,
         );
+        // Seed every prefetched module (both entry scripts and modulepreload
+        // hints) into the realm's per-document module cache so subsequent
+        // static/dynamic imports resolve synchronously without duplicate fetches.
+        if let Some(js) = &self.js {
+            for (url, res) in &module_sources {
+                if let Ok(code) = res {
+                    js.seed_module_cache(url.clone(), code.clone());
+                }
+            }
+        }
         let module_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
         for module_script in &module_scripts {
@@ -1217,7 +1272,7 @@ async fn prefetch_module_sources(
         }
     });
     use futures::StreamExt as _;
-    let mut stream = std::pin::pin!(futures::stream::iter(fetches).buffer_unordered(16));
+    let mut stream = std::pin::pin!(futures::stream::iter(fetches).buffer_unordered(24));
     let mut out = std::collections::HashMap::with_capacity(total);
     let mut cut = false;
     loop {

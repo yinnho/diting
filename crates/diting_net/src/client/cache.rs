@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use super::Response;
 
-const MAX_ENTRIES: usize = 64;
-const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ENTRY_BYTES: usize = 512 * 1024;
+const MAX_ENTRIES: usize = 256;
+const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TTL_SECS: u64 = 86_400;
 
 struct CachedEntry {

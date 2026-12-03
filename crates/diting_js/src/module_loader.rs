@@ -14,6 +14,56 @@ use url::Url as ModuleSpecifier;
 
 use crate::import_map::ImportMap;
 
+#[derive(Default)]
+struct ModuleCache {
+    /// Completed module bodies keyed by canonical URL string for the current
+    /// document (seeded by `<link rel="modulepreload">` / `<script type=module>`
+    /// prefetch and populated by every successful `load()`).
+    ready: HashMap<String, String>,
+    /// Singleflight waiters subscribed to an in-flight network fetch for the
+    /// same URL so concurrent dynamic `import()` graphs share one HTTP request.
+    inflight: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<String, String>>>>,
+}
+
+struct InflightGuard {
+    cache: Rc<RefCell<ModuleCache>>,
+    url: String,
+    finished: bool,
+}
+
+impl InflightGuard {
+    fn finish(mut self, result: &Result<String, String>) {
+        self.finished = true;
+        let waiters = {
+            let mut cache = self.cache.borrow_mut();
+            if let Ok(code) = result {
+                cache.ready.insert(self.url.clone(), code.clone());
+            }
+            cache.inflight.remove(&self.url).unwrap_or_default()
+        };
+        for tx in waiters {
+            let _ = tx.send(result.clone());
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let waiters = self
+                .cache
+                .borrow_mut()
+                .inflight
+                .remove(&self.url)
+                .unwrap_or_default();
+            let err = Err(format!("Module fetch cancelled for {}", self.url));
+            for tx in waiters {
+                let _ = tx.send(err.clone());
+            }
+        }
+    }
+}
+
 pub struct DitingModuleLoader {
     pub base_url: String,
     /// Proxy URL threaded through to every dynamic ES-module fetch (#139).
@@ -33,6 +83,8 @@ pub struct DitingModuleLoader {
     /// presents the same handshake as the document. `None` keeps the shared
     /// plain client below. Set via `JsRuntime::set_http_client`.
     pub(crate) stealth_client: RefCell<Option<std::sync::Arc<diting_net::HttpClient>>>,
+    /// Per-document module source cache + in-flight singleflight dedup table.
+    cache: Rc<RefCell<ModuleCache>>,
 }
 
 impl DitingModuleLoader {
@@ -58,11 +110,22 @@ impl DitingModuleLoader {
             import_map,
             blob_store,
             stealth_client: RefCell::new(None),
+            cache: Rc::new(RefCell::new(ModuleCache::default())),
         }
     }
 
     pub(crate) fn set_http_client(&self, client: std::sync::Arc<diting_net::HttpClient>) {
         *self.stealth_client.borrow_mut() = client.rides_stealth.then_some(client);
+    }
+
+    pub(crate) fn seed_cache(&self, url: String, code: String) {
+        self.cache.borrow_mut().ready.insert(url, code);
+    }
+
+    pub(crate) fn clear_cache(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.ready.clear();
+        cache.inflight.clear();
     }
 }
 
@@ -280,150 +343,158 @@ impl ModuleLoader for DitingModuleLoader {
             }
             _ => {}
         }
+        // 1. Per-document cache hit (e.g. from <link rel=modulepreload> or an
+        //    earlier import of the same chunk): return synchronously, 0 RTT.
+        let cached = self.cache.borrow().ready.get(&url).cloned();
+        if let Some(code) = cached {
+            return ModuleLoadResponse::Sync(Ok(format_module_source(&url, code)));
+        }
+
+        // 2. Singleflight dedup: if another concurrent import() is already
+        //    fetching this exact URL, attach a oneshot waiter instead of
+        //    firing a duplicate HTTP request over the wire.
+        let waiter_rx = {
+            let mut cache = self.cache.borrow_mut();
+            if let Some(waiters) = cache.inflight.get_mut(&url) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                cache.inflight.insert(url.clone(), Vec::new());
+                None
+            }
+        };
+        if let Some(rx) = waiter_rx {
+            return ModuleLoadResponse::Async(Pin::from(Box::new(async move {
+                match rx.await {
+                    Ok(Ok(code)) => Ok(format_module_source(&url, code)),
+                    Ok(Err(e)) => Err(io_err(e)),
+                    Err(_) => Err(io_err(format!("Module fetch cancelled for {}", url))),
+                }
+            })));
+        }
+
         // Capture the loader's proxy here so the async closure below owns a
         // plain Option<String> rather than borrowing &self across an `await`.
         let proxy_url = self.proxy_url.clone();
         let stealth_client = self.stealth_client.borrow().clone();
         let referrer = self.base_url.clone();
+        let cache = self.cache.clone();
 
         ModuleLoadResponse::Async(Pin::from(Box::new(async move {
-            // Same page-reachable policy as fetch()/XHR (obscura #849):
-            // dynamic import() must not reach file:// or private/internal
-            // hosts just because it took the module-loader path.
-            let specifier = ModuleSpecifier::parse(&url)
-                .map_err(|e| io_err(format!("Invalid module URL {}: {}", url, e)))?;
-            if let Err(reason) = crate::ops::validate_fetch_url(&specifier) {
-                return Err(io_err(format!(
-                    "Failed to fetch module {}: {}",
-                    url, reason
-                )));
-            }
-
-            if let Some(hc) = stealth_client {
-                let resp = hc
-                    .fetch_with_callbacks(
-                        &specifier,
-                        None,
-                        diting_net::ResourceType::ModuleScript,
-                        Some(referrer.as_str()),
-                    )
-                    .await
-                    .map_err(|e| io_err(format!("Failed to fetch module {}: {}", url, e)))?;
-                if !(200..300).contains(&resp.status) {
-                    return Err(io_err(format!(
-                        "Module {} returned HTTP {}",
-                        url, resp.status
-                    )));
-                }
-                if resp.body.len() > crate::ops::fetch_body_byte_limit() {
-                    return Err(io_err(format!(
-                        "Module {} response body exceeded limit of {} bytes",
-                        url,
-                        crate::ops::fetch_body_byte_limit()
-                    )));
-                }
-                return decoded_module_source(&specifier, &url, resp.body);
-            }
-
-            // Reuse the process-wide cached client (same one op_fetch_url
-            // uses). Modern SPAs dynamic-import 20-50 chunks per page; the
-            // old code built a fresh client per import, each with its own
-            // empty connection pool, no reuse, fresh TLS init for
-            // every chunk. The cache means the first import on a given
-            // proxy pays the build cost once and every chunk after reuses
-            // the same warm pool.
-            let client = crate::ops::cached_request_client(proxy_url.as_deref()).map_err(io_err)?;
-
-            tracing::debug!(
-                "Loading ES module: {} (proxy: {})",
-                url,
-                proxy_url.as_deref().unwrap_or("direct")
-            );
-
-            let mut resp = match client
-                .get(&url)
-                .header("Accept", "application/javascript, text/javascript, */*")
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => return Err(io_err(format!("Failed to fetch module {}: {}", url, e))),
+            let guard = InflightGuard {
+                cache,
+                url: url.clone(),
+                finished: false,
             };
-
-            if !resp.status().is_success() {
-                return Err(io_err(format!(
-                    "Module {} returned HTTP {}",
-                    url,
-                    resp.status()
-                )));
+            let result =
+                fetch_module_code(&url, &referrer, proxy_url.as_deref(), stealth_client).await;
+            guard.finish(&result);
+            match result {
+                Ok(code) => Ok(format_module_source(&url, code)),
+                Err(e) => Err(io_err(e)),
             }
-
-            // Same body cap as fetch()/XHR (obscura #849): the page controls
-            // module URLs, so a server streaming gigabytes into a dynamic
-            // import() must fail as a catchable rejection instead of OOMing
-            // the process. Content-Length is checked before reading; a lying
-            // or absent header still runs into the per-chunk check while
-            // streaming.
-            let body_limit = crate::ops::fetch_body_byte_limit();
-            if let Some(len) = resp
-                .headers()
-                .get(diting_net::wire::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<usize>().ok())
-            {
-                if len > body_limit {
-                    return Err(io_err(format!(
-                        "Module {} response body too large: content-length {} exceeds limit {} bytes",
-                        url, len, body_limit
-                    )));
-                }
-            }
-            let mut code_bytes: Vec<u8> = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| io_err(format!("Failed to read module body {}: {}", url, e)))?
-            {
-                code_bytes.extend_from_slice(&chunk);
-                if code_bytes.len() > body_limit {
-                    return Err(io_err(format!(
-                        "Module {} response body exceeded limit of {} bytes",
-                        url, body_limit
-                    )));
-                }
-            }
-            // Module scripts decode as UTF-8 per spec (unlike classic scripts,
-            // which honour charset attributes), so lossy conversion here
-            // matches what a browser would run.
-            decoded_module_source(&specifier, &url, code_bytes)
         })))
     }
 }
 
-/// UTF-8 decode + MODULE_TRACE bracketing + ModuleSource build.
-fn decoded_module_source(
-    _specifier: &ModuleSpecifier,
+async fn fetch_module_code(
     url: &str,
-    code_bytes: Vec<u8>,
-) -> Result<ModuleSource, ModuleLoaderError> {
-    let code = String::from_utf8_lossy(&code_bytes).into_owned();
+    referrer: &str,
+    proxy_url: Option<&str>,
+    stealth_client: Option<std::sync::Arc<diting_net::HttpClient>>,
+) -> Result<String, String> {
+    // Same page-reachable policy as fetch()/XHR (obscura #849):
+    // dynamic import() must not reach file:// or private/internal
+    // hosts just because it took the module-loader path.
+    let specifier =
+        ModuleSpecifier::parse(url).map_err(|e| format!("Invalid module URL {}: {}", url, e))?;
+    if let Err(reason) = crate::ops::validate_fetch_url(&specifier) {
+        return Err(format!("Failed to fetch module {}: {}", url, reason));
+    }
 
-    // Debug knob (DITING_MODULE_TRACE=1): bracket every fetched
-    // module with ENTER/EXIT console marks. A watchdog that terminates
-    // a synchronous spin inside module-graph evaluation leaves no JS
-    // stack behind (terminate_execution discards it), but the console
-    // log survives — the last MODULE_ENTER without a matching
-    // MODULE_EXIT names the exact chunk that owns the spin. Statements
-    // around the body are legal ESM (imports are hoisted); a module
-    // with top-level await just reports its EXIT late, which still
-    // localizes the spin. Strictly an engine-debugging aid.
+    if let Some(hc) = stealth_client {
+        let resp = hc
+            .fetch_with_callbacks(
+                &specifier,
+                None,
+                diting_net::ResourceType::ModuleScript,
+                Some(referrer),
+            )
+            .await
+            .map_err(|e| format!("Failed to fetch module {}: {}", url, e))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("Module {} returned HTTP {}", url, resp.status));
+        }
+        if resp.body.len() > crate::ops::fetch_body_byte_limit() {
+            return Err(format!(
+                "Module {} response body exceeded limit of {} bytes",
+                url,
+                crate::ops::fetch_body_byte_limit()
+            ));
+        }
+        return Ok(String::from_utf8_lossy(&resp.body).into_owned());
+    }
+
+    // Reuse the process-wide cached client (same one op_fetch_url uses).
+    let client = crate::ops::cached_request_client(proxy_url)?;
+
+    tracing::debug!(
+        "Loading ES module: {} (proxy: {})",
+        url,
+        proxy_url.unwrap_or("direct")
+    );
+
+    let mut resp = client
+        .get(url)
+        .header("Accept", "application/javascript, text/javascript, */*")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch module {}: {}", url, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Module {} returned HTTP {}", url, resp.status()));
+    }
+
+    let body_limit = crate::ops::fetch_body_byte_limit();
+    if let Some(len) = resp
+        .headers()
+        .get(diting_net::wire::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if len > body_limit {
+            return Err(format!(
+                "Module {} response body too large: content-length {} exceeds limit {} bytes",
+                url, len, body_limit
+            ));
+        }
+    }
+    let mut code_bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read module body {}: {}", url, e))?
+    {
+        code_bytes.extend_from_slice(&chunk);
+        if code_bytes.len() > body_limit {
+            return Err(format!(
+                "Module {} response body exceeded limit of {} bytes",
+                url, body_limit
+            ));
+        }
+    }
+    Ok(String::from_utf8_lossy(&code_bytes).into_owned())
+}
+
+/// MODULE_TRACE bracketing + ModuleSource build.
+fn format_module_source(url: &str, code: String) -> ModuleSource {
     let code = if std::env::var("DITING_MODULE_TRACE").is_ok() {
         format!("console.log(\"MODULE_ENTER:{url}\");\n{code}\nconsole.log(\"MODULE_EXIT:{url}\");")
     } else {
         code
     };
-
-    Ok(ModuleSource { code })
+    ModuleSource { code }
 }
 
 #[cfg(test)]
@@ -451,5 +522,18 @@ mod tests {
             .resolve("./mod.js", "undefined")
             .expect("relative specifier resolves against the document URL");
         assert_eq!(spec.to_string(), "https://example.com/page/mod.js");
+    }
+
+    #[test]
+    fn seeded_module_cache_serves_synchronously_and_clears() {
+        let loader = DitingModuleLoader::new("https://example.com/page/");
+        let spec = ModuleSpecifier::parse("https://example.com/_nuxt/chunk.js").unwrap();
+        loader.seed_cache(spec.to_string(), "export const x = 42;".to_string());
+        match loader.load(&spec, None) {
+            ModuleLoadResponse::Sync(Ok(src)) => assert_eq!(src.code, "export const x = 42;"),
+            _ => panic!("expected synchronous cache hit"),
+        }
+        loader.clear_cache();
+        assert!(loader.cache.borrow().ready.is_empty());
     }
 }

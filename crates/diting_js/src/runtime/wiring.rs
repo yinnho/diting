@@ -33,7 +33,16 @@ impl JsRuntime {
         self.state.borrow_mut().http_client = Some(client);
     }
 
+    /// Pre-populate the per-document ES module cache (used after parallel
+    /// `<script type=module>` and `<link rel=modulepreload>` prefetch so
+    /// subsequent `import` / `import()` edges resolve without duplicate wire
+    /// fetches).
+    pub fn seed_module_cache(&self, url: String, code: String) {
+        self.module_loader.seed_cache(url, code);
+    }
+
     pub fn set_dom(&self, dom: DomTree) {
+        self.module_loader.clear_cache();
         let mut st = self.state.borrow_mut();
         st.dom = Some(dom);
         // The xpath snapshot cache keys on (mutation epoch, root NodeId) —
