@@ -44,29 +44,10 @@ pub fn sync_xhr_timeout_ms() -> u64 {
 /// so page/session/CDP navigations reach blocked origins the same way /fetch
 /// and download do.
 pub fn should_auto_proxy(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    if crate::routing::is_no_proxy_host(host) {
-        return false;
-    }
-    match crate::routing::proxy_mode() {
-        crate::routing::ProxyMode::Direct => return false,
-        crate::routing::ProxyMode::All => return true,
-        crate::routing::ProxyMode::Foreign => return !crate::routing::is_cn_direct_host(host),
-        crate::routing::ProxyMode::Auto => {}
-    }
-
-    if is_known_proxy_host(host) {
-        return true;
-    }
-    // Learned routes (route_table): a host whose direct leg keeps dying — or
-    // whose proxy leg carried the page after direct failed — is sentenced to
-    // proxy until the sentence expires.
-    crate::route_table::skip_direct_remaining(host) > 0
+    matches!(
+        crate::routing::decide_route(url),
+        crate::routing::RouteDecision::Proxy | crate::routing::RouteDecision::RacePreferProxy
+    )
 }
 
 /// True for domains known to be blocked or geo-walled on direct CN egress

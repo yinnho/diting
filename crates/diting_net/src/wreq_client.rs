@@ -401,23 +401,32 @@ impl StealthHttpClient {
         }
     }
 
-    /// Pick the client plus whether that route rides a proxy. An explicitly
-    /// configured proxy applies to the whole page (foreign sites), so all
-    /// requests go through it. Without one, requests go direct except
-    /// known-blocked domains, which ride `DITING_PROXY` when set — the same
-    /// fallback /fetch applies, so a stealth session page doesn't hard-fail
-    /// on an origin /fetch reaches. The flag drives the route-following
-    /// Accept-Language (proxied = en-US unless pinned).
-    async fn select_client(&self, url: &Url) -> (&diting_wire::Client, bool) {
+    /// Pick the client for a resolved [`crate::hedge::HopPlan`].
+    fn select_hop_clients(
+        &self,
+        plan: crate::hedge::HopPlan,
+    ) -> (&diting_wire::Client, Option<&diting_wire::Client>, bool) {
         if let Some(p) = &self.proxied_client {
-            return (p, true);
+            return (p, None, true);
         }
-        if let Some(p) = &self.auto_proxied_client {
-            if diting_env::env_knobs::should_auto_proxy(url.as_str()) {
-                return (p, true);
+        match plan {
+            crate::hedge::HopPlan::Single { via_proxy } => {
+                if via_proxy {
+                    if let Some(p) = &self.auto_proxied_client {
+                        return (p, None, true);
+                    }
+                }
+                (&self.direct_client, None, false)
             }
+            crate::hedge::HopPlan::FailoverOnly { primary_via_proxy }
+            | crate::hedge::HopPlan::Hedge {
+                primary_via_proxy, ..
+            } => match &self.auto_proxied_client {
+                Some(p) if primary_via_proxy => (p, Some(&self.direct_client), true),
+                Some(p) => (&self.direct_client, Some(p), false),
+                None => (&self.direct_client, None, false),
+            },
         }
-        (&self.direct_client, false)
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, NetError> {
@@ -626,7 +635,18 @@ impl StealthHttpClient {
                     });
                 }
             }
-            let (route_client, via_proxy) = self.select_client(&current_url).await;
+            let is_idempotent =
+                matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD);
+            let hop_plan = if self.proxied_client.is_some() {
+                crate::hedge::HopPlan::Single { via_proxy: true }
+            } else {
+                crate::hedge::plan_auto_hop(
+                    current_url.as_str(),
+                    is_idempotent,
+                    self.auto_proxied_client.is_some(),
+                )
+            };
+            let (route_client, backup_client, via_proxy) = self.select_hop_clients(hop_plan);
             let mut req = route_client.request(method.clone(), current_url.as_str());
 
             // Override the emulation's hardcoded Linux UA + en-US locale so the
@@ -825,7 +845,7 @@ impl StealthHttpClient {
                     body.map(|b| b.len()).unwrap_or(0).to_string(),
                 );
             }
-            {
+            let orig_order = {
                 let navigation = crate::client::metadata::is_navigation(resource_type);
                 let authored = request_headers
                     .map(|h| {
@@ -841,12 +861,9 @@ impl StealthHttpClient {
                     .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")))
                     .map(|(_, v)| v.trim() != "*/*")
                     .unwrap_or(false);
-                req = req.orig_headers(crate::chrome_headers::header_order(
-                    navigation,
-                    authored,
-                    authored_accept,
-                ));
-            }
+                crate::chrome_headers::header_order(navigation, authored, authored_accept)
+            };
+            req = req.orig_headers(orig_order.clone());
 
             // #97: snapshot the request's header set right before it goes
             // out — everything this code set on the builder (identity,
@@ -856,12 +873,14 @@ impl StealthHttpClient {
             // snapshot; lowercased like `Response.headers`. try_clone
             // clones the buffered body too — the Vec is cheap next to the
             // request it rides.
-            let wire_headers: HashMap<String, String> = req
+            let built_headers = req
                 .try_clone()
                 .and_then(|b| b.build().ok())
-                .map(|r| {
-                    r.headers()
-                        .iter()
+                .map(|r| r.headers().clone());
+            let wire_headers: HashMap<String, String> = built_headers
+                .as_ref()
+                .map(|hdrs| {
+                    hdrs.iter()
                         .map(|(k, v)| {
                             (
                                 k.as_str().to_lowercase(),
@@ -872,14 +891,74 @@ impl StealthHttpClient {
                 })
                 .unwrap_or_default();
 
-            // GET/HEAD are idempotent, so the connection-reset retry applies;
-            // any other method sends exactly once (a reset after the request
-            // went out may already have applied server-side).
-            let resp = if matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD) {
-                send_get_with_connection_reset_retry(req, &current_url).await
-            } else {
-                req.send().await
-            };
+            // GET/HEAD are idempotent, so hedged dual-path racing / instant
+            // cross-leg failover and connection-reset retry apply; non-GET
+            // methods send once on the decided leg.
+            let resp =
+                if let (Some(backup_client), Some(ref hdrs)) = (backup_client, &built_headers) {
+                    let hedge_delay = match hop_plan {
+                        crate::hedge::HopPlan::Hedge { hedge_delay, .. } => Some(hedge_delay),
+                        _ => None,
+                    };
+                    let lang_pinned = self.lang_pinned.load(Ordering::Relaxed);
+                    let backup_lang = if crate::client::wants_international_language(
+                        current_url.as_str(),
+                        !via_proxy,
+                    ) && !lang_pinned
+                    {
+                        crate::client::INTERNATIONAL_LANGUAGE.to_string()
+                    } else {
+                        self.accept_language.read().await.clone()
+                    };
+                    let backup_override_lang =
+                        !request_local("accept-language") && !extra.contains_key("Accept-Language");
+                    let primary_fut = send_get_with_connection_reset_retry(req, &current_url);
+                    let backup_url = current_url.clone();
+                    let backup_method = method.clone();
+                    let make_backup = || {
+                        let mut b = backup_client.request(backup_method, backup_url.as_str());
+                        for (k, v) in hdrs.iter() {
+                            if k == diting_wire::header::ACCEPT_LANGUAGE && backup_override_lang {
+                                b = b.header(k, &backup_lang);
+                            } else {
+                                b = b.header(k, v);
+                            }
+                        }
+                        b = b.orig_headers(orig_order);
+                        async move { send_get_with_connection_reset_retry(b, &backup_url).await }
+                    };
+                    match crate::hedge::race_or_failover(
+                        via_proxy,
+                        hedge_delay,
+                        primary_fut,
+                        make_backup,
+                        crate::hedge::is_failover_worthy,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            crate::hedge::record_hop_outcome(
+                                current_url.as_str(),
+                                hop_plan,
+                                outcome.via_proxy,
+                                outcome.ttfb_ms,
+                            );
+                            Ok(outcome.value)
+                        }
+                        Err(e) => {
+                            if via_proxy && (e.is_proxy_connect() || e.is_connect()) {
+                                if let Some(h) = current_url.host_str() {
+                                    diting_env::route_table::note_proxy_fail(h);
+                                }
+                            }
+                            Err(e)
+                        }
+                    }
+                } else if is_idempotent {
+                    send_get_with_connection_reset_retry(req, &current_url).await
+                } else {
+                    req.send().await
+                };
             let resp = match resp {
                 Ok(resp) => {
                     crate::progress::mark_response_started();

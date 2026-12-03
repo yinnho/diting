@@ -91,9 +91,15 @@ pub fn persist_shared_cookies() {
 
 /// [`build_browser`] variant that can opt out of the shared cookie jar
 /// (isolation-sensitive flows pass `false`).
+///
+/// Only pins the whole Browser context to `DITING_PROXY` when the caller
+/// explicitly requests `use_proxy == true`. Otherwise leaves `proxy_url`
+/// unset so `StealthHttpClient` and `HttpClient` route EVERY request
+/// (document + subresources) per-host through their dual pools via
+/// `diting_env::routing::decide_route` + hedged racing / instant failover.
 pub fn build_browser_with_jar(
     use_proxy: bool,
-    url: &str,
+    _url: &str,
     tls_fingerprint: Option<&str>,
     share_cookies: bool,
 ) -> Result<Browser> {
@@ -105,7 +111,7 @@ pub fn build_browser_with_jar(
     if let Some(fp) = tls_fingerprint {
         builder = builder.tls_fingerprint(fp);
     }
-    if crate::config::should_auto_proxy(url) || use_proxy {
+    if use_proxy {
         if let Some(proxy) = crate::config::proxy_from_env() {
             builder = builder.proxy(&proxy);
         }
@@ -123,7 +129,7 @@ pub fn build_browser_with_jar(
 /// coherent.
 pub fn build_browser_for_account(
     use_proxy: bool,
-    url: &str,
+    _url: &str,
     tls_fingerprint: Option<&str>,
     jar: std::sync::Arc<CookieJar>,
     user_agent: Option<&str>,
@@ -136,7 +142,7 @@ pub fn build_browser_for_account(
     if let Some(fp) = tls_fingerprint {
         builder = builder.tls_fingerprint(fp);
     }
-    if crate::config::should_auto_proxy(url) || use_proxy {
+    if use_proxy {
         if let Some(proxy) = crate::config::proxy_from_env() {
             builder = builder.proxy(&proxy);
         }

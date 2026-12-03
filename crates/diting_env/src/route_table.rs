@@ -43,13 +43,83 @@ pub const PROXY_WIN_SKIP_SECS: u64 = 6 * 3600;
 /// instead of re-burning its budget on the route that just died, short
 /// enough that a fluke direct failure self-heals if the proxy leg dies too.
 pub const PROXY_PENDING_SECS: u64 = 120;
+/// How long a learned direct-win stays cached before re-probing.
+pub const DIRECT_WIN_TTL_SECS: u64 = 2 * 3600;
 /// Hosts tracked before eviction (expired first, then soonest-to-expire).
-pub const DIRECT_FAILS_CAP: usize = 64;
+/// Sized so large crawls + all their CDN/subresource hosts never evict live
+/// learned routes mid-run.
+pub const DIRECT_FAILS_CAP: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LearnedRoute {
+    Direct,
+    Proxy,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DirectFailState {
     pub fails: u8,
     pub skip_until: u64,
+    #[serde(default)]
+    pub preferred: Option<LearnedRoute>,
+    #[serde(default)]
+    pub preferred_until: u64,
+    #[serde(default)]
+    pub direct_ttfb_ms: u32,
+    #[serde(default)]
+    pub proxy_ttfb_ms: u32,
+}
+
+impl DirectFailState {
+    fn empty() -> Self {
+        Self {
+            fails: 0,
+            skip_until: 0,
+            preferred: None,
+            preferred_until: 0,
+            direct_ttfb_ms: 0,
+            proxy_ttfb_ms: 0,
+        }
+    }
+
+    fn effective_expiry(&self) -> u64 {
+        self.skip_until.max(self.preferred_until)
+    }
+
+    fn is_live(&self, now: u64) -> bool {
+        self.skip_until > now
+            || (self.preferred.is_some() && self.preferred_until > now)
+            || (self.fails > 0 && self.skip_until == 0)
+    }
+}
+
+fn ewma_ms(prev: u32, sample: u32) -> u32 {
+    if sample == 0 {
+        return prev;
+    }
+    if prev == 0 {
+        return sample;
+    }
+    ((u64::from(prev) * 3 + u64::from(sample)) / 4) as u32
+}
+
+fn evict_if_over_cap(map: &mut HashMap<String, DirectFailState>, keep_host: &str, now: u64) {
+    if map.len() <= DIRECT_FAILS_CAP {
+        return;
+    }
+    map.retain(|k, s| k.as_str() == keep_host || s.is_live(now));
+    while map.len() > DIRECT_FAILS_CAP {
+        let Some(k) = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep_host)
+            .min_by_key(|(_, s)| (s.effective_expiry(), s.fails))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&k);
+    }
 }
 
 fn now_secs() -> u64 {
@@ -88,32 +158,85 @@ pub fn note_direct_outcome(
         map.remove(host);
         return;
     }
-    let st = map.entry(host.to_string()).or_insert(DirectFailState {
-        fails: 0,
-        skip_until: 0,
-    });
+    let st = map
+        .entry(host.to_string())
+        .or_insert_with(DirectFailState::empty);
     st.fails = st.fails.saturating_add(1);
     if st.fails >= DIRECT_FAIL_THRESHOLD {
         st.skip_until = now.saturating_add(DIRECT_SKIP_SECS);
     }
-    if map.len() > DIRECT_FAILS_CAP {
-        // Expired sentences are dead weight; an unsentenced streak
-        // (skip_until == 0) is live evidence — same rule as load_table.
-        map.retain(|_, s| s.skip_until > now || s.skip_until == 0);
-        while map.len() > DIRECT_FAILS_CAP {
-            // The host this call just noted is excluded — fresh evidence
-            // always lands; the weakest OTHER entry goes.
-            let Some(k) = map
-                .iter()
-                .filter(|(k, _)| k.as_str() != host)
-                .min_by_key(|(_, s)| (s.skip_until, s.fails))
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            map.remove(&k);
+    evict_if_over_cap(map, host, now);
+}
+
+/// Pure lookup for a host's currently valid learned route (direct or proxy).
+pub fn learned_route_in(
+    map: &HashMap<String, DirectFailState>,
+    host: &str,
+    now: u64,
+) -> Option<LearnedRoute> {
+    let st = map.get(host)?;
+    if st.skip_until > now {
+        return Some(LearnedRoute::Proxy);
+    }
+    if let Some(pref) = st.preferred {
+        if st.preferred_until > now {
+            return Some(pref);
         }
     }
+    None
+}
+
+/// Record a verified route win (e.g. from hedged racing or per-request
+/// failover) along with observed TTFB in milliseconds.
+pub fn note_route_win_in(
+    map: &mut HashMap<String, DirectFailState>,
+    host: &str,
+    via_proxy: bool,
+    ttfb_ms: u32,
+    now: u64,
+) {
+    let st = map
+        .entry(host.to_string())
+        .or_insert_with(DirectFailState::empty);
+    if via_proxy {
+        st.proxy_ttfb_ms = ewma_ms(st.proxy_ttfb_ms, ttfb_ms);
+        st.preferred = Some(LearnedRoute::Proxy);
+        let until = now.saturating_add(PROXY_WIN_SKIP_SECS);
+        if st.preferred_until < until {
+            st.preferred_until = until;
+        }
+        if st.skip_until < until {
+            st.skip_until = until;
+        }
+    } else {
+        st.direct_ttfb_ms = ewma_ms(st.direct_ttfb_ms, ttfb_ms);
+        st.fails = 0;
+        st.skip_until = 0;
+        st.preferred = Some(LearnedRoute::Direct);
+        let until = now.saturating_add(DIRECT_WIN_TTL_SECS);
+        if st.preferred_until < until {
+            st.preferred_until = until;
+        }
+    }
+    evict_if_over_cap(map, host, now);
+}
+
+/// Clear any active proxy pin for `host` after a proxy transport failure so
+/// subsequent requests can immediately try direct / race.
+pub fn note_proxy_fail_in(map: &mut HashMap<String, DirectFailState>, host: &str) -> bool {
+    let Some(st) = map.get_mut(host) else {
+        return false;
+    };
+    let had_proxy = st.skip_until > 0 || st.preferred == Some(LearnedRoute::Proxy);
+    if !had_proxy {
+        return false;
+    }
+    st.skip_until = 0;
+    if st.preferred == Some(LearnedRoute::Proxy) {
+        st.preferred = None;
+        st.preferred_until = 0;
+    }
+    true
 }
 
 /// The proxy fallback is starting after direct died (transport death or a
@@ -127,14 +250,14 @@ pub fn note_proxy_pending_outcome(
     host: &str,
     now: u64,
 ) {
-    let st = map.entry(host.to_string()).or_insert(DirectFailState {
-        fails: 0,
-        skip_until: 0,
-    });
+    let st = map
+        .entry(host.to_string())
+        .or_insert_with(DirectFailState::empty);
     let until = now.saturating_add(PROXY_PENDING_SECS);
     if st.skip_until < until {
         st.skip_until = until;
     }
+    evict_if_over_cap(map, host, now);
 }
 
 /// The table file: `DITING_STORAGE_DIR` / `DITING_COOKIE_STORE_DIR` pin an
@@ -165,7 +288,7 @@ fn load_table() -> HashMap<String, DirectFailState> {
     let mut map: HashMap<String, DirectFailState> = serde_json::from_str(&raw).unwrap_or_default();
     // Expired sentences are dead weight on both memory and disk.
     let now = now_secs();
-    map.retain(|_, s| s.skip_until > now || s.fails > 0 && s.skip_until == 0);
+    map.retain(|_, s| s.is_live(now));
     map
 }
 
@@ -227,14 +350,52 @@ pub fn note_direct(host: &str, ok: bool) {
 /// [`PROXY_WIN_SKIP_SECS`].
 pub fn note_proxy_win(host: &str) {
     with_table(|m| {
-        m.insert(
-            host.to_string(),
-            DirectFailState {
-                fails: DIRECT_FAIL_THRESHOLD,
-                skip_until: now_secs().saturating_add(PROXY_WIN_SKIP_SECS),
-            },
-        );
+        let now = now_secs();
+        let until = now.saturating_add(PROXY_WIN_SKIP_SECS);
+        let st = m
+            .entry(host.to_string())
+            .or_insert_with(DirectFailState::empty);
+        st.fails = DIRECT_FAIL_THRESHOLD;
+        st.skip_until = until;
+        st.preferred = Some(LearnedRoute::Proxy);
+        st.preferred_until = until;
+        evict_if_over_cap(m, host, now);
         persist(m);
+    });
+}
+
+/// Current learned route for `host` (if any unexpired entry exists).
+pub fn learned_route(host: &str) -> Option<LearnedRoute> {
+    with_table(|m| learned_route_in(m, host, now_secs()))
+}
+
+/// Record a verified route win (direct or proxy) with observed TTFB (ms).
+/// Avoids rewriting disk when the host already holds the same unexpired
+/// preferred route and has been updated recently.
+pub fn note_route_win(host: &str, via_proxy: bool, ttfb_ms: u32) {
+    with_table(|m| {
+        let now = now_secs();
+        let target = if via_proxy {
+            LearnedRoute::Proxy
+        } else {
+            LearnedRoute::Direct
+        };
+        let already_fresh = m.get(host).is_some_and(|s| {
+            s.preferred == Some(target) && s.preferred_until > now.saturating_add(1800)
+        });
+        note_route_win_in(m, host, via_proxy, ttfb_ms, now);
+        if !already_fresh {
+            persist(m);
+        }
+    });
+}
+
+/// Clear any active proxy pin for `host` after a proxy transport failure.
+pub fn note_proxy_fail(host: &str) {
+    with_table(|m| {
+        if note_proxy_fail_in(m, host) {
+            persist(m);
+        }
     });
 }
 
@@ -336,5 +497,39 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap_or_default();
         assert!(corrupt.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_win_learns_ttfb_and_proxy_fail_clears() {
+        let mut m = HashMap::new();
+        assert_eq!(learned_route_in(&m, "cdn.example", 1000), None);
+
+        // Legacy JSON without new fields deserializes cleanly.
+        let legacy: HashMap<String, DirectFailState> =
+            serde_json::from_str(r#"{"old.example":{"fails":2,"skip_until":5000}}"#).unwrap();
+        assert_eq!(
+            learned_route_in(&legacy, "old.example", 1000),
+            Some(LearnedRoute::Proxy)
+        );
+
+        // Direct win caches direct route + EWMA TTFB.
+        note_route_win_in(&mut m, "cdn.example", false, 200, 1000);
+        assert_eq!(
+            learned_route_in(&m, "cdn.example", 1000),
+            Some(LearnedRoute::Direct)
+        );
+        assert_eq!(m["cdn.example"].direct_ttfb_ms, 200);
+        note_route_win_in(&mut m, "cdn.example", false, 400, 1005);
+        assert_eq!(m["cdn.example"].direct_ttfb_ms, 250);
+
+        // Proxy win flips route to proxy; proxy failure clears it immediately.
+        note_route_win_in(&mut m, "cdn.example", true, 350, 1010);
+        assert_eq!(
+            learned_route_in(&m, "cdn.example", 1010),
+            Some(LearnedRoute::Proxy)
+        );
+        assert_eq!(m["cdn.example"].proxy_ttfb_ms, 350);
+        assert!(note_proxy_fail_in(&mut m, "cdn.example"));
+        assert_eq!(learned_route_in(&m, "cdn.example", 1010), None);
     }
 }

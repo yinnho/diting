@@ -14,6 +14,7 @@ mod cache;
 pub(crate) mod metadata;
 mod observer;
 pub mod policy;
+mod routing;
 mod shared_pool;
 mod ssrf;
 mod stealth;
@@ -589,31 +590,7 @@ impl HttpClient {
         if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
             return None;
         }
-        let proxy = match diting_env::env_knobs::proxy_from_env() {
-            Some(p) => p,
-            None => return None,
-        };
-        self.auto_proxy_client
-            .get_or_init(|| async move {
-                if let Some(shared) = shared_pool::shared_client(
-                    shared_pool::Flavor::Proxied(proxy.clone()),
-                    self.emulate_chrome,
-                ) {
-                    return Some(shared);
-                }
-                let mut builder = tuned_builder(self.base_builder());
-                if let Ok(p) = diting_wire::Proxy::all(&proxy) {
-                    builder = builder.proxy(p);
-                }
-                Some(Arc::new(
-                    builder
-                        .build()
-                        .expect("failed to build auto-proxy HTTP client"),
-                ))
-            })
-            .await
-            .as_ref()
-            .map(|a| &**a)
+        self.get_auto_proxy_client_raw().await
     }
 
     /// Read-only accessor for the proxy URL the client was configured with
@@ -893,7 +870,9 @@ impl HttpClient {
         for _redirect_count in 0..max_redirects {
             // Route picked up front: the via-proxy flag also drives the
             // route-following Accept-Language below.
-            let (route_client, via_proxy) = self.get_client_for(&current_url).await;
+            let is_idempotent = matches!(method, Method::GET | Method::HEAD);
+            let (hop_plan, route_client, backup_client, via_proxy) =
+                self.plan_and_clients_for(&current_url, is_idempotent).await;
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, platform) = derive_client_hints(&ua);
             // Route-following language: the proxy exit carries the
@@ -1205,6 +1184,7 @@ impl HttpClient {
             }
 
             let send_body = body_override.as_deref().or(body);
+            let backup_headers = backup_client.map(|_| headers.clone());
             let mut req_builder = route_client
                 .request(method.clone(), current_url.as_str())
                 .headers(headers);
@@ -1229,7 +1209,18 @@ impl HttpClient {
             // navigation (this future dropped mid-send by a newer goto)
             // can no longer strand it at +1 for the session's life.
             let _in_flight = InFlightDecrement(Some(self.in_flight.clone()));
-            let resp = match req_builder.send().await {
+            let send_res = self
+                .send_hedged_plain(
+                    hop_plan,
+                    via_proxy,
+                    req_builder,
+                    backup_client,
+                    backup_headers,
+                    &method,
+                    &current_url,
+                )
+                .await;
+            let resp = match send_res {
                 Ok(resp) => {
                     crate::progress::mark_response_started();
                     resp

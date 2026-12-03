@@ -3,6 +3,93 @@
 
 use std::net::IpAddr;
 
+/// Concrete routing decision for a single HTTP request when `DITING_PROXY` is
+/// available and no explicit per-context proxy was forced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteDecision {
+    /// Route directly (loopback, `NO_PROXY`, `ProxyMode::Direct`, explicit
+    /// direct rule, learned direct win, or domestic CN host).
+    Direct,
+    /// Route via proxy (explicit proxy rule, `ProxyMode::All`, known-blocked
+    /// host, or learned proxy sentence/win).
+    Proxy,
+    /// Unknown host in `Auto` mode (or explicit `race` rule): start direct,
+    /// hedge proxy in parallel if headers don't arrive within
+    /// `route_hedge_ms()` or connect fails.
+    RacePreferDirect,
+    /// Unknown foreign host in `Foreign` mode: start proxy at t=0 (avoiding
+    /// CN geo-redirects), hedge direct in parallel if proxy stalls beyond
+    /// `route_hedge_ms()` or fails to connect.
+    RacePreferProxy,
+}
+
+/// Default delay (ms) before launching the backup leg in a hedged race.
+pub const DEFAULT_ROUTE_HEDGE_MS: u64 = 1_200;
+
+/// Configured hedged-race delay in milliseconds (`DITING_ROUTE_HEDGE_MS`).
+/// `0` disables concurrent hedging (falls back to pure single-leg + failover).
+pub fn route_hedge_ms() -> u64 {
+    std::env::var("DITING_ROUTE_HEDGE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ROUTE_HEDGE_MS)
+}
+
+/// Unified per-request routing policy, consulted by both transports
+/// (`StealthHttpClient` and `HttpClient`) on every hop.
+///
+/// Precedence:
+/// 1. Loopback / private IP / `NO_PROXY` → `Direct`
+/// 2. User priority rules (`proxy_rules`) → `Direct` / `Proxy` / `RacePreferDirect`
+/// 3. `ProxyMode::Direct` → `Direct`; `ProxyMode::All` → `Proxy`
+/// 4. Known-blocked / geo-walled hosts → `Proxy`
+/// 5. Learned `route_table` memory → `Direct` / `Proxy`
+/// 6. Mode default for unknown hosts:
+///    - CN domestic hosts → `Direct`
+///    - `Foreign` → `RacePreferProxy`
+///    - `Auto` → `RacePreferDirect`
+pub fn decide_route(url: &str) -> RouteDecision {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return RouteDecision::Direct;
+    };
+    let Some(host) = parsed.host_str() else {
+        return RouteDecision::Direct;
+    };
+    if is_no_proxy_host(host) {
+        return RouteDecision::Direct;
+    }
+    if let Some(action) = crate::proxy_rules::match_url(url) {
+        return match action {
+            crate::proxy_rules::RuleAction::Direct => RouteDecision::Direct,
+            crate::proxy_rules::RuleAction::Proxy => RouteDecision::Proxy,
+            crate::proxy_rules::RuleAction::Race => RouteDecision::RacePreferDirect,
+        };
+    }
+    let mode = proxy_mode();
+    match mode {
+        ProxyMode::Direct => return RouteDecision::Direct,
+        ProxyMode::All => return RouteDecision::Proxy,
+        ProxyMode::Auto | ProxyMode::Foreign => {}
+    }
+    if crate::env_knobs::is_known_proxy_domain(url) {
+        return RouteDecision::Proxy;
+    }
+    if let Some(learned) = crate::route_table::learned_route(host) {
+        return match learned {
+            crate::route_table::LearnedRoute::Proxy => RouteDecision::Proxy,
+            crate::route_table::LearnedRoute::Direct => RouteDecision::Direct,
+        };
+    }
+    if is_cn_direct_host(host) {
+        return RouteDecision::Direct;
+    }
+    match mode {
+        ProxyMode::Foreign => RouteDecision::RacePreferProxy,
+        ProxyMode::Auto => RouteDecision::RacePreferDirect,
+        ProxyMode::Direct | ProxyMode::All => unreachable!(),
+    }
+}
+
 /// Operator-controlled routing policy when `DITING_PROXY` is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyMode {

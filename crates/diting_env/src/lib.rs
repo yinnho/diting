@@ -8,6 +8,8 @@ pub mod chrome_target;
 pub mod env_knobs;
 // Single-source-of-truth browser locale / Accept-Language resolution.
 pub mod locale;
+// Priority-ordered proxy routing rules (user-configured domain/wildcard rules).
+pub mod proxy_rules;
 // Per-host route memory (direct-fail sentences + proxy-win marks), shared by
 // every transport and persisted under app_data_dir.
 pub mod route_table;
