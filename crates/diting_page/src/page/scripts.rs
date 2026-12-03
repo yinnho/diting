@@ -419,7 +419,6 @@ impl Page {
         let stealth = self.stealth_client.clone();
         let script_callbacks = self.callbacks.clone();
         let doc_referrer = self.url.as_ref().map(|u| u.to_string());
-        let mut preloaded_map = std::mem::take(&mut self.preloaded_scripts);
         let mut started: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> =
             Vec::with_capacity(fetch_tasks.len());
         let fetch_futures: Vec<_> =
@@ -432,7 +431,7 @@ impl Page {
                     let url = url.clone();
                     let idx = *idx;
                     let doc_referrer = doc_referrer.clone();
-                    let preloaded = preloaded_map.remove(&url);
+                    let preloaded = self.preloaded_scripts.remove(&url);
                     started.push(preloaded.as_ref().map(|p| p.started_flag()).unwrap_or_else(
                         || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     ));
@@ -1135,15 +1134,36 @@ impl Page {
             }
         }
         let referrer = self.url.as_ref().map(|u| u.to_string());
-        module_sources.extend(
+        // Consume any ES module / modulepreload bodies already fetched on the
+        // warm stealth HTTP/2 connection during `navigate_single`, and only
+        // fetch remaining un-preloaded URLs via `prefetch_module_sources`.
+        let mut preloaded_mod_futs = Vec::new();
+        let mut remaining_mod_urls = Vec::new();
+        for u in network_urls {
+            if let Some(handle) = self.preloaded_scripts.remove(&u) {
+                preloaded_mod_futs.push(async move { (u, handle.finish().await) });
+            } else {
+                remaining_mod_urls.push(u);
+            }
+        }
+        self.preloaded_scripts.clear();
+        let (preloaded_mod_res, fetched_mod_res) = futures::future::join(
+            futures::future::join_all(preloaded_mod_futs),
             prefetch_module_sources(
                 self.http_client.clone(),
-                network_urls,
+                remaining_mod_urls,
                 referrer,
                 script_deadline_ms,
-            )
-            .await,
-        );
+            ),
+        )
+        .await;
+        for (u, res) in preloaded_mod_res {
+            if let Some((resp, _dur)) = res {
+                let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                module_sources.insert(u, Ok(code));
+            }
+        }
+        module_sources.extend(fetched_mod_res);
         // Seed every prefetched module (both entry scripts and modulepreload
         // hints) into the realm's per-document module cache so subsequent
         // static/dynamic imports resolve synchronously without duplicate fetches.

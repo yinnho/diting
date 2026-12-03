@@ -1132,7 +1132,12 @@ impl Page {
             .filter_map(|&nid| {
                 let node = dom.get_node(nid)?;
                 let rel = node.get_attribute("rel")?;
-                if rel.to_lowercase() != "stylesheet" {
+                if rel.to_lowercase() != "stylesheet"
+                    || node.get_attribute("disabled").is_some()
+                    || node
+                        .get_attribute("media")
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
+                {
                     return None;
                 }
                 node.get_attribute("href").map(|s| s.to_string())

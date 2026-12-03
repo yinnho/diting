@@ -126,6 +126,50 @@ pub(super) fn collect_preload_script_urls(
             out.push(full_url);
         }
     }
+    // Also include `<link rel="modulepreload" href="...">` hints (capped at 64)
+    // so Vite/Nuxt/SvelteKit/Astro ESM chunks start downloading at t=0 on the
+    // warm stealth HTTP/2 connection alongside stylesheets.
+    const MAX_PRELOAD_HINTS: usize = 64;
+    let mut hints = 0usize;
+    for nid in dom.query_selector_all("link[href]").unwrap_or_default() {
+        if hints >= MAX_PRELOAD_HINTS {
+            break;
+        }
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        let Some(rel) = node.get_attribute("rel") else {
+            continue;
+        };
+        if !rel
+            .split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("modulepreload"))
+        {
+            continue;
+        }
+        let Some(href) = node.get_attribute("href").map(str::trim) else {
+            continue;
+        };
+        if href.is_empty() || href.starts_with("data:") {
+            continue;
+        }
+        let full_url = if href.starts_with("http://") || href.starts_with("https://") {
+            href.to_string()
+        } else if let Some(base) = sheet_base.or(page_url) {
+            base.join(href)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| href.to_string())
+        } else {
+            href.to_string()
+        };
+        if !subresource_allowed(page_url, &full_url) || blocked(&full_url) {
+            continue;
+        }
+        if seen.insert(full_url.clone()) {
+            out.push(full_url);
+            hints += 1;
+        }
+    }
     out
 }
 
