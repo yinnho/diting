@@ -402,6 +402,11 @@ pub struct MarkdownStyle {
     pub visibility_collapse: bool,
     pub own_visibility: bool,
     pub hides_contents: bool,
+    /// True when the element is out-of-flow positioned, clipped to <= 1px × 1px,
+    /// and hides overflow (the WCAG `.sr-only` / `.visually-hidden` pattern).
+    /// Combined with `aria-hidden="true"`, the element is invisible to both
+    /// sighted users and assistive technology and is suppressed from markdown.
+    pub visually_clipped: bool,
     pub is_sup: bool,
     pub is_sub: bool,
 }
@@ -410,7 +415,8 @@ pub struct MarkdownStyle {
 impl MarkdownStyle {
     fn from_computed(s: &diting_css::ComputedStyle) -> Self {
         use diting_css::{
-            ContentVisibility, Display, FlexDirection, PositionMode, VerticalAlign, Visibility,
+            ContentVisibility, Display, FlexDirection, Length, Overflow, PositionMode,
+            VerticalAlign, Visibility,
         };
         let display = s.display.unwrap_or(Display::Inline);
         let is_flex_col = display == Display::Flex
@@ -418,6 +424,13 @@ impl MarkdownStyle {
                 s.flex_direction,
                 Some(FlexDirection::Column | FlexDirection::ColumnReverse)
             );
+        let out_of_flow_positioned = matches!(
+            s.position,
+            Some(PositionMode::Absolute | PositionMode::Fixed)
+        );
+        let is_tiny = |len: Option<Length>| matches!(len, Some(Length::Px(px)) if px <= 1.0);
+        let overflow_clips = matches!(s.overflow_x, Some(Overflow::Hidden | Overflow::Clip))
+            && matches!(s.overflow_y, Some(Overflow::Hidden | Overflow::Clip));
         Self {
             display_none: display == Display::None,
             display_inline: display == Display::Inline,
@@ -426,15 +439,16 @@ impl MarkdownStyle {
             display_flex_row: display == Display::Flex && !is_flex_col,
             display_grid: display == Display::Grid && !s.display_inline_grid,
             display_inline_grid: display == Display::Grid && s.display_inline_grid,
-            out_of_flow_positioned: matches!(
-                s.position,
-                Some(PositionMode::Absolute | PositionMode::Fixed)
-            ),
+            out_of_flow_positioned,
             floated: s.float_side.is_some(),
             visibility_hidden: s.visibility == Some(Visibility::Hidden),
             visibility_collapse: s.visibility == Some(Visibility::Collapse),
             own_visibility: s.visibility_declared,
             hides_contents: s.content_visibility == Some(ContentVisibility::Hidden),
+            visually_clipped: out_of_flow_positioned
+                && is_tiny(s.width)
+                && is_tiny(s.height)
+                && overflow_clips,
             is_sup: s.vertical_align == Some(VerticalAlign::Super),
             is_sub: s.vertical_align == Some(VerticalAlign::Sub),
         }

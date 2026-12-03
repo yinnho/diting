@@ -19,6 +19,9 @@ pub(crate) fn needed<D: Dom + ?Sized>(
         };
         stack.push((children, depth));
         if let NodeKind::Element(tag) = dom.node_kind(node) {
+            if tag == "tr" && crate::table::is_empty_spacer_row(dom, node) {
+                continue;
+            }
             if matches!(
                 tag,
                 "table"
@@ -78,6 +81,9 @@ pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
         stack.push((children, depth));
         if let NodeKind::Element(tag) = dom.node_kind(node) {
             if tag == "table" {
+                continue;
+            }
+            if tag == "tr" && crate::table::is_empty_spacer_row(dom, node) {
                 continue;
             }
             if matches!(tag, "th" | "thead" | "caption") {

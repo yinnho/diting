@@ -101,36 +101,57 @@ impl<Id: Copy> Table<Id> {
         let row_node = node;
         let start = cells.len();
         let mut all_headers = true;
+        let mut row_cells: Vec<(Id, bool, bool)> = Vec::new();
         for node in dom.children(node).take_while(|_| depth + 1 < max_depth) {
             match dom.node_kind(node) {
                 NodeKind::Element(tag @ ("th" | "td")) => {
-                    if ["colspan", "rowspan"].iter().any(|name| {
-                        dom.attribute(node, name)
-                            .is_some_and(|span| has_cell_span(name, span))
-                    }) {
+                    let has_colspan = dom
+                        .attribute(node, "colspan")
+                        .is_some_and(|span| has_cell_span("colspan", span));
+                    let has_rowspan = dom
+                        .attribute(node, "rowspan")
+                        .is_some_and(|span| has_cell_span("rowspan", span));
+                    if has_rowspan {
                         return None;
                     }
-                    all_headers &= tag == "th";
-                    cells.push(Cell {
-                        node,
-                        depth: depth + 1,
-                        row: (cells.len() == start).then_some(row_node),
-                    });
-                    if !self.has_header && cells.len() - start > self.separators.len() {
-                        let align = dom.attribute(node, "align").unwrap_or_default().trim();
-                        self.separators.push(if align.eq_ignore_ascii_case("left") {
-                            ":---"
-                        } else if align.eq_ignore_ascii_case("right") {
-                            "---:"
-                        } else if align.eq_ignore_ascii_case("center") {
-                            ":---:"
-                        } else {
-                            "---"
-                        });
-                    }
+                    row_cells.push((node, tag == "th", has_colspan));
                 }
                 kind if ignorable(kind) => {}
                 _ => return None,
+            }
+        }
+        // Virtual-scroll / layout spacer rows (e.g. Quasar's `<td colspan="100"></td>`)
+        // carry a single empty cell solely to reserve vertical height. Skip them
+        // instead of aborting the entire table to raw HTML.
+        if row_cells.len() == 1
+            && !row_cells[0].1
+            && row_cells[0].2
+            && is_empty_cell(dom, row_cells[0].0)
+        {
+            self.defer_target(dom, row_node, cells.len());
+            return Some(());
+        }
+        for (node, is_th, has_colspan) in row_cells {
+            if has_colspan {
+                return None;
+            }
+            all_headers &= is_th;
+            cells.push(Cell {
+                node,
+                depth: depth + 1,
+                row: (cells.len() == start).then_some(row_node),
+            });
+            if !self.has_header && cells.len() - start > self.separators.len() {
+                let align = dom.attribute(node, "align").unwrap_or_default().trim();
+                self.separators.push(if align.eq_ignore_ascii_case("left") {
+                    ":---"
+                } else if align.eq_ignore_ascii_case("right") {
+                    "---:"
+                } else if align.eq_ignore_ascii_case("center") {
+                    ":---:"
+                } else {
+                    "---"
+                });
             }
         }
         let count = cells.len() - start;
@@ -237,6 +258,43 @@ fn separator_row(output: &mut String, separators: &[&str]) {
         output.push_str(separator);
         output.push_str(" |");
     }
+}
+
+/// True when `tr` is a pure virtual-scroll / layout spacer row: a single empty
+/// `<td>` with `colspan` (and no `rowspan > 1`) carrying no non-whitespace
+/// content or child elements.
+pub(crate) fn is_empty_spacer_row<D: Dom + ?Sized>(dom: &D, row: D::NodeId) -> bool {
+    let mut cell = None;
+    for child in dom.children(row) {
+        match dom.node_kind(child) {
+            NodeKind::Element("td") => {
+                if cell.is_some() {
+                    return false;
+                }
+                cell = Some(child);
+            }
+            kind if ignorable(kind) => {}
+            _ => return false,
+        }
+    }
+    let Some(td) = cell else {
+        return false;
+    };
+    let has_colspan = dom
+        .attribute(td, "colspan")
+        .is_some_and(|span| has_cell_span("colspan", span));
+    let has_rowspan = dom
+        .attribute(td, "rowspan")
+        .is_some_and(|span| has_cell_span("rowspan", span));
+    has_colspan && !has_rowspan && is_empty_cell(dom, td)
+}
+
+fn is_empty_cell<D: Dom + ?Sized>(dom: &D, cell: D::NodeId) -> bool {
+    dom.children(cell).all(|child| match dom.node_kind(child) {
+        NodeKind::Text(text) => text.trim_matches(is_space).is_empty(),
+        NodeKind::Other => true,
+        _ => false,
+    })
 }
 
 fn ignorable(kind: NodeKind<'_>) -> bool {

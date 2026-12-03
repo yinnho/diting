@@ -226,6 +226,24 @@ pub fn is_cn_direct_host(host: &str) -> bool {
         "cctv.com",
         "2345.com",
         "cnki.net",
+        // Major domestic CN static/image/video CDNs so Foreign mode routes
+        // their subresources direct at t=0 without paying a 1.2s hedge delay.
+        "zhimg.com",
+        "hdslb.com",
+        "bdstatic.com",
+        "gtimg.com",
+        "byteimg.com",
+        "bytedstatic.com",
+        "pstatp.com",
+        "qhimg.com",
+        "sinaimg.cn",
+        "qpic.cn",
+        "aliyuncs.com",
+        "myqcloud.com",
+        "baidustatic.com",
+        "360buyimg.com",
+        "tbcdn.cn",
+        "mmcdn.cn",
     ];
     CN_APEX_DOMAINS
         .iter()

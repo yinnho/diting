@@ -115,7 +115,13 @@ impl<'a> Writer<'a> {
         self.flush_pending_text();
         self.flush_code();
         if self.last_link < serial {
-            self.prepare_inline('[');
+            let is_fragment_only = matches!(
+                self.desired.last(),
+                Some(Style::Link { href, .. }) if href.starts_with('#')
+            );
+            if !is_fragment_only {
+                self.prepare_inline('[');
+            }
         }
         self.pop_style();
     }

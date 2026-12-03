@@ -184,8 +184,15 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     dom.node_kind(node),
                     NodeKind::Element("tr" | "thead" | "tbody" | "tfoot")
                 );
+            let aria_and_visually_hidden = values.visually_clipped
+                && dom
+                    .attribute(node, "aria-hidden")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
             if collapsed_table_part
-                || (values.display_none && !in_source && !disclosure_root && !disclosure_path)
+                || ((values.display_none || aria_and_visually_hidden)
+                    && !in_source
+                    && !disclosure_root
+                    && !disclosure_path)
                 || (parent_is_disclosure_path && !disclosure_root && !disclosure_path)
                 || (parent.is_some_and(|p| suppressed.contains(&p) || hidden_contents.contains(&p))
                     && !disclosure_root
