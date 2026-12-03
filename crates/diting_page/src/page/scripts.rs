@@ -647,14 +647,28 @@ impl Page {
         // ran without it and the app reported /i/script-load-failure.
         // SCRIPT_FETCH_BACKSTOP bounds a body that trickles forever.
         const SCRIPT_FETCH_BACKSTOP: tokio::time::Duration = tokio::time::Duration::from_secs(120);
+        // Once every parse-blocking/defer script has landed, give remaining
+        // `<script async>` scripts a brief grace window so fast CDN/local async
+        // scripts still land while slow third-party async trackers/widgets
+        // cannot hold the whole page up to the 10s script deadline.
+        const ASYNC_ONLY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(400);
         let fetch_backstop = script_deadline
             + SCRIPT_FETCH_BACKSTOP
                 .saturating_sub(tokio::time::Duration::from_millis(script_deadline_ms));
         let mut fetch_stream = std::pin::pin!(fetch_stream);
         let mut fetch_results: Vec<_> = Vec::with_capacity(external_total);
         let mut cut = false;
+        let mut async_only_since: Option<tokio::time::Instant> = None;
         loop {
             let now = tokio::time::Instant::now();
+            let any_blocking_pending = (0..external_total).any(|k| blocking[k] && !settled[k]);
+            if !any_blocking_pending {
+                let since = *async_only_since.get_or_insert(now);
+                if now.duration_since(since) >= ASYNC_ONLY_GRACE {
+                    cut = true;
+                    break;
+                }
+            }
             if now >= script_deadline {
                 let live = (0..external_total).any(|k| {
                     blocking[k]

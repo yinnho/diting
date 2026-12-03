@@ -333,6 +333,42 @@ impl StealthHttpClient {
             .expect("failed to build wreq stealth client")
     }
 
+    /// Process-global shared pool for proxied stealth `diting_wire::Client`s
+    /// (which carry no per-context SSRF flag). Reuses BoringSSL TLS contexts
+    /// and HTTP/2 connection pools across pages with the same `(proxy, os, profile)`.
+    fn shared_proxied_stealth_client(
+        proxy_url: &str,
+        os_override: Option<diting_profiles::Platform>,
+        emulation: diting_profiles::Profile,
+    ) -> diting_wire::Client {
+        const MAX_POOLS: usize = 32;
+        type PoolMap = Mutex<HashMap<(String, String, String), diting_wire::Client>>;
+        static STEALTH_POOLS: std::sync::LazyLock<PoolMap> =
+            std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+        let os_key = format!("{os_override:?}");
+        let emu_key = format!("{emulation:?}");
+        let key = (proxy_url.to_string(), os_key, emu_key);
+        {
+            let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = pools.get(&key) {
+                return existing.clone();
+            }
+        }
+        let built =
+            Self::build_stealth_client_with_os(Some(proxy_url), os_override, emulation, None);
+        let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = pools.get(&key) {
+            return existing.clone();
+        }
+        if pools.len() >= MAX_POOLS {
+            if let Some(evict) = pools.keys().next().cloned() {
+                pools.remove(&evict);
+            }
+        }
+        pools.insert(key, built.clone());
+        built
+    }
+
     pub fn with_proxy(cookie_jar: Arc<CookieJar>, proxy_url: Option<&str>) -> Self {
         Self::with_proxy_and_os(cookie_jar, proxy_url, None)
     }
@@ -367,8 +403,8 @@ impl StealthHttpClient {
         // same cell `validate_url` consults, so the two doors can never
         // disagree about what is allowed.
         let allow_flag = Arc::new(AtomicBool::new(false));
-        let proxied_client = proxy_url
-            .map(|_| Self::build_stealth_client_with_os(proxy_url, os_override, emulation, None));
+        let proxied_client =
+            proxy_url.map(|p| Self::shared_proxied_stealth_client(p, os_override, emulation));
         let direct_client = Self::build_stealth_client_with_os(
             None,
             os_override,
@@ -377,7 +413,7 @@ impl StealthHttpClient {
         );
         let auto_proxied_client = if proxy_url.is_none() {
             diting_env::env_knobs::proxy_from_env()
-                .map(|p| Self::build_stealth_client_with_os(Some(&p), os_override, emulation, None))
+                .map(|p| Self::shared_proxied_stealth_client(&p, os_override, emulation))
         } else {
             None
         };

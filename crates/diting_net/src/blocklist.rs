@@ -54,7 +54,27 @@ pub fn block_trackers_from_env() -> bool {
     }
 }
 
-static EXTRA_DOMAINS: &[&str] = &[];
+static EXTRA_DOMAINS: &[&str] = &[
+    // Pure analytics, telemetry, APM, and cookie-consent CMP endpoints that
+    // never produce primary document content and frequently stall page load.
+    "analytics.python.org",
+    "collector.github.com",
+    "ibytedapm.com",
+    "mon.snssdk.com",
+    "mcs.snssdk.com",
+    "cdn.cookielaw.org",
+    "geolocation.onetrust.com",
+    "static.fastcmp.com",
+    "flashb.id",
+    "sparteo.com",
+    "prebid.a-mo.net",
+    "bliink.io",
+    "browser.sentry-cdn.com",
+    "sentry.io",
+    "plausible.io",
+    "us.i.posthog.com",
+    "eu.i.posthog.com",
+];
 
 #[cfg(test)]
 mod tests {
