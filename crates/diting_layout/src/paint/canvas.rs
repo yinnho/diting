@@ -148,10 +148,32 @@ impl ClipShape {
     }
 }
 
+/// Largest canvas surface allocated, in pixels (1 GiB of RGBA8). A request
+/// past it (or whose area overflows) yields an empty 0×0 canvas — every
+/// primitive then clips to nothing — instead of aborting on allocation.
+pub const MAX_CANVAS_PX: usize = 1 << 28;
+
+/// `true` when a `w × h` surface fits [`MAX_CANVAS_PX`].
+pub fn canvas_fits_budget(width: usize, height: usize) -> bool {
+    width
+        .checked_mul(height)
+        .is_some_and(|px| px <= MAX_CANVAS_PX)
+}
+
 impl Canvas {
+    /// Clamp requested dimensions to the allocation budget (0×0 when over).
+    fn budgeted(width: usize, height: usize) -> (usize, usize) {
+        if canvas_fits_budget(width, height) {
+            (width, height)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// A canvas pre-filled with an opaque color (the page background stand-in
     /// — this slice models no html/body propagation yet).
     pub fn new_filled(width: usize, height: usize, color: [u8; 4]) -> Self {
+        let (width, height) = Self::budgeted(width, height);
         let mut data = vec![0u8; width * height * 4];
         for px in data.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&color);
@@ -170,6 +192,7 @@ impl Canvas {
     /// the transform (text/svg/replaced ink keeps its own rasterizer, which
     /// only knows how to write axis-aligned integer pixels).
     pub fn new_transparent(width: usize, height: usize) -> Self {
+        let (width, height) = Self::budgeted(width, height);
         Self {
             width,
             height,

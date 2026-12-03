@@ -13,51 +13,68 @@ pub(crate) fn substitute_vars(
     if depth > MAX_DEPTH {
         return None;
     }
-    let lower = value.to_ascii_lowercase();
-    let Some(start) = lower.find("var(") else {
+    // Fast path: no reference at all.
+    if !value.to_ascii_lowercase().contains("var(") {
         return Some(value.to_string());
-    };
-    // Walk to the matching close paren. `start`/`end` are byte offsets of
-    // ASCII chars, so slicing between them is char-boundary safe; interior
-    // UTF-8 bytes (>= 0x80) never match the ASCII delimiters.
-    let bytes = value.as_bytes();
-    let mut level = 0usize;
-    let mut end = None;
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => level += 1,
-            b')' => {
-                level -= 1;
-                if level == 0 {
-                    end = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
     }
-    let end = end?;
-    // Inside the parens: `--name` + optional `, fallback`.
-    let inner = &value[start + 4..end];
-    let (name, fallback) = match split_top_comma(inner) {
-        Some((n, f)) => (n.trim(), Some(f)),
-        None => (inner.trim(), None),
-    };
-    let head = &value[..start];
-    let tail = &value[end + 1..];
-    let replacement = match super::props::lookup(custom, name) {
-        Some(v) => substitute_vars(&v, custom, depth + 1)?,
-        None => {
-            let f = fallback?;
-            substitute_vars(f.trim(), custom, depth + 1)?
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("var(") else {
+            out.push_str(rest);
+            break;
+        };
+        // Walk to the matching close paren. `start`/`end` are byte offsets
+        // of ASCII chars, so slicing between them is char-boundary safe;
+        // interior UTF-8 bytes (>= 0x80) never match the ASCII delimiters.
+        let bytes = rest.as_bytes();
+        let mut level = 0usize;
+        let mut end = None;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => level += 1,
+                b')' => {
+                    level -= 1;
+                    if level == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
         }
-    };
-    // The tail may contain further var() references.
-    let tail = substitute_vars(tail, custom, depth)?;
-    Some(format!("{head}{replacement}{tail}"))
+        let end = end?;
+        // Inside the parens: `--name` + optional `, fallback`.
+        let inner = &rest[start + 4..end];
+        let (name, fallback) = match split_top_comma(inner) {
+            Some((n, f)) => (n.trim(), Some(f)),
+            None => (inner.trim(), None),
+        };
+        let replacement = match super::props::lookup(custom, name) {
+            Some(v) => substitute_vars(&v, custom, depth + 1)?,
+            None => {
+                let f = fallback?;
+                substitute_vars(f.trim(), custom, depth + 1)?
+            }
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&replacement);
+        if out.len() > MAX_SUBSTITUTED_LEN {
+            return None;
+        }
+        // The tail may contain further var() references.
+        rest = &rest[end + 1..];
+    }
+    (out.len() <= MAX_SUBSTITUTED_LEN).then_some(out)
 }
+
+/// Cap on a fully substituted value. Exceeding it (e.g. the exponential
+/// `--b: var(--a) var(--a); --c: var(--b) var(--b); …` blow-up) makes the
+/// value invalid at computed-value time instead of exhausting memory.
+const MAX_SUBSTITUTED_LEN: usize = 64 * 1024;
 
 /// Split at the first top-level comma (outside parens/quotes) — used to
 /// separate a var() fallback, which may itself contain commas and nested
@@ -82,4 +99,36 @@ fn split_top_comma(s: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::substitute_vars;
+    use std::collections::HashMap;
+
+    #[test]
+    fn many_refs_substitute_iteratively() {
+        let mut custom = HashMap::new();
+        custom.insert("--a".to_string(), "1px".to_string());
+        let value = "var(--a) ".repeat(5000);
+        let out = substitute_vars(&value, &custom, 0).expect("resolves");
+        assert_eq!(out, "1px ".repeat(5000));
+    }
+
+    #[test]
+    fn exponential_expansion_is_invalid() {
+        let mut custom = HashMap::new();
+        custom.insert("--v0".to_string(), "x".repeat(64));
+        for i in 1..=8 {
+            custom.insert(
+                format!("--v{i}"),
+                format!("var(--v{p}) var(--v{p}) var(--v{p}) var(--v{p})", p = i - 1),
+            );
+        }
+        assert!(substitute_vars("var(--v8)", &custom, 0).is_none());
+        assert_eq!(
+            substitute_vars("a var(--v0) b", &custom, 0).as_deref(),
+            Some(format!("a {} b", "x".repeat(64)).as_str())
+        );
+    }
 }

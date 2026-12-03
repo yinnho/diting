@@ -661,8 +661,18 @@ impl FontBook {
         // above the line box, so anchor on baseline ± metrics, not the box.
         let top = (baseline - m.ascent).floor() - 1.0;
         let bottom = (baseline + m.descent).ceil() + 1.0;
-        let height = (bottom - top).max(1.0) as usize;
-        let width = self.advance_width(text, font_size, bold, mono, han).ceil() as usize + 2;
+        let Some((width, height)) = glyph_tile_dims(
+            self.advance_width(text, font_size, bold, mono, han),
+            bottom - top,
+        ) else {
+            return TextRaster {
+                width: 0,
+                height: 0,
+                baseline: 0.0,
+                top: 0.0,
+                data: Vec::new(),
+            };
+        };
 
         let mut alpha = vec![0u8; width * height];
         let mut layer = self.color_layer_for(text, bold, mono, han, width, height);
@@ -886,8 +896,12 @@ impl FontBook {
             .collect();
         let top = (baselines[0] - m.ascent).floor() - 1.0;
         let bottom = (baselines[baselines.len() - 1] + m.descent).ceil() + 1.0;
-        let height = (bottom - top).max(1.0) as usize;
-        let width = lines.iter().map(|l| l.width).fold(0.0, f32::max).ceil() as usize + 2;
+        let Some((width, height)) = glyph_tile_dims(
+            lines.iter().map(|l| l.width).fold(0.0, f32::max),
+            bottom - top,
+        ) else {
+            return empty();
+        };
 
         let mut alpha = vec![0u8; width * height];
         // One color layer for the whole tile: every line's fallback glyphs
@@ -1373,6 +1387,26 @@ impl RasterCache {
         RASTER_CACHE_HITS.store(0, Ordering::Relaxed);
         RASTER_CACHE_MISSES.store(0, Ordering::Relaxed);
     }
+}
+
+/// Largest glyph tile rasterized, in pixels (64 MiB of coverage). Tiles
+/// are sized from the font-size and run advance, so a huge or non-finite
+/// size would otherwise allocate without bound.
+const MAX_GLYPH_TILE_PX: usize = 1 << 26;
+
+/// Tile `(width, height)` for a run of `advance` px over a `span` px extent
+/// (one px slack each side horizontally); `None` when either is non-finite
+/// or the area overflows the [`MAX_GLYPH_TILE_PX`] budget.
+fn glyph_tile_dims(advance: f32, span: f32) -> Option<(usize, usize)> {
+    if !advance.is_finite() || !span.is_finite() {
+        return None;
+    }
+    let width = (advance.ceil().max(0.0) as usize).saturating_add(2);
+    let height = span.max(1.0) as usize;
+    width
+        .checked_mul(height)
+        .is_some_and(|px| px <= MAX_GLYPH_TILE_PX)
+        .then_some((width, height))
 }
 
 /// One rasterized text tile: what the rasterizers below return and what the

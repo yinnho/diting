@@ -320,6 +320,7 @@ pub fn cascade_element(
             .map(|d| font_size_px(d, parent_fs, root_font_size, viewport))
             .unwrap_or(parent_fs)
     };
+    let own_fs = crate::apply_visual::sanitize_font_size(own_fs, parent_fs);
     style.font_size = Some(own_fs);
     let fonts = FontCtx {
         own: own_fs,

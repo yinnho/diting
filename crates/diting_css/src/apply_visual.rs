@@ -728,6 +728,24 @@ pub(crate) fn apply_box_model(
     })
 }
 
+/// Largest computed font-size in px. Glyph rasterisation sizes buffers from
+/// the font-size, so an unbounded (or non-finite) value would allocate
+/// without limit; 10000px is far past anything a real page renders.
+pub(crate) const MAX_FONT_SIZE_PX: f32 = 10_000.0;
+
+/// Clamp a resolved font-size to `[0, MAX_FONT_SIZE_PX]`; a non-finite size
+/// falls back to `fallback` (the parent's size, or the 16px default).
+pub(crate) fn sanitize_font_size(px: f32, fallback: f32) -> f32 {
+    let px = if px.is_finite() {
+        px
+    } else if fallback.is_finite() {
+        fallback
+    } else {
+        16.0
+    };
+    px.clamp(0.0, MAX_FONT_SIZE_PX)
+}
+
 /// `apply_one` family: font-size, width/height, text alignment and spacing.
 /// `None` = not this family's property; the caller tries the next one.
 pub(crate) fn apply_text_sizing(
@@ -747,7 +765,8 @@ pub(crate) fn apply_text_sizing(
             parse_font_size_len(v)
                 .map(|l| {
                     if let CssLength::Px(px) = l {
-                        style.font_size = Some(px)
+                        let fallback = style.font_size.unwrap_or(16.0);
+                        style.font_size = Some(sanitize_font_size(px, fallback))
                     }
                 })
                 .is_some()

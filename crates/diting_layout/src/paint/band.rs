@@ -380,6 +380,11 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                         continue;
                     }
                     let (w, h) = (w as usize, h as usize);
+                    if !super::canvas::canvas_fits_budget(w, h) {
+                        // Over the scratch budget: skip the element rather
+                        // than allocate (or blit from) a degenerate tile.
+                        continue;
+                    }
                     let mut scratch = Canvas::new_transparent(w, h);
                     if let Some(widget) = widget {
                         paint_form_widget(
@@ -526,6 +531,11 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     // (dx/dy = the local origin lands it at (0, 0)), then
                     // blit through the bracket.
                     let (w, h) = (w as usize, h as usize);
+                    if !super::canvas::canvas_fits_budget(w, h) {
+                        // Over the scratch budget: skip the element rather
+                        // than allocate (or blit from) a degenerate tile.
+                        continue;
+                    }
                     let mut scratch = Canvas::new_transparent(w, h);
                     crate::svg::paint_svg(
                         render,

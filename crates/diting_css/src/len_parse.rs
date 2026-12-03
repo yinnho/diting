@@ -252,7 +252,7 @@ fn track_math_size(tok: &str, fonts: &FontCtx) -> Option<TrackSize> {
         return None;
     }
     let mut nodes = Vec::new();
-    let root = push_math(&mut nodes, tok, fonts)?;
+    let root = push_math(&mut nodes, tok, fonts, 0)?;
     if nodes.len() > 8 {
         return None;
     }
@@ -276,7 +276,12 @@ fn math_fn_op(tok: &str) -> Option<u8> {
     }
 }
 
-fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx) -> Option<u8> {
+fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx, depth: u32) -> Option<u8> {
+    // Nested min()/max()/clamp() beyond this is rejected, not recursed.
+    const MAX_MATH_DEPTH: u32 = 32;
+    if depth > MAX_MATH_DEPTH {
+        return None;
+    }
     if let Some(op) = math_fn_op(tok) {
         let name = match op {
             1 => "min",
@@ -290,7 +295,7 @@ fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx) -> Option<u8
         }
         let mut kids = [0u8; 8];
         for (i, arg) in src.iter().enumerate() {
-            kids[i] = push_math(nodes, arg, fonts)?;
+            kids[i] = push_math(nodes, arg, fonts, depth + 1)?;
         }
         let idx = nodes.len();
         if idx > u8::MAX as usize {

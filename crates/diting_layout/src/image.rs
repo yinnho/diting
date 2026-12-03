@@ -243,8 +243,21 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     }
 }
 
+/// Largest decoded image accepted, in pixels (64 MP ⇒ 256 MiB of RGBA8).
+/// Headers declaring more are rejected before any buffer is allocated, so a
+/// tiny file claiming 65535×65535 cannot force a multi-GiB allocation.
+pub const MAX_DECODED_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Per-side cap handed to zune-jpeg (its own header check).
+const MAX_JPEG_SIDE: usize = 16384;
+
+/// `true` when a `w × h` image fits the decode budget.
+fn dims_within_budget(w: u64, h: u64) -> bool {
+    w.checked_mul(h).is_some_and(|px| px <= MAX_DECODED_PIXELS)
+}
+
 /// Decode JPEG bytes to RGBA8 through zune-jpeg, mirroring image 0.25.10's
-/// wrapper (#42 ④): non-strict, no dimension cap, output colorspace = the
+/// wrapper (#42 ④): non-strict, dimension-capped (16384/side, 64 MP), output colorspace = the
 /// input's when it is one of RGB/RGBA/Luma/LumaA (else RGB), then promoted
 /// to RGBA.
 pub fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
@@ -254,11 +267,14 @@ pub fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
 
     let options = DecoderOptions::default()
         .set_strict_mode(false)
-        .set_max_width(usize::MAX)
-        .set_max_height(usize::MAX);
+        .set_max_width(MAX_JPEG_SIDE)
+        .set_max_height(MAX_JPEG_SIDE);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().ok()?;
     let (width, height) = decoder.dimensions()?;
+    if !dims_within_budget(width as u64, height as u64) {
+        return None;
+    }
     let orig = decoder.input_colorspace()?;
     let output = match orig {
         ColorSpace::RGB | ColorSpace::RGBA | ColorSpace::Luma | ColorSpace::LumaA => orig,
@@ -303,6 +319,9 @@ pub fn decode_jpeg(bytes: &[u8]) -> Option<DecodedImage> {
 pub fn decode_webp(bytes: &[u8]) -> Option<DecodedImage> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
     let (w, h) = decoder.dimensions();
+    if !dims_within_budget(u64::from(w), u64::from(h)) {
+        return None;
+    }
     let has_alpha = decoder.has_alpha();
     let mut buf = vec![0u8; decoder.output_buffer_size()?];
     decoder.read_image(&mut buf).ok()?;
@@ -331,6 +350,9 @@ pub fn decode_gif(bytes: &[u8]) -> Option<DecodedImage> {
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut reader = options.read_info(bytes).ok()?;
     let (w, h) = (u32::from(reader.width()), u32::from(reader.height()));
+    if !dims_within_budget(u64::from(w), u64::from(h)) {
+        return None;
+    }
     let mut canvas = vec![0u8; w as usize * h as usize * 4];
     let frame = reader.read_next_frame().ok()??;
     let (fw, fh) = (frame.width as usize, frame.height as usize);
@@ -357,6 +379,12 @@ pub fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
     let mut decoder = diting_png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(diting_png::Transformations::EXPAND);
     let mut reader = decoder.read_info().ok()?;
+    {
+        let info = reader.info();
+        if !dims_within_budget(u64::from(info.width), u64::from(info.height)) {
+            return None;
+        }
+    }
     let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
@@ -504,6 +532,26 @@ pub fn select_srcset_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gif_bytes(w: u16, h: u16) -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend_from_slice(&w.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        b.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        b.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        b.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00, 0x3B]);
+        b
+    }
+
+    #[test]
+    fn oversized_image_headers_are_rejected_before_alloc() {
+        assert!(dims_within_budget(8192, 8192));
+        assert!(!dims_within_budget(8193, 8192));
+        assert!(!dims_within_budget(u64::MAX, 2));
+        let small = decode_bytes(&gif_bytes(1, 1)).expect("1x1 gif decodes");
+        assert_eq!((small.width, small.height), (1, 1));
+        assert!(decode_bytes(&gif_bytes(65535, 65535)).is_none());
+    }
 
     /// Round-trip: encode a two-quadrant RGBA PNG, wrap it in a data URL,
     /// decode it back — bytes and dimensions identical.

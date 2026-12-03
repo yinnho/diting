@@ -18,10 +18,18 @@ pub fn supports_condition_applies(condition: &str) -> bool {
         .or_else(|| condition.strip_prefix("supports"))
         .unwrap_or(condition)
         .trim();
-    eval_supports(condition).unwrap_or(false)
+    eval_supports(condition, 0).unwrap_or(false)
 }
 
-fn eval_supports(condition: &str) -> Option<bool> {
+/// Nesting cap for `not` / parenthesised groups; deeper conditions are
+/// treated as unsupported instead of recursing until the stack overflows.
+const MAX_SUPPORTS_DEPTH: u32 = 32;
+
+fn eval_supports(condition: &str, depth: u32) -> Option<bool> {
+    if depth > MAX_SUPPORTS_DEPTH {
+        return None;
+    }
+    let depth = depth + 1;
     let condition = condition.trim();
     if condition.is_empty() {
         return None;
@@ -29,17 +37,17 @@ fn eval_supports(condition: &str) -> Option<bool> {
     // Unwrap one enclosing parenthesized group: `(...)` or `((a) and (b))`.
     if condition.starts_with('(') && condition.ends_with(')') && balanced_inner_is_whole(condition)
     {
-        return eval_supports(&condition[1..condition.len() - 1]);
+        return eval_supports(&condition[1..condition.len() - 1], depth);
     }
     if let Some(rest) = strip_keyword(condition, "not") {
-        return eval_supports(rest).map(|r| !r);
+        return eval_supports(rest, depth).map(|r| !r);
     }
     if let Some(parts) = split_top_level_keyword(condition, "or") {
-        let results: Option<Vec<bool>> = parts.iter().map(|p| eval_supports(p)).collect();
+        let results: Option<Vec<bool>> = parts.iter().map(|p| eval_supports(p, depth)).collect();
         return results.map(|rs| rs.iter().any(|&b| b));
     }
     if let Some(parts) = split_top_level_keyword(condition, "and") {
-        let results: Option<Vec<bool>> = parts.iter().map(|p| eval_supports(p)).collect();
+        let results: Option<Vec<bool>> = parts.iter().map(|p| eval_supports(p, depth)).collect();
         return results.map(|rs| rs.iter().all(|&b| b));
     }
     // Leaf: selector probes. `CSS.supports(':hover')` / `selector(:has(a))`

@@ -56,6 +56,7 @@ pub fn eval_calc_with(expr: &str, fonts: &FontCtx, base: Option<f32>) -> Option<
         i: 0,
         fonts,
         base,
+        depth: 0,
     };
     let v = p.expr_value()?;
     p.skip_ws();
@@ -101,7 +102,7 @@ pub fn eval_math_call(v: &str, fonts: &FontCtx) -> Option<Length> {
 
 pub fn eval_math_call_with(v: &str, fonts: &FontCtx, base: Option<f32>) -> Option<Length> {
     let t = v.trim();
-    if t.len() >= 6 && t[..5].eq_ignore_ascii_case("calc(") && t.ends_with(')') {
+    if t.len() >= 6 && has_prefix_ci(t, "calc(") && t.ends_with(')') {
         return eval_calc_with(&t[5..t.len() - 1], fonts, base);
     }
     // The Values-4 functions (round/mod/rem/abs/sign/sqrt/pow/hypot/exp/log/
@@ -110,11 +111,7 @@ pub fn eval_math_call_with(v: &str, fonts: &FontCtx, base: Option<f32>) -> Optio
         "round(", "mod(", "rem(", "abs(", "sign(", "sqrt(", "pow(", "hypot(", "exp(", "log(",
         "sin(", "cos(", "tan(", "asin(", "acos(", "atan2(", "atan(",
     ];
-    if t.ends_with(')')
-        && FNS
-            .iter()
-            .any(|f| t.len() > f.len() && t[..f.len()].eq_ignore_ascii_case(f))
-    {
+    if t.ends_with(')') && FNS.iter().any(|f| t.len() > f.len() && has_prefix_ci(t, f)) {
         return eval_calc_with(t, fonts, base);
     }
     for (prefix, f) in [
@@ -123,12 +120,13 @@ pub fn eval_math_call_with(v: &str, fonts: &FontCtx, base: Option<f32>) -> Optio
         ("clamp(", MathFn::Clamp),
     ] {
         let pl = prefix.len();
-        if t.len() > pl && t[..pl].eq_ignore_ascii_case(prefix) && t.ends_with(')') {
+        if t.len() > pl && has_prefix_ci(t, prefix) && t.ends_with(')') {
             let mut p = CalcParser {
                 s: &t.as_bytes()[pl..],
                 i: 0,
                 fonts,
                 base,
+                depth: 0,
             };
             let v = p.math_args_value(f)?;
             p.skip_ws();
@@ -141,12 +139,27 @@ pub fn eval_math_call_with(v: &str, fonts: &FontCtx, base: Option<f32>) -> Optio
     None
 }
 
+/// Byte-wise ASCII case-insensitive prefix test. Never slices `t` at a
+/// non-char boundary (a `t[..n]` slice panics on multi-byte input such as
+/// `aaa€€`); when it returns true the prefix is ASCII, so `t[n..]` is safe.
+fn has_prefix_ci(t: &str, prefix: &str) -> bool {
+    t.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Nesting cap for parenthesised / functional sub-expressions; deeper input
+/// is rejected rather than recursing until the stack overflows.
+const MAX_CALC_DEPTH: u32 = 32;
+
 struct CalcParser<'a> {
     s: &'a [u8],
     i: usize,
     fonts: &'a FontCtx,
     /// Percentage base in px (the containing block), when known.
     base: Option<f32>,
+    /// Current factor nesting depth (bounded by `MAX_CALC_DEPTH`).
+    depth: u32,
 }
 
 impl CalcParser<'_> {
@@ -368,6 +381,16 @@ impl CalcParser<'_> {
     }
 
     fn factor_value(&mut self) -> Option<CalcVal> {
+        if self.depth >= MAX_CALC_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let v = self.factor_value_inner();
+        self.depth -= 1;
+        v
+    }
+
+    fn factor_value_inner(&mut self) -> Option<CalcVal> {
         self.skip_ws();
         if self.eat(b'(') {
             let v = self.expr_value()?;
@@ -787,5 +810,31 @@ pub fn eval_width_expr(expr: &str, base: f32) -> Option<f32> {
     match eval_math_call_with(expr, &FontCtx::default(), Some(base))? {
         Length::Px(px) => Some(px),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    #[test]
+    fn multibyte_value_does_not_panic() {
+        let f = FontCtx::default();
+        for v in ["aaa€€", "€", "ab€", "mi€€", "clam€€€", "atan€€", "calc€€€)"]
+        {
+            assert!(eval_math_call(v, &f).is_none(), "{v}");
+        }
+        assert_eq!(eval_math_call("CALC(1px + 2px)", &f), Some(Length::Px(3.0)));
+    }
+
+    #[test]
+    fn deep_nesting_is_rejected() {
+        let f = FontCtx::default();
+        let deep = format!("calc({}1px{})", "(".repeat(100_000), ")".repeat(100_000));
+        assert!(eval_math_call(&deep, &f).is_none());
+        let deep_min = format!("{}1px{}", "min(".repeat(50_000), ")".repeat(50_000));
+        assert!(eval_math_call(&deep_min, &f).is_none());
+        let shallow = format!("calc({}1px{})", "(".repeat(10), ")".repeat(10));
+        assert_eq!(eval_math_call(&shallow, &f), Some(Length::Px(1.0)));
     }
 }
