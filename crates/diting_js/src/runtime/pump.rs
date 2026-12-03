@@ -179,6 +179,17 @@ impl super::JsRuntime {
             if wd.fired() {
                 break;
             }
+            // When the event loop returned idle immediately (no pending timers
+            // or ops) without satisfying `done_check`, `timeout()` never slept.
+            // Sleep `tick_ms` (clamped to remaining budget) so an unsettled
+            // promise never busy-spins at 100% CPU.
+            if matches!(ran, Ok(Ok(false))) {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(left.min(tokio::time::Duration::from_millis(tick_ms))).await;
+            }
             // Backoff so a hung promise doesn't burn CPU. Caps at 50ms;
             // worst case we miss the result by <50ms.
             if tick_ms < 50 {

@@ -161,6 +161,12 @@ impl Page {
                 return;
             }
             let remaining = (deadline - now).as_millis() as u64;
+            if remaining == 0 {
+                // Sub-millisecond tail: `settle_until_idle(0)` would time out
+                // immediately without sleeping and spin until `deadline`.
+                tokio::time::sleep_until(deadline).await;
+                return;
+            }
             let idle = self.settle_until_idle(remaining).await;
             if self.track_busy_window() {
                 // Frozen mid-slice: stop feeding the loop for this slice.

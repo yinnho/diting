@@ -329,6 +329,7 @@ impl Page {
         let deadline = started + tokio::time::Duration::from_millis(500);
         let dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
         let mut idle_count = 0u32;
+        let mut idle_sleep_ms = 1u64;
         loop {
             let now = tokio::time::Instant::now();
             // ES import() only. A dead <link rel=stylesheet> re-fetch also
@@ -356,10 +357,12 @@ impl Page {
                     tokio::task::yield_now().await;
                 } else {
                     idle_count = 0;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(idle_sleep_ms)).await;
+                    idle_sleep_ms = (idle_sleep_ms * 2).min(16);
                 }
             } else {
                 idle_count = 0;
+                idle_sleep_ms = 1;
                 // The loop is parked on a far-off timer, not on work:
                 // when nothing is in flight and nothing fires inside
                 // the rest of the fast-path window, waiting it out
