@@ -345,6 +345,10 @@ fn compute_styles_impl(
         memo: &mut Option<style_memo::MemoRun>,
         parent_version: Option<u64>,
     ) {
+        const MAX_CASCADE_DEPTH: usize = 512;
+        if depth > MAX_CASCADE_DEPTH {
+            return;
+        }
         let Some(tag) = tree
             .with_node(nid, |n| n.as_element().map(|e| e.local.to_string()))
             .flatten()

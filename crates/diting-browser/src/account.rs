@@ -554,23 +554,25 @@ pub async fn verify(
     });
 
     let use_proxy = record["use_proxy"].as_bool().unwrap_or(false);
-    let mut mgr = crate::session::SESSIONS.lock().await;
-    mgr.evict_expired();
-    // No start_url: the Navigate below is the initial load (awaited), so
-    // the predicate never races an in-flight goto.
-    let sid = mgr.create(
-        None,
-        use_proxy,
-        vec![],
-        None,
-        None,
-        None,
-        false,
-        false,
-        Some((owner.to_string(), name.to_string())),
-    );
-    let outcome = run_verify_probe(&mut mgr, &sid, &vurl, &pred).await;
-    mgr.close(&sid);
+    let sid = {
+        let mut mgr = crate::session::SESSIONS.lock().await;
+        mgr.evict_expired();
+        // No start_url: the Navigate below is the initial load (awaited), so
+        // the predicate never races an in-flight goto.
+        mgr.create(
+            None,
+            use_proxy,
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some((owner.to_string(), name.to_string())),
+        )
+    };
+    let outcome = run_verify_probe(&sid, &vurl, &pred).await;
+    crate::session::SESSIONS.lock().await.close(&sid);
 
     let verdict = match outcome {
         Ok(v) => v,
@@ -604,11 +606,7 @@ pub async fn verify(
 /// Mount host-matched anti-tear recipes before an account probe navigates
 /// (`taobao-block-everyhelp` on TB/tmall, `xhs-sign` logout fuse on XHS).
 /// Empty when the host has no known cookie-killing widget (PDD / doudian).
-async fn mount_probe_shields(
-    mgr: &mut crate::session::SessionManager,
-    sid: &str,
-    url: &str,
-) -> Result<Vec<&'static str>, String> {
+async fn mount_probe_shields(sid: &str, url: &str) -> Result<Vec<&'static str>, String> {
     let names = crate::session::preload_recipes::probe_shield_recipes(url);
     if names.is_empty() {
         return Ok(names);
@@ -619,7 +617,7 @@ async fn mount_probe_shields(
             .ok_or_else(|| format!("probe shield recipe missing: {name}"))?;
         scripts.push(src.to_string());
     }
-    mgr.send(sid, |reply| crate::session::SessionCommand::SetPreload {
+    crate::session::send_command(sid, |reply| crate::session::SessionCommand::SetPreload {
         scripts,
         reply,
     })
@@ -633,13 +631,12 @@ async fn mount_probe_shields(
 /// returns `{v, url}`). Mounts [`mount_probe_shields`] first so the probe
 /// cannot silently tear the shared jar (everyhelp / XHS SSO logout).
 async fn run_verify_probe(
-    mgr: &mut crate::session::SessionManager,
     sid: &str,
     url: &str,
     predicate: &str,
 ) -> Result<serde_json::Value, String> {
-    let probe_shields = mount_probe_shields(mgr, sid, url).await?;
-    mgr.send(sid, |reply| crate::session::SessionCommand::Navigate {
+    let probe_shields = mount_probe_shields(sid, url).await?;
+    crate::session::send_command(sid, |reply| crate::session::SessionCommand::Navigate {
         url: url.to_string(),
         reply,
     })
@@ -651,14 +648,13 @@ async fn run_verify_probe(
         "(function(){{ try {{ return JSON.stringify({{v: ({predicate}), url: location.href}}); }} \
          catch(e) {{ return JSON.stringify({{err: String(e)}}); }} }})()"
     );
-    let v = mgr
-        .send(sid, |reply| crate::session::SessionCommand::Eval {
-            script: script.clone(),
-            timeout_ms: Some(10_000),
-            reply,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let v = crate::session::send_command(sid, |reply| crate::session::SessionCommand::Eval {
+        script: script.clone(),
+        timeout_ms: Some(10_000),
+        reply,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let text = v.as_str().ok_or("predicate returned a non-string")?;
     let parsed: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("probe result parse: {e}"))?;
@@ -797,105 +793,117 @@ pub async fn login(
     }
 
     let outcome = {
-        let mut mgr = crate::session::SESSIONS.lock().await;
-        mgr.evict_expired();
-        // TTL 1800: a slow human QR scan must not get evicted mid-handoff
-        // (default idle TTL would). No start_url: the Navigate below is the
-        // awaited initial load, so the probe never races an in-flight goto
-        // (same stance as verify).
-        let sid = mgr.create(
-            None,
-            use_proxy,
-            vec![],
-            None,
-            Some(1800),
-            None,
-            false,
-            false,
-            Some((owner.to_string(), name.to_string())),
-        );
+        let sid = {
+            let mut mgr = crate::session::SESSIONS.lock().await;
+            mgr.evict_expired();
+            // TTL 1800: a slow human QR scan must not get evicted mid-handoff
+            // (default idle TTL would). No start_url: the Navigate below is the
+            // awaited initial load, so the probe never races an in-flight goto
+            // (same stance as verify).
+            mgr.create(
+                None,
+                use_proxy,
+                vec![],
+                None,
+                Some(1800),
+                None,
+                false,
+                false,
+                Some((owner.to_string(), name.to_string())),
+            )
+        };
         // Same anti-tear stance as verify: TB everyhelp / XHS logout fuse
         // must be document-start before the login page can revoke the jar.
-        let probe_shields = match mount_probe_shields(&mut mgr, &sid, url).await {
+        let probe_shields = match mount_probe_shields(&sid, url).await {
             Ok(s) => s,
             Err(e) => {
-                mgr.close(&sid);
+                crate::session::SESSIONS.lock().await.close(&sid);
                 return Err(e);
             }
         };
-        if let Err(e) = mgr
-            .send(&sid, |reply| crate::session::SessionCommand::Navigate {
+        if let Err(e) =
+            crate::session::send_command(&sid, |reply| crate::session::SessionCommand::Navigate {
                 url: url.to_string(),
                 reply,
             })
             .await
         {
-            mgr.close(&sid);
+            crate::session::SESSIONS.lock().await.close(&sid);
             return Err(format!("navigation failed: {e}"));
         }
-        let probe: serde_json::Value = match mgr
-            .send(&sid, |reply| crate::session::SessionCommand::Eval {
+        let probe: serde_json::Value =
+            match crate::session::send_command(&sid, |reply| crate::session::SessionCommand::Eval {
                 script: GATE_PROBE.to_string(),
                 timeout_ms: Some(10_000),
                 reply,
             })
             .await
-        {
-            Ok(v) => {
-                let text = v.as_str().ok_or("gate probe returned a non-string")?;
-                match serde_json::from_str(text) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        mgr.close(&sid);
-                        return Err(format!("gate probe result parse: {e}"));
+            {
+                Ok(v) => {
+                    let Some(text) = v.as_str() else {
+                        crate::session::SESSIONS.lock().await.close(&sid);
+                        return Err("gate probe returned a non-string".to_string());
+                    };
+                    match serde_json::from_str(text) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            crate::session::SESSIONS.lock().await.close(&sid);
+                            return Err(format!("gate probe result parse: {e}"));
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                mgr.close(&sid);
-                return Err(format!("gate probe eval: {e}"));
-            }
-        };
+                Err(e) => {
+                    crate::session::SESSIONS.lock().await.close(&sid);
+                    return Err(format!("gate probe eval: {e}"));
+                }
+            };
         let needs = classify_gates(&probe);
-        let verdict = match mgr
-            .send(&sid, |reply| crate::session::SessionCommand::Verdict {
-                reply,
-            })
-            .await
+        let verdict = match crate::session::send_command(&sid, |reply| {
+            crate::session::SessionCommand::Verdict { reply }
+        })
+        .await
         {
             Ok(sheet) => serde_json::from_str::<serde_json::Value>(&sheet)
                 .map(|s| s["verdict"].as_str().unwrap_or("unknown").to_string())
                 .unwrap_or_else(|_| "unknown".to_string()),
             Err(e) => {
-                mgr.close(&sid);
+                crate::session::SESSIONS.lock().await.close(&sid);
                 return Err(format!("verdict: {e}"));
             }
         };
-        let expires_in_secs = mgr.expires_in_secs(&sid);
+        let expires_in_secs = crate::session::SESSIONS.lock().await.expires_in_secs(&sid);
 
         let mut logged_in = None;
         if let Some(pred) = predicate {
             if needs.is_empty() {
                 let timeout = timeout_ms.clamp(1_000, 120_000);
                 let pred = pred.to_string();
-                if let Ok(payload) = mgr
-                    .send(&sid, |reply| crate::session::SessionCommand::Wait {
+                if let Ok(payload) = crate::session::send_command(&sid, |reply| {
+                    crate::session::SessionCommand::Wait {
                         selector: None,
                         predicate: Some(pred),
                         timeout_ms: timeout,
                         reply,
-                    })
-                    .await
+                    }
+                })
+                .await
                 {
                     let elapsed_ms = serde_json::from_str::<serde_json::Value>(&payload)
                         .ok()
                         .and_then(|v| v["elapsed_ms"].as_u64())
                         .unwrap_or(0);
-                    let success_url = mgr
-                        .send(&sid, |reply| crate::session::SessionCommand::Url { reply })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    mgr.close(&sid);
+                    let success_url = match crate::session::send_command(&sid, |reply| {
+                        crate::session::SessionCommand::Url { reply }
+                    })
+                    .await
+                    {
+                        Ok(u) => u,
+                        Err(e) => {
+                            crate::session::SESSIONS.lock().await.close(&sid);
+                            return Err(e.to_string());
+                        }
+                    };
+                    crate::session::SESSIONS.lock().await.close(&sid);
                     logged_in = Some((success_url, elapsed_ms));
                 }
                 // Wait Err (timeout): fall through with the session open.

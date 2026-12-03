@@ -65,6 +65,16 @@ impl SocketDispatcher {
             });
             return;
         }
+        const MAX_LANES_PER_SOCKET: usize = 64;
+        if !self.lanes.contains_key(&lane) && self.lanes.len() >= MAX_LANES_PER_SOCKET {
+            // Cap persistent lane tasks per socket so a flood of unknown
+            // sessionIds cannot grow memory/tasks without bound.
+            tokio::spawn(async move {
+                let out = super::dispatch(hub, client, home.as_deref(), &text).await;
+                let _ = results_tx.send(out);
+            });
+            return;
+        }
         let tx = self.lanes.entry(lane).or_insert_with(|| {
             let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             tokio::spawn(async move {

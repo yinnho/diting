@@ -306,6 +306,28 @@ impl SessionManager {
         persistent: bool,
         account: Option<(String, String)>,
     ) {
+        // Bound live 32 MB-stack session threads (DITING_MAX_SESSIONS, default
+        // 64): reap expired/dead sessions first, then evict the LRU session so
+        // unbounded /session/create floods cannot exhaust OS threads/RAM.
+        let max_sessions = std::env::var("DITING_MAX_SESSIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(64);
+        if self.sessions.len() >= max_sessions {
+            self.evict_expired();
+            while self.sessions.len() >= max_sessions {
+                let Some((victim, victim_persistent)) = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, s)| (s.keepalive, s.last_active))
+                    .map(|(id, s)| (id.clone(), s.persistent))
+                else {
+                    break;
+                };
+                self.close_inner(&victim, !victim_persistent);
+            }
+        }
         let timeout = Duration::from_secs(
             ttl_secs
                 .unwrap_or(SESSION_TIMEOUT.as_secs())

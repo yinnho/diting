@@ -281,18 +281,38 @@ async fn stream_to_file(
 
     let hasher = Arc::new(Mutex::new(Sha256::new()));
     if appending {
-        // Hash the already-on-disk prefix once so the digest covers the whole
-        // finished file, not just this session's appended bytes.
-        let prefix = tokio::fs::read(part_path)
+        // Stream-hash the already-on-disk prefix in 64 KiB chunks so a large
+        // resumable .part file (up to 4 GB) is never loaded whole into RAM.
+        use tokio::io::AsyncReadExt as _;
+        let mut reader = tokio::fs::File::open(part_path)
             .await
             .with_context(|| format!("hashing existing partial {}", part_path.display()))?;
-        hasher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .update(&prefix);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("reading existing partial {}", part_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update(&buf[..n]);
+        }
     }
 
-    let writer_task: JoinHandle<Result<u64>> = {
+    struct AbortOnDrop(Option<JoinHandle<Result<u64>>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+
+    let mut writer_guard = AbortOnDrop(Some({
         let hasher = hasher.clone();
         tokio::spawn(async move {
             let mut total: u64 = 0;
@@ -327,15 +347,25 @@ async fn stream_to_file(
                 .map_err(|e| anyhow!("flush failed: {e}"))?;
             Ok(total)
         })
-    };
+    }));
 
-    let written = writer_task
+    let written = writer_guard
+        .0
+        .take()
+        .expect("writer task present")
         .await
         .map_err(|e| anyhow!("writer crashed: {e}"))??;
 
-    tokio::fs::rename(part_path, final_path)
+    // Never silently overwrite an existing destination file.
+    let final_path_owned = unique_dest_path(final_path);
+    let final_filename = final_path_owned
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_string();
+    tokio::fs::rename(part_path, &final_path_owned)
         .await
-        .with_context(|| format!("finalize {}", final_path.display()))?;
+        .with_context(|| format!("finalize {}", final_path_owned.display()))?;
 
     let digest = hasher
         .lock()
@@ -349,8 +379,8 @@ async fn stream_to_file(
 
     Ok(DownloadResponse {
         url: final_url,
-        path: final_path.display().to_string(),
-        filename: filename.to_string(),
+        path: final_path_owned.display().to_string(),
+        filename: final_filename,
         size_bytes: written,
         content_type,
         sha256,
@@ -390,10 +420,38 @@ fn resolve_download_subdir(sub: &str) -> Result<PathBuf> {
     if sub.starts_with('/') || sub.starts_with('\\') {
         return Err(anyhow!("dir must be relative, got '{sub}'"));
     }
-    if sub.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(anyhow!("dir must not contain '..': '{sub}'"));
+    if sub
+        .split(['/', '\\'])
+        .any(|seg| !seg.is_empty() && seg.starts_with('.'))
+    {
+        return Err(anyhow!(
+            "dir must not contain hidden or '..' segments: '{sub}'"
+        ));
     }
     Ok(PathBuf::from(sub))
+}
+
+fn unique_dest_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = path.extension().and_then(|s| s.to_str());
+    for n in 1u32..=10_000 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Final path component of the URL (query/fragment stripped by Url), decoded.

@@ -258,6 +258,7 @@ async fn fetch_policy(origin: &str) -> Policy {
             "{PRODUCT_TOKEN}/{} (+https://browser.aginx.net)",
             env!("CARGO_PKG_VERSION")
         ));
+    let mut used_proxy = false;
     if let Some(proxy) = crate::config::proxy_from_env() {
         // Follow the same proxy decision the page fetch makes for this
         // origin. Unconditional proxying broke China-hosted sites on
@@ -270,8 +271,18 @@ async fn fetch_policy(origin: &str) -> Policy {
         if crate::config::should_auto_proxy(origin) {
             if let Ok(p) = diting::diting_net::wire::Proxy::all(&proxy) {
                 builder = builder.proxy(p);
+                used_proxy = true;
             }
         }
+    }
+    if !used_proxy {
+        // Guard direct robots.txt fetches against DNS-rebinding SSRF into
+        // loopback/private/metadata IPs, matching the page & download clients.
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            diting::diting_net::client::SsrfGuardResolver::new(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )),
+        ));
     }
     let client = match builder.build() {
         Ok(c) => c,

@@ -457,7 +457,7 @@ pub(crate) async fn fetch_handler(
 /// Cache key: the request fields that change the response.
 fn fetch_cache_key(req: &FetchRequest) -> String {
     format!(
-        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}",
+        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
         req.url,
         req.format,
         req.selector,
@@ -472,6 +472,9 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.capture_xhr,
         req.layout,
         req.resources,
+        req.js_extract,
+        req.wait_until,
+        req.timeout_ms,
     )
 }
 
@@ -503,8 +506,9 @@ fn fetch_cache_get(key: &str) -> Option<FetchResponse> {
 }
 
 fn fetch_cache_put(key: &str, resp: &FetchResponse) {
+    const MAX_CACHED_CONTENT_BYTES: usize = 2 * 1024 * 1024;
     let ttl = cache_ttl_secs();
-    if ttl == 0 {
+    if ttl == 0 || resp.content.len() > MAX_CACHED_CONTENT_BYTES {
         return;
     }
     if let Ok(mut cache) = FETCH_CACHE.lock() {
