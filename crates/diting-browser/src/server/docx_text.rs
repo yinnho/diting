@@ -11,12 +11,16 @@ use std::io::Read;
 use super::pdf_text::{find, normalize};
 
 /// Salvage DOCX text. Local-file-header scan (no central-directory trust),
-/// raw-inflate the one entry we want, strip the XML back to text. `None`
-/// when the entry or the text is missing.
+/// raw-inflate the OOXML text parts (`word/document.xml`, `word/footnotes.xml`,
+/// `word/endnotes.xml`), and strip the XML back to text. `None` when no text
+/// is present.
 pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
     if !bytes.starts_with(b"PK\x03\x04") {
         return None;
     }
+    let mut body: Option<String> = None;
+    let mut footnotes: Option<String> = None;
+    let mut endnotes: Option<String> = None;
     let mut pos = 0;
     while let Some(at) = find(bytes, pos, b"PK\x03\x04") {
         if at + 30 > bytes.len() {
@@ -34,36 +38,52 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
         let name = &bytes[at + 30..name_end];
         let data_start = name_end + extralen;
         pos = data_start.max(at + 4);
-        if name.ends_with(b"word/document.xml") || name.ends_with(b"word/document2.xml") {
-            let raw = &bytes[data_start.min(bytes.len())..];
-            let xml: Vec<u8> = if csize > 0 && csize <= raw.len() {
-                match method {
-                    0 => raw[..csize].to_vec(),
-                    _ => match raw_inflate(&raw[..csize]) {
-                        Some(v) => v,
-                        None => continue,
-                    },
-                }
-            } else {
-                // Sizes zeroed (streamed zip): try to the next entry marker.
-                let end = find(raw, 0, b"PK\x03\x04")
-                    .or_else(|| find(raw, 0, b"PK\x01\x02"))
-                    .unwrap_or(raw.len());
-                match method {
-                    0 => raw[..end].to_vec(),
-                    _ => match raw_inflate(&raw[..end]) {
-                        Some(v) => v,
-                        None => continue,
-                    },
-                }
-            };
-            let text = docx_xml_text(&xml);
-            if !text.is_empty() {
-                return Some(text);
+        let slot = if name.ends_with(b"word/document.xml") || name.ends_with(b"word/document2.xml")
+        {
+            &mut body
+        } else if name.ends_with(b"word/footnotes.xml") {
+            &mut footnotes
+        } else if name.ends_with(b"word/endnotes.xml") {
+            &mut endnotes
+        } else {
+            continue;
+        };
+        if slot.is_some() {
+            continue;
+        }
+        let raw = &bytes[data_start.min(bytes.len())..];
+        let xml: Vec<u8> = if csize > 0 && csize <= raw.len() {
+            match method {
+                0 => raw[..csize].to_vec(),
+                _ => match raw_inflate(&raw[..csize]) {
+                    Some(v) => v,
+                    None => continue,
+                },
             }
+        } else {
+            // Sizes zeroed (streamed zip): try to the next entry marker.
+            let end = find(raw, 0, b"PK\x03\x04")
+                .or_else(|| find(raw, 0, b"PK\x01\x02"))
+                .unwrap_or(raw.len());
+            match method {
+                0 => raw[..end].to_vec(),
+                _ => match raw_inflate(&raw[..end]) {
+                    Some(v) => v,
+                    None => continue,
+                },
+            }
+        };
+        let text = docx_xml_text(&xml);
+        if !text.is_empty() {
+            *slot = Some(text);
         }
     }
-    None
+    let parts: Vec<String> = [body, footnotes, endnotes].into_iter().flatten().collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
 }
 
 /// Raw DEFLATE (zip's method 8 — no zlib wrapper).
