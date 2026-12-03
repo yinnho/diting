@@ -75,8 +75,11 @@ impl super::JsRuntime {
             };
             tokio::time::timeout(budget, self.run_event_loop_checked(Some(&mut heartbeat))).await
         };
-        self.set_host_wait(false);
+        // Disarm BEFORE resetting host-wait: if the watchdog fired, `disarm_watchdog`
+        // calls `revive()` so `set_host_wait(false)` executes instead of silently
+        // failing against a still-set V8 termination flag.
         self.disarm_watchdog(token);
+        self.set_host_wait(false);
         match result {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) if e.contains("execution terminated") => Ok(()),
@@ -110,8 +113,8 @@ impl super::JsRuntime {
             };
             tokio::time::timeout(budget, self.run_event_loop_checked(Some(&mut heartbeat))).await
         };
-        self.set_host_wait(false);
         let fired = self.disarm_watchdog(token);
+        self.set_host_wait(false);
         matches!(result, Ok(Ok(_))) && !fired
     }
 

@@ -391,7 +391,8 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         wait_for_load_or_deadline(
                             &mut page,
                             started + std::time::Duration::from_millis(nav_ceiling_ms),
-                        );
+                        )
+                        .await;
                     }
                 } else if starve_ms > 0 && direct_leg && nav_deadline_hit_before_commit(&msg) {
                     // The starvation bail's pre-commit face, after the fact:

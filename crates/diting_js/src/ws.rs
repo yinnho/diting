@@ -402,10 +402,23 @@ impl WsConnectJob {
         };
 
         let mut close_sent = false;
+        let mut close_deadline: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
-                out = outbound_rx.recv(), if !close_sent => {
+                _ = async {
+                    if let Some(d) = close_deadline {
+                        tokio::time::sleep_until(d).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if close_deadline.is_some() => {
+                    // Peer never echoed our Close frame within 5s: retire the task
+                    // instead of leaking the socket and Tokio task forever.
+                    return;
+                }
+                out = outbound_rx.recv() => {
                     let msg = match out {
+                        Some(_) if close_sent => continue,
                         Some(WsOutbound::Text(t)) => tokio_tungstenite::tungstenite::Message::Text(t.into()),
                         Some(WsOutbound::Binary(b)) => tokio_tungstenite::tungstenite::Message::Binary(b.into()),
                         Some(WsOutbound::Close(code, reason)) => {
@@ -417,16 +430,20 @@ impl WsConnectJob {
                             )))
                             .await;
                             let _ = ws.flush().await;
-                            // Linger for the peer's close reply so the JS close
-                            // event carries the negotiated code instead of a
-                            // synthetic 1006.
+                            // Linger up to 5s for the peer's close reply so the JS
+                            // close event carries the negotiated code instead of a
+                            // synthetic 1006, without leaking if the peer drops it.
                             close_sent = true;
+                            close_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
                             continue;
                         }
-                        // Registry gone (realm torn down): close politely.
+                        // Registry gone (realm torn down): close politely and exit
+                        // even if close_sent was already true.
                         None => {
-                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-                            let _ = ws.flush().await;
+                            if !close_sent {
+                                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+                                let _ = ws.flush().await;
+                            }
                             return;
                         }
                     };
@@ -752,7 +769,13 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
                     let mut rx = sock.inbound.borrow_mut();
                     match rx.poll_recv(cx) {
                         Poll::Ready(Some(ev)) => {
-                            sock.inbound_count.fetch_sub(1, Ordering::Relaxed);
+                            // Saturating decrement: connect-error events bypass
+                            // `deliver()` so `inbound_count` may already be 0.
+                            let _ = sock.inbound_count.try_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |n| Some(n.saturating_sub(1)),
+                            );
                             Taken::Event(ev)
                         }
                         Poll::Ready(None) => Taken::Dead,
@@ -763,7 +786,12 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
         };
         match taken {
             Taken::Event(ev) => Poll::Ready(finish_event(&mut gs, id, ev)),
-            Taken::Dead => Poll::Ready(WsInbound::Close(1006, String::new()).to_json()),
+            Taken::Dead => {
+                // Retire the dead socket slot so WS_SOCKET_CAP is never leaked
+                // when the IO task exits without sending WsInbound::Close.
+                gs.ws_registry.sockets.remove(&id);
+                Poll::Ready(WsInbound::Close(1006, String::new()).to_json())
+            }
             Taken::Pending => Poll::Pending,
         }
     })

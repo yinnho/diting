@@ -1059,8 +1059,13 @@ impl StealthHttpClient {
                         &next_url,
                         self.allow_private_network.load(Ordering::Relaxed),
                     )?;
+                    // Never allow a remote HTTP(S) redirect to cross into
+                    // `file://` (local file disclosure when --allow-file-access
+                    // is enabled).
                     if next_url.scheme() == "file" {
-                        return crate::client::fetch_file_url(&next_url).await;
+                        return Err(NetError::Network(
+                            "redirect to file:// scheme is forbidden".into(),
+                        ));
                     }
                     redirects.push(current_url.clone());
                     redirect_hops.push(crate::RedirectHop {

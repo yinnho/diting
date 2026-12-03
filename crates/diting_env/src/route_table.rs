@@ -292,16 +292,17 @@ fn load_table() -> HashMap<String, DirectFailState> {
     map
 }
 
-/// Atomic, owner-only write (tmp + rename) — legacy_data's write_private
-/// discipline, so a crash mid-write never leaves a torn table.
-fn persist(map: &HashMap<String, DirectFailState>) {
+/// Atomic, owner-only write (unique tmp + rename) — called *outside* the
+/// `TABLE` mutex so disk I/O never blocks concurrent routing lookups, and
+/// using a PID+sequence temp filename so multiple processes sharing
+/// `app_data_dir` never race on the same `.tmp` path.
+fn write_persisted_body(body: String) {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(path) = table_path() else {
         return;
     };
-    let Ok(body) = serde_json::to_string(map) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     if std::fs::write(&tmp, body.as_bytes()).is_err() {
         return;
     }
@@ -310,7 +311,14 @@ fn persist(map: &HashMap<String, DirectFailState>) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    let _ = std::fs::rename(&tmp, &path);
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn snapshot_for_persist(map: &HashMap<String, DirectFailState>) -> Option<String> {
+    table_path()?;
+    serde_json::to_string(map).ok()
 }
 
 static TABLE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, DirectFailState>>> =
@@ -332,7 +340,7 @@ pub fn skip_direct_remaining(host: &str) -> u64 {
 /// when an entry actually existed); failure bumps the streak, sentencing at
 /// the threshold.
 pub fn note_direct(host: &str, ok: bool) {
-    with_table(|m| {
+    let body = with_table(|m| {
         let changed = if ok {
             m.remove(host).is_some()
         } else {
@@ -340,16 +348,21 @@ pub fn note_direct(host: &str, ok: bool) {
             true
         };
         if changed {
-            persist(m);
+            snapshot_for_persist(m)
+        } else {
+            None
         }
     });
+    if let Some(body) = body {
+        write_persisted_body(body);
+    }
 }
 
 /// The proxy leg carried the page after direct failed (transport death or a
 /// geo-stub body) — proof, not suspicion. Sentence the host to proxy for
 /// [`PROXY_WIN_SKIP_SECS`].
 pub fn note_proxy_win(host: &str) {
-    with_table(|m| {
+    let body = with_table(|m| {
         let now = now_secs();
         let until = now.saturating_add(PROXY_WIN_SKIP_SECS);
         let st = m
@@ -360,8 +373,11 @@ pub fn note_proxy_win(host: &str) {
         st.preferred = Some(LearnedRoute::Proxy);
         st.preferred_until = until;
         evict_if_over_cap(m, host, now);
-        persist(m);
+        snapshot_for_persist(m)
     });
+    if let Some(body) = body {
+        write_persisted_body(body);
+    }
 }
 
 /// Current learned route for `host` (if any unexpired entry exists).
@@ -373,7 +389,7 @@ pub fn learned_route(host: &str) -> Option<LearnedRoute> {
 /// Avoids rewriting disk when the host already holds the same unexpired
 /// preferred route and has been updated recently.
 pub fn note_route_win(host: &str, via_proxy: bool, ttfb_ms: u32) {
-    with_table(|m| {
+    let body = with_table(|m| {
         let now = now_secs();
         let target = if via_proxy {
             LearnedRoute::Proxy
@@ -385,18 +401,28 @@ pub fn note_route_win(host: &str, via_proxy: bool, ttfb_ms: u32) {
         });
         note_route_win_in(m, host, via_proxy, ttfb_ms, now);
         if !already_fresh {
-            persist(m);
+            snapshot_for_persist(m)
+        } else {
+            None
         }
     });
+    if let Some(body) = body {
+        write_persisted_body(body);
+    }
 }
 
 /// Clear any active proxy pin for `host` after a proxy transport failure.
 pub fn note_proxy_fail(host: &str) {
-    with_table(|m| {
+    let body = with_table(|m| {
         if note_proxy_fail_in(m, host) {
-            persist(m);
+            snapshot_for_persist(m)
+        } else {
+            None
         }
     });
+    if let Some(body) = body {
+        write_persisted_body(body);
+    }
 }
 
 /// The proxy fallback for this host just started. Pin it to the proxy for
@@ -404,10 +430,13 @@ pub fn note_proxy_fail(host: &str) {
 /// budget instead of dying on direct twice. Superseded by
 /// [`note_proxy_win`], cleared by a direct success.
 pub fn note_proxy_pending(host: &str) {
-    with_table(|m| {
+    let body = with_table(|m| {
         note_proxy_pending_outcome(m, host, now_secs());
-        persist(m);
+        snapshot_for_persist(m)
     });
+    if let Some(body) = body {
+        write_persisted_body(body);
+    }
 }
 
 #[cfg(test)]

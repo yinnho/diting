@@ -686,17 +686,6 @@ impl CookieJar {
         // below, which would otherwise let page JS evict a server-set
         // HttpOnly session cookie. Like every document.cookie failure, the
         // write is a silent no-op, never an exception.
-        {
-            let cookies = self.jar_read();
-            if cookies
-                .get(&domain)
-                .and_then(|dc| dc.get(&(name.clone(), path.clone())))
-                .is_some_and(|e| e.http_only)
-            {
-                return;
-            }
-        }
-
         if let Some(exp) = expires {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -704,6 +693,13 @@ impl CookieJar {
                 .as_secs();
             if exp <= now {
                 let mut cookies = self.jar_write();
+                if cookies
+                    .get(&domain)
+                    .and_then(|dc| dc.get(&(name.clone(), path.clone())))
+                    .is_some_and(|e| e.http_only)
+                {
+                    return;
+                }
                 if let Some(domain_cookies) = cookies.get_mut(&domain) {
                     domain_cookies.remove(&(name.clone(), path.clone()));
                 }
@@ -742,6 +738,13 @@ impl CookieJar {
 
         {
             let mut cookies = self.jar_write();
+            if cookies
+                .get(&domain)
+                .and_then(|dc| dc.get(&(name.clone(), path.clone())))
+                .is_some_and(|e| e.http_only)
+            {
+                return;
+            }
             cookies
                 .entry(domain.clone())
                 .or_default()
@@ -809,6 +812,9 @@ impl CookieJar {
                 });
             }
         }
+        // Release the jar read lock before JSON serialization and disk I/O so
+        // concurrent Set-Cookie writers are never blocked on filesystem latency.
+        drop(cookies);
 
         let json = serde_json::to_string_pretty(&all)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

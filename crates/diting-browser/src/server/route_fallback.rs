@@ -364,7 +364,10 @@ pub(super) async fn direct_retry_pair(
 /// body), so the pump also waits out pending remote scripts and
 /// stylesheets. A realm that never answers the probe is read immediately,
 /// same fail-safe as the probe itself.
-pub(super) fn wait_for_load_or_deadline(page: &mut crate::page::Page, until: std::time::Instant) {
+pub(super) async fn wait_for_load_or_deadline(
+    page: &mut crate::page::Page,
+    until: std::time::Instant,
+) {
     while std::time::Instant::now() < until {
         if page.evaluate("document.readyState === 'complete'") == serde_json::Value::Bool(true) {
             match remote_resource_state(page) {
@@ -373,8 +376,13 @@ pub(super) fn wait_for_load_or_deadline(page: &mut crate::page::Page, until: std
                 Some(_) => {}
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let _ = page.evaluate("1+1");
+        // Drive the current_thread Tokio reactor + JS event loop instead of
+        // blocking with `std::thread::sleep` (which freezes in-flight fetches!).
+        let slice_ms = until
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .clamp(1, 250) as u64;
+        page.pump_event_loop_slice(slice_ms).await;
     }
 }
 
