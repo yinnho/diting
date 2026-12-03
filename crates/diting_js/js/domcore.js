@@ -32,7 +32,7 @@ class Node {
   get ownerDocument() { const m = globalThis.__diting_ownerDocs; return (m && m.get(this)) || globalThis.document; }
   // Shadow-including connectivity verdict from the Rust DOM tree in one call.
   // Lives on Node.prototype (per DOM spec & Chrome).
-  get isConnected() { return _OPS.op_is_connected(this._nid); }
+  get isConnected() { return typeof this._nid === 'number' ? _OPS.op_is_connected(this._nid) : false; }
   // https://dom.spec.whatwg.org/#dom-node-baseuri
   get baseURI() {
     // Document base URL op: document URL with the first <base href> folded
@@ -109,18 +109,18 @@ class Node {
     }
   }
   get parentNode() {
-    const p = _OPS.op_parent_node(this._nid);
+    const p = typeof this._nid === 'number' ? _OPS.op_parent_node(this._nid) : -1;
     return p >= 0 ? _wrap(p) : null;
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
   get childNodes() {
-    const ids = _OPS.op_child_nodes(this._nid) || [];
+    const ids = (typeof this._nid === 'number' && _OPS.op_child_nodes(this._nid)) || [];
     return _nodeList(ids.map(_wrap).filter(Boolean));
   }
-  get firstChild() { return _wrap(_OPS.op_first_child(this._nid)); }
-  get lastChild() { return _wrap(_OPS.op_last_child(this._nid)); }
-  get nextSibling() { return _wrap(_OPS.op_next_sibling(this._nid)); }
-  get previousSibling() { return _wrap(_OPS.op_prev_sibling(this._nid)); }
+  get firstChild() { return typeof this._nid === 'number' ? _wrap(_OPS.op_first_child(this._nid)) : null; }
+  get lastChild() { return typeof this._nid === 'number' ? _wrap(_OPS.op_last_child(this._nid)) : null; }
+  get nextSibling() { return typeof this._nid === 'number' ? _wrap(_OPS.op_next_sibling(this._nid)) : null; }
+  get previousSibling() { return typeof this._nid === 'number' ? _wrap(_OPS.op_prev_sibling(this._nid)) : null; }
   // The trailing boolean is an internal flag: Element.append/prepend/
   // replaceChildren batch their per-node inserts and emit ONE combined
   // childList record (Chrome truth: append(i, b) is a single record with
