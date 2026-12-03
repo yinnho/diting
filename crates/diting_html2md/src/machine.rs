@@ -49,6 +49,7 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     serial: usize,
     anchor_targets: crate::anchors::Targets,
     emitted_anchors: HashSet<String>,
+    heading_depth: usize,
 }
 
 pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Options) -> String {
@@ -64,6 +65,7 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
         serial: 0,
         anchor_targets: crate::anchors::referenced(dom, root, options.max_depth),
         emitted_anchors: HashSet::new(),
+        heading_depth: 0,
     };
     machine.run();
     machine.take_writer().into_string()
@@ -117,6 +119,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.writer().append_block(quote.into(), 2, 2);
                 }
                 Task::EndHeading(level) => {
+                    self.heading_depth = self.heading_depth.saturating_sub(1);
                     let content = self.take_writer().into_string();
                     if !content.is_empty() {
                         let heading = format!(
@@ -447,6 +450,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     return;
                 }
                 self.capture();
+                self.heading_depth += 1;
                 self.writer().heading();
                 self.tasks
                     .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
@@ -531,11 +535,20 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             ));
             return;
         }
-        if let Some(label) =
-            crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
-        {
-            let before = self.writer().content_mark();
-            self.tasks.push(Task::Fallback(label, before));
+        let skip_heading_permalink_fallback = self.heading_depth > 0
+            && (tag == "button"
+                || (tag == "a"
+                    && self
+                        .dom
+                        .attribute(node, "href")
+                        .is_some_and(|h| h.trim().starts_with('#'))));
+        if !skip_heading_permalink_fallback {
+            if let Some(label) =
+                crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
+            {
+                let before = self.writer().content_mark();
+                self.tasks.push(Task::Fallback(label, before));
+            }
         }
         self.children(node, depth + 1);
     }
