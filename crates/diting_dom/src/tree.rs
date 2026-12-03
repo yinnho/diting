@@ -63,10 +63,10 @@ pub struct Attribute {
 
 impl Attribute {
     pub fn qualified_name_eq(&self, name: &str) -> bool {
-        match &self.name.prefix {
+        match self.name.prefix.as_deref().filter(|p| !p.is_empty()) {
             Some(prefix) => {
                 name.len() == prefix.len() + self.name.local.len() + 1
-                    && name.starts_with(prefix.as_str())
+                    && name.starts_with(prefix)
                     && name.as_bytes().get(prefix.len()) == Some(&b':')
                     && &name[prefix.len() + 1..] == self.name.local.as_str()
             }

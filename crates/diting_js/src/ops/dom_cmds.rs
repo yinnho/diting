@@ -388,12 +388,14 @@ pub(crate) fn dom_cmd_attr_state(
                 n.attrs()?
                     .iter()
                     .find(|a| a.name.ns.as_str() == ns && a.name.local.as_str() == local)
-                    .map(|a| match &a.name.prefix {
-                        Some(prefix) => {
-                            format!("{}:{}", prefix.as_str(), a.name.local.as_str())
-                        }
-                        None => a.name.local.as_str().to_string(),
-                    })
+                    .map(
+                        |a| match a.name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                            Some(prefix) => {
+                                format!("{}:{}", prefix, a.name.local.as_str())
+                            }
+                            None => a.name.local.as_str().to_string(),
+                        },
+                    )
             });
             serde_json::to_string(&qname).unwrap_or("null".into())
         }
@@ -418,16 +420,18 @@ pub(crate) fn dom_cmd_attr_state(
                     n.attrs()
                         .map(|a| {
                             a.iter()
-                                .map(|x| match &x.name.prefix {
-                                    // A namespaced attribute enumerates under
-                                    // its qualified name (prefix:local); a
-                                    // plain one carries the full name in local
-                                    // already.
-                                    Some(prefix) => {
-                                        format!("{}:{}", prefix.as_str(), x.name.local.as_str())
-                                    }
-                                    None => x.name.local.as_str().to_string(),
-                                })
+                                .map(
+                                    |x| match x.name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                                        // A namespaced attribute enumerates under
+                                        // its qualified name (prefix:local); a
+                                        // plain one carries the full name in local
+                                        // already.
+                                        Some(prefix) => {
+                                            format!("{}:{}", prefix, x.name.local.as_str())
+                                        }
+                                        None => x.name.local.as_str().to_string(),
+                                    },
+                                )
                                 .collect()
                         })
                         .unwrap_or_default()

@@ -73,9 +73,19 @@ impl TreeSink for DomTree {
     ) -> NodeId {
         let converted_attrs: Vec<Attribute> = attrs
             .into_iter()
-            .map(|a| Attribute {
-                name: a.name,
-                value: a.value.to_string(),
+            .map(|mut a| {
+                // html5ever's `adjust_foreign_attributes` assigns
+                // `prefix: Some("")` to unprefixed `xmlns` on foreign
+                // elements (<svg xmlns="…">). Per WHATWG DOM, an empty
+                // prefix means "no prefix" (`None`); keeping `Some("")`
+                // caused serializers and attribute_names to emit `:xmlns`.
+                if a.name.prefix.as_deref() == Some("") {
+                    a.name.prefix = None;
+                }
+                Attribute {
+                    name: a.name,
+                    value: a.value.to_string(),
+                }
             })
             .collect();
 

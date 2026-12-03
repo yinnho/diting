@@ -324,6 +324,41 @@ mod tree_tests {
     }
 
     #[test]
+    fn svg_xmlns_serializes_without_leading_colon() {
+        // html5ever's adjust_foreign_attributes stamps `prefix: Some("")` on
+        // unprefixed `xmlns` attributes on foreign elements (<svg xmlns="…">).
+        // Per WHATWG DOM, an empty prefix means "no prefix" — serializing
+        // `:xmlns="…"` breaks HTML/Vue template compilation on real sites.
+        let tree = crate::parse_html(
+            r#"<div id="wrap"><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><path d="M0 0"/></svg></div>"#,
+        );
+        let wrap = tree.query_selector("#wrap").unwrap().unwrap();
+        let html = tree.inner_html(wrap);
+        assert!(
+            html.contains(r#"xmlns="http://www.w3.org/2000/svg""#),
+            "expected unprefixed xmlns in innerHTML, got: {html}"
+        );
+        assert!(
+            !html.contains(":xmlns="),
+            "must never emit leading colon on xmlns, got: {html}"
+        );
+        assert!(
+            html.contains(r#"xmlns:xlink="http://www.w3.org/1999/xlink""#),
+            "prefixed xmlns:xlink must remain intact, got: {html}"
+        );
+        let svg = tree.query_selector("svg").unwrap().unwrap();
+        let node = tree.get_node(svg).unwrap();
+        assert_eq!(
+            node.get_attribute("xmlns"),
+            Some("http://www.w3.org/2000/svg")
+        );
+        assert_eq!(
+            node.get_attribute("xmlns:xlink"),
+            Some("http://www.w3.org/1999/xlink")
+        );
+    }
+
+    #[test]
     fn may_have_base_is_sticky_and_only_trips_on_base_elements() {
         // Fast negative for the document-base-URL lookup: false until a
         // <base> is allocated, then true forever (even after it is freed).

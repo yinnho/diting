@@ -674,6 +674,7 @@ impl Page {
             }
             let busy = self.js.as_mut().is_some_and(|js| {
                 js.has_pending_module_load()
+                    || js.has_pending_dynamic_scripts()
                     || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
             });
             let epoch = self.dom_epoch();

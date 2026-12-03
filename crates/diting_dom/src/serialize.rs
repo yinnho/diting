@@ -109,8 +109,10 @@ impl DomTree {
                         for attr in attrs {
                             buf.push(' ');
                             if let Some(prefix) = &attr.name.prefix {
-                                buf.push_str(prefix);
-                                buf.push(':');
+                                if !prefix.is_empty() {
+                                    buf.push_str(prefix);
+                                    buf.push(':');
+                                }
                             }
                             buf.push_str(attr.name.local.as_str());
                             buf.push_str("=\"");
