@@ -239,6 +239,15 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 req.timeout_ms,
             );
             page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
+            // When the caller opts into real layout (`req.layout`, matching
+            // Moli's `--layout` on dynamic pages), enable OnDemand BEFORE
+            // navigation so virtualized grids/scrollers (MUI DataGrid,
+            // PrimeVue, Vuetify) read real container width/height during
+            // mount instead of Mock's synthetic 100x20 fallback.
+            if req.layout {
+                page.inner
+                    .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+            }
             // GitHub-class pages commit the document and then keep scripts
             // running past the navigation deadline. The live document is the
             // page; dropping it turns a finished read into a 500. A deadline
@@ -700,12 +709,6 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // pass warms geometry before js_extract runs below, so a probe
             // reading gBCR doesn't spend its timeout window on first-build.
             let layout = if req.layout {
-                // Geometry facts are the caller's opt-in. Keep the page in
-                // Mock posture through script execution so SPA initialization
-                // cannot turn every geometry read into a full-document layout
-                // flush; opt in here for the one post-settle measurement.
-                page.inner
-                    .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
                 let t0 = std::time::Instant::now();
                 let facts = parse_layout_facts(&page.evaluate(
                     "JSON.stringify({h:document.documentElement.scrollHeight,w:document.documentElement.scrollWidth})",

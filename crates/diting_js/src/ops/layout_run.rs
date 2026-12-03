@@ -503,8 +503,37 @@ pub(crate) fn ensure_layout_run_needed(
     }
     let stale = gs.layout_cache.borrow().as_ref().map(|(e, _)| *e == epoch) != Some(true);
     if stale {
+        // Adaptive burst throttle on large trees under OnDemand layout:
+        // virtual-DOM table libraries (e.g. Tabulator's `_create()`) insert
+        // rows in a tight loop and read `offsetHeight`/`clientHeight` after
+        // each row. Cooldown scales with the previous solve cost (8x, clamped
+        // to 80ms..1200ms) so fast pages refresh quickly while heavy 200ms+
+        // trees do not trip the V8 watchdog in one synchronous turn. Small
+        // documents (<= 600 nodes, including all unit/WPT tests) always solve
+        // per epoch.
+        const LAYOUT_BURST_FREEZE_NODES: usize = 600;
+        if dom.len() > LAYOUT_BURST_FREEZE_NODES
+            && gs
+                .last_layout_solve_at
+                .get()
+                .is_some_and(|(t, cooldown)| t.elapsed() < cooldown)
+        {
+            let taken = gs.layout_cache.borrow_mut().take();
+            if let Some((_, run)) = taken {
+                *gs.layout_cache.borrow_mut() = Some((epoch, run));
+                return;
+            }
+        }
+        let solve_start = std::time::Instant::now();
         let run = layout_run_all(gs, dom, true);
+        let solve_elapsed = solve_start.elapsed();
+        let cooldown = solve_elapsed.saturating_mul(8).clamp(
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(1200),
+        );
         *gs.layout_cache.borrow_mut() = Some((epoch, run));
+        gs.last_layout_solve_at
+            .set(Some((std::time::Instant::now(), cooldown)));
     }
 }
 
@@ -1055,6 +1084,9 @@ pub(crate) fn export_computed_styles_map<R>(
     f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>) -> R,
 ) -> Option<R> {
     let epoch = dom.layout_epoch();
+    // Always bypass the burst window at final Markdown export so every DOM
+    // mutation settled right before extraction gets fresh computed styles.
+    gs.last_layout_solve_at.set(None);
     ensure_layout_run_needed(gs, dom, epoch, None);
     if gs.layout_policy.uses_real_layout() {
         gs.layout_cache

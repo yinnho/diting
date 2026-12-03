@@ -273,6 +273,14 @@ pub struct JsState {
     /// rebuild it on every later scrollHeight (see `ensure_layout_run`).
     #[cfg(feature = "screenshot")]
     pub(super) mock_cascade_done: std::cell::Cell<bool>,
+    /// `(finished_at, cooldown)` of the last full real-layout solve on this
+    /// realm so rapid mutate+read bursts on large trees (e.g. Tabulator's
+    /// row-insert loop) reuse the fresh layout box tree within an adaptive
+    /// burst window proportional to the solve cost instead of flushing taffy
+    /// dozens of times in one synchronous JS turn.
+    #[cfg(feature = "screenshot")]
+    pub(super) last_layout_solve_at:
+        std::cell::Cell<Option<(std::time::Instant, std::time::Duration)>>,
     /// Memoized diting-layout run for the live DOM tree, keyed by the
     /// tree's epoch (see DomTree::epoch): element rects, the paint order,
     /// and the cascaded ComputedStyle per element. Filled on the first
@@ -547,7 +555,25 @@ impl JsState {
     /// pump's damage signature.
     #[cfg(feature = "screenshot")]
     pub(crate) fn drop_layout(&self) {
-        *self.layout_cache.borrow_mut() = None;
+        // On large trees inside an active adaptive burst cooldown window,
+        // mark the memoized layout entry stale (`u64::MAX`) instead of wiping
+        // it to `None`, so rapid style/class writes interleaved with
+        // offsetHeight/clientWidth reads (e.g. Tabulator's cell-sizing loop)
+        // can reuse the recent LayoutRun without re-flushing taffy on every
+        // cell. Small trees (<= 600 nodes) and post-cooldown writes drop
+        // immediately as before.
+        let keep_for_burst = self.dom.as_ref().is_some_and(|d| d.len() > 600)
+            && self
+                .last_layout_solve_at
+                .get()
+                .is_some_and(|(t, cooldown)| t.elapsed() < cooldown);
+        if keep_for_burst {
+            if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
+                *e = u64::MAX;
+            }
+        } else {
+            *self.layout_cache.borrow_mut() = None;
+        }
         *self.geometry_cache.borrow_mut() = None;
         *self.style_cache.borrow_mut() = None;
         // A style/class write inside a fabricated iframe document doesn't
@@ -568,7 +594,18 @@ impl JsState {
     /// key on it.
     #[cfg(feature = "screenshot")]
     pub(crate) fn drop_paint_only(&self) {
-        *self.layout_cache.borrow_mut() = None;
+        let keep_for_burst = self.dom.as_ref().is_some_and(|d| d.len() > 600)
+            && self
+                .last_layout_solve_at
+                .get()
+                .is_some_and(|(t, cooldown)| t.elapsed() < cooldown);
+        if keep_for_burst {
+            if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
+                *e = u64::MAX;
+            }
+        } else {
+            *self.layout_cache.borrow_mut() = None;
+        }
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
@@ -593,6 +630,7 @@ impl JsState {
     #[cfg(feature = "screenshot")]
     pub fn release_layout_quiet(&self) {
         *self.layout_cache.borrow_mut() = None;
+        self.last_layout_solve_at.set(None);
         *self.geometry_cache.borrow_mut() = None;
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
@@ -645,6 +683,8 @@ impl JsState {
             style_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
             mock_cascade_done: std::cell::Cell::new(false),
+            #[cfg(feature = "screenshot")]
+            last_layout_solve_at: std::cell::Cell::new(None),
             // Memoized diting-layout rects for the live DOM tree, keyed by
             // the tree's epoch (see DomTree::epoch). Filled on the first
             // `layout_rect` op after each mutation; backs getBoundingClientRect.
