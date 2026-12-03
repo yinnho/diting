@@ -17,6 +17,7 @@ stealth = []
 [dependencies]
 diting_env = { path = "../diting_env" }
 diting_dom = { path = "../diting_dom" }
+diting_html2md = { path = "../diting_html2md" }
 diting_net = { path = "../diting_net" }
 diting_js = { path = "../diting_js" }
 tokio = { version = "1", features = ["full"] }

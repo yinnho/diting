@@ -192,6 +192,12 @@ impl Page {
         self.inner.export_rendered_dom(opts)
     }
 
+    /// Convert the live rendered DOM directly to Markdown (Shadow DOM +
+    /// `<slot>` projection + loaded `<iframe>` subdocuments).
+    pub fn export_rendered_markdown(&mut self, selector: Option<&str>) -> String {
+        self.inner.export_rendered_markdown(selector)
+    }
+
     /// Query a single element by CSS selector.
     ///
     /// The returned handle is intentionally opaque and lifetimeless: it is a

@@ -55,16 +55,17 @@ return JSON.stringify({base:base,frames:frames});
 })()"#;
 
 impl Page {
-    /// Export the live rendered DOM (with optional Shadow DOM flattening,
-    /// `<slot>` projection, and loaded `<iframe>` inlining).
-    pub fn export_rendered_dom(&mut self, opts: &DomExportOptions) -> ExportedDom {
+    pub(super) fn collect_frame_map_and_base(
+        &mut self,
+        with_frames: bool,
+    ) -> (String, HashMap<NodeId, EmbeddedDoc>) {
         let fallback_url = self
             .url
             .as_ref()
             .map(|u| u.as_str().to_string())
             .unwrap_or_default();
 
-        let (base_url, frame_map) = if let Some(js) = self.js.as_mut() {
+        if let Some(js) = self.js.as_mut() {
             if let Ok(val) = js.evaluate(FRAME_MAP_PROBE) {
                 if let Some(raw) = val.as_str() {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
@@ -75,7 +76,7 @@ impl Page {
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| fallback_url.clone());
                         let mut map = HashMap::new();
-                        if opts.with_frames {
+                        if with_frames {
                             if let Some(arr) = parsed.get("frames").and_then(|v| v.as_array()) {
                                 for item in arr {
                                     let Some(pair) = item.as_array() else {
@@ -103,19 +104,18 @@ impl Page {
                                 }
                             }
                         }
-                        (base, map)
-                    } else {
-                        (fallback_url.clone(), HashMap::new())
+                        return (base, map);
                     }
-                } else {
-                    (fallback_url.clone(), HashMap::new())
                 }
-            } else {
-                (fallback_url.clone(), HashMap::new())
             }
-        } else {
-            (fallback_url.clone(), HashMap::new())
-        };
+        }
+        (fallback_url, HashMap::new())
+    }
+
+    /// Export the live rendered DOM (with optional Shadow DOM flattening,
+    /// `<slot>` projection, and loaded `<iframe>` inlining).
+    pub fn export_rendered_dom(&mut self, opts: &DomExportOptions) -> ExportedDom {
+        let (base_url, frame_map) = self.collect_frame_map_and_base(opts.with_frames);
 
         let provider = FrameMapProvider(frame_map);
         let provider_ref: Option<&dyn EmbeddedDocProvider> = if opts.with_frames {

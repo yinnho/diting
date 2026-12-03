@@ -5,7 +5,7 @@ pub mod tree;
 pub mod tree_sink;
 
 pub use export::{DomExportOptions, EmbeddedDoc, EmbeddedDocProvider, ExportResult};
-pub use tree::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootMode};
+pub use tree::{AttachShadowError, DomReadView, DomTree, NodeData, NodeId, ShadowRootMode};
 pub use tree_sink::{parse_fragment, parse_fragment_with_context, parse_html};
 
 #[cfg(test)]

@@ -6,6 +6,8 @@ pub(crate) use fetch_ops::{
     glob_match, op_fetch_url_body, FetchCredentials, FetchSettlements, FETCH_REDIRECT_LIMIT,
 };
 #[cfg(feature = "screenshot")]
+pub(crate) use layout_run::export_computed_styles_map;
+#[cfg(feature = "screenshot")]
 pub use layout_run::text_ink_extent;
 pub(crate) use state::{fetch_body_byte_limit, BlobStoreMap};
 pub use state::{

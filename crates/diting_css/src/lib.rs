@@ -87,10 +87,10 @@ pub use style_kw::{
     align_content_css, align_mode_css, append_origin_z, column_count_css, column_width_css,
     deco_line_css, deco_style_css, deco_thick_css, justify_mode_css, outline_px_css,
     outline_style_css, overflow_name, AlignContentMode, AlignMode, BorderCollapse, BorderStyle,
-    BoxSizing, ClearSide, DecoStyle, DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide,
-    GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle,
-    Overflow, PositionMode, TableLayout, TextDecorations, TextOverflow, TrackSize, VerticalAlign,
-    WebkitBoxKind, WhiteSpace,
+    BoxSizing, ClearSide, ContentVisibility, DecoStyle, DecoThick, Display, FlexDirection,
+    FlexWrapMode, FloatSide, GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit,
+    ObjectPositionPart, OutlineStyle, Overflow, PositionMode, TableLayout, TextDecorations,
+    TextOverflow, TrackSize, VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;

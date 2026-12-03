@@ -34,7 +34,6 @@ mod har;
 mod html_md;
 mod htmlq;
 mod legacy_data;
-mod md_export;
 mod page;
 mod panel;
 mod panic_guard;

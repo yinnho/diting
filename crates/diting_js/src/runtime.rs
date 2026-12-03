@@ -51,6 +51,7 @@ pub use remote_object::{RemoteObjectInfo, StackFrame};
 // The host→realm wiring setters/drain family — split from the module root
 // (god-file ratchet). wiring stays free of script execution.
 mod wiring;
+pub use wiring::MarkdownStyle;
 // Navigator persona writes enter V8 (UA, fingerprint seed, language, platform).
 mod persona;
 // ES module fetch and evaluation. The raw script entry stays in this file.

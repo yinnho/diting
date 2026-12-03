@@ -10,6 +10,7 @@ pub mod xpath_eval;
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use document::Document;
 pub use layout_policy::LayoutPolicy;
+pub use runtime::MarkdownStyle;
 
 /// The snapshot's script sources as process-static UTF-16 buffers —
 /// same generated file the build script baked with (#276 memory

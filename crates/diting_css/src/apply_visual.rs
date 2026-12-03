@@ -86,6 +86,15 @@ pub(crate) fn apply_display(
             style.display_from_ua = false;
             true
         }
+        "content-visibility" => {
+            style.content_visibility = match v {
+                "visible" => Some(crate::style_kw::ContentVisibility::Visible),
+                "auto" => Some(crate::style_kw::ContentVisibility::Auto),
+                "hidden" => Some(crate::style_kw::ContentVisibility::Hidden),
+                _ => return Some(false),
+            };
+            true
+        }
         "border-collapse" => {
             style.border_collapse = match v {
                 "collapse" => Some(BorderCollapse::Collapse),
@@ -356,6 +365,16 @@ pub(crate) fn apply_paint_text(
             }
             _ => false,
         },
+        "visibility" => {
+            style.visibility = match v {
+                "visible" => Some(crate::style_kw::Visibility::Visible),
+                "hidden" => Some(crate::style_kw::Visibility::Hidden),
+                "collapse" => Some(crate::style_kw::Visibility::Collapse),
+                _ => return Some(false),
+            };
+            style.visibility_declared = true;
+            true
+        }
         _ => return None,
     })
 }

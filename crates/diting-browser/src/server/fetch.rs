@@ -663,22 +663,15 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             let rendered = if matches!(req.format, OutputFormat::Html) {
                 String::new()
             } else if use_dom_md {
-                let export_opts = diting::diting_dom::DomExportOptions::default();
-                let md_opts = crate::md_export::MdConvertOptions {
-                    base_url: None,
-                    selector: req.selector.as_deref(),
-                };
-                let mut exported = page.export_rendered_dom(&export_opts);
-                let mut md = crate::md_export::convert_exported_dom(&exported, &md_opts);
+                let mut md = page.export_rendered_markdown(req.selector.as_deref());
                 if md.trim().is_empty() {
                     page.settle(500).await;
-                    exported = page.export_rendered_dom(&export_opts);
-                    md = crate::md_export::convert_exported_dom(&exported, &md_opts);
+                    md = page.export_rendered_markdown(req.selector.as_deref());
                 }
                 if md.trim().is_empty() {
                     tracing::warn!(
                         url = %req.url,
-                        html_bytes = exported.html.len(),
+                        html_bytes = page.content().len(),
                         "browser tier: page still has no markdown after grace"
                     );
                 }

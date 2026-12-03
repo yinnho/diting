@@ -190,13 +190,23 @@ fn collect_media(html: &str) -> Vec<String> {
             }
         }
     };
-    // srcset entries are "url 1x, url 2x" — keep only the first candidate.
-    let take_first_candidate = |el: &ElementRef, attrs: &[&str], out: &mut Vec<String>| {
+    // srcset entries: pick the largest valid candidate (aligned with
+    // diting_html2md and Tier 2 media probing).
+    let take_largest_candidate = |el: &ElementRef, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
             if let Some(v) = el.value().attr(a) {
-                let first = v.split(',').next().unwrap_or("").trim();
-                let url = first.split_whitespace().next().unwrap_or("");
-                out.push(url.to_string());
+                if let Some(best) = diting_html2md::parse_srcset(v)
+                    .into_iter()
+                    .filter(|c| !c.url.is_empty() && !c.url.starts_with("data:"))
+                    .max_by(|l, r| {
+                        let score = |c: &diting_html2md::SrcsetCandidate<'_>| {
+                            c.width.map(|w| w as f64).or(c.density).unwrap_or(1.0)
+                        };
+                        score(l).total_cmp(&score(r))
+                    })
+                {
+                    out.push(best.url.to_string());
+                }
             }
         }
     };
@@ -207,7 +217,7 @@ fn collect_media(html: &str) -> Vec<String> {
                 &["src", "data-src", "data-original", "data-lazy-src"],
                 &mut urls,
             );
-            take_first_candidate(&el, &["srcset", "data-srcset"], &mut urls);
+            take_largest_candidate(&el, &["srcset", "data-srcset"], &mut urls);
         }
     }
     if let Ok(sel) = Selector::parse("meta[property='og:image'], meta[name='og:image']") {
@@ -553,14 +563,14 @@ mod tests {
         for want in [
             "https://cdn.example.com/a.jpg",
             "https://cdn.example.com/b.jpg", // lazyload attr is the lead on Tier 1
-            "https://cdn.example.com/c.jpg", // srcset: first candidate only
+            "https://cdn.example.com/c2.jpg", // srcset: largest candidate (3x > 2x)
             "https://cdn.example.com/og.jpg",
             "https://cdn.example.com/poster.jpg",
             "https://cdn.example.com/v.mp4",
         ] {
             assert!(m.contains(&want.to_string()), "missing {want} in {m:?}");
         }
-        assert!(!m.contains(&"https://cdn.example.com/c2.jpg".to_string()));
+        assert!(!m.contains(&"https://cdn.example.com/c.jpg".to_string()));
         assert!(!m.iter().any(|u| u.starts_with("data:")));
         // og:image appeared twice in the head — must come out once.
         let set: std::collections::HashSet<&String> = m.iter().collect();

@@ -350,4 +350,79 @@ impl JsRuntime {
         };
         let _ = self.runtime.execute_script("<set-locale>", &source);
     }
+
+    /// Snapshot cascaded style flags per DOM element for `MarkdownDom`
+    /// visibility and layout-boundary projection. On `Mock`-policy pages this
+    /// runs only the CSS cascade (no taffy/swash box solve).
+    #[cfg(feature = "screenshot")]
+    pub fn export_markdown_styles(
+        &self,
+    ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
+        let state = self.state.borrow();
+        let dom = state.dom.as_ref()?;
+        crate::ops::export_computed_styles_map(&state, dom, |styles| {
+            styles
+                .iter()
+                .map(|(&id, s)| (id, MarkdownStyle::from_computed(s)))
+                .collect()
+        })
+    }
+
+    #[cfg(not(feature = "screenshot"))]
+    pub fn export_markdown_styles(
+        &self,
+    ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
+        None
+    }
+}
+
+/// Compact per-element CSS cascade flags consumed by `diting_page`'s
+/// `MarkdownDom` visibility and layout-boundary wrapper.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkdownStyle {
+    pub display_none: bool,
+    pub display_inline: bool,
+    pub display_inline_block: bool,
+    pub display_flex_col: bool,
+    pub display_grid: bool,
+    pub out_of_flow_positioned: bool,
+    pub floated: bool,
+    pub visibility_hidden: bool,
+    pub visibility_collapse: bool,
+    pub own_visibility: bool,
+    pub hides_contents: bool,
+    pub is_sup: bool,
+    pub is_sub: bool,
+}
+
+#[cfg(feature = "screenshot")]
+impl MarkdownStyle {
+    fn from_computed(s: &diting_css::ComputedStyle) -> Self {
+        use diting_css::{
+            ContentVisibility, Display, FlexDirection, PositionMode, VerticalAlign, Visibility,
+        };
+        let display = s.display.unwrap_or(Display::Block);
+        Self {
+            display_none: display == Display::None,
+            display_inline: display == Display::Inline,
+            display_inline_block: display == Display::InlineBlock,
+            display_flex_col: display == Display::Flex
+                && matches!(
+                    s.flex_direction,
+                    Some(FlexDirection::Column | FlexDirection::ColumnReverse)
+                ),
+            display_grid: display == Display::Grid,
+            out_of_flow_positioned: matches!(
+                s.position,
+                Some(PositionMode::Absolute | PositionMode::Fixed)
+            ),
+            floated: s.float_side.is_some(),
+            visibility_hidden: s.visibility == Some(Visibility::Hidden),
+            visibility_collapse: s.visibility == Some(Visibility::Collapse),
+            own_visibility: s.visibility_declared,
+            hides_contents: s.content_visibility == Some(ContentVisibility::Hidden),
+            is_sup: s.vertical_align == Some(VerticalAlign::Super),
+            is_sub: s.vertical_align == Some(VerticalAlign::Sub),
+        }
+    }
 }

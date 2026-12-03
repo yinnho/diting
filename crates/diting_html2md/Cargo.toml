@@ -1,0 +1,14 @@
+[package]
+name = "diting_html2md"
+version.workspace = true
+edition = "2021"
+description = "Read-only DOM to Markdown conversion with an iterative state machine."
+license = "Apache-2.0"
+repository = "https://github.com/yinnho/diting"
+publish = false
+
+[dependencies]
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
+
+[lints]
+workspace = true

@@ -219,7 +219,9 @@ css_wide_longhands! {
     "list-style-type" => list_style_type, true;
     "quotes" => quotes, true;
     "text-shadow" => text_shadow, true;
+    "visibility" => visibility, true;
     // --- non-inherited (unset behaves like initial) ---
+    "content-visibility" => content_visibility, false;
     "color-scheme" => color_scheme, false;
     "display" => display, false;
     "background-color" => background_color, false;

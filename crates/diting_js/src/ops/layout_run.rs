@@ -1047,3 +1047,26 @@ pub fn text_ink_extent(gs: &JsState) -> Option<(f32, f32)> {
     let (_, (_, _, _, items, _, _, _)) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
     Some(diting_layout::paint::text_ink_extent(items))
 }
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn export_computed_styles_map<R>(
+    gs: &JsState,
+    dom: &DomTree,
+    f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>) -> R,
+) -> Option<R> {
+    let epoch = dom.layout_epoch();
+    ensure_layout_run_needed(gs, dom, epoch, None);
+    if gs.layout_policy.uses_real_layout() {
+        gs.layout_cache
+            .borrow()
+            .as_ref()
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, run)| f(&run.2))
+    } else {
+        gs.style_cache
+            .borrow()
+            .as_ref()
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, styles)| f(styles))
+    }
+}

@@ -191,6 +191,7 @@ pub fn cascade_element(
         // lang inherits computed (the nearest ancestor's attribute, #139);
         // the element's own attribute read below overrides.
         style.lang = parent.lang.clone();
+        style.visibility = parent.visibility;
     }
     // #139 (Han unification): the element's own lang/xml:lang attribute
     // wins over the inherited one; neither present keeps the parent's

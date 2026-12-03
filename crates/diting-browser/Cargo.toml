@@ -42,6 +42,7 @@ authoring = ["dep:diting_authoring"]
 [dependencies]
 diting = { path = "../diting" }
 diting_authoring = { path = "../diting_authoring", optional = true }
+diting_html2md = { path = "../diting_html2md" }
 # --- async runtime ---
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"

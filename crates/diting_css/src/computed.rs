@@ -439,6 +439,13 @@ pub struct ComputedStyle {
     /// visit fills them; layout synthesizes the boxes). `None` = no matching
     /// pseudo rule — the overwhelmingly common case, zero cost.
     pub pseudos: Option<Box<PseudoPair>>,
+    /// `visibility` (CSS 2.1 §11.2), inherited; `visibility_declared` tracks
+    /// whether this element itself declared `visibility` (so a child's
+    /// `visibility: visible` can override an ancestor's `visibility: hidden`).
+    pub visibility: Option<crate::style_kw::Visibility>,
+    pub visibility_declared: bool,
+    /// `content-visibility` (CSS Containment 2), non-inherited.
+    pub content_visibility: Option<crate::style_kw::ContentVisibility>,
 }
 
 impl ComputedStyle {

@@ -734,6 +734,7 @@ dependencies = [
  "diting",
  "diting_authoring",
  "diting_cssparser",
+ "diting_html2md",
  "diting_html5ever",
  "diting_png",
  "diting_selectors",
@@ -817,6 +818,13 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "diting_html2md"
+version = "0.12.1"
+dependencies = [
+ "icu_properties",
 ]
 
 [[package]]
@@ -936,6 +944,7 @@ dependencies = [
  "base64 0.23.1",
  "diting_dom",
  "diting_env",
+ "diting_html2md",
  "diting_js",
  "diting_net",
  "futures",
