@@ -236,7 +236,19 @@ const __navStore = {
   wakeLock: { request() { return Promise.reject(new DOMException("Permission denied.", "NotAllowedError")); } },
   deviceMemory: 8,
   userAgentData: Object.create(globalThis.NavigatorUAData.prototype),
-  locks: { request() { return Promise.resolve(); }, query() { return Promise.resolve([]); } },
+  locks: {
+    request(name, optionsOrCallback) {
+      const cb = typeof optionsOrCallback === 'function' ? optionsOrCallback : arguments[2];
+      const opts = typeof optionsOrCallback === 'function' ? {} : (optionsOrCallback || {});
+      if (typeof cb !== 'function') {
+        return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': parameter is not of type 'LockGrantedCallback'."));
+      }
+      const mode = opts.mode === 'shared' ? 'shared' : 'exclusive';
+      const lock = { name: String(name), mode };
+      return Promise.resolve().then(() => cb(lock));
+    },
+    query() { return Promise.resolve({ held: [], pending: [] }); },
+  },
   storage: {
     estimate() { return Promise.resolve({ quota: 5000000000, usage: Math.floor(_fpRand(640) * 100000000) }); },
     persist() { return Promise.resolve(false); },

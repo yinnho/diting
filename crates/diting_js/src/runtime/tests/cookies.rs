@@ -546,3 +546,43 @@ async fn test_dynamic_cross_origin_script_sends_and_stores_cookies() {
         .expect("Set-Cookie from cross-origin dynamic script must land in the jar");
     assert_eq!(stored.value, "stored");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_cookie_store_async_roundtrip_and_locks_request() {
+    let (mut rt, _jar) = setup_runtime_with_cookies("<html><body></body></html>");
+    let script = r#"async () => {
+        const miss = await window.cookieStore.get('hook_slardar_session_id');
+        await window.cookieStore.set('hook_slardar_session_id', 'abc123');
+        const hit = await window.cookieStore.get('hook_slardar_session_id');
+        await window.cookieStore.set({ name: 'theme', value: 'dark', path: '/' });
+        const all = await window.cookieStore.getAll();
+        await window.cookieStore.delete('hook_slardar_session_id');
+        const gone = await window.cookieStore.get('hook_slardar_session_id');
+        const lockVal = await navigator.locks.request('res-1', { mode: 'shared' }, async (lock) => {
+            return lock.name + ':' + lock.mode;
+        });
+        const lockState = await navigator.locks.query();
+        return JSON.stringify({
+            miss,
+            hit: hit && hit.name + '=' + hit.value,
+            allNames: all.map(c => c.name).sort(),
+            gone,
+            lockVal,
+            hasHeld: Array.isArray(lockState.held) && Array.isArray(lockState.pending),
+        });
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["miss"], serde_json::Value::Null);
+    assert_eq!(v["hit"], "hook_slardar_session_id=abc123");
+    assert_eq!(
+        v["allNames"],
+        serde_json::json!(["hook_slardar_session_id", "theme"])
+    );
+    assert_eq!(v["gone"], serde_json::Value::Null);
+    assert_eq!(v["lockVal"], "res-1:shared");
+    assert_eq!(v["hasHeld"], true);
+}

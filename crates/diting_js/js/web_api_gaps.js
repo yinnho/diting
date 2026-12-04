@@ -578,6 +578,117 @@
     writable: true, enumerable: true, configurable: true,
   });
 
+  // ---- CookieStore (WICG Cookie Store API) -----------------------------
+  // global_surface mints window.cookieStore as an EventTarget singleton, but
+  // stub_members filled get/getAll/set/delete as sync no-ops returning
+  // undefined — breaking any site that chains `cookieStore.get(...).then(...)`
+  // (e.g. ByteDance Slardar / Doubao boot scripts). Back the four methods with
+  // document.cookie and install in Chrome 157's exact prototype order/flags.
+  if (typeof CookieStore === 'function') {
+    const P = CookieStore.prototype;
+    for (const k of Object.getOwnPropertyNames(P)) { try { delete P[k]; } catch (e) {} }
+    const df = (n, f, l) => {
+      try { Object.defineProperty(f, 'length', { value: l, configurable: true }); } catch (e) {}
+      _markNative(f);
+      Object.defineProperty(P, n, { value: f, writable: true, enumerable: true, configurable: true });
+    };
+    const parseCookies = () => {
+      const raw = (globalThis.document && typeof globalThis.document.cookie === 'string') ? globalThis.document.cookie : '';
+      if (!raw) return [];
+      const out = [];
+      for (const part of raw.split(';')) {
+        const s = part.trim();
+        if (!s) continue;
+        const eq = s.indexOf('=');
+        const name = eq >= 0 ? s.slice(0, eq).trim() : '';
+        const value = eq >= 0 ? s.slice(eq + 1).trim() : s;
+        out.push({ domain: null, expires: null, name, partitioned: false, path: '/', sameSite: 'lax', value });
+      }
+      return out;
+    };
+    const matchCookies = (arg) => {
+      const list = parseCookies();
+      if (arg === undefined || arg === null) return list;
+      if (typeof arg === 'string') return list.filter((c) => c.name === arg);
+      if (typeof arg === 'object') {
+        const want = arg.name !== undefined ? String(arg.name) : undefined;
+        return want === undefined ? list : list.filter((c) => c.name === want);
+      }
+      return list.filter((c) => c.name === String(arg));
+    };
+    df('delete', function _delete(name) {
+      if (arguments.length < 1) {
+        return Promise.reject(new TypeError("Failed to execute 'delete' on 'CookieStore': 1 argument required, but only 0 present."));
+      }
+      try {
+        const isObj = name !== null && typeof name === 'object';
+        const n = isObj ? String(name.name ?? '') : String(name);
+        const path = (isObj && name.path) ? String(name.path) : '/';
+        const domain = (isObj && name.domain) ? '; domain=' + String(name.domain) : '';
+        if (globalThis.document) {
+          globalThis.document.cookie = n + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=' + path + domain;
+        }
+        return Promise.resolve(undefined);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }, 1);
+    try { Object.defineProperty(P.delete, 'name', { value: 'delete', configurable: true }); } catch (e) {}
+    df('get', function get(name) {
+      try {
+        const hits = matchCookies(name);
+        return Promise.resolve(hits.length ? hits[0] : null);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }, 0);
+    df('getAll', function getAll(name) {
+      try {
+        return Promise.resolve(matchCookies(name));
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }, 0);
+    df('set', function set(name, value) {
+      if (arguments.length < 1) {
+        return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': 1 argument required, but only 0 present."));
+      }
+      try {
+        const isObj = name !== null && typeof name === 'object';
+        if (!isObj && arguments.length < 2) {
+          return Promise.reject(new TypeError("Failed to execute 'set' on 'CookieStore': 2 arguments required, but only 1 present."));
+        }
+        const n = isObj ? String(name.name ?? '') : String(name);
+        const v = isObj ? String(name.value ?? '') : String(value);
+        let pair = n + '=' + v;
+        if (isObj && name.expires != null) {
+          const d = new Date(Number(name.expires));
+          if (!Number.isNaN(d.getTime())) pair += '; expires=' + d.toUTCString();
+        }
+        pair += '; path=' + ((isObj && name.path) ? String(name.path) : '/');
+        if (isObj && name.domain) pair += '; domain=' + String(name.domain);
+        if (isObj && name.sameSite) pair += '; samesite=' + String(name.sameSite);
+        if (globalThis.document) globalThis.document.cookie = pair;
+        return Promise.resolve(undefined);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }, 1);
+    Object.defineProperty(P, 'constructor', { value: CookieStore, writable: true, enumerable: false, configurable: true });
+    const gOnchange = function () { return this._onchange || null; };
+    const sOnchange = function (v) {
+      const fn = typeof v === 'function' ? v : null;
+      if (this._onchange && typeof this.removeEventListener === 'function') this.removeEventListener('change', this._onchange);
+      Object.defineProperty(this, '_onchange', { value: fn, writable: true, configurable: true });
+      if (fn && typeof this.addEventListener === 'function') this.addEventListener('change', fn);
+    };
+    try { Object.defineProperty(gOnchange, 'name', { value: 'get onchange', configurable: true }); } catch (e) {}
+    try { Object.defineProperty(sOnchange, 'name', { value: 'set onchange', configurable: true }); } catch (e) {}
+    _markNative(gOnchange);
+    _markNative(sOnchange);
+    Object.defineProperty(P, 'onchange', { get: gOnchange, set: sOnchange, enumerable: true, configurable: true });
+  }
+
   // (刀95) Chrome window methods with fn.length 0 (alert/confirm/prompt take no
   // WebIDL args; scroll/scrollBy/scrollTo are overloaded with an all-optional
   // signature; clearInterval/clearTimeout take an optional handle) — the engine
