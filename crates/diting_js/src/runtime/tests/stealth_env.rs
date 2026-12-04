@@ -442,12 +442,12 @@ fn intl_wrappers_render_native_identity() {
     assert_eq!(passthrough, serde_json::json!("true|true"));
 }
 
-/// obscura#734 (WorkOS differ follow-up): a proxy trap inserts one extra
-/// frame into error stacks that stock does not have, and V8 labels it
-/// after the handler's constructor and the trap key. A plain-object
-/// handler reads "Object.construct"; the handler carrier is named after
-/// the wrapped constructor so the frame reads "NumberFormat.construct" —
-/// a relabel, since the frame itself is inherent to trapping in JS.
+/// obscura#734 (WorkOS differ follow-up): previously the JS proxy trap
+/// inserted an extra `Object.construct` frame into error stacks that stock
+/// Chrome does not have (only relabelable in JS to `NumberFormat.construct`).
+/// With the Phase D1m-2 native Rust callback traps in `intl_date_d1m.rs`,
+/// V8 elides the proxy trap frame completely so the stack matches real Chrome:
+/// `at new NumberFormat (<anonymous>)` with no `.construct` frame at all.
 #[test]
 fn intl_wrapper_trap_frames_carry_the_wrapped_name() {
     let mut rt = setup_runtime("<html><body></body></html>");
@@ -462,13 +462,13 @@ fn intl_wrapper_trap_frames_carry_the_wrapped_name() {
         .unwrap();
     let s = stack.as_str().expect("stack string");
     assert!(
-        s.contains("NumberFormat.construct"),
-        "trap frame should carry the wrapped constructor name, got:\n{}",
+        s.contains("at new NumberFormat"),
+        "stack should attribute the throw to `new NumberFormat`, got:\n{}",
         s
     );
     assert!(
-        !s.contains("Object.construct"),
-        "plain-object handler label leaked, stack:\n{}",
+        !s.contains(".construct"),
+        "native proxy trap must not leak any JS `.construct` trap frame, stack:\n{}",
         s
     );
 }

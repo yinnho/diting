@@ -1,0 +1,634 @@
+//! Worker scope masking, WorkerGlobalScope surface, scope chain proxy, and
+//! `importScripts` runtime for `worker_d1m.rs` (Phase D1m-2).
+
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::worker_d1m::{
+    alloc_slot, call_method, get_slot, mk_fn, pack_data, promise_reject, promise_resolve,
+    resolve_import_url, unpack_op, unpack_slot, ST_MASK_SAVED,
+};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+const WORKER_MAIN_ONLY: &[&str] = &[
+    "document",
+    "window",
+    "top",
+    "parent",
+    "frames",
+    "MutationObserver",
+    "WebKitMutationObserver",
+    "ResizeObserver",
+    "IntersectionObserver",
+    "DOMParser",
+    "XMLSerializer",
+    "localStorage",
+    "sessionStorage",
+    "getComputedStyle",
+    "getSelection",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "alert",
+    "confirm",
+    "prompt",
+    "print",
+    "history",
+    "screen",
+    "visualViewport",
+    "Image",
+    "Audio",
+    "Option",
+    "customElements",
+    "trustedTypes",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "SVGElement",
+    "Document",
+    "DocumentFragment",
+    "ShadowRoot",
+];
+
+const SURFACE_COPIES: &[&str] = &[
+    "Object",
+    "Array",
+    "Function",
+    "Promise",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Symbol",
+    "Reflect",
+    "Proxy",
+    "JSON",
+    "Math",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "Uint8Array",
+    "Int32Array",
+    "Float32Array",
+    "ArrayBuffer",
+    "DataView",
+    "WebAssembly",
+    "Intl",
+    "crypto",
+    "TextEncoder",
+    "TextDecoder",
+    "atob",
+    "btoa",
+    "setTimeout",
+    "setInterval",
+    "clearTimeout",
+    "clearInterval",
+    "fetch",
+    "console",
+    "Request",
+    "Response",
+    "Headers",
+    "Blob",
+    "FormData",
+    "URL",
+    "URLSearchParams",
+    "AbortController",
+    "AbortSignal",
+    "WebSocket",
+    "Event",
+    "MessageEvent",
+    "ErrorEvent",
+    "MessageChannel",
+    "MessagePort",
+    "indexedDB",
+    "IDBFactory",
+    "IDBRequest",
+    "IDBOpenDBRequest",
+    "IDBDatabase",
+    "IDBTransaction",
+    "IDBObjectStore",
+    "IDBIndex",
+    "IDBCursor",
+    "IDBCursorWithValue",
+    "IDBKeyRange",
+    "OffscreenCanvas",
+    "ImageBitmap",
+    "createImageBitmap",
+    "queueMicrotask",
+    "structuredClone",
+];
+
+fn is_main_only(name: &str) -> bool {
+    WORKER_MAIN_ONLY.contains(&name)
+}
+
+pub(super) fn apply_main_mask(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    saved: Local<v8::Array>,
+) {
+    let win_slot = get_prop(scope, global, "__ditingWinSlot")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let hide_tok = get_prop(scope, global, "__ditingWinSlotHide")
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    for i in 0..saved.length() {
+        let Some(entry) = saved
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let name = entry
+            .get_index(scope, 0)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let has_d = entry
+            .get_index(scope, 1)
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let via_slot = entry
+            .get_index(scope, 3)
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        v8::tc_scope!(let tc, scope);
+        if via_slot {
+            if let Some(ws) = win_slot {
+                set_prop(tc, ws, &name, hide_tok);
+            }
+        } else if has_d {
+            let k = v8_str(tc, &name);
+            let undef = v8::undefined(tc);
+            let mut desc = v8::PropertyDescriptor::new_from_value_writable(undef.into(), true);
+            desc.set_configurable(true);
+            desc.set_enumerable(false);
+            let _ = global.define_property(tc, k.into(), &desc);
+        } else {
+            let undef = v8::undefined(tc);
+            set_prop(tc, global, &name, undef.into());
+        }
+    }
+}
+
+pub(super) fn restore_main_mask(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    saved: Local<v8::Array>,
+) {
+    let win_slot = get_prop(scope, global, "__ditingWinSlot")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let obj_ctor =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    for i in 0..saved.length() {
+        let Some(entry) = saved
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let name = entry
+            .get_index(scope, 0)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let d_val = entry
+            .get_index(scope, 1)
+            .unwrap_or_else(|| v8::null(scope).into());
+        let v_val = entry
+            .get_index(scope, 2)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let via_slot = entry
+            .get_index(scope, 3)
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        v8::tc_scope!(let tc, scope);
+        if via_slot {
+            if let Some(ws) = win_slot {
+                set_prop(tc, ws, &name, v_val);
+            }
+        } else if d_val.boolean_value(tc) {
+            if let Some(oc) = obj_ctor {
+                let k = v8_str(tc, &name);
+                let _ = call_method(tc, oc, "defineProperty", &[global.into(), k.into(), d_val]);
+            }
+        } else {
+            set_prop(tc, global, &name, v_val);
+        }
+    }
+}
+
+pub(super) fn mask_main_thread_globals<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    slot: i32,
+) -> Local<'s, v8::Function> {
+    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+    };
+    if st
+        .get_index(scope, ST_MASK_SAVED)
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(false)
+    {
+        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+    }
+    let obj_ctor =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let win_slot = get_prop(scope, global, "__ditingWinSlot")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let saved = v8::Array::new(scope, 0);
+    let mut sidx = 0u32;
+    for &name in WORKER_MAIN_ONLY {
+        let Some(oc) = obj_ctor else {
+            break;
+        };
+        let kv = v8_str(scope, name);
+        let Some(d_v) = call_method(
+            scope,
+            oc,
+            "getOwnPropertyDescriptor",
+            &[global.into(), kv.into()],
+        ) else {
+            continue;
+        };
+        let Ok(d_obj) = Local::<v8::Object>::try_from(d_v) else {
+            continue;
+        };
+        let cfg = get_prop(scope, d_obj, "configurable")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let wr = get_prop(scope, d_obj, "writable")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let entry = v8::Array::new(scope, 4);
+        entry.set_index(scope, 0, kv.into());
+        if cfg {
+            let u = v8::undefined(scope);
+            let f = v8::Boolean::new(scope, false);
+            entry.set_index(scope, 1, d_v);
+            entry.set_index(scope, 2, u.into());
+            entry.set_index(scope, 3, f.into());
+        } else if wr {
+            let null_v = v8::null(scope);
+            let val =
+                get_prop(scope, d_obj, "value").unwrap_or_else(|| v8::undefined(scope).into());
+            let f = v8::Boolean::new(scope, false);
+            entry.set_index(scope, 1, null_v.into());
+            entry.set_index(scope, 2, val);
+            entry.set_index(scope, 3, f.into());
+        } else {
+            let mut matched_slot = false;
+            if let Some(ws) = win_slot {
+                if ws.has(scope, kv.into()).unwrap_or(false) {
+                    let cur =
+                        get_prop(scope, ws, name).unwrap_or_else(|| v8::undefined(scope).into());
+                    let t = v8::Boolean::new(scope, true);
+                    entry.set_index(scope, 1, d_v);
+                    entry.set_index(scope, 2, cur);
+                    entry.set_index(scope, 3, t.into());
+                    matched_slot = true;
+                }
+            }
+            if !matched_slot {
+                continue;
+            }
+        }
+        saved.set_index(scope, sidx, entry.into());
+        sidx += 1;
+    }
+    apply_main_mask(scope, global, saved);
+    st.set_index(scope, ST_MASK_SAVED, saved.into());
+    let pair = v8::Array::new(scope, 2);
+    let slot_v = v8::Integer::new(scope, slot);
+    pair.set_index(scope, 0, slot_v.into());
+    pair.set_index(scope, 1, saved.into());
+    let pslot = alloc_slot(scope, global, pair.into());
+    mk_fn(scope, cb_mask_toggle, "", 0, pack_data(pslot, 1))
+}
+
+pub(super) fn unmask_main_thread_globals<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    slot: i32,
+) -> Local<'s, v8::Function> {
+    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+    };
+    let Some(saved) = st
+        .get_index(scope, ST_MASK_SAVED)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+    };
+    let null_v = v8::null(scope);
+    st.set_index(scope, ST_MASK_SAVED, null_v.into());
+    restore_main_mask(scope, global, saved);
+    let pair = v8::Array::new(scope, 2);
+    let slot_v = v8::Integer::new(scope, slot);
+    pair.set_index(scope, 0, slot_v.into());
+    pair.set_index(scope, 1, saved.into());
+    let pslot = alloc_slot(scope, global, pair.into());
+    mk_fn(scope, cb_mask_toggle, "", 0, pack_data(pslot, 2))
+}
+
+pub(super) fn build_worker_surface<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    import_scripts: Local<'s, v8::Value>,
+) -> Local<'s, v8::Object> {
+    let surf = v8::Object::new(scope);
+    for &k in SURFACE_COPIES {
+        if let Some(v) = get_prop(scope, global, k) {
+            set_prop(scope, surf, k, v);
+        }
+    }
+
+    let perf = v8::Object::new(scope);
+    let f_now = mk_fn(scope, cb_surface_fn, "now", 0, 0);
+    let to = get_prop(scope, global, "performance")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| get_prop(scope, p, "timeOrigin"))
+        .filter(|v| v.boolean_value(scope))
+        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+    set_prop(scope, perf, "now", f_now.into());
+    set_prop(scope, perf, "timeOrigin", to);
+    set_prop(scope, surf, "performance", perf.into());
+
+    let loc_obj =
+        get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let loc_str = |sc: &mut v8::PinScope<'_, '_>, key: &str, fallback: &str| -> String {
+        loc_obj
+            .and_then(|l| get_prop(sc, l, key))
+            .filter(|v| v.boolean_value(sc))
+            .map(|v| v.to_rust_string_lossy(sc))
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let wloc = v8::Object::new(scope);
+    let s_href = loc_str(scope, "href", "https://example.com/");
+    let s_orig = loc_str(scope, "origin", "https://example.com");
+    let s_host = loc_str(scope, "host", "example.com");
+    let s_hname = loc_str(scope, "hostname", "example.com");
+    let l_href = v8_str(scope, &s_href);
+    let l_orig = v8_str(scope, &s_orig);
+    let l_prot = v8_str(scope, "https:");
+    let l_host = v8_str(scope, &s_host);
+    let l_hname = v8_str(scope, &s_hname);
+    let l_port = v8_str(scope, "");
+    let l_path = v8_str(scope, "/");
+    let f_tostr = mk_fn(scope, cb_surface_fn, "toString", 0, 1);
+    set_prop(scope, wloc, "href", l_href.into());
+    set_prop(scope, wloc, "origin", l_orig.into());
+    set_prop(scope, wloc, "protocol", l_prot.into());
+    set_prop(scope, wloc, "host", l_host.into());
+    set_prop(scope, wloc, "hostname", l_hname.into());
+    set_prop(scope, wloc, "port", l_port.into());
+    set_prop(scope, wloc, "pathname", l_path.into());
+    set_prop(scope, wloc, "search", l_port.into());
+    set_prop(scope, wloc, "hash", l_port.into());
+    set_prop(scope, wloc, "toString", f_tostr.into());
+    set_prop(scope, surf, "location", wloc.into());
+
+    let wnav = v8::Object::new(scope);
+    if let Some(gnav) =
+        get_prop(scope, global, "navigator").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        for k in [
+            "hardwareConcurrency",
+            "userAgent",
+            "appVersion",
+            "platform",
+            "language",
+            "languages",
+            "deviceMemory",
+            "userAgentData",
+        ] {
+            if let Some(v) = get_prop(scope, gnav, k) {
+                set_prop(scope, wnav, k, v);
+            }
+        }
+    }
+    let f_v = v8::Boolean::new(scope, false);
+    let t_v = v8::Boolean::new(scope, true);
+    set_prop(scope, wnav, "webdriver", f_v.into());
+    set_prop(scope, wnav, "onLine", t_v.into());
+    set_prop(scope, surf, "navigator", wnav.into());
+
+    let caches = v8::Object::new(scope);
+    let f_open = mk_fn(scope, cb_surface_fn, "open", 0, 2);
+    let f_keys = mk_fn(scope, cb_surface_fn, "keys", 0, 3);
+    set_prop(scope, caches, "open", f_open.into());
+    set_prop(scope, caches, "keys", f_keys.into());
+    set_prop(scope, surf, "caches", caches.into());
+
+    set_prop(scope, surf, "isSecureContext", t_v.into());
+    set_prop(scope, surf, "origin", l_orig.into());
+    set_prop(scope, surf, "importScripts", import_scripts);
+    surf
+}
+
+pub(super) fn worker_scope_chain<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'s, v8::Object>,
+) -> Local<'s, v8::Value> {
+    let handler = v8::Object::new(scope);
+    let f_has = mk_fn(scope, cb_scope_proxy, "has", 2, 0);
+    let f_get = mk_fn(scope, cb_scope_proxy, "get", 2, 1);
+    let f_set = mk_fn(scope, cb_scope_proxy, "set", 3, 2);
+    set_prop(scope, handler, "has", f_has.into());
+    set_prop(scope, handler, "get", f_get.into());
+    set_prop(scope, handler, "set", f_set.into());
+    v8::Proxy::new(scope, target, handler)
+        .map(|p| p.into())
+        .unwrap_or_else(|| target.into())
+}
+
+pub(super) fn make_import_scripts_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    slot: i32,
+    import_shim: Local<'s, v8::Value>,
+) -> Local<'s, v8::Function> {
+    let pair = v8::Array::new(scope, 2);
+    let sv = v8::Integer::new(scope, slot);
+    pair.set_index(scope, 0, sv.into());
+    pair.set_index(scope, 1, import_shim);
+    let pslot = alloc_slot(scope, global, pair.into());
+    mk_fn(scope, cb_import_scripts_call, "importScripts", 0, pslot)
+}
+
+pub(super) unsafe extern "C" fn cb_scope_proxy(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let op = args.data().int32_value(scope).unwrap_or(0);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let prop_is_main = prop.is_string() && is_main_only(&prop.to_rust_string_lossy(scope));
+    match op {
+        0 => {
+            let has = if prop_is_main {
+                true
+            } else {
+                target.has(scope, prop).unwrap_or(false)
+            };
+            rv.set(v8::Boolean::new(scope, has).into());
+        }
+        1 => {
+            if prop_is_main {
+                rv.set(v8::undefined(scope).into());
+            } else if let Some(v) = target.get(scope, prop) {
+                rv.set(v);
+            }
+        }
+        2 => {
+            let _ = target.set(scope, prop, args.get(2));
+            rv.set(v8::Boolean::new(scope, true).into());
+        }
+        _ => {}
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_mask_toggle(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let packed = args.data().int32_value(scope).unwrap_or(0);
+    let pslot = unpack_slot(packed);
+    let op = unpack_op(packed);
+    if op == 0 {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(pair) =
+        get_slot(scope, global, pslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let slot = pair
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let Some(saved) = pair
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    if op == 1 {
+        let null_v = v8::null(scope);
+        st.set_index(scope, ST_MASK_SAVED, null_v.into());
+        restore_main_mask(scope, global, saved);
+    } else if op == 2 {
+        apply_main_mask(scope, global, saved);
+        st.set_index(scope, ST_MASK_SAVED, saved.into());
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_surface_fn(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
+    let global = scope.get_current_context().global(scope);
+    match kind {
+        0 => {
+            if let Some(p) = get_prop(scope, global, "performance")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(v) = call_method(scope, p, "now", &[]) {
+                    rv.set(v);
+                }
+            }
+        }
+        1 => {
+            if let Some(v) = get_prop(scope, args.this(), "href") {
+                rv.set(v);
+            }
+        }
+        2 => {
+            let err = get_prop(scope, global, "DOMException")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| {
+                    let s = v8_str(scope, "NotFoundError");
+                    c.new_instance(scope, &[s.into()])
+                })
+                .map(|o| o.into())
+                .unwrap_or_else(|| {
+                    let s = v8_str(scope, "NotFoundError");
+                    v8::Exception::error(scope, s)
+                });
+            if let Some(p) = promise_reject(scope, global, err) {
+                rv.set(p);
+            }
+        }
+        3 => {
+            let arr = v8::Array::new(scope, 0);
+            if let Some(p) = promise_resolve(scope, global, arr.into()) {
+                rv.set(p);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let pslot = args.data().int32_value(scope).unwrap_or(0);
+    let global = scope.get_current_context().global(scope);
+    let Some(pair) =
+        get_slot(scope, global, pslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let slot = pair
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let Some(shim) = pair
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let eval_fn =
+        get_prop(scope, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+
+    for i in 0..args.length() {
+        let raw = args.get(i).to_rust_string_lossy(scope);
+        let u = resolve_import_url(scope, global, &raw, shim);
+        let text_opt = get_prop(scope, shim, "_imported")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|m| get_prop(scope, m, &u))
+            .filter(|v| v.is_string());
+        let Some(text_v) = text_opt else {
+            let msg = v8_str(scope, &format!("importScripts: failed to load \"{raw}\""));
+            let err = v8::Exception::error(scope, msg);
+            scope.throw_exception(err);
+            return;
+        };
+        let restore = mask_main_thread_globals(scope, global, slot);
+        let ok = if let Some(ev) = eval_fn {
+            ev.call(scope, global.into(), &[text_v]).is_some()
+        } else {
+            false
+        };
+        let _ = restore.call(scope, global.into(), &[]);
+        if !ok {
+            return;
+        }
+    }
+}

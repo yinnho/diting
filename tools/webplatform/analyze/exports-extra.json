@@ -37,9 +37,6 @@
   "iframe_realm.js": [
     "_IframeWindow"
   ],
-  "intl_date_persona.js": [
-    "__ditingLocaleArg"
-  ],
   "timer_belt.js": [
     "_fetchRing",
     "_mtQueue",

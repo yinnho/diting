@@ -65,19 +65,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // the epoch let (the mutation choke point) and publishes _ditingEpochNow
     // so the snapshot staleness read stays live.
     ("computed_style.js", include_str!("js/computed_style.js")),
-    // Phase D1a + D1d + D1e + D1f + D1g + D1h + D1i + D1j + D1l + D1m-1:
-    // `install_image_bitmap` .. `install_network_information` + `install_bchk_apis` +
-    // `install_screen_viewport` .. `install_structured_clone` run in native Rust right
-    // after `computed_style.js` (retired 12 JS files incl. `bchk_apis.js`).
-    // god-file split (刀27, Intl/Date persona family): TZ/locale derivation
-    // + Intl.DateTimeFormat proxy + Date prototype wall-clock wraps + the
-    // __ditingNativeOf disguise map + the Function.prototype.toString
-    // proxy. The map is internal to this belt (_markNative's registry is
-    // _nativeFnAdd, a different mechanism). Load-time installs are member
-    // form; navigator_persona reads __ditingLangList at runtime.
-    ("intl_date_persona.js", include_str!("js/intl_date_persona.js")),
-    // Phase D1e: `install_css_names` + `install_dataset_style` run in native Rust
-    // right after `intl_date_persona.js` (retired `css_names.js`, `dataset_style.js`).
+    // Phase D1a–D1m-2: `install_image_bitmap` .. `install_structured_clone` +
+    // `install_intl_date_persona` + `install_css_names` + `install_dataset_style` run in
+    // native Rust right after `computed_style.js` (retired 15 JS files incl. `intl_date_persona.js`).
     // god-file split (刀29, CSS animation/transition lifecycle): the
     // timer-armed animation event engine + transition watcher family,
     // state included. domcore.js / event_hooks.js call the schedulers at
@@ -97,19 +87,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // published hidden globals; message_port.js wraps the recover hook
     // late in the order.
     ("timer_belt.js", include_str!("js/timer_belt.js")),
-    // Phase D1d + D1h + D1k + D1l: `install_text_codec` + `install_script_prep` +
-    // `install_plugins` + `install_uadata` run in native Rust right after `timer_belt.js`
-    // (retired `text_codec.js`, `script_prep.js`, `plugins.js`, `uadata.js`).
-    // god-file split (刀13, navigator persona): __navStore literal, langs
-    // memo, the Navigator class + prototype setup walk + singleton +
-    // __diting_navSet. The mark-list navigator cluster, the credentials
-    // fallback and the prototype reorder try-block migrate with it (they
-    // load-order-depend on the family). Load-time refs to the UA-data /
-    // NetworkInformation classes go through globalThis member reads;
-    // __ditingReorderProto rides the 刀5 alias + exports-extra pin.
-    ("navigator_persona.js", include_str!("js/navigator_persona.js")),
-    // Phase D1j + D1m-1: `install_canvas_font` + `install_path2d` run in native Rust
-    // right after `navigator_persona.js` (retired `canvas_font.js`, `path2d.js`).
+    // Phase D1d + D1h + D1j + D1k + D1l + D1m: `install_text_codec` + `install_script_prep` +
+    // `install_plugins` + `install_uadata` + `install_navigator_persona` + `install_canvas_font` +
+    // `install_path2d` run in native Rust right after `timer_belt.js` (retired 7 JS files incl.
+    // `navigator_persona.js`).
     // god-file split: the canvas 2D family — TextMetrics, the _Canvas2D class
     // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
     // the bitmap flush hook the host evaluates before a render.
@@ -138,7 +119,7 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // indexeddb and crypto_subtle left bootstrap.js wholesale. All only
     // declare bindings at top level and touch bootstrap helpers at call time.
     ("audio.js", include_str!("js/audio.js")),
-    ("worker.js", include_str!("js/worker.js")),
+    // Phase D1m-2: `install_worker` runs in native Rust right after `audio.js` (retired `worker.js`).
     ("media_source.js", include_str!("js/media_source.js")),
     ("iframe_realm.js", include_str!("js/iframe_realm.js")),
     ("range_selection.js", include_str!("js/range_selection.js")),
@@ -160,15 +141,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (retired `domparser.js`).
     // #98 ratchet split: the Performance family wholesale.
     ("performance.js", include_str!("js/performance.js")),
-    // Phase B3b + B3b-2 + D1d + D1f + D1i + D1k: `apply_window_faces` +
-    // `install_message_port` + `install_fetch_probe` + `apply_global_surface` +
-    // `install_media_late` + `install_canvas_face` + `apply_interface_sweep` run in
-    // native Rust right after `performance.js` (retired 7 JS files incl. `message_port.js`).
-    // Load after the sweep: the CSSOM rule classes, scheduler & friends are minted by
-    // global_surface; adopted_sheets wraps the sheet methods css_rules installs.
-    ("css_rules.js", include_str!("js/css_rules.js")),
-    // Phase D1h: `install_adopted_sheets` runs in native Rust right after `css_rules.js`
-    // (retired `adopted_sheets.js`).
+    // Phase B3b–D1m-2: `apply_window_faces` .. `apply_interface_sweep` + `install_css_rules` +
+    // `install_adopted_sheets` run in native Rust right after `performance.js` (retired 9 JS
+    // files incl. `css_rules.js`, `adopted_sheets.js`).
     ("web_api_gaps.js", include_str!("js/web_api_gaps.js")),
     // Phase D1m-1: `install_typedom_math` runs in native Rust right after
     // `web_api_gaps.js` (retired `typedom_math.js`).
@@ -469,8 +444,7 @@ fn main() {
             diting_runtime::webidl::install_fetch_helpers(cs, global);
             diting_runtime::webidl::install_history_api(cs, global);
             diting_runtime::webidl::install_structured_clone(cs, global);
-        }),
-        ("intl_date_persona.js", |cs, global| {
+            diting_runtime::webidl::install_intl_date_persona(cs, global);
             diting_runtime::webidl::install_css_names(cs, global);
             diting_runtime::webidl::install_dataset_style(cs, global);
         }),
@@ -516,8 +490,7 @@ fn main() {
             diting_runtime::webidl::install_script_prep(cs, global);
             diting_runtime::webidl::install_plugins(cs, global);
             diting_runtime::webidl::install_uadata(cs, global);
-        }),
-        ("navigator_persona.js", |cs, global| {
+            diting_runtime::webidl::install_navigator_persona(cs, global);
             diting_runtime::webidl::install_canvas_font(cs, global);
             diting_runtime::webidl::install_path2d(cs, global);
         }),
@@ -538,6 +511,9 @@ fn main() {
             diting_runtime::webidl::install_computed_size(cs, global);
             diting_runtime::webidl::install_form_validation(cs, global);
             diting_runtime::webidl::install_fetch(cs, global);
+        }),
+        ("audio.js", |cs, global| {
+            diting_runtime::webidl::install_worker(cs, global);
         }),
         ("indexeddb.js", |cs, global| {
             diting_runtime::webidl::install_cookie_gate(cs, global);
@@ -580,8 +556,7 @@ fn main() {
             diting_runtime::webidl::install_media_late(cs, global);
             diting_runtime::webidl::install_canvas_face(cs, global);
             diting_runtime::webidl::apply_interface_sweep(cs, global);
-        }),
-        ("css_rules.js", |cs, global| {
+            diting_runtime::webidl::install_css_rules(cs, global);
             diting_runtime::webidl::install_adopted_sheets(cs, global);
         }),
         ("web_api_gaps.js", |cs, global| {

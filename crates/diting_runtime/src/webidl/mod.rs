@@ -31,6 +31,9 @@ pub mod convert;
 pub mod css_decl_d1h;
 pub mod css_dom_d1e;
 pub mod css_rects_d1f;
+pub mod css_rules_d1m;
+pub mod css_rules_parse_d1m;
+pub mod css_rules_sheet_d1m;
 pub mod cssom_sheets_d1h;
 pub mod desc;
 pub mod dispatch;
@@ -81,12 +84,15 @@ pub mod iframe_registry_d1l;
 pub mod inner_text_d1i;
 pub mod install;
 pub mod intersection_api;
+pub mod intl_date_d1m;
 pub mod media_queries_d1l;
 pub mod media_rtc_values;
 pub mod message_port_d1k;
 pub mod named_access_d1l;
 pub mod nav_api_d1j;
 pub mod nav_core_d1j;
+pub mod navigator_persona_d1m;
+pub mod navigator_subs_d1m;
 pub mod notification_api;
 pub mod path2d_d1j;
 pub mod plugins_d1h;
@@ -128,6 +134,8 @@ pub mod webapi_takeovers;
 pub mod websocket_d1k;
 pub mod window_console_d1f;
 pub mod window_shims_d1d;
+pub mod worker_d1m;
+pub mod worker_scope_d1m;
 pub mod xpath_api;
 pub mod xpath_bridge;
 
@@ -153,6 +161,7 @@ pub use css_dom_d1e::{
     install_css_decl_door, install_css_names, install_dataset_style, install_list_reflect,
 };
 pub use css_rects_d1f::{install_client_rects, install_css_register};
+pub use css_rules_sheet_d1m::install_css_rules;
 pub use cssom_sheets_d1h::{install_adopted_sheets, install_cssom_sheets};
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
@@ -225,10 +234,12 @@ pub use iframe_registry_d1l::install_iframe_registry;
 pub use inner_text_d1i::install_inner_text;
 pub use install::{install_all, install_segment, patch_missing_segment};
 pub use intersection_api::install_intersection_api;
+pub use intl_date_d1m::install_intl_date_persona;
 pub use media_queries_d1l::install_media_queries;
 pub use message_port_d1k::install_message_port;
 pub use named_access_d1l::install_named_access;
 pub use nav_api_d1j::install_navigation;
+pub use navigator_persona_d1m::install_navigator_persona;
 pub use notification_api::install_notification_api;
 pub use path2d_d1j::install_path2d;
 pub use plugins_d1h::install_plugins;
@@ -275,6 +286,7 @@ pub use window_console_d1f::{
 pub use window_shims_d1d::{
     install_css_static_face, install_location_nav, install_uadata, install_window_misc,
 };
+pub use worker_d1m::install_worker;
 pub use xpath_api::install_xpath_api;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

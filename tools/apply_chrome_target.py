@@ -35,6 +35,7 @@ files = ["bootstrap.js"] + sorted(
 UA_PAT = r'(get userAgent\(\) \{ return globalThis\.__diting_ua \|\| "Mozilla/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\) AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/)\d+(\.0\.0\.0 Safari/537\.36")'
 MAJ_PAT = r'(return m \? m\[1\] : ")\d+(";)'
 BLD_PAT = r'("%d": ")[\d.]+(")' % major
+RS_UA_PAT = r'(const DEFAULT_UA: &str = "Mozilla/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\) AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/)\d+(\.0\.0\.0 Safari/537\.36";)'
 RS_MAJ_PAT = r'(\.unwrap_or\(")\d+("\);)'
 RS_BLD_PAT = r'(\("%d",\s*")[\d.]+("\))' % major
 
@@ -66,6 +67,16 @@ if os.path.exists(rs_ua_path):
         changed.append("crates/diting_runtime/src/webidl/dom_ua_d1e.rs")
         if "--check" not in sys.argv:
             open(rs_ua_path, "w", encoding="utf8").write(out)
+
+rs_nav_path = os.path.join(ROOT, "crates/diting_runtime/src/webidl/navigator_persona_d1m.rs")
+if os.path.exists(rs_nav_path):
+    src = open(rs_nav_path, encoding="utf8").read()
+    out, n1 = re.subn(RS_UA_PAT, r"\g<1>%d\g<2>" % major, src)
+    totals[0] += n1
+    if out != src:
+        changed.append("crates/diting_runtime/src/webidl/navigator_persona_d1m.rs")
+        if "--check" not in sys.argv:
+            open(rs_nav_path, "w", encoding="utf8").write(out)
 
 if tuple(totals) != (1, 1, 1):
     sys.exit("apply_chrome_target: expected 1/1/1 rewrite points, matched %d/%d/%d across js/+rust (host file moved?)" % tuple(totals))

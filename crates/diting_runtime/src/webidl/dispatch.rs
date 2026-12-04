@@ -138,6 +138,10 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::serializer_d1m::serializer_d1m_external_refs());
     refs.extend(super::typedom_math_d1m::typedom_math_d1m_external_refs());
     refs.extend(super::canvas_font_d1m::canvas_font_d1m_external_refs());
+    refs.extend(super::intl_date_d1m::intl_date_d1m_external_refs());
+    refs.extend(super::navigator_persona_d1m::navigator_persona_d1m_external_refs());
+    refs.extend(super::css_rules_d1m::css_rules_d1m_external_refs());
+    refs.extend(super::worker_d1m::worker_d1m_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
