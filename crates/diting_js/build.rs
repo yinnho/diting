@@ -157,13 +157,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (url, name) with real MessagePort pairs (#213), the SharedWorkerGlobal-
     // Scope shape, inline _markNative — the serializer head-alias device.
     ("sharedworker.js", include_str!("js/sharedworker.js")),
-    // god-file split (刀19, UA persona helpers): navigator.platform /
-    // UA-CH brand grease / per-major full-build table, all derived from the
-    // HTTP-layer UA. Pure functions + consts, no installs; consumers
-    // (uadata.js, navigator_persona.js, bootstrap's font metrics) read them
-    // at call time through the generated d() publishes. Loads before
-    // plugins.js to keep the original bootstrap statement order.
-    ("ua_helpers.js", include_str!("js/ua_helpers.js")),
+    // Phase D1e: `install_ua_helpers` runs in native Rust right after `sharedworker.js`
+    // (retired `ua_helpers.js`).
     // god-file split (刀21, font-presence tables + layout measurement):
     // the per-OS installed-font tables + the font-box/local-box/layout-box
     // measurement primitives + the offsetParent walk. Everything element
@@ -221,19 +216,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // _nativeFnAdd, a different mechanism). Load-time installs are member
     // form; navigator_persona reads __ditingLangList at runtime.
     ("intl_date_persona.js", include_str!("js/intl_date_persona.js")),
-    // god-file split (刀28, CSS property-name tables): camel/kebab codecs +
-    // the standard camelCase property list + Set form + hidden
-    // __diting_cssNames install. platform_bundle.js bare-reads
-    // __diting_cssNames at ITS load — this file must precede it.
-    ("css_names.js", include_str!("js/css_names.js")),
-    // god-file split (刀68, dataset + style proxy): DOMStringMap (dataset
-    // backing face, construction-key gated, synthetic — no native marking)
-    // + _styleProxy (CSSStyleDeclaration-style proxy over a declaration;
-    // trap bodies read css_names tables at runtime — CSS cluster slot).
-    // Consumers (domcore dataset/style accessors, css_rules decl factory)
-    // are runtime reads; the single globalThis install travels with the
-    // class.
-    ("dataset_style.js", include_str!("js/dataset_style.js")),
+    // Phase D1e: `install_css_names` + `install_dataset_style` run in native Rust
+    // right after `intl_date_persona.js` (retired `css_names.js`, `dataset_style.js`).
     // god-file split (刀29, CSS animation/transition lifecycle): the
     // timer-armed animation event engine + transition watcher family,
     // state included. domcore.js / event_hooks.js call the schedulers at
@@ -291,34 +275,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // __iframeBlankLoad) call the walkers at runtime; _loadIframeSrc is an
     // instance member. Registry is file-private.
     ("iframe_registry.js", include_str!("js/iframe_registry.js")),
-    // Phase D1a: `install_idle_callbacks` runs in native Rust right after
-    // `iframe_registry.js` (retired `idle_callbacks.js`).
-    // god-file split (刀39, Blob/File): guarded fallback installs (realm
-    // natives win), member-form guards. _bytesToBinaryString stays published
-    // (fetch_helpers/filereader runtime consumers); _blobPartConvert is
-    // file-private. No native marking for this family.
-    ("blob_file.js", include_str!("js/blob_file.js")),
-    // god-file split (刀40, DataTransfer): the #58 file-upload injection
-    // face. Member-form guarded install; platform_bundle's load-time
-    // DataTransfer.prototype read sits well after this position.
-    ("data_transfer.js", include_str!("js/data_transfer.js")),
-    // god-file split (刀41, FormData): the form-data-set constructor face.
-    // Member-form guarded install; interface_sweep's load-time member-read
-    // list sits after this position.
-    ("form_data.js", include_str!("js/form_data.js")),
-    // god-file split (刀42, URLSearchParams): query-string face + its two
-    // serializers (_formEncode/_hexv). _hexv keeps bootstrap consumers as
-    // cross-file runtime refs (published from here).
-    ("url_search_params.js", include_str!("js/url_search_params.js")),
-    // Phase D1c: `install_crypto_fallback` runs in native Rust right after
-    // `url_search_params.js` (retired `crypto_fallback.js`).
-    // god-file split (刀44, keyboard interaction handlers): the two CDP
-    // keyDown arms - Escape closes the modal dialog (obscura#952), Tab
-    // walks Chrome's focus order (#14). Plain member installs; consumers
-    // are Rust (member form) and tests.
-    ("interaction_handlers.js", include_str!("js/interaction_handlers.js")),
-    // Phase D1c: `install_hover_bridges` runs in native Rust right after
-    // `interaction_handlers.js` (retired `hover_bridges.js`).
+    // Phase D1a + D1c + D1e: `install_idle_callbacks`, `install_blob_file`,
+    // `install_data_transfer`, `install_form_data`, `install_url_search_params`,
+    // `install_crypto_fallback`, `install_interaction_handlers`, `install_hover_bridges`
+    // run in native Rust right after `iframe_registry.js` (retired 8 JS files).
     // god-file split (刀45, window scroll family): _scrollRoot/_windowScroll
     // + scrollTo/scrollBy/scroll installs (marked, alias head) + the
     // read-only scrollX/pageXOffset/scrollY/pageYOffset accessor loop that
@@ -358,14 +318,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (domcore, form_activation, interaction_handlers) all runtime reads.
     ("form_controls.js", include_str!("js/form_controls.js")),
     ("form_activation.js", include_str!("js/form_activation.js")),
-    // Phase D1c: `install_form_state` runs in native Rust right after
-    // `form_activation.js` (retired `form_state.js`).
-    // god-file split (刀62, DOM query + parser-visibility helpers): ASCII
-    // whitespace splitting, shared getElementsByClassName (fast path +
-    // O(n) fallback, collections via __diting_mkCollection), and the #120
-    // parser-order script visibility pair. domcore/domparser/iframe_realm
-    // call at runtime; bootstrap holds zero refs (pure d() migration).
-    ("dom_query.js", include_str!("js/dom_query.js")),
+    // Phase D1c + D1e: `install_form_state` + `install_dom_query` run in native Rust
+    // right after `form_activation.js` (retired `form_state.js`, `dom_query.js`).
     // god-file split (刀63, persona fingerprint): _fpRand/_fpPlatform/
     // _getFp/_fp + the mutable seed/cache pair. bootstrap's init and
     // persona-apply WRITE _fpSeed/_fpCache through the a()-published
@@ -397,11 +351,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // nothing captured at load; the install changes no visibility window
     // (hide-list capture runs at bootstrap's load; init self-deletes).
     ("diting_init.js", include_str!("js/diting_init.js")),
-    // god-file split (刀49, blob URL minting belt): __blobStore/__blobObjs
-    // registries + v4-UUID minter + URL.createObjectURL/revokeObjectURL
-    // (member-form writes onto the url_face.js constructor, this
-    // overwrites later - order preserved). opener null folded in.
-    ("blob_urls.js", include_str!("js/blob_urls.js")),
+    // Phase D1e: `install_blob_urls` runs in native Rust right after `diting_init.js`
+    // (retired `blob_urls.js`).
     // god-file split (刀50, input text-selection + date-draft belt): _ns_
     // WeakMap mirrors + selection/typing helpers + date sanitize ladder +
     // __diting_dateDraftBase engine hook. domcore consumes at runtime via
@@ -479,15 +430,13 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // touched at call time, by which point bootstrap.js has run. Must
     // precede xhr.js, whose send() rides __ditingFetchShim.
     ("webrtc.js", include_str!("js/webrtc.js")),
-    // Phase D1d: `install_location_nav` runs in native Rust right after `webrtc.js`
-    // (retired `location_nav.js`).
-    ("list_reflect.js", include_str!("js/list_reflect.js")),
-    // Phase D1d: `install_details_summary` runs in native Rust right after `list_reflect.js`
-    // (retired `details_summary.js`).
+    // Phase D1d + D1e: `install_location_nav`, `install_list_reflect`, `install_details_summary`
+    // run in native Rust right after `webrtc.js` (retired `location_nav.js`, `list_reflect.js`,
+    // `details_summary.js`).
     ("css_register.js", include_str!("js/css_register.js")),
-    ("css_decl_door.js", include_str!("js/css_decl_door.js")),
-    // Phase D1a + D1c: `install_raf` + `install_computed_size` run in native Rust
-    // right after `css_decl_door.js` (retired `raf.js`, `computed_size.js`).
+    // Phase D1a + D1c + D1e: `install_css_decl_door`, `install_raf`, `install_computed_size`
+    // run in native Rust right after `css_register.js` (retired `css_decl_door.js`, `raf.js`,
+    // `computed_size.js`).
     ("form_validation.js", include_str!("js/form_validation.js")),
     ("fetch.js", include_str!("js/fetch.js")),
     // Ratchet splits (pure moves): the audio/speechSynthesis faces, the
@@ -843,8 +792,15 @@ fn main() {
         ("image_bitmap.js", |cs, global| {
             diting_runtime::webidl::install_filereader(cs, global);
         }),
+        ("sharedworker.js", |cs, global| {
+            diting_runtime::webidl::install_ua_helpers(cs, global);
+        }),
         ("font_presence.js", |cs, global| {
             diting_runtime::webidl::install_network_information(cs, global);
+        }),
+        ("intl_date_persona.js", |cs, global| {
+            diting_runtime::webidl::install_css_names(cs, global);
+            diting_runtime::webidl::install_dataset_style(cs, global);
         }),
         ("insertion_prep.js", |cs, global| {
             diting_runtime::webidl::install_btoa_atob(cs, global);
@@ -854,11 +810,12 @@ fn main() {
         }),
         ("iframe_registry.js", |cs, global| {
             diting_runtime::webidl::install_idle_callbacks(cs, global);
-        }),
-        ("url_search_params.js", |cs, global| {
+            diting_runtime::webidl::install_blob_file(cs, global);
+            diting_runtime::webidl::install_data_transfer(cs, global);
+            diting_runtime::webidl::install_form_data(cs, global);
+            diting_runtime::webidl::install_url_search_params(cs, global);
             diting_runtime::webidl::install_crypto_fallback(cs, global);
-        }),
-        ("interaction_handlers.js", |cs, global| {
+            diting_runtime::webidl::install_interaction_handlers(cs, global);
             diting_runtime::webidl::install_hover_bridges(cs, global);
         }),
         ("scroll_family.js", |cs, global| {
@@ -871,17 +828,21 @@ fn main() {
         }),
         ("form_activation.js", |cs, global| {
             diting_runtime::webidl::install_form_state(cs, global);
+            diting_runtime::webidl::install_dom_query(cs, global);
+        }),
+        ("diting_init.js", |cs, global| {
+            diting_runtime::webidl::install_blob_urls(cs, global);
         }),
         ("plugins.js", |cs, global| {
             diting_runtime::webidl::install_uadata(cs, global);
         }),
         ("webrtc.js", |cs, global| {
             diting_runtime::webidl::install_location_nav(cs, global);
-        }),
-        ("list_reflect.js", |cs, global| {
+            diting_runtime::webidl::install_list_reflect(cs, global);
             diting_runtime::webidl::install_details_summary(cs, global);
         }),
-        ("css_decl_door.js", |cs, global| {
+        ("css_register.js", |cs, global| {
+            diting_runtime::webidl::install_css_decl_door(cs, global);
             diting_runtime::webidl::install_raf(cs, global);
             diting_runtime::webidl::install_computed_size(cs, global);
         }),

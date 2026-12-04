@@ -86,6 +86,10 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::dom_shims_d1d::dom_shims_d1d_external_refs());
     refs.extend(super::window_shims_d1d::window_shims_d1d_external_refs());
     refs.extend(super::async_shims_d1d::async_shims_d1d_external_refs());
+    refs.extend(super::css_dom_d1e::css_dom_d1e_external_refs());
+    refs.extend(super::dom_ua_d1e::dom_ua_d1e_external_refs());
+    refs.extend(super::blob_form_d1e::blob_form_d1e_external_refs());
+    refs.extend(super::transfer_usp_d1e::transfer_usp_d1e_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

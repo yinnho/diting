@@ -28,18 +28,24 @@ if build not in cft["builds"].get(str(major), []):
 # 2. tls profile
 if T["tls_profile"] != "chrome%d" % major:
     errs.append("tls_profile %r != chrome%d" % (T["tls_profile"], major))
-# 3. JS table  (刀19: the table lives in a split file — scan every engine js file)
+# 3. Full-build table (Phase D1e: moved from ua_helpers.js to dom_ua_d1e.rs)
+_rs_ua = os.path.join(ROOT, "crates/diting_runtime/src/webidl/dom_ua_d1e.rs")
 _js_dir = os.path.join(ROOT, "crates/diting_js/js")
 js = "\n".join(open(os.path.join(_js_dir, fn), encoding="utf8").read()
                for fn in sorted(os.listdir(_js_dir)) if fn.endswith(".js"))
-m = re.search(r"const __DITING_FULL_BUILD = \{(.*?)\};", js, re.S)
-table = dict(re.findall(r'"(\d+)":\s*"([\d.]+)"', m.group(1))) if m else {}
+rs_ua = open(_rs_ua, encoding="utf8").read() if os.path.exists(_rs_ua) else ""
+m_rs = re.search(r"pub const DITING_FULL_BUILD:\s*\[.*?\]\s*=\s*\[(.*?)\];", rs_ua, re.S)
+if m_rs:
+    table = dict(re.findall(r'\(\s*"(\d+)"\s*,\s*"([\d.]+)"\s*\)', m_rs.group(1)))
+else:
+    m = re.search(r"const __DITING_FULL_BUILD = \{(.*?)\};", js, re.S)
+    table = dict(re.findall(r'"(\d+)":\s*"([\d.]+)"', m.group(1))) if m else {}
 if table.get(str(major)) != build:
-    errs.append("JS __DITING_FULL_BUILD[%d] = %r but chrome-target.toml says build %r" % (major, table.get(str(major)), build))
-# 3b. the JS fallbacks tools/apply_chrome_target.py maintains
-fm = re.search(r'return m \? m\[1\] : "(\d+)";', js)
+    errs.append("DITING_FULL_BUILD[%d] = %r but chrome-target.toml says build %r" % (major, table.get(str(major)), build))
+# 3b. the fallback major tools/apply_chrome_target.py maintains
+fm = re.search(r'\.unwrap_or\("(\d+)"\);', rs_ua) or re.search(r'return m \? m\[1\] : "(\d+)";', js)
 if not fm or int(fm.group(1)) != major:
-    errs.append("JS __ditingChromeMajorFromUA fallback %r != target %d (run tools/apply_chrome_target.py)" % (fm.group(1) if fm else None, major))
+    errs.append("__ditingChromeMajorFromUA fallback %r != target %d (run tools/apply_chrome_target.py)" % (fm.group(1) if fm else None, major))
 # 4. truth bundle
 bundle = "tools/webplatform/chrome/wire/chrome-%s.json" % full
 if not os.path.exists(os.path.join(ROOT, bundle)):

@@ -19,15 +19,18 @@ pub mod anim_math;
 pub mod anim_state;
 pub mod async_shims_d1d;
 pub mod attributes_api;
+pub mod blob_form_d1e;
 pub mod canvas_api;
 pub mod collections_api;
 pub mod convert;
+pub mod css_dom_d1e;
 pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
 pub mod dom_patches_api;
 pub mod dom_shims_d1c;
 pub mod dom_shims_d1d;
+pub mod dom_ua_d1e;
 pub mod domsmall_api;
 pub mod editctx_api;
 pub mod event_subclasses;
@@ -68,6 +71,7 @@ pub mod tail_media_css;
 pub mod tail_transports;
 pub mod tail_xr_events;
 pub mod tail_xslt_pseudo;
+pub mod transfer_usp_d1e;
 pub mod treewalker_api;
 pub mod uievent_api;
 pub mod uievent_defs;
@@ -87,8 +91,12 @@ pub use async_shims_d1d::{
     install_broadcastchannel, install_fetch_probe, install_filereader, install_resize_observer,
 };
 pub use attributes_api::install_attributes_api;
+pub use blob_form_d1e::{install_blob_file, install_form_data};
 pub use canvas_api::install_canvas_api;
 pub use collections_api::install_collections_api;
+pub use css_dom_d1e::{
+    install_css_decl_door, install_css_names, install_dataset_style, install_list_reflect,
+};
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
@@ -104,6 +112,9 @@ pub use dom_shims_d1c::{
 };
 pub use dom_shims_d1d::{
     install_details_summary, install_domattr, install_event_facade, install_nodelist,
+};
+pub use dom_ua_d1e::{
+    install_blob_urls, install_dom_query, install_interaction_handlers, install_ua_helpers,
 };
 pub use domsmall_api::install_domsmall_api;
 pub use editctx_api::install_editctx_api;
@@ -147,6 +158,7 @@ pub use sensor_api::install_sensor_api;
 pub use speech_api::install_speech_api;
 pub use storage_api::install_storage_api;
 pub use tail_xslt_pseudo::install_tail_members;
+pub use transfer_usp_d1e::{install_data_transfer, install_url_search_params};
 pub use treewalker_api::install_treewalker_api;
 pub use uievent_api::install_uievent_api;
 pub use value_families::install_value_families;

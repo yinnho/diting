@@ -43,14 +43,6 @@
   "iframe_realm.js": [
     "_IframeWindow"
   ],
-  "ua_helpers.js": [
-    "__DITING_FULL_BUILD",
-    "__ditingBrandList",
-    "__ditingChromeMajorFromUA",
-    "__ditingNearestBuild",
-    "__ditingPlatformFromUA",
-    "__ditingUADataPlatformFromUA"
-  ],
   "bchk_apis.js": [
     "__diting_fragmentDirective"
   ],
@@ -77,9 +69,6 @@
     "_timerArmed",
     "_timerHeap",
     "_timerPatrol"
-  ],
-  "dom_query.js": [
-    "_parserVisibleIds"
   ],
   "fingerprint.js": [
     "_fpCache",

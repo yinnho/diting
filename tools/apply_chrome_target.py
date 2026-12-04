@@ -35,6 +35,8 @@ files = ["bootstrap.js"] + sorted(
 UA_PAT = r'(get userAgent\(\) \{ return globalThis\.__diting_ua \|\| "Mozilla/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\) AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/)\d+(\.0\.0\.0 Safari/537\.36")'
 MAJ_PAT = r'(return m \? m\[1\] : ")\d+(";)'
 BLD_PAT = r'("%d": ")[\d.]+(")' % major
+RS_MAJ_PAT = r'(\.unwrap_or\(")\d+("\);)'
+RS_BLD_PAT = r'(\("%d",\s*")[\d.]+("\))' % major
 
 totals = [0, 0, 0]
 changed = []
@@ -52,8 +54,21 @@ for name in files:
         if "--check" not in sys.argv:
             open(path, "w", encoding="utf8").write(out)
 
+rs_ua_path = os.path.join(ROOT, "crates/diting_runtime/src/webidl/dom_ua_d1e.rs")
+if os.path.exists(rs_ua_path):
+    src = open(rs_ua_path, encoding="utf8").read()
+    out = src
+    out, n2 = re.subn(RS_MAJ_PAT, r"\g<1>%d\g<2>" % major, out)
+    out, n3 = re.subn(RS_BLD_PAT, r"\g<1>%s\g<2>" % build, out, count=1)
+    totals[1] += n2
+    totals[2] += n3
+    if out != src:
+        changed.append("crates/diting_runtime/src/webidl/dom_ua_d1e.rs")
+        if "--check" not in sys.argv:
+            open(rs_ua_path, "w", encoding="utf8").write(out)
+
 if tuple(totals) != (1, 1, 1):
-    sys.exit("apply_chrome_target: expected 1/1/1 rewrite points, matched %d/%d/%d across js/ (host file moved?)" % tuple(totals))
+    sys.exit("apply_chrome_target: expected 1/1/1 rewrite points, matched %d/%d/%d across js/+rust (host file moved?)" % tuple(totals))
 if "--check" in sys.argv:
     sys.exit(0 if not changed else "%s not in sync with chrome-target.toml - run tools/apply_chrome_target.py" % ", ".join(changed))
 if changed:
