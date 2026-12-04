@@ -27,6 +27,7 @@ pub enum EventFieldType {
     Double,
     UnsignedLong,
     NullConst,
+    NullableAny,
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +38,7 @@ pub struct EventFieldSpec {
 
 pub struct EventSubclassSpec {
     pub name: &'static str,
+    pub parent: &'static str,
     pub init_dict: &'static str,
     /// Fields in exact Chrome prototype getter order.
     pub fields: &'static [EventFieldSpec],
@@ -45,6 +47,7 @@ pub struct EventSubclassSpec {
 pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     EventSubclassSpec {
         name: "AnimationEvent",
+        parent: "Event",
         init_dict: "AnimationEventInit",
         fields: &[
             EventFieldSpec {
@@ -71,6 +74,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "CharacterBoundsUpdateEvent",
+        parent: "Event",
         init_dict: "CharacterBoundsUpdateEventInit",
         fields: &[
             EventFieldSpec {
@@ -85,6 +89,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "ContentVisibilityAutoStateChangeEvent",
+        parent: "Event",
         init_dict: "ContentVisibilityAutoStateChangeEventInit",
         fields: &[EventFieldSpec {
             name: "skipped",
@@ -92,7 +97,17 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
         }],
     },
     EventSubclassSpec {
+        name: "DragEvent",
+        parent: "MouseEvent",
+        init_dict: "DragEventInit",
+        fields: &[EventFieldSpec {
+            name: "dataTransfer",
+            ty: EventFieldType::NullableAny,
+        }],
+    },
+    EventSubclassSpec {
         name: "HashChangeEvent",
+        parent: "Event",
         init_dict: "HashChangeEventInit",
         fields: &[
             EventFieldSpec {
@@ -107,6 +122,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "MediaQueryListEvent",
+        parent: "Event",
         init_dict: "MediaQueryListEventInit",
         fields: &[
             EventFieldSpec {
@@ -121,6 +137,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "PageTransitionEvent",
+        parent: "Event",
         init_dict: "PageTransitionEventInit",
         fields: &[EventFieldSpec {
             name: "persisted",
@@ -129,6 +146,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "ProgressEvent",
+        parent: "Event",
         init_dict: "ProgressEventInit",
         fields: &[
             EventFieldSpec {
@@ -147,6 +165,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "TextUpdateEvent",
+        parent: "Event",
         init_dict: "TextUpdateEventInit",
         fields: &[
             EventFieldSpec {
@@ -173,6 +192,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
     EventSubclassSpec {
         name: "TransitionEvent",
+        parent: "Event",
         init_dict: "TransitionEventInit",
         fields: &[
             EventFieldSpec {
@@ -264,9 +284,9 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
 
-    // Delegate base Event construction through Reflect.construct(Event, [t, init], new.target).
+    // Delegate base construction through Reflect.construct(Parent, [t, init], new.target).
     let global = scope.get_current_context().global(scope);
-    let ek = v8::String::new(scope, "Event").unwrap();
+    let ek = v8::String::new(scope, spec.parent).unwrap();
     let rk = v8::String::new(scope, "Reflect").unwrap();
     let ck = v8::String::new(scope, "construct").unwrap();
     let (Some(event_ctor), Some(reflect)) = (
@@ -378,6 +398,13 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
                 v8::Number::new(scope, n).into()
             }
             EventFieldType::NullConst => v8::null(scope).into(),
+            EventFieldType::NullableAny => {
+                if raw.is_undefined() {
+                    v8::null(scope).into()
+                } else {
+                    raw
+                }
+            }
         };
         vals.set_index(scope, idx as u32, converted);
     }
@@ -426,12 +453,12 @@ pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let Some((event_ctor, event_proto)) = get_proto(scope, global, "Event") else {
-        return;
-    };
     let tag_sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
 
     for (spec_idx, spec) in EVENT_SUBCLASSES.iter().enumerate() {
+        let Some((parent_ctor, parent_proto)) = get_proto(scope, global, spec.parent) else {
+            continue;
+        };
         let Some(wm) = new_weak_map(scope, global) else {
             continue;
         };
@@ -452,7 +479,7 @@ pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<
         };
         ctor_fn.set_name(name_s);
         let ctor_obj: Local<v8::Object> = ctor_fn.into();
-        let _ = ctor_obj.set_prototype(scope, event_ctor.into());
+        let _ = ctor_obj.set_prototype(scope, parent_ctor.into());
 
         let pk = v8::String::new(scope, "prototype").unwrap();
         let Some(proto) = ctor_obj
@@ -461,7 +488,7 @@ pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<
         else {
             continue;
         };
-        let _ = proto.set_prototype(scope, event_proto.into());
+        let _ = proto.set_prototype(scope, parent_proto.into());
 
         for (fi, field) in spec.fields.iter().enumerate() {
             let gdata = v8::Array::new(scope, 2);

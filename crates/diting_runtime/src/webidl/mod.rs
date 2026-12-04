@@ -24,8 +24,10 @@ pub mod finalize_surface;
 pub mod finalize_sweeps;
 pub mod finalize_window;
 pub mod install;
+pub mod media_rtc_values;
 pub mod reflect;
 pub mod registry;
+pub mod value_families;
 
 use crate::state::OpState;
 use std::cell::RefCell;
@@ -59,6 +61,7 @@ pub use reflect::{
     install_reflect_fn, register_reflect_host, ReflectHost, ReflectKind, ReflectSpec,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
+pub use value_families::install_value_families;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].
 pub(crate) type OpStateSlot = Rc<RefCell<OpState>>;
