@@ -17,6 +17,7 @@ pub mod anim_api;
 pub mod anim_effect;
 pub mod anim_math;
 pub mod anim_state;
+pub mod async_shims_d1d;
 pub mod attributes_api;
 pub mod canvas_api;
 pub mod collections_api;
@@ -26,6 +27,7 @@ pub mod dispatch;
 pub mod docmisc_api;
 pub mod dom_patches_api;
 pub mod dom_shims_d1c;
+pub mod dom_shims_d1d;
 pub mod domsmall_api;
 pub mod editctx_api;
 pub mod event_subclasses;
@@ -72,6 +74,7 @@ pub mod uievent_defs;
 pub mod value_families;
 pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
+pub mod window_shims_d1d;
 pub mod xpath_api;
 pub mod xpath_bridge;
 
@@ -80,6 +83,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub use anim_api::install_animation_api;
+pub use async_shims_d1d::{
+    install_broadcastchannel, install_fetch_probe, install_filereader, install_resize_observer,
+};
 pub use attributes_api::install_attributes_api;
 pub use canvas_api::install_canvas_api;
 pub use collections_api::install_collections_api;
@@ -95,6 +101,9 @@ pub use dom_shims_d1c::{
     install_computed_size, install_document_membership, install_dom_op_tables, install_dom_parse,
     install_form_state, install_hover_bridges, install_html_input_conv, install_mirror_select,
     install_scan_bridge, install_shallow_clone,
+};
+pub use dom_shims_d1d::{
+    install_details_summary, install_domattr, install_event_facade, install_nodelist,
 };
 pub use domsmall_api::install_domsmall_api;
 pub use editctx_api::install_editctx_api;
@@ -148,6 +157,9 @@ pub use webapi_shims_d1c::{
 pub use webapi_takeovers::{
     install_idb_version_change_event, install_interest_for, install_native_clone_hooks,
     install_range_lift, install_text_cue, install_video_color_space,
+};
+pub use window_shims_d1d::{
+    install_css_static_face, install_location_nav, install_uadata, install_window_misc,
 };
 pub use xpath_api::install_xpath_api;
 

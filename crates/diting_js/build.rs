@@ -35,25 +35,11 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("deno_shell", "globalThis.Deno = { core: { ops: {}, setUnhandledPromiseRejectionHandler: __diting_set_unhandled_rejection_handler, setHandledPromiseRejectionHandler: __diting_set_handled_rejection_handler } };"),
     // Main script: the bootstrap god-file-turned-root.
     ("bootstrap.js", include_str!("js/bootstrap.js")),
-    // Phase B3b-2 + D1c: `install_dom_op_tables`, `install_shallow_clone`,
-    // `install_mirror_select`, and `apply_snapshot_sweeps` run in native Rust
-    // right after `bootstrap.js` (retired `dom_op_tables.js`, `shallow_clone.js`,
-    // `mirror_select.js`, `snapshot_sweeps.js`).
-    // god-file split (刀83, event-state facade + native trio): _eventState
-    // capture off the engine-installed bridge global (deleted in the same
-    // breath) + the M3-B1 addEventListener/removeEventListener/dispatchEvent
-    // install. Load-time capture semantics: the capture+delete must run
-    // before any file that reads the captured names loads (the trio install
-    // is what event_classes/pointer_touch extend at their later slots), and
-    // the trio reads only the host EventTarget (present before any JS). The
-    // analyzer's forward-load ratchet enforces that machine-side — no
-    // adjacency to bootstrap is required. The d() row migrated with the
-    // declaration; consumers (domcore, platform_bundle) read at call time.
-    ("event_facade.js", include_str!("js/event_facade.js")),
-    // Phase B3b + D1c: `install_document_membership`, `apply_window_flags`,
-    // `install_dom_parse`, `install_scan_bridge`, `apply_window_identity` run
-    // in native Rust right after `event_facade.js` (retired `document_membership.js`,
-    // `dom_parse.js`, `scan_bridge.js`, `window_flags.js`, `window_identity.js`).
+    // Phase B3b + D1c + D1d: `install_dom_op_tables`, `install_shallow_clone`,
+    // `install_mirror_select`, `apply_snapshot_sweeps`, `install_event_facade`,
+    // `install_document_membership`, `apply_window_flags`, `install_dom_parse`,
+    // `install_scan_bridge`, `apply_window_identity` run in native Rust right
+    // after `bootstrap.js` (retired 10 JS files).
     // god-file split (刀74, Location face): _resolveUrl + __virtualUrl +
     // __currentUrl + the __locParts memo + the location object + the
     // unforgeable accessor. 刀74 人肉审: the only load-time snapshot of
@@ -118,9 +104,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("domtokenlist.js", include_str!("js/domtokenlist.js")),
     // Phase 7 batch 3: document URL/encoding helpers — pure functions.
     ("domdocurl.js", include_str!("js/domdocurl.js")),
-    // Phase D1c: `install_html_input_conv` runs in native Rust right after `domdocurl.js`
-    // (retired `htmlinputconv.js`).
-    ("domattr.js", include_str!("js/domattr.js")),
+    // Phase D1c + D1d: `install_html_input_conv` + `install_domattr` run in native Rust
+    // right after `domdocurl.js` (retired `htmlinputconv.js`, `domattr.js`).
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
     // selection mirror, Image/Audio/Option factories and the body-window
     // on* cluster. After domcore.js: its mints extend the core classes.
@@ -142,13 +127,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // faces. Everyone downstream (TextEncoderStream in bootstrap, fetch.js,
     // interface_sweep.js) touches these at call time or via globalThis reads.
     ("streams.js", include_str!("js/streams.js")),
-    // god-file split (刀15, BroadcastChannel family): the same-origin message
-    // bus — registry-backed class with real MessageEvent dispatch, acc/accRo
-    // accessor installs on the 刀6 alias device (publishes pinned to
-    // bootstrap). Sits before websocket to keep original statement order.
-    ("broadcastchannel.js", include_str!("js/broadcastchannel.js")),
-    // Phase D1a + D1c: retired dead `selection_range.js` (superseded by `range_selection.js`);
-    // `install_swc_stub` runs in native Rust right after `broadcastchannel.js`.
+    // Phase D1a + D1c + D1d: `install_broadcastchannel` + `install_swc_stub` run in
+    // native Rust right after `streams.js` (retired `broadcastchannel.js`,
+    // `selection_range.js`, `swc_urlpattern.js`).
     // god-file split (刀6, WebSocket family): the guarded install — class over
     // the op_ws_* family, ready-state constants, 刀84 __accRo/__acc accessor
     // installs. No load-time consumers anywhere ahead of it.
@@ -166,11 +147,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Sole installer; no mark entries; all consumers are call-time or sit
     // later in the order (worker.js realm capture, videoframe error strings).
     ("image_bitmap.js", include_str!("js/image_bitmap.js")),
-    // god-file split (刀10, FileReader family): the guarded install —
-    // readAs* over the blob store with ready-state/on* accessor fills
-    // (刀84 __accRo/__acc). extends EventTarget is a native-name ref
-    // (audio/worker/indexeddb precedent), not a cross-file pair.
-    ("filereader.js", include_str!("js/filereader.js")),
+    // Phase D1d: `install_filereader` runs in native Rust right after `image_bitmap.js`
+    // (retired `filereader.js`).
     // god-file split (刀11, EventSource family): the guarded SSE stub —
     // fires `open` after a microtask (docs-site HMR shape), accessor fills
     // on the 刀6 alias device.
@@ -304,14 +282,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // alias (globalThis._markNativeProto) — a bare load call would trip
     // the crossFileLoadTimeNames ratchet.
     ("css_style_decl.js", include_str!("js/css_style_decl.js")),
-    // god-file split (刀35, CSS static face): CSS.supports (Rust @supports
-    // evaluator leg) + CSS.escape + the 刀88 typed-om unit family
-    // (CSSUnitValue ctor + 64 CSS.px-style factories + unit table). Same-
-    // file member installs; css_register.js (#263, later) adds
-    // registerProperty onto the namespace, typedom_math.js (#336) reads
-    // the members inside a guarded IIFE at its load. Units/reg/factory
-    // tables are file-private.
-    ("css_static_face.js", include_str!("js/css_static_face.js")),
+    // Phase D1d: `install_css_static_face` runs in native Rust right after `css_style_decl.js`
+    // (retired `css_static_face.js`).
     // god-file split (刀36, iframe registration): the browsing-context
     // registry — insertion-time registration (numeric window indexing in
     // tree order), srcdoc script runs as a document load, insertion starts
@@ -353,16 +325,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // replaces bootstrap's hard-coded 0 data properties (bootstrap loads
     // first, so accessor-after-data order holds). No export rows, no pins.
     ("scroll_family.js", include_str!("js/scroll_family.js")),
-    // god-file split (刀46, misc window methods): focus/blur/print + open/
-    // close/stop stubs, the never-blocking dialog family (alert/confirm/
-    // prompt via _OPS.op_dialog), self-targeted postMessage (#704). Plain
-    // member installs; no marking, no export rows.
-    ("window_misc.js", include_str!("js/window_misc.js")),
-    // god-file split (刀48, NodeList belt): spec collection class + ctor-mint
-    // sealing factory + marking. Registers before platform_bundle (its load
-    // reads bare NodeList for the RadioNodeList iface row). _nodeList d()
-    // row auto-migrates here from bootstrap.
-    ("nodelist.js", include_str!("js/nodelist.js")),
+    // Phase D1d: `install_window_misc` + `install_nodelist` run in native Rust right
+    // after `scroll_family.js` (retired `window_misc.js`, `nodelist.js`).
     // god-file split (刀57, URL face): _urlParseOp/_urlSetOp/
     // _urlResolveOp (Rust url crate delegation) + the URL constructor
     // (_URLw) with its load-time native marking. MUST load before
@@ -376,14 +340,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // ctor_ladders, shape_fix, global_surface, window_order, worker) are
     // runtime-only. Native marking migrated (刀22 precedent).
     ("mutation_observer.js", include_str!("js/mutation_observer.js")),
-    // god-file split (刀70, ResizeObserver): the real per-target firing
-    // class (observe/unobserve/disconnect only, 刀57 shape); install
-    // self-marks (marking travels, 刀22; the bootstrap marking-list row
-    // became a note). Observer cluster slot. interface_sweep reads the
-    // global at its load — this file is earlier.
-    ("resize_observer.js", include_str!("js/resize_observer.js")),
-    // Phase D1a + D1c: `install_node_filter` runs in native Rust right after
-    // `resize_observer.js` (retired `node_filter.js` and dead `performance_observer.js`).
+    // Phase D1a + D1c + D1d: `install_resize_observer` + `install_node_filter` run
+    // in native Rust right after `mutation_observer.js` (retired `resize_observer.js`,
+    // `node_filter.js`, and dead `performance_observer.js`).
     // god-file split (刀60, form activation belt): the pre/post click
     // activation machinery — lazy prototype-setter cache (bypasses instance
     // traps like React's _valueTracker), flip/cancel/commit triplet,
@@ -481,14 +440,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // runtime through the generated a()/d() publishes. Loads before
     // navigator_persona to keep the original bootstrap statement order.
     ("plugins.js", include_str!("js/plugins.js")),
-    // god-file split (刀18, NavigatorUAData): the illegal-constructor class
-    // (brands/mobile/platform, getHighEntropyValues, toJSON) + the WebIDL
-    // prototype reorder, which migrates here from bootstrap's bottom cluster
-    // (bootstrap loads before this file installs the class). Runtime helper
-    // reads (_getFp, the UA-major/build table pair) ride the exports-extra
-    // pins. Loads before navigator_persona — its store's userAgentData
-    // Object.creates the prototype at load time.
-    ("uadata.js", include_str!("js/uadata.js")),
+    // Phase D1d: `install_uadata` runs in native Rust right after `plugins.js`
+    // (retired `uadata.js`).
     // god-file split (刀13, navigator persona): __navStore literal, langs
     // memo, the Navigator class + prototype setup walk + singleton +
     // __diting_navSet. The mark-list navigator cluster, the credentials
@@ -526,9 +479,11 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // touched at call time, by which point bootstrap.js has run. Must
     // precede xhr.js, whose send() rides __ditingFetchShim.
     ("webrtc.js", include_str!("js/webrtc.js")),
-    ("location_nav.js", include_str!("js/location_nav.js")),
+    // Phase D1d: `install_location_nav` runs in native Rust right after `webrtc.js`
+    // (retired `location_nav.js`).
     ("list_reflect.js", include_str!("js/list_reflect.js")),
-    ("details_summary.js", include_str!("js/details_summary.js")),
+    // Phase D1d: `install_details_summary` runs in native Rust right after `list_reflect.js`
+    // (retired `details_summary.js`).
     ("css_register.js", include_str!("js/css_register.js")),
     ("css_decl_door.js", include_str!("js/css_decl_door.js")),
     // Phase D1a + D1c: `install_raf` + `install_computed_size` run in native Rust
@@ -568,9 +523,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // #291 / #226 splits: message_port and the fetch-settlement registry —
     // both only touch bootstrap-defined bindings, and only at call time.
     ("message_port.js", include_str!("js/message_port.js")),
-    ("fetch_probe.js", include_str!("js/fetch_probe.js")),
-    // Phase B3b-2: `apply_global_surface` runs in native Rust right after `fetch_probe.js`
-    // (retired `global_surface.js` + `gen_globals_surface.py`).
+    // Phase B3b-2 + D1d: `install_fetch_probe` + `apply_global_surface` run in native
+    // Rust right after `message_port.js` (retired `fetch_probe.js`, `global_surface.js`).
     ("media_late.js", include_str!("js/media_late.js")),
     // 300015 P3: Chrome-exact toDataURL/toBlob bytes for blank canvases
     // (generated — see the file header). Wraps bootstrap's toDataURL; must
@@ -864,8 +818,7 @@ fn main() {
             diting_runtime::webidl::install_shallow_clone(cs, global);
             diting_runtime::webidl::install_mirror_select(cs, global);
             diting_runtime::webidl::apply_snapshot_sweeps(cs, global);
-        }),
-        ("event_facade.js", |cs, global| {
+            diting_runtime::webidl::install_event_facade(cs, global);
             diting_runtime::webidl::install_document_membership(cs, global);
             diting_runtime::webidl::apply_window_flags(cs, global);
             diting_runtime::webidl::install_dom_parse(cs, global);
@@ -881,15 +834,23 @@ fn main() {
         }),
         ("domdocurl.js", |cs, global| {
             diting_runtime::webidl::install_html_input_conv(cs, global);
+            diting_runtime::webidl::install_domattr(cs, global);
         }),
-        ("broadcastchannel.js", |cs, global| {
+        ("streams.js", |cs, global| {
+            diting_runtime::webidl::install_broadcastchannel(cs, global);
             diting_runtime::webidl::install_swc_stub(cs, global);
+        }),
+        ("image_bitmap.js", |cs, global| {
+            diting_runtime::webidl::install_filereader(cs, global);
         }),
         ("font_presence.js", |cs, global| {
             diting_runtime::webidl::install_network_information(cs, global);
         }),
         ("insertion_prep.js", |cs, global| {
             diting_runtime::webidl::install_btoa_atob(cs, global);
+        }),
+        ("css_style_decl.js", |cs, global| {
+            diting_runtime::webidl::install_css_static_face(cs, global);
         }),
         ("iframe_registry.js", |cs, global| {
             diting_runtime::webidl::install_idle_callbacks(cs, global);
@@ -900,11 +861,25 @@ fn main() {
         ("interaction_handlers.js", |cs, global| {
             diting_runtime::webidl::install_hover_bridges(cs, global);
         }),
-        ("resize_observer.js", |cs, global| {
+        ("scroll_family.js", |cs, global| {
+            diting_runtime::webidl::install_window_misc(cs, global);
+            diting_runtime::webidl::install_nodelist(cs, global);
+        }),
+        ("mutation_observer.js", |cs, global| {
+            diting_runtime::webidl::install_resize_observer(cs, global);
             diting_runtime::webidl::install_node_filter(cs, global);
         }),
         ("form_activation.js", |cs, global| {
             diting_runtime::webidl::install_form_state(cs, global);
+        }),
+        ("plugins.js", |cs, global| {
+            diting_runtime::webidl::install_uadata(cs, global);
+        }),
+        ("webrtc.js", |cs, global| {
+            diting_runtime::webidl::install_location_nav(cs, global);
+        }),
+        ("list_reflect.js", |cs, global| {
+            diting_runtime::webidl::install_details_summary(cs, global);
         }),
         ("css_decl_door.js", |cs, global| {
             diting_runtime::webidl::install_raf(cs, global);
@@ -940,7 +915,8 @@ fn main() {
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);
         }),
-        ("fetch_probe.js", |cs, global| {
+        ("message_port.js", |cs, global| {
+            diting_runtime::webidl::install_fetch_probe(cs, global);
             diting_runtime::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
         }),
         ("canvas_face.js", |cs, global| {
