@@ -16,9 +16,7 @@ WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 
 if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_canvas_face.py
-  python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlreflect.gen.js gen/htmlreflect $WP/chrome/htmlreflect-truth-157.json patch-reflect
   python3 $WP/gen/gen_webidl_rust.py
-  python3 $WP/bundle.py
   (cd $WP/chrome && sha *.json > MANIFEST.sha256)
   echo "updated (font metrics regenerate separately: tools/webplatform/regen_font_metrics.sh)"; exit 0
 fi
@@ -34,34 +32,8 @@ for f in canvas_face.js; do
     echo "FAIL: crates/diting_js/js/$f is stale vs its generator" >&2; fail=1
   fi
 done
-# 3. IDL-generated module skeletons, then the module bundle built from them
-# (Phase C3a: Storage/StorageEvent/CanvasObjects/CanvasState/Notification/Sensor/EditContext
-# moved to native Rust `diting_runtime::webidl::{canvas_api, sensor_notif_api, editctx_storage_api}`.)
-# 3a. the value-strategy modules (geometry, cssunit) carry their own truth
-# files; cssunit is the issue #67 gen-family pilot (ctor conversion preamble).
-gen_value() { # <spec> <name> <truth>
-  python3 $WP/gen/gen_iface.py "$WP/spec/$1" "$tmp/$2.gen.js" "gen/$2" "$WP/chrome/$3" >/dev/null
-  diff -q "$tmp/$2.gen.js" "crates/diting_js/js/platform/gen/$2.gen.js" >/dev/null \
-    || { echo "FAIL: crates/diting_js/js/platform/gen/$2.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-}
-# geometry is native (crates/diting_runtime/src/native/): the truth file stays
-# (native_matrix.rs diffs against it) but no JS is generated from the spec.
-# (Phase C2: cssunit/csskeyword/inputdevice/textformat/rtcice/vttcue/phrase +
-# dragevent/domrectlist/stylesheetlist/mutationrecord moved to native Rust
-# `diting_runtime::webidl::{value_families, event_subclasses}`.)
-# (Phase C3c-2: XPathResult/XPathExpression/XPathEvaluator + NamedNodeMap +
-# UIEvent family moved to native Rust `diting_runtime::webidl::{xpath_api, attributes_api, uievent_api}`.)
-# (Phase C1: 9 Event subclasses moved to native Rust `diting_runtime::webidl::event_subclasses`.)
-# 3b. the patch-strategy modules (HTMLElement common layer, media/image family,
-# HTML reflect family) are measured-truth products too: regenerate and diff
-gen_patch() { # <spec> <name> <truth> <strategy>
-  python3 $WP/gen/gen_iface.py "$WP/spec/$1" "$tmp/$2.gen.js" "gen/$2" "$WP/chrome/$3" "$4" >/dev/null
-  diff -q "$tmp/$2.gen.js" "crates/diting_js/js/platform/gen/$2.gen.js" >/dev/null \
-    || { echo "FAIL: crates/diting_js/js/platform/gen/$2.gen.js is stale vs gen_iface.py ($4)" >&2; fail=1; }
-}
-# (Phase C3c-4a: stylemap/htmlelement/domsmall/htmlmedia/imagestate moved to
-# native Rust `diting_runtime::webidl::{stylemap_api, htmlelement_api, domsmall_api, htmlmedia_api}`.)
-gen_patch htmlmedia.json htmlreflect htmlreflect-truth-157.json patch-reflect
+# 3. Single Chrome 157 WebIDL Rust generator (Phase C complete: platform/,
+# platform_bundle.js, gen_iface.py, and bundle.py are all retired).
 python3 $WP/gen/gen_webidl_rust.py "$tmp/tables_gen.rs" >/dev/null
 diff -q "$tmp/tables_gen.rs" crates/diting_js/src/webapi/tables_gen.rs >/dev/null \
   || { echo "FAIL: crates/diting_js/src/webapi/tables_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
@@ -71,9 +43,6 @@ diff -q "$tmp/finalize_gen.rs" crates/diting_js/src/webapi/finalize_gen.rs >/dev
 python3 $WP/gen/gen_webidl_rust.py --reflect "$tmp/reflect_gen.rs" >/dev/null
 diff -q "$tmp/reflect_gen.rs" crates/diting_js/src/webapi/reflect_gen.rs >/dev/null \
   || { echo "FAIL: crates/diting_js/src/webapi/reflect_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
-python3 $WP/bundle.py "$tmp/platform_bundle.js" >/dev/null
-diff -q "$tmp/platform_bundle.js" crates/diting_js/js/platform_bundle.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform_bundle.js is stale vs bundle.py" >&2; fail=1; }
 # 3c. font metrics artifact v2 is validated structurally here. Full truth
 # regeneration is the separate font-truth lane because the 145 corpus lives in
 # diting-webplatform-truth, not in ordinary source checkouts.
@@ -82,5 +51,5 @@ python3 $WP/check_font_artifact.py >/dev/null \
 # 4. every Chrome full version we can claim really shipped; all layers follow the one target
 python3 tools/apply_chrome_target.py --check >/dev/null && python3 tools/check_coherence.py >/dev/null || { python3 tools/check_coherence.py >&2; fail=1; }
 python3 $WP/check_versions.py >/dev/null || { python3 $WP/check_versions.py >&2; fail=1; }
-[ "$fail" = 0 ] && echo "webplatform generated files fresh (8 artifacts, $(ls $WP/chrome/*.json | wc -l | tr -d ' ') truth files)"
+[ "$fail" = 0 ] && echo "webplatform generated files fresh (4 artifacts, $(ls $WP/chrome/*.json | wc -l | tr -d ' ') truth files)"
 exit $fail

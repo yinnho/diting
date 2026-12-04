@@ -41,10 +41,13 @@ pub mod fontfaceset_api;
 pub mod headers_api;
 pub mod htmlelement_api;
 pub mod htmlmedia_api;
+pub mod htmlreflect_api;
+pub mod htmlreflect_impl;
 pub mod install;
 pub mod intersection_api;
 pub mod media_rtc_values;
 pub mod notification_api;
+pub mod prelude_bridge;
 pub mod reflect;
 pub mod reflect_elem_specs;
 pub mod registry;
@@ -100,11 +103,14 @@ pub use finalize_window::{
 pub use fontface_api::install_fontface_api;
 pub use htmlelement_api::install_htmlelement_api;
 pub use htmlmedia_api::install_htmlmedia_api;
+pub use htmlreflect_api::install_htmlreflect_api;
 pub use install::{install_all, install_segment, patch_missing_segment};
 pub use intersection_api::install_intersection_api;
 pub use notification_api::install_notification_api;
+pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
-    install_reflect_fn, register_reflect_host, ReflectHost, ReflectKind, ReflectSpec,
+    install_reflect_fn, register_reflect_host, ConstGetterVal, ReflectEntry, ReflectHost,
+    ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use sensor_api::install_sensor_api;

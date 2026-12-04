@@ -70,6 +70,8 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::htmlelement_api::htmlelement_external_refs());
     refs.extend(super::domsmall_api::domsmall_external_refs());
     refs.extend(super::htmlmedia_api::htmlmedia_external_refs());
+    refs.extend(super::prelude_bridge::prelude_bridge_external_refs());
+    refs.extend(super::htmlreflect_api::htmlreflect_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

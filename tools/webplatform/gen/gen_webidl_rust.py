@@ -38,7 +38,7 @@ BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "bind
 DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "tables_gen.rs")
 DEFAULT_FINALIZE_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "finalize_gen.rs")
 DEFAULT_REFLECT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "reflect_gen.rs")
-HTMLREFLECT_GEN_JS = os.path.join(JS_DIR, "platform", "gen", "htmlreflect.gen.js")
+HTMLREFLECT_TRUTH_157 = os.path.join(WP, "chrome", "htmlreflect-truth-157.json")
 
 # Pure V8 ECMAScript intrinsics (never declared as WebIDL interfaces).
 ECMASCRIPT_BUILTINS = {
@@ -1266,8 +1266,132 @@ def generate_finalize():
 
 
 def generate_reflect():
-    """Generate crates/diting_js/src/webapi/reflect_gen.rs from measured Chrome 157
-    htmlreflect specs (replaces tools/webplatform/gen/gen_reflect_specs.py)."""
+    """Generate crates/diting_js/src/webapi/reflect_gen.rs directly from
+    Chrome 157 measured fingerprints (`htmlreflect-truth-157.json` +
+    `reflect_classify.py`) — replaces both `gen_reflect_specs.py` and
+    `gen_iface.py (patch-reflect)`."""
+    sys.path.insert(0, HERE)
+    import reflect_classify as RC
+
+    hr = json.load(open(HTMLREFLECT_TRUTH_157, encoding="utf-8"))
+    scope_ifaces = [
+        i for i in hr["order"]
+        if i not in ("HTMLElement", "HTMLImageElement", "HTMLVideoElement", "HTMLMediaElement")
+    ]
+    staged = {
+        ("HTMLAnchorElement", "interestForElement"),
+        ("HTMLAreaElement", "interestForElement"),
+        ("HTMLIFrameElement", "featurePolicy"),
+        ("HTMLIFrameElement", "privateToken"),
+        ("HTMLIFrameElement", "adAuctionHeaders"),
+        ("HTMLIFrameElement", "browsingTopics"),
+    }
+    delegate_only = (
+        {("HTMLFormElement", "action"), ("HTMLOptionElement", "text")}
+        | {
+            ("HTMLAnchorElement", n)
+            for n in (
+                "hash", "host", "hostname", "password", "pathname",
+                "port", "protocol", "search", "username", "text",
+            )
+        }
+        | {
+            ("HTMLAreaElement", n)
+            for n in (
+                "hash", "host", "hostname", "password", "pathname",
+                "port", "protocol", "search", "username", "origin",
+            )
+        }
+    )
+    force_set = (
+        {
+            ("HTMLFontElement", "size"), ("HTMLHRElement", "size"),
+            ("HTMLSourceElement", "sizes"), ("HTMLFormElement", "rel"),
+            ("HTMLScriptElement", "htmlFor"), ("HTMLParamElement", "value"),
+            ("HTMLFormElement", "method"), ("HTMLBaseElement", "href"),
+            ("HTMLStyleElement", "disabled"), ("HTMLTitleElement", "text"),
+            ("HTMLFrameElement", "contentDocument"), ("HTMLFrameElement", "contentWindow"),
+            ("HTMLObjectElement", "contentDocument"), ("HTMLObjectElement", "contentWindow"),
+            ("HTMLFieldSetElement", "type"), ("HTMLOutputElement", "type"),
+            ("HTMLSelectElement", "type"), ("HTMLButtonElement", "type"),
+            ("HTMLTrackElement", "kind"), ("HTMLTemplateElement", "shadowRootMode"),
+            ("HTMLTemplateElement", "htmlFor"),
+            ("HTMLTemplateElement", "shadowRootReferenceTarget"),
+            ("HTMLOutputElement", "value"), ("HTMLTextAreaElement", "defaultValue"),
+            ("HTMLButtonElement", "value"), ("HTMLSelectElement", "size"),
+            ("HTMLInputElement", "multiple"), ("HTMLTextAreaElement", "type"),
+            ("HTMLInputElement", "height"), ("HTMLInputElement", "width"),
+        }
+        | {("HTMLMeterElement", n) for n in ("min", "max", "value")}
+        | {("HTMLProgressElement", n) for n in ("value", "max")}
+    )
+    constants = {
+        ("HTMLTrackElement", "NONE"): 0,
+        ("HTMLTrackElement", "LOADING"): 1,
+        ("HTMLTrackElement", "LOADED"): 2,
+        ("HTMLTrackElement", "ERROR"): 3,
+    }
+    const_getter = {
+        ("HTMLFrameElement", "contentDocument"): "ConstGetterVal::Null",
+        ("HTMLFrameElement", "contentWindow"): "ConstGetterVal::Null",
+        ("HTMLObjectElement", "contentDocument"): "ConstGetterVal::Null",
+        ("HTMLObjectElement", "contentWindow"): "ConstGetterVal::Null",
+        ("HTMLFieldSetElement", "type"): 'ConstGetterVal::Str("fieldset")',
+        ("HTMLOutputElement", "type"): 'ConstGetterVal::Str("output")',
+        ("HTMLTextAreaElement", "type"): 'ConstGetterVal::Str("textarea")',
+    }
+    impl_getter = {
+        ("HTMLLegendElement", "form"), ("HTMLInputElement", "list"),
+        ("HTMLInputElement", "webkitEntries"), ("HTMLProgressElement", "position"),
+        ("HTMLOptionElement", "index"), ("HTMLTextAreaElement", "textLength"),
+        ("HTMLTrackElement", "readyState"), ("HTMLTrackElement", "track"),
+        ("HTMLFieldSetElement", "elements"), ("HTMLMapElement", "areas"),
+        ("HTMLSelectElement", "type"),
+    }
+    impl_accessor = (
+        {
+            ("HTMLScriptElement", "async"), ("HTMLTitleElement", "text"),
+            ("HTMLTemplateElement", "shadowRootReferenceTarget"),
+            ("HTMLStyleElement", "disabled"), ("HTMLScriptElement", "text"),
+            ("HTMLScriptElement", "innerText"), ("HTMLScriptElement", "textContent"),
+            ("HTMLBaseElement", "href"), ("HTMLInputElement", "height"),
+            ("HTMLInputElement", "width"), ("HTMLButtonElement", "popoverTargetElement"),
+            ("HTMLInputElement", "popoverTargetElement"),
+            ("HTMLButtonElement", "commandForElement"), ("HTMLMarqueeElement", "loop"),
+            ("HTMLOutputElement", "defaultValue"), ("HTMLOutputElement", "value"),
+            ("HTMLTextAreaElement", "defaultValue"), ("HTMLSelectElement", "length"),
+        }
+        | {("HTMLMeterElement", n) for n in ("min", "max", "value", "low", "high", "optimum")}
+        | {("HTMLProgressElement", n) for n in ("value", "max")}
+    )
+    impl_method = {
+        ("HTMLEmbedElement", "getSVGDocument"): 0,
+        ("HTMLIFrameElement", "getSVGDocument"): 0,
+        ("HTMLObjectElement", "getSVGDocument"): 0,
+        ("HTMLAnchorElement", "toString"): 0,
+        ("HTMLAreaElement", "toString"): 0,
+        ("HTMLFormElement", "requestSubmit"): 0,
+        ("HTMLFormElement", "submit"): 0,
+        ("HTMLInputElement", "showPicker"): 0,
+        ("HTMLSelectElement", "showPicker"): 0,
+        ("HTMLSelectElement", "item"): 1,
+        ("HTMLSelectElement", "namedItem"): 1,
+        ("HTMLMarqueeElement", "start"): 0,
+        ("HTMLMarqueeElement", "stop"): 0,
+        ("HTMLSlotElement", "assign"): 0,
+    }
+    leave_set = (
+        {("HTMLFormElement", n) for n in ("checkValidity", "reportValidity", "reset", "elements", "length")}
+        | {("HTMLIFrameElement", n) for n in ("contentDocument", "contentWindow")}
+        | {("HTMLLinkElement", "sheet"), ("HTMLStyleElement", "sheet"), ("HTMLAnchorElement", "origin")}
+    )
+    token_supported = {}
+    for tk, res in hr.get("tokens", {}).items():
+        if any(isinstance(v, str) and v.startswith("THROW") for v in res.values()):
+            token_supported[tk] = None
+        else:
+            token_supported[tk] = sorted(t for t, v in res.items() if v is True)
+
     iface_tags = {
         "HTMLAnchorElement": ["a"], "HTMLAreaElement": ["area"],
         "HTMLBaseElement": ["base"], "HTMLBRElement": ["br"],
@@ -1290,7 +1414,7 @@ def generate_reflect():
         "HTMLTextAreaElement": ["textarea"], "HTMLTimeElement": ["time"],
         "HTMLTrackElement": ["track"],
     }
-    kinds = {
+    kinds_map = {
         "string": "String", "string-nte": "StringNte",
         "boolean-presence": "BoolPresence", "boolean-truefalse": "BoolTrueFalse",
         "enum": "Enum", "string-known": "Enum", "known-fallback": "Enum",
@@ -1298,54 +1422,164 @@ def generate_reflect():
         "ulong-def": "UlongDef", "long": "Long",
         "crossorigin": "Crossorigin", "url": "Url",
     }
-    src = open(HTMLREFLECT_GEN_JS, encoding="utf-8").read()
-    rows = re.findall(r"P\.reflector\((P_\w+), '(\w+)', (\{[^;]*?\})\);", src)
+
+    spec_lines: list[str] = []
+    plan_lines: list[str] = []
+
+    def sstr(v):
+        return v if isinstance(v, str) else ""
+
+    for iface in scope_ifaces:
+        short = iface[4:-7]
+        order = hr["order"][iface]
+        kinds = hr["kinds"][iface]
+        fps = hr["fp"][iface]
+        entries: list[str] = []
+        for m in order:
+            if m == "constructor":
+                continue
+            key = (iface, m)
+            k = kinds[m]
+            if key in staged or key in leave_set:
+                continue
+            is_force = "true" if key in force_set else "false"
+            if key in const_getter:
+                entries.append(
+                    f"ReflectEntry::ConstGetter {{ member: {rust_str(m)}, val: {const_getter[key]}, force: {is_force} }}"
+                )
+                continue
+            if key in impl_getter:
+                entries.append(
+                    f"ReflectEntry::ImplGetter {{ member: {rust_str(m)}, key: {rust_str(short + '.' + m)}, force: {is_force} }}"
+                )
+                continue
+            if key in impl_accessor:
+                w = "WrapConv::None" if m in ("textContent", "innerText") else "WrapConv::Str"
+                wo = "true" if m == "text" else "false"
+                entries.append(
+                    f"ReflectEntry::ImplAccessor {{ member: {rust_str(m)}, key: {rust_str(short + '.' + m)}, force: {is_force}, wrap: {w}, wrap_own: {wo} }}"
+                )
+                continue
+            if k == "function":
+                if key in impl_method:
+                    ln = impl_method[key]
+                    entries.append(
+                        f"ReflectEntry::ImplMethod {{ member: {rust_str(m)}, key: {rust_str(short + '.' + m)}, arity: {ln} }}"
+                    )
+                else:
+                    ln = int(hr["fnlen"][iface].get(m, 0))
+                    entries.append(
+                        f"ReflectEntry::DelegateFn {{ member: {rust_str(m)}, arity: {ln} }}"
+                    )
+                continue
+            if k == "number" and key in constants:
+                entries.append(
+                    f"ReflectEntry::Constant {{ member: {rust_str(m)}, val: {constants[key]} }}"
+                )
+                continue
+            if k not in ("rw", "ro"):
+                continue
+            if key in delegate_only:
+                w = "WrapConv::Str" if m == "text" else "WrapConv::None"
+                wo = "true" if m == "text" else "false"
+                entries.append(
+                    f"ReflectEntry::Delegate {{ member: {rust_str(m)}, wrap: {w}, wrap_own: {wo} }}"
+                )
+                continue
+            if k == "ro":
+                entries.append(
+                    f"ReflectEntry::Delegate {{ member: {rust_str(m)}, wrap: WrapConv::None, wrap_own: false }}"
+                )
+                continue
+            spec, _why = RC.classify(fps.get(m), k)
+            if spec is None:
+                entries.append(
+                    f"ReflectEntry::Delegate {{ member: {rust_str(m)}, wrap: WrapConv::None, wrap_own: false }}"
+                )
+                continue
+            if spec["kind"] == "tokenlist":
+                sup = token_supported.get(f"{iface}.{m}")
+                if sup is None:
+                    sup_expr = "None"
+                else:
+                    sup_expr = "Some(&[" + ", ".join(rust_str(t) for t in sup) + "])"
+                entries.append(
+                    f"ReflectEntry::TokenList {{ member: {rust_str(m)}, attr: {rust_str(spec['attr'])}, supported: {sup_expr} }}"
+                )
+                continue
+
+            # Measured ReflectSpec
+            spec_idx = len(spec_lines)
+            sk = spec["kind"]
+            enum_map = spec.get("map") or {}
+            if sk in ("string-known", "known-fallback") and not enum_map:
+                enum_map = {x: x for x in spec.get("known", [])}
+            if sk in ("enum", "string-known", "known-fallback"):
+                invalid = sstr(spec.get("invalid", spec.get("fallback", spec.get("default", ""))))
+                missing = sstr(spec.get("missing", spec.get("default", "")))
+            elif sk in ("string", "string-nte"):
+                invalid = ""
+                missing = sstr(spec.get("default", ""))
+            else:
+                invalid = ""
+                missing = ""
+            udefault = spec.get("default", 0) if sk == "ulong-def" else 0
+            map_entries = ", ".join(
+                f"({rust_str(mk)}, {rust_str(mv)})" for mk, mv in sorted(enum_map.items())
+            )
+            empty = f"Some({rust_str(spec['empty'])})" if "empty" in spec else "None"
+            dflt_str = missing if sk in ("enum", "string-known", "known-fallback") else str(spec.get("default", ""))
+            tags = ", ".join(rust_str(t) for t in iface_tags[iface])
+            spec_lines.append(
+                f"    ReflectSpec {{ iface: {rust_str(iface)}, member: {rust_str(m)}, "
+                f"attr: {rust_str(spec['attr'])}, kind: ReflectKind::{kinds_map[sk]}, "
+                f"default: {rust_str(dflt_str)}, invalid: {rust_str(invalid)}, empty: {empty}, "
+                f"map: &[{map_entries}], min: {spec.get('min', 0)}, udefault: {udefault}, "
+                f"fallback_doc: {'true' if spec.get('fallbackDoc') else 'false'}, "
+                f"null_removes: {'true' if spec.get('nullRemoves') else 'false'}, tags: &[{tags}] }},"
+            )
+            wrap_expr = {
+                "string": "WrapConv::Str",
+                "url": "WrapConv::Str",
+                "enum": "WrapConv::Str",
+                "string-nte": "WrapConv::Nte",
+            }.get(sk, "WrapConv::None")
+            entries.append(
+                f"ReflectEntry::Reflect {{ member: {rust_str(m)}, spec_idx: {spec_idx}, force: {is_force}, wrap: {wrap_expr} }}"
+            )
+
+        clean_order = ", ".join(rust_str(n) for n in order if (iface, n) not in staged)
+        entries_body = ",\n        ".join(entries)
+        plan_lines.append(
+            f"    ReflectIfacePlan {{\n"
+            f"        iface: {rust_str(iface)},\n"
+            f"        entries: &[\n        {entries_body}\n        ],\n"
+            f"        order: &[{clean_order}],\n"
+            f"    }},"
+        )
+
     out = [
-        "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py --reflect` from",
-        "// measured Chrome 157 htmlreflect specs — DO NOT EDIT.",
+        "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py --reflect` directly from",
+        "// `tools/webplatform/chrome/htmlreflect-truth-157.json` + `reflect_classify.py` — DO NOT EDIT.",
         "",
-        "use diting_runtime::webidl::{ReflectKind, ReflectSpec};",
+        "#[allow(unused_imports)]",
+        "use diting_runtime::webidl::{",
+        "    ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,",
+        "};",
         "",
         "#[rustfmt::skip]",
         "pub static SPECS: &[ReflectSpec] = &[",
+        *spec_lines,
+        "];",
+        "",
+        "#[allow(dead_code)]",
+        "#[rustfmt::skip]",
+        "pub static PLAN: &[ReflectIfacePlan] = &[",
+        *plan_lines,
+        "];",
+        "",
     ]
-    for _proto, member, spec_json in rows:
-        s = json.loads(spec_json)
-        kind = s["kind"]
-        enum_map = s.get("map") or {}
-        if kind in ("string-known", "known-fallback") and not enum_map:
-            enum_map = {k: k for k in s.get("known", [])}
-
-        def sstr(v):
-            return v if isinstance(v, str) else ""
-
-        if kind in ("enum", "string-known", "known-fallback"):
-            invalid = sstr(s.get("invalid", s.get("fallback", s.get("default", ""))))
-            missing = sstr(s.get("missing", s.get("default", "")))
-        elif kind in ("string", "string-nte"):
-            invalid = ""
-            missing = sstr(s.get("default", ""))
-        else:
-            invalid = ""
-            missing = ""
-        udefault = s.get("default", 0) if kind == "ulong-def" else 0
-        map_entries = ", ".join(
-            f"({rust_str(k)}, {rust_str(v)})" for k, v in sorted(enum_map.items())
-        )
-        empty = f"Some({rust_str(s['empty'])})" if "empty" in s else "None"
-        dflt_str = missing if kind in ("enum", "string-known", "known-fallback") else str(s.get("default", ""))
-        tags = ", ".join(rust_str(t) for t in iface_tags[s["iface"]])
-        out.append(
-            f"    ReflectSpec {{ iface: {rust_str(s['iface'])}, member: {rust_str(member)}, "
-            f"attr: {rust_str(s['attr'])}, kind: ReflectKind::{kinds[kind]}, "
-            f"default: {rust_str(dflt_str)}, invalid: {rust_str(invalid)}, empty: {empty}, "
-            f"map: &[{map_entries}], min: {s.get('min', 0)}, udefault: {udefault}, "
-            f"fallback_doc: {'true' if s.get('fallbackDoc') else 'false'}, "
-            f"null_removes: {'true' if s.get('nullRemoves') else 'false'}, tags: &[{tags}] }},"
-        )
-    out.append("];")
-    out.append("")
-    return "\n".join(out), {"reflect_specs": len(rows)}
+    return "\n".join(out), {"reflect_specs": len(spec_lines), "reflect_ifaces": len(plan_lines)}
 
 
 def main():

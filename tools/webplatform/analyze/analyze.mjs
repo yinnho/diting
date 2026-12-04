@@ -179,6 +179,7 @@ const ES_BUILTINS = new Set(vm.runInNewContext('Object.getOwnPropertyNames(globa
 
 function checkModules() {
   const dir = path.join(JS_DIR, 'platform');
+  if (!fs.existsSync(dir)) return { modules: [], moduleInfo: [], violations: [] };
   const out = [];
   const stack = [dir];
   const files = [];

@@ -59,6 +59,76 @@ pub struct ReflectSpec {
     pub tags: &'static [&'static str],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WrapConv {
+    None,
+    Str,
+    Nte,
+}
+
+#[derive(Clone, Copy)]
+pub enum ConstGetterVal {
+    Null,
+    Str(&'static str),
+}
+
+#[derive(Clone, Copy)]
+pub enum ReflectEntry {
+    Reflect {
+        member: &'static str,
+        spec_idx: u16,
+        force: bool,
+        wrap: WrapConv,
+    },
+    TokenList {
+        member: &'static str,
+        attr: &'static str,
+        supported: Option<&'static [&'static str]>,
+    },
+    ConstGetter {
+        member: &'static str,
+        val: ConstGetterVal,
+        force: bool,
+    },
+    ImplGetter {
+        member: &'static str,
+        key: &'static str,
+        force: bool,
+    },
+    ImplAccessor {
+        member: &'static str,
+        key: &'static str,
+        force: bool,
+        wrap: WrapConv,
+        wrap_own: bool,
+    },
+    ImplMethod {
+        member: &'static str,
+        key: &'static str,
+        arity: u8,
+    },
+    Delegate {
+        member: &'static str,
+        wrap: WrapConv,
+        wrap_own: bool,
+    },
+    DelegateFn {
+        member: &'static str,
+        arity: u8,
+    },
+    Constant {
+        member: &'static str,
+        val: i32,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct ReflectIfacePlan {
+    pub iface: &'static str,
+    pub entries: &'static [ReflectEntry],
+    pub order: &'static [&'static str],
+}
+
 /// Direct `DomTree` reader returning `(lowercase_html_tag, Option<attr_value>)`
 /// for HTML element `nid`.
 pub type TagAttrReadFn = fn(&v8::Isolate, u32, &str) -> Option<(String, Option<String>)>;
@@ -577,6 +647,30 @@ unsafe extern "C" fn cb_elem_reflect_set(info: *const FunctionCallbackInfo) {
         return;
     };
     reflect_eval_set(scope, args.this(), spec, args.get(0));
+}
+
+pub(super) fn install_host_reflector(
+    scope: &mut v8::PinScope<'_, '_>,
+    h: &ObjHelpers<'_>,
+    proto: Local<v8::Object>,
+    member: &str,
+    spec_idx: u16,
+) -> bool {
+    if std::env::var("DITING_REFLECT_OFF").is_ok() {
+        return false;
+    }
+    let data: Local<v8::Value> = v8::Integer::new(scope, i32::from(spec_idx)).into();
+    let gname = format!("get {member}");
+    let sname = format!("set {member}");
+    let (Some(g), Some(s)) = (
+        make_native_fn(scope, cb_reflect_get, &gname, 0, Some(data)),
+        make_native_fn(scope, cb_reflect_set, &sname, 1, Some(data)),
+    ) else {
+        return false;
+    };
+    let mk: Local<Name> = v8::String::new(scope, member).unwrap().into();
+    define_accessor(scope, h, proto, mk, Some(g), Some(s), true, true);
+    true
 }
 
 pub(super) fn install_elem_reflector(

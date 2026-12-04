@@ -128,9 +128,9 @@ GOD_FILE_GRANDFATHER = {
 # source module is individually under GOD_FILE_CAP. A cap on the bundle would
 # cap the module count, not any file's complexity.
 GOD_FILE_GENERATED = {
-    "crates/diting_js/js/platform_bundle.js",
     "crates/diting_js/src/webapi/tables_gen.rs",
     "crates/diting_js/src/webapi/finalize_gen.rs",
+    "crates/diting_js/src/webapi/reflect_gen.rs",
 }
 
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)

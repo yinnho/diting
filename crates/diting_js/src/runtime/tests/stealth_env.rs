@@ -1156,13 +1156,38 @@ async fn test_date_local_fields_follow_persona_tz() {
     }
 }
 
-/// The generated modules register their expected shape (constructor arity,
-/// @@toStringTag, per-member descriptor flags, accessor/method form, native
-/// look); __platform.verify() checks the live objects against it.
+/// Phase C retired `platform/core.js` (`__platform`) and `platform_bundle.js`
+/// into native Rust `diting_runtime::webidl`. Verify `__platform` is gone and
+/// that representative migrated native interfaces keep Chrome-exact descriptor
+/// shapes (arity, `@@toStringTag`, non-enumerable `constructor`, native look).
 #[test]
 fn platform_generated_descriptors_conform() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    let out = rt.evaluate("JSON.stringify(__platform.verify())").unwrap();
+    let out = rt
+        .evaluate(
+            r#"(function () {
+                const errs = [];
+                if (typeof __platform !== 'undefined') errs.push('__platform still present');
+                const checks = [
+                    ['Storage', 0], ['StorageEvent', 1], ['Headers', 0], ['Request', 1],
+                    ['Response', 0], ['Animation', 0], ['KeyframeEffect', 1],
+                    ['StylePropertyMapReadOnly', 0], ['StylePropertyMap', 0],
+                    ['VideoPlaybackQuality', 0], ['SubmitEvent', 1], ['RTCSessionDescription', 0],
+                ];
+                for (const [name, len] of checks) {
+                    const C = globalThis[name];
+                    if (typeof C !== 'function') { errs.push(name + ':missing'); continue; }
+                    if (C.length !== len) errs.push(name + ':len=' + C.length);
+                    if (!/\[native code\]/.test(Function.prototype.toString.call(C))) errs.push(name + ':non-native');
+                    const P = C.prototype;
+                    if (P[Symbol.toStringTag] !== name) errs.push(name + ':tag=' + P[Symbol.toStringTag]);
+                    const cd = Object.getOwnPropertyDescriptor(P, 'constructor');
+                    if (!cd || cd.value !== C || cd.enumerable) errs.push(name + ':ctor-desc');
+                }
+                return JSON.stringify(errs);
+            })()"#,
+        )
+        .unwrap();
     assert_eq!(out.as_str().unwrap(), "[]", "descriptor violations: {out}");
 }
 
