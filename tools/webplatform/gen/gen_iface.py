@@ -1052,7 +1052,7 @@ if len(sys.argv) > 5 and sys.argv[5] == "patch-reflect":
         "//! module: %s" % module,
         "//! layer: L2",
         "//! exposes: -",
-        "//! requires-load: htmlreflect, htmlifaces, legacy:_markNative",
+        "//! requires-load: htmlreflect, legacy:_markNative",
         "//! requires-call: legacy:_markNative",
         "",
         "// M4 knife 6: HTML reflected-attribute element family. Every reflected",

@@ -53,6 +53,9 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::treewalker_api::treewalker_external_refs());
     refs.extend(super::speech_api::speech_external_refs());
     refs.extend(super::intersection_api::intersection_external_refs());
+    refs.extend(super::dom_patches_api::dom_patches_external_refs());
+    refs.extend(super::collections_api::collections_external_refs());
+    refs.extend(super::docmisc_api::docmisc_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

@@ -14,9 +14,12 @@
 //!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
 
 pub mod canvas_api;
+pub mod collections_api;
 pub mod convert;
 pub mod desc;
 pub mod dispatch;
+pub mod docmisc_api;
+pub mod dom_patches_api;
 pub mod editctx_api;
 pub mod event_subclasses;
 pub mod finalize;
@@ -45,12 +48,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub use canvas_api::install_canvas_api;
+pub use collections_api::install_collections_api;
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
     WellKnownSymbol, WindowEntry,
 };
 pub use dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
+pub use docmisc_api::install_docmisc_api;
+pub use dom_patches_api::install_dom_patches_api;
 pub use editctx_api::install_editctx_api;
 pub use event_subclasses::install_event_subclasses;
 pub use finalize::{
