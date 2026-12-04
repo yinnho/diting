@@ -1395,6 +1395,35 @@ async fn test_shadow_adopted_host_custom_property() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_shadow_adopted_shared_sheet_dedups_host_tokens() {
+    let mut rt = setup_runtime("<html><body><div id='a'></div><div id='b'></div></body></html>");
+    let v = rt
+        .evaluate(
+            r#"(() => {
+              const shared = new CSSStyleSheet();
+              shared.replaceSync(':host{color:rgb(10, 20, 30)} .inner{color:rgb(40, 50, 60)}');
+              const a = document.getElementById('a');
+              const b = document.getElementById('b');
+              const sa = a.attachShadow({ mode: 'open' });
+              const sb = b.attachShadow({ mode: 'open' });
+              sa.adoptedStyleSheets = [shared];
+              sb.adoptedStyleSheets = [shared];
+              const sameToken = a.getAttribute('data-diting-css-host') === b.getAttribute('data-diting-css-host')
+                && !!a.getAttribute('data-diting-css-host');
+              const c1 = getComputedStyle(a).color + '|' + getComputedStyle(b).color;
+              sa.adoptedStyleSheets = [];
+              const c2 = getComputedStyle(a).color + '|' + getComputedStyle(b).color;
+              return [sameToken, c1, c2, a.hasAttribute('data-diting-css-host')].join('::');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        "true::rgb(10, 20, 30)|rgb(10, 20, 30)::rgb(0, 0, 0)|rgb(10, 20, 30)::false"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_cssom_rule_tree_and_style_sheet_writes_reach_the_cascade() {
     // Chrome truth (headless Chrome, 2026-10-22): rule classes/types,
     // cssText spelling, nested rules, insertRule errors, and insertRule on a

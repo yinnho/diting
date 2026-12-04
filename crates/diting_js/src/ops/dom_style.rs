@@ -190,6 +190,9 @@ pub(crate) fn dom_cmd_geometry(
         // bootstrap falls back to its synthetic hit-test grid.
         #[cfg(feature = "screenshot")]
         "layout_rect" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
             let nid = match parse_nid(&arg1) {
                 Some(id) => id,
                 None => return Ok("null".into()),
@@ -239,6 +242,9 @@ pub(crate) fn dom_cmd_geometry(
         // them with their nearest boxed ancestor.
         #[cfg(feature = "screenshot")]
         "paint_order" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("[]".into());
+            }
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let order = gs
@@ -275,6 +281,9 @@ pub(crate) fn dom_cmd_geometry(
         // transformed shape.
         #[cfg(feature = "screenshot")]
         "local_geom" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
             let nid = match parse_nid(&arg1) {
                 Some(id) => id,
                 None => return Ok("null".into()),
@@ -391,6 +400,9 @@ pub(crate) fn dom_cmd_geometry(
         // keeps its constructor defaults there.
         #[cfg(feature = "screenshot")]
         "event_offset" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
             let nid = match parse_nid(&arg1) {
                 Some(id) => id,
                 None => return Ok("null".into()),
@@ -463,6 +475,9 @@ pub(crate) fn dom_cmd_scroll_style(
         // scrollable overflow region without per-margin-box geometry.
         #[cfg(feature = "screenshot")]
         "scroll_extent" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
             let nid = match parse_nid(&arg1) {
                 Some(id) => id,
                 None => return Ok("null".into()),
@@ -554,6 +569,9 @@ pub(crate) fn dom_cmd_scroll_style(
         // catch-all below) and the JS side treats that as not-a-scroller.
         #[cfg(feature = "screenshot")]
         "is_scroll_container" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("0".into());
+            }
             let Some(nid) = parse_nid(&arg1) else {
                 return Ok("0".into());
             };

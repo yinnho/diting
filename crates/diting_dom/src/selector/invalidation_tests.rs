@@ -604,3 +604,97 @@ fn scoped_invalidation_matches_cold_under_random_mutations() {
         "only {incremental}/{steps} syncs stayed incremental"
     );
 }
+
+#[test]
+fn repeated_inserts_into_same_parent_stay_zone_scoped() {
+    // 2,000 existing elements across unrelated containers so inserting 300
+    // children into one container stays well under the 1/4 candidate gate.
+    let mut html =
+        String::from("<!doctype html><html><body><div id='target'></div><div id='rest'>");
+    for i in 0..2000 {
+        html.push_str(&format!("<span class='bg'>x{i}</span>"));
+    }
+    html.push_str("</div></body></html>");
+    let tree = parse_html(&html);
+    let sels = [
+        "#target > span:first-child",
+        "#target > span:last-child",
+        "#rest .bg",
+        ".missing .ancestor span",
+    ];
+    let _ = tree.rule_match_sets_incremental(&sels, 1);
+
+    let target = tree.get_element_by_id("target").unwrap();
+    // 300 > the old undeduped 256 cap; with deduped parent_zones this is 1 anchor.
+    for _ in 0..300 {
+        let el = tree.new_node(element("span", ""));
+        tree.append_child(target, el);
+    }
+    let inc = tree.rule_match_sets_incremental(&sels, 1);
+    let scoped = LAST_SYNC_SCOPED.with(|c| c.get());
+    assert!(
+        scoped.is_some(),
+        "300 inserts into one parent should stay zone-scoped, not overflow parent_zones"
+    );
+    let cold = tree.rule_match_sets(&sels);
+    assert_eq!(inc.hits, cold.hits);
+}
+
+#[test]
+fn bloom_filter_agrees_with_qsa_across_shadow_quirks_and_comma_lists() {
+    for doctype in ["<!doctype html>", ""] {
+        let html = format!(
+            "{doctype}<html><body>\
+             <div id='wrap' class='Outer A' data-k='1'><section><pre><code>\
+             <span class='token'>a</span><span class='token punc'>b</span>\
+             </code></pre></section></div>\
+             <div id='host'></div>\
+             </body></html>"
+        );
+        let tree = parse_html(&html);
+        let host = tree.get_element_by_id("host").unwrap();
+        let shadow = tree
+            .attach_shadow_root(host, crate::tree::ShadowRootMode::Open)
+            .unwrap();
+        let sdiv = tree.new_node(element("div", "Outer"));
+        let sspan = tree.new_node(element("span", "token"));
+        tree.append_child(shadow, sdiv);
+        tree.append_child(sdiv, sspan);
+
+        let sels = [
+            "#wrap .token",
+            ".outer span.token",
+            "div[data-k] code > span",
+            "[data-k='1']",
+            "div[data-k='1']",
+            "[class~='token']",
+            ".nope .still-nope span",
+            "div#wrap .punc, .token",
+            ".Outer > span.token",
+        ];
+        let sets = tree.rule_match_sets(&sels);
+        for (ri, sel) in sels.iter().enumerate() {
+            let mut expected: Vec<usize> = tree
+                .query_selector_all(sel)
+                .unwrap()
+                .into_iter()
+                .map(|id| id.index())
+                .collect();
+            for root in tree.shadow_roots() {
+                for id in tree.descendants(root) {
+                    if tree.matches_selector(id, sel).unwrap_or(false) {
+                        expected.push(id.index());
+                    }
+                }
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            let got: Vec<usize> = sets
+                .hits
+                .get(&ri)
+                .map(|v| v.iter().map(|&(i, _)| i).collect())
+                .unwrap_or_default();
+            assert_eq!(got, expected, "selector `{sel}` (doctype={doctype:?})");
+        }
+    }
+}

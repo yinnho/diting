@@ -13,8 +13,9 @@ use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::parser::{self, SelectorList};
+use diting_selectors::parser::{self, AncestorHashes, SelectorList};
 
+use super::bloom::AncestorBloom;
 use super::rule_deps::RuleDeps;
 use super::{parse_selector, DitingSelector, DomElement};
 use crate::split_top_level_commas;
@@ -94,6 +95,7 @@ impl DomTree {
     fn assemble_rule_index(&self, rules: Vec<CompiledRule>) -> RuleIndex {
         let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_class: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_attr: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
         // Rules where no sub-selector has an id/class/tag key (universal,
         // attr-only, pseudo-only compounds) stay candidates for every
@@ -103,7 +105,8 @@ impl DomTree {
         // probe must reach rules keyed in the other case: bucket and probe
         // both spellings there. Over-bucketing is always safe (the matcher
         // has the final word); a bucket the probe cannot reach never is.
-        let quirks = self.selector_quirks_mode() == QuirksMode::Quirks;
+        let quirks_mode = self.selector_quirks_mode();
+        let quirks = quirks_mode == QuirksMode::Quirks;
         let mut dep_class: HashMap<String, Vec<usize>> = HashMap::new();
         let mut dep_id: HashMap<String, Vec<usize>> = HashMap::new();
         let mut dep_attr: HashMap<String, Vec<usize>> = HashMap::new();
@@ -134,6 +137,10 @@ impl DomTree {
                                 .or_default()
                                 .push(ri);
                         }
+                        bucketed = true;
+                    }
+                    Some(RuleKey::Attr(attr)) => {
+                        by_attr.entry(attr.clone()).or_default().push(ri);
                         bucketed = true;
                     }
                     Some(RuleKey::Tag(tag)) => {
@@ -175,11 +182,30 @@ impl DomTree {
                 zone_unsafe_rules.push(ri);
             }
         }
+        let hashes_for = |list: Option<&SelectorList<DitingSelector>>| -> Vec<AncestorHashes> {
+            list.map(|l| {
+                l.slice()
+                    .iter()
+                    .map(|s| AncestorHashes::new(s, quirks_mode))
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let rule_hashes: Vec<RuleAncestorHashes> = rules
+            .iter()
+            .map(|r| RuleAncestorHashes {
+                plain: hashes_for(r.plain.as_ref()),
+                before: hashes_for(r.routing.as_ref().and_then(|rt| rt.before.as_ref())),
+                after: hashes_for(r.routing.as_ref().and_then(|rt| rt.after.as_ref())),
+            })
+            .collect();
         RuleIndex {
             specificity: rules.iter().map(|r| r.specificity).collect(),
             rules,
+            rule_hashes,
             by_id,
             by_class,
+            by_attr,
             by_tag,
             unkeyed,
             quirks,
@@ -209,73 +235,96 @@ impl DomTree {
         hits: &mut HashMap<usize, Vec<(usize, u32)>>,
         pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
     ) {
+        let quirks_mode = self.selector_quirks_mode();
         let mut caches = diting_selectors::context::SelectorCaches::default();
-        let mut context = MatchingContext::new(
-            MatchingMode::Normal,
-            None,
-            &mut caches,
-            self.selector_quirks_mode(),
-            NeedsSelectorFlags::No,
-            MatchingForInvalidation::No,
-        );
+        let mut anc_bloom = AncestorBloom::new();
         let mut candidates: Vec<usize> = Vec::new();
         for desc_id in probe_ids {
-            let Some((local, id, class)) = self
-                .with_node(desc_id, |n| {
-                    let name = n.as_element()?;
-                    Some((
-                        name.local.as_str().to_string(),
-                        n.get_attribute("id").map(|s| s.to_string()),
-                        n.get_attribute("class").map(|s| s.to_string()),
-                    ))
-                })
-                .flatten()
-            else {
-                continue;
-            };
             candidates.clear();
-            candidates.extend_from_slice(&index.unkeyed);
-            let mut probe = |bucket: &HashMap<String, Vec<usize>>, key: &str| {
-                if let Some(rules) = bucket.get(key) {
-                    candidates.extend_from_slice(rules);
+            let raw_parent = self.with_node(desc_id, |n| {
+                let name = n.as_element()?;
+                candidates.extend_from_slice(&index.unkeyed);
+                let mut probe = |bucket: &HashMap<String, Vec<usize>>, key: &str| {
+                    if let Some(rules) = bucket.get(key) {
+                        candidates.extend_from_slice(rules);
+                    }
+                };
+                // Tag selectors bucket under the parser's lower_name; HTML tags
+                // are already lowercase, so avoid allocating unless uppercase
+                // bytes appear (e.g. foreign SVG camelCase tags).
+                let local = name.local.as_str();
+                if local.bytes().any(|b| b.is_ascii_uppercase()) {
+                    probe(&index.by_tag, &local.to_ascii_lowercase());
+                } else {
+                    probe(&index.by_tag, local);
                 }
-            };
-            // Tag selectors bucket under the parser's lower_name; probing
-            // the element's lowercased local name is the shared spelling.
-            // Foreign-element tags keep camelCase local names in the DOM
-            // (SVG clipPath and friends), and lowercasing the probe covers
-            // them too.
-            probe(&index.by_tag, &local.to_ascii_lowercase());
-            if let Some(id) = &id {
-                probe(&index.by_id, id);
-                if index.quirks {
-                    probe(&index.by_id, &id.to_ascii_lowercase());
-                }
-            }
-            if let Some(class) = &class {
-                // ASCII whitespace only, same as has_class (takumi #2400).
-                for c in class.split_ascii_whitespace() {
-                    probe(&index.by_class, c);
-                    if index.quirks {
-                        probe(&index.by_class, &c.to_ascii_lowercase());
+                if !index.by_attr.is_empty() {
+                    if let Some(attrs) = n.attrs() {
+                        for attr in attrs {
+                            let aname = attr.name.local.as_str();
+                            if aname.bytes().any(|b| b.is_ascii_uppercase()) {
+                                probe(&index.by_attr, &aname.to_ascii_lowercase());
+                            } else {
+                                probe(&index.by_attr, aname);
+                            }
+                        }
                     }
                 }
+                if let Some(id) = n.get_attribute("id") {
+                    probe(&index.by_id, id);
+                    if index.quirks {
+                        probe(&index.by_id, &id.to_ascii_lowercase());
+                    }
+                }
+                if let Some(class) = n.get_attribute("class") {
+                    // ASCII whitespace only, same as has_class (takumi #2400).
+                    for c in class.split_ascii_whitespace() {
+                        probe(&index.by_class, c);
+                        if index.quirks {
+                            probe(&index.by_class, &c.to_ascii_lowercase());
+                        }
+                    }
+                }
+                Some(n.parent)
+            });
+            let Some(Some(raw_parent)) = raw_parent else {
+                continue;
+            };
+            if candidates.is_empty() {
+                continue;
             }
             candidates.sort_unstable();
             candidates.dedup();
+            let parent_elem =
+                raw_parent.filter(|&p| self.with_node(p, |pn| pn.is_element()).unwrap_or(false));
+            anc_bloom.sync_to_parent(self, parent_elem);
+            let mut context = MatchingContext::new(
+                MatchingMode::Normal,
+                Some(anc_bloom.filter()),
+                &mut caches,
+                quirks_mode,
+                NeedsSelectorFlags::No,
+                MatchingForInvalidation::No,
+            );
             let element = DomElement::new(self, desc_id);
             for ri in candidates.drain(..) {
+                let rh = &index.rule_hashes[ri];
                 if let Some(list) = index.rules[ri].plain.as_ref() {
-                    if let Some(spec) = matched_selector_specificity(list, element, &mut context) {
+                    if let Some(spec) =
+                        matched_selector_specificity(list, &rh.plain, element, &mut context)
+                    {
                         hits.entry(ri).or_default().push((desc_id.index(), spec));
                     }
                 }
                 if let Some(routing) = index.rules[ri].routing.as_ref() {
-                    let slots = [routing.before.as_ref(), routing.after.as_ref()];
-                    for (slot, list) in slots.into_iter().enumerate() {
+                    let slots = [
+                        (routing.before.as_ref(), rh.before.as_slice()),
+                        (routing.after.as_ref(), rh.after.as_slice()),
+                    ];
+                    for (slot, (list, hashes)) in slots.into_iter().enumerate() {
                         if let Some(list) = list {
                             if let Some(spec) =
-                                matched_selector_specificity(list, element, &mut context)
+                                matched_selector_specificity(list, hashes, element, &mut context)
                             {
                                 pseudo_hits.entry(ri).or_default()[slot]
                                     .push((desc_id.index(), spec));
@@ -348,6 +397,10 @@ impl DomTree {
     ) -> Arc<RuleMatchSets> {
         let trace = std::env::var("DITING_MATCH_TRACE").is_ok();
         let dirty = self.take_match_dirty();
+        let will_rebuild = dirty.full
+            || dirty.freed
+            || (dirty.roots.len() + dirty.purge_roots.len()).saturating_mul(4)
+                > self.node_slot_count();
         let cache = match self.take_match_cache() {
             // Same rule list (whatever the key says): reuse as-is.
             Some(cache)
@@ -365,8 +418,12 @@ impl DomTree {
             // rest. The dirty sync below then brings the carried sets up
             // to the current tree like any other run. A quirks flip needs no
             // guard here: the remap compiles under the current mode and
-            // set_quirks stamps a full re-probe.
-            Some(cache) => self.remap_match_cache(cache, rule_selectors, css_key, trace),
+            // set_quirks stamps a full re-probe. When the dirty flags already
+            // guarantee a full rebuild immediately below, skip the fresh-rule
+            // probe so we do not match the whole document twice.
+            Some(cache) => {
+                self.remap_match_cache(cache, rule_selectors, css_key, trace, will_rebuild)
+            }
             None => {
                 // First run: full build against fresh
                 // buckets, then park the result for the next sync.
@@ -711,7 +768,7 @@ impl DomTree {
             }
             fn build_zone(
                 tree: &DomTree,
-                anchors: &[NodeId],
+                anchors: &HashSet<NodeId>,
                 slots: usize,
                 reach: ZoneReach,
             ) -> Option<(Vec<bool>, Vec<NodeId>)> {
@@ -803,9 +860,10 @@ impl DomTree {
             // A zone is only built for the shapes that have rules waiting;
             // state/live windows and an over-grown zone demote theirs to a
             // document-wide re-match instead.
-            let forced_wide = dirty.state || dirty.live || dirty.zone_full;
+            let elem_forced_wide = dirty.state || dirty.live || dirty.elem_zone_full;
+            let parent_forced_wide = dirty.state || dirty.live || dirty.parent_zone_full;
             let demote = |want_wide: bool,
-                          anchors: &[NodeId],
+                          anchors: &HashSet<NodeId>,
                           rules: &[usize],
                           reach: ZoneReach|
              -> (bool, Vec<bool>, Vec<NodeId>) {
@@ -817,18 +875,26 @@ impl DomTree {
                     None => (true, Vec::new(), Vec::new()),
                 }
             };
-            let (elem_wide, elem_seen, elem_ids) =
-                demote(forced_wide, &dirty.elem_zones, &elem, ZoneReach::Anchors);
-            let (subtree_wide, subtree_seen, subtree_ids) =
-                demote(forced_wide, &dirty.elem_zones, &subtree, ZoneReach::Subtree);
+            let (elem_wide, elem_seen, elem_ids) = demote(
+                elem_forced_wide,
+                &dirty.elem_zones,
+                &elem,
+                ZoneReach::Anchors,
+            );
+            let (subtree_wide, subtree_seen, subtree_ids) = demote(
+                elem_forced_wide,
+                &dirty.elem_zones,
+                &subtree,
+                ZoneReach::Subtree,
+            );
             let (parent_wide, parent_seen, parent_ids) = demote(
-                forced_wide,
+                parent_forced_wide,
                 &dirty.parent_zones,
                 &parent,
                 ZoneReach::Children,
             );
             let (parent_sub_wide, parent_sub_seen, parent_sub_ids) = demote(
-                forced_wide,
+                parent_forced_wide,
                 &dirty.parent_zones,
                 &parent_sub,
                 ZoneReach::Subtree,
@@ -965,6 +1031,7 @@ impl DomTree {
         rule_selectors: &[&str],
         css_key: u64,
         trace: bool,
+        skip_probe: bool,
     ) -> MatchCacheBox {
         let mut old_pos: HashMap<&str, usize> = HashMap::with_capacity(old.selectors.len());
         for (i, sel) in old.selectors.iter().enumerate() {
@@ -985,18 +1052,20 @@ impl DomTree {
         for (j, sel) in rule_selectors.iter().enumerate() {
             match old_pos.get(sel) {
                 Some(&i) => {
-                    if let Some(h) = old.sets.hits.get(&i) {
-                        hits.insert(j, h.clone());
-                    }
-                    if let Some(p) = old.sets.pseudo_hits.get(&i) {
-                        pseudo_hits.insert(j, p.clone());
+                    if !skip_probe {
+                        if let Some(h) = old.sets.hits.get(&i) {
+                            hits.insert(j, h.clone());
+                        }
+                        if let Some(p) = old.sets.pseudo_hits.get(&i) {
+                            pseudo_hits.insert(j, p.clone());
+                        }
                     }
                 }
                 None => fresh.push(j),
             }
         }
         let fresh_count = fresh.len();
-        if fresh_count > 0 {
+        if fresh_count > 0 && !skip_probe {
             // A sub-index of just the fresh rules: probing the full index
             // and filtering would still gather every bucket's candidates
             // (thousands of `... span` rules per span on atomic sheets).
@@ -1148,6 +1217,7 @@ fn compile_rule(selector: &str) -> CompiledRule {
 /// every element.
 #[derive(Clone)]
 enum RuleKey {
+    Attr(String),
     Tag(String),
     Class(String),
     Id(String),
@@ -1156,9 +1226,11 @@ enum RuleKey {
 impl RuleKey {
     fn rank(&self) -> u8 {
         match self {
-            RuleKey::Tag(_) => 0,
-            RuleKey::Class(_) => 1,
-            RuleKey::Id(_) => 2,
+            RuleKey::Attr(a) if matches!(a.as_str(), "class" | "style" | "id") => 0,
+            RuleKey::Tag(_) => 1,
+            RuleKey::Attr(_) => 2,
+            RuleKey::Class(_) => 3,
+            RuleKey::Id(_) => 4,
         }
     }
 }
@@ -1178,6 +1250,15 @@ fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey>
             // lowercased local name, so the parser's lower_name is the
             // spelling both sides agree on.
             parser::Component::LocalName(name) => Some(RuleKey::Tag(name.lower_name.0.to_string())),
+            parser::Component::AttributeInNoNamespaceExists {
+                local_name_lower, ..
+            } => Some(RuleKey::Attr(local_name_lower.0.to_string())),
+            parser::Component::AttributeInNoNamespace { local_name, .. } => {
+                Some(RuleKey::Attr(local_name.0.to_string()))
+            }
+            parser::Component::AttributeOther(attr) => {
+                Some(RuleKey::Attr(attr.local_name_lower.0.to_string()))
+            }
             _ => None,
         };
         if let Some(key) = key {
@@ -1196,14 +1277,18 @@ fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey>
 /// specificity `(0, 1, 0)`, not `#banner`'s ID specificity `(1, 0, 0)`).
 fn matched_selector_specificity(
     selector_list: &SelectorList<DitingSelector>,
+    hashes: &[AncestorHashes],
     element: DomElement<'_>,
     context: &mut MatchingContext<DitingSelector>,
 ) -> Option<u32> {
     let mut best: Option<u32> = None;
-    for selector in selector_list.slice() {
-        if diting_selectors::matching::matches_selector(selector, 0, None, element, context) {
-            let spec = selector.specificity();
-            best = Some(best.map_or(spec, |prev| prev.max(spec)));
+    for (selector, anc) in selector_list.slice().iter().zip(hashes.iter()) {
+        let spec = selector.specificity();
+        if best.is_some_and(|b| spec <= b) {
+            continue;
+        }
+        if diting_selectors::matching::matches_selector(selector, 0, Some(anc), element, context) {
+            best = Some(spec);
         }
     }
     best
@@ -1245,6 +1330,15 @@ struct PseudoRouting {
     after: Option<SelectorList<DitingSelector>>,
 }
 
+/// Precomputed per-sub-selector [`AncestorHashes`] for one rule, aligned with
+/// `CompiledRule::{plain, routing.before, routing.after}` under the index's
+/// quirks mode.
+struct RuleAncestorHashes {
+    plain: Vec<AncestorHashes>,
+    before: Vec<AncestorHashes>,
+    after: Vec<AncestorHashes>,
+}
+
 /// The compiled selector-side state a match run probes against: parsed
 /// lists, specificities, pseudo routing, and the rightmost-compound
 /// buckets (see [`DomTree::rule_match_sets`]). Lives in
@@ -1252,9 +1346,11 @@ struct PseudoRouting {
 pub(crate) struct RuleIndex {
     /// Per-rule compiled selectors, rule order.
     rules: Vec<CompiledRule>,
+    rule_hashes: Vec<RuleAncestorHashes>,
     specificity: Vec<Option<u32>>,
     by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
+    by_attr: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
     unkeyed: Vec<usize>,
     quirks: bool,
@@ -1289,131 +1385,4 @@ pub(crate) struct MatchCacheBox {
     /// drops its handle before the next sync (the style run's shape), the
     /// sync moves the sets in place instead of copying the whole hit map.
     sets: Arc<RuleMatchSets>,
-}
-
-/// Mutations the incremental matcher needs to know about, stamped by the
-/// tree at every structural change and by the `note_*` hooks at attribute,
-/// state, text and live-control writes. Consumed (emptied) by the next
-/// [`DomTree::rule_match_sets_incremental`] sync.
-#[derive(Default)]
-pub(crate) struct MatchDirty {
-    /// Roots of inserted or re-parented subtrees: every element at and
-    /// below re-probes against every rule.
-    pub(crate) roots: Vec<NodeId>,
-    /// Roots of detached subtrees: same treatment as `roots` — if the
-    /// subtree was re-inserted elsewhere it also carries a `roots` stamp
-    /// and re-probes; if it stayed detached the purge drops its hits; if
-    /// the slot was freed and reused the new occupant carries its own
-    /// insert stamp, so the purge never outlives its meaning.
-    pub(crate) purge_roots: Vec<NodeId>,
-    /// Any slot freed in this window forces a full rebuild (刀17). The hit
-    /// vectors key on bare slots, so a free+reuse inside the window makes
-    /// them ambiguous: the purge stamp's tagged NodeId no longer resolves
-    /// (generation mismatch reads as dead — correctly), leaving the dead
-    /// occupant's hits to alias the new one. Without frees, slots are
-    /// stable across the window and the incremental passes stay exact.
-    pub(crate) freed: bool,
-    /// A child list or a text node changed somewhere: structural rules
-    /// re-match inside the parent zones.
-    pub(crate) structure: bool,
-    /// Hover/active/focus moved: state rules re-match document-wide.
-    pub(crate) state: bool,
-    /// A form control's live value/checkedness changed: wild rules only.
-    pub(crate) live: bool,
-    /// Lowercased class tokens, ids and attribute names attribute writes
-    /// changed: the rules reading them re-match inside the write zones.
-    pub(crate) classes: Vec<String>,
-    pub(crate) ids: Vec<String>,
-    pub(crate) attrs: Vec<String>,
-    /// Zone anchors for this window's mutations, bounding where a rule
-    /// whose dependencies changed can have flipped (see the sync's pass 2).
-    ///
-    /// `elem_zones` — the elements attr writes landed on. Which slice of
-    /// the tree a fired dep re-matches depends on its side in the selector
-    /// (RuleDeps): subject-side deps only at the element itself, descendant
-    /// deps in its subtree, sibling deps around it (the parent zone).
-    ///
-    /// `parent_zones` — the parents of attr-written elements, and of
-    /// inserted/detached/text-edited nodes. A structurally-depending rule
-    /// (sibling combinators, :nth-*, :first/last/only, :empty) can flip at
-    /// the changed element's siblings and their subtrees, which the
-    /// element zone cannot see.
-    ///
-    /// Each list is capped; an overflow degrades its rules' re-match to
-    /// document-wide.
-    pub(crate) elem_zones: Vec<NodeId>,
-    pub(crate) parent_zones: Vec<NodeId>,
-    pub(crate) zone_full: bool,
-    /// Set when a mutation path the registry cannot describe ran — the
-    /// next sync rebuilds from scratch.
-    pub(crate) full: bool,
-}
-
-impl MatchDirty {
-    pub(crate) fn inserted(&mut self, root: NodeId) {
-        self.roots.push(root);
-        self.structure = true;
-    }
-
-    pub(crate) fn detached(&mut self, root: NodeId) {
-        self.purge_roots.push(root);
-        self.structure = true;
-    }
-
-    /// Anchor the element zone at a written element and the parent zone at
-    /// its parent — see [`MatchDirty::elem_zones`]. The caller resolves
-    /// the parent while it still can (a detach unlinks first).
-    pub(crate) fn attr_zone(&mut self, elem: NodeId, parent: Option<NodeId>) {
-        if self.elem_zones.len() >= 256 {
-            self.zone_full = true;
-        } else {
-            self.elem_zones.push(elem);
-        }
-        if let Some(p) = parent {
-            self.parent_zone(p);
-        }
-    }
-
-    /// Anchor the parent zone at `parent` (inserts, detaches, text edits).
-    pub(crate) fn parent_zone(&mut self, parent: NodeId) {
-        if self.parent_zones.len() >= 256 {
-            self.zone_full = true;
-        } else {
-            self.parent_zones.push(parent);
-        }
-    }
-
-    /// One attribute write, old value read before it landed. A
-    /// byte-identical rewrite changes nothing a selector can see.
-    pub(crate) fn attr_change(&mut self, name: &str, old: Option<&str>, new: Option<&str>) {
-        if old == new {
-            return;
-        }
-        let lower = name.to_ascii_lowercase();
-        // A qualified name (`xlink:href`) is matched by its local part.
-        if let Some((_, local)) = lower.rsplit_once(':') {
-            self.attrs.push(local.to_string());
-        }
-        match lower.as_str() {
-            "class" => {
-                let toks = |v: Option<&str>| -> HashSet<String> {
-                    v.unwrap_or("")
-                        .split_ascii_whitespace()
-                        .map(str::to_string)
-                        .collect()
-                };
-                let (a, b) = (toks(old), toks(new));
-                self.classes
-                    .extend(a.symmetric_difference(&b).map(|t| t.to_ascii_lowercase()));
-            }
-            "id" => self.ids.extend(
-                [old, new]
-                    .into_iter()
-                    .flatten()
-                    .map(|v| v.to_ascii_lowercase()),
-            ),
-            _ => {}
-        }
-        self.attrs.push(lower);
-    }
 }

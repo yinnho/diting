@@ -45,13 +45,17 @@ impl ToCss for CssString {
     }
 }
 
+pub(crate) fn djb2_hash(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    for b in bytes {
+        h = h.wrapping_mul(33).wrapping_add(*b as u32);
+    }
+    h
+}
+
 impl PrecomputedHash for CssString {
     fn precomputed_hash(&self) -> u32 {
-        let mut h: u32 = 5381;
-        for b in self.0.as_bytes() {
-            h = h.wrapping_mul(33).wrapping_add(*b as u32);
-        }
-        h
+        djb2_hash(self.0.as_bytes())
     }
 }
 
@@ -943,11 +947,9 @@ impl<'a> Element for DomElement<'a> {
         false
     }
 
-    fn add_element_unique_hashes(
-        &self,
-        _filter: &mut diting_selectors::bloom::BloomFilter,
-    ) -> bool {
-        false
+    fn add_element_unique_hashes(&self, filter: &mut diting_selectors::bloom::BloomFilter) -> bool {
+        bloom::for_each_element_hash(self.tree, self.node_id, |h| filter.insert_hash(h));
+        true
     }
 }
 
@@ -1020,14 +1022,17 @@ impl CompiledSelector {
 // back under the layering audit's god-file cap. The re-exports keep every
 // existing `selector::RuleMatchSets` / `selector::MatchCacheBox` path
 // (tree.rs fields, compute_styles) working unchanged.
+mod bloom;
+mod dirty;
 mod match_index;
 mod query;
 // Rule-dependency collection for the incremental sync's zone routing,
 // split from match_index.rs (god-file ratchet, ARCHITECTURE.md §6 P2).
 mod rule_deps;
 
+pub(crate) use dirty::MatchDirty;
+pub(crate) use match_index::MatchCacheBox;
 pub use match_index::RuleMatchSets;
-pub(crate) use match_index::{MatchCacheBox, MatchDirty};
 #[cfg(test)]
 mod invalidation_tests;
 #[cfg(test)]

@@ -1,0 +1,144 @@
+//! Mutation stamps consumed by [`crate::tree::DomTree::rule_match_sets_incremental`].
+//!
+//! Split out of `match_index.rs` to keep the matcher module well under the
+//! layering audit's god-file cap while keeping all dirty-tracking logic in one
+//! cohesive place.
+
+use std::collections::HashSet;
+
+use crate::tree::NodeId;
+
+const ZONE_ANCHOR_CAP: usize = 2048;
+
+/// Mutations the incremental matcher needs to know about, stamped by the
+/// tree at every structural change and by the `note_*` hooks at attribute,
+/// state, text and live-control writes. Consumed (emptied) by the next
+/// [`crate::tree::DomTree::rule_match_sets_incremental`] sync.
+#[derive(Default)]
+pub(crate) struct MatchDirty {
+    /// Roots of inserted or re-parented subtrees: every element at and
+    /// below re-probes against every rule.
+    pub(crate) roots: Vec<NodeId>,
+    /// Roots of detached subtrees: same treatment as `roots` — if the
+    /// subtree was re-inserted elsewhere it also carries a `roots` stamp
+    /// and re-probes; if it stayed detached the purge drops its hits; if
+    /// the slot was freed and reused the new occupant carries its own
+    /// insert stamp, so the purge never outlives its meaning.
+    pub(crate) purge_roots: Vec<NodeId>,
+    /// Any slot freed in this window forces a full rebuild (刀17). The hit
+    /// vectors key on bare slots, so a free+reuse inside the window makes
+    /// them ambiguous: the purge stamp's tagged NodeId no longer resolves
+    /// (generation mismatch reads as dead — correctly), leaving the dead
+    /// occupant's hits to alias the new one. Without frees, slots are
+    /// stable across the window and the incremental passes stay exact.
+    pub(crate) freed: bool,
+    /// A child list or a text node changed somewhere: structural rules
+    /// re-match inside the parent zones.
+    pub(crate) structure: bool,
+    /// Hover/active/focus moved: state rules re-match document-wide.
+    pub(crate) state: bool,
+    /// A form control's live value/checkedness changed: wild rules only.
+    pub(crate) live: bool,
+    /// Lowercased class tokens, ids and attribute names attribute writes
+    /// changed: the rules reading them re-match inside the write zones.
+    pub(crate) classes: Vec<String>,
+    pub(crate) ids: Vec<String>,
+    pub(crate) attrs: Vec<String>,
+    /// Zone anchors for this window's mutations, bounding where a rule
+    /// whose dependencies changed can have flipped (see the sync's pass 2).
+    ///
+    /// `elem_zones` — the elements attr writes landed on. Which slice of
+    /// the tree a fired dep re-matches depends on its side in the selector
+    /// (RuleDeps): subject-side deps only at the element itself, descendant
+    /// deps in its subtree, sibling deps around it (the parent zone).
+    ///
+    /// `parent_zones` — the parents of attr-written elements, and of
+    /// inserted/detached/text-edited nodes. A structurally-depending rule
+    /// (sibling combinators, :nth-*, :first/last/only, :empty) can flip at
+    /// the changed element's siblings and their subtrees, which the
+    /// element zone cannot see.
+    ///
+    /// Each set is capped independently; an overflow degrades only its own
+    /// rules' re-match to document-wide.
+    pub(crate) elem_zones: HashSet<NodeId>,
+    pub(crate) parent_zones: HashSet<NodeId>,
+    pub(crate) elem_zone_full: bool,
+    pub(crate) parent_zone_full: bool,
+    /// Set when a mutation path the registry cannot describe ran — the
+    /// next sync rebuilds from scratch.
+    pub(crate) full: bool,
+}
+
+impl MatchDirty {
+    pub(crate) fn inserted(&mut self, root: NodeId) {
+        self.roots.push(root);
+        self.structure = true;
+    }
+
+    pub(crate) fn detached(&mut self, root: NodeId) {
+        self.purge_roots.push(root);
+        self.structure = true;
+    }
+
+    /// Anchor the element zone at a written element and the parent zone at
+    /// its parent — see [`MatchDirty::elem_zones`]. Deduplicates before
+    /// checking the cap so repeated writes/inserts on one container do not
+    /// overflow into a document-wide re-match.
+    pub(crate) fn attr_zone(&mut self, elem: NodeId, parent: Option<NodeId>) {
+        if !self.elem_zone_full {
+            if self.elem_zones.len() < ZONE_ANCHOR_CAP {
+                self.elem_zones.insert(elem);
+            } else if !self.elem_zones.contains(&elem) {
+                self.elem_zone_full = true;
+            }
+        }
+        if let Some(p) = parent {
+            self.parent_zone(p);
+        }
+    }
+
+    /// Anchor the parent zone at `parent` (inserts, detaches, text edits).
+    pub(crate) fn parent_zone(&mut self, parent: NodeId) {
+        if !self.parent_zone_full {
+            if self.parent_zones.len() < ZONE_ANCHOR_CAP {
+                self.parent_zones.insert(parent);
+            } else if !self.parent_zones.contains(&parent) {
+                self.parent_zone_full = true;
+            }
+        }
+    }
+
+    /// One attribute write, old value read before it landed. A
+    /// byte-identical rewrite changes nothing a selector can see.
+    pub(crate) fn attr_change(&mut self, name: &str, old: Option<&str>, new: Option<&str>) {
+        if old == new {
+            return;
+        }
+        let lower = name.to_ascii_lowercase();
+        // A qualified name (`xlink:href`) is matched by its local part.
+        if let Some((_, local)) = lower.rsplit_once(':') {
+            self.attrs.push(local.to_string());
+        }
+        match lower.as_str() {
+            "class" => {
+                let toks = |v: Option<&str>| -> HashSet<String> {
+                    v.unwrap_or("")
+                        .split_ascii_whitespace()
+                        .map(str::to_string)
+                        .collect()
+                };
+                let (a, b) = (toks(old), toks(new));
+                self.classes
+                    .extend(a.symmetric_difference(&b).map(|t| t.to_ascii_lowercase()));
+            }
+            "id" => self.ids.extend(
+                [old, new]
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v.to_ascii_lowercase()),
+            ),
+            _ => {}
+        }
+        self.attrs.push(lower);
+    }
+}

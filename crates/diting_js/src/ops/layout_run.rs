@@ -525,10 +525,13 @@ pub(crate) fn ensure_layout_run_needed(
             }
         }
         let solve_start = std::time::Instant::now();
+        let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
         let run = layout_run_all(gs, dom, true);
         let solve_elapsed = solve_start.elapsed();
-        let burst_count = match prev {
-            Some((t, _, count)) if t.elapsed() < LAYOUT_BURST_WINDOW => count.saturating_add(1),
+        let burst_count = match (prev, gap_since_prev) {
+            (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => {
+                count.saturating_add(1)
+            }
             _ => 1,
         };
         let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {

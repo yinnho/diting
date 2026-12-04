@@ -59,5 +59,66 @@ pub fn shadow_style_texts(tree: &diting_dom::DomTree) -> Vec<String> {
     }
     let mut out = Vec::new();
     collect_into(tree, tree.document(), &mut out);
+    // Deduplicate byte-identical shadow `<style>` blocks (e.g. dozens of
+    // instances of the same web component each attaching an identical sheet).
+    // Keep the LAST occurrence of each distinct sheet so later-in-document
+    // cascade precedence is preserved under the global-rule-pool model.
+    if out.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(out.len());
+        let mut keep = vec![false; out.len()];
+        for i in (0..out.len()).rev() {
+            if seen.insert(out[i].as_str()) {
+                keep[i] = true;
+            }
+        }
+        let mut idx = 0;
+        out.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_dom::tree::{NodeData, ShadowRootMode};
+    use diting_dom::tree_sink::parse_html;
+    use diting_html5ever::{ns, LocalName, QualName};
+
+    fn add_shadow_style(tree: &DomTree, host_id: &str, css: &str) {
+        let host = tree.get_element_by_id(host_id).unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let style = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("style")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let text = tree.new_node(NodeData::Text {
+            contents: css.into(),
+        });
+        tree.append_child(style, text);
+        tree.append_child(sr, style);
+    }
+
+    #[test]
+    fn shadow_style_texts_deduplicates_identical_sheets_keeping_last() {
+        let tree = parse_html("<div id='a'></div><div id='b'></div><div id='c'></div>");
+        add_shadow_style(&tree, "a", ".x { color: red; }");
+        add_shadow_style(&tree, "b", ".y { color: blue; }");
+        add_shadow_style(&tree, "c", ".x { color: red; }");
+        assert_eq!(
+            shadow_style_texts(&tree),
+            vec![
+                ".y { color: blue; }".to_string(),
+                ".x { color: red; }".to_string()
+            ]
+        );
+    }
 }
