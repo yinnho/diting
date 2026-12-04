@@ -52,6 +52,7 @@ pub mod reflect;
 pub mod reflect_elem_specs;
 pub mod registry;
 pub mod request_api;
+pub mod runtime_shims;
 pub mod sensor_api;
 pub mod speech_api;
 pub mod speech_types;
@@ -61,6 +62,7 @@ pub mod treewalker_api;
 pub mod uievent_api;
 pub mod uievent_defs;
 pub mod value_families;
+pub mod webapi_takeovers;
 pub mod xpath_api;
 pub mod xpath_bridge;
 
@@ -113,12 +115,21 @@ pub use reflect::{
     ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
+pub use runtime_shims::{
+    install_btoa_atob, install_error_face, install_idle_callbacks, install_lift_slot,
+    install_network_information, install_node_filter, install_raf, install_secure_context,
+    install_swc_stub,
+};
 pub use sensor_api::install_sensor_api;
 pub use speech_api::install_speech_api;
 pub use storage_api::install_storage_api;
 pub use treewalker_api::install_treewalker_api;
 pub use uievent_api::install_uievent_api;
 pub use value_families::install_value_families;
+pub use webapi_takeovers::{
+    install_idb_version_change_event, install_interest_for, install_native_clone_hooks,
+    install_range_lift, install_text_cue, install_video_color_space,
+};
 pub use xpath_api::install_xpath_api;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

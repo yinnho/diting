@@ -72,6 +72,8 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::htmlmedia_api::htmlmedia_external_refs());
     refs.extend(super::prelude_bridge::prelude_bridge_external_refs());
     refs.extend(super::htmlreflect_api::htmlreflect_external_refs());
+    refs.extend(super::runtime_shims::runtime_shims_external_refs());
+    refs.extend(super::webapi_takeovers::webapi_takeovers_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
