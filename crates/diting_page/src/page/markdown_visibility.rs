@@ -140,6 +140,8 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
         let mut visibility_modes = HashMap::new();
         let mut source_regions = HashSet::new();
         let mut hidden_contents = HashSet::new();
+        let mut aria_hidden_nodes = HashSet::new();
+        let mut in_table_cell = HashSet::new();
 
         for &node in &order {
             let values = styles.get(&node).copied().unwrap_or_default();
@@ -147,6 +149,22 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let in_source = parent.is_some_and(|p| source_regions.contains(&p));
             let disclosure_root = disclosure_roots.contains(&node);
             let disclosure_path = disclosure_paths.contains(&node);
+            let is_aria_hidden = dom
+                .attribute(node, "aria-hidden")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                || parent.is_some_and(|p| aria_hidden_nodes.contains(&p));
+            if is_aria_hidden {
+                aria_hidden_nodes.insert(node);
+            }
+            let is_cell_self = matches!(dom.node_kind(node), NodeKind::Element("td" | "th"))
+                || dom
+                    .attribute(node, "role")
+                    .is_some_and(|r| matches!(r.trim(), "cell" | "columnheader" | "gridcell"));
+            let inside_cell = parent.is_some_and(|p| in_table_cell.contains(&p))
+                && !matches!(dom.node_kind(node), NodeKind::Element("table"));
+            if is_cell_self || inside_cell {
+                in_table_cell.insert(node);
+            }
 
             let hides_contents =
                 values.hides_contents && !in_source && !disclosure_root && !disclosure_path;
@@ -184,10 +202,8 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     dom.node_kind(node),
                     NodeKind::Element("tr" | "thead" | "tbody" | "tfoot")
                 );
-            let aria_and_visually_hidden = values.visually_clipped
-                && dom
-                    .attribute(node, "aria-hidden")
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            let aria_and_visually_hidden =
+                values.visually_clipped && (is_aria_hidden || inside_cell);
             if collapsed_table_part
                 || ((values.display_none || aria_and_visually_hidden)
                     && !in_source
@@ -234,10 +250,12 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 }
             } else if !out_of_flow && !values.display_none && !values.display_inline {
                 if values.display_inline_block {
-                    if matches!(
-                        dom.node_kind(node),
-                        NodeKind::Element("input" | "textarea" | "select" | "button")
-                    ) {
+                    if values.inline_block_has_box_spacing
+                        || matches!(
+                            dom.node_kind(node),
+                            NodeKind::Element("input" | "textarea" | "select" | "button")
+                        )
+                    {
                         inline_boundaries.insert(node);
                     }
                 } else {

@@ -26,6 +26,7 @@ enum Task<'a, Id, Children> {
     EndCode,
     EndPre(Option<&'a str>),
     EndBidi(&'static str),
+    EndAriaHidden,
     TableCell,
     EndTableCell,
 }
@@ -50,6 +51,7 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     anchor_targets: crate::anchors::Targets,
     emitted_anchors: HashSet<String>,
     heading_depth: usize,
+    aria_hidden_depth: usize,
 }
 
 pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Options) -> String {
@@ -66,6 +68,7 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
         anchor_targets: crate::anchors::referenced(dom, root, options.max_depth),
         emitted_anchors: HashSet::new(),
         heading_depth: 0,
+        aria_hidden_depth: 0,
     };
     machine.run();
     machine.take_writer().into_string()
@@ -121,19 +124,21 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 Task::EndHeading(level) => {
                     self.heading_depth = self.heading_depth.saturating_sub(1);
                     let content = self.take_writer().into_string();
-                    if !content.is_empty() {
-                        let heading = format!(
-                            "{} {}",
-                            "#".repeat(level),
-                            content
-                                .lines()
-                                .map(|line| line.trim_matches(crate::writer::is_space))
-                                .filter(|line| !line.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        );
+                    let collapsed = content
+                        .lines()
+                        .map(|line| line.trim_matches(crate::writer::is_space))
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let (leading_anchors, title) = split_leading_anchor_spans(&collapsed);
+                    if !leading_anchors.is_empty() {
+                        self.writer()
+                            .append_block(leading_anchors.to_owned().into(), 2, 2);
+                    }
+                    if !title.is_empty() {
+                        let heading = format!("{} {}", "#".repeat(level), title);
                         self.writer().append_block(heading.into(), 2, 2);
-                    } else {
+                    } else if leading_anchors.is_empty() {
                         self.writer().boundary(2);
                     }
                 }
@@ -191,6 +196,9 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 }
                 Task::EndPre(language) => self.end_pre(language),
                 Task::EndBidi(controls) => self.writer().bidi_controls(controls),
+                Task::EndAriaHidden => {
+                    self.aria_hidden_depth = self.aria_hidden_depth.saturating_sub(1);
+                }
                 Task::TableCell => self.table_cell(),
                 Task::EndTableCell => {
                     let content = self.take_writer();
@@ -274,6 +282,14 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         if nonrendered_serialized_state(self.dom, node) || is_math_visual_duplicate(self.dom, node)
         {
             return;
+        }
+        if self
+            .dom
+            .attribute(node, "aria-hidden")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            self.aria_hidden_depth += 1;
+            self.tasks.push(Task::EndAriaHidden);
         }
         if tag != "table"
             && !matches!(
@@ -449,6 +465,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.html(node, depth, true);
                     return;
                 }
+                self.writer().boundary(2);
+                self.emit_own_targets(node);
                 self.capture();
                 self.heading_depth += 1;
                 self.writer().heading();
@@ -519,10 +537,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
             _ => {}
         }
-        if matches!(
-            tag,
-            "li" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-        ) {
+        if matches!(tag, "li" | "blockquote") {
             self.emit_own_targets(node);
         }
         if crate::mathml::primary_alternative(self.dom, node, self.options.max_depth - depth)
@@ -542,7 +557,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                         .dom
                         .attribute(node, "href")
                         .is_some_and(|h| h.trim().starts_with('#'))));
-        if !skip_heading_permalink_fallback {
+        if self.aria_hidden_depth == 0 && !skip_heading_permalink_fallback {
             if let Some(label) =
                 crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
             {
@@ -760,6 +775,23 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         block.push_str(&fence);
         self.writer().block(block.into(), 2, 2);
     }
+}
+
+fn split_leading_anchor_spans(text: &str) -> (&str, &str) {
+    let mut rest = text;
+    let mut anchor_end = 0;
+    while let Some(after_open) = rest.strip_prefix("<span id=\"") {
+        let Some(close) = after_open.find("\"></span>") else {
+            break;
+        };
+        let span_len = "<span id=\"".len() + close + "\"></span>".len();
+        anchor_end += span_len;
+        rest = &text[anchor_end..];
+    }
+    (
+        &text[..anchor_end],
+        rest.trim_start_matches(crate::writer::is_space),
+    )
 }
 
 fn bidi_controls(tag: &str, dir: Option<&str>) -> Option<(&'static str, &'static str)> {

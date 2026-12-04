@@ -246,7 +246,8 @@ impl<'a> Writer<'a> {
     }
 
     fn plain_text(&mut self, text: &str) {
-        for ch in text.chars() {
+        let mut iter = text.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
             if is_space(ch) {
                 self.space = true;
                 continue;
@@ -267,20 +268,34 @@ impl<'a> Writer<'a> {
             if line_start {
                 self.line_digits = Some(0);
             }
+            let next_ch = iter.peek().map(|&(_, c)| c);
             match ch {
                 '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '#' if line_start || self.heading => {
+                '#' if self.heading || (line_start && is_atx_heading_prefix(&text[idx..])) => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '+' | '-' | '=' if line_start => {
+                '+' if line_start && next_ch.is_none_or(is_space) => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '.' | ')' if self.line_digits.is_some_and(|digits| digits > 0) => {
+                '-' if line_start && next_ch.is_none_or(|c| is_space(c) || c == '-') => {
+                    self.output.push('\\');
+                    self.output.push(ch);
+                }
+                '=' if line_start && next_ch.is_none_or(|c| is_space(c) || c == '=') => {
+                    self.output.push('\\');
+                    self.output.push(ch);
+                }
+                '.' | ')'
+                    if self
+                        .line_digits
+                        .is_some_and(|digits| digits > 0 && digits <= 9)
+                        && next_ch.is_none_or(is_space) =>
+                {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -659,6 +674,17 @@ impl<'a> Writer<'a> {
             self.line_digits = None;
         }
     }
+}
+
+/// CommonMark §4.2: ATX headings start with 1–6 `#` characters followed by
+/// whitespace or end-of-line. Strings like `#0 - Option 1`, `#123`, or `#tag`
+/// are never ATX headings and do not need escaping.
+fn is_atx_heading_prefix(rest: &str) -> bool {
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    rest[hashes..].chars().next().is_none_or(is_space)
 }
 
 fn is_wordlike(ch: char) -> bool {

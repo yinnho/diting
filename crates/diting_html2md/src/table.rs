@@ -12,7 +12,7 @@ pub(crate) struct Table<Id> {
     cells: std::vec::IntoIter<Cell<Id>>,
     content: Vec<Output>,
     in_cell: bool,
-    rows: Vec<usize>,
+    rows: Vec<(usize, bool)>,
     separators: Vec<&'static str>,
     has_header: bool,
     targets: VecDeque<(usize, Id)>,
@@ -207,7 +207,10 @@ impl<Id: Copy> Table<Id> {
         } else if section == "thead" || (self.has_header && count > self.separators.len()) {
             return None;
         }
-        self.rows.push(count);
+        let row_aria_hidden = dom
+            .attribute(row_node, "aria-hidden")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        self.rows.push((count, row_aria_hidden));
         Some(())
     }
 
@@ -262,17 +265,28 @@ impl<Id: Copy> Table<Id> {
             separator_row(&mut output, &self.separators);
         }
         let mut content = self.content.into_iter();
-        for (row, count) in self.rows.into_iter().enumerate() {
+        for (row, (count, row_aria_hidden)) in self.rows.into_iter().enumerate() {
+            let mut rendered = Vec::with_capacity(count);
+            for _ in 0..count {
+                rendered.push(
+                    content
+                        .next()
+                        .expect("every table cell was converted")
+                        .into_string(),
+                );
+            }
+            if row_aria_hidden
+                && !(row == 0 && self.has_header)
+                && rendered.iter().all(|c| c.trim().is_empty())
+            {
+                continue;
+            }
             if !output.is_empty() {
                 output.push('\n');
             }
             output.push('|');
-            for _ in 0..count {
+            for cell in rendered {
                 output.push(' ');
-                let cell = content
-                    .next()
-                    .expect("every table cell was converted")
-                    .into_string();
                 for (line, text) in cell.split('\n').enumerate() {
                     if line > 0 {
                         output.push_str("<br>");

@@ -165,8 +165,12 @@ fn has_sr_only_class(cls: &str) -> bool {
                 | "visuallyhidden"
                 | "cdk-visually-hidden"
                 | "a11y-hidden"
+                | "screen-reader-only"
+                | "screenreaderonly"
         ) || low.ends_with("-visuallyhidden")
             || low.ends_with("_visuallyhidden")
+            || low.ends_with("screenreaderonly")
+            || low.ends_with("screen-reader-only")
     })
 }
 
@@ -746,6 +750,184 @@ mod tests {
         assert!(
             !md.contains("| Layout A | Layout B |"),
             "plain layout table with role=presentation must stay flattened: {md}"
+        );
+    }
+
+    #[test]
+    fn commonmark_escaping_preserves_decimals_hashes_and_signed_numbers() {
+        let html = r#"<!doctype html><html><body>
+            <p>#0 - Option 1</p>
+            <p># Real hash heading text</p>
+            <p>3.9</p>
+            <p>2.22.0</p>
+            <p>1. Ordered lookalike</p>
+            <p>-5</p>
+            <p>+1</p>
+            <table>
+                <thead><tr><th>Version</th><th>Protein</th></tr></thead>
+                <tbody><tr><td>2.22.0</td><td>3.9</td></tr></tbody>
+            </table>
+        </body></html>"#;
+        let dom = parse_html(html);
+        let view = dom.read_view();
+        let doc = view.document();
+        let frame_map = HashMap::new();
+        let roots = vec![doc];
+        let live = LiveDom::new(&view, &frame_map, None, &roots);
+        let md = Converter::new(Options::default()).convert(&live, doc);
+        assert!(md.contains("#0 - Option 1"), "must not escape #0: {md}");
+        assert!(
+            md.contains("\\# Real hash heading text"),
+            "must escape ATX heading lookalike: {md}"
+        );
+        assert!(md.contains("3.9") && !md.contains("3\\.9"), "decimal: {md}");
+        assert!(
+            md.contains("2.22.0") && !md.contains("2\\.22.0"),
+            "semver: {md}"
+        );
+        assert!(
+            md.contains("1\\. Ordered lookalike"),
+            "must escape ordered list lookalike: {md}"
+        );
+        assert!(
+            md.contains("-5") && md.contains("+1"),
+            "signed numbers: {md}"
+        );
+        assert!(
+            md.contains("| 2.22.0 | 3.9 |"),
+            "table cells must keep unescaped decimals: {md}"
+        );
+    }
+
+    #[test]
+    fn aria_hidden_subtree_icon_buttons_and_heading_anchors() {
+        let html = r##"<!doctype html><html><body>
+            <a href="#basic">Jump to Basic</a>
+            <h3 id="basic">Basic</h3>
+            <div>
+                <button aria-label="authorization button unlocked"><svg aria-hidden="true"></svg></button>
+                <button>Visible Button</button>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>
+                            <span>Name</span>
+                            <span role="button" aria-label="Resize column: Name"></span>
+                            <span aria-hidden="true">
+                                <span role="img" aria-label="caret-up"><svg aria-hidden="true"></svg></span>
+                            </span>
+                        </th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr aria-hidden="true"><td></td></tr>
+                    <tr><td>Alice</td></tr>
+                </tbody>
+            </table>
+        </body></html>"##;
+        let dom = parse_html(html);
+        let view = dom.read_view();
+        let doc = view.document();
+        let frame_map = HashMap::new();
+        let roots = vec![doc];
+        let live = LiveDom::new(&view, &frame_map, None, &roots);
+        let md = Converter::new(Options::default()).convert(&live, doc);
+        assert!(
+            md.contains("<span id=\"basic\"></span>\n\n### Basic"),
+            "heading anchor span must be hoisted before ATX heading: {md}"
+        );
+        assert!(
+            !md.contains("authorization button unlocked"),
+            "icon-only button aria-label must not pollute markdown: {md}"
+        );
+        assert!(
+            md.contains("Visible Button"),
+            "visible button text must be preserved: {md}"
+        );
+        assert!(
+            !md.contains("Resize column") && !md.contains("caret-up"),
+            "th icon buttons and aria-hidden subtree icons must not pollute header: {md}"
+        );
+        assert!(
+            md.contains("| Name |\n| --- |\n| Alice |"),
+            "empty aria-hidden measure row must be omitted: {md}"
+        );
+    }
+
+    #[test]
+    fn css_clip_path_measure_row_and_inline_block_spacing() {
+        use super::super::markdown_visibility::MarkdownDom;
+        use diting_js::MarkdownStyle;
+
+        let dom = parse_html(
+            r#"<!doctype html><html><body>
+                <a href="https://login.example/"><i id="ico">NAVER</i>Login</a>
+                <table>
+                    <thead><tr><th>Col<span id="sr1" aria-hidden="true">↦</span></th></tr></thead>
+                    <tbody>
+                        <tr aria-hidden="true"><td><div id="meas">Duplicate Header</div></td></tr>
+                        <tr><td>Val<span id="sr2">(external)</span></td></tr>
+                    </tbody>
+                </table>
+            </body></html>"#,
+        );
+        let doc = dom.document();
+        let doc_el = dom.query_selector("html").unwrap().unwrap();
+        let body_el = dom.query_selector("body").unwrap().unwrap();
+        let mut styles = HashMap::new();
+
+        styles.insert(
+            dom.query_selector("#ico").unwrap().unwrap(),
+            MarkdownStyle {
+                display_inline_block: true,
+                inline_block_has_box_spacing: true,
+                ..MarkdownStyle::default()
+            },
+        );
+        styles.insert(
+            dom.query_selector("#sr1").unwrap().unwrap(),
+            MarkdownStyle {
+                display_inline: true,
+                out_of_flow_positioned: true,
+                visually_clipped: true,
+                ..MarkdownStyle::default()
+            },
+        );
+        styles.insert(
+            dom.query_selector("#meas").unwrap().unwrap(),
+            MarkdownStyle {
+                visually_clipped: true,
+                ..MarkdownStyle::default()
+            },
+        );
+        styles.insert(
+            dom.query_selector("#sr2").unwrap().unwrap(),
+            MarkdownStyle {
+                display_inline: true,
+                out_of_flow_positioned: true,
+                visually_clipped: true,
+                ..MarkdownStyle::default()
+            },
+        );
+
+        let view = dom.read_view();
+        let frame_map = HashMap::new();
+        let roots = vec![doc];
+        let live = LiveDom::new(&view, &frame_map, None, &roots);
+        let md_dom = MarkdownDom::new(&live, &styles, &roots, Some(doc_el), Some(body_el));
+        let md = Converter::new(Options::default()).convert(&md_dom, doc);
+        assert!(
+            md.contains("[*NAVER* Login](https://login.example/)"),
+            "inline-block with box spacing must separate adjacent text: {md}"
+        );
+        assert!(
+            !md.contains("↦") && !md.contains("(external)") && !md.contains("Duplicate Header"),
+            "clip-path:inset(50%) and zero-height aria-hidden measure rows must be suppressed: {md}"
+        );
+        assert!(
+            md.contains("| Col |\n| --- |\n| Val |"),
+            "table must stay clean after suppressing hidden markers and measure row: {md}"
         );
     }
 }
