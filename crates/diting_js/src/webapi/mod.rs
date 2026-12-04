@@ -14,6 +14,8 @@ mod tests {
     #[test]
     fn native_webidl_tables_replace_stub_members_defaults_and_gpu_stubs() {
         let mut rt = JsRuntime::new();
+        let dom = diting_dom::parse_html("<html><body></body></html>");
+        rt.set_dom(dom);
         let v = rt
             .evaluate(
                 r#"(() => {
@@ -51,10 +53,24 @@ mod tests {
                     out.hlType = hl.type;
                     out.stAxis = st.axis;
 
+                    // 5. Phase B3b native window/ladder/slot passes
+                    out.winSelf = window === self && top === window && frames === window && frameElement === null;
+                    out.coi = crossOriginIsolated;
+                    out.internalCount = globalThis.__diting_internal_names ? globalThis.__diting_internal_names.size : -1;
+                    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                    rect.setAttribute('class', 'a');
+                    rect.attributeStyleMap.set('opacity', '0.5');
+                    rect.setAttribute('transform', 'rotate(45)');
+                    void rect.transform.baseVal;
+                    out.rectOwnKeys = Reflect.ownKeys(rect).map(String);
+
                     return out;
                 })()"#,
             )
             .expect("eval runs");
+        assert_eq!(v["winSelf"], true);
+        assert_eq!(v["coi"], false);
+        assert_eq!(v["rectOwnKeys"], serde_json::json!([]));
         assert!(
             v["gpuCtorErr"]
                 .as_str()

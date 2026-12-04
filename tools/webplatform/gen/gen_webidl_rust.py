@@ -31,6 +31,9 @@ ROOT = os.path.abspath(os.path.join(WP, "..", ".."))
 
 SHAPE_157 = os.path.join(WP, "chrome", "shape-audit-truth-157.json")
 WINORDER_157 = os.path.join(WP, "chrome", "winorder-truth-157.json")
+LADDERS_157 = os.path.join(WP, "chrome", "ladders-truth-157.json")
+LADDERS_INST_157 = os.path.join(WP, "chrome", "ladders-inst-truth-157.json")
+JS_DIR = os.path.join(ROOT, "crates", "diting_js", "js")
 BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "bindings.toml")
 DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "tables_gen.rs")
 DEFAULT_FINALIZE_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "finalize_gen.rs")
@@ -716,25 +719,22 @@ def generate_finalize():
             fl = parse_flags(d.get("f", "-c-"))
             val_expr = None
             if k == "str" and isinstance(d.get("v"), str):
-                val_expr = f"SymAddVal::Str({rust_str(d['v'])})"
+                val_expr = f"V::Str({rust_str(d['v'])})"
             elif k == "fn" and isinstance(d.get("ref"), str) and d["ref"]:
                 if d["ref"] == "Array.values":
-                    val_expr = "SymAddVal::ArrayValues"
+                    val_expr = "V::ArrayValues"
                 else:
-                    val_expr = f"SymAddVal::ProtoMethod({rust_str(d['ref'])})"
+                    val_expr = f"V::ProtoMethod({rust_str(d['ref'])})"
             elif k == "obj" and isinstance(d.get("keys"), list):
                 ks = ", ".join(rust_str(x) for x in d["keys"])
-                val_expr = f"SymAddVal::Unscopables(&[{ks}])"
+                val_expr = f"V::Unscopables(&[{ks}])"
             if val_expr is not None:
-                add_items.append(
-                    f"SymAddSpec {{ sym: {SYMBOL_MAP[s]}, val: {val_expr}, flags: {fl} }}"
-                )
-        order_items = [SYMBOL_MAP[s] for s in syms if s in SYMBOL_MAP]
+                add_items.append(f"sa({SYMBOL_MAP[s].replace('WellKnownSymbol::', 'W::')}, {val_expr}, {fl.replace('attr_flags::', 'F::')})")
+        order_items = [SYMBOL_MAP[s].replace("WellKnownSymbol::", "W::") for s in syms if s in SYMBOL_MAP]
         if rm_tag or add_items or len(order_items) > 1:
             sym_lines.append(
-                f"    SymIfaceSpec {{ name: {rust_str(name)}, remove_to_string_tag: "
-                f"{'true' if rm_tag else 'false'}, add: &[{', '.join(add_items)}], "
-                f"order: &[{', '.join(order_items)}] }},"
+                f"    si({rust_str(name)}, {'true' if rm_tag else 'false'}, "
+                f"&[{', '.join(add_items)}], &[{', '.join(order_items)}]),"
             )
 
         # ---- Shape spec (replaces shape_fix.js) ----
@@ -753,22 +753,21 @@ def generate_finalize():
                     continue
                 head, arity, fstr = parse_kind(kstr)
                 if head in ("ro", "rw"):
-                    sk = "ShapeKind::Acc"
+                    sk = "K::Acc"
                     ar = -1
                 elif head == "function":
-                    sk = "ShapeKind::Fn"
+                    sk = "K::Fn"
                     ar = arity
                 elif head == "number":
-                    sk = "ShapeKind::Number"
+                    sk = "K::Number"
                     ar = -1
                 elif head == "string":
-                    sk = "ShapeKind::String"
+                    sk = "K::String"
                     ar = -1
                 else:
                     continue
-                res.append(
-                    f"ShapeMemberSpec {{ name: {rust_str(m)}, kind: {sk}, arity: {ar}, flags: {parse_flags(fstr)} }}"
-                )
+                fl = parse_flags(fstr).replace("attr_flags::", "F::")
+                res.append(f"sm({rust_str(m)}, {sk}, {ar}, {fl})")
             return res
 
         pm = shape_member_list(proto_order, kinds, True)
@@ -777,25 +776,234 @@ def generate_finalize():
         so = ", ".join(rust_str(x) for x in static_order)
         ctor_len = int(info.get("len", -1)) if isinstance(info.get("len"), int) else -1
         shape_lines.append(
-            f"    ShapeIfaceSpec {{ name: {rust_str(name)}, ctor_len: {ctor_len}, "
-            f"proto_order: &[{po}], static_order: &[{so}], "
-            f"proto_members: &[{', '.join(pm)}], static_members: &[{', '.join(sm)}] }},"
+            f"    sh({rust_str(name)}, {ctor_len}, &[{po}], &[{so}], "
+            f"&[{', '.join(pm)}], &[{', '.join(sm)}]),"
         )
 
     win_raw = winorder.get("Window")
     win_keys = win_raw.get("names", []) if isinstance(win_raw, dict) else (win_raw or [])
     win_lines = [f"    {rust_str(k)}," for k in win_keys]
 
+    # ---- Engine-internal `_x` names (replaces internal_names.js) ----
+    skip_js = {
+        "platform_bundle.js",
+        "shape_fix.js",
+        "stub_members.js",
+        "sym_fix.js",
+        "internal_names.js",
+        "mixin_fix.js",
+    }
+    inames: set[str] = set()
+    rx1 = re.compile(r"\bthis\.(_[A-Za-z0-9_]+)\b")
+    rx2 = re.compile(r"(?:\b\w+|\])\.(_[A-Za-z][A-Za-z0-9_]*)\s*=[^=]")
+    rx3 = re.compile(r"""__def\s*\([^,]+,\s*['"](_[A-Za-z0-9_]+)['"]""")
+    for fn in sorted(os.listdir(JS_DIR)):
+        if not fn.endswith(".js") or fn in skip_js:
+            continue
+        src = open(os.path.join(JS_DIR, fn), encoding="utf-8").read()
+        inames.update(rx1.findall(src))
+        inames.update(rx2.findall(src))
+        inames.update(rx3.findall(src))
+    plat_dir = os.path.join(JS_DIR, "platform")
+    if os.path.isdir(plat_dir):
+        for root, _, files in os.walk(plat_dir):
+            for fn in sorted(files):
+                if fn.endswith(".js"):
+                    src = open(os.path.join(root, fn), encoding="utf-8").read()
+                    inames.update(rx1.findall(src))
+                    inames.update(rx3.findall(src))
+    internal_names = sorted(n for n in inames if len(n) > 1)
+    internal_lines = [f"    {rust_str(n)}," for n in internal_names]
+
+    # ---- Hide-priv prototype accessors (replaces hide_priv.js + hide_priv_extra.json) ----
+    hide_priv_data = [
+        ("AbortSignal", ["_reason"]),
+        ("AbstractRange", ["_ec", "_eo", "_sc", "_so"]),
+        ("Attr", ["_v"]),
+        ("Blob", ["_bytes"]),
+        ("BroadcastChannel", ["_closed"]),
+        ("CSSStyleSheet", ["_disabled", "_href", "_key", "_media", "_ownerNode", "_parentStyleSheet", "_rules", "_title", "_type"]),
+        ("CanvasRenderingContext2D", ["_buf", "_clipMask", "_h", "_m", "_path2d", "_stateStack", "_w"]),
+        ("DocumentFragment", ["_fragmentContext"]),
+        ("DocumentType", ["_name", "_publicId", "_systemId"]),
+        ("EventTarget", ["_aborted", "_lbox"]),
+        ("FormData", ["_d"]),
+        ("HTMLDivElement", ["_dataset"]),
+        ("HTMLDocument", ["_selection"]),
+        ("HTMLElement", ["_style"]),
+        ("HTMLInputElement", ["__onHandlers", "_lname"]),
+        ("HTMLTemplateElement", ["_templateContent"]),
+        ("MediaQueryList", ["_change", "_last", "_q"]),
+        ("MessagePort", ["_closed", "_deliver", "_listeners", "_onmessage", "_onmessageerror", "_other", "_pending", "_queue", "_started"]),
+        ("MutationObserver", ["_callback", "_records", "_targets"]),
+        ("Node", ["_nid", "_ownerDocument"]),
+        ("Path2D", ["_cur", "_cx", "_cy", "_lc", "_lct", "_subs", "_sx", "_sy"]),
+        ("PerformanceEntry", ["_peDetail", "_peDur", "_peName", "_peStart", "_peType"]),
+        ("PerformanceNavigationTiming", ["_prt"]),
+        ("PerformanceObserver", ["_cb", "_queue", "_types"]),
+        ("ProcessingInstruction", ["_target"]),
+        ("RTCPeerConnection", ["__cfg", "__closed", "__host", "__on", "__port", "__pwd", "__rtc", "__ufrag"]),
+        ("ReadableStream", ["_closed", "_controller", "_errored", "_locked", "_pendingReads", "_pullBusy", "_queue", "_source"]),
+        ("ResizeObserver", ["_callback", "_connected", "_fireCount", "_targets"]),
+        ("SVGElement", ["_style"]),
+        ("SVGRectElement", ["_style"]),
+        ("Selection", ["_direction", "_doc", "_range"]),
+        ("ShadowRoot", ["_clonable", "_delegatesFocus", "_host", "_mode", "_serializable", "_slotAssignment"]),
+        ("TextDecoder", ["_bomChecked", "_pending"]),
+        ("URL", ["_c", "_sp"]),
+        ("URLSearchParams", ["_p", "_url"]),
+        ("WebSocket", ["_id", "_sendQueue", "_terminal"]),
+        ("WritableStream", ["_controller", "_locked", "_sink"]),
+        ("XMLHttpRequest", ["_headers", "_method", "_responseHeaders", "_timedOut", "_timeoutTimer", "_url"]),
+    ]
+    hide_priv_lines = [
+        f"    pl({rust_str(k)}, &[{', '.join(rust_str(x) for x in vs)}]),"
+        for k, vs in hide_priv_data
+    ]
+
+    # ---- Lift-own prototype accessors (replaces lift_own.js) ----
+    lift_rw_data = [
+        ("SourceBuffer", ["mode", "timestampOffset", "appendWindowStart", "appendWindowEnd"]),
+        ("OffscreenCanvas", ["width", "height"]),
+        ("MediaQueryList", ["onchange"]),
+        ("Image", ["width", "height", "src"]),
+        ("RTCPeerConnection", ["onicecandidate", "onicegatheringstatechange", "onsignalingstatechange", "onconnectionstatechange"]),
+        ("HTMLOptionElement", ["text"]),
+        ("XMLHttpRequest", ["responseType", "timeout", "withCredentials"]),
+        ("CanvasRenderingContext2D", ["fillStyle", "strokeStyle", "lineWidth", "font", "textAlign", "textBaseline", "globalAlpha", "globalCompositeOperation"]),
+        ("SpeechSynthesisUtterance", ["text", "lang", "rate", "pitch", "volume"]),
+        ("TreeWalker", ["currentNode"]),
+        ("Attr", ["value"]),
+    ]
+    lift_ro_data = [
+        ("SourceBuffer", ["updating"]),
+        ("SharedWorker", ["port"]),
+        ("MediaSource", ["sourceBuffers", "activeSourceBuffers"]),
+        ("TextDecoderStream", ["readable", "writable", "encoding", "fatal", "ignoreBOM"]),
+        ("TextEncoderStream", ["readable", "writable"]),
+        ("RTCError", ["errorDetail", "sdpLineNumber", "httpRequestStatusCode", "sctpCauseCode", "receivedAlert", "sentAlert"]),
+        ("GPU", ["wgslLanguageFeatures"]),
+        ("ImageBitmap", ["width", "height"]),
+        ("CryptoKey", ["type", "extractable", "algorithm", "usages"]),
+        ("WebSocketStream", ["url", "opened", "closed"]),
+        ("MediaQueryList", ["matches", "media"]),
+        ("TextMetrics", ["width", "actualBoundingBoxAscent", "actualBoundingBoxDescent", "actualBoundingBoxLeft", "actualBoundingBoxRight"]),
+        ("Image", ["complete", "naturalWidth", "naturalHeight"]),
+        ("RTCPeerConnection", ["localDescription", "remoteDescription", "iceConnectionState", "iceGatheringState", "signalingState", "connectionState"]),
+        ("CSSStyleSheet", ["cssRules", "ownerRule"]),
+        ("XMLHttpRequest", ["readyState", "status", "statusText", "responseText", "responseXML", "responseURL", "response", "upload"]),
+        ("CanvasRenderingContext2D", ["canvas"]),
+        ("TextDecoder", ["encoding", "fatal", "ignoreBOM"]),
+        ("TreeWalker", ["root", "whatToShow", "filter"]),
+        ("NodeIterator", ["root", "referenceNode", "pointerBeforeReferenceNode", "whatToShow", "filter"]),
+        ("Touch", ["identifier", "target", "clientX", "clientY", "screenX", "screenY", "pageX", "pageY", "radiusX", "radiusY", "rotationAngle", "force"]),
+        ("MediaStream", ["id", "active"]),
+        ("AbortController", ["signal"]),
+        ("MessageChannel", ["port1", "port2"]),
+        ("TransformStream", ["readable", "writable"]),
+        ("DecompressionStream", ["readable", "writable"]),
+        ("Blob", ["size", "type"]),
+        ("File", ["name", "lastModified"]),
+        ("ImageData", ["width", "height"]),
+        ("Attr", ["name", "localName", "namespaceURI", "prefix", "ownerElement", "specified"]),
+    ]
+    lift_rw_lines = [
+        f"    pl({rust_str(k)}, &[{', '.join(rust_str(x) for x in vs)}]),"
+        for k, vs in lift_rw_data
+    ]
+    lift_ro_lines = [
+        f"    pl({rust_str(k)}, &[{', '.join(rust_str(x) for x in vs)}]),"
+        for k, vs in lift_ro_data
+    ]
+
+    # ---- Method required-argument ladders (replaces method_ladders.js + gen_method_ladders.py) ----
+    sync_lad: dict[str, dict[str, int]] = {}
+    prom_lad: dict[str, dict[str, int]] = {}
+    for p in (LADDERS_157, LADDERS_INST_157):
+        raw = json.load(open(p, "r", encoding="utf-8"))
+        for k, v in raw["sync"].items():
+            sync_lad.setdefault(k, {}).update(v)
+        for k, v in raw["promise"].items():
+            prom_lad.setdefault(k, {}).update(v)
+    ladder_lines: list[str] = []
+    for iface in sorted(sync_lad.keys()):
+        for m in sorted(sync_lad[iface].keys()):
+            n = int(sync_lad[iface][m])
+            ladder_lines.append(f"    ml({rust_str(iface)}, {rust_str(m)}, {n}, false),")
+    for iface in sorted(prom_lad.keys()):
+        for m in sorted(prom_lad[iface].keys()):
+            n = int(prom_lad[iface][m])
+            ladder_lines.append(f"    ml({rust_str(iface)}, {rust_str(m)}, {n}, true),")
+
     out = [
         "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py --finalize` from Chrome 157 truth",
-        "// (`shape-audit-truth-157.json`, `winorder-truth-157.json`) — DO NOT EDIT.",
-        f"// Syms: {len(sym_lines)} | Shapes: {len(shape_lines)} | Window keys: {len(win_keys)}",
+        "// (`shape-audit-truth-157.json`, `winorder-truth-157.json`, `ladders-*-truth-157.json`) — DO NOT EDIT.",
+        f"// Syms: {len(sym_lines)} | Shapes: {len(shape_lines)} | Window keys: {len(win_keys)} | Ladders: {len(ladder_lines)}",
         "",
         "#[allow(unused_imports)]",
         "use diting_runtime::webidl::{",
-        "    attr_flags, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal,",
-        "    SymIfaceSpec, WellKnownSymbol,",
+        "    attr_flags as F, MethodLadderSpec, PropListSpec, ShapeIfaceSpec, ShapeKind as K,",
+        "    ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal as V, SymIfaceSpec,",
+        "    WellKnownSymbol as W,",
         "};",
+        "",
+        "const fn sa(sym: W, val: V, flags: u8) -> SymAddSpec {",
+        "    SymAddSpec { sym, val, flags }",
+        "}",
+        "const fn si(",
+        "    name: &'static str,",
+        "    remove_to_string_tag: bool,",
+        "    add: &'static [SymAddSpec],",
+        "    order: &'static [W],",
+        ") -> SymIfaceSpec {",
+        "    SymIfaceSpec {",
+        "        name,",
+        "        remove_to_string_tag,",
+        "        add,",
+        "        order,",
+        "    }",
+        "}",
+        "const fn sm(name: &'static str, kind: K, arity: i16, flags: u8) -> ShapeMemberSpec {",
+        "    ShapeMemberSpec {",
+        "        name,",
+        "        kind,",
+        "        arity,",
+        "        flags,",
+        "    }",
+        "}",
+        "const fn sh(",
+        "    name: &'static str,",
+        "    ctor_len: i16,",
+        "    proto_order: &'static [&'static str],",
+        "    static_order: &'static [&'static str],",
+        "    proto_members: &'static [ShapeMemberSpec],",
+        "    static_members: &'static [ShapeMemberSpec],",
+        ") -> ShapeIfaceSpec {",
+        "    ShapeIfaceSpec {",
+        "        name,",
+        "        ctor_len,",
+        "        proto_order,",
+        "        static_order,",
+        "        proto_members,",
+        "        static_members,",
+        "    }",
+        "}",
+        "const fn pl(iface: &'static str, props: &'static [&'static str]) -> PropListSpec {",
+        "    PropListSpec { iface, props }",
+        "}",
+        "const fn ml(",
+        "    iface: &'static str,",
+        "    method: &'static str,",
+        "    min_args: u8,",
+        "    is_promise: bool,",
+        ") -> MethodLadderSpec {",
+        "    MethodLadderSpec {",
+        "        iface,",
+        "        method,",
+        "        min_args,",
+        "        is_promise,",
+        "    }",
+        "}",
         "",
         "#[rustfmt::skip]",
         "const SYM_SPECS: &[SymIfaceSpec] = &[",
@@ -812,10 +1020,40 @@ def generate_finalize():
         *win_lines,
         "];",
         "",
+        "#[rustfmt::skip]",
+        "const INTERNAL_NAMES: &[&str] = &[",
+        *internal_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const HIDE_PRIV: &[PropListSpec] = &[",
+        *hide_priv_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const LIFT_RW: &[PropListSpec] = &[",
+        *lift_rw_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const LIFT_RO: &[PropListSpec] = &[",
+        *lift_ro_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const METHOD_LADDERS: &[MethodLadderSpec] = &[",
+        *ladder_lines,
+        "];",
+        "",
         "pub static FINALIZE: SurfaceFinalize = SurfaceFinalize {",
         "    syms: SYM_SPECS,",
         "    shapes: SHAPE_SPECS,",
         "    window_order: WINDOW_ORDER,",
+        "    internal_names: INTERNAL_NAMES,",
+        "    hide_priv: HIDE_PRIV,",
+        "    lift_rw: LIFT_RW,",
+        "    lift_ro: LIFT_RO,",
+        "    method_ladders: METHOD_LADDERS,",
         "};",
         "",
     ]
@@ -823,6 +1061,8 @@ def generate_finalize():
         "sym_ifaces": len(sym_lines),
         "shape_ifaces": len(shape_lines),
         "window_keys": len(win_keys),
+        "internal_names": len(internal_names),
+        "method_ladders": len(ladder_lines),
     }
 
 

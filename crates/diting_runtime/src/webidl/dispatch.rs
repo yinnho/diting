@@ -21,7 +21,7 @@ type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 /// Fixed external references for the entire WebIDL binding kernel.
 /// Append-only contract: never reorder or remove entries once snapshotted.
 pub fn external_refs() -> Vec<v8::ExternalReference> {
-    [
+    let mut refs: Vec<RawCb> = vec![
         cb_ctor as RawCb,
         cb_illegal_ctor as RawCb,
         cb_getter as RawCb,
@@ -33,10 +33,13 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
         cb_stub_sync as RawCb,
         cb_stub_promise as RawCb,
         super::finalize::cb_reorder_window as RawCb,
-    ]
-    .into_iter()
-    .map(|f| v8::ExternalReference { function: f })
-    .collect()
+    ];
+    refs.extend(super::finalize_window::window_external_refs());
+    refs.extend(super::finalize_ladders::ladder_external_refs());
+    refs.extend(super::finalize_patches::slot_external_refs());
+    refs.into_iter()
+        .map(|f| v8::ExternalReference { function: f })
+        .collect()
 }
 
 /// O(1) unforgeable Euler-interval brand check against V8 internal field 0.

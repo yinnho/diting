@@ -17,6 +17,9 @@ pub mod convert;
 pub mod desc;
 pub mod dispatch;
 pub mod finalize;
+pub mod finalize_ladders;
+pub mod finalize_patches;
+pub mod finalize_window;
 pub mod install;
 pub mod registry;
 
@@ -34,6 +37,15 @@ pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
     install_reorder_window_fn, register_window_order, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec,
     SurfaceFinalize, SymAddSpec, SymAddVal, SymIfaceSpec,
+};
+pub use finalize_ladders::{apply_ctor_ladders, apply_method_ladders, MethodLadderSpec};
+pub use finalize_patches::{
+    apply_demote_own, apply_hide_priv, apply_lift_own, install_demote_own_fn,
+    install_internal_names, PropListSpec,
+};
+pub use finalize_window::{
+    apply_native_final_sweep, apply_window_extras, apply_window_faces, apply_window_flags,
+    apply_window_identity, install_and_run_window_accessors,
 };
 pub use install::{install_all, install_segment, patch_missing_segment};
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};

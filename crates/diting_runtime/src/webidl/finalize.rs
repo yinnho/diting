@@ -77,17 +77,22 @@ pub struct SurfaceFinalize {
     pub syms: &'static [SymIfaceSpec],
     pub shapes: &'static [ShapeIfaceSpec],
     pub window_order: &'static [&'static str],
+    pub internal_names: &'static [&'static str],
+    pub hide_priv: &'static [super::finalize_patches::PropListSpec],
+    pub lift_rw: &'static [super::finalize_patches::PropListSpec],
+    pub lift_ro: &'static [super::finalize_patches::PropListSpec],
+    pub method_ladders: &'static [super::finalize_ladders::MethodLadderSpec],
 }
 
-struct ObjHelpers<'s> {
-    object: Local<'s, v8::Object>,
-    gopd: Local<'s, v8::Function>,
-    def: Local<'s, v8::Function>,
-    gopn: Local<'s, v8::Function>,
-    gops: Local<'s, v8::Function>,
+pub(super) struct ObjHelpers<'s> {
+    pub(super) object: Local<'s, v8::Object>,
+    pub(super) gopd: Local<'s, v8::Function>,
+    pub(super) def: Local<'s, v8::Function>,
+    pub(super) gopn: Local<'s, v8::Function>,
+    pub(super) gops: Local<'s, v8::Function>,
 }
 
-fn obj_helpers<'s>(
+pub(super) fn obj_helpers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<ObjHelpers<'s>> {
@@ -119,7 +124,7 @@ fn wk_sym<'s>(scope: &mut v8::PinScope<'s, '_>, sym: WellKnownSymbol) -> Local<'
     }
 }
 
-fn get_proto<'s>(
+pub(super) fn get_proto<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     name: &str,
@@ -134,7 +139,7 @@ fn get_proto<'s>(
     Some((ctor_obj, proto_obj))
 }
 
-fn own_prop_names(
+pub(super) fn own_prop_names(
     scope: &mut v8::PinScope<'_, '_>,
     h: &ObjHelpers<'_>,
     obj: Local<'_, v8::Object>,
@@ -157,7 +162,7 @@ fn own_prop_names(
     out
 }
 
-fn get_own_desc<'s>(
+pub(super) fn get_own_desc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     h: &ObjHelpers<'_>,
     obj: Local<'_, v8::Object>,
@@ -169,7 +174,7 @@ fn get_own_desc<'s>(
     Local::<v8::Object>::try_from(v).ok()
 }
 
-fn is_configurable(scope: &mut v8::PinScope<'_, '_>, desc: Local<v8::Object>) -> bool {
+pub(super) fn is_configurable(scope: &mut v8::PinScope<'_, '_>, desc: Local<v8::Object>) -> bool {
     let ck = v8::String::new(scope, "configurable").unwrap();
     desc.get(scope, ck.into())
         .map(|v| v.boolean_value(scope))

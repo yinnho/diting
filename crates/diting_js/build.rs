@@ -78,16 +78,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // at call time). Pure function/data, zero load-time reads; the d() row
     // migrated with the declaration. Early slot keeps the load window tight.
     ("document_membership.js", include_str!("js/document_membership.js")),
-    // god-file split (刀85, window flags + zero constants):
-    // crossOriginIsolated flag (fp-diff-1014 P1; the per-realm SAB
-    // intrinsic delete stays in __diting_init — see the block comment) +
-    // the screen/scroll zero data constants (scroll_family later replaces
-    // the scroll quartet with accessors — this slot loads before it, so
-    // the data-then-accessor order holds). Pure installs, zero load-time
-    // cross-file reads. reportError stays in bootstrap: its load-time
-    // mark call here would cost two cross-file load-time names.
-    // (Name checked against this registry — 刀46 already owns window_misc.)
-    ("window_flags.js", include_str!("js/window_flags.js")),
+    // Phase B3b: `apply_window_flags` runs in native Rust right after `document_membership.js`
+    // (retired `window_flags.js`).
     // god-file split (刀86, dom JSON face): _domParse — the JSON.parse
     // wrapper over the _dom op channel (parse-or-null). Free _dom resolves
     // at call time through the d()-published global; consumers (domcore,
@@ -100,12 +92,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // tables works, adjacency to dom_parse keeps the ops-channel files
     // together.
     ("scan_bridge.js", include_str!("js/scan_bridge.js")),
-    // god-file split (刀79, window identity): window/self/top/parent/frames
-    // aliases + frameElement/length. Pure installs, zero reads, and no
-    // location READERS exist anywhere at load — so the 刀74 belt argument
-    // survives whatever slot this file takes; the analyzer's forward-load
-    // ratchet holds that as files move.
-    ("window_identity.js", include_str!("js/window_identity.js")),
+    // Phase B3b: `apply_window_identity` runs in native Rust right after `scan_bridge.js`
+    // (retired `window_identity.js`).
     // god-file split (刀74, Location face): _resolveUrl + __virtualUrl +
     // __currentUrl + the __locParts memo + the location object + the
     // unforgeable accessor. 刀74 人肉审: the only load-time snapshot of
@@ -673,9 +661,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("domparser.js", include_str!("js/domparser.js")),
     // #98 ratchet split: the Performance family wholesale.
     ("performance.js", include_str!("js/performance.js")),
-    // Window-level scalar faces (name/status/origin/closed) — defaults plus
-    // live getters, nothing call-time dependent on earlier scripts.
-    ("window_faces.js", include_str!("js/window_faces.js")),
+    // Phase B3b: `apply_window_faces` runs in native Rust right after `performance.js`
+    // (retired `window_faces.js`).
     // #291 / #226 splits: message_port and the fetch-settlement registry —
     // both only touch bootstrap-defined bindings, and only at call time.
     ("message_port.js", include_str!("js/message_port.js")),
@@ -744,33 +731,20 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("svg_tags.js", include_str!("js/svg_tags.js")),
     // 刀77: real reflectors for the SVG interfaces that were pure stubs (GENERATED from the Chrome capture).
     ("svg_filters.js", include_str!("js/svg_filters.js")),
-    // 刀78: constructor argument ladders + zero-arg Illegal constructor for the nid-based node classes.
-    ("ctor_ladders.js", include_str!("js/ctor_ladders.js")),
-    // LAST of all: descriptor-level conformance table (generated from the shape audit).
-    ("lift_own.js", include_str!("js/lift_own.js")),
-    ("demote_own.js", include_str!("js/demote_own.js")),
-    ("internal_names.js", include_str!("js/internal_names.js")),
-    ("hide_priv.js", include_str!("js/hide_priv.js")),
-    // Phase B: Rust hooks run right after `hide_priv.js` (`apply_mixin_fix` +
-    // `patch_missing_segment`), replacing retired `mixin_fix.js`, `stub_members.js`,
-    // and `stub_defaults.js`.
+    // Phase B: Rust hooks run right after `svg_filters.js` (`apply_ctor_ladders`,
+    // `apply_lift_own`, `apply_demote_own` + `install_demote_own_fn`, `install_internal_names`,
+    // `apply_hide_priv`, `apply_mixin_fix`, `patch_missing_segment`), replacing 8 retired JS files.
     // VTTCue/TextTrackCue behavior over the minted stubs (hls.js builds a cue at module top level).
     ("text_cue.js", include_str!("js/text_cue.js")),
-    // 刀80: WebIDL required-argument ladders for every interface method (GENERATED from the Chrome lengths).
-    ("method_ladders.js", include_str!("js/method_ladders.js")),
-    // Phase B: `apply_sym_fix` runs in pure Rust right after `method_ladders.js` (retired `sym_fix.js`).
-    ("window_extras.js", include_str!("js/window_extras.js")),
+    // Phase B: Rust hooks run right after `text_cue.js` (`apply_method_ladders`,
+    // `apply_sym_fix`, `apply_window_extras`), replacing 3 retired JS files.
     // Chrome 157 sync HTML insertion (setHTML and the *HTML twins).
     ("html_insert.js", include_str!("js/html_insert.js")),
     // Chrome 157 ProcessingInstruction pseudo-attributes.
     ("pi_attrs.js", include_str!("js/pi_attrs.js")),
-    // Phase B: `apply_shape_fix` + `apply_version_prune` run in pure Rust right after `pi_attrs.js`
-    // (retired `shape_fix.js` + `version_prune.js`).
-    // #30: `get X`/`set X` names on every window accessor + the [Replaceable] setters (before the reorder).
-    ("window_accessors.js", include_str!("js/window_accessors.js")),
-    // Phase B: `apply_window_order` + native `__diting_reorder_window` run in pure Rust right after
-    // `window_accessors.js` (retired `window_order.js`).
-    ("native_final_sweep.js", include_str!("js/native_final_sweep.js")),
+    // Phase B: final Rust hooks run right after `pi_attrs.js` (`apply_shape_fix`,
+    // `apply_version_prune`, `install_and_run_window_accessors`, `apply_window_order`,
+    // `install_reorder_window_fn`, `apply_native_final_sweep`), replacing 5 retired JS files.
 ];
 
 fn main() {
@@ -997,7 +971,23 @@ fn main() {
     diting_runtime::webidl::register_embedder_registry(&webapi_tables::REGISTRY);
     diting_runtime::webidl::register_window_order(webapi_finalize::WINDOW_ORDER);
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[
-        ("hide_priv.js", |cs, global| {
+        ("document_membership.js", |cs, global| {
+            diting_runtime::webidl::apply_window_flags(cs, global);
+        }),
+        ("scan_bridge.js", |cs, global| {
+            diting_runtime::webidl::apply_window_identity(cs, global);
+        }),
+        ("performance.js", |cs, global| {
+            diting_runtime::webidl::apply_window_faces(cs, global);
+        }),
+        ("svg_filters.js", |cs, global| {
+            let fin = &webapi_finalize::FINALIZE;
+            diting_runtime::webidl::apply_ctor_ladders(cs, global);
+            diting_runtime::webidl::apply_lift_own(cs, global, fin.lift_rw, fin.lift_ro);
+            diting_runtime::webidl::apply_demote_own(cs, global);
+            diting_runtime::webidl::install_demote_own_fn(cs, global);
+            diting_runtime::webidl::install_internal_names(cs, global, fin.internal_names);
+            diting_runtime::webidl::apply_hide_priv(cs, global, fin.hide_priv);
             diting_runtime::webidl::apply_mixin_fix(cs, global);
             diting_runtime::webidl::patch_missing_segment(
                 cs,
@@ -1006,21 +996,20 @@ fn main() {
                 &webapi_tables::REGISTRY,
             );
         }),
-        ("method_ladders.js", |cs, global| {
-            diting_runtime::webidl::apply_sym_fix(cs, global, webapi_finalize::FINALIZE.syms);
+        ("text_cue.js", |cs, global| {
+            let fin = &webapi_finalize::FINALIZE;
+            diting_runtime::webidl::apply_method_ladders(cs, global, fin.method_ladders);
+            diting_runtime::webidl::apply_sym_fix(cs, global, fin.syms);
+            diting_runtime::webidl::apply_window_extras(cs, global);
         }),
         ("pi_attrs.js", |cs, global| {
-            diting_runtime::webidl::apply_shape_fix(cs, global, webapi_finalize::FINALIZE.shapes);
+            let fin = &webapi_finalize::FINALIZE;
+            diting_runtime::webidl::apply_shape_fix(cs, global, fin.shapes);
             diting_runtime::webidl::apply_version_prune(cs, global);
-        }),
-        ("window_accessors.js", |cs, global| {
-            diting_runtime::webidl::apply_window_order(
-                cs,
-                global,
-                webapi_finalize::FINALIZE.window_order,
-                false,
-            );
+            diting_runtime::webidl::install_and_run_window_accessors(cs, global);
+            diting_runtime::webidl::apply_window_order(cs, global, fin.window_order, false);
             diting_runtime::webidl::install_reorder_window_fn(cs, global);
+            diting_runtime::webidl::apply_native_final_sweep(cs, global);
         }),
     ];
     let output =
