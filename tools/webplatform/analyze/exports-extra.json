@@ -37,9 +37,6 @@
   "iframe_realm.js": [
     "_IframeWindow"
   ],
-  "bchk_apis.js": [
-    "__diting_fragmentDirective"
-  ],
   "intl_date_persona.js": [
     "__ditingLocaleArg"
   ],

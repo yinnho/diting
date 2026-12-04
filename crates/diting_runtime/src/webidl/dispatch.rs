@@ -134,6 +134,10 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::script_prep_d1l::script_prep_d1l_external_refs());
     refs.extend(super::fetch_d1l::fetch_d1l_external_refs());
     refs.extend(super::font_presence_d1l::font_presence_d1l_external_refs());
+    refs.extend(super::bchk_apis_d1m::bchk_apis_d1m_external_refs());
+    refs.extend(super::serializer_d1m::serializer_d1m_external_refs());
+    refs.extend(super::typedom_math_d1m::typedom_math_d1m_external_refs());
+    refs.extend(super::canvas_font_d1m::canvas_font_d1m_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

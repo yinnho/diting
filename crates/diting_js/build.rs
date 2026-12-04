@@ -54,15 +54,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // label/optgroup/fieldset/legend/datalist/progress): lives directly on its
     // owning prototypes instead of Element.prototype.
     ("html_controls.js", include_str!("js/html_controls.js")),
-    // god-file split (刀4, serializer family): the XML well-formedness gate,
-    // _xmlBuildTree (domparser.js's XML tree builder) and XMLSerializer.
-    // Before domparser.js (call-time) and web_api_gaps.js (load-time member
-    // read on XMLSerializer.prototype).
-    ("serializer.js", include_str!("js/serializer.js")),
-    // Phase D1a + D1c + D1d + D1k: `install_streams` + `install_broadcastchannel` +
-    // `install_swc_stub` + `install_websocket` run in native Rust right after
-    // `serializer.js` (retired `streams.js`, `broadcastchannel.js`, `selection_range.js`,
-    // `swc_urlpattern.js`, `websocket.js`).
+    // Phase D1a + D1c + D1d + D1k + D1m-1: `install_serializer` + `install_streams` +
+    // `install_broadcastchannel` + `install_swc_stub` + `install_websocket` run in native
+    // Rust right after `html_controls.js` (retired `serializer.js`, `streams.js`,
+    // `broadcastchannel.js`, `selection_range.js`, `swc_urlpattern.js`, `websocket.js`).
     // god-file split (刀8, getComputedStyle family): the Chrome-145 longhand
     // table, camelCase cache, snapshot caches (element + pseudo), the gCS
     // install with its Proxy-backed declaration. All cross-file traffic is
@@ -70,21 +65,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // the epoch let (the mutation choke point) and publishes _ditingEpochNow
     // so the snapshot staleness read stays live.
     ("computed_style.js", include_str!("js/computed_style.js")),
-    // Phase D1a + D1d + D1e + D1f + D1g + D1h + D1l: `install_image_bitmap` +
-    // `install_filereader` + `install_eventsource` + `install_sharedworker` +
-    // `install_ua_helpers` + `install_font_presence` + `install_network_information`
-    // run in native Rust right after `computed_style.js` (retired 7 JS files incl. `font_presence.js`).
-    // god-file split (刀22, bchkAPIs faces): the batch166 anti-bot probe
-    // surface — illegal-constructor interface faces for `'X' in window`
-    // checks + the Object.create'd singletons + the chrome object + the
-    // 刀69 WebGL stubs. BatteryManager's EventTarget relink migrated here
-    // from bootstrap's DOM-cluster tail (member form). __diting_fragmentDirective
-    // is exports-extra-pinned for bootstrap's window-face getter;
-    // __diting_launchQueue has zero readers and stays file-private.
-    ("bchk_apis.js", include_str!("js/bchk_apis.js")),
-    // Phase D1h + D1i + D1j: `install_screen_viewport` + `install_fetch_helpers` +
-    // `install_history_api` + `install_structured_clone` run in native Rust right after
-    // `bchk_apis.js` (retired 4 JS files incl. `fetch_helpers.js`).
+    // Phase D1a + D1d + D1e + D1f + D1g + D1h + D1i + D1j + D1l + D1m-1:
+    // `install_image_bitmap` .. `install_network_information` + `install_bchk_apis` +
+    // `install_screen_viewport` .. `install_structured_clone` run in native Rust right
+    // after `computed_style.js` (retired 12 JS files incl. `bchk_apis.js`).
     // god-file split (刀27, Intl/Date persona family): TZ/locale derivation
     // + Intl.DateTimeFormat proxy + Date prototype wall-clock wraps + the
     // __ditingNativeOf disguise map + the Function.prototype.toString
@@ -124,10 +108,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // NetworkInformation classes go through globalThis member reads;
     // __ditingReorderProto rides the 刀5 alias + exports-extra pin.
     ("navigator_persona.js", include_str!("js/navigator_persona.js")),
-    // god-file split: the canvas font shorthand parser (刀117), call-time only.
-    ("canvas_font.js", include_str!("js/canvas_font.js")),
-    // Phase D1j: `install_path2d` runs in native Rust right after `canvas_font.js`
-    // (retired `path2d.js`).
+    // Phase D1j + D1m-1: `install_canvas_font` + `install_path2d` run in native Rust
+    // right after `navigator_persona.js` (retired `canvas_font.js`, `path2d.js`).
     // god-file split: the canvas 2D family — TextMetrics, the _Canvas2D class
     // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
     // the bitmap flush hook the host evaluates before a render.
@@ -188,12 +170,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase D1h: `install_adopted_sheets` runs in native Rust right after `css_rules.js`
     // (retired `adopted_sheets.js`).
     ("web_api_gaps.js", include_str!("js/web_api_gaps.js")),
-    // 刀89: typed-om arithmetic — CSSNumericValue add/sub/mul/div/min/max/
-    // equals/to/toSum/type + parse statics + CSSMath instance members + the
-    // CSSNumericArray face. After global_surface (reads its CSSNumericValue/
-    // CSSMath* stubs and the mkCssMath kids storage); before stub_members so
-    // these takeovers survive the fill-if-missing pass.
-    ("typedom_math.js", include_str!("js/typedom_math.js")),
+    // Phase D1m-1: `install_typedom_math` runs in native Rust right after
+    // `web_api_gaps.js` (retired `typedom_math.js`).
     // 刀59: the SVG root face — SVGSVGElement's 34 missing members + 3 zoom
     // statics, and the real storage the face reaches through (the legacy SVG
     // value types were stub shells). After web_api_gaps so the minted shells
@@ -471,7 +449,8 @@ fn main() {
         ("htmlelem.js", |cs, global| {
             diting_runtime::webidl::install_html_table(cs, global);
         }),
-        ("serializer.js", |cs, global| {
+        ("html_controls.js", |cs, global| {
+            diting_runtime::webidl::install_serializer(cs, global);
             diting_runtime::webidl::install_streams(cs, global);
             diting_runtime::webidl::install_broadcastchannel(cs, global);
             diting_runtime::webidl::install_swc_stub(cs, global);
@@ -485,8 +464,7 @@ fn main() {
             diting_runtime::webidl::install_ua_helpers(cs, global);
             diting_runtime::webidl::install_font_presence(cs, global);
             diting_runtime::webidl::install_network_information(cs, global);
-        }),
-        ("bchk_apis.js", |cs, global| {
+            diting_runtime::webidl::install_bchk_apis(cs, global);
             diting_runtime::webidl::install_screen_viewport(cs, global);
             diting_runtime::webidl::install_fetch_helpers(cs, global);
             diting_runtime::webidl::install_history_api(cs, global);
@@ -539,7 +517,8 @@ fn main() {
             diting_runtime::webidl::install_plugins(cs, global);
             diting_runtime::webidl::install_uadata(cs, global);
         }),
-        ("canvas_font.js", |cs, global| {
+        ("navigator_persona.js", |cs, global| {
+            diting_runtime::webidl::install_canvas_font(cs, global);
             diting_runtime::webidl::install_path2d(cs, global);
         }),
         ("canvas2d.js", |cs, global| {
@@ -604,6 +583,9 @@ fn main() {
         }),
         ("css_rules.js", |cs, global| {
             diting_runtime::webidl::install_adopted_sheets(cs, global);
+        }),
+        ("web_api_gaps.js", |cs, global| {
+            diting_runtime::webidl::install_typedom_math(cs, global);
         }),
         ("svg_root.js", |cs, global| {
             diting_runtime::webidl::install_document_gaps(cs, global);
