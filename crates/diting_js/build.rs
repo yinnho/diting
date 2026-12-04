@@ -679,7 +679,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (retired `interest_for.js`).
     // 刀75: the missing-member tail (handlers, legacy constants, small reflections).
     ("sanitizer.js", include_str!("js/sanitizer.js")),
-    ("tail_members.js", include_str!("js/tail_members.js")),
+    // Phase D1b: `install_tail_members` runs in native Rust right after `sanitizer.js`
+    // (retired `tail_members.js`, 1,369 lines).
     // 刀77: SVG tags the engine still wrapped as bare SVGElement get their interface prototype.
     ("svg_tags.js", include_str!("js/svg_tags.js")),
     // 刀77: real reflectors for the SVG interfaces that were pure stubs (GENERATED from the Chrome capture).
@@ -1008,6 +1009,9 @@ fn main() {
         }),
         ("speech_gaps.js", |cs, global| {
             diting_runtime::webidl::install_interest_for(cs, global);
+        }),
+        ("sanitizer.js", |cs, global| {
+            diting_runtime::webidl::install_tail_members(cs, global);
         }),
         ("svg_filters.js", |cs, global| {
             let fin = &webapi_finalize::FINALIZE;

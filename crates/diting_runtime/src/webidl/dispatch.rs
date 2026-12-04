@@ -74,6 +74,13 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::htmlreflect_api::htmlreflect_external_refs());
     refs.extend(super::runtime_shims::runtime_shims_external_refs());
     refs.extend(super::webapi_takeovers::webapi_takeovers_external_refs());
+    refs.extend(super::tail_dom_canvas::tail_dom_canvas_external_refs());
+    refs.extend(super::tail_canvas_range::tail_canvas_range_external_refs());
+    refs.extend(super::tail_media_css::tail_media_css_external_refs());
+    refs.extend(super::tail_transports::tail_transports_external_refs());
+    refs.extend(super::tail_chrome157::tail_chrome157_external_refs());
+    refs.extend(super::tail_xr_events::tail_xr_events_external_refs());
+    refs.extend(super::tail_xslt_pseudo::tail_xslt_pseudo_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
