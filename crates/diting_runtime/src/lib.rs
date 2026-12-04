@@ -74,7 +74,8 @@ pub use modules::{
 pub use settle::{SettleQueue, Stats};
 pub use snapshot::{SnapshotError, SIDECAR_VERSION};
 pub use vm::{
-    create_snapshot, spawn_async_op, AsyncOpOutcome, LoopActivity, LoopError, Triplet, Vm,
+    create_snapshot, create_snapshot_with_hook, spawn_async_op, AsyncOpOutcome, LoopActivity,
+    LoopError, Triplet, Vm,
 };
 
 /// Live-isolate count (the foreground registry's length) — the realm

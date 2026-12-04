@@ -6,6 +6,7 @@
 fn geometry_restore_payoff() {
     super::super::v8_flags_before_first_isolate();
     diting_runtime::snapshot::ensure_script_consts(crate::snapshot_sources::SNAPSHOT_SRC_ASCII);
+    diting_runtime::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
     for _ in 0..3 {
         let _ = diting_runtime::vm::Vm::from_snapshot(super::super::SNAPSHOT).unwrap();
     }

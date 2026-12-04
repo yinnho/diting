@@ -8,7 +8,6 @@ Inputs:
   - tools/webplatform/chrome/shape-audit-truth-157.json (exact Chrome 157
     inheritance, member order, kinds, arities, flags, constants, symbols)
   - tools/webplatform/chrome/winorder-truth-157.json (exact Window key order)
-  - tools/webplatform/gen/gen_stub_members.py (PROMISE_METHODS single source)
   - crates/diting_js/src/webapi/bindings.toml (scope + native Rust bindings)
 
 Outputs:
@@ -16,7 +15,7 @@ Outputs:
     verified by tools/webplatform/check_fresh.sh)
 
 Usage:
-  python3 tools/webplatform/gen/gen_webidl_rust.py [out.rs] [--mode all|scoped] [--report]
+  python3 tools/webplatform/gen/gen_webidl_rust.py [out.rs] [--mode all|hybrid|scoped] [--report]
 """
 
 import json
@@ -34,9 +33,6 @@ SHAPE_157 = os.path.join(WP, "chrome", "shape-audit-truth-157.json")
 WINORDER_157 = os.path.join(WP, "chrome", "winorder-truth-157.json")
 BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "bindings.toml")
 DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "tables_gen.rs")
-
-sys.path.insert(0, HERE)
-from gen_stub_members import PROMISE_METHODS  # noqa: E402
 
 # Pure V8 ECMAScript intrinsics (never declared as WebIDL interfaces).
 ECMASCRIPT_BUILTINS = {
@@ -56,15 +52,265 @@ SEGMENT0_BUILTINS = {
     "DOMRectReadOnly", "DOMRect", "DOMPointReadOnly", "DOMPoint", "DOMException",
 }
 
+# WebIDL operations on stub interfaces that return a Promise (204 methods).
+# Return-shape tags:
+#   'u' -> Promise.resolve(undefined)
+#   'f' -> Promise.resolve(false)
+#   'a' -> Promise.resolve([])
+#   'o' -> Promise.resolve({})
+#   'n' -> Promise.resolve(null)
+#   'c' -> Promise.resolve({ supported: false })
+#   'd' -> Promise.resolve('denied')
+#   'x' -> Promise.resolve('unavailable')
+#   'r' -> Promise.reject(new DOMException('Not supported.', 'NotSupportedError'))
+PROMISE_METHODS = {
+    ("AudioDecoder", "flush"): "u",
+    ("AudioDecoder", "isConfigSupported"): "c",
+    ("AudioEncoder", "flush"): "u",
+    ("AudioEncoder", "isConfigSupported"): "c",
+    ("VideoDecoder", "flush"): "u",
+    ("VideoDecoder", "isConfigSupported"): "c",
+    ("VideoEncoder", "flush"): "u",
+    ("VideoEncoder", "isConfigSupported"): "c",
+    ("ImageDecoder", "decode"): "r",
+    ("ImageDecoder", "isTypeSupported"): "f",
+    ("BackgroundFetchManager", "fetch"): "r",
+    ("BackgroundFetchManager", "get"): "u",
+    ("BackgroundFetchManager", "getIds"): "a",
+    ("BackgroundFetchRegistration", "abort"): "f",
+    ("BackgroundFetchRegistration", "match"): "u",
+    ("BackgroundFetchRegistration", "matchAll"): "a",
+    ("BarcodeDetector", "detect"): "a",
+    ("BarcodeDetector", "getSupportedFormats"): "a",
+    ("BeforeInstallPromptEvent", "prompt"): "r",
+    ("Bluetooth", "getAvailability"): "f",
+    ("Bluetooth", "requestDevice"): "r",
+    ("BluetoothRemoteGATTServer", "connect"): "r",
+    ("BluetoothRemoteGATTServer", "getPrimaryService"): "r",
+    ("BluetoothRemoteGATTServer", "getPrimaryServices"): "a",
+    ("BluetoothRemoteGATTService", "getCharacteristic"): "r",
+    ("BluetoothRemoteGATTService", "getCharacteristics"): "a",
+    ("BluetoothRemoteGATTCharacteristic", "getDescriptor"): "r",
+    ("BluetoothRemoteGATTCharacteristic", "getDescriptors"): "a",
+    ("BluetoothRemoteGATTCharacteristic", "readValue"): "r",
+    ("BluetoothRemoteGATTCharacteristic", "startNotifications"): "r",
+    ("BluetoothRemoteGATTCharacteristic", "stopNotifications"): "r",
+    ("BluetoothRemoteGATTCharacteristic", "writeValue"): "u",
+    ("BluetoothRemoteGATTCharacteristic", "writeValueWithResponse"): "u",
+    ("BluetoothRemoteGATTCharacteristic", "writeValueWithoutResponse"): "u",
+    ("BluetoothRemoteGATTDescriptor", "readValue"): "r",
+    ("BluetoothRemoteGATTDescriptor", "writeValue"): "u",
+    ("Cache", "add"): "u",
+    ("Cache", "addAll"): "u",
+    ("Cache", "delete"): "f",
+    ("Cache", "keys"): "a",
+    ("Cache", "match"): "u",
+    ("Cache", "matchAll"): "a",
+    ("Cache", "put"): "u",
+    ("CacheStorage", "delete"): "f",
+    ("CacheStorage", "has"): "f",
+    ("CacheStorage", "keys"): "a",
+    ("CacheStorage", "match"): "u",
+    ("CacheStorage", "open"): "r",
+    ("Clipboard", "read"): "a",
+    ("Clipboard", "readText"): "u",
+    ("Clipboard", "write"): "u",
+    ("Clipboard", "writeText"): "u",
+    ("CookieStore", "delete"): "u",
+    ("CookieStore", "get"): "n",
+    ("CookieStore", "getAll"): "a",
+    ("CookieStore", "set"): "u",
+    ("CookieStoreManager", "getSubscriptions"): "a",
+    ("CookieStoreManager", "subscribe"): "u",
+    ("CookieStoreManager", "unsubscribe"): "u",
+    ("Credential", "isConditionalMediationAvailable"): "f",
+    ("CredentialsContainer", "create"): "n",
+    ("CredentialsContainer", "get"): "n",
+    ("CredentialsContainer", "preventSilentAccess"): "u",
+    ("CredentialsContainer", "store"): "u",
+    ("PublicKeyCredential", "getClientCapabilities"): "o",
+    ("PublicKeyCredential", "isConditionalMediationAvailable"): "f",
+    ("PublicKeyCredential", "isUserVerifyingPlatformAuthenticatorAvailable"): "f",
+    ("PublicKeyCredential", "signalAllAcceptedCredentials"): "u",
+    ("PublicKeyCredential", "signalCurrentUserDetails"): "u",
+    ("PublicKeyCredential", "signalUnknownCredential"): "u",
+    ("IdentityCredential", "disconnect"): "u",
+    ("DeviceMotionEvent", "requestPermission"): "d",
+    ("DeviceOrientationEvent", "requestPermission"): "d",
+    ("DocumentPictureInPicture", "requestWindow"): "r",
+    ("FileSystemHandle", "isSameEntry"): "f",
+    ("FileSystemHandle", "queryPermission"): "d",
+    ("FileSystemHandle", "remove"): "u",
+    ("FileSystemHandle", "requestPermission"): "d",
+    ("FileSystemFileHandle", "createWritable"): "r",
+    ("FileSystemFileHandle", "getFile"): "r",
+    ("FileSystemFileHandle", "move"): "u",
+    ("FileSystemDirectoryHandle", "getDirectoryHandle"): "r",
+    ("FileSystemDirectoryHandle", "getFileHandle"): "r",
+    ("FileSystemDirectoryHandle", "removeEntry"): "u",
+    ("FileSystemDirectoryHandle", "resolve"): "n",
+    ("FileSystemWritableFileStream", "seek"): "u",
+    ("FileSystemWritableFileStream", "truncate"): "u",
+    ("FileSystemWritableFileStream", "write"): "u",
+    ("FontData", "blob"): "r",
+    ("GPUBuffer", "mapAsync"): "r",
+    ("GPUDevice", "createComputePipelineAsync"): "r",
+    ("GPUDevice", "createRenderPipelineAsync"): "r",
+    ("GPUDevice", "popErrorScope"): "n",
+    ("GPUQueue", "onSubmittedWorkDone"): "u",
+    ("GPUShaderModule", "getCompilationInfo"): "o",
+    ("HID", "getDevices"): "a",
+    ("HID", "requestDevice"): "r",
+    ("HIDDevice", "close"): "u",
+    ("HIDDevice", "forget"): "u",
+    ("HIDDevice", "open"): "r",
+    ("HIDDevice", "receiveFeatureReport"): "r",
+    ("HIDDevice", "sendFeatureReport"): "u",
+    ("HIDDevice", "sendReport"): "u",
+    ("IdleDetector", "requestPermission"): "d",
+    ("IdleDetector", "start"): "r",
+    ("ImageCapture", "getPhotoCapabilities"): "o",
+    ("ImageCapture", "getPhotoSettings"): "o",
+    ("ImageCapture", "grabFrame"): "r",
+    ("ImageCapture", "takePhoto"): "r",
+    ("Ink", "requestPresenter"): "r",
+    ("LanguageDetector", "availability"): "x",
+    ("LanguageDetector", "create"): "r",
+    ("LanguageDetector", "detect"): "a",
+    ("LanguageDetector", "measureInputUsage"): "r",
+    ("Summarizer", "availability"): "x",
+    ("Summarizer", "create"): "r",
+    ("Summarizer", "measureInputUsage"): "r",
+    ("Summarizer", "summarize"): "r",
+    ("Translator", "availability"): "x",
+    ("Translator", "create"): "r",
+    ("Translator", "measureInputUsage"): "r",
+    ("Translator", "translate"): "r",
+    ("LockManager", "query"): "o",
+    ("LockManager", "request"): "u",
+    ("MediaCapabilities", "decodingInfo"): "c",
+    ("MediaCapabilities", "encodingInfo"): "c",
+    ("MediaDevices", "enumerateDevices"): "a",
+    ("MediaDevices", "getDisplayMedia"): "r",
+    ("MediaDevices", "getUserMedia"): "r",
+    ("MediaKeySession", "close"): "u",
+    ("MediaKeySession", "generateRequest"): "r",
+    ("MediaKeySession", "load"): "f",
+    ("MediaKeySession", "remove"): "u",
+    ("MediaKeySession", "update"): "u",
+    ("MediaKeySystemAccess", "createMediaKeys"): "r",
+    ("MediaKeys", "getStatusForPolicy"): "x",
+    ("MediaKeys", "setServerCertificate"): "f",
+    ("MIDIPort", "close"): "u",
+    ("MIDIPort", "open"): "r",
+    ("NavigatorLogin", "setStatus"): "u",
+    ("NavigatorManagedData", "getManagedConfiguration"): "o",
+    ("NavigationPreloadManager", "disable"): "u",
+    ("NavigationPreloadManager", "enable"): "u",
+    ("NavigationPreloadManager", "getState"): "o",
+    ("NavigationPreloadManager", "setHeaderValue"): "u",
+    ("PaymentManager", "enableDelegations"): "u",
+    ("PaymentRequest", "abort"): "u",
+    ("PaymentRequest", "canMakePayment"): "f",
+    ("PaymentRequest", "getSecurePaymentConfirmationCapabilities"): "o",
+    ("PaymentRequest", "hasEnrolledInstrument"): "f",
+    ("PaymentRequest", "securePaymentConfirmationAvailability"): "x",
+    ("PaymentRequest", "show"): "r",
+    ("PaymentResponse", "complete"): "u",
+    ("PaymentResponse", "retry"): "u",
+    ("PeriodicSyncManager", "getTags"): "a",
+    ("PeriodicSyncManager", "register"): "u",
+    ("PeriodicSyncManager", "unregister"): "u",
+    ("Permissions", "query"): "r",
+    ("PresentationRequest", "getAvailability"): "r",
+    ("PresentationRequest", "reconnect"): "r",
+    ("PresentationRequest", "start"): "r",
+    ("ProtectedAudience", "queryFeatureSupport"): "f",
+    ("ScreenOrientation", "lock"): "r",
+    ("Serial", "getPorts"): "a",
+    ("Serial", "requestPort"): "r",
+    ("SerialPort", "close"): "u",
+    ("SerialPort", "forget"): "u",
+    ("SerialPort", "getSignals"): "o",
+    ("SerialPort", "open"): "r",
+    ("SerialPort", "setSignals"): "u",
+    ("StorageManager", "estimate"): "o",
+    ("StorageManager", "getDirectory"): "r",
+    ("StorageManager", "persist"): "f",
+    ("StorageManager", "persisted"): "f",
+    ("SyncManager", "getTags"): "a",
+    ("SyncManager", "register"): "u",
+    ("USB", "getDevices"): "a",
+    ("USB", "requestDevice"): "r",
+    ("USBDevice", "claimInterface"): "u",
+    ("USBDevice", "clearHalt"): "u",
+    ("USBDevice", "close"): "u",
+    ("USBDevice", "controlTransferIn"): "r",
+    ("USBDevice", "controlTransferOut"): "r",
+    ("USBDevice", "forget"): "u",
+    ("USBDevice", "isochronousTransferIn"): "r",
+    ("USBDevice", "isochronousTransferOut"): "r",
+    ("USBDevice", "open"): "r",
+    ("USBDevice", "releaseInterface"): "u",
+    ("USBDevice", "reset"): "u",
+    ("USBDevice", "selectAlternateInterface"): "u",
+    ("USBDevice", "selectConfiguration"): "u",
+    ("USBDevice", "transferIn"): "r",
+    ("USBDevice", "transferOut"): "r",
+    ("WakeLock", "request"): "r",
+    ("WakeLockSentinel", "release"): "u",
+    ("Worklet", "addModule"): "u",
+    ("XRSession", "end"): "u",
+    ("XRSession", "initiateRoomCapture"): "u",
+    ("XRSession", "requestHitTestSource"): "r",
+    ("XRSession", "requestHitTestSourceForTransientInput"): "r",
+    ("XRSession", "requestLightProbe"): "r",
+    ("XRSession", "requestReferenceSpace"): "r",
+    ("XRSystem", "isSessionSupported"): "f",
+    ("XRSystem", "requestSession"): "r",
+}
+
+# Measured Chrome default getter values for no-arg constructible stub interfaces
+# (migrated from the retired stub_defaults.js — defaults-truth-157.json).
+STUB_DEFAULTS = {
+    ("MediaSource", "onsourceclose"): "StubReturn::Null",
+    ("MediaSource", "onsourceended"): "StubReturn::Null",
+    ("MediaSource", "onsourceopen"): "StubReturn::Null",
+    ("CaptureController", "onzoomlevelchange"): "StubReturn::Null",
+    ("CaptureController", "zoomLevel"): "StubReturn::Null",
+    ("CloseWatcher", "oncancel"): "StubReturn::Null",
+    ("CloseWatcher", "onclose"): "StubReturn::Null",
+    ("Highlight", "priority"): "StubReturn::Zero",
+    ("Highlight", "size"): "StubReturn::Zero",
+    ("Highlight", "type"): 'StubReturn::Str("highlight")',
+    ("IdentityCredentialError", "code"): "StubReturn::EmptyStr",
+    ("IdentityCredentialError", "error"): "StubReturn::EmptyStr",
+    ("IdentityCredentialError", "url"): "StubReturn::EmptyStr",
+    ("IdleDetector", "onchange"): "StubReturn::Null",
+    ("IdleDetector", "screenState"): "StubReturn::Null",
+    ("IdleDetector", "userState"): "StubReturn::Null",
+    ("Origin", "opaque"): "StubReturn::True",
+    ("QuotaExceededError", "quota"): "StubReturn::Null",
+    ("QuotaExceededError", "requested"): "StubReturn::Null",
+    ("ScrollTimeline", "axis"): 'StubReturn::Str("block")',
+    ("ViewTimeline", "endOffset"): "StubReturn::Null",
+    ("ViewTimeline", "startOffset"): "StubReturn::Null",
+    ("ViewTimeline", "subject"): "StubReturn::Null",
+    ("WebSocketError", "closeCode"): "StubReturn::Null",
+    ("WebSocketError", "reason"): "StubReturn::EmptyStr",
+    ("WebTransportError", "source"): 'StubReturn::Str("stream")',
+    ("WebTransportError", "streamErrorCode"): "StubReturn::Null",
+}
+
 PROMISE_TAG_TO_STUB = {
     "u": "StubReturn::Undefined",
     "f": "StubReturn::False",
     "a": "StubReturn::EmptyArray",
     "o": "StubReturn::EmptyObject",
     "n": "StubReturn::Null",
-    "c": "StubReturn::EmptyObject",
-    "d": "StubReturn::EmptyObject",
-    "x": "StubReturn::Undefined",
+    "c": "StubReturn::SupportedFalse",
+    "d": 'StubReturn::Str("denied")',
+    "x": 'StubReturn::Str("unavailable")',
     "r": "StubReturn::NotSupportedError",
 }
 
@@ -146,7 +392,6 @@ def topo_and_euler(selected: list[str], shapes: dict) -> tuple[list[str], dict[s
     for root in children.get(None, []):
         dfs(root)
 
-    # Guard against any cycle in unexpected truth data
     if len(ordered) != len(selected):
         missing = sorted(sel_set - set(ordered))
         raise RuntimeError(f"Inheritance cycle or orphan detected in truth data: {missing[:10]}")
@@ -177,16 +422,18 @@ def emit_member_handler(
             else "MemberHandler::StubSync(StubReturn::Undefined)"
         )
     if kind == "ro":
+        default_ret = STUB_DEFAULTS.get((iface, mname), "StubReturn::Undefined")
         return (
-            "MemberHandler::StaticStubSync(StubReturn::Undefined)"
+            f"MemberHandler::StaticStubGetter({default_ret})"
             if is_static
-            else "MemberHandler::StubGetter(StubReturn::Undefined)"
+            else f"MemberHandler::StubGetter({default_ret})"
         )
     if kind == "rw":
+        default_ret = STUB_DEFAULTS.get((iface, mname), "StubReturn::Undefined")
         return (
-            "MemberHandler::StaticStubSync(StubReturn::Undefined)"
+            f"MemberHandler::StaticStubGetter({default_ret})"
             if is_static
-            else "MemberHandler::StubGetSet(StubReturn::Undefined)"
+            else f"MemberHandler::StubGetSet({default_ret})"
         )
     if kind == "number":
         if isinstance(val, int) and -(1 << 31) <= val <= (1 << 31) - 1:
@@ -206,18 +453,31 @@ def generate(mode_override: str | None = None):
     cfg = tomllib.loads(open(BINDINGS_TOML, "r", encoding="utf-8").read())
 
     scope_cfg = cfg.get("scope", {})
-    mode = mode_override or scope_cfg.get("mode", "scoped")
+    mode = mode_override or scope_cfg.get("mode", "hybrid")
     exclude = set(scope_cfg.get("exclude", [])) | ECMASCRIPT_BUILTINS | SEGMENT0_BUILTINS
 
     all_webidl = [
         name for name, info in shapes.items()
         if isinstance(info, dict) and name not in exclude
     ]
+    patch_set: set[str] = set()
     if mode == "all":
         selected = sorted(all_webidl)
+    elif mode == "hybrid":
+        native_wanted = set(scope_cfg.get("native_interfaces", []))
+        patch_wanted = set(scope_cfg.get("patch_interfaces", []))
+        # Native interfaces need ancestor closure; patch-only interfaces are
+        # filled onto already-existing JS prototypes.
+        native_closure = set()
+        for name in native_wanted:
+            cur = name
+            while cur and cur in shapes and cur not in exclude and cur not in native_closure:
+                native_closure.add(cur)
+                cur = shapes[cur].get("proto")
+        patch_set = (patch_wanted - native_closure) - exclude
+        selected = sorted((native_closure | patch_set) & set(shapes.keys()))
     else:
         wanted = set(scope_cfg.get("interfaces", []))
-        # Pull in ancestor closure so inheritance chains stay self-contained.
         closure = set()
         for name in wanted:
             cur = name
@@ -238,9 +498,12 @@ def generate(mode_override: str | None = None):
 
     stats = {
         "interfaces": len(ordered),
+        "native_interfaces": len(ordered) - len(patch_set),
+        "patch_interfaces": len(patch_set),
         "proto_members": 0,
         "static_members": 0,
         "promise_stubs": 0,
+        "stub_defaults": 0,
         "native_bound": 0,
         "consts": 0,
     }
@@ -248,6 +511,7 @@ def generate(mode_override: str | None = None):
     member_cursor = 0
     for ii, name in enumerate(ordered):
         info = shapes[name]
+        is_patch_only = name in patch_set
         bid, sub_end = euler[name]
         brand_lines.append(
             f"    pub const {rust_const_ident(name)}: (u16, u16) = ({bid}, {sub_end});"
@@ -270,6 +534,8 @@ def generate(mode_override: str | None = None):
             handler = emit_member_handler(name, mname, kind, vals.get(mname), False, native_bindings)
             if "StubPromise" in handler:
                 stats["promise_stubs"] += 1
+            if (name, mname) in STUB_DEFAULTS:
+                stats["stub_defaults"] += 1
             if "Native" in handler:
                 stats["native_bound"] += 1
             if "Const" in handler:
@@ -282,37 +548,37 @@ def generate(mode_override: str | None = None):
             member_cursor += 1
             stats["proto_members"] += 1
 
-        # Well-known symbols (excluding default Symbol.toStringTag which install.rs adds)
+        # Well-known symbols (for full-native interfaces; sym_fix handles legacy JS until B4)
         symdesc = info.get("symdesc") or {}
         has_default_tag = False
-        for sym in info.get("syms") or []:
-            if sym == "Symbol(Symbol.toStringTag)":
-                sd = symdesc.get(sym, {})
-                if sd.get("v") == name and sd.get("f") == "-c-":
-                    has_default_tag = True
+        if not is_patch_only:
+            for sym in info.get("syms") or []:
+                if sym == "Symbol(Symbol.toStringTag)":
+                    sd = symdesc.get(sym, {})
+                    if sd.get("v") == name and sd.get("f") == "-c-":
+                        has_default_tag = True
+                        continue
+                if sym not in SYMBOL_MAP:
                     continue
-            if sym not in SYMBOL_MAP:
-                continue
-            sd = symdesc.get(sym, {})
-            fstr = sd.get("f", "ecw")
-            sk = sd.get("k", "")
-            attrs = parse_flags(fstr)
-            sym_expr = SYMBOL_MAP[sym]
-            if sym == "Symbol(Symbol.iterator)" and "entries" in kinds:
-                # Look up entries index within this interface's proto_members
-                order_no_ctor = [x for x in (info.get("order") or []) if x != "constructor" and x in kinds]
-                ent_offset = order_no_ctor.index("entries")
-                handler = f"MemberHandler::Alias({proto_start + ent_offset})"
-            elif sk == "str":
-                handler = f"MemberHandler::ConstStr({rust_str(sd.get('v', ''))})"
-            else:
-                handler = "MemberHandler::StubSync(StubReturn::Undefined)"
-            members_lines.append(
-                f"    MemberDesc {{ iface_id: {ii}, key: MemberKey::Symbol({sym_expr}), "
-                f"attrs: {attrs}, arity: 0, handler: {handler} }},"
-            )
-            member_cursor += 1
-            stats["proto_members"] += 1
+                sd = symdesc.get(sym, {})
+                fstr = sd.get("f", "ecw")
+                sk = sd.get("k", "")
+                attrs = parse_flags(fstr)
+                sym_expr = SYMBOL_MAP[sym]
+                if sym == "Symbol(Symbol.iterator)" and "entries" in kinds:
+                    order_no_ctor = [x for x in (info.get("order") or []) if x != "constructor" and x in kinds]
+                    ent_offset = order_no_ctor.index("entries")
+                    handler = f"MemberHandler::Alias({proto_start + ent_offset})"
+                elif sk == "str":
+                    handler = f"MemberHandler::ConstStr({rust_str(sd.get('v', ''))})"
+                else:
+                    handler = "MemberHandler::StubSync(StubReturn::Undefined)"
+                members_lines.append(
+                    f"    MemberDesc {{ iface_id: {ii}, key: MemberKey::Symbol({sym_expr}), "
+                    f"attrs: {attrs}, arity: 0, handler: {handler} }},"
+                )
+                member_cursor += 1
+                stats["proto_members"] += 1
 
         proto_len = member_cursor - proto_start
 
@@ -345,14 +611,17 @@ def generate(mode_override: str | None = None):
 
         ctor_expr = ctor_bindings.get(name, "CtorKind::Illegal")
         nfields = int(internal_fields_cfg.get(name, 2))
-        flags_parts = ["IfaceFlags::WINDOW_EXPOSED"]
-        if proto == "Error":
-            flags_parts.append("IfaceFlags::ERROR_LIKE")
-        if not has_default_tag and "Symbol(Symbol.toStringTag)" not in (info.get("syms") or []):
-            flags_parts.append("IfaceFlags::NO_DEFAULT_TO_STRING_TAG")
-        flags_expr = flags_parts[0]
-        for fp in flags_parts[1:]:
-            flags_expr = f"{flags_expr}.union({fp})"
+        if is_patch_only:
+            flags_expr = "IfaceFlags::PATCH_MISSING_ONLY"
+        else:
+            flags_parts = ["IfaceFlags::WINDOW_EXPOSED"]
+            if proto == "Error":
+                flags_parts.append("IfaceFlags::ERROR_LIKE")
+            if not has_default_tag and "Symbol(Symbol.toStringTag)" not in (info.get("syms") or []):
+                flags_parts.append("IfaceFlags::NO_DEFAULT_TO_STRING_TAG")
+            flags_expr = flags_parts[0]
+            for fp in flags_parts[1:]:
+                flags_expr = f"{flags_expr}.union({fp})"
 
         ifaces_lines.append(
             f"    IfaceDesc {{ name: {rust_str(name)}, brand_id: {bid}, subtree_end: {sub_end}, "
@@ -361,23 +630,22 @@ def generate(mode_override: str | None = None):
             f"static_members: ({static_start}, {static_len}), aliases: &[] }},"
         )
 
-    # Window installation order from Chrome 157 truth (filtered to selected interfaces)
+    # Window installation order from Chrome 157 truth (only full-native interfaces)
     win_entries = []
     seen_win = set()
     for wname in winorder.get("Window", []):
-        if wname in iface_index and wname not in seen_win:
+        if wname in iface_index and wname not in patch_set and wname not in seen_win:
             win_entries.append(f"    WindowEntry::Interface({iface_index[wname]}),")
             seen_win.add(wname)
     for name in ordered:
-        if name not in seen_win:
+        if name not in patch_set and name not in seen_win:
             win_entries.append(f"    WindowEntry::Interface({iface_index[name]}),")
 
     out = [
-        "//! GENERATED by `tools/webplatform/gen/gen_webidl_rust.py` from Chrome 157 truth",
-        "//! (`shape-audit-truth-157.json`, `winorder-truth-157.json`, `bindings.toml`) — DO NOT EDIT.",
-        "//!",
-        f"//! Mode: {mode} | Interfaces: {stats['interfaces']} | Proto members: {stats['proto_members']} | "
-        f"Statics: {stats['static_members']} | Promise stubs: {stats['promise_stubs']}",
+        "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py` from Chrome 157 truth",
+        "// (`shape-audit-truth-157.json`, `winorder-truth-157.json`, `bindings.toml`) — DO NOT EDIT.",
+        f"// Mode: {mode} | Interfaces: {stats['interfaces']} (native={stats['native_interfaces']}, patch={stats['patch_interfaces']}) | "
+        f"Proto: {stats['proto_members']} | Statics: {stats['static_members']} | Promise stubs: {stats['promise_stubs']} | Defaults: {stats['stub_defaults']}",
         "",
         "#[allow(unused_imports)]",
         "use diting_runtime::webidl::{",

@@ -94,6 +94,10 @@ impl IfaceFlags {
     pub const NO_DEFAULT_TO_STRING_TAG: Self = Self(1 << 2);
     /// Global/legacy interface without constructor on `globalThis` (e.g. namespace or mixin target).
     pub const NAMESPACE_OBJECT: Self = Self(1 << 3);
+    /// Transitional Phase B flag: skip constructor creation in `install_segment`,
+    /// and instead fill missing prototype/static members onto the already-defined
+    /// JS interface via `patch_missing_segment`.
+    pub const PATCH_MISSING_ONLY: Self = Self(1 << 4);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -128,8 +132,11 @@ pub enum StubReturn {
     True,
     Zero,
     EmptyStr,
+    Str(&'static str),
     EmptyArray,
     EmptyObject,
+    /// `{ supported: false }` — WebCodecs / MediaCapabilities `isConfigSupported` / `decodingInfo`.
+    SupportedFalse,
     /// Rejects (for Promise stubs) or throws (for sync stubs) `DOMException("...", "NotSupportedError")`.
     NotSupportedError,
     /// Rejects/throws `DOMException("...", "NotAllowedError")`.
@@ -209,6 +216,8 @@ pub enum MemberHandler {
     StubSync(StubReturn),
     /// Promise-returning stub method (brand-checked, ALWAYS returns a native V8 Promise).
     StubPromise(StubReturn),
+    /// Static synchronous stub getter on constructor.
+    StaticStubGetter(StubReturn),
     /// Static synchronous stub method on constructor.
     StaticStubSync(StubReturn),
     /// Static Promise-returning stub method on constructor.

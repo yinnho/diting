@@ -304,6 +304,9 @@ impl JsRuntime {
             diting_runtime::snapshot::ensure_script_consts(
                 crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
             );
+            diting_runtime::webidl::register_embedder_registry(
+                &crate::webapi::tables_gen::REGISTRY,
+            );
             let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
         };

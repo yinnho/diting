@@ -167,6 +167,7 @@ fn install_proto_member<'s>(
         | MemberHandler::StaticGetSet(_, _)
         | MemberHandler::StaticMethod(_)
         | MemberHandler::StaticFactory { .. }
+        | MemberHandler::StaticStubGetter(_)
         | MemberHandler::StaticStubSync(_)
         | MemberHandler::StaticStubPromise(_) => {}
     }
@@ -183,7 +184,7 @@ fn install_static_member<'s>(
     let attr = to_v8_attr(m.attrs);
     let data = encode_ref(segment, member_idx);
     match m.handler {
-        MemberHandler::StaticGet(_) => {
+        MemberHandler::StaticGet(_) | MemberHandler::StaticStubGetter(_) => {
             let g = fn_tmpl(scope, cb_static_get, data, 0);
             let gn = v8::String::new(scope, &fn_label("get", m.key)).unwrap();
             g.set_class_name(gn);
@@ -231,11 +232,15 @@ pub fn install_segment(
     reg: &'static WebIdlRegistry,
 ) {
     let tag_key = v8::Symbol::get_to_string_tag(scope);
-    let mut templates: Vec<Local<FunctionTemplate>> = Vec::with_capacity(reg.ifaces.len());
+    let mut templates: Vec<Option<Local<FunctionTemplate>>> = Vec::with_capacity(reg.ifaces.len());
     let mut fn_cache: HashMap<u32, Local<FunctionTemplate>> = HashMap::new();
 
     // Pass 1: build templates & attach members in exact declared order.
     for (ii, it) in reg.ifaces.iter().enumerate() {
+        if it.flags.contains(IfaceFlags::PATCH_MISSING_ONLY) {
+            templates.push(None);
+            continue;
+        }
         let (ctor_cb, ctor_arity) = match it.ctor {
             CtorKind::Illegal => (cb_illegal_ctor as RawCb, 0),
             CtorKind::ValueSlots { arity, .. } | CtorKind::Custom { arity, .. } => {
@@ -246,7 +251,9 @@ pub fn install_segment(
         let nm = v8::String::new(scope, it.name).unwrap();
         t.set_class_name(nm);
         if let Some(p) = it.parent {
-            t.inherit(templates[p as usize]);
+            if let Some(pt) = templates[p as usize] {
+                t.inherit(pt);
+            }
         }
         t.instance_template(scope)
             .set_internal_field_count(usize::from(it.internal_fields.max(1)));
@@ -279,18 +286,24 @@ pub fn install_segment(
             install_static_member(scope, t, segment, midx, &reg.members[midx as usize]);
         }
 
-        templates.push(t);
+        templates.push(Some(t));
     }
 
     // Pass 2: materialize constructor functions, chain inheritance, wire aliases.
-    let mut fns: Vec<Local<v8::Function>> = Vec::with_capacity(reg.ifaces.len());
+    let mut fns: Vec<Option<Local<v8::Function>>> = Vec::with_capacity(reg.ifaces.len());
     let proto_key = v8::String::new(scope, "prototype").unwrap();
     for (ii, it) in reg.ifaces.iter().enumerate() {
-        let f = templates[ii]
+        let Some(tmpl) = templates[ii] else {
+            fns.push(None);
+            continue;
+        };
+        let f = tmpl
             .get_function(scope)
             .expect("webidl template instantiates");
         if let Some(p) = it.parent {
-            f.set_prototype(scope, fns[p as usize].into());
+            if let Some(pf) = fns[p as usize] {
+                f.set_prototype(scope, pf.into());
+            }
         }
         if let Some(proto_obj) = f
             .get(scope, proto_key.into())
@@ -325,7 +338,7 @@ pub fn install_segment(
                 }
             }
         }
-        fns.push(f);
+        fns.push(Some(f));
     }
 
     // Pass 3: expose on globalThis in window_order (if provided) or declaration order.
@@ -333,28 +346,37 @@ pub fn install_segment(
         for entry in reg.window_order {
             match *entry {
                 WindowEntry::Interface(ii) => {
+                    let Some(f) = fns[ii as usize] else {
+                        continue;
+                    };
                     let it = &reg.ifaces[ii as usize];
                     let k = v8::String::new(scope, it.name).unwrap();
                     global.define_own_property(
                         scope,
                         k.into(),
-                        fns[ii as usize].into(),
+                        f.into(),
                         PropertyAttribute::DONT_ENUM,
                     );
                 }
                 WindowEntry::Alias { name, iface_id } => {
+                    let Some(f) = fns[iface_id as usize] else {
+                        continue;
+                    };
                     let k = v8::String::new(scope, name).unwrap();
                     global.define_own_property(
                         scope,
                         k.into(),
-                        fns[iface_id as usize].into(),
+                        f.into(),
                         PropertyAttribute::DONT_ENUM,
                     );
                 }
             }
         }
     } else {
-        for (it, f) in reg.ifaces.iter().zip(fns) {
+        for (it, f_opt) in reg.ifaces.iter().zip(fns) {
+            let Some(f) = f_opt else {
+                continue;
+            };
             if !it.flags.contains(IfaceFlags::WINDOW_EXPOSED) {
                 continue;
             }
@@ -369,6 +391,182 @@ pub fn install_segment(
                     PropertyAttribute::DONT_ENUM,
                 );
             }
+        }
+    }
+}
+
+/// Transitional Phase B filler: for each `PATCH_MISSING_ONLY` interface in `reg`
+/// whose constructor already exists on `global`, install any missing prototype
+/// and static members natively via V8 `FunctionTemplate`s.
+///
+/// Replaces `stub_members.js` + `stub_defaults.js` with zero JS closures.
+pub fn patch_missing_segment(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    segment: u8,
+    reg: &'static WebIdlRegistry,
+) {
+    let obj_k = v8::String::new(scope, "Object").unwrap();
+    let dp_k = v8::String::new(scope, "defineProperty").unwrap();
+    let Some(define_prop) = global
+        .get(scope, obj_k.into())
+        .and_then(|o| Local::<v8::Object>::try_from(o).ok())
+        .and_then(|o| o.get(scope, dp_k.into()))
+        .and_then(|f| Local::<v8::Function>::try_from(f).ok())
+    else {
+        return;
+    };
+
+    let proto_k = v8::String::new(scope, "prototype").unwrap();
+    let k_get = v8::String::new(scope, "get").unwrap();
+    let k_set = v8::String::new(scope, "set").unwrap();
+    let k_val = v8::String::new(scope, "value").unwrap();
+    let k_enum = v8::String::new(scope, "enumerable").unwrap();
+    let k_conf = v8::String::new(scope, "configurable").unwrap();
+    let k_writ = v8::String::new(scope, "writable").unwrap();
+    let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    let v_undef: Local<v8::Value> = v8::undefined(scope).into();
+
+    let patch_one = |scope: &mut v8::PinScope<'_, '_>,
+                     target: Local<v8::Object>,
+                     midx: u32,
+                     m: &MemberDesc,
+                     is_static: bool| {
+        let key = key_name(scope, m.key);
+        if target.has_own_property(scope, key).unwrap_or(true) {
+            return;
+        }
+        let data = encode_ref(segment, midx);
+        let is_enum = (m.attrs & attr_flags::DONT_ENUM) == 0;
+        let is_conf = (m.attrs & attr_flags::DONT_DELETE) == 0;
+        let is_writ = (m.attrs & attr_flags::READ_ONLY) == 0;
+
+        let desc = v8::Object::new(scope);
+        desc.set(scope, k_enum.into(), if is_enum { v_true } else { v_false });
+
+        match m.handler {
+            MemberHandler::ConstI32(v) => {
+                let val = v8::Integer::new(scope, v);
+                desc.set(scope, k_val.into(), val.into());
+                desc.set(scope, k_writ.into(), v_false);
+                // Keep configurable temporarily so shape_fix.js can reorder and seal until B4.
+                desc.set(scope, k_conf.into(), v_true);
+            }
+            MemberHandler::ConstF64(v) => {
+                let val = v8::Number::new(scope, v);
+                desc.set(scope, k_val.into(), val.into());
+                desc.set(scope, k_writ.into(), v_false);
+                desc.set(scope, k_conf.into(), v_true);
+            }
+            MemberHandler::ConstStr(s) => {
+                let val = v8::String::new(scope, s).unwrap();
+                desc.set(scope, k_val.into(), val.into());
+                desc.set(scope, k_writ.into(), v_false);
+                desc.set(scope, k_conf.into(), v_true);
+            }
+            MemberHandler::StubGetter(_) | MemberHandler::NativeGet(_) if !is_static => {
+                let g_t = fn_tmpl(scope, cb_getter, data, 0);
+                let gn = v8::String::new(scope, &fn_label("get", m.key)).unwrap();
+                g_t.set_class_name(gn);
+                let Some(g) = g_t.get_function(scope) else {
+                    return;
+                };
+                desc.set(scope, k_get.into(), g.into());
+                desc.set(scope, k_set.into(), v_undef);
+                desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
+            }
+            MemberHandler::StubGetSet(_) | MemberHandler::NativeGetSet(_, _) if !is_static => {
+                let g_t = fn_tmpl(scope, cb_getter, data, 0);
+                let gn = v8::String::new(scope, &fn_label("get", m.key)).unwrap();
+                g_t.set_class_name(gn);
+                let s_t = fn_tmpl(scope, cb_setter, data, 1);
+                let sn = v8::String::new(scope, &fn_label("set", m.key)).unwrap();
+                s_t.set_class_name(sn);
+                let (Some(g), Some(s)) = (g_t.get_function(scope), s_t.get_function(scope)) else {
+                    return;
+                };
+                desc.set(scope, k_get.into(), g.into());
+                desc.set(scope, k_set.into(), s.into());
+                desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
+            }
+            MemberHandler::StubSync(_) if !is_static => {
+                let mt = fn_tmpl(scope, cb_stub_sync, data, i32::from(m.arity));
+                let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                mt.set_class_name(mn);
+                let Some(f) = mt.get_function(scope) else {
+                    return;
+                };
+                desc.set(scope, k_val.into(), f.into());
+                desc.set(scope, k_writ.into(), if is_writ { v_true } else { v_false });
+                desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
+            }
+            MemberHandler::StubPromise(_) if !is_static => {
+                let mt = fn_tmpl(scope, cb_stub_promise, data, i32::from(m.arity));
+                let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                mt.set_class_name(mn);
+                let Some(f) = mt.get_function(scope) else {
+                    return;
+                };
+                desc.set(scope, k_val.into(), f.into());
+                desc.set(scope, k_writ.into(), if is_writ { v_true } else { v_false });
+                desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
+            }
+            MemberHandler::StaticStubSync(_) | MemberHandler::StaticStubPromise(_) if is_static => {
+                let mt = fn_tmpl(scope, cb_static_method, data, i32::from(m.arity));
+                let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                mt.set_class_name(mn);
+                let Some(f) = mt.get_function(scope) else {
+                    return;
+                };
+                desc.set(scope, k_val.into(), f.into());
+                desc.set(scope, k_writ.into(), if is_writ { v_true } else { v_false });
+                desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
+            }
+            MemberHandler::StaticGet(_) | MemberHandler::StaticStubGetter(_) if is_static => {
+                let g_t = fn_tmpl(scope, cb_static_get, data, 0);
+                let gn = v8::String::new(scope, &fn_label("get", m.key)).unwrap();
+                g_t.set_class_name(gn);
+                let Some(g) = g_t.get_function(scope) else {
+                    return;
+                };
+                desc.set(scope, k_get.into(), g.into());
+                desc.set(scope, k_set.into(), v_undef);
+                desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
+            }
+            _ => return,
+        }
+
+        let argv = [target.into(), key.into(), desc.into()];
+        let _ = define_prop.call(scope, global.into(), &argv);
+    };
+
+    for it in reg.ifaces {
+        if !it.flags.contains(IfaceFlags::PATCH_MISSING_ONLY) {
+            continue;
+        }
+        let cname = v8::String::new(scope, it.name).unwrap();
+        let Some(ctor_v) = global.get(scope, cname.into()) else {
+            continue;
+        };
+        let Ok(ctor_fn) = Local::<v8::Function>::try_from(ctor_v) else {
+            continue;
+        };
+        let ctor_obj: Local<v8::Object> = ctor_fn.into();
+        if let Some(proto_obj) = ctor_obj
+            .get(scope, proto_k.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let (p_start, p_len) = it.proto_members;
+            for offset in 0..p_len {
+                let midx = p_start + offset;
+                patch_one(scope, proto_obj, midx, &reg.members[midx as usize], false);
+            }
+        }
+        let (s_start, s_len) = it.static_members;
+        for offset in 0..s_len {
+            let midx = s_start + offset;
+            patch_one(scope, ctor_obj, midx, &reg.members[midx as usize], true);
         }
     }
 }

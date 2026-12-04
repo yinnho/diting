@@ -29,7 +29,7 @@ pub use desc::{
     WellKnownSymbol, WindowEntry,
 };
 pub use dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
-pub use install::{install_all, install_segment};
+pub use install::{install_all, install_segment, patch_missing_segment};
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

@@ -67,7 +67,40 @@ pub fn is_iface_instance(
     obj: Local<v8::Object>,
     iface: &IfaceDesc,
 ) -> bool {
-    is_brand(scope, obj, iface.brand_id, iface.subtree_end)
+    if is_brand(scope, obj, iface.brand_id, iface.subtree_end) {
+        return true;
+    }
+    // Transitional Phase B fallback: for legacy JS-constructed classes patched
+    // via `patch_missing_segment`, instances have 0 internal fields; enforce the
+    // exact prototype-chain check (`obj !== P && P.isPrototypeOf(obj)`).
+    if iface
+        .flags
+        .contains(super::desc::IfaceFlags::PATCH_MISSING_ONLY)
+        && obj.internal_field_count() == 0
+    {
+        let global = scope.get_current_context().global(scope);
+        let k = v8::String::new(scope, iface.name).unwrap();
+        let pk = v8::String::new(scope, "prototype").unwrap();
+        let Some(proto) = global
+            .get(scope, k.into())
+            .and_then(|c| Local::<v8::Object>::try_from(c).ok())
+            .and_then(|c| c.get(scope, pk.into()))
+            .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+        else {
+            return false;
+        };
+        let mut cur = obj.get_prototype(scope);
+        while let Some(p) = cur {
+            if p.strict_equals(proto.into()) {
+                return true;
+            }
+            let Ok(po) = Local::<v8::Object>::try_from(p) else {
+                break;
+            };
+            cur = po.get_prototype(scope);
+        }
+    }
+    false
 }
 
 /// Write `(brand_id, handle)` into internal fields 0 and 1.
@@ -216,8 +249,16 @@ fn stub_value<'s>(
         StubReturn::True => Some(v8::Boolean::new(scope, true).into()),
         StubReturn::Zero => Some(v8::Integer::new(scope, 0).into()),
         StubReturn::EmptyStr => Some(v8::String::new(scope, "").unwrap().into()),
+        StubReturn::Str(s) => Some(v8::String::new(scope, s).unwrap().into()),
         StubReturn::EmptyArray => Some(v8::Array::new(scope, 0).into()),
         StubReturn::EmptyObject => Some(v8::Object::new(scope).into()),
+        StubReturn::SupportedFalse => {
+            let o = v8::Object::new(scope);
+            let k = v8::String::new(scope, "supported").unwrap();
+            let v = v8::Boolean::new(scope, false);
+            o.set(scope, k.into(), v.into());
+            Some(o.into())
+        }
         StubReturn::NotSupportedError => {
             let exc = new_dom_exception(
                 scope,
@@ -513,6 +554,11 @@ pub(crate) unsafe extern "C" fn cb_static_get(info: *const FunctionCallbackInfo)
     match member.handler {
         MemberHandler::StaticGet(get_fn) | MemberHandler::StaticGetSet(get_fn, _) => {
             get_fn(scope, args.this(), iface, member, &mut rv);
+        }
+        MemberHandler::StaticStubGetter(ret) => {
+            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+                rv.set(v);
+            }
         }
         _ => illegal_invocation(scope),
     }

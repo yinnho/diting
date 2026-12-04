@@ -8,59 +8,71 @@ pub mod tables_gen;
 
 #[cfg(test)]
 mod tests {
-    use super::tables_gen::{brand, REGISTRY};
-    use diting_runtime::vm::Vm;
-    use diting_runtime::webidl::{install_segment, register_segment};
+    use crate::runtime::JsRuntime;
 
     #[test]
-    fn generated_chrome157_tables_install_and_obey_promise_and_brand_contracts() {
-        // Use reserved segment 3 so this test never interferes with embedder segment 1.
-        const TEST_SEG: u8 = 3;
-        register_segment(TEST_SEG, &REGISTRY);
-
-        let mut vm = Vm::new();
-        vm.with_isolate(|isolate| {
-            v8::scope!(let scope, isolate);
-            let ctx = v8::Context::new(scope, Default::default());
-            let cs = &mut v8::ContextScope::new(scope, ctx);
-            let global = ctx.global(cs);
-            install_segment(cs, global, TEST_SEG, &REGISTRY);
-
-            let src = v8::String::new(
-                cs,
+    fn native_webidl_tables_replace_stub_members_defaults_and_gpu_stubs() {
+        let mut rt = JsRuntime::new();
+        let v = rt
+            .evaluate(
                 r#"(() => {
+                    const out = {};
+                    // 1. Native GPU & GPUAdapter (replaced gpu_stubs.js)
+                    let gpuCtorErr = '';
+                    try { new GPU(); } catch (e) { gpuCtorErr = e.message; }
+                    out.gpuCtorErr = gpuCtorErr;
+                    out.gpuToStr = Function.prototype.toString.call(GPU.prototype.requestAdapter);
+                    let gpuBrandErr = '';
+                    try { GPU.prototype.getPreferredCanvasFormat.call({}); } catch (e) { gpuBrandErr = e.message; }
+                    out.gpuBrandErr = gpuBrandErr;
+
+                    // 2. Native patched Promise stubs (replaced stub_members.js)
                     const p1 = PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
                     const p2 = ImageDecoder.isTypeSupported('image/png');
-                    let clipErr = '';
-                    try { Clipboard.prototype.readText.call({}); } catch (e) { clipErr = e.message; }
+                    const p3 = AudioDecoder.isConfigSupported({ codec: 'opus' });
+                    out.promises = [p1 instanceof Promise, p2 instanceof Promise, p3 instanceof Promise];
+                    out.pkcToStr = Function.prototype.toString.call(
+                        PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable
+                    );
+
+                    // 3. Brand checks on legacy JS-constructed classes patched by Rust webidl
                     let wakeErr = '';
                     try { WakeLock.prototype.request.call({}); } catch (e) { wakeErr = e.message; }
-                    return JSON.stringify({
-                        pkcPromise: p1 instanceof Promise,
-                        imgPromise: p2 instanceof Promise,
-                        clipErr,
-                        wakeErr,
-                        wakeInheritsEventTarget: Object.getPrototypeOf(WakeLockSentinel.prototype) === EventTarget.prototype,
-                        toStr: Function.prototype.toString.call(Clipboard.prototype.readText),
-                    });
+                    out.wakeErr = wakeErr;
+                    let usbErr = '';
+                    try { USB.prototype.getDevices.call({}); } catch (e) { usbErr = e.message; }
+                    out.usbErr = usbErr;
+
+                    // 4. Chrome measured defaults (replaced stub_defaults.js)
+                    const hl = new Highlight();
+                    const st = new ScrollTimeline();
+                    out.hlPriority = hl.priority;
+                    out.hlType = hl.type;
+                    out.stAxis = st.axis;
+
+                    return out;
                 })()"#,
             )
-            .unwrap();
-            let script = v8::Script::compile(cs, src, None).unwrap();
-            let res = script.run(cs).unwrap().to_rust_string_lossy(cs);
-            let v: serde_json::Value = serde_json::from_str(&res).unwrap();
-            assert_eq!(v["pkcPromise"], true);
-            assert_eq!(v["imgPromise"], true);
-            assert_eq!(v["clipErr"], "Illegal invocation");
-            assert_eq!(v["wakeErr"], "Illegal invocation");
-            assert_eq!(v["wakeInheritsEventTarget"], true);
-            assert_eq!(v["toStr"], "function readText() { [native code] }");
-        });
-
-        // Verify Euler-interval invariant: EventTarget covers WakeLockSentinel and ScreenOrientation.
-        assert!(brand::EVENTTARGET.0 < brand::WAKELOCKSENTINEL.0);
-        assert!(brand::WAKELOCKSENTINEL.1 <= brand::EVENTTARGET.1);
-        assert!(brand::SCREENORIENTATION.0 > brand::EVENTTARGET.0);
-        assert!(brand::SCREENORIENTATION.1 <= brand::EVENTTARGET.1);
+            .expect("eval runs");
+        assert!(
+            v["gpuCtorErr"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Illegal constructor"),
+            "unexpected gpuCtorErr: {}",
+            v["gpuCtorErr"]
+        );
+        assert_eq!(v["gpuToStr"], "function requestAdapter() { [native code] }");
+        assert_eq!(v["gpuBrandErr"], "Illegal invocation");
+        assert_eq!(v["promises"], serde_json::json!([true, true, true]));
+        assert_eq!(
+            v["pkcToStr"],
+            "function isUserVerifyingPlatformAuthenticatorAvailable() { [native code] }"
+        );
+        assert_eq!(v["wakeErr"], "Illegal invocation");
+        assert_eq!(v["usbErr"], "Illegal invocation");
+        assert_eq!(v["hlPriority"], 0);
+        assert_eq!(v["hlType"], "highlight");
+        assert_eq!(v["stAxis"], "block");
     }
 }
