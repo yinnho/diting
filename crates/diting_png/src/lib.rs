@@ -92,4 +92,3 @@ pub use crate::decoder::{Decoder, InterlaceInfo, InterlacedRow, Limits, OutputIn
 pub use crate::decoder::{UnfilterBuf, UnfilterRegion};
 pub use crate::encoder::{Encoder, EncodingError, StreamWriter, Writer};
 pub use crate::filter::Filter;
-

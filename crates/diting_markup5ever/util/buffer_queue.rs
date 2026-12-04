@@ -151,7 +151,7 @@ impl BufferQueue {
                     let c = buf.pop_front_char().expect("empty buffer in queue");
                     (Some(FromSet(c)), buf.is_empty())
                 }
-            },
+            }
         };
 
         // Unborrow self for this part.
@@ -230,7 +230,7 @@ impl BufferQueue {
             Some(buf) => {
                 let c = buf.pop_front_char().expect("empty buffer in queue");
                 (Some(c), buf.is_empty())
-            },
+            }
         };
 
         if now_empty {

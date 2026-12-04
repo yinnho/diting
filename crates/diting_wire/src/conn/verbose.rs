@@ -15,8 +15,6 @@ impl Verbose {
     where
         T: AsyncConnWithInfo + 'static,
     {
-
         Box::new(conn)
     }
 }
-

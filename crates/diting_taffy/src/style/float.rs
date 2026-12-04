@@ -15,7 +15,6 @@ pub enum Float {
     None,
 }
 
-
 /// Whether a box that is definitely floated is floated to the left
 /// of to the right.
 ///
@@ -72,4 +71,3 @@ pub enum Clear {
     #[default]
     None,
 }
-

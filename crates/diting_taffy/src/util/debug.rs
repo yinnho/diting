@@ -1,25 +1,16 @@
 #![allow(dead_code)]
 
-
-
-
-
 macro_rules! debug_log {
     // String literal label with debug printing
-    ($label:literal, dbg:$item:expr) => {{
-    }};
+    ($label:literal, dbg:$item:expr) => {{}};
     // String literal label with display printing
-    ($label:literal, $item:expr) => {{
-    }};
+    ($label:literal, $item:expr) => {{}};
     // Debug printing
-    (dbg:$item:expr) => {{
-    }};
+    (dbg:$item:expr) => {{}};
     // Display printing
-    ($item:expr) => {{
-    }};
+    ($item:expr) => {{}};
     // Blank newline
-    () => {{
-    }};
+    () => {{}};
 }
 
 macro_rules! debug_log_node {
@@ -39,10 +30,8 @@ macro_rules! debug_push_node {
 }
 
 macro_rules! debug_pop_node {
-    () => {
-    };
+    () => {};
 }
-
 
 #[allow(unused_macros)]
 macro_rules! time {

@@ -18,7 +18,10 @@ fn resolve_indefinite_grid_span(position: OriginZeroLine, span: u16) -> Line<Ori
     let position = position.0 as i32;
     let span = span as i32;
     let line = |value: i32| OriginZeroLine(value.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
-    Line { start: line(position), end: line(position + span) }
+    Line {
+        start: line(position),
+        end: line(position + span),
+    }
 }
 
 /// A grid item's `grid-row`/`grid-column` styles with named lines resolved, in origin-zero coordinates
@@ -61,7 +64,9 @@ pub(super) fn place_grid_items(
 
     // 2. Place remaining children with definite secondary axis positions
     for (item, &placement) in items.iter_mut().zip(placements.iter()) {
-        if !(placement.get(secondary_axis).is_definite() && !placement.get(primary_axis).is_definite()) {
+        if !(placement.get(secondary_axis).is_definite()
+            && !placement.get(primary_axis).is_definite())
+        {
             continue;
         }
 
@@ -99,8 +104,12 @@ pub(super) fn place_grid_items(
     // (which either have definite position only in the secondary axis or indefinite positions in both axis)
     let primary_axis = grid_auto_flow.primary_axis();
     let secondary_axis = primary_axis.other_axis();
-    let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line();
-    let secondary_axis_grid_start_line = cell_occupancy_matrix.track_counts(secondary_axis).implicit_start_line();
+    let primary_axis_grid_start_line = cell_occupancy_matrix
+        .track_counts(primary_axis)
+        .implicit_start_line();
+    let secondary_axis_grid_start_line = cell_occupancy_matrix
+        .track_counts(secondary_axis)
+        .implicit_start_line();
     let grid_start_position = (primary_axis_grid_start_line, secondary_axis_grid_start_line);
     let mut grid_position = grid_start_position;
     for (item, &placement) in items.iter_mut().zip(placements.iter()) {
@@ -109,8 +118,12 @@ pub(super) fn place_grid_items(
         }
 
         // Compute placement
-        let (primary_span, secondary_span) =
-            place_indefinitely_positioned_item(&*cell_occupancy_matrix, placement, grid_auto_flow, grid_position);
+        let (primary_span, secondary_span) = place_indefinitely_positioned_item(
+            &*cell_occupancy_matrix,
+            placement,
+            grid_auto_flow,
+            grid_position,
+        );
 
         // Record item
         record_grid_placement(
@@ -139,7 +152,9 @@ fn place_definite_grid_item(
 ) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
     // Resolve spans to tracks
     let primary_span = placement.get(primary_axis).resolve_definite_grid_lines();
-    let secondary_span = placement.get(primary_axis.other_axis()).resolve_definite_grid_lines();
+    let secondary_span = placement
+        .get(primary_axis.other_axis())
+        .resolve_definite_grid_lines();
 
     (primary_span, secondary_span)
 }
@@ -153,7 +168,9 @@ fn place_definite_secondary_axis_item(
 ) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
     let primary_axis = auto_flow.primary_axis();
     let secondary_axis = primary_axis.other_axis();
-    let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line();
+    let primary_axis_grid_start_line = cell_occupancy_matrix
+        .track_counts(primary_axis)
+        .implicit_start_line();
 
     let secondary_axis_placement = placement.get(secondary_axis).resolve_definite_grid_lines();
     let starting_position = match auto_flow.is_dense() {
@@ -197,9 +214,15 @@ fn place_indefinitely_positioned_item(
 
     let secondary_span = secondary_placement_style.indefinite_span();
     let has_definite_primary_axis_position = primary_placement_style.is_definite();
-    let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line();
-    let primary_axis_grid_end_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_end_line();
-    let secondary_axis_grid_start_line = cell_occupancy_matrix.track_counts(secondary_axis).implicit_start_line();
+    let primary_axis_grid_start_line = cell_occupancy_matrix
+        .track_counts(primary_axis)
+        .implicit_start_line();
+    let primary_axis_grid_end_line = cell_occupancy_matrix
+        .track_counts(primary_axis)
+        .implicit_end_line();
+    let secondary_axis_grid_start_line = cell_occupancy_matrix
+        .track_counts(secondary_axis)
+        .implicit_start_line();
 
     let (mut primary_idx, mut secondary_idx) = grid_position;
 
@@ -225,8 +248,11 @@ fn place_indefinitely_positioned_item(
             let secondary_span = resolve_indefinite_grid_span(secondary_idx, secondary_span);
 
             // If area is occupied, jump the index past the collision and try again
-            let collision =
-                cell_occupancy_matrix.line_area_collision_jump(secondary_axis, secondary_span, primary_span);
+            let collision = cell_occupancy_matrix.line_area_collision_jump(
+                secondary_axis,
+                secondary_span,
+                primary_span,
+            );
             if let Some(next_position) = collision {
                 secondary_idx = next_position;
                 continue;
@@ -240,7 +266,8 @@ fn place_indefinitely_positioned_item(
 
         // Whether the item spans every track in the primary axis. Such an item can only be
         // placed at the primary axis grid start, in a stripe of entirely unoccupied tracks.
-        let spans_all_primary_tracks = primary_span as usize >= cell_occupancy_matrix.track_counts(primary_axis).len();
+        let spans_all_primary_tracks =
+            primary_span as usize >= cell_occupancy_matrix.track_counts(primary_axis).len();
 
         // Item does not have any fixed axis, so we search along the primary axis until we hit the end of the already
         // existent tracks, and then we reset the primary axis back to zero and increment the secondary axis index.
@@ -279,7 +306,11 @@ fn place_indefinitely_positioned_item(
             }
 
             // If area is occupied, jump the primary index past the collision and try again
-            let collision = cell_occupancy_matrix.line_area_collision_jump(primary_axis, primary_span, secondary_span);
+            let collision = cell_occupancy_matrix.line_area_collision_jump(
+                primary_axis,
+                primary_span,
+                secondary_span,
+            );
             if let Some(next_position) = collision {
                 primary_idx = next_position;
                 continue;
@@ -298,7 +329,10 @@ fn place_indefinitely_positioned_item(
 fn clamp_span_to_limited_grid(span: Line<OriginZeroLine>) -> Line<OriginZeroLine> {
     let start = span.start.0.clamp(MIN_OZ_LINE, MAX_OZ_LINE - 1);
     let end = span.end.0.clamp(start + 1, MAX_OZ_LINE);
-    Line { start: OriginZeroLine(start), end: OriginZeroLine(end) }
+    Line {
+        start: OriginZeroLine(start),
+        end: OriginZeroLine(end),
+    }
 }
 
 /// Record the grid item's placement in both the CellOccupancyMatrix and the item itself
@@ -311,7 +345,6 @@ fn record_grid_placement(
     secondary_span: Line<OriginZeroLine>,
     placement_type: CellOccupancyState,
 ) {
-
     // Clamp placements into the limited grid to prevent arithmetic overflow when growing the
     // implicit grid (https://www.w3.org/TR/css-grid-1/#overlarge-grids)
     let primary_span = clamp_span_to_limited_grid(primary_span);
@@ -327,6 +360,4 @@ fn record_grid_placement(
     };
     item.column = col_span;
     item.row = row_span;
-
 }
-

@@ -12,7 +12,6 @@
 //! - Otherwise, it wraps [`std::sync::Mutex`] and [`std::sync::RwLock`], using `.unwrap_or_else(|e|
 //!   e.into_inner())` to silently recover from poisoning.
 
-
 pub use self::std::*;
 
 mod std {

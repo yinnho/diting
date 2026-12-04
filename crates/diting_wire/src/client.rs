@@ -6,7 +6,6 @@ pub(super) mod request;
 pub(super) mod response;
 pub(super) mod upgrade;
 
-
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -380,7 +379,6 @@ impl Client {
         RequestBuilder::new(self.clone(), req)
     }
 
-
     /// Executes a `Request`.
     ///
     /// A `Request` can be built manually with `Request::new()` or obtained
@@ -534,7 +532,6 @@ impl ClientBuilder {
 
             #[allow(unused_mut)]
             let mut builder = HttpClient::builder(config.executor);
-
 
             builder
                 .http1_options(config.http1_options)
@@ -710,8 +707,6 @@ impl ClientBuilder {
         self.config.orig_headers.extend(orig_headers);
         self
     }
-
-
 
     /// Enable auto gzip decompression by checking the `Content-Encoding` response header.
     ///
@@ -1454,7 +1449,6 @@ impl ClientBuilder {
     }
 
     // DNS options
-
 
     /// Override DNS resolution for specific domains to a particular IP address.
     ///

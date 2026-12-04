@@ -21,11 +21,11 @@ pub use ast::Expression;
 use ast::QName;
 use context::EvaluationCtx;
 use diting_markup5ever::{LocalName, Namespace, Prefix};
-pub use parser::{Error as ParserError, parse};
+pub use parser::{parse, Error as ParserError};
 pub use snapshot::{
-    Snapshot, SnapshotBuilder, SnapshotNodeId, SnapshotValue, SnapshotXPathEvaluationError,
     evaluate_parsed_snapshot_xpath, evaluate_snapshot_xpath, evaluate_snapshot_xpath_with_resolver,
-    evaluate_snapshot_xpath_with_resolver_detailed,
+    evaluate_snapshot_xpath_with_resolver_detailed, Snapshot, SnapshotBuilder, SnapshotNodeId,
+    SnapshotValue, SnapshotXPathEvaluationError,
 };
 pub use value::{NodeSet, Value};
 
@@ -90,7 +90,7 @@ pub trait Document {
 
     /// Return an iterator over elements with the given ID in tree order.
     fn get_elements_with_id(&self, id: &str)
-    -> impl Iterator<Item = <Self::Node as Node>::Element>;
+        -> impl Iterator<Item = <Self::Node as Node>::Element>;
 }
 
 pub trait Element {
@@ -200,7 +200,7 @@ fn is_valid_continuation(c: char) -> bool {
 mod dummy_implementation {
     use std::{cmp, iter};
 
-    use diting_markup5ever::{LocalName, ns};
+    use diting_markup5ever::{ns, LocalName};
 
     use super::*;
 

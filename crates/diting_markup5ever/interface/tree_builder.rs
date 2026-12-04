@@ -105,8 +105,8 @@ where
                     && (attr.value.eq_ignore_ascii_case("text/html")
                         || attr.value.eq_ignore_ascii_case("application/xhtml+xml"))
             })
-        },
-        _ => {},
+        }
+        _ => {}
     }
     flags.had_duplicate_attributes = had_duplicate_attributes;
     sink.create_element(name, attrs, flags)

@@ -18,7 +18,6 @@
 #[cfg(feature = "tokio-rt")]
 pub mod tokio;
 
-
 use std::{
     collections::VecDeque,
     error::Error as StdError,

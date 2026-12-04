@@ -93,7 +93,6 @@ impl Counts {
         self.num_local_error_reset_streams += 1;
     }
 
-
     /// Returns true if the receive stream concurrency can be incremented
     pub fn can_inc_num_recv_streams(&self) -> bool {
         self.max_recv_streams > self.num_recv_streams
@@ -147,7 +146,6 @@ impl Counts {
 
         self.num_local_reset_streams += 1;
     }
-
 
     /// Returns true if the number of pending REMOTE reset streams can be
     /// incremented.

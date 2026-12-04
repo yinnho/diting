@@ -83,5 +83,3 @@ enum IterImpl {
     None(Range<u32>),
     Adam7(Adam7Iterator),
 }
-
-

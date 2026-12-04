@@ -64,10 +64,9 @@ impl<N: Node> NodeSet<N> {
 
     /// Assume that this set is sorted, without actually sorting it.
     pub(crate) fn assume_sorted(&mut self) {
-        debug_assert!(
-            self.nodes
-                .is_sorted_by(|a, b| a.compare_tree_order(b).is_le())
-        );
+        debug_assert!(self
+            .nodes
+            .is_sorted_by(|a, b| a.compare_tree_order(b).is_le()));
         self.is_sorted = true;
     }
 
@@ -152,7 +151,12 @@ pub(crate) fn xpath_number_to_string(number: f64) -> String {
         return "NaN".to_owned();
     }
     if number.is_infinite() {
-        return if number.is_sign_negative() { "-Infinity" } else { "Infinity" }.to_owned();
+        return if number.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .to_owned();
     }
     if number == 0.0 {
         return "0".to_owned();
@@ -174,7 +178,10 @@ pub(crate) fn xpath_number_to_string(number: f64) -> String {
             }
         }
         // rounding may push across the scientific threshold (999999.5 -> 1e6)
-        if out.len() - out.find('.').unwrap_or(out.len()) > 0 && out.trim_start_matches('-').replace('.', "").len() > 6 && exp == 5 {
+        if out.len() - out.find('.').unwrap_or(out.len()) > 0
+            && out.trim_start_matches('-').replace('.', "").len() > 6
+            && exp == 5
+        {
             // rare carry case: fall through to scientific below using original number
         } else {
             return out;
@@ -184,7 +191,11 @@ pub(crate) fn xpath_number_to_string(number: f64) -> String {
     let exp10 = number.abs().log10().floor() as i32;
     let mantissa = number / 10f64.powi(exp10);
     let mantissa = (mantissa * 100000.0).round() / 100000.0;
-    let (mantissa, exp10) = if mantissa.abs() >= 10.0 { (mantissa / 10.0, exp10 + 1) } else { (mantissa, exp10) };
+    let (mantissa, exp10) = if mantissa.abs() >= 10.0 {
+        (mantissa / 10.0, exp10 + 1)
+    } else {
+        (mantissa, exp10)
+    };
     let sign = if exp10 < 0 { "-" } else { "+" };
     format!("{mantissa:.5}e{sign}{}", exp10.abs())
 }
@@ -410,18 +421,14 @@ mod tests {
     fn string_value_to_number() {
         assert_eq!(Value::String("42.123".into()).convert_to_number(), 42.123);
         assert_eq!(Value::String(" 42\n".into()).convert_to_number(), 42.);
-        assert!(
-            Value::String("totally-invalid".into())
-                .convert_to_number()
-                .is_nan()
-        );
+        assert!(Value::String("totally-invalid".into())
+            .convert_to_number()
+            .is_nan());
 
         // U+2004 is non-ascii whitespace, which should be rejected
-        assert!(
-            Value::String("\u{2004}42".into())
-                .convert_to_number()
-                .is_nan()
-        );
+        assert!(Value::String("\u{2004}42".into())
+            .convert_to_number()
+            .is_nan());
     }
 
     #[test]

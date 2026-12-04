@@ -16,7 +16,6 @@ WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 
 if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_canvas_face.py
-  python3 $WP/gen/gen_iface.py $WP/spec/xpath-eval.json crates/diting_js/js/platform/gen/xpath.gen.js gen/xpath $WP/chrome/xpath-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/htmlelement.json crates/diting_js/js/platform/gen/htmlelement.gen.js gen/htmlelement $WP/chrome/htmlelement-truth-157.json patch-common
   python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlmedia.gen.js gen/htmlmedia $WP/chrome/htmlmedia-truth-157.json patch-media
   python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlreflect.gen.js gen/htmlreflect $WP/chrome/htmlreflect-truth-157.json patch-reflect
@@ -52,8 +51,8 @@ gen_value() { # <spec> <name> <truth>
 # (Phase C2: cssunit/csskeyword/inputdevice/textformat/rtcice/vttcue/phrase +
 # dragevent/domrectlist/stylesheetlist/mutationrecord moved to native Rust
 # `diting_runtime::webidl::{value_families, event_subclasses}`.)
-# XPathEvaluator: length 0 and the three mixin operations. Evaluation stays in the impl.
-gen_value xpath-eval.json xpath xpath-truth-157.json
+# (Phase C3c-2: XPathResult/XPathExpression/XPathEvaluator + NamedNodeMap +
+# UIEvent family moved to native Rust `diting_runtime::webidl::{xpath_api, attributes_api, uievent_api}`.)
 # (Phase C1: 9 Event subclasses moved to native Rust `diting_runtime::webidl::event_subclasses`.)
 # 3b. the patch-strategy modules (HTMLElement common layer, media/image family,
 # HTML reflect family) are measured-truth products too: regenerate and diff

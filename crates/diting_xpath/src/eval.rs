@@ -4,7 +4,7 @@
 
 use std::iter;
 
-use diting_markup5ever::{QualName, local_name, ns};
+use diting_markup5ever::{local_name, ns, QualName};
 
 use crate::ast::{
     Axis, BinaryOperator, Expression, FilterExpression, KindTest, Literal, LocationStepExpression,
@@ -249,7 +249,11 @@ pub(crate) fn element_name_test(
     }
 }
 
-fn apply_node_test<D: Dom>(test: &NodeTest, node: &D::Node, attribute_principal: bool) -> Result<bool, Error> {
+fn apply_node_test<D: Dom>(
+    test: &NodeTest,
+    node: &D::Node,
+    attribute_principal: bool,
+) -> Result<bool, Error> {
     let result = match test {
         NodeTest::Name(expected_name) => {
             if let Some(element) = node.as_element() {
@@ -348,10 +352,12 @@ impl LocationStepExpression {
         // FIXME: Invent something like try_retain and use it here
         let filtered_nodes: NodeSet<D::Node> = nodes
             .into_iter()
-            .filter_map(|node| match apply_node_test::<D>(&self.node_test, &node, self.axis == Axis::Attribute) {
-                Ok(false) => None,
-                Ok(true) => Some(Ok(node)),
-                Err(error) => Some(Err(error)),
+            .filter_map(|node| {
+                match apply_node_test::<D>(&self.node_test, &node, self.axis == Axis::Attribute) {
+                    Ok(false) => None,
+                    Ok(true) => Some(Ok(node)),
+                    Err(error) => Some(Err(error)),
+                }
             })
             .collect::<Result<NodeSet<_>, _>>()?;
 

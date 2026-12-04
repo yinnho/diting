@@ -2,8 +2,6 @@ if_tokio_rt! {
     mod tokio;
 }
 
-
-
 use std::net::SocketAddr;
 
 use crate::dns::SocketAddrs;

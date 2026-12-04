@@ -993,6 +993,9 @@ fn main() {
             diting_runtime::webidl::install_dom_patches_api(cs, global);
             diting_runtime::webidl::install_collections_api(cs, global);
             diting_runtime::webidl::install_docmisc_api(cs, global);
+            diting_runtime::webidl::install_attributes_api(cs, global);
+            diting_runtime::webidl::install_xpath_api(cs, global);
+            diting_runtime::webidl::install_uievent_api(cs, global);
         }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);

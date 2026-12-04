@@ -624,5 +624,3 @@ fn sum_buffer(buf: &[u8]) -> u64 {
 
     sum.saturating_add(acc)
 }
-
-

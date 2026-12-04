@@ -87,7 +87,6 @@ impl Response {
         HttpBody::size_hint(self.res.body()).exact()
     }
 
-
     /// Get the local address used to get this [`Response`].
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.res
@@ -136,15 +135,12 @@ impl Response {
     /// # }
     /// ```
     pub async fn text(self) -> crate::Result<String> {
-
         {
             let full = self.bytes().await?;
             let text = String::from_utf8_lossy(&full);
             Ok(text.into_owned())
         }
     }
-
-
 
     /// Get the full response body as [`Bytes`].
     ///
@@ -174,13 +170,15 @@ impl Response {
     /// Next chunk of the body, `None` at the end. Trailers are skipped.
     pub async fn chunk(&mut self) -> crate::Result<Option<Bytes>> {
         while let Some(frame) = BodyExt::frame(self.res.body_mut()).await {
-            if let Ok(data) = frame.map_err(|err| err.with_uri(self.uri.clone()))?.into_data() {
+            if let Ok(data) = frame
+                .map_err(|err| err.with_uri(self.uri.clone()))?
+                .into_data()
+            {
                 return Ok(Some(data));
             }
         }
         Ok(None)
     }
-
 
     // extension methods
 

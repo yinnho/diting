@@ -502,7 +502,6 @@ impl Table {
         }
     }
 
-
     /// Returns the entry located at the given index.
     ///
     /// The table is 1-indexed and constructed in such a way that the first

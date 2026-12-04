@@ -96,14 +96,22 @@ impl TrackIntervals {
             if interval.range.end <= range.start {
                 result.push(interval.clone());
             } else if interval.range.start < range.start {
-                result.push(OccupiedInterval { range: interval.range.start..range.start, state: interval.state });
+                result.push(OccupiedInterval {
+                    range: interval.range.start..range.start,
+                    state: interval.state,
+                });
             }
         }
 
         // The painted range, merged with the preceding interval if it touches and has the same state
         match result.last_mut() {
-            Some(last) if last.state == state && last.range.end == range.start => last.range.end = range.end,
-            _ => result.push(OccupiedInterval { range: range.clone(), state }),
+            Some(last) if last.state == state && last.range.end == range.start => {
+                last.range.end = range.end
+            }
+            _ => result.push(OccupiedInterval {
+                range: range.clone(),
+                state,
+            }),
         }
 
         // Intervals (or partial intervals) entirely after the painted range
@@ -111,12 +119,17 @@ impl TrackIntervals {
             let trimmed = if interval.range.start >= range.end {
                 interval.clone()
             } else if interval.range.end > range.end {
-                OccupiedInterval { range: range.end..interval.range.end, state: interval.state }
+                OccupiedInterval {
+                    range: range.end..interval.range.end,
+                    state: interval.state,
+                }
             } else {
                 continue;
             };
             match result.last_mut() {
-                Some(last) if last.state == trimmed.state && last.range.end == trimmed.range.start => {
+                Some(last)
+                    if last.state == trimmed.state && last.range.end == trimmed.range.start =>
+                {
                     last.range.end = trimmed.range.end
                 }
                 _ => result.push(trimmed),
@@ -202,7 +215,12 @@ impl CellOccupancyMatrix {
         row_intervals.resize(rows.len(), TrackIntervals::default());
         let mut column_intervals = new_vec_with_capacity(columns.len());
         column_intervals.resize(columns.len(), TrackIntervals::default());
-        Self { rows, columns, row_intervals, column_intervals }
+        Self {
+            rows,
+            columns,
+            row_intervals,
+            column_intervals,
+        }
     }
 
     /// The per-track interval lists for tracks in the specified axis. Each row track's intervals
@@ -216,30 +234,43 @@ impl CellOccupancyMatrix {
 
     /// Expands the grid (potentially in all 4 directions) in order to ensure that the specified
     /// spans (in OriginZero coordinates) fit within the tracked tracks
-    fn expand_to_fit_range(&mut self, row_span: Line<OriginZeroLine>, col_span: Line<OriginZeroLine>) {
+    fn expand_to_fit_range(
+        &mut self,
+        row_span: Line<OriginZeroLine>,
+        col_span: Line<OriginZeroLine>,
+    ) {
         // Calculate number of rows and columns missing to accommodate ranges (if any)
         let req_negative_rows = max(-(self.rows.negative_implicit as i16) - row_span.start.0, 0);
         let req_positive_rows = max(row_span.end.0 - self.rows.implicit_end_line().0, 0);
-        let req_negative_cols = max(-(self.columns.negative_implicit as i16) - col_span.start.0, 0);
+        let req_negative_cols = max(
+            -(self.columns.negative_implicit as i16) - col_span.start.0,
+            0,
+        );
         let req_positive_cols = max(col_span.end.0 - self.columns.implicit_end_line().0, 0);
 
         // Add empty tracks to the front and/or back of the per-track interval lists.
         // Interval contents are stored in OriginZero coordinates, so they do not need to shift.
         if req_negative_rows > 0 {
-            self.row_intervals
-                .splice(0..0, core::iter::repeat_with(TrackIntervals::default).take(req_negative_rows as usize));
+            self.row_intervals.splice(
+                0..0,
+                core::iter::repeat_with(TrackIntervals::default).take(req_negative_rows as usize),
+            );
         }
         if req_positive_rows > 0 {
             let new_len = self.row_intervals.len() + req_positive_rows as usize;
-            self.row_intervals.resize(new_len, TrackIntervals::default());
+            self.row_intervals
+                .resize(new_len, TrackIntervals::default());
         }
         if req_negative_cols > 0 {
-            self.column_intervals
-                .splice(0..0, core::iter::repeat_with(TrackIntervals::default).take(req_negative_cols as usize));
+            self.column_intervals.splice(
+                0..0,
+                core::iter::repeat_with(TrackIntervals::default).take(req_negative_cols as usize),
+            );
         }
         if req_positive_cols > 0 {
             let new_len = self.column_intervals.len() + req_positive_cols as usize;
-            self.column_intervals.resize(new_len, TrackIntervals::default());
+            self.column_intervals
+                .resize(new_len, TrackIntervals::default());
         }
 
         self.rows.negative_implicit += req_negative_rows as u16;
@@ -267,19 +298,24 @@ impl CellOccupancyMatrix {
             && primary_span.start < primary_span.end
             && secondary_span.start < secondary_span.end
         {
-            self.advance_auto_placement_cursor(primary_axis, secondary_span.start, primary_span.end);
+            self.advance_auto_placement_cursor(
+                primary_axis,
+                secondary_span.start,
+                primary_span.end,
+            );
         }
 
         let row_range = self.rows.oz_line_range_to_track_range(row_span);
         let col_range = self.columns.oz_line_range_to_track_range(column_span);
         for row_index in row_range {
-            self.row_intervals[row_index as usize].paint(column_span.start.0..column_span.end.0, value);
+            self.row_intervals[row_index as usize]
+                .paint(column_span.start.0..column_span.end.0, value);
         }
         for column_index in col_range {
-            self.column_intervals[column_index as usize].paint(row_span.start.0..row_span.end.0, value);
+            self.column_intervals[column_index as usize]
+                .paint(row_span.start.0..row_span.end.0, value);
         }
     }
-
 
     /// Checks the specified area for occupied cells (`primary_span` and `secondary_span` are
     /// bounding grid lines in OriginZero coordinates). Returns `None` if the area is entirely
@@ -306,7 +342,8 @@ impl CellOccupancyMatrix {
 
         let mut extent: Option<i16> = None;
         for secondary_index in secondary_start..secondary_end {
-            let Some(cell) = track_lists[secondary_index as usize].collision_extent(&primary_range) else {
+            let Some(cell) = track_lists[secondary_index as usize].collision_extent(&primary_range)
+            else {
                 continue;
             };
             extent = Some(match extent {
@@ -322,13 +359,19 @@ impl CellOccupancyMatrix {
     /// position past all non-empty tracks within the span, or `None` if all tracks within the
     /// span are entirely unoccupied. Used to place items which span every track in the other
     /// axis (such items can only fit in a stripe of entirely unoccupied tracks).
-    pub fn occupied_track_jump(&self, axis: AbsoluteAxis, span: Line<OriginZeroLine>) -> Option<OriginZeroLine> {
+    pub fn occupied_track_jump(
+        &self,
+        axis: AbsoluteAxis,
+        span: Line<OriginZeroLine>,
+    ) -> Option<OriginZeroLine> {
         let counts = self.track_counts(axis);
         let track_lists = self.track_lists(axis);
         let range = counts.oz_line_range_to_track_range(span);
         let start = max(range.start, 0);
         let end = min(range.end, track_lists.len() as i16);
-        let found = (start..end).rev().find(|&index| !track_lists[index as usize].is_empty());
+        let found = (start..end)
+            .rev()
+            .find(|&index| !track_lists[index as usize].is_empty());
         found.map(|track_index| {
             let line = counts.track_to_prev_oz_line(track_index as u16);
             line + 1
@@ -337,12 +380,16 @@ impl CellOccupancyMatrix {
 
     /// Determines whether the specified row contains any items
     pub fn row_is_occupied(&self, row_index: usize) -> bool {
-        self.track_lists(AbsoluteAxis::Vertical).get(row_index).is_some_and(|track| !track.is_empty())
+        self.track_lists(AbsoluteAxis::Vertical)
+            .get(row_index)
+            .is_some_and(|track| !track.is_empty())
     }
 
     /// Determines whether the specified column contains any items
     pub fn column_is_occupied(&self, column_index: usize) -> bool {
-        self.track_lists(AbsoluteAxis::Horizontal).get(column_index).is_some_and(|track| !track.is_empty())
+        self.track_lists(AbsoluteAxis::Horizontal)
+            .get(column_index)
+            .is_some_and(|track| !track.is_empty())
     }
 
     /// Returns the track counts of this CellOccunpancyMatrix in the relevant axis
@@ -354,7 +401,11 @@ impl CellOccupancyMatrix {
     }
 
     /// The sparse placement cursor for items starting in the given secondary-axis track.
-    pub fn auto_placement_cursor(&self, track_type: AbsoluteAxis, start_at: OriginZeroLine) -> Option<OriginZeroLine> {
+    pub fn auto_placement_cursor(
+        &self,
+        track_type: AbsoluteAxis,
+        start_at: OriginZeroLine,
+    ) -> Option<OriginZeroLine> {
         let track_counts = self.track_counts(track_type.other_axis());
         let track_computed_index = track_counts.oz_line_to_next_track(start_at);
         let track_lists = self.track_lists(track_type.other_axis());
@@ -373,7 +424,9 @@ impl CellOccupancyMatrix {
         secondary_start: OriginZeroLine,
         primary_end: OriginZeroLine,
     ) {
-        let track_index = self.track_counts(primary_axis.other_axis()).oz_line_to_next_track(secondary_start) as usize;
+        let track_index = self
+            .track_counts(primary_axis.other_axis())
+            .oz_line_to_next_track(secondary_start) as usize;
         let tracks = match primary_axis {
             AbsoluteAxis::Horizontal => &mut self.row_intervals,
             AbsoluteAxis::Vertical => &mut self.column_intervals,
@@ -382,4 +435,3 @@ impl CellOccupancyMatrix {
         *cursor = max(*cursor, Some(primary_end));
     }
 }
-

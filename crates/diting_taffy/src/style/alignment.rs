@@ -8,7 +8,6 @@
 //! `SafeEnd`, `SafeFlexStart`, `SafeFlexEnd`, `SafeCenter` — are exposed as associated
 //! constants on the structs, so call sites read identically to the previous enum form.
 
-
 use crate::style::Direction;
 
 /// The position-keyword half of [`AlignItems`] (and its aliases `AlignSelf`,
@@ -103,7 +102,11 @@ impl AlignContentKeyword {
             Self::FlexStart => Self::FlexEnd,
             Self::FlexEnd => Self::FlexStart,
             Self::Stretch => Self::End,
-            Self::Normal | Self::Center | Self::SpaceBetween | Self::SpaceEvenly | Self::SpaceAround => self,
+            Self::Normal
+            | Self::Center
+            | Self::SpaceBetween
+            | Self::SpaceEvenly
+            | Self::SpaceAround => self,
         }
     }
 }
@@ -156,46 +159,97 @@ pub struct AlignItems {
 
 impl AlignItems {
     /// The layout mode's default alignment. See [`AlignItemsKeyword::Normal`].
-    pub const NORMAL: Self = Self { keyword: AlignItemsKeyword::Normal, safety: AlignmentSafety::Default };
+    pub const NORMAL: Self = Self {
+        keyword: AlignItemsKeyword::Normal,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed toward the start of the axis.
-    pub const START: Self = Self { keyword: AlignItemsKeyword::Start, safety: AlignmentSafety::Default };
+    pub const START: Self = Self {
+        keyword: AlignItemsKeyword::Start,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed toward the end of the axis.
-    pub const END: Self = Self { keyword: AlignItemsKeyword::End, safety: AlignmentSafety::Default };
+    pub const END: Self = Self {
+        keyword: AlignItemsKeyword::End,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed towards the flex-relative start of the axis.
-    pub const FLEX_START: Self = Self { keyword: AlignItemsKeyword::FlexStart, safety: AlignmentSafety::Default };
+    pub const FLEX_START: Self = Self {
+        keyword: AlignItemsKeyword::FlexStart,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed towards the flex-relative end of the axis.
-    pub const FLEX_END: Self = Self { keyword: AlignItemsKeyword::FlexEnd, safety: AlignmentSafety::Default };
+    pub const FLEX_END: Self = Self {
+        keyword: AlignItemsKeyword::FlexEnd,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed toward the start of the axis as determined by the item's own direction.
-    pub const SELF_START: Self = Self { keyword: AlignItemsKeyword::SelfStart, safety: AlignmentSafety::Default };
+    pub const SELF_START: Self = Self {
+        keyword: AlignItemsKeyword::SelfStart,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed toward the end of the axis as determined by the item's own direction.
-    pub const SELF_END: Self = Self { keyword: AlignItemsKeyword::SelfEnd, safety: AlignmentSafety::Default };
+    pub const SELF_END: Self = Self {
+        keyword: AlignItemsKeyword::SelfEnd,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed along the center of the cross axis.
-    pub const CENTER: Self = Self { keyword: AlignItemsKeyword::Center, safety: AlignmentSafety::Default };
+    pub const CENTER: Self = Self {
+        keyword: AlignItemsKeyword::Center,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are aligned such as their baselines align.
-    pub const BASELINE: Self = Self { keyword: AlignItemsKeyword::Baseline, safety: AlignmentSafety::Default };
+    pub const BASELINE: Self = Self {
+        keyword: AlignItemsKeyword::Baseline,
+        safety: AlignmentSafety::Default,
+    };
     /// Stretch to fill the container.
-    pub const STRETCH: Self = Self { keyword: AlignItemsKeyword::Stretch, safety: AlignmentSafety::Default };
+    pub const STRETCH: Self = Self {
+        keyword: AlignItemsKeyword::Stretch,
+        safety: AlignmentSafety::Default,
+    };
     /// Like [`AlignItems::START`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_START: Self = Self { keyword: AlignItemsKeyword::Start, safety: AlignmentSafety::Safe };
+    pub const SAFE_START: Self = Self {
+        keyword: AlignItemsKeyword::Start,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignItems::END`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_END: Self = Self { keyword: AlignItemsKeyword::End, safety: AlignmentSafety::Safe };
+    pub const SAFE_END: Self = Self {
+        keyword: AlignItemsKeyword::End,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignItems::FLEX_START`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_FLEX_START: Self = Self { keyword: AlignItemsKeyword::FlexStart, safety: AlignmentSafety::Safe };
+    pub const SAFE_FLEX_START: Self = Self {
+        keyword: AlignItemsKeyword::FlexStart,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignItems::FLEX_END`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_FLEX_END: Self = Self { keyword: AlignItemsKeyword::FlexEnd, safety: AlignmentSafety::Safe };
+    pub const SAFE_FLEX_END: Self = Self {
+        keyword: AlignItemsKeyword::FlexEnd,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignItems::CENTER`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_CENTER: Self = Self { keyword: AlignItemsKeyword::Center, safety: AlignmentSafety::Safe };
+    pub const SAFE_CENTER: Self = Self {
+        keyword: AlignItemsKeyword::Center,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignItems::SELF_START`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_SELF_START: Self = Self { keyword: AlignItemsKeyword::SelfStart, safety: AlignmentSafety::Safe };
+    pub const SAFE_SELF_START: Self = Self {
+        keyword: AlignItemsKeyword::SelfStart,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignItems::SELF_END`], but falls back to [`AlignItems::START`] when the
     /// alignment subject overflows the alignment container, to avoid data loss.
-    pub const SAFE_SELF_END: Self = Self { keyword: AlignItemsKeyword::SelfEnd, safety: AlignmentSafety::Safe };
+    pub const SAFE_SELF_END: Self = Self {
+        keyword: AlignItemsKeyword::SelfEnd,
+        safety: AlignmentSafety::Safe,
+    };
 
     /// Returns `true` iff this carries the `safe` overflow-position modifier.
     #[inline]
@@ -206,7 +260,10 @@ impl AlignItems {
     /// Returns this alignment with the given overflow-position modifier.
     #[inline]
     pub const fn with_safety(self, safety: AlignmentSafety) -> Self {
-        Self { keyword: self.keyword, safety }
+        Self {
+            keyword: self.keyword,
+            safety,
+        }
     }
 
     /// Returns the underlying position keyword, discarding the safety modifier.
@@ -219,7 +276,10 @@ impl AlignItems {
     /// modifier).
     #[inline(always)]
     pub const fn is_stretch_or_normal(self) -> bool {
-        matches!(self.keyword, AlignItemsKeyword::Stretch | AlignItemsKeyword::Normal)
+        matches!(
+            self.keyword,
+            AlignItemsKeyword::Stretch | AlignItemsKeyword::Normal
+        )
     }
 
     /// Resolve the writing-mode-relative `SelfStart`/`SelfEnd` keywords to `Start`/`End`
@@ -257,11 +317,12 @@ impl AlignItems {
             }
             other => other,
         };
-        Self { keyword, safety: self.safety }
+        Self {
+            keyword,
+            safety: self.safety,
+        }
     }
 }
-
-
 
 /// Used to control how child nodes are aligned.
 /// Does not apply to Flexbox, and will be ignored if specified on a flex container.
@@ -301,41 +362,85 @@ pub struct AlignContent {
 
 impl AlignContent {
     /// The layout mode's default alignment. See [`AlignContentKeyword::Normal`].
-    pub const NORMAL: Self = Self { keyword: AlignContentKeyword::Normal, safety: AlignmentSafety::Default };
+    pub const NORMAL: Self = Self {
+        keyword: AlignContentKeyword::Normal,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed toward the start of the axis.
-    pub const START: Self = Self { keyword: AlignContentKeyword::Start, safety: AlignmentSafety::Default };
+    pub const START: Self = Self {
+        keyword: AlignContentKeyword::Start,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed toward the end of the axis.
-    pub const END: Self = Self { keyword: AlignContentKeyword::End, safety: AlignmentSafety::Default };
+    pub const END: Self = Self {
+        keyword: AlignContentKeyword::End,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed towards the flex-relative start of the axis.
-    pub const FLEX_START: Self = Self { keyword: AlignContentKeyword::FlexStart, safety: AlignmentSafety::Default };
+    pub const FLEX_START: Self = Self {
+        keyword: AlignContentKeyword::FlexStart,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are packed towards the flex-relative end of the axis.
-    pub const FLEX_END: Self = Self { keyword: AlignContentKeyword::FlexEnd, safety: AlignmentSafety::Default };
+    pub const FLEX_END: Self = Self {
+        keyword: AlignContentKeyword::FlexEnd,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are centered around the middle of the axis.
-    pub const CENTER: Self = Self { keyword: AlignContentKeyword::Center, safety: AlignmentSafety::Default };
+    pub const CENTER: Self = Self {
+        keyword: AlignContentKeyword::Center,
+        safety: AlignmentSafety::Default,
+    };
     /// Items are stretched to fill the container.
-    pub const STRETCH: Self = Self { keyword: AlignContentKeyword::Stretch, safety: AlignmentSafety::Default };
+    pub const STRETCH: Self = Self {
+        keyword: AlignContentKeyword::Stretch,
+        safety: AlignmentSafety::Default,
+    };
     /// The first and last items are aligned flush with the edges of the container.
-    pub const SPACE_BETWEEN: Self =
-        Self { keyword: AlignContentKeyword::SpaceBetween, safety: AlignmentSafety::Default };
+    pub const SPACE_BETWEEN: Self = Self {
+        keyword: AlignContentKeyword::SpaceBetween,
+        safety: AlignmentSafety::Default,
+    };
     /// The gap between the first and last items equals the gap between items.
-    pub const SPACE_EVENLY: Self = Self { keyword: AlignContentKeyword::SpaceEvenly, safety: AlignmentSafety::Default };
+    pub const SPACE_EVENLY: Self = Self {
+        keyword: AlignContentKeyword::SpaceEvenly,
+        safety: AlignmentSafety::Default,
+    };
     /// The gap between the first and last items is half the gap between items.
-    pub const SPACE_AROUND: Self = Self { keyword: AlignContentKeyword::SpaceAround, safety: AlignmentSafety::Default };
+    pub const SPACE_AROUND: Self = Self {
+        keyword: AlignContentKeyword::SpaceAround,
+        safety: AlignmentSafety::Default,
+    };
     /// Like [`AlignContent::START`], but falls back to [`AlignContent::START`] when the
     /// content overflows the alignment container, to avoid data loss.
-    pub const SAFE_START: Self = Self { keyword: AlignContentKeyword::Start, safety: AlignmentSafety::Safe };
+    pub const SAFE_START: Self = Self {
+        keyword: AlignContentKeyword::Start,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignContent::END`], but falls back to [`AlignContent::START`] when the
     /// content overflows the alignment container, to avoid data loss.
-    pub const SAFE_END: Self = Self { keyword: AlignContentKeyword::End, safety: AlignmentSafety::Safe };
+    pub const SAFE_END: Self = Self {
+        keyword: AlignContentKeyword::End,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignContent::FLEX_START`], but falls back to [`AlignContent::START`] when
     /// the content overflows the alignment container, to avoid data loss.
-    pub const SAFE_FLEX_START: Self = Self { keyword: AlignContentKeyword::FlexStart, safety: AlignmentSafety::Safe };
+    pub const SAFE_FLEX_START: Self = Self {
+        keyword: AlignContentKeyword::FlexStart,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignContent::FLEX_END`], but falls back to [`AlignContent::START`] when the
     /// content overflows the alignment container, to avoid data loss.
-    pub const SAFE_FLEX_END: Self = Self { keyword: AlignContentKeyword::FlexEnd, safety: AlignmentSafety::Safe };
+    pub const SAFE_FLEX_END: Self = Self {
+        keyword: AlignContentKeyword::FlexEnd,
+        safety: AlignmentSafety::Safe,
+    };
     /// Like [`AlignContent::CENTER`], but falls back to [`AlignContent::START`] when the
     /// content overflows the alignment container, to avoid data loss.
-    pub const SAFE_CENTER: Self = Self { keyword: AlignContentKeyword::Center, safety: AlignmentSafety::Safe };
+    pub const SAFE_CENTER: Self = Self {
+        keyword: AlignContentKeyword::Center,
+        safety: AlignmentSafety::Safe,
+    };
 
     /// Returns `true` iff this carries the `safe` overflow-position modifier.
     #[inline]
@@ -346,7 +451,10 @@ impl AlignContent {
     /// Returns this alignment with the given overflow-position modifier.
     #[inline]
     pub const fn with_safety(self, safety: AlignmentSafety) -> Self {
-        Self { keyword: self.keyword, safety }
+        Self {
+            keyword: self.keyword,
+            safety,
+        }
     }
 
     /// Returns the underlying position keyword, discarding the safety modifier.
@@ -355,8 +463,6 @@ impl AlignContent {
         self.keyword
     }
 }
-
-
 
 /// Sets the distribution of space between and around content items.
 /// For Flexbox it controls alignment in the main axis.
@@ -370,10 +476,3 @@ pub type JustifyContent = AlignContent;
 // per public spelling) so consumers reading data serialized before the refactor
 // continue to deserialize correctly.
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
-

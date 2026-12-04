@@ -1,27 +1,15 @@
 macro_rules! debug {
-    ($($arg:tt)+) => {
-        {
-        }
-    }
+    ($($arg:tt)+) => {{}};
 }
 
 macro_rules! trace {
-    ($($arg:tt)*) => {
-        {
-        }
-    }
+    ($($arg:tt)*) => {{}};
 }
 
 macro_rules! warn {
-    ($($arg:tt)*) => {
-        {
-        }
-    }
+    ($($arg:tt)*) => {{}};
 }
 
 macro_rules! error {
-    ($($arg:tt)*) => {
-        {
-        }
-    }
+    ($($arg:tt)*) => {{}};
 }

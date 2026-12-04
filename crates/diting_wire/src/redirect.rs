@@ -706,5 +706,4 @@ mod referrer {
             && destination.scheme() == Some(source_scheme)
             && source.port_or_known_default() == Some(destination.port_or_default())
     }
-
 }

@@ -64,21 +64,24 @@ fn available_space_cache_key(input: AvailableSpace) -> u32 {
 #[inline(always)]
 #[allow(dead_code)]
 fn size_available_space_cache_key(input: Size<AvailableSpace>) -> u64 {
-    (available_space_cache_key(input.width) as u64) << 32 | available_space_cache_key(input.height) as u64
+    (available_space_cache_key(input.width) as u64) << 32
+        | available_space_cache_key(input.height) as u64
 }
 
 /// Encodes combination of a `known_dimension` (Option<f32>) and `AvailableSpace` in
 /// a single dimension into a cache key in a single dimension.
 #[inline(always)]
 fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
-    kd.map(|kd| kd.to_bits()).unwrap_or_else(|| available_space_cache_key(avs))
+    kd.map(|kd| kd.to_bits())
+        .unwrap_or_else(|| available_space_cache_key(avs))
 }
 
 /// Encodes combination of a `known_dimension` (Option<f32>) and `AvailableSpace` in
 /// two dimensions into a cache key in a single dimension.
 #[inline(always)]
 fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64 {
-    (mixed_cache_key(kd.width, avs.width) as u64) << 32 | mixed_cache_key(kd.height, avs.height) as u64
+    (mixed_cache_key(kd.width, avs.width) as u64) << 32
+        | mixed_cache_key(kd.height, avs.height) as u64
 }
 
 /// Space-optimised cache key that packs bits into as small a size as possible
@@ -132,10 +135,13 @@ impl From<&LayoutInput> for CacheKey {
 
         Self {
             kd_available_space: size_mixed_cache_key(input.known_dimensions, input.available_space),
-            parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
+            parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK)
+                | extra_bits,
             known_dimensions_are_definite: input
                 .known_dimensions_are_definite
-                .zip_map(input.known_dimensions, |is_definite, kd| is_definite || kd.is_none()),
+                .zip_map(input.known_dimensions, |is_definite, kd| {
+                    is_definite || kd.is_none()
+                }),
         }
     }
 }
@@ -253,14 +259,17 @@ impl Cache {
         }
         let key = CacheKey::from(input);
         match input.run_mode {
-            RunMode::PerformLayout => {
-                self.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(|e| e.content.clone())
-            }
+            RunMode::PerformLayout => self
+                .final_layout_entry
+                .as_ref()
+                .filter(|entry| entry.key == key)
+                .map(|e| e.content.clone()),
             RunMode::ComputeSize => {
                 for (index, entry) in self.measure_entries.iter().enumerate() {
                     let Some(entry) = entry else { continue };
                     if entry.key.kd_available_space == key.kd_available_space
-                        && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
+                        && entry.key.known_dimensions_are_definite
+                            == key.known_dimensions_are_definite
                         && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
                         && entry.key.size_is_valid_for(&key)
                     {
@@ -293,7 +302,10 @@ impl Cache {
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.is_empty = false;
-                self.final_layout_entry = Some(CacheEntry { key, content: layout_output })
+                self.final_layout_entry = Some(CacheEntry {
+                    key,
+                    content: layout_output,
+                })
             }
             RunMode::ComputeSize => {
                 // Measure entries only store the size, and cache hits are reconstructed with
@@ -307,8 +319,10 @@ impl Cache {
                     return;
                 }
                 self.is_empty = false;
-                if let Some(index) =
-                    self.measure_entries.iter().position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
+                if let Some(index) = self
+                    .measure_entries
+                    .iter()
+                    .position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
                 {
                     self.measure_entries[index].as_mut().unwrap().content = layout_output.size;
                     self.recently_used_entries |= 1 << index;
@@ -322,7 +336,10 @@ impl Cache {
                     }
                 }
                 let entry_index = self.next_measure_entry as usize;
-                self.measure_entries[entry_index] = Some(CacheEntry { key, content: layout_output.size });
+                self.measure_entries[entry_index] = Some(CacheEntry {
+                    key,
+                    content: layout_output.size,
+                });
                 self.recently_used_entries |= 1 << entry_index;
                 self.next_measure_entry += 1;
                 if self.next_measure_entry == CACHE_SIZE as u8 {
@@ -350,7 +367,8 @@ impl Cache {
 
     /// Returns true if all cache entries are None, else false
     pub fn is_empty(&self) -> bool {
-        self.final_layout_entry.is_none() && !self.measure_entries.iter().any(|entry| entry.is_some())
+        self.final_layout_entry.is_none()
+            && !self.measure_entries.iter().any(|entry| entry.is_some())
     }
 }
 
@@ -361,4 +379,3 @@ pub enum ClearState {
     /// Everything was already cleared
     AlreadyEmpty,
 }
-

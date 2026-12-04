@@ -249,7 +249,6 @@ impl Decoder {
             }
         }
     }
-
 }
 
 impl fmt::Debug for Decoder {

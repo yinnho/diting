@@ -13,6 +13,7 @@
 //! - [`OpStateSlot`] isolate slot so native callbacks reach `OpState` (`DomTree`,
 //!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
 
+pub mod attributes_api;
 pub mod canvas_api;
 pub mod collections_api;
 pub mod convert;
@@ -41,12 +42,17 @@ pub mod speech_api;
 pub mod speech_types;
 pub mod storage_api;
 pub mod treewalker_api;
+pub mod uievent_api;
+pub mod uievent_defs;
 pub mod value_families;
+pub mod xpath_api;
+pub mod xpath_bridge;
 
 use crate::state::OpState;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use attributes_api::install_attributes_api;
 pub use canvas_api::install_canvas_api;
 pub use collections_api::install_collections_api;
 pub use desc::{
@@ -87,7 +93,9 @@ pub use sensor_api::install_sensor_api;
 pub use speech_api::install_speech_api;
 pub use storage_api::install_storage_api;
 pub use treewalker_api::install_treewalker_api;
+pub use uievent_api::install_uievent_api;
 pub use value_families::install_value_families;
+pub use xpath_api::install_xpath_api;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].
 pub(crate) type OpStateSlot = Rc<RefCell<OpState>>;

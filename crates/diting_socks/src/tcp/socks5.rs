@@ -6,8 +6,8 @@
 
 use std::{
     borrow::Cow,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     net::ToSocketAddrs as _,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 use tokio::{
@@ -48,7 +48,7 @@ impl Socks5Stream<TcpStream> {
                     )
                     .execute_with_socket(tcp)
                     .await;
-                },
+                }
                 Err(e) => last = Some(e),
             }
         }
@@ -110,14 +110,18 @@ where
             Authentication::Password { username, password } => {
                 let username_len = username.len();
                 if !(1..=255).contains(&username_len) {
-                    Err(Error::InvalidAuthValues("username length should between 1 to 255"))?
+                    Err(Error::InvalidAuthValues(
+                        "username length should between 1 to 255",
+                    ))?
                 }
                 let password_len = password.len();
                 if !(1..=255).contains(&password_len) {
-                    Err(Error::InvalidAuthValues("password length should between 1 to 255"))?
+                    Err(Error::InvalidAuthValues(
+                        "password length should between 1 to 255",
+                    ))?
                 }
-            },
-            Authentication::None => {},
+            }
+            Authentication::None => {}
         }
         Ok(())
     }
@@ -133,7 +137,7 @@ where
             TargetAddr::Ip(addr) => TargetAddr::Ip(*addr),
             TargetAddr::Domain(domain, port) => {
                 TargetAddr::Domain(Cow::Owned(domain.clone().into_owned()), *port)
-            },
+            }
         }
     }
 }
@@ -183,11 +187,11 @@ impl<'a, 't> SocksConnector<'a, 't> {
             Authentication::None => {
                 self.buf[1..3].copy_from_slice(&[1, 0x00]);
                 self.len = 3;
-            },
+            }
             Authentication::Password { .. } => {
                 self.buf[1..4].copy_from_slice(&[2, 0x00, 0x02]);
                 self.len = 4;
-            },
+            }
         }
     }
 
@@ -228,13 +232,13 @@ impl<'a, 't> SocksConnector<'a, 't> {
                 self.buf[4..8].copy_from_slice(&addr.ip().octets());
                 self.buf[8..10].copy_from_slice(&addr.port().to_be_bytes());
                 self.len = 10;
-            },
+            }
             TargetAddr::Ip(SocketAddr::V6(addr)) => {
                 self.buf[3] = 0x04;
                 self.buf[4..20].copy_from_slice(&addr.ip().octets());
                 self.buf[20..22].copy_from_slice(&addr.port().to_be_bytes());
                 self.len = 22;
-            },
+            }
             TargetAddr::Domain(domain, port) => {
                 self.buf[3] = 0x03;
                 let domain = domain.as_bytes();
@@ -243,7 +247,7 @@ impl<'a, 't> SocksConnector<'a, 't> {
                 self.buf[5..5 + len].copy_from_slice(domain);
                 self.buf[(5 + len)..(7 + len)].copy_from_slice(&port.to_be_bytes());
                 self.len = 7 + len;
-            },
+            }
         }
     }
 
@@ -252,10 +256,7 @@ impl<'a, 't> SocksConnector<'a, 't> {
         self.len = 4;
     }
 
-    async fn password_authentication_protocol<S>(
-        &mut self,
-        tcp: &mut S,
-    ) -> Result<()>
+    async fn password_authentication_protocol<S>(&mut self, tcp: &mut S) -> Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
@@ -296,13 +297,13 @@ impl<'a, 't> SocksConnector<'a, 't> {
         match self.buf[1] {
             0x00 => {
                 // No auth
-            },
+            }
             0x02 => {
                 self.password_authentication_protocol(tcp).await?;
-            },
+            }
             0xff => {
                 return Err(Error::NoAcceptableAuthMethods);
-            },
+            }
             m if m != self.auth.id() => return Err(Error::UnknownAuthMethod),
             _ => unreachable!("unhandled SOCKS5 auth method reply"),
         }
@@ -324,7 +325,7 @@ impl<'a, 't> SocksConnector<'a, 't> {
         }
 
         match self.buf[1] {
-            0x00 => {}, // succeeded
+            0x00 => {} // succeeded
             0x01 => Err(Error::GeneralSocksServerFailure)?,
             0x02 => Err(Error::ConnectionNotAllowedByRuleset)?,
             0x03 => Err(Error::NetworkUnreachable)?,
@@ -340,17 +341,17 @@ impl<'a, 't> SocksConnector<'a, 't> {
             // IPv4
             0x01 => {
                 self.len = 10;
-            },
+            }
             // IPv6
             0x04 => {
                 self.len = 22;
-            },
+            }
             // Domain
             0x03 => {
                 self.len = 5;
                 self.ptr += tcp.read_exact(&mut self.buf[self.ptr..self.len]).await?;
                 self.len += self.buf[4] as usize + 2;
-            },
+            }
             _ => Err(Error::UnknownAddressType)?,
         }
 
@@ -363,7 +364,7 @@ impl<'a, 't> SocksConnector<'a, 't> {
                 let ip = Ipv4Addr::from(ip);
                 let port = u16::from_be_bytes([self.buf[8], self.buf[9]]);
                 TargetAddr::Ip(SocketAddr::new(ip.into(), port))
-            },
+            }
             // IPv6
             0x04 => {
                 let mut ip = [0; 16];
@@ -371,7 +372,7 @@ impl<'a, 't> SocksConnector<'a, 't> {
                 let ip = Ipv6Addr::from(ip);
                 let port = u16::from_be_bytes([self.buf[20], self.buf[21]]);
                 TargetAddr::Ip(SocketAddr::new(ip.into(), port))
-            },
+            }
             // Domain
             0x03 => {
                 let domain_bytes = self.buf[5..(self.len - 2)].to_vec();
@@ -379,7 +380,7 @@ impl<'a, 't> SocksConnector<'a, 't> {
                     .map_err(|_| Error::InvalidTargetAddress("not a valid UTF-8 string"))?;
                 let port = u16::from_be_bytes([self.buf[self.len - 2], self.buf[self.len - 1]]);
                 TargetAddr::Domain(domain.into(), port)
-            },
+            }
             _ => unreachable!("address type checked above"),
         };
 

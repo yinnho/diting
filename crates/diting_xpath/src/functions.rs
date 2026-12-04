@@ -5,7 +5,7 @@
 use crate::ast::CoreFunction;
 use crate::context::EvaluationCtx;
 use crate::eval::try_extract_nodeset;
-use crate::value::{NodeSet, parse_number_from_string};
+use crate::value::{parse_number_from_string, NodeSet};
 use crate::{Attribute, Document, Dom, Element, Error, Node, Value};
 
 /// Returns e.g. "rect" for `<svg:rect>`

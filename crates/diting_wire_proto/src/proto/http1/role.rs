@@ -108,7 +108,6 @@ impl Http1Transaction for Client {
 
     type Outgoing = RequestLine;
 
-
     fn parse(
         buf: &mut BytesMut,
         ctx: ParseContext<'_>,

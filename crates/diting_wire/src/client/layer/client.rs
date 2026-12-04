@@ -275,8 +275,6 @@ where
             authority_form(req.uri_mut());
         }
 
-
-
         let mut res = match pooled.try_send_request(req).await {
             Ok(res) => res,
             Err(mut err) => {
@@ -295,7 +293,6 @@ where
                 };
             }
         };
-
 
         // If the Connector included 'extra' info, add to Response...
         pooled.conn_info.set_extras(res.extensions_mut());
@@ -882,7 +879,6 @@ impl Builder {
         self.pool_timer = timer;
         self
     }
-
 
     /// Combine the configuration of this builder with a connector to create a `HttpClient`.
     pub fn build<C, B>(self, connector: C) -> HttpClient<C, B>

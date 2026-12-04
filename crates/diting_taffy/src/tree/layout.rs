@@ -1,6 +1,8 @@
 //! Final data structures that represent the high-level UI layout
 use crate::geometry::{AbsoluteAxis, Line, Point, Rect, Size};
-use crate::style::{AlignItemsKeyword, AlignSelf, AlignmentSafety, AvailableSpace, CheapCloneStr, Position};
+use crate::style::{
+    AlignItemsKeyword, AlignSelf, AlignmentSafety, AvailableSpace, CheapCloneStr, Position,
+};
 use crate::style_helpers::TaffyMaxContent;
 use crate::sys::DefaultCheapStr;
 use crate::tree::NodeId;
@@ -29,7 +31,9 @@ impl ScrollableOverflow {
     /// Pack an origin-containing rectangle and its physical scroll-origin directions.
     #[inline]
     pub fn new(rect: Rect<f32>, reversed: Point<bool>) -> Self {
-        debug_assert!(rect.left <= 0.0 && rect.top <= 0.0 && rect.right >= 0.0 && rect.bottom >= 0.0);
+        debug_assert!(
+            rect.left <= 0.0 && rect.top <= 0.0 && rect.right >= 0.0 && rect.bottom >= 0.0
+        );
         Self(Rect {
             right: copysign(rect.right, if reversed.x { -1.0 } else { 1.0 }),
             bottom: copysign(rect.bottom, if reversed.y { -1.0 } else { 1.0 }),
@@ -40,7 +44,11 @@ impl ScrollableOverflow {
     /// The physical overflow rectangle, with the packed signs restored.
     #[inline(always)]
     pub fn rect(self) -> Rect<f32> {
-        Rect { right: abs(self.0.right), bottom: abs(self.0.bottom), ..self.0 }
+        Rect {
+            right: abs(self.0.right),
+            bottom: abs(self.0.bottom),
+            ..self.0
+        }
     }
 
     /// The physical left overflow edge.
@@ -70,7 +78,10 @@ impl ScrollableOverflow {
     /// Whether the physical x/y scroll origins are at the right/bottom edges.
     #[inline(always)]
     pub fn is_reversed(self) -> Point<bool> {
-        Point { x: self.0.right.is_sign_negative(), y: self.0.bottom.is_sign_negative() }
+        Point {
+            x: self.0.right.is_sign_negative(),
+            y: self.0.bottom.is_sign_negative(),
+        }
     }
 
     /// Swap the physical axes, preserving origin directions and signed zeroes.
@@ -104,7 +115,6 @@ impl PartialEq for ScrollableOverflow {
     }
 }
 
-
 /// Whether we are performing a full layout, or we merely need to size the node
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RunMode {
@@ -137,14 +147,23 @@ pub struct CollapsibleMarginSet {
 
 impl CollapsibleMarginSet {
     /// A default margin set with no collapsible margins
-    pub const ZERO: Self = Self { positive: 0.0, negative: 0.0 };
+    pub const ZERO: Self = Self {
+        positive: 0.0,
+        negative: 0.0,
+    };
 
     /// Create a set from a single margin
     pub fn from_margin(margin: f32) -> Self {
         if margin >= 0.0 {
-            Self { positive: margin, negative: 0.0 }
+            Self {
+                positive: margin,
+                negative: 0.0,
+            }
         } else {
-            Self { positive: 0.0, negative: margin }
+            Self {
+                positive: 0.0,
+                negative: margin,
+            }
         }
     }
 
@@ -264,7 +283,10 @@ impl LayoutInput {
         run_mode: RunMode::PerformHiddenLayout,
         // The rest will be ignored
         known_dimensions: Size::NONE,
-        known_dimensions_are_definite: Size { width: true, height: true },
+        known_dimensions_are_definite: Size {
+            width: true,
+            height: true,
+        },
         parent_size: Size::NONE,
         available_space: Size::MAX_CONTENT,
         sizing_mode: SizingMode::InherentSize,
@@ -307,7 +329,10 @@ pub struct Baselines {
 
 impl Baselines {
     /// A `Baselines` with neither a first nor a last baseline
-    pub const NONE: Self = Self { first: None, last: None };
+    pub const NONE: Self = Self {
+        first: None,
+        last: None,
+    };
 
     /// Create a `Baselines` from just a first baseline
     pub const fn from_first(first: Option<f32>) -> Self {
@@ -354,7 +379,11 @@ pub struct AxisStaticAlign {
 impl AxisStaticAlign {
     /// Create a `AxisStaticAlign` from a keyword with no safe fallback
     pub const fn from_keyword(keyword: AxisStaticEdge) -> Self {
-        Self { keyword, safety: AlignmentSafety::Default, fallback: keyword }
+        Self {
+            keyword,
+            safety: AlignmentSafety::Default,
+            fallback: keyword,
+        }
     }
 }
 
@@ -379,7 +408,13 @@ impl AxisStaticPosition {
     /// Create a `AxisStaticPosition` with a degenerate (zero-extent) area at `anchor` and no
     /// safe fallback
     pub const fn from_edge(anchor: f32, edge: AxisStaticEdge) -> Self {
-        Self { area: Line { start: anchor, end: anchor }, align: AxisStaticAlign::from_keyword(edge) }
+        Self {
+            area: Line {
+                start: anchor,
+                end: anchor,
+            },
+            align: AxisStaticAlign::from_keyword(edge),
+        }
     }
 
     /// Create a `AxisStaticPosition` which aligns the box within `area` according to its
@@ -394,14 +429,19 @@ impl AxisStaticPosition {
     /// containing block, in which case `start` and `end` are flipped.
     pub fn from_alignment(alignment: AlignSelf, area: Line<f32>, axis_is_rtl: bool) -> Self {
         debug_assert!(
-            !matches!(alignment.keyword, AlignItemsKeyword::SelfStart | AlignItemsKeyword::SelfEnd),
+            !matches!(
+                alignment.keyword,
+                AlignItemsKeyword::SelfStart | AlignItemsKeyword::SelfEnd
+            ),
             "self-start/self-end must be resolved before computing the static position"
         );
         /// The edge of the static-position rectangle that a (resolved) alignment keyword
         /// aligns the box to. Normal and Stretch (and anything else that is not an end or
         /// center alignment) fall back to start-alignment for static-position purposes.
         fn edge_for(keyword: AlignItemsKeyword, axis_is_rtl: bool) -> AxisStaticEdge {
-            let start_position = !matches!(keyword, AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd) ^ axis_is_rtl;
+            let start_position =
+                !matches!(keyword, AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd)
+                    ^ axis_is_rtl;
             match keyword {
                 AlignItemsKeyword::Center => AxisStaticEdge::Center,
                 _ if start_position => AxisStaticEdge::Start,
@@ -469,19 +509,27 @@ impl OofCandidates {
     /// The candidates as a slice
     #[inline]
     pub fn as_slice(&self) -> &[OofCandidate] {
-        self.inner.as_ref().map(|boxed| boxed.as_slice()).unwrap_or(&[])
+        self.inner
+            .as_ref()
+            .map(|boxed| boxed.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The candidates as a mutable slice
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [OofCandidate] {
-        self.inner.as_mut().map(|boxed| boxed.as_mut_slice()).unwrap_or(&mut [])
+        self.inner
+            .as_mut()
+            .map(|boxed| boxed.as_mut_slice())
+            .unwrap_or(&mut [])
     }
 
     /// Append a candidate to the list
     #[inline]
     pub fn push(&mut self, candidate: OofCandidate) {
-        self.inner.get_or_insert_with(Default::default).push(candidate);
+        self.inner
+            .get_or_insert_with(Default::default)
+            .push(candidate);
     }
 
     /// Move all candidates from `other` into `self`, leaving `other` empty
@@ -652,9 +700,10 @@ impl LayoutOutput {
             bottom_margin: CollapsibleMarginSet::ZERO,
             margins_can_collapse_through: false,
             oof_candidates: self.oof_candidates,
-            oof_positioning_area: self
-                .oof_positioning_area
-                .map(|area| OofPositioningArea { size: area.size.transpose(), offset: area.offset.transpose() }),
+            oof_positioning_area: self.oof_positioning_area.map(|area| OofPositioningArea {
+                size: area.size.transpose(),
+                offset: area.offset.transpose(),
+            }),
         }
     }
 
@@ -746,19 +795,30 @@ impl Layout {
     /// Get the width of the node's content box
     #[inline]
     pub fn content_box_width(&self) -> f32 {
-        self.size.width - self.padding.left - self.padding.right - self.border.left - self.border.right
+        self.size.width
+            - self.padding.left
+            - self.padding.right
+            - self.border.left
+            - self.border.right
     }
 
     /// Get the height of the node's content box
     #[inline]
     pub fn content_box_height(&self) -> f32 {
-        self.size.height - self.padding.top - self.padding.bottom - self.border.top - self.border.bottom
+        self.size.height
+            - self.padding.top
+            - self.padding.bottom
+            - self.border.top
+            - self.border.bottom
     }
 
     /// Get the size of the node's content box
     #[inline]
     pub fn content_box_size(&self) -> Size<f32> {
-        Size { width: self.content_box_width(), height: self.content_box_height() }
+        Size {
+            width: self.content_box_width(),
+            height: self.content_box_height(),
+        }
     }
 
     /// Get x offset of the node's content box relative to it's parent's border box
@@ -782,7 +842,8 @@ impl Layout {
         }
         f32_max(
             0.0,
-            self.scrollable_overflow_rect.right() + f32_min(self.scrollbar_size.width, self.size.width)
+            self.scrollable_overflow_rect.right()
+                + f32_min(self.scrollbar_size.width, self.size.width)
                 - self.size.width
                 + self.border.left
                 + self.border.right,
@@ -797,7 +858,8 @@ impl Layout {
         }
         f32_max(
             0.0,
-            self.scrollable_overflow_rect.bottom() + f32_min(self.scrollbar_size.height, self.size.height)
+            self.scrollable_overflow_rect.bottom()
+                + f32_min(self.scrollbar_size.height, self.size.height)
                 - self.size.height
                 + self.border.top
                 + self.border.bottom,

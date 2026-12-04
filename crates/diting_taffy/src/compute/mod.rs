@@ -38,10 +38,14 @@ pub(crate) mod flexbox;
 pub(crate) mod grid;
 
 pub use leaf::compute_leaf_layout;
-pub use oof::{compute_oof_layout, compute_oof_layout_for_area, resolve_static_offset, OofLayoutResult};
+pub use oof::{
+    compute_oof_layout, compute_oof_layout_for_area, resolve_static_offset, OofLayoutResult,
+};
 
 #[cfg(feature = "block_layout")]
-pub use self::block::{compute_block_align_content_offset, compute_block_layout, BlockContext, BlockFormattingContext};
+pub use self::block::{
+    compute_block_align_content_offset, compute_block_layout, BlockContext, BlockFormattingContext,
+};
 
 #[cfg(feature = "flexbox")]
 pub use self::flexbox::compute_flexbox_layout;
@@ -57,8 +61,9 @@ pub use self::float::{BfcSlot, ContentSlot, FloatContext, FloatIntrinsicWidthCal
 use crate::geometry::{Line, Point, Size};
 use crate::style::{AvailableSpace, ContainingBlockClaims, CoreStyle, Overflow, Position};
 use crate::tree::{
-    AxisStaticAlign, AxisStaticEdge, AxisStaticPosition, Layout, LayoutInput, LayoutOutput, LayoutPartialTree,
-    LayoutPartialTreeExt, NodeId, OofCandidate, OofCandidates, RequestedAxis, RoundTree, RunMode, SizingMode,
+    AxisStaticAlign, AxisStaticEdge, AxisStaticPosition, Layout, LayoutInput, LayoutOutput,
+    LayoutPartialTree, LayoutPartialTreeExt, NodeId, OofCandidate, OofCandidates, RequestedAxis,
+    RoundTree, RunMode, SizingMode,
 };
 use crate::util::debug::{debug_log, debug_log_node, debug_pop_node, debug_push_node};
 use crate::util::sys::{round, Vec};
@@ -99,7 +104,11 @@ pub fn compute_root_layout(
 
     let (layout, candidates) = if let Some(area_size) = oof_root_area {
         // The static position of the root places its margin box at the origin of the ICB
-        let (start, end) = if direction.is_rtl() { (area_size.width, area_size.width) } else { (0.0, 0.0) };
+        let (start, end) = if direction.is_rtl() {
+            (area_size.width, area_size.width)
+        } else {
+            (0.0, 0.0)
+        };
         let candidate = OofCandidate {
             node: root,
             order: 0,
@@ -116,14 +125,19 @@ pub fn compute_root_layout(
                 y: AxisStaticPosition::from_edge(0.0, AxisStaticEdge::Start),
             },
         };
-        let oof::OofBoxLayout { layout, surfaced, .. } = oof::layout_oof_box(
+        let oof::OofBoxLayout {
+            layout, surfaced, ..
+        } = oof::layout_oof_box(
             tree,
             candidate,
             area_size,
             Point::ZERO,
             direction,
             // The initial containing block is not a scroll container
-            Point { x: Overflow::Visible, y: Overflow::Visible },
+            Point {
+                x: Overflow::Visible,
+                y: Overflow::Visible,
+            },
             #[cfg(feature = "grid")]
             None,
             |tree, inputs| root_is_cached = tree.cache_get(root, inputs).is_some(),
@@ -149,18 +163,33 @@ pub fn compute_root_layout(
                 top: 0.0,
                 bottom: layout.scrollbar_size.height,
             };
-        let root_padding_box_size =
-            layout.size - Size { width: area_inset.horizontal_axis_sum(), height: area_inset.vertical_axis_sum() };
+        let root_padding_box_size = layout.size
+            - Size {
+                width: area_inset.horizontal_axis_sum(),
+                height: area_inset.vertical_axis_sum(),
+            };
         let (area_width, area_x) = match icb_size.width {
-            Some(width) => ((width - layout.scrollbar_size.width).max(0.0), -layout.location.x),
+            Some(width) => (
+                (width - layout.scrollbar_size.width).max(0.0),
+                -layout.location.x,
+            ),
             None => (root_padding_box_size.width, area_inset.left),
         };
         let (area_height, area_y) = match icb_size.height {
-            Some(height) => ((height - layout.scrollbar_size.height).max(0.0), -layout.location.y),
+            Some(height) => (
+                (height - layout.scrollbar_size.height).max(0.0),
+                -layout.location.y,
+            ),
             None => (root_padding_box_size.height, area_inset.top),
         };
-        let area_size = Size { width: area_width, height: area_height };
-        let area_offset = Point { x: area_x, y: area_y };
+        let area_size = Size {
+            width: area_width,
+            height: area_height,
+        };
+        let area_offset = Point {
+            x: area_x,
+            y: area_y,
+        };
 
         let mut hoisted: Vec<NodeId> = Vec::new();
         let mut unclaimed = OofCandidates::new();
@@ -174,11 +203,17 @@ pub fn compute_root_layout(
             // The root is the initial containing block and claims all remaining candidates
             ContainingBlockClaims::ALL,
             overflow,
-            Point { x: direction.is_rtl(), y: false },
+            Point {
+                x: direction.is_rtl(),
+                y: false,
+            },
             &mut hoisted,
             &mut unclaimed,
         );
-        debug_assert!(unclaimed.is_empty(), "the root positioning pass must claim all remaining candidates");
+        debug_assert!(
+            unclaimed.is_empty(),
+            "the root positioning pass must claim all remaining candidates"
+        );
         if !root_is_cached {
             tree.add_hoisted_children(root, &hoisted);
         }
@@ -199,9 +234,14 @@ fn compute_in_flow_root_layout(
     // The available space passed to the root excludes the root's margins
     let root_available_space = {
         let style = tree.get_core_container_style(root);
-        let margin =
-            style.margin().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-        available_space.maybe_sub(margin.sum_axes()).maybe_max(Size::ZERO)
+        let margin = style
+            .margin()
+            .resolve_or_zero(available_space.width.into_option(), |val, basis| {
+                tree.calc(val, basis)
+            });
+        available_space
+            .maybe_sub(margin.sum_axes())
+            .maybe_max(Size::ZERO)
     };
 
     #[cfg(feature = "block_layout")]
@@ -214,11 +254,18 @@ fn compute_in_flow_root_layout(
         if style.is_block() {
             // Pull these out earlier to avoid borrowing issues
             let aspect_ratio = style.aspect_ratio();
-            let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-            let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+            let padding = style
+                .padding()
+                .resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+            let border = style
+                .border()
+                .resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
             let padding_border_size = (padding + border).sum_axes();
-            let box_sizing_adjustment =
-                if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+            let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox {
+                padding_border_size
+            } else {
+                Size::ZERO
+            };
 
             let min_size = style
                 .min_size()
@@ -244,7 +291,10 @@ fn compute_in_flow_root_layout(
             });
 
             // Block nodes automatically stretch fit their width to fit available space if available space is definite
-            let available_space_based_size = Size { width: root_available_space.width.into_option(), height: None };
+            let available_space_based_size = Size {
+                width: root_available_space.width.into_option(),
+                height: None,
+            };
 
             let styled_based_known_dimensions = known_dimensions
                 .or(min_max_definite_size)
@@ -258,7 +308,10 @@ fn compute_in_flow_root_layout(
 
     let inputs = LayoutInput {
         known_dimensions,
-        known_dimensions_are_definite: Size { width: true, height: true },
+        known_dimensions_are_definite: Size {
+            width: true,
+            height: true,
+        },
         parent_size: available_space.into_options(),
         available_space: root_available_space,
         sizing_mode: SizingMode::InherentSize,
@@ -271,15 +324,32 @@ fn compute_in_flow_root_layout(
     // Recursively compute node layout
     let mut output = tree.compute_child_layout(root, inputs);
     let style = tree.get_core_container_style(root);
-    let padding =
-        style.padding().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-    let border =
-        style.border().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-    let margin =
-        style.margin().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
+    let padding = style
+        .padding()
+        .resolve_or_zero(available_space.width.into_option(), |val, basis| {
+            tree.calc(val, basis)
+        });
+    let border = style
+        .border()
+        .resolve_or_zero(available_space.width.into_option(), |val, basis| {
+            tree.calc(val, basis)
+        });
+    let margin = style
+        .margin()
+        .resolve_or_zero(available_space.width.into_option(), |val, basis| {
+            tree.calc(val, basis)
+        });
     let scrollbar_size = Size {
-        width: if style.overflow().y == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
-        height: if style.overflow().x == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
+        width: if style.overflow().y == Overflow::Scroll {
+            style.scrollbar_width()
+        } else {
+            0.0
+        },
+        height: if style.overflow().x == Overflow::Scroll {
+            style.scrollbar_width()
+        } else {
+            0.0
+        },
     };
     let is_rtl = style.direction().is_rtl();
 
@@ -296,10 +366,18 @@ fn compute_in_flow_root_layout(
     if style.position() == Position::Relative {
         let icb_size = available_space.into_options();
         let inset = style.inset();
-        let left = inset.left.maybe_resolve(icb_size.width, |val, basis| tree.calc(val, basis));
-        let right = inset.right.maybe_resolve(icb_size.width, |val, basis| tree.calc(val, basis));
-        let top = inset.top.maybe_resolve(icb_size.height, |val, basis| tree.calc(val, basis));
-        let bottom = inset.bottom.maybe_resolve(icb_size.height, |val, basis| tree.calc(val, basis));
+        let left = inset
+            .left
+            .maybe_resolve(icb_size.width, |val, basis| tree.calc(val, basis));
+        let right = inset
+            .right
+            .maybe_resolve(icb_size.width, |val, basis| tree.calc(val, basis));
+        let top = inset
+            .top
+            .maybe_resolve(icb_size.height, |val, basis| tree.calc(val, basis));
+        let bottom = inset
+            .bottom
+            .maybe_resolve(icb_size.height, |val, basis| tree.calc(val, basis));
         location.x += if is_rtl {
             right.map(|right| -right).or(left).unwrap_or(0.0)
         } else {
@@ -379,7 +457,12 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
     return round_layout_inner(tree, node_id, 0.0, 0.0);
 
     /// Recursive function to apply rounding to all descendents
-    fn round_layout_inner(tree: &mut impl RoundTree, node_id: NodeId, cumulative_x: f32, cumulative_y: f32) {
+    fn round_layout_inner(
+        tree: &mut impl RoundTree,
+        node_id: NodeId,
+        cumulative_x: f32,
+        cumulative_y: f32,
+    ) {
         let unrounded_layout = tree.get_unrounded_layout(node_id);
         let mut layout = unrounded_layout;
 
@@ -391,19 +474,23 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
         layout.location.x = round(cumulative_x) - round(parent_x);
         layout.location.y = round(cumulative_y) - round(parent_y);
         layout.size.width = round(cumulative_x + unrounded_layout.size.width) - round(cumulative_x);
-        layout.size.height = round(cumulative_y + unrounded_layout.size.height) - round(cumulative_y);
+        layout.size.height =
+            round(cumulative_y + unrounded_layout.size.height) - round(cumulative_y);
         layout.scrollbar_size.width = round(unrounded_layout.scrollbar_size.width);
         layout.scrollbar_size.height = round(unrounded_layout.scrollbar_size.height);
-        layout.border.left = round(cumulative_x + unrounded_layout.border.left) - round(cumulative_x);
+        layout.border.left =
+            round(cumulative_x + unrounded_layout.border.left) - round(cumulative_x);
         layout.border.right = round(cumulative_x + unrounded_layout.size.width)
             - round(cumulative_x + unrounded_layout.size.width - unrounded_layout.border.right);
         layout.border.top = round(cumulative_y + unrounded_layout.border.top) - round(cumulative_y);
         layout.border.bottom = round(cumulative_y + unrounded_layout.size.height)
             - round(cumulative_y + unrounded_layout.size.height - unrounded_layout.border.bottom);
-        layout.padding.left = round(cumulative_x + unrounded_layout.padding.left) - round(cumulative_x);
+        layout.padding.left =
+            round(cumulative_x + unrounded_layout.padding.left) - round(cumulative_x);
         layout.padding.right = round(cumulative_x + unrounded_layout.size.width)
             - round(cumulative_x + unrounded_layout.size.width - unrounded_layout.padding.right);
-        layout.padding.top = round(cumulative_y + unrounded_layout.padding.top) - round(cumulative_y);
+        layout.padding.top =
+            round(cumulative_y + unrounded_layout.padding.top) - round(cumulative_y);
         layout.padding.bottom = round(cumulative_y + unrounded_layout.size.height)
             - round(cumulative_y + unrounded_layout.size.height - unrounded_layout.padding.bottom);
 
@@ -471,7 +558,10 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
 
 /// Creates a layout for this node and its children, recursively.
 /// Each hidden node has zero size and is placed at the origin
-pub fn compute_hidden_layout(tree: &mut (impl LayoutPartialTree + CacheTree), node: NodeId) -> LayoutOutput {
+pub fn compute_hidden_layout(
+    tree: &mut (impl LayoutPartialTree + CacheTree),
+    node: NodeId,
+) -> LayoutOutput {
     // Clear cache and set zeroed-out layout for the node
     tree.cache_clear(node);
     tree.set_unrounded_layout(node, &Layout::with_order(0));
@@ -489,7 +579,7 @@ pub fn compute_hidden_layout(tree: &mut (impl LayoutPartialTree + CacheTree), no
 pub mod detailed_info {
     #[cfg(feature = "grid")]
     pub use super::grid::{
-        DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, GridLineNames, GridLineNamesIter,
+        DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, GridLineNames,
+        GridLineNamesIter,
     };
 }
-

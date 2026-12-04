@@ -194,8 +194,6 @@ impl Builder {
         #[allow(unused_mut)]
         let mut builder = Self::from_env();
 
-
-
         builder
     }
 

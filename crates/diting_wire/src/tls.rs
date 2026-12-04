@@ -14,10 +14,10 @@ use std::borrow::Cow;
 
 /// Re-exports of TLS-related types from `btls` for public use.
 pub use btls::ssl::{ExtensionType, KeyShare};
-/// The stream [`connect_stream`] hands back.
-pub use tokio_btls::SslStream;
 use bytes::{BufMut, Bytes, BytesMut};
 use compress::CertificateCompressor;
+/// The stream [`connect_stream`] hands back.
+pub use tokio_btls::SslStream;
 
 /// TLS client handshake over an already-connected stream, verified against
 /// the roots the HTTP clients use (bundled webpki roots). For transports that

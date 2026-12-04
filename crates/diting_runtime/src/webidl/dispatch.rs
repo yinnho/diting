@@ -56,6 +56,9 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::dom_patches_api::dom_patches_external_refs());
     refs.extend(super::collections_api::collections_external_refs());
     refs.extend(super::docmisc_api::docmisc_external_refs());
+    refs.extend(super::attributes_api::attributes_external_refs());
+    refs.extend(super::xpath_api::xpath_external_refs());
+    refs.extend(super::uievent_api::uievent_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

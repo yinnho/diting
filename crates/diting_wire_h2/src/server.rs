@@ -374,7 +374,6 @@ where
     B: Buf,
 {
     fn handshake2(io: T, builder: Builder) -> Handshake<T, B> {
-
         // Create the codec.
         let mut codec = Codec::new(io);
 
@@ -394,11 +393,7 @@ where
         // Create the handshake future.
         let state = Handshaking::Flushing(Flush::new(codec));
 
-
-        Handshake {
-            builder,
-            state,
-        }
+        Handshake { builder, state }
     }
 
     /// Accept the next incoming request on this connection.
@@ -585,7 +580,6 @@ where
         self.connection.num_wired_streams()
     }
 }
-
 
 impl<T, B> fmt::Debug for Connection<T, B>
 where
@@ -1441,7 +1435,7 @@ where
     type Output = Result<Connection<T, B>, crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
- // XXX(eliza): T_T
+        // XXX(eliza): T_T
         tracing::trace!(state = ?self.state);
 
         loop {
@@ -1460,9 +1454,7 @@ where
                             flushed
                         }
                     };
-                    self.state = Handshaking::ReadingPreface(
-                        ReadPreface::new(codec),
-                    );
+                    self.state = Handshaking::ReadingPreface(ReadPreface::new(codec));
                 }
                 Handshaking::ReadingPreface(read) => {
                     let codec = ready!(Pin::new(read).poll(cx)?);
@@ -1593,7 +1585,6 @@ impl Peer {
 
 impl proto::Peer for Peer {
     type Poll = Request<()>;
-
 
     /*
     fn is_server() -> bool {

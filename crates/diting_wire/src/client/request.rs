@@ -378,9 +378,6 @@ impl RequestBuilder {
         self
     }
 
-
-
-
     /// Set the request body.
     pub fn body<T: Into<Body>>(mut self, body: T) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
@@ -388,7 +385,6 @@ impl RequestBuilder {
         }
         self
     }
-
 
     /// Set HTTP version
     pub fn version(mut self, version: Version) -> RequestBuilder {
@@ -408,7 +404,6 @@ impl RequestBuilder {
         }
         self
     }
-
 
     /// Sets if this request will announce that it accepts gzip encoding.
     #[cfg(feature = "gzip")]
