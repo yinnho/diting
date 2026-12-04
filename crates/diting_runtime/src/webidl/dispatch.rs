@@ -105,6 +105,10 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::screen_cdp_d1h::screen_cdp_d1h_external_refs());
     refs.extend(super::clone_worker_d1h::clone_worker_d1h_external_refs());
     refs.extend(super::sanitizer_d1h::sanitizer_d1h_external_refs());
+    refs.extend(super::extras_api_d1i::extras_api_d1i_external_refs());
+    refs.extend(super::forms_act_d1i::forms_act_d1i_external_refs());
+    refs.extend(super::history_mo_d1i::history_mo_d1i_external_refs());
+    refs.extend(super::inner_text_d1i::inner_text_d1i_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

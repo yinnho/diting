@@ -11,6 +11,9 @@ mod webapi_finalize {
 mod webapi_reflect {
     include!("src/webapi/reflect_gen.rs");
 }
+mod webapi_extras {
+    include!("src/webapi/extras_gen.rs");
+}
 
 // Snapshot scripts, in load order (table order = execution order). All run
 // in one realm inside the snapshot runtime; each script only declares
@@ -38,15 +41,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase B3b + D1a + D1c + D1d + D1f + D1g: 15 native Rust hooks run right after
     // `bootstrap.js` (retired 15 JS files incl. `console_format.js`, `console_face.js`).
     ("event_classes.js", include_str!("js/event_classes.js")),
-    // Phase D1a + D1f: `install_lift_slot` + `install_error_face` + `install_abort_signals`
-    // run in native Rust right after `event_classes.js` (retired 3 JS files).
-    // god-file split (domcore ratchet repay, innerText machinery): the UA tag
-    // tables + cascade pocket-read + block/cell separator walk. Pure helpers;
-    // the sole consumer is domcore's innerText getter, at call time through
-    // the d()-published hidden globals. Right before domcore.js.
-    ("inner_text.js", include_str!("js/inner_text.js")),
-    // Phase D1g: `install_wrap_lifetime` runs in native Rust right after `inner_text.js`
-    // (retired `wrap_lifetime.js`).
+    // Phase D1a + D1f + D1g + D1i: `install_lift_slot` + `install_error_face` +
+    // `install_abort_signals` + `install_inner_text` + `install_wrap_lifetime` run
+    // in native Rust right after `event_classes.js` (retired 5 JS files).
     ("domhit.js", include_str!("js/domhit.js")),
     ("domcore.js", include_str!("js/domcore.js")),
     // Phase D1c + D1d + D1g + D1h: `install_domwrap`, `install_domtokenlist`,
@@ -121,16 +118,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // websocket.js, filereader.js, bootstrap's atob/init legs) — order-free;
     // _percentDecodeToBytes is file-private (in-zone sole consumer).
     ("fetch_helpers.js", include_str!("js/fetch_helpers.js")),
-    // god-file split (刀25, History API family): the functional History
-    // IIFE — session-history stack + push/replace/go/back/forward +
-    // popstate/hashchange dispatch + the __diting_history CDP accessor.
-    // MUST stay before navigation.js (captures history.pushState at load)
-    // and interface_sweep.js (reads the singleton at load); both load
-    // later in this order. __virtualUrl stays bootstrap's — Location and
-    // __diting_init touch it via member form.
-    ("history_api.js", include_str!("js/history_api.js")),
-    // Phase D1h: `install_structured_clone` runs in native Rust right after `history_api.js`
-    // (retired `structured_clone.js`).
+    // Phase D1h + D1i: `install_history_api` + `install_structured_clone` run in
+    // native Rust right after `fetch_helpers.js` (retired `history_api.js`, `structured_clone.js`).
     // god-file split (刀27, Intl/Date persona family): TZ/locale derivation
     // + Intl.DateTimeFormat proxy + Date prototype wall-clock wraps + the
     // __ditingNativeOf disguise map + the Function.prototype.toString
@@ -176,29 +165,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // __iframeBlankLoad) call the walkers at runtime; _loadIframeSrc is an
     // instance member. Registry is file-private.
     ("iframe_registry.js", include_str!("js/iframe_registry.js")),
-    // Phase D1a + D1c + D1d + D1e + D1f + D1g: 12 native Rust hooks run right after
-    // `iframe_registry.js` (retired 12 JS files incl. `url_face.js`).
-    ("mutation_observer.js", include_str!("js/mutation_observer.js")),
-    // Phase D1a + D1c + D1d: `install_resize_observer` + `install_node_filter` run
-    // in native Rust right after `mutation_observer.js` (retired `resize_observer.js`,
-    // `node_filter.js`, and dead `performance_observer.js`).
-    // god-file split (刀60, form activation belt): the pre/post click
-    // activation machinery — lazy prototype-setter cache (bypasses instance
-    // traps like React's _valueTracker), flip/cancel/commit triplet,
-    // _postClickActivation (label/link/submit). Pure function family, zero
-    // installs; bootstrap's trusted-CDP block and details_summary/event_hooks/
-    // domcore call at runtime. Zone refs out to bootstrap-published names
-    // are runtime reads.
-    // god-file split (刀67, form control semantics): submitter validator,
-    // label association (_LABELABLE + _labeledControl), the CDP
-    // trusted-click dispatch (flip via form_activation triplet), the
-    // fieldset-disabled chain (first-legend rule) and _fireBlurFamily
-    // (focus switch-away leg). Zero installs, zero marking; consumers
-    // (domcore, form_activation, interaction_handlers) all runtime reads.
-    ("form_controls.js", include_str!("js/form_controls.js")),
-    ("form_activation.js", include_str!("js/form_activation.js")),
-    // Phase D1c + D1e: `install_form_state` + `install_dom_query` run in native Rust
-    // right after `form_activation.js` (retired `form_state.js`, `dom_query.js`).
+    // Phase D1a + D1c + D1d + D1e + D1f + D1g + D1i: 19 native Rust hooks run right
+    // after `iframe_registry.js` (retired 20 JS files incl. `mutation_observer.js`,
+    // `form_controls.js`, `form_activation.js`).
     // god-file split (刀63, persona fingerprint): _fpRand/_fpPlatform/
     // _getFp/_fp + the mutable seed/cache pair. bootstrap's init and
     // persona-apply WRITE _fpSeed/_fpCache through the a()-published
@@ -321,15 +290,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // #291 / #226 splits: message_port and the fetch-settlement registry —
     // both only touch bootstrap-defined bindings, and only at call time.
     ("message_port.js", include_str!("js/message_port.js")),
-    // Phase B3b-2 + D1d + D1f: `install_fetch_probe` + `apply_global_surface` +
-    // `install_media_late` run in native Rust right after `message_port.js`
-    // (retired `fetch_probe.js`, `global_surface.js`, `media_late.js`).
-    // 300015 P3: Chrome-exact toDataURL/toBlob bytes for blank canvases
-    // (generated — see the file header). Wraps bootstrap's toDataURL; must
-    // load before the sweep so the wrappers get native-marked with the rest.
-    ("canvas_face.js", include_str!("js/canvas_face.js")),
-    // Phase B3b-2: `apply_interface_sweep` runs in native Rust right after `canvas_face.js`
-    // (retired `interface_sweep.js`).
+    // Phase B3b-2 + D1d + D1f + D1i: `install_fetch_probe` + `apply_global_surface` +
+    // `install_media_late` + `install_canvas_face` + `apply_interface_sweep` run in
+    // native Rust right after `message_port.js` (retired 5 JS files incl. `canvas_face.js`).
     // Load after the sweep: the CSSOM rule classes, scheduler & friends are minted by
     // global_surface; adopted_sheets wraps the sheet methods css_rules installs.
     ("css_rules.js", include_str!("js/css_rules.js")),
@@ -359,19 +322,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // native Rust right after `navigation.js` (retired `client_rects.js`, `native_clone.js`).
     // Host hooks for the native EventTarget core (needs Node/Event from bootstrap).
     ("event_hooks.js", include_str!("js/event_hooks.js")),
-    // Phase D1a: `install_video_color_space` + `install_idb_version_change_event` run in native
-    // Rust right after `event_hooks.js` (retired `videoframe_gaps.js`, `idb_gaps.js`).
-    // 刀69: WebGL extension objects (GENERATED from the Chrome capture; getExtension reads it at call time).
-    ("webgl_ext.js", include_str!("js/webgl_ext.js")),
-    // Phase D1a + D1b + D1c + D1h: `install_speech_gaps` + `install_interest_for` +
-    // `install_sanitizer` + `install_tail_members` + `install_svg_tags` run in native
-    // Rust right after `webgl_ext.js` (retired 5 JS files incl. `sanitizer.js`).
-    // 刀77: real reflectors for the SVG interfaces that were pure stubs (GENERATED from the Chrome capture).
-    ("svg_filters.js", include_str!("js/svg_filters.js")),
-    // Phase B + D1a: Rust hooks run right after `svg_filters.js` (`apply_ctor_ladders`,
-    // `apply_lift_own`, `apply_demote_own` + `install_demote_own_fn`, `install_internal_names`,
-    // `apply_hide_priv`, `apply_mixin_fix`, `patch_missing_segment`, `install_text_cue`,
-    // `apply_method_ladders`, `apply_sym_fix`, `apply_window_extras`), replacing 12 retired JS files.
+    // Phase B + D1a + D1b + D1c + D1h + D1i: ALL post-event_hooks native Rust passes
+    // run right after `event_hooks.js` (retired 21 JS files incl. `webgl_ext.js`,
+    // `sanitizer.js`, `svg_filters.js` — ZERO generated JS files left!).
     // Chrome 157 sync HTML insertion (setHTML and the *HTML twins).
     ("html_insert.js", include_str!("js/html_insert.js")),
     // Phase B + D1c: `install_pi_attrs` + final Rust sweep hooks run right after
@@ -392,6 +345,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/webapi/tables_gen.rs");
     println!("cargo:rerun-if-changed=src/webapi/finalize_gen.rs");
     println!("cargo:rerun-if-changed=src/webapi/reflect_gen.rs");
+    println!("cargo:rerun-if-changed=src/webapi/extras_gen.rs");
     println!("cargo:rerun-if-env-changed=DITING_REFLECT_OFF");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -602,6 +556,7 @@ fn main() {
 
     diting_runtime::webidl::register_embedder_registry(&webapi_tables::REGISTRY);
     diting_runtime::webidl::register_window_order(webapi_finalize::WINDOW_ORDER);
+    diting_runtime::webidl::register_extras_host(webapi_extras::EXTRAS_HOST);
     diting_runtime::webidl::register_reflect_host(diting_runtime::webidl::ReflectHost {
         specs: webapi_reflect::SPECS,
         read_tag_and_attr: |_, _, _| None,
@@ -629,8 +584,7 @@ fn main() {
             diting_runtime::webidl::install_lift_slot(cs, global);
             diting_runtime::webidl::install_error_face(cs, global);
             diting_runtime::webidl::install_abort_signals(cs, global);
-        }),
-        ("inner_text.js", |cs, global| {
+            diting_runtime::webidl::install_inner_text(cs, global);
             diting_runtime::webidl::install_wrap_lifetime(cs, global);
         }),
         ("domcore.js", |cs, global| {
@@ -657,7 +611,8 @@ fn main() {
         ("bchk_apis.js", |cs, global| {
             diting_runtime::webidl::install_screen_viewport(cs, global);
         }),
-        ("history_api.js", |cs, global| {
+        ("fetch_helpers.js", |cs, global| {
+            diting_runtime::webidl::install_history_api(cs, global);
             diting_runtime::webidl::install_structured_clone(cs, global);
         }),
         ("intl_date_persona.js", |cs, global| {
@@ -685,12 +640,11 @@ fn main() {
             diting_runtime::webidl::install_window_misc(cs, global);
             diting_runtime::webidl::install_nodelist(cs, global);
             diting_runtime::webidl::install_url_face(cs, global);
-        }),
-        ("mutation_observer.js", |cs, global| {
+            diting_runtime::webidl::install_mutation_observer(cs, global);
             diting_runtime::webidl::install_resize_observer(cs, global);
             diting_runtime::webidl::install_node_filter(cs, global);
-        }),
-        ("form_activation.js", |cs, global| {
+            diting_runtime::webidl::install_form_controls(cs, global);
+            diting_runtime::webidl::install_form_activation(cs, global);
             diting_runtime::webidl::install_form_state(cs, global);
             diting_runtime::webidl::install_dom_query(cs, global);
         }),
@@ -753,8 +707,7 @@ fn main() {
             diting_runtime::webidl::install_fetch_probe(cs, global);
             diting_runtime::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
             diting_runtime::webidl::install_media_late(cs, global);
-        }),
-        ("canvas_face.js", |cs, global| {
+            diting_runtime::webidl::install_canvas_face(cs, global);
             diting_runtime::webidl::apply_interface_sweep(cs, global);
         }),
         ("css_rules.js", |cs, global| {
@@ -770,15 +723,13 @@ fn main() {
         ("event_hooks.js", |cs, global| {
             diting_runtime::webidl::install_video_color_space(cs, global);
             diting_runtime::webidl::install_idb_version_change_event(cs, global);
-        }),
-        ("webgl_ext.js", |cs, global| {
+            diting_runtime::webidl::install_webgl_ext(cs, global);
             diting_runtime::webidl::install_speech_gaps(cs, global);
             diting_runtime::webidl::install_interest_for(cs, global);
             diting_runtime::webidl::install_sanitizer(cs, global);
             diting_runtime::webidl::install_tail_members(cs, global);
             diting_runtime::webidl::install_svg_tags(cs, global);
-        }),
-        ("svg_filters.js", |cs, global| {
+            diting_runtime::webidl::install_svg_filters(cs, global);
             let fin = &webapi_finalize::FINALIZE;
             diting_runtime::webidl::apply_ctor_ladders(cs, global);
             diting_runtime::webidl::apply_lift_own(cs, global, fin.lift_rw, fin.lift_ro);

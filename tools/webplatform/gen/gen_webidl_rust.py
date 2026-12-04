@@ -38,7 +38,12 @@ BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "bind
 DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "tables_gen.rs")
 DEFAULT_FINALIZE_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "finalize_gen.rs")
 DEFAULT_REFLECT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "reflect_gen.rs")
+DEFAULT_EXTRAS_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "extras_gen.rs")
 HTMLREFLECT_TRUTH_157 = os.path.join(WP, "chrome", "htmlreflect-truth-157.json")
+CANVAS_BLANK_CONSTS = os.path.join(WP, "chrome", "xhs-chrome-blank-consts.json")
+WEBGL_EXT_157 = os.path.join(WP, "chrome", "webgl-ext-truth-157.json")
+WEBGL_EXT_157_METAL = os.path.join(WP, "chrome", "webgl-ext-truth-157-metal.json")
+SVG_FILTERS_157 = os.path.join(WP, "chrome", "svg-filters-truth-157.json")
 
 # Pure V8 ECMAScript intrinsics (never declared as WebIDL interfaces).
 ECMASCRIPT_BUILTINS = {
@@ -1582,6 +1587,179 @@ def generate_reflect():
     return "\n".join(out), {"reflect_specs": len(spec_lines), "reflect_ifaces": len(plan_lines)}
 
 
+def generate_extras():
+    # 1. Blank canvas Chrome-exact readout data URLs (replaces canvas_face.js / gen_canvas_face.py)
+    consts = json.load(open(CANVAS_BLANK_CONSTS, encoding="utf-8"))
+    canvas_rows = []
+    for dim, formats in consts.items():
+        for fmt, url in formats.items():
+            canvas_rows.append(
+                f"    CanvasBlankConst {{ fmt: {rust_str(fmt)}, dims: {rust_str(dim)}, data_url: {rust_str(url)} }},"
+            )
+
+    # 2. WebGL extension specifications (replaces webgl_ext.js / gen_webgl_ext.py)
+    gl_d = json.load(open(WEBGL_EXT_157, encoding="utf-8"))
+    gl_d2 = json.load(open(WEBGL_EXT_157_METAL, encoding="utf-8")) if os.path.exists(WEBGL_EXT_157_METAL) else None
+    gl_optional = {
+        ("OESVertexArrayObject", "bindVertexArrayOES"),
+        ("OESVertexArrayObject", "deleteVertexArrayOES"),
+        ("OESVertexArrayObject", "isVertexArrayOES"),
+    }
+    gl_table = {}
+    for src in [gl_d] + ([gl_d2] if gl_d2 else []):
+        for key in ("gl1", "gl2"):
+            for name, v in src[key].items():
+                ent = (v["tag"][len("[object "):-1], v["members"])
+                if name in gl_table and gl_table[name] != ent:
+                    sys.exit(f"extension {name} differs between capture legs")
+                gl_table[name] = ent
+    gl_rows = []
+    for name in sorted(gl_table):
+        tag, members = gl_table[name]
+        m_rows = []
+        for k, kind, val, _fl in members:
+            is_method = kind != "n"
+            nreq = 0 if (is_method and (tag, k) in gl_optional) else int(val)
+            m_rows.append(
+                f"        WebGlExtMember {{ name: {rust_str(k)}, is_method: {'true' if is_method else 'false'}, val: {int(val)}, nreq: {nreq} }},"
+            )
+        m_body = "\n" + "\n".join(m_rows) + "\n    " if m_rows else ""
+        gl_rows.append(
+            f"    WebGlExtSpec {{ ext_name: {rust_str(name)}, iface_tag: {rust_str(tag)}, members: &[{m_body}] }},"
+        )
+
+    # 3. SVG filter animated reflectors (replaces svg_filters.js / gen_svg_filters.py)
+    svg_d = json.load(open(SVG_FILTERS_157, encoding="utf-8"))
+    shape_t = json.load(open(SHAPE_157, encoding="utf-8"))
+    svg_kw = {
+        "SVGFEBlendElement.mode": {"normal": 1, "multiply": 2, "screen": 3, "darken": 4, "lighten": 5, "overlay": 6, "color-dodge": 7, "color-burn": 8, "hard-light": 9, "soft-light": 10, "difference": 11, "exclusion": 12, "hue": 13, "saturation": 14, "color": 15, "luminosity": 16},
+        "SVGFEColorMatrixElement.type": {"matrix": 1, "saturate": 2, "hueRotate": 3, "luminanceToAlpha": 4},
+        "SVGFECompositeElement.operator": {"over": 1, "in": 2, "out": 3, "atop": 4, "xor": 5, "arithmetic": 6},
+        "SVGFEConvolveMatrixElement.edgeMode": {"duplicate": 1, "wrap": 2, "none": 3},
+        "SVGFEDisplacementMapElement.xChannelSelector": {"R": 1, "G": 2, "B": 3, "A": 4},
+        "SVGFEDisplacementMapElement.yChannelSelector": {"R": 1, "G": 2, "B": 3, "A": 4},
+        "SVGFEMorphologyElement.operator": {"erode": 1, "dilate": 2},
+        "SVGFETurbulenceElement.type": {"fractalNoise": 1, "turbulence": 2},
+        "SVGFETurbulenceElement.stitchTiles": {"stitch": 1, "noStitch": 2},
+        "SVGTextPathElement.method": {"align": 1, "stretch": 2},
+        "SVGTextPathElement.spacing": {"auto": 1, "exact": 2},
+        "SVGMaskElement.maskUnits": {"userSpaceOnUse": 1, "objectBoundingBox": 2},
+        "SVGMaskElement.maskContentUnits": {"userSpaceOnUse": 1, "objectBoundingBox": 2},
+        "SVGFilterElement.filterUnits": {"userSpaceOnUse": 1, "objectBoundingBox": 2},
+        "SVGFilterElement.primitiveUnits": {"userSpaceOnUse": 1, "objectBoundingBox": 2},
+        "SVGComponentTransferFunctionElement.type": {"identity": 1, "table": 2, "discrete": 3, "linear": 4, "gamma": 5},
+    }
+    svg_pairs = {
+        "stdDeviationX": ("stdDeviation", 0), "stdDeviationY": ("stdDeviation", 1),
+        "kernelUnitLengthX": ("kernelUnitLength", 0), "kernelUnitLengthY": ("kernelUnitLength", 1),
+        "baseFrequencyX": ("baseFrequency", 0), "baseFrequencyY": ("baseFrequency", 1),
+        "radiusX": ("radius", 0), "radiusY": ("radius", 1),
+        "orderX": ("order", 0), "orderY": ("order", 1),
+    }
+    svg_len_def = {
+        "SVGMaskElement": {"x": (-10.0, 2), "y": (-10.0, 2), "width": (120.0, 2), "height": (120.0, 2)},
+        "SVGFilterElement": {"x": (-10.0, 2), "y": (-10.0, 2), "width": (120.0, 2), "height": (120.0, 2)},
+    }
+    svg_rows = []
+    svg_member_count = 0
+    for iface, mem in svg_d.items():
+        if iface.startswith("__"):
+            continue
+        order = [m for m in shape_t[iface]["order"] if m in mem and "const" not in mem[m]]
+        m_rows = []
+        for m in order:
+            x = mem[m]
+            if "c" in x:
+                c = x["c"]
+                b = x.get("b") or ["val", None]
+                attr, pi = svg_pairs.get(m, ("in" if m == "in1" else m, None))
+                pi_rs = f"Some({pi})" if pi is not None else "None"
+                if c == "SVGAnimatedEnumeration":
+                    kw = svg_kw.get(f"{iface}.{m}") or svg_kw.get(f"SVGComponentTransferFunctionElement.{m}", {})
+                    kw_rs = ", ".join(f"({rust_str(kk)}, {int(vv)})" for kk, vv in kw.items())
+                    mx = max(kw.values()) if kw else 0
+                    kind_rs = f"SvgFilterKind::Enum {{ def: {int(b[1])}, max: {mx}, kw: &[{kw_rs}] }}"
+                elif c == "SVGAnimatedString":
+                    kind_rs = "SvgFilterKind::Str"
+                elif c == "SVGAnimatedNumber":
+                    kind_rs = f"SvgFilterKind::Num {{ def: {float(b[1])!r}, pair_idx: {pi_rs} }}"
+                elif c == "SVGAnimatedInteger":
+                    kind_rs = f"SvgFilterKind::Int {{ def: {int(b[1])}, pair_idx: {pi_rs} }}"
+                elif c == "SVGAnimatedBoolean":
+                    kind_rs = f"SvgFilterKind::Bool {{ def: {'true' if b[1] else 'false'} }}"
+                elif c == "SVGAnimatedNumberList":
+                    kind_rs = "SvgFilterKind::NumList"
+                elif c == "SVGAnimatedPreserveAspectRatio":
+                    kind_rs = "SvgFilterKind::Par"
+                elif c == "SVGAnimatedRect":
+                    kind_rs = "SvgFilterKind::Rect"
+                elif c == "SVGStringList":
+                    kind_rs = "SvgFilterKind::StrList"
+                elif c == "SVGAnimatedLength":
+                    kind_rs = f"SvgFilterKind::Len {{ def_val: {float(b[2])!r}, def_unit: {int(b[1])}, pct_flag: false }}"
+                else:
+                    continue
+                m_rows.append(f"        SvgFilterMember {{ name: {rust_str(m)}, attr: {rust_str(attr)}, kind: {kind_rs} }},")
+            elif "err" in x and m in ("x", "y", "width", "height"):
+                dv, du = svg_len_def.get(iface, {}).get(m, (0.0, 2))
+                kind_rs = f"SvgFilterKind::Len {{ def_val: {float(dv)!r}, def_unit: {int(du)}, pct_flag: true }}"
+                m_rows.append(f"        SvgFilterMember {{ name: {rust_str(m)}, attr: {rust_str(m)}, kind: {kind_rs} }},")
+            elif "t" in x and x["t"] in ("string", "boolean", "number"):
+                tp = x["t"]
+                if tp == "string":
+                    kind_rs = f"SvgFilterKind::PlainStr {{ def: {rust_str(x['v'])} }}"
+                elif tp == "boolean":
+                    kind_rs = f"SvgFilterKind::PlainBool {{ def: {'true' if x['v'] else 'false'} }}"
+                else:
+                    kind_rs = f"SvgFilterKind::PlainNum {{ def: {float(x['v'])!r} }}"
+                m_rows.append(f"        SvgFilterMember {{ name: {rust_str(m)}, attr: {rust_str(m)}, kind: {kind_rs} }},")
+        if m_rows:
+            svg_member_count += len(m_rows)
+            m_body = "\n" + "\n".join(m_rows) + "\n    "
+            svg_rows.append(f"    SvgFilterIfaceSpec {{ iface: {rust_str(iface)}, members: &[{m_body}] }},")
+
+    out = [
+        "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py --extras` directly from",
+        "// `xhs-chrome-blank-consts.json`, `webgl-ext-truth-157{,-metal}.json`, and",
+        "// `svg-filters-truth-157.json` — DO NOT EDIT.",
+        "",
+        "#[allow(unused_imports)]",
+        "use diting_runtime::webidl::{",
+        "    CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,",
+        "    WebGlExtMember, WebGlExtSpec,",
+        "};",
+        "",
+        "#[rustfmt::skip]",
+        "pub static CANVAS_BLANKS: &[CanvasBlankConst] = &[",
+        *canvas_rows,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "pub static WEBGL_EXTS: &[WebGlExtSpec] = &[",
+        *gl_rows,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "pub static SVG_FILTERS: &[SvgFilterIfaceSpec] = &[",
+        *svg_rows,
+        "];",
+        "",
+        "#[allow(dead_code)]",
+        "pub const EXTRAS_HOST: ExtrasHost = ExtrasHost {",
+        "    canvas_blanks: CANVAS_BLANKS,",
+        "    webgl_exts: WEBGL_EXTS,",
+        "    svg_filters: SVG_FILTERS,",
+        "};",
+        "",
+    ]
+    return "\n".join(out), {
+        "canvas_blanks": len(canvas_rows),
+        "webgl_exts": len(gl_rows),
+        "svg_filter_ifaces": len(svg_rows),
+        "svg_filter_members": svg_member_count,
+    }
+
+
 def main():
     args = sys.argv[1:]
     mode_override = None
@@ -1589,6 +1767,7 @@ def main():
     out_path = DEFAULT_OUT
     finalize_only = None
     reflect_only = None
+    extras_only = None
     explicit_out = False
     i = 0
     while i < len(args):
@@ -1608,6 +1787,13 @@ def main():
                 i += 2
             else:
                 reflect_only = DEFAULT_REFLECT_OUT
+                i += 1
+        elif args[i] == "--extras":
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                extras_only = args[i + 1]
+                i += 2
+            else:
+                extras_only = DEFAULT_EXTRAS_OUT
                 i += 1
         elif args[i] == "--report":
             report = True
@@ -1637,12 +1823,22 @@ def main():
             print(json.dumps(rstats, indent=2))
         return
 
+    if extras_only is not None:
+        ecode, estats = generate_extras()
+        if extras_only != "-":
+            os.makedirs(os.path.dirname(os.path.abspath(extras_only)), exist_ok=True)
+            with open(extras_only, "w", encoding="utf-8") as f:
+                f.write(ecode)
+        if report:
+            print(json.dumps(estats, indent=2))
+        return
+
     code, stats = generate(mode_override)
     if out_path != "-":
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(code)
-    # When run with default paths (no explicit out path), regenerate finalize_gen.rs & reflect_gen.rs too.
+    # When run with default paths (no explicit out path), regenerate all checked-in Rust tables too.
     if not explicit_out and mode_override is None:
         fcode, fstats = generate_finalize()
         with open(DEFAULT_FINALIZE_OUT, "w", encoding="utf-8") as f:
@@ -1650,8 +1846,12 @@ def main():
         rcode, rstats = generate_reflect()
         with open(DEFAULT_REFLECT_OUT, "w", encoding="utf-8") as f:
             f.write(rcode)
+        ecode, estats = generate_extras()
+        with open(DEFAULT_EXTRAS_OUT, "w", encoding="utf-8") as f:
+            f.write(ecode)
         stats["finalize"] = fstats
         stats["reflect"] = rstats
+        stats["extras"] = estats
     if report:
         print(json.dumps(stats, indent=2))
 

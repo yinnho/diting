@@ -131,6 +131,7 @@ GOD_FILE_GENERATED = {
     "crates/diting_js/src/webapi/tables_gen.rs",
     "crates/diting_js/src/webapi/finalize_gen.rs",
     "crates/diting_js/src/webapi/reflect_gen.rs",
+    "crates/diting_js/src/webapi/extras_gen.rs",
 }
 
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)

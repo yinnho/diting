@@ -44,6 +44,7 @@ pub mod editctx_api;
 pub mod elem_media_d1f;
 pub mod event_subclasses;
 pub mod events_handlers_d1g;
+pub mod extras_api_d1i;
 pub mod fetchapi_api;
 pub mod fetchbody;
 pub mod finalize;
@@ -54,11 +55,14 @@ pub mod finalize_sweeps;
 pub mod finalize_window;
 pub mod fontface_api;
 pub mod fontfaceset_api;
+pub mod forms_act_d1i;
 pub mod headers_api;
+pub mod history_mo_d1i;
 pub mod htmlelement_api;
 pub mod htmlmedia_api;
 pub mod htmlreflect_api;
 pub mod htmlreflect_impl;
+pub mod inner_text_d1i;
 pub mod install;
 pub mod intersection_api;
 pub mod media_rtc_values;
@@ -144,6 +148,11 @@ pub use editctx_api::install_editctx_api;
 pub use elem_media_d1f::{install_element_internals, install_media_late};
 pub use event_subclasses::install_event_subclasses;
 pub use events_handlers_d1g::{install_on_handlers_belt, install_pointer_touch};
+pub use extras_api_d1i::{
+    install_canvas_face, install_svg_filters, install_webgl_ext, register_extras_host,
+    CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,
+    WebGlExtMember, WebGlExtSpec,
+};
 pub use fetchapi_api::install_fetchapi_api;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
@@ -162,9 +171,12 @@ pub use finalize_window::{
     apply_window_identity, install_and_run_window_accessors,
 };
 pub use fontface_api::install_fontface_api;
+pub use forms_act_d1i::{install_form_activation, install_form_controls};
+pub use history_mo_d1i::{install_history_api, install_mutation_observer};
 pub use htmlelement_api::install_htmlelement_api;
 pub use htmlmedia_api::install_htmlmedia_api;
 pub use htmlreflect_api::install_htmlreflect_api;
+pub use inner_text_d1i::install_inner_text;
 pub use install::{install_all, install_segment, patch_missing_segment};
 pub use intersection_api::install_intersection_api;
 pub use notification_api::install_notification_api;

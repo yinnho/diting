@@ -4,6 +4,7 @@
 //! `tools/webplatform/gen/gen_webidl_rust.py` and verified by
 //! `tools/webplatform/check_fresh.sh`.
 
+pub mod extras_gen;
 pub mod finalize_gen;
 pub mod reflect;
 pub mod reflect_gen;

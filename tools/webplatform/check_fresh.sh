@@ -15,7 +15,6 @@ MAJ=$(sed -n 's/^major *= *\([0-9]*\).*/\1/p' crates/diting_env/chrome-target.to
 WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 
 if [ "${1:-}" = "--update" ]; then
-  python3 $WP/gen/gen_canvas_face.py
   python3 $WP/gen/gen_webidl_rust.py
   (cd $WP/chrome && sha *.json > MANIFEST.sha256)
   echo "updated (font metrics regenerate separately: tools/webplatform/regen_font_metrics.sh)"; exit 0
@@ -24,16 +23,9 @@ fi
 fail=0
 # 1. truth files unchanged vs manifest (re-capturing is a deliberate --update)
 (cd $WP/chrome && sha -c MANIFEST.sha256 >/dev/null) || { echo "FAIL: chrome truth differs from MANIFEST.sha256 (run --update if the recapture is deliberate)" >&2; fail=1; }
-# 2. regenerate into a temp dir and diff against the checked-in artifacts
+# 2. Single Chrome 157 WebIDL Rust generator (Phase D1i complete: ZERO generated JS
+# files remain; canvas_face, webgl_ext, and svg_filters live in extras_gen.rs).
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-python3 $WP/gen/gen_canvas_face.py "$tmp" >/dev/null
-for f in canvas_face.js; do
-  if ! diff -q "$tmp/$f" "crates/diting_js/js/$f" >/dev/null; then
-    echo "FAIL: crates/diting_js/js/$f is stale vs its generator" >&2; fail=1
-  fi
-done
-# 3. Single Chrome 157 WebIDL Rust generator (Phase C complete: platform/,
-# platform_bundle.js, gen_iface.py, and bundle.py are all retired).
 python3 $WP/gen/gen_webidl_rust.py "$tmp/tables_gen.rs" >/dev/null
 diff -q "$tmp/tables_gen.rs" crates/diting_js/src/webapi/tables_gen.rs >/dev/null \
   || { echo "FAIL: crates/diting_js/src/webapi/tables_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
@@ -43,6 +35,9 @@ diff -q "$tmp/finalize_gen.rs" crates/diting_js/src/webapi/finalize_gen.rs >/dev
 python3 $WP/gen/gen_webidl_rust.py --reflect "$tmp/reflect_gen.rs" >/dev/null
 diff -q "$tmp/reflect_gen.rs" crates/diting_js/src/webapi/reflect_gen.rs >/dev/null \
   || { echo "FAIL: crates/diting_js/src/webapi/reflect_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
+python3 $WP/gen/gen_webidl_rust.py --extras "$tmp/extras_gen.rs" >/dev/null
+diff -q "$tmp/extras_gen.rs" crates/diting_js/src/webapi/extras_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_js/src/webapi/extras_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 # 3c. font metrics artifact v2 is validated structurally here. Full truth
 # regeneration is the separate font-truth lane because the 145 corpus lives in
 # diting-webplatform-truth, not in ordinary source checkouts.
