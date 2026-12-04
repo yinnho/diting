@@ -814,6 +814,7 @@ mod tests {
                         <th>
                             <span>Name</span>
                             <span role="button" aria-label="Resize column: Name"></span>
+                            <svg role="button" aria-label="Info"></svg>
                             <span aria-hidden="true">
                                 <span role="img" aria-label="caret-up"><svg aria-hidden="true"></svg></span>
                             </span>
@@ -846,7 +847,7 @@ mod tests {
             "visible button text must be preserved: {md}"
         );
         assert!(
-            !md.contains("Resize column") && !md.contains("caret-up"),
+            !md.contains("Resize column") && !md.contains("caret-up") && !md.contains("Info"),
             "th icon buttons and aria-hidden subtree icons must not pollute header: {md}"
         );
         assert!(

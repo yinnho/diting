@@ -20,7 +20,8 @@ pub fn ua_display(tag: &str) -> Display {
         // full-width yellow band and put each <ins>/<del>/<big> on its own
         // line. (pre/xmp/listing/plaintext stay Block.)
         | "mark" | "ins" | "del" | "big" | "s" | "u" | "strike" | "tt" | "samp" | "kbd"
-        | "dfn" | "var" | "cite" | "bdi" | "bdo" => Display::Inline,
+        | "dfn" | "var" | "cite" | "bdi" | "bdo" | "wbr" | "br" | "data" | "output"
+        | "ruby" | "rt" | "rp" | "font" | "acronym" => Display::Inline,
         // Form controls are inline-level per every browser UA sheet, and the
         // inline-flavor matters twice: computed-style fidelity (CSSOM) and
         // the run dispatch — inline-block replaced elements join the text

@@ -103,7 +103,9 @@ fn excluded_from_naming<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
     dom.attribute(node, "aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
         || dom.attribute(node, "hidden").is_some()
-        || primary_role(dom, node).is_some_and(|role| role_matches(role, PRESENTATIONAL_ROLES))
+        || primary_role(dom, node).is_some_and(|role| {
+            role_matches(role, PRESENTATIONAL_ROLES) || role.eq_ignore_ascii_case("button")
+        })
 }
 
 pub(crate) fn image_label<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> &str {
