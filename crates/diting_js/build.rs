@@ -986,6 +986,10 @@ fn main() {
             diting_runtime::webidl::install_sensor_api(cs, global);
             diting_runtime::webidl::install_editctx_api(cs, global);
             diting_runtime::webidl::install_storage_api(cs, global);
+            diting_runtime::webidl::install_fontface_api(cs, global);
+            diting_runtime::webidl::install_treewalker_api(cs, global);
+            diting_runtime::webidl::install_speech_api(cs, global);
+            diting_runtime::webidl::install_intersection_api(cs, global);
         }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);

@@ -25,13 +25,19 @@ pub mod finalize_patches;
 pub mod finalize_surface;
 pub mod finalize_sweeps;
 pub mod finalize_window;
+pub mod fontface_api;
+pub mod fontfaceset_api;
 pub mod install;
+pub mod intersection_api;
 pub mod media_rtc_values;
 pub mod notification_api;
 pub mod reflect;
 pub mod registry;
 pub mod sensor_api;
+pub mod speech_api;
+pub mod speech_types;
 pub mod storage_api;
+pub mod treewalker_api;
 pub mod value_families;
 
 use crate::state::OpState;
@@ -63,14 +69,18 @@ pub use finalize_window::{
     apply_native_final_sweep, apply_window_extras, apply_window_faces, apply_window_flags,
     apply_window_identity, install_and_run_window_accessors,
 };
+pub use fontface_api::install_fontface_api;
 pub use install::{install_all, install_segment, patch_missing_segment};
+pub use intersection_api::install_intersection_api;
 pub use notification_api::install_notification_api;
 pub use reflect::{
     install_reflect_fn, register_reflect_host, ReflectHost, ReflectKind, ReflectSpec,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use sensor_api::install_sensor_api;
+pub use speech_api::install_speech_api;
 pub use storage_api::install_storage_api;
+pub use treewalker_api::install_treewalker_api;
 pub use value_families::install_value_families;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

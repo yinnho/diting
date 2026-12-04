@@ -48,6 +48,11 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::sensor_api::sensor_external_refs());
     refs.extend(super::editctx_api::editctx_external_refs());
     refs.extend(super::storage_api::storage_external_refs());
+    refs.extend(super::fontface_api::fontface_external_refs());
+    refs.extend(super::fontface_api::fontface_extra_external_refs());
+    refs.extend(super::treewalker_api::treewalker_external_refs());
+    refs.extend(super::speech_api::speech_external_refs());
+    refs.extend(super::intersection_api::intersection_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
