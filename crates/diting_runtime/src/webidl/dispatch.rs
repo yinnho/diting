@@ -98,6 +98,13 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::dom_tokens_life_d1g::dom_tokens_life_d1g_external_refs());
     refs.extend(super::events_handlers_d1g::events_handlers_d1g_external_refs());
     refs.extend(super::console_img_d1g::console_img_d1g_external_refs());
+    refs.extend(super::dom_wrap_sel_d1h::dom_wrap_sel_d1h_external_refs());
+    refs.extend(super::css_decl_d1h::css_decl_d1h_external_refs());
+    refs.extend(super::cssom_sheets_d1h::cssom_sheets_d1h_external_refs());
+    refs.extend(super::plugins_d1h::plugins_d1h_external_refs());
+    refs.extend(super::screen_cdp_d1h::screen_cdp_d1h_external_refs());
+    refs.extend(super::clone_worker_d1h::clone_worker_d1h_external_refs());
+    refs.extend(super::sanitizer_d1h::sanitizer_d1h_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

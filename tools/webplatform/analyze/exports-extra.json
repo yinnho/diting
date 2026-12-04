@@ -8,9 +8,6 @@
   "custom_elements.js": [
     "__diting_ceBind"
   ],
-  "domwrap.js": [
-    "_elementClassFor"
-  ],
   "crypto_subtle.js": [
     "b64urlToBytes",
     "bytesToB64url",
@@ -45,12 +42,6 @@
   ],
   "bchk_apis.js": [
     "__diting_fragmentDirective"
-  ],
-  "screen_viewport.js": [
-    "__vpH",
-    "__vpOH",
-    "__vpOW",
-    "__vpW"
   ],
   "intl_date_persona.js": [
     "__ditingLocaleArg"

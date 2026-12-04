@@ -22,11 +22,14 @@ pub mod async_shims_d1d;
 pub mod attributes_api;
 pub mod blob_form_d1e;
 pub mod canvas_api;
+pub mod clone_worker_d1h;
 pub mod collections_api;
 pub mod console_img_d1g;
 pub mod convert;
+pub mod css_decl_d1h;
 pub mod css_dom_d1e;
 pub mod css_rects_d1f;
+pub mod cssom_sheets_d1h;
 pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
@@ -35,6 +38,7 @@ pub mod dom_shims_d1c;
 pub mod dom_shims_d1d;
 pub mod dom_tokens_life_d1g;
 pub mod dom_ua_d1e;
+pub mod dom_wrap_sel_d1h;
 pub mod domsmall_api;
 pub mod editctx_api;
 pub mod elem_media_d1f;
@@ -59,12 +63,15 @@ pub mod install;
 pub mod intersection_api;
 pub mod media_rtc_values;
 pub mod notification_api;
+pub mod plugins_d1h;
 pub mod prelude_bridge;
 pub mod reflect;
 pub mod reflect_elem_specs;
 pub mod registry;
 pub mod request_api;
 pub mod runtime_shims;
+pub mod sanitizer_d1h;
+pub mod screen_cdp_d1h;
 pub mod sensor_api;
 pub mod speech_api;
 pub mod speech_types;
@@ -102,12 +109,15 @@ pub use async_shims_d1d::{
 pub use attributes_api::install_attributes_api;
 pub use blob_form_d1e::{install_blob_file, install_form_data};
 pub use canvas_api::install_canvas_api;
+pub use clone_worker_d1h::{install_sharedworker, install_structured_clone};
 pub use collections_api::install_collections_api;
 pub use console_img_d1g::{install_console_format, install_image_bitmap};
+pub use css_decl_d1h::install_css_style_decl;
 pub use css_dom_d1e::{
     install_css_decl_door, install_css_names, install_dataset_style, install_list_reflect,
 };
 pub use css_rects_d1f::{install_client_rects, install_css_register};
+pub use cssom_sheets_d1h::{install_adopted_sheets, install_cssom_sheets};
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
@@ -128,6 +138,7 @@ pub use dom_tokens_life_d1g::{install_domtokenlist, install_wrap_lifetime};
 pub use dom_ua_d1e::{
     install_blob_urls, install_dom_query, install_interaction_handlers, install_ua_helpers,
 };
+pub use dom_wrap_sel_d1h::{install_domwrap, install_input_selection};
 pub use domsmall_api::install_domsmall_api;
 pub use editctx_api::install_editctx_api;
 pub use elem_media_d1f::{install_element_internals, install_media_late};
@@ -157,6 +168,7 @@ pub use htmlreflect_api::install_htmlreflect_api;
 pub use install::{install_all, install_segment, patch_missing_segment};
 pub use intersection_api::install_intersection_api;
 pub use notification_api::install_notification_api;
+pub use plugins_d1h::install_plugins;
 pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
     install_reflect_fn, register_reflect_host, ConstGetterVal, ReflectEntry, ReflectHost,
@@ -168,6 +180,8 @@ pub use runtime_shims::{
     install_network_information, install_node_filter, install_raf, install_secure_context,
     install_swc_stub,
 };
+pub use sanitizer_d1h::install_sanitizer;
+pub use screen_cdp_d1h::{install_cdp_emulation, install_screen_viewport};
 pub use sensor_api::install_sensor_api;
 pub use speech_api::install_speech_api;
 pub use storage_api::install_storage_api;

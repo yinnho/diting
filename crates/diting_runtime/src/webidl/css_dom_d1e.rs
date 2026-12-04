@@ -382,7 +382,8 @@ fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn sp_pull(scope: &mut v8::PinScope<'_, '_>, t: Local<v8::Object>) {
+fn sp_pull<'s>(scope: &mut v8::PinScope<'s, '_>, t: Local<'s, v8::Object>) {
+    super::css_decl_d1h::css_decl_pull(scope, t);
     let pk = v8::String::new(scope, "_pull").unwrap();
     if let Some(pf) = t
         .get(scope, pk.into())

@@ -1,0 +1,803 @@
+//! Phase D1h: DOM wrapper birth/identity machinery and input text-selection / date sanitization.
+//!
+//! Replaces:
+//! - `domwrap.js`
+//! - `input_selection.js`
+
+use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::dom_shims_d1c::install_hidden_val;
+use super::finalize_window::{make_native_fn, wm_get, RawCb};
+use super::tail_chrome157::make_ctor;
+use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, new_wm, read_patch_slot};
+
+pub(super) fn mk_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cb: RawCb,
+    name: &str,
+    len: i32,
+    data: Local<'s, v8::Value>,
+) -> Local<'s, v8::Function> {
+    make_native_fn(scope, cb, name, len, Some(data)).unwrap()
+}
+
+pub(super) fn mk_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cb: RawCb,
+    name: &str,
+    len: i32,
+    data: Local<'s, v8::Value>,
+) -> Local<'s, v8::Function> {
+    make_ctor(scope, cb, name, len, Some(data)).unwrap()
+}
+
+pub(super) fn def_acc_data<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Object>,
+    name: &str,
+    getter: RawCb,
+    setter: Option<RawCb>,
+    data: Option<Local<'s, v8::Value>>,
+) {
+    let gn = format!("get {name}");
+    let g = make_native_fn(scope, getter, &gn, 0, data);
+    let s = setter.and_then(|cb| {
+        let sn = format!("set {name}");
+        make_native_fn(scope, cb, &sn, 1, data)
+    });
+    let k: Local<v8::Name> = v8_str(scope, name).into();
+    define_accessor(scope, proto, k, g, s);
+}
+
+pub(crate) fn dom_wrap_sel_d1h_external_refs() -> [RawCb; 9] {
+    [
+        cb_element_class_for,
+        cb_wrap,
+        cb_wrap_el,
+        cb_doc_get,
+        cb_doc_set,
+        cb_ns_mirror_selection,
+        cb_ns_is_text_entry,
+        cb_ns_sanitize_date_value,
+        cb_date_draft_base,
+    ]
+}
+
+// ============================================================================
+// 1. domwrap.js
+// ============================================================================
+
+fn read_slot_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+) -> Option<Local<'s, v8::Object>> {
+    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn element_class_for_impl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Object>,
+    nid: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let tag_val = ops.and_then(|o| call_method(scope, o, "op_tag_name", &[nid]));
+    let dom_native = get_prop(scope, global, "__diting_domNative")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let elem_fallback =
+        get_prop(scope, global, "Element").unwrap_or_else(|| v8::undefined(scope).into());
+    let html_elem_fallback = dom_native
+        .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
+        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        .unwrap_or(elem_fallback);
+
+    if let Some(tv) = tag_val {
+        if tv.is_string() {
+            let tag = tv.to_rust_string_lossy(scope);
+            if tag == "FORM" {
+                if let Some(hf) = dom_native
+                    .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                {
+                    return hf;
+                }
+            }
+            if let Some(first) = tag.chars().next() {
+                if first.to_lowercase().to_string() == first.to_string() {
+                    let ns_k = v8_str(scope, "namespace_uri");
+                    let ns = call_global(scope, global, "_domParse", &[ns_k.into(), nid])
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if ns == "http://www.w3.org/2000/svg" {
+                        if let Some(svg_map) = get_prop(scope, state, "svgTags")
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        {
+                            if let Some(c) = svg_map
+                                .get(scope, tv)
+                                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                            {
+                                return c;
+                            }
+                        }
+                        return dom_native
+                            .and_then(|dn| get_prop(scope, dn, "SVGElement"))
+                            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                            .unwrap_or(elem_fallback);
+                    }
+                    if ns == "http://www.w3.org/1998/Math/MathML" {
+                        if let Some(mfn) = get_prop(scope, global, "__diting_mathElementClass")
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        {
+                            if let Some(res) = mfn.call(scope, global.into(), &[]) {
+                                return res;
+                            }
+                        }
+                    }
+                    return html_elem_fallback;
+                }
+            }
+            let lower = v8_str(scope, &tag.to_lowercase());
+            if let Some(html_map) =
+                get_prop(scope, state, "htmlTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            {
+                if let Some(c) = html_map
+                    .get(scope, lower.into())
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                {
+                    return c;
+                }
+            }
+        }
+    }
+    html_elem_fallback
+}
+
+fn is_invalid_nid(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
+    if v.is_null_or_undefined() {
+        return true;
+    }
+    match v.number_value(scope) {
+        Some(n) => n.is_nan() || n < 0.0,
+        None => true,
+    }
+}
+
+fn maybe_proxy_form<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctor: Local<'s, v8::Value>,
+    el: Local<'s, v8::Object>,
+) -> Local<'s, v8::Value> {
+    let is_form = get_prop(scope, global, "__diting_domNative")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
+        .map(|hf| hf.strict_equals(ctor))
+        .unwrap_or(false);
+    if is_form {
+        if let Some(handler) = get_prop(scope, global, "_formNamedProxy")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(p) = v8::Proxy::new(scope, el, handler) {
+                return p.into();
+            }
+        }
+    }
+    el.into()
+}
+
+fn wrap_impl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Object>,
+    nid: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if is_invalid_nid(scope, nid) {
+        return v8::null(scope).into();
+    }
+    if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
+        if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
+            return hit;
+        }
+    }
+    let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let t = ops
+        .and_then(|o| call_method(scope, o, "op_node_type", &[nid]))
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let node_val: Option<Local<'s, v8::Value>> = match t {
+        1 => {
+            let ctor_v = element_class_for_impl(scope, global, state, nid);
+            if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
+                ctor.new_instance(scope, &[nid])
+                    .map(|el| maybe_proxy_form(scope, global, ctor_v, el))
+            } else {
+                None
+            }
+        }
+        3 => get_prop(scope, global, "Text")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|c| c.new_instance(scope, &[nid]))
+            .map(Into::into),
+        8 => get_prop(scope, global, "Comment")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|c| c.new_instance(scope, &[nid]))
+            .map(Into::into),
+        9 => get_prop(scope, global, "HTMLDocument")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|c| c.new_instance(scope, &[nid]))
+            .map(Into::into),
+        7 => {
+            let nm = ops
+                .and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                .unwrap_or_else(|| v8_str(scope, "").into());
+            get_prop(scope, global, "ProcessingInstruction")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[nid, nm]))
+                .map(Into::into)
+        }
+        _ => get_prop(scope, global, "Node")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|c| c.new_instance(scope, &[nid]))
+            .map(Into::into),
+    };
+    let n = match node_val {
+        Some(v) => v,
+        None => return v8::undefined(scope).into(),
+    };
+    call_global(scope, global, "_wrapBirth", &[nid, n]).unwrap_or(n)
+}
+
+unsafe extern "C" fn cb_element_class_for(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(state) = read_slot_obj(scope, global, slot) else {
+        return;
+    };
+    let res = element_class_for_impl(scope, global, state, args.get(0));
+    ReturnValue::from_function_callback_info(info).set(res);
+}
+
+unsafe extern "C" fn cb_wrap(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(state) = read_slot_obj(scope, global, slot) else {
+        return;
+    };
+    let res = wrap_impl(scope, global, state, args.get(0));
+    ReturnValue::from_function_callback_info(info).set(res);
+}
+
+unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(state) = read_slot_obj(scope, global, slot) else {
+        return;
+    };
+    let nid = args.get(0);
+    if is_invalid_nid(scope, nid) {
+        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        return;
+    }
+    if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
+        if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
+            ReturnValue::from_function_callback_info(info).set(hit);
+            return;
+        }
+    }
+    let ctor_v = element_class_for_impl(scope, global, state, nid);
+    let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) else {
+        return;
+    };
+    let Some(el) = ctor.new_instance(scope, &[nid]) else {
+        return;
+    };
+    let n = maybe_proxy_form(scope, global, ctor_v, el);
+    let res = call_global(scope, global, "_wrapBirth", &[nid, n]).unwrap_or(n);
+    ReturnValue::from_function_callback_info(info).set(res);
+}
+
+unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(state) = read_slot_obj(scope, global, slot) else {
+        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        return;
+    };
+    if let Some(doc) = get_prop(scope, state, "doc") {
+        if !doc.is_null_or_undefined() && doc.boolean_value(scope) {
+            ReturnValue::from_function_callback_info(info).set(doc);
+            return;
+        }
+    }
+    let doc_res: Option<Local<v8::Value>> = {
+        v8::tc_scope!(let tc, scope);
+        let cmd = v8_str(tc, "document_node_id");
+        let raw = call_global(tc, global, "_dom", &[cmd.into()]);
+        if tc.has_caught() {
+            tc.reset();
+            None
+        } else {
+            let nid = raw.and_then(|v| v.number_value(tc)).unwrap_or(f64::NAN);
+            if nid.is_nan() || nid < 0.0 {
+                None
+            } else {
+                let nid_v = v8::Number::new(tc, nid);
+                let doc_v = wrap_impl(tc, global, state, nid_v.into());
+                if tc.has_caught() {
+                    tc.reset();
+                    None
+                } else {
+                    set_prop(tc, state, "doc", doc_v);
+                    if let Ok(doc_obj) = Local::<v8::Object>::try_from(doc_v) {
+                        // [LegacyUnforgeable] own location accessor
+                        let loc_k = v8_str(tc, "location");
+                        let has_own = doc_obj.has_own_property(tc, loc_k.into()).unwrap_or(false);
+                        if !has_own {
+                            let ld = get_prop(tc, global, "__diting_docLocDesc")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .or_else(|| {
+                                    let obj_ctor = get_prop(tc, global, "Object")
+                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                                    let doc_proto = get_prop(tc, global, "Document")
+                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                        .and_then(|d| get_prop(tc, d, "prototype"))?;
+                                    call_method(
+                                        tc,
+                                        obj_ctor,
+                                        "getOwnPropertyDescriptor",
+                                        &[doc_proto, loc_k.into()],
+                                    )
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                });
+                            if let Some(desc_obj) = ld {
+                                if let Some(obj_ctor) = get_prop(tc, global, "Object")
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                {
+                                    let def = v8::Object::new(tc);
+                                    if let Some(g) = get_prop(tc, desc_obj, "get") {
+                                        set_prop(tc, def, "get", g);
+                                    }
+                                    if let Some(s) = get_prop(tc, desc_obj, "set") {
+                                        set_prop(tc, def, "set", s);
+                                    }
+                                    let tr = v8::Boolean::new(tc, true);
+                                    let fl = v8::Boolean::new(tc, false);
+                                    set_prop(tc, def, "enumerable", tr.into());
+                                    set_prop(tc, def, "configurable", fl.into());
+                                    let _ = call_method(
+                                        tc,
+                                        obj_ctor,
+                                        "defineProperty",
+                                        &[doc_obj.into(), loc_k.into(), def.into()],
+                                    );
+                                }
+                            }
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                        }
+                    }
+                    let _ = call_global(tc, global, "_namedBoot", &[]);
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                    Some(doc_v)
+                }
+            }
+        }
+    };
+    let out = doc_res.unwrap_or_else(|| v8::null(scope).into());
+    ReturnValue::from_function_callback_info(info).set(out);
+}
+
+unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    if let Some(state) = read_slot_obj(scope, global, slot) {
+        set_prop(scope, state, "doc", args.get(0));
+    }
+}
+
+pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    let cache = v8::Map::new(scope);
+    let html_tags = v8::Map::new(scope);
+    let svg_tags = v8::Map::new(scope);
+
+    let state = v8::Object::new(scope);
+    set_prop(scope, state, "htmlTags", html_tags.into());
+    set_prop(scope, state, "svgTags", svg_tags.into());
+    let null_v = v8::null(scope);
+    set_prop(scope, state, "doc", null_v.into());
+    let slot = alloc_patch_slot(scope, global, state.into());
+    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+
+    // _cacheRef (writable: false, enumerable: false, configurable: true)
+    let cr_k = v8_str(scope, "_cacheRef");
+    let mut cr_desc = v8::PropertyDescriptor::new_from_value_writable(cache.into(), false);
+    cr_desc.set_enumerable(false);
+    cr_desc.set_configurable(true);
+    let _ = global.define_property(scope, cr_k.into(), &cr_desc);
+
+    // __diting_htmlTagMap & __diting_svgTagMap (writable: true, enumerable: false, configurable: true)
+    for (name, val) in [
+        ("__diting_htmlTagMap", Local::<v8::Value>::from(html_tags)),
+        ("__diting_svgTagMap", Local::<v8::Value>::from(svg_tags)),
+    ] {
+        let k = v8_str(scope, name);
+        let mut d = v8::PropertyDescriptor::new_from_value_writable(val, true);
+        d.set_enumerable(false);
+        d.set_configurable(true);
+        let _ = global.define_property(scope, k.into(), &d);
+    }
+
+    let f_class = mk_fn(scope, cb_element_class_for, "_elementClassFor", 1, slot_v);
+    let f_wrap = mk_fn(scope, cb_wrap, "_wrap", 1, slot_v);
+    let f_wrap_el = mk_fn(scope, cb_wrap_el, "_wrapEl", 1, slot_v);
+
+    set_prop(scope, global, "_wrap", f_wrap.into());
+    install_hidden_val(scope, global, "_cache", cache.into());
+    install_hidden_val(scope, global, "_elementClassFor", f_class.into());
+    install_hidden_val(scope, global, "_tagInterfaces", html_tags.into());
+    install_hidden_val(scope, global, "_wrap", f_wrap.into());
+    install_hidden_val(scope, global, "_wrapEl", f_wrap_el.into());
+
+    // Lazy `document` accessor on globalThis (enumerable: true, configurable: true)
+    let doc_get = mk_fn(scope, cb_doc_get, "get document", 0, slot_v);
+    let doc_set = mk_fn(scope, cb_doc_set, "set document", 1, slot_v);
+    let doc_k = v8_str(scope, "document");
+    let mut doc_desc = v8::PropertyDescriptor::new_from_get_set(doc_get.into(), doc_set.into());
+    doc_desc.set_enumerable(true);
+    doc_desc.set_configurable(true);
+    let _ = global.define_property(scope, doc_k.into(), &doc_desc);
+}
+
+// ============================================================================
+// 2. input_selection.js
+// ============================================================================
+
+fn days_in_month(y: i32, m: i32) -> i32 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn iso_weeks_in_year(y: i32) -> i32 {
+    let p =
+        |yy: i32| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
+    if p(y) == 4 || p(y - 1) == 3 {
+        53
+    } else {
+        52
+    }
+}
+
+fn norm_time(h: &str, m: &str, s: Option<&str>, frac: Option<&str>) -> String {
+    if let Some(sec) = s {
+        let sn: u32 = sec.parse().unwrap_or(0);
+        if sn > 0 || frac.is_some() {
+            return format!("{h}:{m}:{sec}{}", frac.unwrap_or(""));
+        }
+    }
+    format!("{h}:{m}")
+}
+
+fn parse_digits(s: &str, len: usize) -> Option<i32> {
+    if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i32>().ok()
+}
+
+fn parse_time_part(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.len() < 5 || b[2] != b':' {
+        return None;
+    }
+    let hh = &s[0..2];
+    let mm = &s[3..5];
+    let h = parse_digits(hh, 2)?;
+    let m = parse_digits(mm, 2)?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    if b.len() == 5 {
+        return Some(norm_time(hh, mm, None, None));
+    }
+    if b.len() < 8 || b[5] != b':' {
+        return None;
+    }
+    let ss = &s[6..8];
+    let sec = parse_digits(ss, 2)?;
+    if sec > 59 {
+        return None;
+    }
+    if b.len() == 8 {
+        return Some(norm_time(hh, mm, Some(ss), None));
+    }
+    if b[8] != b'.' || b.len() == 9 || !b[9..].iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(norm_time(hh, mm, Some(ss), Some(&s[8..])))
+}
+
+fn sanitize_date_str(ty: &str, raw: &str) -> String {
+    match ty {
+        "date" => {
+            let b = raw.as_bytes();
+            if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+                return String::new();
+            }
+            let (Some(y), Some(mo), Some(d)) = (
+                parse_digits(&raw[0..4], 4),
+                parse_digits(&raw[5..7], 2),
+                parse_digits(&raw[8..10], 2),
+            ) else {
+                return String::new();
+            };
+            if (1..=12).contains(&mo) && d >= 1 && d <= days_in_month(y, mo) {
+                raw.to_string()
+            } else {
+                String::new()
+            }
+        }
+        "month" => {
+            let b = raw.as_bytes();
+            if b.len() != 7 || b[4] != b'-' {
+                return String::new();
+            }
+            let (Some(_), Some(mo)) = (parse_digits(&raw[0..4], 4), parse_digits(&raw[5..7], 2))
+            else {
+                return String::new();
+            };
+            if (1..=12).contains(&mo) {
+                raw.to_string()
+            } else {
+                String::new()
+            }
+        }
+        "week" => {
+            let b = raw.as_bytes();
+            if b.len() != 8 || b[4] != b'-' || b[5] != b'W' {
+                return String::new();
+            }
+            let (Some(y), Some(w)) = (parse_digits(&raw[0..4], 4), parse_digits(&raw[6..8], 2))
+            else {
+                return String::new();
+            };
+            if w >= 1 && w <= iso_weeks_in_year(y) {
+                raw.to_string()
+            } else {
+                String::new()
+            }
+        }
+        "time" => parse_time_part(raw).unwrap_or_default(),
+        "datetime-local" => {
+            let b = raw.as_bytes();
+            if b.len() < 16 || (b[10] != b'T' && b[10] != b' ') {
+                return String::new();
+            }
+            let date_part = &raw[0..10];
+            if sanitize_date_str("date", date_part).is_empty() {
+                return String::new();
+            }
+            match parse_time_part(&raw[11..]) {
+                Some(t) => format!("{date_part}T{t}"),
+                None => String::new(),
+            }
+        }
+        _ => raw.to_string(),
+    }
+}
+
+unsafe extern "C" fn cb_ns_mirror_selection(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(state) = read_slot_obj(scope, global, slot) else {
+        return;
+    };
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    v8::tc_scope!(let tc, scope);
+    let Some(nid) = get_prop(tc, el, "_nid").filter(|v| !v.is_undefined()) else {
+        return;
+    };
+    let s = get_prop(tc, state, "start")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(tc, wm, el.into()))
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_else(|| "0".to_string());
+    let e = get_prop(tc, state, "end")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(tc, wm, el.into()))
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_else(|| "0".to_string());
+    let cmd = v8_str(tc, "set_selection");
+    let val = v8_str(tc, &format!("{s},{e}"));
+    let _ = call_global(tc, global, "_domRaw", &[cmd.into(), nid, val.into()]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+unsafe extern "C" fn cb_ns_is_text_entry(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, false).into());
+        return;
+    };
+    let ln = get_prop(scope, el, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let res = if ln == "textarea" {
+        true
+    } else if ln != "input" {
+        false
+    } else {
+        let tk = v8_str(scope, "type");
+        let raw_ty = call_method(scope, el, "getAttribute", &[tk.into()])
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope).to_lowercase())
+            .unwrap_or_else(|| "text".to_string());
+        !matches!(
+            raw_ty.as_str(),
+            "button"
+                | "submit"
+                | "reset"
+                | "image"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "hidden"
+                | "range"
+                | "color"
+        )
+    };
+    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, res).into());
+}
+
+unsafe extern "C" fn cb_ns_sanitize_date_value(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let ty = args.get(0).to_rust_string_lossy(scope);
+    let raw = args.get(1).to_rust_string_lossy(scope);
+    let out = sanitize_date_str(&ty, &raw);
+    let v = v8_str(scope, &out);
+    ReturnValue::from_function_callback_info(info).set(v.into());
+}
+
+unsafe extern "C" fn cb_date_draft_base(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let el = args.get(0);
+    let fallback = args.get(1);
+    let out = read_slot_obj(scope, global, slot)
+        .and_then(|wm| {
+            let has = call_method(scope, wm, "has", &[el])
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            if has {
+                wm_get(scope, wm, el)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(fallback);
+    ReturnValue::from_function_callback_info(info).set(out);
+}
+
+pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    let Some(wm_start) = new_wm(scope, global) else {
+        return;
+    };
+    let Some(wm_end) = new_wm(scope, global) else {
+        return;
+    };
+    let Some(wm_dir) = new_wm(scope, global) else {
+        return;
+    };
+    let Some(wm_draft) = new_wm(scope, global) else {
+        return;
+    };
+
+    let state = v8::Object::new(scope);
+    set_prop(scope, state, "start", wm_start.into());
+    set_prop(scope, state, "end", wm_end.into());
+    let state_slot = alloc_patch_slot(scope, global, state.into());
+    let state_v: Local<v8::Value> = v8::Integer::new(scope, state_slot).into();
+    let draft_slot = alloc_patch_slot(scope, global, wm_draft.into());
+    let draft_v: Local<v8::Value> = v8::Integer::new(scope, draft_slot).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+
+    let types_arr = v8::Array::new(scope, 5);
+    for (i, t) in ["date", "month", "week", "time", "datetime-local"]
+        .iter()
+        .enumerate()
+    {
+        let s = v8_str(scope, t);
+        types_arr.set_index(scope, i as u32, s.into());
+    }
+
+    let f_mirror = mk_fn(
+        scope,
+        cb_ns_mirror_selection,
+        "_ns_mirrorSelection",
+        1,
+        state_v,
+    );
+    let f_is_text = mk_fn(scope, cb_ns_is_text_entry, "_ns_isTextEntry", 1, undef);
+    let f_sanitize = mk_fn(
+        scope,
+        cb_ns_sanitize_date_value,
+        "_ns_sanitizeDateValue",
+        2,
+        undef,
+    );
+    let f_draft_base = mk_fn(
+        scope,
+        cb_date_draft_base,
+        "__diting_dateDraftBase",
+        2,
+        draft_v,
+    );
+
+    set_prop(scope, global, "__diting_dateDraftBase", f_draft_base.into());
+    install_hidden_val(scope, global, "_NS_DATE_VALUE_TYPES", types_arr.into());
+    install_hidden_val(scope, global, "_ns_dateDraft", wm_draft.into());
+    install_hidden_val(scope, global, "_ns_isTextEntry", f_is_text.into());
+    install_hidden_val(scope, global, "_ns_mirrorSelection", f_mirror.into());
+    install_hidden_val(scope, global, "_ns_sanitizeDateValue", f_sanitize.into());
+    install_hidden_val(scope, global, "_ns_selectionDir", wm_dir.into());
+    install_hidden_val(scope, global, "_ns_selectionEnd", wm_end.into());
+    install_hidden_val(scope, global, "_ns_selectionStart", wm_start.into());
+}
