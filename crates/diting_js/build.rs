@@ -978,6 +978,9 @@ fn main() {
         ("scan_bridge.js", |cs, global| {
             diting_runtime::webidl::apply_window_identity(cs, global);
         }),
+        ("cookie_gate.js", |cs, global| {
+            diting_runtime::webidl::install_event_subclasses(cs, global);
+        }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);
         }),

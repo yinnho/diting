@@ -4340,109 +4340,6 @@ const fontsGet = function () { if (this === null || typeof this !== 'object') P.
 P.getter(Document.prototype, 'fonts', fontsGet);
 });
 
-// ---- module gen/animationevent (L2) ----
-__platform.define("gen/animationevent", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- AnimationEvent (generated from tools/webplatform/spec/css-animations.json) ----
-const slotsAnimationEvent = new WeakMap();
-function isAnimationEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsAnimationEvent.has(v); }
-function AnimationEvent(type) {
-  if (!new.target) P.fail(AnimationEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'AnimationEvent'");
-  const ctx = "Failed to construct 'AnimationEvent'";
-  P.args(ctx, arguments.length, 1, AnimationEvent);
-  const t = conv.DOMString(type, ctx, AnimationEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(AnimationEvent, "The provided value is not of type 'AnimationEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'AnimationEventInit';
-  { const FIELD = 'animationName'; const raw = (init === undefined || init === null) ? undefined : init.animationName; s.animationName = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", AnimationEvent); }
-  { const FIELD = 'elapsedTime'; const raw = (init === undefined || init === null) ? undefined : init.elapsedTime; s.elapsedTime = (raw === undefined) ? 0.0 : conv.double(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", AnimationEvent); }
-  { const FIELD = 'pseudoElement'; const raw = (init === undefined || init === null) ? undefined : init.pseudoElement; s.pseudoElement = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", AnimationEvent); }
-  s.pseudoTarget = null;
-  s.animation = null;
-  slotsAnimationEvent.set(self, s);
-  return self;
-}
-const protoAnimationEvent = P.iface(AnimationEvent, 'AnimationEvent', 1, Event);
-P.getter(protoAnimationEvent, 'animationName', function __f() { const s = slotsAnimationEvent.get(this); if (s === undefined) P.illegal(__f); return s.animationName; });
-P.getter(protoAnimationEvent, 'elapsedTime', function __f() { const s = slotsAnimationEvent.get(this); if (s === undefined) P.illegal(__f); return s.elapsedTime; });
-P.getter(protoAnimationEvent, 'pseudoElement', function __f() { const s = slotsAnimationEvent.get(this); if (s === undefined) P.illegal(__f); return s.pseudoElement; });
-P.getter(protoAnimationEvent, 'pseudoTarget', function __f() { const s = slotsAnimationEvent.get(this); if (s === undefined) P.illegal(__f); return s.pseudoTarget; });
-P.getter(protoAnimationEvent, 'animation', function __f() { const s = slotsAnimationEvent.get(this); if (s === undefined) P.illegal(__f); return s.animation; });
-P.seal(AnimationEvent);
-P.expose('AnimationEvent', AnimationEvent);
-exports.AnimationEvent = AnimationEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "animationName"}, {"kind": "getter", "length": 0, "name": "elapsedTime"}, {"kind": "getter", "length": 0, "name": "pseudoElement"}, {"kind": "getter", "length": 0, "name": "pseudoTarget"}, {"kind": "getter", "length": 0, "name": "animation"}], "name": "AnimationEvent", "statics": []});
-});
-
-// ---- module gen/characterbounds (L2) ----
-__platform.define("gen/characterbounds", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- CharacterBoundsUpdateEvent (generated from tools/webplatform/spec/character-bounds.json) ----
-const slotsCharacterBoundsUpdateEvent = new WeakMap();
-function isCharacterBoundsUpdateEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsCharacterBoundsUpdateEvent.has(v); }
-function CharacterBoundsUpdateEvent(type) {
-  if (!new.target) P.fail(CharacterBoundsUpdateEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'CharacterBoundsUpdateEvent'");
-  const ctx = "Failed to construct 'CharacterBoundsUpdateEvent'";
-  P.args(ctx, arguments.length, 1, CharacterBoundsUpdateEvent);
-  const t = conv.DOMString(type, ctx, CharacterBoundsUpdateEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(CharacterBoundsUpdateEvent, "The provided value is not of type 'CharacterBoundsUpdateEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'CharacterBoundsUpdateEventInit';
-  { const FIELD = 'rangeEnd'; const raw = (init === undefined || init === null) ? undefined : init.rangeEnd; s.rangeEnd = (raw === undefined) ? 0 : conv.unsignedLong(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", CharacterBoundsUpdateEvent); }
-  { const FIELD = 'rangeStart'; const raw = (init === undefined || init === null) ? undefined : init.rangeStart; s.rangeStart = (raw === undefined) ? 0 : conv.unsignedLong(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", CharacterBoundsUpdateEvent); }
-  slotsCharacterBoundsUpdateEvent.set(self, s);
-  return self;
-}
-const protoCharacterBoundsUpdateEvent = P.iface(CharacterBoundsUpdateEvent, 'CharacterBoundsUpdateEvent', 1, Event);
-P.getter(protoCharacterBoundsUpdateEvent, 'rangeStart', function __f() { const s = slotsCharacterBoundsUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.rangeStart; });
-P.getter(protoCharacterBoundsUpdateEvent, 'rangeEnd', function __f() { const s = slotsCharacterBoundsUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.rangeEnd; });
-P.seal(CharacterBoundsUpdateEvent);
-P.expose('CharacterBoundsUpdateEvent', CharacterBoundsUpdateEvent);
-exports.CharacterBoundsUpdateEvent = CharacterBoundsUpdateEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "rangeStart"}, {"kind": "getter", "length": 0, "name": "rangeEnd"}], "name": "CharacterBoundsUpdateEvent", "statics": []});
-});
-
-// ---- module gen/contentvisibilityevent (L2) ----
-__platform.define("gen/contentvisibilityevent", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- ContentVisibilityAutoStateChangeEvent (generated from tools/webplatform/spec/css-contain.json) ----
-const slotsContentVisibilityAutoStateChangeEvent = new WeakMap();
-function isContentVisibilityAutoStateChangeEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsContentVisibilityAutoStateChangeEvent.has(v); }
-function ContentVisibilityAutoStateChangeEvent(type) {
-  if (!new.target) P.fail(ContentVisibilityAutoStateChangeEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'ContentVisibilityAutoStateChangeEvent'");
-  const ctx = "Failed to construct 'ContentVisibilityAutoStateChangeEvent'";
-  P.args(ctx, arguments.length, 1, ContentVisibilityAutoStateChangeEvent);
-  const t = conv.DOMString(type, ctx, ContentVisibilityAutoStateChangeEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(ContentVisibilityAutoStateChangeEvent, "The provided value is not of type 'ContentVisibilityAutoStateChangeEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'ContentVisibilityAutoStateChangeEventInit';
-  { const FIELD = 'skipped'; const raw = (init === undefined || init === null) ? undefined : init.skipped; s.skipped = (raw === undefined) ? false : conv.boolean(raw); }
-  slotsContentVisibilityAutoStateChangeEvent.set(self, s);
-  return self;
-}
-const protoContentVisibilityAutoStateChangeEvent = P.iface(ContentVisibilityAutoStateChangeEvent, 'ContentVisibilityAutoStateChangeEvent', 1, Event);
-P.getter(protoContentVisibilityAutoStateChangeEvent, 'skipped', function __f() { const s = slotsContentVisibilityAutoStateChangeEvent.get(this); if (s === undefined) P.illegal(__f); return s.skipped; });
-P.seal(ContentVisibilityAutoStateChangeEvent);
-P.expose('ContentVisibilityAutoStateChangeEvent', ContentVisibilityAutoStateChangeEvent);
-exports.ContentVisibilityAutoStateChangeEvent = ContentVisibilityAutoStateChangeEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "skipped"}], "name": "ContentVisibilityAutoStateChangeEvent", "statics": []});
-});
-
 // ---- module gen/csskeyword (L2) ----
 __platform.define("gen/csskeyword", function (exports, require, P) {
 "use strict";
@@ -4493,39 +4390,6 @@ P.expose('CSSUnitValue', CSSUnitValue);
 P.expect({"length": 2, "members": [{"kind": "accessor", "length": 0, "name": "value"}, {"kind": "getter", "length": 0, "name": "unit"}], "name": "CSSUnitValue", "statics": []});
 
 if (B.ready) B.ready();
-});
-
-// ---- module gen/hashchange (L2) ----
-__platform.define("gen/hashchange", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- HashChangeEvent (generated from tools/webplatform/spec/hashchange.json) ----
-const slotsHashChangeEvent = new WeakMap();
-function isHashChangeEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsHashChangeEvent.has(v); }
-function HashChangeEvent(type) {
-  if (!new.target) P.fail(HashChangeEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'HashChangeEvent'");
-  const ctx = "Failed to construct 'HashChangeEvent'";
-  P.args(ctx, arguments.length, 1, HashChangeEvent);
-  const t = conv.DOMString(type, ctx, HashChangeEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(HashChangeEvent, "The provided value is not of type 'HashChangeEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'HashChangeEventInit';
-  { const FIELD = 'newURL'; const raw = (init === undefined || init === null) ? undefined : init.newURL; s.newURL = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", HashChangeEvent); }
-  { const FIELD = 'oldURL'; const raw = (init === undefined || init === null) ? undefined : init.oldURL; s.oldURL = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", HashChangeEvent); }
-  slotsHashChangeEvent.set(self, s);
-  return self;
-}
-const protoHashChangeEvent = P.iface(HashChangeEvent, 'HashChangeEvent', 1, Event);
-P.getter(protoHashChangeEvent, 'oldURL', function __f() { const s = slotsHashChangeEvent.get(this); if (s === undefined) P.illegal(__f); return s.oldURL; });
-P.getter(protoHashChangeEvent, 'newURL', function __f() { const s = slotsHashChangeEvent.get(this); if (s === undefined) P.illegal(__f); return s.newURL; });
-P.seal(HashChangeEvent);
-P.expose('HashChangeEvent', HashChangeEvent);
-exports.HashChangeEvent = HashChangeEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "oldURL"}, {"kind": "getter", "length": 0, "name": "newURL"}], "name": "HashChangeEvent", "statics": []});
 });
 
 // ---- module htmlmedia (L2) ----
@@ -6323,70 +6187,6 @@ P.expect({"length": 0, "members": [{"kind": "getter", "length": 0, "name": "fire
 if (B.ready) B.ready();
 });
 
-// ---- module gen/mediaquerylistevent (L2) ----
-__platform.define("gen/mediaquerylistevent", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- MediaQueryListEvent (generated from tools/webplatform/spec/cssom-view.json) ----
-const slotsMediaQueryListEvent = new WeakMap();
-function isMediaQueryListEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsMediaQueryListEvent.has(v); }
-function MediaQueryListEvent(type) {
-  if (!new.target) P.fail(MediaQueryListEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'MediaQueryListEvent'");
-  const ctx = "Failed to construct 'MediaQueryListEvent'";
-  P.args(ctx, arguments.length, 1, MediaQueryListEvent);
-  const t = conv.DOMString(type, ctx, MediaQueryListEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(MediaQueryListEvent, "The provided value is not of type 'MediaQueryListEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'MediaQueryListEventInit';
-  { const FIELD = 'matches'; const raw = (init === undefined || init === null) ? undefined : init.matches; s.matches = (raw === undefined) ? false : conv.boolean(raw); }
-  { const FIELD = 'media'; const raw = (init === undefined || init === null) ? undefined : init.media; s.media = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", MediaQueryListEvent); }
-  slotsMediaQueryListEvent.set(self, s);
-  return self;
-}
-const protoMediaQueryListEvent = P.iface(MediaQueryListEvent, 'MediaQueryListEvent', 1, Event);
-P.getter(protoMediaQueryListEvent, 'media', function __f() { const s = slotsMediaQueryListEvent.get(this); if (s === undefined) P.illegal(__f); return s.media; });
-P.getter(protoMediaQueryListEvent, 'matches', function __f() { const s = slotsMediaQueryListEvent.get(this); if (s === undefined) P.illegal(__f); return s.matches; });
-P.seal(MediaQueryListEvent);
-P.expose('MediaQueryListEvent', MediaQueryListEvent);
-exports.MediaQueryListEvent = MediaQueryListEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "media"}, {"kind": "getter", "length": 0, "name": "matches"}], "name": "MediaQueryListEvent", "statics": []});
-});
-
-// ---- module gen/pagetransitionevent (L2) ----
-__platform.define("gen/pagetransitionevent", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- PageTransitionEvent (generated from tools/webplatform/spec/page-transition.json) ----
-const slotsPageTransitionEvent = new WeakMap();
-function isPageTransitionEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsPageTransitionEvent.has(v); }
-function PageTransitionEvent(type) {
-  if (!new.target) P.fail(PageTransitionEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'PageTransitionEvent'");
-  const ctx = "Failed to construct 'PageTransitionEvent'";
-  P.args(ctx, arguments.length, 1, PageTransitionEvent);
-  const t = conv.DOMString(type, ctx, PageTransitionEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(PageTransitionEvent, "The provided value is not of type 'PageTransitionEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'PageTransitionEventInit';
-  { const FIELD = 'persisted'; const raw = (init === undefined || init === null) ? undefined : init.persisted; s.persisted = (raw === undefined) ? false : conv.boolean(raw); }
-  slotsPageTransitionEvent.set(self, s);
-  return self;
-}
-const protoPageTransitionEvent = P.iface(PageTransitionEvent, 'PageTransitionEvent', 1, Event);
-P.getter(protoPageTransitionEvent, 'persisted', function __f() { const s = slotsPageTransitionEvent.get(this); if (s === undefined) P.illegal(__f); return s.persisted; });
-P.seal(PageTransitionEvent);
-P.expose('PageTransitionEvent', PageTransitionEvent);
-exports.PageTransitionEvent = PageTransitionEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "persisted"}], "name": "PageTransitionEvent", "statics": []});
-});
-
 // ---- module phrase (L2) ----
 __platform.define("phrase", function (exports, require, P) {
 "use strict";
@@ -6451,41 +6251,6 @@ P.expose('SpeechRecognitionPhrase', SpeechRecognitionPhrase);
 P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "phrase"}, {"kind": "getter", "length": 0, "name": "boost"}], "name": "SpeechRecognitionPhrase", "statics": []});
 
 if (B.ready) B.ready();
-});
-
-// ---- module gen/progressevent (L2) ----
-__platform.define("gen/progressevent", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- ProgressEvent (generated from tools/webplatform/spec/xhr.json) ----
-const slotsProgressEvent = new WeakMap();
-function isProgressEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsProgressEvent.has(v); }
-function ProgressEvent(type) {
-  if (!new.target) P.fail(ProgressEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'ProgressEvent'");
-  const ctx = "Failed to construct 'ProgressEvent'";
-  P.args(ctx, arguments.length, 1, ProgressEvent);
-  const t = conv.DOMString(type, ctx, ProgressEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(ProgressEvent, "The provided value is not of type 'ProgressEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'ProgressEventInit';
-  { const FIELD = 'lengthComputable'; const raw = (init === undefined || init === null) ? undefined : init.lengthComputable; s.lengthComputable = (raw === undefined) ? false : conv.boolean(raw); }
-  { const FIELD = 'loaded'; const raw = (init === undefined || init === null) ? undefined : init.loaded; s.loaded = (raw === undefined) ? 0 : conv.double(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", ProgressEvent); }
-  { const FIELD = 'total'; const raw = (init === undefined || init === null) ? undefined : init.total; s.total = (raw === undefined) ? 0 : conv.double(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", ProgressEvent); }
-  slotsProgressEvent.set(self, s);
-  return self;
-}
-const protoProgressEvent = P.iface(ProgressEvent, 'ProgressEvent', 1, Event);
-P.getter(protoProgressEvent, 'lengthComputable', function __f() { const s = slotsProgressEvent.get(this); if (s === undefined) P.illegal(__f); return s.lengthComputable; });
-P.getter(protoProgressEvent, 'loaded', function __f() { const s = slotsProgressEvent.get(this); if (s === undefined) P.illegal(__f); return s.loaded; });
-P.getter(protoProgressEvent, 'total', function __f() { const s = slotsProgressEvent.get(this); if (s === undefined) P.illegal(__f); return s.total; });
-P.seal(ProgressEvent);
-P.expose('ProgressEvent', ProgressEvent);
-exports.ProgressEvent = ProgressEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "lengthComputable"}, {"kind": "getter", "length": 0, "name": "loaded"}, {"kind": "getter", "length": 0, "name": "total"}], "name": "ProgressEvent", "statics": []});
 });
 
 // ---- module rtcice (L2) ----
@@ -6790,84 +6555,6 @@ P.expose('TextFormat', TextFormat);
 P.expect({"length": 0, "members": [{"kind": "getter", "length": 0, "name": "rangeStart"}, {"kind": "getter", "length": 0, "name": "rangeEnd"}, {"kind": "getter", "length": 0, "name": "underlineStyle"}, {"kind": "getter", "length": 0, "name": "underlineThickness"}], "name": "TextFormat", "statics": []});
 
 if (B.ready) B.ready();
-});
-
-// ---- module gen/textupdate (L2) ----
-__platform.define("gen/textupdate", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- TextUpdateEvent (generated from tools/webplatform/spec/textupdate.json) ----
-const slotsTextUpdateEvent = new WeakMap();
-function isTextUpdateEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsTextUpdateEvent.has(v); }
-function TextUpdateEvent(type) {
-  if (!new.target) P.fail(TextUpdateEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'TextUpdateEvent'");
-  const ctx = "Failed to construct 'TextUpdateEvent'";
-  P.args(ctx, arguments.length, 1, TextUpdateEvent);
-  const t = conv.DOMString(type, ctx, TextUpdateEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(TextUpdateEvent, "The provided value is not of type 'TextUpdateEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'TextUpdateEventInit';
-  { const FIELD = 'selectionEnd'; const raw = (init === undefined || init === null) ? undefined : init.selectionEnd; s.selectionEnd = (raw === undefined) ? 0 : conv.unsignedLong(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TextUpdateEvent); }
-  { const FIELD = 'selectionStart'; const raw = (init === undefined || init === null) ? undefined : init.selectionStart; s.selectionStart = (raw === undefined) ? 0 : conv.unsignedLong(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TextUpdateEvent); }
-  { const FIELD = 'text'; const raw = (init === undefined || init === null) ? undefined : init.text; s.text = (raw === undefined) ? "" : conv.DOMString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TextUpdateEvent); }
-  { const FIELD = 'updateRangeEnd'; const raw = (init === undefined || init === null) ? undefined : init.updateRangeEnd; s.updateRangeEnd = (raw === undefined) ? 0 : conv.unsignedLong(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TextUpdateEvent); }
-  { const FIELD = 'updateRangeStart'; const raw = (init === undefined || init === null) ? undefined : init.updateRangeStart; s.updateRangeStart = (raw === undefined) ? 0 : conv.unsignedLong(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TextUpdateEvent); }
-  slotsTextUpdateEvent.set(self, s);
-  return self;
-}
-const protoTextUpdateEvent = P.iface(TextUpdateEvent, 'TextUpdateEvent', 1, Event);
-P.getter(protoTextUpdateEvent, 'updateRangeStart', function __f() { const s = slotsTextUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.updateRangeStart; });
-P.getter(protoTextUpdateEvent, 'updateRangeEnd', function __f() { const s = slotsTextUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.updateRangeEnd; });
-P.getter(protoTextUpdateEvent, 'text', function __f() { const s = slotsTextUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.text; });
-P.getter(protoTextUpdateEvent, 'selectionStart', function __f() { const s = slotsTextUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.selectionStart; });
-P.getter(protoTextUpdateEvent, 'selectionEnd', function __f() { const s = slotsTextUpdateEvent.get(this); if (s === undefined) P.illegal(__f); return s.selectionEnd; });
-P.seal(TextUpdateEvent);
-P.expose('TextUpdateEvent', TextUpdateEvent);
-exports.TextUpdateEvent = TextUpdateEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "updateRangeStart"}, {"kind": "getter", "length": 0, "name": "updateRangeEnd"}, {"kind": "getter", "length": 0, "name": "text"}, {"kind": "getter", "length": 0, "name": "selectionStart"}, {"kind": "getter", "length": 0, "name": "selectionEnd"}], "name": "TextUpdateEvent", "statics": []});
-});
-
-// ---- module gen/transitionevent (L2) ----
-__platform.define("gen/transitionevent", function (exports, require, P) {
-"use strict";
-// Strategy event (see gen_iface.py docstring).
-const conv = P.conv;
-
-// ---- TransitionEvent (generated from tools/webplatform/spec/css-transitions.json) ----
-const slotsTransitionEvent = new WeakMap();
-function isTransitionEvent(v) { return v !== null && (typeof v === 'object' || typeof v === 'function') && slotsTransitionEvent.has(v); }
-function TransitionEvent(type) {
-  if (!new.target) P.fail(TransitionEvent, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'TransitionEvent'");
-  const ctx = "Failed to construct 'TransitionEvent'";
-  P.args(ctx, arguments.length, 1, TransitionEvent);
-  const t = conv.DOMString(type, ctx, TransitionEvent);
-  const init = arguments[1];
-  if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') P.fail(TransitionEvent, "The provided value is not of type 'TransitionEventInit'.", ctx);
-  const self = Reflect.construct(Event, [t, (init === undefined || init === null) ? undefined : init], new.target);
-  const s = {};
-  const DICT = 'TransitionEventInit';
-  { const FIELD = 'elapsedTime'; const raw = (init === undefined || init === null) ? undefined : init.elapsedTime; s.elapsedTime = (raw === undefined) ? 0.0 : conv.double(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TransitionEvent); }
-  { const FIELD = 'propertyName'; const raw = (init === undefined || init === null) ? undefined : init.propertyName; s.propertyName = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TransitionEvent); }
-  { const FIELD = 'pseudoElement'; const raw = (init === undefined || init === null) ? undefined : init.pseudoElement; s.pseudoElement = (raw === undefined) ? "" : conv.USVString(raw, ctx + ": Failed to read the '" + FIELD + "' property from '" + DICT + "'", TransitionEvent); }
-  s.pseudoTarget = null;
-  s.animation = null;
-  slotsTransitionEvent.set(self, s);
-  return self;
-}
-const protoTransitionEvent = P.iface(TransitionEvent, 'TransitionEvent', 1, Event);
-P.getter(protoTransitionEvent, 'propertyName', function __f() { const s = slotsTransitionEvent.get(this); if (s === undefined) P.illegal(__f); return s.propertyName; });
-P.getter(protoTransitionEvent, 'elapsedTime', function __f() { const s = slotsTransitionEvent.get(this); if (s === undefined) P.illegal(__f); return s.elapsedTime; });
-P.getter(protoTransitionEvent, 'pseudoElement', function __f() { const s = slotsTransitionEvent.get(this); if (s === undefined) P.illegal(__f); return s.pseudoElement; });
-P.getter(protoTransitionEvent, 'pseudoTarget', function __f() { const s = slotsTransitionEvent.get(this); if (s === undefined) P.illegal(__f); return s.pseudoTarget; });
-P.getter(protoTransitionEvent, 'animation', function __f() { const s = slotsTransitionEvent.get(this); if (s === undefined) P.illegal(__f); return s.animation; });
-P.seal(TransitionEvent);
-P.expose('TransitionEvent', TransitionEvent);
-exports.TransitionEvent = TransitionEvent;
-P.expect({"length": 1, "members": [{"kind": "getter", "length": 0, "name": "propertyName"}, {"kind": "getter", "length": 0, "name": "elapsedTime"}, {"kind": "getter", "length": 0, "name": "pseudoElement"}, {"kind": "getter", "length": 0, "name": "pseudoTarget"}, {"kind": "getter", "length": 0, "name": "animation"}], "name": "TransitionEvent", "statics": []});
 });
 
 // ---- module vttcue (L2) ----

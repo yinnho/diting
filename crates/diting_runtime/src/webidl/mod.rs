@@ -16,6 +16,7 @@
 pub mod convert;
 pub mod desc;
 pub mod dispatch;
+pub mod event_subclasses;
 pub mod finalize;
 pub mod finalize_ladders;
 pub mod finalize_patches;
@@ -36,6 +37,7 @@ pub use desc::{
     WellKnownSymbol, WindowEntry,
 };
 pub use dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
+pub use event_subclasses::install_event_subclasses;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
     install_reorder_window_fn, register_window_order, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec,

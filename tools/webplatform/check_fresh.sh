@@ -23,15 +23,6 @@ if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_iface.py $WP/spec/textformat.json crates/diting_js/js/platform/gen/textformat.gen.js gen/textformat $WP/chrome/textformat-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/webrtc-ice.json crates/diting_js/js/platform/gen/rtcice.gen.js gen/rtcice $WP/chrome/rtcicecandidate-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/xpath-eval.json crates/diting_js/js/platform/gen/xpath.gen.js gen/xpath $WP/chrome/xpath-truth-157.json
-  python3 $WP/gen/gen_iface.py $WP/spec/css-animations.json crates/diting_js/js/platform/gen/animationevent.gen.js gen/animationevent
-  python3 $WP/gen/gen_iface.py $WP/spec/hashchange.json crates/diting_js/js/platform/gen/hashchange.gen.js gen/hashchange
-  python3 $WP/gen/gen_iface.py $WP/spec/css-transitions.json crates/diting_js/js/platform/gen/transitionevent.gen.js gen/transitionevent
-  python3 $WP/gen/gen_iface.py $WP/spec/css-contain.json crates/diting_js/js/platform/gen/contentvisibilityevent.gen.js gen/contentvisibilityevent
-  python3 $WP/gen/gen_iface.py $WP/spec/xhr.json crates/diting_js/js/platform/gen/progressevent.gen.js gen/progressevent
-  python3 $WP/gen/gen_iface.py $WP/spec/cssom-view.json crates/diting_js/js/platform/gen/mediaquerylistevent.gen.js gen/mediaquerylistevent
-  python3 $WP/gen/gen_iface.py $WP/spec/page-transition.json crates/diting_js/js/platform/gen/pagetransitionevent.gen.js gen/pagetransitionevent
-  python3 $WP/gen/gen_iface.py $WP/spec/character-bounds.json crates/diting_js/js/platform/gen/characterbounds.gen.js gen/characterbounds
-  python3 $WP/gen/gen_iface.py $WP/spec/textupdate.json crates/diting_js/js/platform/gen/textupdate.gen.js gen/textupdate
   python3 $WP/gen/gen_iface.py $WP/spec/webvtt.json crates/diting_js/js/platform/gen/vttcue.gen.js gen/vttcue $WP/chrome/vttcue-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/speech-phrase.json crates/diting_js/js/platform/gen/phrase.gen.js gen/phrase $WP/chrome/phrase-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/htmlelement.json crates/diting_js/js/platform/gen/htmlelement.gen.js gen/htmlelement $WP/chrome/htmlelement-truth-157.json patch-common
@@ -82,41 +73,7 @@ gen_value xpath-eval.json xpath xpath-truth-157.json
 gen_value webvtt.json vttcue vttcue-truth-157.json
 # SpeechRecognitionPhrase: simple DOMString ctor; float boost stays in the impl.
 gen_value speech-phrase.json phrase phrase-truth-157.json
-python3 $WP/gen/gen_iface.py $WP/spec/css-animations.json "$tmp/animationevent.gen.js" gen/animationevent >/dev/null
-diff -q "$tmp/animationevent.gen.js" crates/diting_js/js/platform/gen/animationevent.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/animationevent.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# HashChangeEvent: two USVString dictionary fields. The mkEvent face left domsmall.
-python3 $WP/gen/gen_iface.py $WP/spec/hashchange.json "$tmp/hashchange.gen.js" gen/hashchange >/dev/null
-diff -q "$tmp/hashchange.gen.js" crates/diting_js/js/platform/gen/hashchange.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/hashchange.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# TransitionEvent: CSSOMString / double / CSSOMString. The class left event_classes.js.
-python3 $WP/gen/gen_iface.py $WP/spec/css-transitions.json "$tmp/transitionevent.gen.js" gen/transitionevent >/dev/null
-diff -q "$tmp/transitionevent.gen.js" crates/diting_js/js/platform/gen/transitionevent.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/transitionevent.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# ContentVisibilityAutoStateChangeEvent: one boolean. The class left event_classes.js.
-python3 $WP/gen/gen_iface.py $WP/spec/css-contain.json "$tmp/contentvisibilityevent.gen.js" gen/contentvisibilityevent >/dev/null
-diff -q "$tmp/contentvisibilityevent.gen.js" crates/diting_js/js/platform/gen/contentvisibilityevent.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/contentvisibilityevent.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# ProgressEvent: boolean plus two doubles. The class left event_classes.js.
-python3 $WP/gen/gen_iface.py $WP/spec/xhr.json "$tmp/progressevent.gen.js" gen/progressevent >/dev/null
-diff -q "$tmp/progressevent.gen.js" crates/diting_js/js/platform/gen/progressevent.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/progressevent.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# MediaQueryListEvent: CSSOMString media plus boolean matches. Replaces the throw stub.
-python3 $WP/gen/gen_iface.py $WP/spec/cssom-view.json "$tmp/mediaquerylistevent.gen.js" gen/mediaquerylistevent >/dev/null
-diff -q "$tmp/mediaquerylistevent.gen.js" crates/diting_js/js/platform/gen/mediaquerylistevent.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/mediaquerylistevent.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# PageTransitionEvent: one boolean. Replaces the throw stub.
-python3 $WP/gen/gen_iface.py $WP/spec/page-transition.json "$tmp/pagetransitionevent.gen.js" gen/pagetransitionevent >/dev/null
-diff -q "$tmp/pagetransitionevent.gen.js" crates/diting_js/js/platform/gen/pagetransitionevent.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/pagetransitionevent.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# CharacterBoundsUpdateEvent: two unsigned longs. The mkEvent face left editcontext.
-python3 $WP/gen/gen_iface.py $WP/spec/character-bounds.json "$tmp/characterbounds.gen.js" gen/characterbounds >/dev/null
-diff -q "$tmp/characterbounds.gen.js" crates/diting_js/js/platform/gen/characterbounds.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/characterbounds.gen.js is stale vs gen_iface.py" >&2; fail=1; }
-# TextUpdateEvent: DOMString plus four unsigned longs. The mkEvent face left editcontext.
-python3 $WP/gen/gen_iface.py $WP/spec/textupdate.json "$tmp/textupdate.gen.js" gen/textupdate >/dev/null
-diff -q "$tmp/textupdate.gen.js" crates/diting_js/js/platform/gen/textupdate.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/textupdate.gen.js is stale vs gen_iface.py" >&2; fail=1; }
+# (Phase C1: 9 Event subclasses moved to native Rust `diting_runtime::webidl::event_subclasses`.)
 # 3b. the patch-strategy modules (HTMLElement common layer, media/image family,
 # HTML reflect family) are measured-truth products too: regenerate and diff
 gen_patch() { # <spec> <name> <truth> <strategy>
