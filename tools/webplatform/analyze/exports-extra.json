@@ -34,9 +34,6 @@
     "runOp",
     "subtleCipher"
   ],
-  "fetch.js": [
-    "__ditingFetchShim"
-  ],
   "iframe_realm.js": [
     "_IframeWindow"
   ],
@@ -46,9 +43,6 @@
   "intl_date_persona.js": [
     "__ditingLocaleArg"
   ],
-  "named_access.js": [
-    "_namedBoot"
-  ],
   "timer_belt.js": [
     "_fetchRing",
     "_mtQueue",
@@ -57,8 +51,5 @@
     "_timerArmed",
     "_timerHeap",
     "_timerPatrol"
-  ],
-  "media_queries.js": [
-    "_MQ_PERSONA_BOOL"
   ]
 }

@@ -1,0 +1,1017 @@
+//! Phase D1l: Native dynamic `<script>` preparation (`__prepareInsertedScript`,
+//! `_decodeDataScriptUrl`, in-order execution queue drain, import maps,
+//! retryable fetch, data:/blob: decoding, dynamic `import()`).
+//!
+//! Replaces: `script_prep.js`
+
+use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::convert::throw_type_error;
+use super::dom_shims_d1c::install_hidden_val;
+use super::dom_wrap_sel_d1h::mk_fn;
+use super::fetch_helpers_d1j::{decode_base64_clean, encode_base64};
+use super::finalize_window::RawCb;
+use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+
+pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
+    [
+        cb_decode_data_script_url,
+        cb_prepare_inserted_script,
+        cb_sp_microtask_err,
+        cb_sp_async_step,
+    ]
+}
+
+// Shared state slot layout (Array len 3):
+// 0: iorderBodies Map (nid -> { body, failed, url })
+// 1: _OPS Object (Deno.core.ops captured at install time)
+// 2: dynImport Function (`new Function('u', 'return import(u)')`)
+
+fn sp_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+) -> Option<Local<'s, v8::Array>> {
+    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_data_script_url_rust(url: &str) -> Result<String, &'static str> {
+    let Some(comma) = url.find(',') else {
+        return Err("Invalid dynamic script data URL");
+    };
+    if !url.starts_with("data:") || comma < 5 {
+        return Err("Invalid dynamic script data URL");
+    }
+    let meta = &url[5..comma];
+    let after = &url[comma + 1..];
+    let payload = match after.find('#') {
+        Some(f) => &after[..f],
+        None => after,
+    };
+    if meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+        let mut encoded: String = payload
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\x0C' | ' '))
+            .collect();
+        let rem = encoded.len() % 4;
+        if rem == 1 {
+            return Err("Invalid dynamic script data URL base64");
+        }
+        let valid_chars = encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
+        let pad_count = encoded.bytes().rev().take_while(|&b| b == b'=').count();
+        let prefix = &encoded[..encoded.len().saturating_sub(pad_count)];
+        if !valid_chars || pad_count > 2 || prefix.contains('=') {
+            return Err("Invalid dynamic script data URL base64");
+        }
+        if rem > 0 {
+            for _ in 0..(4 - rem) {
+                encoded.push('=');
+            }
+        }
+        // Final strict 4-char group validation matching the regex.
+        let bytes_enc = encoded.as_bytes();
+        if !bytes_enc.len().is_multiple_of(4) {
+            return Err("Invalid dynamic script data URL base64");
+        }
+        let eq_pos = bytes_enc.iter().position(|&b| b == b'=');
+        if let Some(pos) = eq_pos {
+            let tail = &bytes_enc[pos..];
+            if !(tail == b"=" || tail == b"==") || pos + tail.len() != bytes_enc.len() {
+                return Err("Invalid dynamic script data URL base64");
+            }
+        }
+        let decoded = decode_base64_clean(&encoded);
+        return Ok(String::from_utf8_lossy(&decoded).into_owned());
+    }
+
+    let mut out = Vec::with_capacity(payload.len());
+    let chars: Vec<char> = payload.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '%' && i + 2 < chars.len() {
+            let c1 = chars[i + 1] as u32;
+            let c2 = chars[i + 2] as u32;
+            if c1 < 128 && c2 < 128 {
+                if let (Some(hi), Some(lo)) = (hex_val(c1 as u8), hex_val(c2 as u8)) {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        i += 1;
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let url = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    match decode_data_script_url_rust(&url) {
+        Ok(text) => rv.set(v8_str(scope, &text).into()),
+        Err(msg) => throw_type_error(scope, msg),
+    }
+}
+
+fn global_eval_code(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'_, v8::Object>,
+    nid: Local<'_, v8::Value>,
+    code: Local<'_, v8::Value>,
+    url: Option<Local<'_, v8::Value>>,
+) {
+    let prev = call_method(scope, ops, "op_current_script_swap", &[nid])
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let caught = {
+        v8::tc_scope!(let tc, scope);
+        if let Some(ev_fn) =
+            get_prop(tc, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let undef: Local<v8::Value> = v8::undefined(tc).into();
+            let _ = ev_fn.call(tc, undef, &[code]);
+        }
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            ex
+        } else {
+            None
+        }
+    };
+    if let Some(e) = caught {
+        if let Some(u) = url {
+            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[e, u]);
+        } else {
+            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[e]);
+        }
+    }
+    let _ = call_method(scope, ops, "op_current_script_swap", &[prev]);
+}
+
+fn dispatch_simple_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ec) =
+        get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let ty = v8_str(tc, ev_type);
+        if let Some(ev) = ec.new_instance(tc, &[ty.into()]) {
+            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+fn drain_iorder(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    nid: Local<'_, v8::Value>,
+) {
+    let Some(st) = sp_state(scope, global, slot) else {
+        return;
+    };
+    let (Some(map), Some(ops)) = (
+        st.get_index(scope, 0)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        st.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let runlist = call_method(scope, ops, "op_script_iorder_complete", &[nid])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    for rn in runlist.split(',') {
+        if rn.is_empty() {
+            continue;
+        }
+        let Ok(enid_n) = rn.parse::<f64>() else {
+            continue;
+        };
+        let enid_v: Local<v8::Value> = v8::Number::new(scope, enid_n).into();
+        let entry = map
+            .get(scope, enid_v)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let _ = map.delete(scope, enid_v);
+        let Some(entry) = entry else {
+            continue;
+        };
+        let el = if get_prop(scope, global, "_wrapEl").is_some_and(|v| v.is_function()) {
+            call_global(scope, global, "_wrapEl", &[enid_v])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        } else {
+            None
+        };
+        let body = get_prop(scope, entry, "body").filter(|v| !v.is_null_or_undefined());
+        let failed = get_prop(scope, entry, "failed").is_some_and(|v| v.boolean_value(scope));
+        if let (Some(b), false) = (body, failed) {
+            let url = get_prop(scope, entry, "url");
+            global_eval_code(scope, global, ops, enid_v, b, url);
+            if let Some(e) = el {
+                dispatch_simple_event(scope, global, e, "load");
+            }
+        } else if let Some(e) = el {
+            dispatch_simple_event(scope, global, e, "error");
+        }
+    }
+}
+
+unsafe extern "C" fn cb_sp_microtask_err(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(script) = Local::<v8::Object>::try_from(args.data()) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    dispatch_simple_event(scope, global, script, "error");
+}
+
+fn handle_script_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    script: Local<'_, v8::Object>,
+    full_url: &str,
+    inorder: bool,
+    err: Local<'_, v8::Value>,
+) {
+    let msg = Local::<v8::Object>::try_from(err)
+        .ok()
+        .and_then(|o| get_prop(scope, o, "message"))
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    if let Some(cons) =
+        get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let label = v8_str(scope, &format!("Dynamic script fetch error ({full_url}):"));
+        let _ = call_method(scope, cons, "error", &[label.into(), msg]);
+    }
+    if inorder {
+        if let Some(map) = sp_state(scope, global, slot)
+            .and_then(|s| s.get_index(scope, 0))
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            if let Some(nid) = get_prop(scope, script, "_nid") {
+                let entry = v8::Object::new(scope);
+                let tv = v8::Boolean::new(scope, true);
+                let uv = v8_str(scope, full_url);
+                set_prop(scope, entry, "failed", tv.into());
+                set_prop(scope, entry, "url", uv.into());
+                let _ = map.set(scope, nid, entry.into());
+                drain_iorder(scope, global, slot, nid);
+            }
+        }
+    } else {
+        dispatch_simple_event(scope, global, script, "error");
+    }
+}
+
+fn handle_script_body(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    script: Local<'_, v8::Object>,
+    full_url: &str,
+    inorder: bool,
+    body: Local<'_, v8::Value>,
+) {
+    let Some(st) = sp_state(scope, global, slot) else {
+        return;
+    };
+    let (Some(map), Some(ops)) = (
+        st.get_index(scope, 0)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        st.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let uv = v8_str(scope, full_url);
+    if inorder {
+        let entry = v8::Object::new(scope);
+        set_prop(scope, entry, "body", body);
+        set_prop(scope, entry, "url", uv.into());
+        let _ = map.set(scope, nid, entry.into());
+        drain_iorder(scope, global, slot, nid);
+    } else {
+        if body.boolean_value(scope) {
+            global_eval_code(scope, global, ops, nid, body, Some(uv.into()));
+        }
+        dispatch_simple_event(scope, global, script, "load");
+    }
+}
+
+fn start_fetch_attempt(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    fctx: Local<'_, v8::Array>,
+    attempt: i32,
+) {
+    // fctx: [0: slot, 1: script, 2: fullUrl, 3: pageOrigin, 4: inorder]
+    let slot = fctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let (Some(script), Some(url_v), Some(orig_v)) = (
+        fctx.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        fctx.get_index(scope, 2),
+        fctx.get_index(scope, 3),
+    ) else {
+        return;
+    };
+    let full_url = url_v.to_rust_string_lossy(scope);
+    let inorder = fctx
+        .get_index(scope, 4)
+        .is_some_and(|v| v.boolean_value(scope));
+    let Some(ops) = sp_state(scope, global, slot)
+        .and_then(|s| s.get_index(scope, 1))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+    let t0 = get_prop(scope, global, "performance")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let m = v8_str(scope, "GET");
+    let h = v8_str(scope, "{}");
+    let b = v8_str(scope, "");
+    let mode = v8_str(scope, "no-cors");
+    let cred = v8_str(scope, "include");
+    let refp = v8_str(scope, "\0about:client");
+
+    let op_p = {
+        v8::tc_scope!(let tc, scope);
+        let res = call_method(
+            tc,
+            ops,
+            "op_fetch_url",
+            &[
+                url_v,
+                m.into(),
+                h.into(),
+                b.into(),
+                orig_v,
+                mode.into(),
+                cred.into(),
+                refp.into(),
+            ],
+        );
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            Err(ex)
+        } else {
+            Ok(res)
+        }
+    };
+    match op_p {
+        Ok(Some(p_val)) if p_val.is_object() => {
+            if let Ok(p_obj) = Local::<v8::Object>::try_from(p_val) {
+                let ok_ctx = v8::Array::new(scope, 4);
+                let k1 = v8::Integer::new(scope, 1);
+                let av = v8::Integer::new(scope, attempt);
+                let tv = v8::Number::new(scope, t0);
+                ok_ctx.set_index(scope, 0, k1.into());
+                ok_ctx.set_index(scope, 1, fctx.into());
+                ok_ctx.set_index(scope, 2, av.into());
+                ok_ctx.set_index(scope, 3, tv.into());
+                let on_ok = mk_fn(scope, cb_sp_async_step, "", 1, ok_ctx.into());
+
+                let err_ctx = v8::Array::new(scope, 3);
+                let k2 = v8::Integer::new(scope, 2);
+                err_ctx.set_index(scope, 0, k2.into());
+                err_ctx.set_index(scope, 1, fctx.into());
+                err_ctx.set_index(scope, 2, av.into());
+                let on_err = mk_fn(scope, cb_sp_async_step, "", 1, err_ctx.into());
+
+                let _ = call_method(scope, p_obj, "then", &[on_ok.into(), on_err.into()]);
+            }
+        }
+        Err(ex) => {
+            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            if attempt == 0 {
+                schedule_retry(scope, global, fctx);
+            } else {
+                let err_v = ex.unwrap_or_else(|| v8_str(scope, "fetch error").into());
+                handle_script_error(scope, global, slot, script, &full_url, inorder, err_v);
+            }
+        }
+        _ => {
+            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+        }
+    }
+}
+
+fn schedule_retry(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    fctx: Local<'_, v8::Array>,
+) {
+    let cur = get_prop(scope, global, "__dynScriptRetries")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        + 1;
+    let cv = v8::Integer::new(scope, cur);
+    set_prop(scope, global, "__dynScriptRetries", cv.into());
+    let rctx = v8::Array::new(scope, 2);
+    let k3 = v8::Integer::new(scope, 3);
+    rctx.set_index(scope, 0, k3.into());
+    rctx.set_index(scope, 1, fctx.into());
+    let cb = mk_fn(scope, cb_sp_async_step, "", 0, rctx.into());
+    let delay = v8::Integer::new(scope, 75);
+    let _ = call_global(scope, global, "setTimeout", &[cb.into(), delay.into()]);
+}
+
+unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let kind = ctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let global = scope.get_current_context().global(scope);
+    match kind {
+        // 0: initial microtask start for external script (data:, blob:, http(s):, module)
+        0 => {
+            let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let is_mod = ctx
+                .get_index(scope, 2)
+                .is_some_and(|v| v.boolean_value(scope));
+            let slot = fctx
+                .get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            let (Some(script), Some(url_v)) = (
+                fctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                fctx.get_index(scope, 2),
+            ) else {
+                return;
+            };
+            let full_url = url_v.to_rust_string_lossy(scope);
+            let inorder = fctx
+                .get_index(scope, 4)
+                .is_some_and(|v| v.boolean_value(scope));
+            if is_mod {
+                if let Some(imp) = sp_state(scope, global, slot)
+                    .and_then(|s| s.get_index(scope, 2))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let undef: Local<v8::Value> = v8::undefined(scope).into();
+                    if let Some(p) = imp
+                        .call(scope, undef, &[url_v])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let okc = v8::Array::new(scope, 2);
+                        let k4 = v8::Integer::new(scope, 4);
+                        okc.set_index(scope, 0, k4.into());
+                        okc.set_index(scope, 1, fctx.into());
+                        let on_ok = mk_fn(scope, cb_sp_async_step, "", 0, okc.into());
+
+                        let erc = v8::Array::new(scope, 2);
+                        let k5 = v8::Integer::new(scope, 5);
+                        erc.set_index(scope, 0, k5.into());
+                        erc.set_index(scope, 1, fctx.into());
+                        let on_er = mk_fn(scope, cb_sp_async_step, "", 1, erc.into());
+                        let _ = call_method(scope, p, "then", &[on_ok.into(), on_er.into()]);
+                    }
+                }
+                return;
+            }
+            if full_url.starts_with("data:") {
+                match decode_data_script_url_rust(&full_url) {
+                    Ok(body_s) => {
+                        let bv = v8_str(scope, &body_s);
+                        handle_script_body(
+                            scope,
+                            global,
+                            slot,
+                            script,
+                            &full_url,
+                            inorder,
+                            bv.into(),
+                        );
+                    }
+                    Err(msg) => {
+                        let em = v8_str(scope, msg);
+                        let err = v8::Exception::type_error(scope, em);
+                        handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    }
+                }
+                return;
+            }
+            if full_url.starts_with("blob:") {
+                let bytes_val = get_prop(scope, global, "__blobObjs")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|m| get_prop(scope, m, &full_url))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|b| get_prop(scope, b, "_bytes"))
+                    .filter(|v| v.is_uint8_array());
+                let Some(bv) = bytes_val else {
+                    let em = v8_str(scope, &format!("Failed to fetch script: {full_url}"));
+                    let err = v8::Exception::type_error(scope, em);
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    return;
+                };
+                let body_v = get_prop(scope, global, "TextDecoder")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|td| td.new_instance(scope, &[]))
+                    .and_then(|td| call_method(scope, td, "decode", &[bv]))
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                handle_script_body(scope, global, slot, script, &full_url, inorder, body_v);
+                return;
+            }
+            start_fetch_attempt(scope, global, fctx, 0);
+        }
+        // 1: fetch resolved(raw)
+        1 => {
+            let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let attempt = ctx
+                .get_index(scope, 2)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            let t0 = ctx
+                .get_index(scope, 3)
+                .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+            let slot = fctx
+                .get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            let (Some(script), Some(url_v)) = (
+                fctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                fctx.get_index(scope, 2),
+            ) else {
+                return;
+            };
+            let full_url = url_v.to_rust_string_lossy(scope);
+            let inorder = fctx
+                .get_index(scope, 4)
+                .is_some_and(|v| v.boolean_value(scope));
+            if let Some(ops) = sp_state(scope, global, slot)
+                .and_then(|s| s.get_index(scope, 1))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
+            let parsed_res = {
+                v8::tc_scope!(let tc, scope);
+                let p = args
+                    .get(0)
+                    .to_string(tc)
+                    .and_then(|s| v8::json::parse(tc, s))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    Err(ex)
+                } else {
+                    Ok(p)
+                }
+            };
+            let parsed = match parsed_res {
+                Ok(Some(o)) => o,
+                Err(ex) => {
+                    let ev = ex.unwrap_or_else(|| v8_str(scope, "JSON parse error").into());
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, ev);
+                    return;
+                }
+                _ => return,
+            };
+            let init_s = v8_str(scope, "script");
+            let _ = call_global(
+                scope,
+                global,
+                "__recordFetchTiming",
+                &[t0, url_v, init_s.into(), parsed.into()],
+            );
+            let status = get_prop(scope, parsed, "status")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if !(200..=299).contains(&status) {
+                let why = get_prop(scope, parsed, "error")
+                    .filter(|v| v.boolean_value(scope))
+                    .or_else(|| {
+                        get_prop(scope, parsed, "corsError").filter(|v| v.boolean_value(scope))
+                    })
+                    .map(|v| v.to_rust_string_lossy(scope));
+                let mut msg = match why {
+                    Some(w) => format!("HTTP {status}: {w}"),
+                    None => format!("HTTP {status}"),
+                };
+                let fin = get_prop(scope, parsed, "final_url")
+                    .filter(|v| v.boolean_value(scope))
+                    .or_else(|| get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope)))
+                    .map(|v| v.to_rust_string_lossy(scope));
+                if let Some(f) = fin {
+                    if f != full_url {
+                        msg.push_str(" -> ");
+                        msg.push_str(&f);
+                    }
+                }
+                let retryable = status == 0 || (500..=599).contains(&status);
+                if retryable && attempt == 0 {
+                    schedule_retry(scope, global, fctx);
+                    return;
+                }
+                let mv = v8_str(scope, &msg);
+                let err = v8::Exception::error(scope, mv);
+                handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                return;
+            }
+            let body =
+                get_prop(scope, parsed, "body").unwrap_or_else(|| v8::undefined(scope).into());
+            handle_script_body(scope, global, slot, script, &full_url, inorder, body);
+        }
+        // 2: fetch rejected(transport)
+        2 => {
+            let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let attempt = ctx
+                .get_index(scope, 2)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            let slot = fctx
+                .get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            if let Some(ops) = sp_state(scope, global, slot)
+                .and_then(|s| s.get_index(scope, 1))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
+            if attempt == 0 {
+                schedule_retry(scope, global, fctx);
+                return;
+            }
+            let (Some(script), Some(url_v)) = (
+                fctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                fctx.get_index(scope, 2),
+            ) else {
+                return;
+            };
+            let full_url = url_v.to_rust_string_lossy(scope);
+            let inorder = fctx
+                .get_index(scope, 4)
+                .is_some_and(|v| v.boolean_value(scope));
+            let tr = args.get(0);
+            let msg = Local::<v8::Object>::try_from(tr)
+                .ok()
+                .and_then(|o| get_prop(scope, o, "message"))
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| tr.to_rust_string_lossy(scope));
+            let mv = v8_str(scope, &msg);
+            let err = v8::Exception::error(scope, mv);
+            handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+        }
+        // 3: retry timer fired
+        3 => {
+            if let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                start_fetch_attempt(scope, global, fctx, 1);
+            }
+        }
+        // 4: external module import resolved
+        4 => {
+            if let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let inorder = fctx
+                    .get_index(scope, 4)
+                    .is_some_and(|v| v.boolean_value(scope));
+                if !inorder {
+                    if let Some(script) = fctx
+                        .get_index(scope, 1)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        dispatch_simple_event(scope, global, script, "load");
+                    }
+                }
+            }
+        }
+        // 5: external module import rejected
+        5 => {
+            if let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let slot = fctx
+                    .get_index(scope, 0)
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(-1);
+                let (Some(script), Some(url_v)) = (
+                    fctx.get_index(scope, 1)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    fctx.get_index(scope, 2),
+                ) else {
+                    return;
+                };
+                let full_url = url_v.to_rust_string_lossy(scope);
+                let inorder = fctx
+                    .get_index(scope, 4)
+                    .is_some_and(|v| v.boolean_value(scope));
+                handle_script_error(scope, global, slot, script, &full_url, inorder, args.get(0));
+            }
+        }
+        // 6: inline module import rejected
+        6 => {
+            let _ = call_global(
+                scope,
+                global,
+                "__diting_reportUncaughtError",
+                &[args.get(0)],
+            );
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Ok(script) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(st) = sp_state(scope, global, slot) else {
+        return;
+    };
+    let Some(ops) = st
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let raw_prep = call_method(scope, ops, "op_script_prepare", &[nid])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "{}".to_string());
+    let prep_s = v8_str(scope, &raw_prep);
+    let Some(prep) =
+        v8::json::parse(scope, prep_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let kind = get_prop(scope, prep, "kind")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "inert".to_string());
+    if matches!(kind.as_str(), "inert" | "empty" | "claimed") {
+        return;
+    }
+    if kind == "importmap" {
+        let has_src = get_prop(scope, prep, "src").is_some_and(|v| v.boolean_value(scope));
+        let err_s = if has_src {
+            "External import maps are not supported".to_string()
+        } else {
+            let base = get_prop(scope, script, "baseURI")
+                .filter(|v| v.boolean_value(scope))
+                .or_else(|| {
+                    get_prop(scope, global, "location")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|l| get_prop(scope, l, "href"))
+                        .filter(|v| v.boolean_value(scope))
+                })
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "about:blank".to_string());
+            let code_v = get_prop(scope, prep, "code")
+                .filter(|v| v.boolean_value(scope))
+                .unwrap_or_else(|| v8_str(scope, "").into());
+            let base_v = v8_str(scope, &base);
+            v8::tc_scope!(let tc, scope);
+            let res = call_method(tc, ops, "op_add_import_map", &[code_v, base_v.into()]);
+            if tc.has_caught() {
+                let ex = tc.exception();
+                tc.reset();
+                ex.and_then(|e| {
+                    Local::<v8::Object>::try_from(e)
+                        .ok()
+                        .and_then(|o| get_prop(tc, o, "message"))
+                        .filter(|v| v.boolean_value(tc))
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .or_else(|| Some(e.to_rust_string_lossy(tc)))
+                })
+                .unwrap_or_default()
+            } else {
+                res.filter(|v| v.boolean_value(tc))
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .unwrap_or_default()
+            }
+        };
+        if !err_s.is_empty() {
+            if let Some(cons) = get_prop(scope, global, "console")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let lbl = v8_str(scope, "Import map error:");
+                let em = v8_str(scope, &err_s);
+                let _ = call_method(scope, cons, "error", &[lbl.into(), em.into()]);
+            }
+            let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
+            let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+        }
+        return;
+    }
+
+    let is_module = kind.starts_with("module");
+    let src = get_prop(scope, prep, "src")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    if let Some(src_s) = src {
+        let full_url = if src_s.starts_with("http") || src_s.starts_with("data:") {
+            src_s
+        } else {
+            let loc_href = get_prop(scope, global, "location")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|l| get_prop(scope, l, "href"))
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "http://localhost/".to_string());
+            let Some(uct) = get_prop(scope, global, "URL")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let sv = v8_str(scope, &src_s);
+            let bv = v8_str(scope, &loc_href);
+            let Some(u) = uct.new_instance(scope, &[sv.into(), bv.into()]) else {
+                return;
+            };
+            get_prop(scope, u, "href")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or(src_s)
+        };
+        let page_origin = {
+            v8::tc_scope!(let tc, scope);
+            let loc_href = get_prop(tc, global, "location")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|l| get_prop(tc, l, "href"))
+                .filter(|v| v.boolean_value(tc))
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "about:blank".to_string());
+            get_prop(tc, global, "URL")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|u| {
+                    let bv = v8_str(tc, &loc_href);
+                    u.new_instance(tc, &[bv.into()])
+                })
+                .and_then(|u| get_prop(tc, u, "origin"))
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_default()
+        };
+        let inorder = get_prop(scope, prep, "inorder").is_some_and(|v| v.boolean_value(scope));
+        let fctx = v8::Array::new(scope, 5);
+        let sv = v8::Integer::new(scope, slot);
+        let uv = v8_str(scope, &full_url);
+        let ov = v8_str(scope, &page_origin);
+        let iob = v8::Boolean::new(scope, inorder);
+        fctx.set_index(scope, 0, sv.into());
+        fctx.set_index(scope, 1, script.into());
+        fctx.set_index(scope, 2, uv.into());
+        fctx.set_index(scope, 3, ov.into());
+        fctx.set_index(scope, 4, iob.into());
+
+        // Match `(async () => { ... })()` semantics: synchronous entry up to first await!
+        // For module: invoke dynamic import immediately; for data:/blob: run synchronously;
+        // for http(s): call op_dyn_script_fetch_begin + op_fetch_url immediately.
+        let sctx = v8::Array::new(scope, 3);
+        let k0 = v8::Integer::new(scope, 0);
+        let mb = v8::Boolean::new(scope, is_module);
+        sctx.set_index(scope, 0, k0.into());
+        sctx.set_index(scope, 1, fctx.into());
+        sctx.set_index(scope, 2, mb.into());
+        let run_fn = mk_fn(scope, cb_sp_async_step, "", 0, sctx.into());
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let _ = run_fn.call(scope, undef, &[]);
+    } else if let Some(code_v) = get_prop(scope, prep, "code").filter(|v| v.boolean_value(scope)) {
+        if is_module {
+            let code_s = code_v.to_rust_string_lossy(scope);
+            let b64 = encode_base64(code_s.as_bytes());
+            let data_url = format!("data:text/javascript;base64,{b64}");
+            let du = v8_str(scope, &data_url);
+            if let Some(imp) = st
+                .get_index(scope, 2)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                if let Some(p) = imp
+                    .call(scope, undef, &[du.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let ec = v8::Array::new(scope, 1);
+                    let k6 = v8::Integer::new(scope, 6);
+                    ec.set_index(scope, 0, k6.into());
+                    let on_er = mk_fn(scope, cb_sp_async_step, "", 1, ec.into());
+                    let _ = call_method(scope, p, "catch", &[on_er.into()]);
+                }
+            }
+        } else {
+            global_eval_code(scope, global, ops, nid, code_v, None);
+        }
+    }
+}
+
+pub fn install_script_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let state = v8::Array::new(scope, 3);
+    let iorder = v8::Map::new(scope);
+    state.set_index(scope, 0, iorder.into());
+    if let Some(ops) = get_prop(scope, global, "Deno")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "core"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "ops"))
+    {
+        state.set_index(scope, 1, ops);
+    }
+    if let Some(fn_ctor) =
+        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let p = v8_str(scope, "u");
+        let b = v8_str(scope, "return import(u);");
+        if let Some(imp) = fn_ctor.new_instance(scope, &[p.into(), b.into()]) {
+            state.set_index(scope, 2, imp.into());
+        }
+    }
+    let slot = alloc_patch_slot(scope, global, state.into());
+    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+
+    let f_dec = mk_fn(
+        scope,
+        cb_decode_data_script_url,
+        "_decodeDataScriptUrl",
+        1,
+        slot_v,
+    );
+    let f_prep = mk_fn(
+        scope,
+        cb_prepare_inserted_script,
+        "__prepareInsertedScript",
+        1,
+        slot_v,
+    );
+    install_hidden_val(scope, global, "_decodeDataScriptUrl", f_dec.into());
+    install_hidden_val(scope, global, "__prepareInsertedScript", f_prep.into());
+}

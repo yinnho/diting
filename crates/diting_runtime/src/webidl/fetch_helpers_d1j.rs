@@ -47,7 +47,7 @@ fn b64_val(b: u8) -> u8 {
     }
 }
 
-fn decode_base64_clean(raw: &str) -> Vec<u8> {
+pub(crate) fn decode_base64_clean(raw: &str) -> Vec<u8> {
     let clean: Vec<u8> = raw
         .bytes()
         .filter(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t' | b'\x0c' | b'\x0b'))
@@ -91,7 +91,7 @@ fn decode_base64_clean(raw: &str) -> Vec<u8> {
     out
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0usize;
     while i < bytes.len() {
