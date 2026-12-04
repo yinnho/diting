@@ -307,6 +307,9 @@ impl JsRuntime {
             diting_runtime::webidl::register_embedder_registry(
                 &crate::webapi::tables_gen::REGISTRY,
             );
+            diting_runtime::webidl::register_window_order(
+                crate::webapi::finalize_gen::WINDOW_ORDER,
+            );
             let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
         };

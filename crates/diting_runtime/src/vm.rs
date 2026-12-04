@@ -461,21 +461,20 @@ fn install_faces(isolate: &mut v8::OwnedIsolate, context: &v8::Global<v8::Contex
 ///
 /// Panics (never returns None silently): a failed bake is a build bug,
 /// and half a snapshot is worse than none.
+/// Snapshot bake hook invoked right after a named script completes.
+pub type SnapshotHook = fn(&mut v8::PinScope<'_, '_>, v8::Local<v8::Object>);
+
 pub fn create_snapshot(scripts: &[(&str, &str)], consts: &[&'static v8::OneByteConst]) -> Vec<u8> {
-    create_snapshot_with_hook(scripts, consts, usize::MAX, |_, _| {})
+    create_snapshot_with_hooks(scripts, consts, &[])
 }
 
-/// Same as [`create_snapshot`], additionally invoking `hook(scope, global)` in
-/// pure Rust right after script `hook_after_index` finishes executing (used by
-/// Phase B to fill missing WebIDL members natively right before `sym_fix` /
-/// `shape_fix` without a JS stub script).
-pub fn create_snapshot_with_hook(
+/// Same as [`create_snapshot`], additionally invoking each `(after_script, hook)`
+/// in pure Rust right after `after_script` finishes executing.
+pub fn create_snapshot_with_hooks(
     scripts: &[(&str, &str)],
     consts: &[&'static v8::OneByteConst],
-    hook_after_index: usize,
-    hook: impl FnOnce(&mut v8::PinScope<'_, '_>, v8::Local<v8::Object>),
+    hooks: &[(&str, SnapshotHook)],
 ) -> Vec<u8> {
-    let mut hook = Some(hook);
     ensure_v8();
     // The serializer keys external strings by RESOURCE address and the
     // creator's external-references table must exist at construction —
@@ -536,10 +535,10 @@ pub fn create_snapshot_with_hook(
                     }
                 }
             }
-            if i == hook_after_index {
-                if let Some(f) = hook.take() {
+            for &(target, hook_fn) in hooks {
+                if *name == target {
                     let global = cs.get_current_context().global(cs);
-                    f(cs, global);
+                    hook_fn(cs, global);
                 }
             }
         }

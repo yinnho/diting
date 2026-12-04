@@ -32,6 +32,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
         cb_static_method as RawCb,
         cb_stub_sync as RawCb,
         cb_stub_promise as RawCb,
+        super::finalize::cb_reorder_window as RawCb,
     ]
     .into_iter()
     .map(|f| v8::ExternalReference { function: f })

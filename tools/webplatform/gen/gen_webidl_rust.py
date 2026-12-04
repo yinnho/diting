@@ -33,6 +33,7 @@ SHAPE_157 = os.path.join(WP, "chrome", "shape-audit-truth-157.json")
 WINORDER_157 = os.path.join(WP, "chrome", "winorder-truth-157.json")
 BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "bindings.toml")
 DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "tables_gen.rs")
+DEFAULT_FINALIZE_OUT = os.path.join(ROOT, "crates", "diting_js", "src", "webapi", "finalize_gen.rs")
 
 # Pure V8 ECMAScript intrinsics (never declared as WebIDL interfaces).
 ECMASCRIPT_BUILTINS = {
@@ -633,7 +634,9 @@ def generate(mode_override: str | None = None):
     # Window installation order from Chrome 157 truth (only full-native interfaces)
     win_entries = []
     seen_win = set()
-    for wname in winorder.get("Window", []):
+    win_raw = winorder.get("Window")
+    win_names = win_raw.get("names", []) if isinstance(win_raw, dict) else (win_raw or [])
+    for wname in win_names:
         if wname in iface_index and wname not in patch_set and wname not in seen_win:
             win_entries.append(f"    WindowEntry::Interface({iface_index[wname]}),")
             seen_win.add(wname)
@@ -685,28 +688,192 @@ def generate(mode_override: str | None = None):
     return "\n".join(out), stats
 
 
+def generate_finalize():
+    """Generate crates/diting_js/src/webapi/finalize_gen.rs directly from
+    shape-audit-truth-157.json and winorder-truth-157.json (replaces
+    sym_fix.js, shape_fix.js, and window_order.js with zero diff captures)."""
+    shapes = json.load(open(SHAPE_157, "r", encoding="utf-8"))
+    winorder = json.load(open(WINORDER_157, "r", encoding="utf-8"))
+
+    sym_lines: list[str] = []
+    shape_lines: list[str] = []
+
+    for name in sorted(shapes.keys()):
+        info = shapes[name]
+        if not isinstance(info, dict):
+            continue
+
+        # ---- Symbol spec (replaces sym_fix.js) ----
+        syms = info.get("syms") or []
+        symdesc = info.get("symdesc") or {}
+        rm_tag = "Symbol(Symbol.toStringTag)" not in syms
+        add_items: list[str] = []
+        for s in syms:
+            if s not in SYMBOL_MAP:
+                continue
+            d = symdesc.get(s) or {}
+            k = d.get("k")
+            fl = parse_flags(d.get("f", "-c-"))
+            val_expr = None
+            if k == "str" and isinstance(d.get("v"), str):
+                val_expr = f"SymAddVal::Str({rust_str(d['v'])})"
+            elif k == "fn" and isinstance(d.get("ref"), str) and d["ref"]:
+                if d["ref"] == "Array.values":
+                    val_expr = "SymAddVal::ArrayValues"
+                else:
+                    val_expr = f"SymAddVal::ProtoMethod({rust_str(d['ref'])})"
+            elif k == "obj" and isinstance(d.get("keys"), list):
+                ks = ", ".join(rust_str(x) for x in d["keys"])
+                val_expr = f"SymAddVal::Unscopables(&[{ks}])"
+            if val_expr is not None:
+                add_items.append(
+                    f"SymAddSpec {{ sym: {SYMBOL_MAP[s]}, val: {val_expr}, flags: {fl} }}"
+                )
+        order_items = [SYMBOL_MAP[s] for s in syms if s in SYMBOL_MAP]
+        if rm_tag or add_items or len(order_items) > 1:
+            sym_lines.append(
+                f"    SymIfaceSpec {{ name: {rust_str(name)}, remove_to_string_tag: "
+                f"{'true' if rm_tag else 'false'}, add: &[{', '.join(add_items)}], "
+                f"order: &[{', '.join(order_items)}] }},"
+            )
+
+        # ---- Shape spec (replaces shape_fix.js) ----
+        proto_order = info.get("order") or []
+        static_order = info.get("statics") or []
+        kinds = info.get("kinds") or {}
+        skinds = info.get("skinds") or {}
+
+        def shape_member_list(mnames, kdict, skip_ctor: bool):
+            res = []
+            for m in mnames:
+                if skip_ctor and m == "constructor":
+                    continue
+                kstr = kdict.get(m)
+                if not kstr or kstr == "err":
+                    continue
+                head, arity, fstr = parse_kind(kstr)
+                if head in ("ro", "rw"):
+                    sk = "ShapeKind::Acc"
+                    ar = -1
+                elif head == "function":
+                    sk = "ShapeKind::Fn"
+                    ar = arity
+                elif head == "number":
+                    sk = "ShapeKind::Number"
+                    ar = -1
+                elif head == "string":
+                    sk = "ShapeKind::String"
+                    ar = -1
+                else:
+                    continue
+                res.append(
+                    f"ShapeMemberSpec {{ name: {rust_str(m)}, kind: {sk}, arity: {ar}, flags: {parse_flags(fstr)} }}"
+                )
+            return res
+
+        pm = shape_member_list(proto_order, kinds, True)
+        sm = shape_member_list(static_order, skinds, False)
+        po = ", ".join(rust_str(x) for x in proto_order)
+        so = ", ".join(rust_str(x) for x in static_order)
+        ctor_len = int(info.get("len", -1)) if isinstance(info.get("len"), int) else -1
+        shape_lines.append(
+            f"    ShapeIfaceSpec {{ name: {rust_str(name)}, ctor_len: {ctor_len}, "
+            f"proto_order: &[{po}], static_order: &[{so}], "
+            f"proto_members: &[{', '.join(pm)}], static_members: &[{', '.join(sm)}] }},"
+        )
+
+    win_raw = winorder.get("Window")
+    win_keys = win_raw.get("names", []) if isinstance(win_raw, dict) else (win_raw or [])
+    win_lines = [f"    {rust_str(k)}," for k in win_keys]
+
+    out = [
+        "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py --finalize` from Chrome 157 truth",
+        "// (`shape-audit-truth-157.json`, `winorder-truth-157.json`) — DO NOT EDIT.",
+        f"// Syms: {len(sym_lines)} | Shapes: {len(shape_lines)} | Window keys: {len(win_keys)}",
+        "",
+        "#[allow(unused_imports)]",
+        "use diting_runtime::webidl::{",
+        "    attr_flags, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal,",
+        "    SymIfaceSpec, WellKnownSymbol,",
+        "};",
+        "",
+        "#[rustfmt::skip]",
+        "const SYM_SPECS: &[SymIfaceSpec] = &[",
+        *sym_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SHAPE_SPECS: &[ShapeIfaceSpec] = &[",
+        *shape_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "pub const WINDOW_ORDER: &[&str] = &[",
+        *win_lines,
+        "];",
+        "",
+        "pub static FINALIZE: SurfaceFinalize = SurfaceFinalize {",
+        "    syms: SYM_SPECS,",
+        "    shapes: SHAPE_SPECS,",
+        "    window_order: WINDOW_ORDER,",
+        "};",
+        "",
+    ]
+    return "\n".join(out), {
+        "sym_ifaces": len(sym_lines),
+        "shape_ifaces": len(shape_lines),
+        "window_keys": len(win_keys),
+    }
+
+
 def main():
     args = sys.argv[1:]
     mode_override = None
     report = False
     out_path = DEFAULT_OUT
+    finalize_only = None
+    explicit_out = False
     i = 0
     while i < len(args):
         if args[i] == "--mode" and i + 1 < len(args):
             mode_override = args[i + 1]
             i += 2
+        elif args[i] == "--finalize":
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                finalize_only = args[i + 1]
+                i += 2
+            else:
+                finalize_only = DEFAULT_FINALIZE_OUT
+                i += 1
         elif args[i] == "--report":
             report = True
             i += 1
         else:
             out_path = args[i]
+            explicit_out = True
             i += 1
+
+    if finalize_only is not None:
+        fcode, fstats = generate_finalize()
+        if finalize_only != "-":
+            os.makedirs(os.path.dirname(os.path.abspath(finalize_only)), exist_ok=True)
+            with open(finalize_only, "w", encoding="utf-8") as f:
+                f.write(fcode)
+        if report:
+            print(json.dumps(fstats, indent=2))
+        return
 
     code, stats = generate(mode_override)
     if out_path != "-":
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(code)
+    # When run with default paths (no explicit out path), regenerate finalize_gen.rs too.
+    if not explicit_out and mode_override is None:
+        fcode, fstats = generate_finalize()
+        with open(DEFAULT_FINALIZE_OUT, "w", encoding="utf-8") as f:
+            f.write(fcode)
+        stats["finalize"] = fstats
     if report:
         print(json.dumps(stats, indent=2))
 

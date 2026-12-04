@@ -17,7 +17,6 @@ WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_globals_surface.py
   python3 $WP/gen/gen_canvas_face.py
-  python3 $WP/gen/gen_window_order.py "$WINORDER"
   python3 $WP/gen/gen_iface.py $WP/spec/storage.json crates/diting_js/js/platform/gen/storage.gen.js gen/storage
   python3 $WP/gen/gen_iface.py $WP/spec/css-typed-om.json crates/diting_js/js/platform/gen/cssunit.gen.js gen/cssunit $WP/chrome/cssunit-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/css-keyword.json crates/diting_js/js/platform/gen/csskeyword.gen.js gen/csskeyword $WP/chrome/csskeyword-truth-157.json
@@ -53,9 +52,7 @@ fail=0
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 python3 $WP/gen/gen_globals_surface.py "$tmp" >/dev/null
 python3 $WP/gen/gen_canvas_face.py "$tmp" >/dev/null
-python3 $WP/gen/gen_window_order.py "$WINORDER" "$tmp/window_order.js" >/dev/null \
-  || { echo "FAIL: $WINORDER missing or unreadable - recapture Object.getOwnPropertyNames(window) on Chrome $MAJ" >&2; fail=1; }
-for f in global_surface.js canvas_face.js window_order.js; do
+for f in global_surface.js canvas_face.js; do
   if ! diff -q "$tmp/$f" "crates/diting_js/js/$f" >/dev/null; then
     echo "FAIL: crates/diting_js/js/$f is stale vs its generator" >&2; fail=1
   fi
@@ -141,6 +138,9 @@ diff -q "$tmp/reflect_table.rs" crates/diting_runtime/src/native/reflect_table.r
 python3 $WP/gen/gen_webidl_rust.py "$tmp/tables_gen.rs" >/dev/null
 diff -q "$tmp/tables_gen.rs" crates/diting_js/src/webapi/tables_gen.rs >/dev/null \
   || { echo "FAIL: crates/diting_js/src/webapi/tables_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
+python3 $WP/gen/gen_webidl_rust.py --finalize "$tmp/finalize_gen.rs" >/dev/null
+diff -q "$tmp/finalize_gen.rs" crates/diting_js/src/webapi/finalize_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_js/src/webapi/finalize_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 python3 $WP/bundle.py "$tmp/platform_bundle.js" >/dev/null
 diff -q "$tmp/platform_bundle.js" crates/diting_js/js/platform_bundle.js >/dev/null \
   || { echo "FAIL: crates/diting_js/js/platform_bundle.js is stale vs bundle.py" >&2; fail=1; }

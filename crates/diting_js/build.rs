@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 
-// Generated Chrome 157 WebIDL static registry (Phase B: native GPU/GPUAdapter +
-// 481 patch-missing interfaces replacing stub_members.js + stub_defaults.js).
+// Generated Chrome 157 WebIDL static registries (Phase B: native GPU/GPUAdapter +
+// 481 patch-missing interfaces + sym/shape/window-order finalization tables).
 mod webapi_tables {
     include!("src/webapi/tables_gen.rs");
+}
+mod webapi_finalize {
+    include!("src/webapi/finalize_gen.rs");
 }
 
 // Snapshot scripts, in load order (table order = execution order). All run
@@ -748,24 +751,25 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("demote_own.js", include_str!("js/demote_own.js")),
     ("internal_names.js", include_str!("js/internal_names.js")),
     ("hide_priv.js", include_str!("js/hide_priv.js")),
-    ("mixin_fix.js", include_str!("js/mixin_fix.js")),
-    // Phase B: `webidl::patch_missing_segment` runs in pure Rust right after
-    // `mixin_fix.js`, replacing retired `stub_members.js` + `stub_defaults.js`.
+    // Phase B: Rust hooks run right after `hide_priv.js` (`apply_mixin_fix` +
+    // `patch_missing_segment`), replacing retired `mixin_fix.js`, `stub_members.js`,
+    // and `stub_defaults.js`.
     // VTTCue/TextTrackCue behavior over the minted stubs (hls.js builds a cue at module top level).
     ("text_cue.js", include_str!("js/text_cue.js")),
     // 刀80: WebIDL required-argument ladders for every interface method (GENERATED from the Chrome lengths).
     ("method_ladders.js", include_str!("js/method_ladders.js")),
-    ("sym_fix.js", include_str!("js/sym_fix.js")),
+    // Phase B: `apply_sym_fix` runs in pure Rust right after `method_ladders.js` (retired `sym_fix.js`).
     ("window_extras.js", include_str!("js/window_extras.js")),
     // Chrome 157 sync HTML insertion (setHTML and the *HTML twins).
     ("html_insert.js", include_str!("js/html_insert.js")),
     // Chrome 157 ProcessingInstruction pseudo-attributes.
     ("pi_attrs.js", include_str!("js/pi_attrs.js")),
-    ("shape_fix.js", include_str!("js/shape_fix.js")),
-    ("version_prune.js", include_str!("js/version_prune.js")),
+    // Phase B: `apply_shape_fix` + `apply_version_prune` run in pure Rust right after `pi_attrs.js`
+    // (retired `shape_fix.js` + `version_prune.js`).
     // #30: `get X`/`set X` names on every window accessor + the [Replaceable] setters (before the reorder).
     ("window_accessors.js", include_str!("js/window_accessors.js")),
-    ("window_order.js", include_str!("js/window_order.js")),
+    // Phase B: `apply_window_order` + native `__diting_reorder_window` run in pure Rust right after
+    // `window_accessors.js` (retired `window_order.js`).
     ("native_final_sweep.js", include_str!("js/native_final_sweep.js")),
 ];
 
@@ -781,6 +785,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/webapi/tables_gen.rs");
+    println!("cargo:rerun-if-changed=src/webapi/finalize_gen.rs");
     println!("cargo:rerun-if-env-changed=DITING_REFLECT_OFF");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -990,23 +995,36 @@ fn main() {
         .collect();
 
     diting_runtime::webidl::register_embedder_registry(&webapi_tables::REGISTRY);
-    let patch_after = SNAPSHOT_SCRIPTS
-        .iter()
-        .position(|(n, _)| *n == "mixin_fix.js")
-        .expect("mixin_fix.js in SNAPSHOT_SCRIPTS");
-    let output = diting_runtime::vm::create_snapshot_with_hook(
-        SNAPSHOT_SCRIPTS,
-        &bake_consts,
-        patch_after,
-        |cs, global| {
+    diting_runtime::webidl::register_window_order(webapi_finalize::WINDOW_ORDER);
+    let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[
+        ("hide_priv.js", |cs, global| {
+            diting_runtime::webidl::apply_mixin_fix(cs, global);
             diting_runtime::webidl::patch_missing_segment(
                 cs,
                 global,
                 diting_runtime::webidl::SEG_EMBEDDER,
                 &webapi_tables::REGISTRY,
             );
-        },
-    );
+        }),
+        ("method_ladders.js", |cs, global| {
+            diting_runtime::webidl::apply_sym_fix(cs, global, webapi_finalize::FINALIZE.syms);
+        }),
+        ("pi_attrs.js", |cs, global| {
+            diting_runtime::webidl::apply_shape_fix(cs, global, webapi_finalize::FINALIZE.shapes);
+            diting_runtime::webidl::apply_version_prune(cs, global);
+        }),
+        ("window_accessors.js", |cs, global| {
+            diting_runtime::webidl::apply_window_order(
+                cs,
+                global,
+                webapi_finalize::FINALIZE.window_order,
+                false,
+            );
+            diting_runtime::webidl::install_reorder_window_fn(cs, global);
+        }),
+    ];
+    let output =
+        diting_runtime::vm::create_snapshot_with_hooks(SNAPSHOT_SCRIPTS, &bake_consts, hooks);
 
     std::fs::write(&snapshot_path, &output).expect("Failed to write snapshot");
     let mut blob_rs = String::from("// GENERATED by build.rs — the V8 startup snapshot.\n");
