@@ -52,14 +52,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // binding; consumers (domcore, htmlelem) call at call time. Any slot
     // safe. Host pin flipped here from bootstrap in this knife.
     ("mirror_select.js", include_str!("js/mirror_select.js")),
-    // god-file split (刀92, snapshot sweeps): the fp-diff-1014 P0 name sweep
-    // (anonymous function-valued globals named; detached-EventTarget wrap)
-    // + the frame-copyable globals builder, load-time calls intact. Slot is
-    // free: interface_sweep (the LAST snapshot module) re-runs both, and the
-    // only load-time-sensitive consumer (navigation's addEventListener
-    // capture) loads after it. _markNative arrives via the bootstrap hidden-
-    // global bridge captured at this file's head (member form, ratchet-flat).
-    ("snapshot_sweeps.js", include_str!("js/snapshot_sweeps.js")),
+    // Phase B3b-2: `apply_snapshot_sweeps` runs in native Rust right after `mirror_select.js`
+    // (retired `snapshot_sweeps.js`).
     // god-file split (刀83, event-state facade + native trio): _eventState
     // capture off the engine-installed bridge global (deleted in the same
     // breath) + the M3-B1 addEventListener/removeEventListener/dispatchEvent
@@ -667,20 +661,15 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // both only touch bootstrap-defined bindings, and only at call time.
     ("message_port.js", include_str!("js/message_port.js")),
     ("fetch_probe.js", include_str!("js/fetch_probe.js")),
-    // 300015 P2: the chrome-truth window own-prop surface (generated — see
-    // the file header). Loads after every behavior module, before the
-    // sweeps.
-    ("global_surface.js", include_str!("js/global_surface.js")),
+    // Phase B3b-2: `apply_global_surface` runs in native Rust right after `fetch_probe.js`
+    // (retired `global_surface.js` + `gen_globals_surface.py`).
     ("media_late.js", include_str!("js/media_late.js")),
     // 300015 P3: Chrome-exact toDataURL/toBlob bytes for blank canvases
     // (generated — see the file header). Wraps bootstrap's toDataURL; must
     // load before the sweep so the wrappers get native-marked with the rest.
     ("canvas_face.js", include_str!("js/canvas_face.js")),
-    // LAST (#236 absorption split): the snapshot-time interface sweeps walk
-    // globalThis to finish every interface (native marks, non-enumerable
-    // globals, enumerable members, WebIDL toStringTag brands) — running last
-    // is the point, so every earlier script's globals get swept.
-    ("interface_sweep.js", include_str!("js/interface_sweep.js")),
+    // Phase B3b-2: `apply_interface_sweep` runs in native Rust right after `canvas_face.js`
+    // (retired `interface_sweep.js`).
     // Load after the sweep: the CSSOM rule classes, scheduler & friends are minted by
     // global_surface; adopted_sheets wraps the sheet methods css_rules installs.
     ("css_rules.js", include_str!("js/css_rules.js")),
@@ -971,6 +960,9 @@ fn main() {
     diting_runtime::webidl::register_embedder_registry(&webapi_tables::REGISTRY);
     diting_runtime::webidl::register_window_order(webapi_finalize::WINDOW_ORDER);
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[
+        ("mirror_select.js", |cs, global| {
+            diting_runtime::webidl::apply_snapshot_sweeps(cs, global);
+        }),
         ("document_membership.js", |cs, global| {
             diting_runtime::webidl::apply_window_flags(cs, global);
         }),
@@ -979,6 +971,12 @@ fn main() {
         }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);
+        }),
+        ("fetch_probe.js", |cs, global| {
+            diting_runtime::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
+        }),
+        ("canvas_face.js", |cs, global| {
+            diting_runtime::webidl::apply_interface_sweep(cs, global);
         }),
         ("svg_filters.js", |cs, global| {
             let fin = &webapi_finalize::FINALIZE;

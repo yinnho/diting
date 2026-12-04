@@ -19,6 +19,8 @@ pub mod dispatch;
 pub mod finalize;
 pub mod finalize_ladders;
 pub mod finalize_patches;
+pub mod finalize_surface;
+pub mod finalize_sweeps;
 pub mod finalize_window;
 pub mod install;
 pub mod registry;
@@ -43,6 +45,8 @@ pub use finalize_patches::{
     apply_demote_own, apply_hide_priv, apply_lift_own, install_demote_own_fn,
     install_internal_names, PropListSpec,
 };
+pub use finalize_surface::{apply_global_surface, GlobalSurfaceSpec, NamedLenSpec, ThrowCtorSpec};
+pub use finalize_sweeps::{apply_interface_sweep, apply_snapshot_sweeps};
 pub use finalize_window::{
     apply_native_final_sweep, apply_window_extras, apply_window_faces, apply_window_flags,
     apply_window_identity, install_and_run_window_accessors,

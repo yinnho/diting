@@ -125,14 +125,11 @@ pub(super) fn define_accessor(
     configurable: bool,
 ) {
     let desc = v8::Object::new(scope);
-    if let Some(g) = get {
-        let kg = v8::String::new(scope, "get").unwrap();
-        desc.set(scope, kg.into(), g.into());
-    }
-    if let Some(s) = set {
-        let ks = v8::String::new(scope, "set").unwrap();
-        desc.set(scope, ks.into(), s.into());
-    }
+    let kg = v8::String::new(scope, "get").unwrap();
+    let ks = v8::String::new(scope, "set").unwrap();
+    let v_undef: Local<v8::Value> = v8::undefined(scope).into();
+    desc.set(scope, kg.into(), get.map(Into::into).unwrap_or(v_undef));
+    desc.set(scope, ks.into(), set.map(Into::into).unwrap_or(v_undef));
     let ke = v8::String::new(scope, "enumerable").unwrap();
     let kc = v8::String::new(scope, "configurable").unwrap();
     desc.set(scope, ke.into(), v8::Boolean::new(scope, enumerable).into());

@@ -15,7 +15,6 @@ MAJ=$(sed -n 's/^major *= *\([0-9]*\).*/\1/p' crates/diting_env/chrome-target.to
 WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 
 if [ "${1:-}" = "--update" ]; then
-  python3 $WP/gen/gen_globals_surface.py
   python3 $WP/gen/gen_canvas_face.py
   python3 $WP/gen/gen_iface.py $WP/spec/storage.json crates/diting_js/js/platform/gen/storage.gen.js gen/storage
   python3 $WP/gen/gen_iface.py $WP/spec/css-typed-om.json crates/diting_js/js/platform/gen/cssunit.gen.js gen/cssunit $WP/chrome/cssunit-truth-157.json
@@ -50,9 +49,8 @@ fail=0
 (cd $WP/chrome && sha -c MANIFEST.sha256 >/dev/null) || { echo "FAIL: chrome truth differs from MANIFEST.sha256 (run --update if the recapture is deliberate)" >&2; fail=1; }
 # 2. regenerate into a temp dir and diff against the checked-in artifacts
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-python3 $WP/gen/gen_globals_surface.py "$tmp" >/dev/null
 python3 $WP/gen/gen_canvas_face.py "$tmp" >/dev/null
-for f in global_surface.js canvas_face.js; do
+for f in canvas_face.js; do
   if ! diff -q "$tmp/$f" "crates/diting_js/js/$f" >/dev/null; then
     echo "FAIL: crates/diting_js/js/$f is stale vs its generator" >&2; fail=1
   fi

@@ -403,7 +403,7 @@ for (const f of order) {
   // hide-list leak candidates: declarations that mint a window property AFTER bootstrap
   // interface_sweep.js ends with a "final refresh" that re-scans `_`/diting names into
   // __diting_hide_list, so only scripts that load AFTER it can leak.
-  const leaks = idx <= (fileIdx['interface_sweep.js'] ?? Infinity) ? [] : F.decl.filter((d) => (d.kind === 'function' || d.kind === 'var')
+  const leaks = idx <= (fileIdx['interface_sweep.js'] ?? fileIdx['canvas_face.js'] ?? Infinity) ? [] : F.decl.filter((d) => (d.kind === 'function' || d.kind === 'var')
     && (d.name.startsWith('_') || /diting/i.test(d.name)));
   leaks.forEach((l) => report.leaks.push({ file: f, name: l.name, line: l.line, kind: l.kind }));
   report.files[f] = {

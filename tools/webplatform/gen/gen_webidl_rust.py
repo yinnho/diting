@@ -935,18 +935,155 @@ def generate_finalize():
             n = int(prom_lad[iface][m])
             ladder_lines.append(f"    ml({rust_str(iface)}, {rust_str(m)}, {n}, true),")
 
+    # ---- Global surface tables (replaces global_surface.js + gen_globals_surface.py) ----
+    chrome_dir = os.path.join(WP, "chrome")
+    fp_shapes = json.load(open(os.path.join(chrome_dir, "fp-chrome-shapes.json"), encoding="utf-8"))
+    fp_objflags = json.load(open(os.path.join(chrome_dir, "fp-chrome-objflags.json"), encoding="utf-8"))
+    fp_winkeys = json.load(open(os.path.join(chrome_dir, "fp-chrome-winkeys-example.json"), encoding="utf-8"))
+    et_truth = json.load(open(os.path.join(chrome_dir, "eventtarget-chain-truth-157.json"), encoding="utf-8"))
+    fp_missing = json.load(open(os.path.join(chrome_dir, "fp-winkeys-diff.json"), encoding="utf-8"))["missing"]
+
+    def fp_kind(v):
+        t = v["t"]
+        if t == "function":
+            c = v.get("ctor")
+            if c == "ok":
+                return "ok"
+            if c and "not a constructor" in c:
+                return "method"
+            return "throw"
+        return t
+
+    groups: dict[str, list[str]] = {"throw": [], "ok": [], "method": [], "object": [], "boolean": [], "undefined": []}
+    for name in fp_missing:
+        if len(name) <= 1:
+            continue
+        groups[fp_kind(fp_shapes[name])].append(name)
+    for g in groups.values():
+        g.sort()
+
+    cssmath_names = {
+        "CSSMathClamp", "CSSMathInvert", "CSSMathMax", "CSSMathMin",
+        "CSSMathNegate", "CSSMathProduct", "CSSMathSum",
+    }
+    for n in cssmath_names:
+        for k in ("throw", "ok"):
+            if n in groups[k]:
+                groups[k].remove(n)
+
+    k96_alias = [("webkitURL", "URL"), ("WebKitCSSMatrix", "DOMMatrix")]
+    k96_set = {a for a, _ in k96_alias}
+    msg145 = {"FeaturePolicy": "Failed to construct 'FeaturePolicy': Illegal constructor"}
+    extra_157 = {
+        "TrustedHTMLParserOptions": {
+            "ln": 0,
+            "m": "Failed to construct 'TrustedHTMLParserOptions': Illegal constructor",
+        },
+    }
+    for n, sh_d in extra_157.items():
+        fp_shapes.setdefault(n, sh_d)
+        if n not in groups["throw"]:
+            groups["throw"].append(n)
+    groups["throw"].sort()
+
+    throw_lines: list[str] = []
+    for n in groups["throw"]:
+        if n in cssmath_names or n in k96_set:
+            continue
+        m = msg145.get(n) or fp_shapes[n].get("m") or "Illegal constructor"
+        m = m.rstrip(".") if "Illegal constructor" in m else m
+        ln = int(fp_shapes[n].get("ln") or 0)
+        throw_lines.append(f"    tc({rust_str(n)}, {ln}, {rust_str(m)}),")
+
+    ok_lines = [
+        f"    nl({rust_str(n)}, {int(fp_shapes[n].get('ln') or 0)}),"
+        for n in groups["ok"]
+    ]
+    method_lines = [
+        f"    nl({rust_str(n)}, {int(fp_shapes[n].get('ln') or 0)}),"
+        for n in groups["method"]
+    ]
+
+    etc = et_truth["chains"]
+    et_alias: dict[str, str] = {}
+    et_chain: list[tuple[str, str]] = []
+    for n in sorted(etc):
+        ch = etc[n]
+        if n == "EventTarget":
+            continue
+        if ch[0] != n:
+            et_alias[n] = ch[0]
+            continue
+        parent = ch[1]
+        if parent != "Object":
+            et_chain.append((n, parent))
+    et_single: list[tuple[str, str]] = []
+    for k, v in sorted(et_truth.items()):
+        if not k.startswith("sin.") or v != [True, True, True]:
+            continue
+        path = k[4:]
+        cls = et_truth.get("sincls", {}).get(path)
+        if cls:
+            et_single.append((path, cls))
+
+    on_set = {n for n in fp_winkeys if n.startswith("on")}
+    data_objs: list[str] = []
+    acc_objs: list[str] = []
+    for n in groups["object"]:
+        if n.startswith("on"):
+            assert n in on_set, n
+            continue
+        f = fp_objflags.get(n) or {}
+        (data_objs if not f.get("g") else acc_objs).append(n)
+    const_table_lines = [f"    {rust_str(n)}," for n in data_objs]
+    obj_getter_lines = []
+    for n in acc_objs:
+        tag = (fp_shapes[n].get("ts") or "").strip() or f"[object {n}]"
+        obj_getter_lines.append(f"    ({rust_str(n)}, {rust_str(tag)}),")
+
+    et_names = {n for n, _ in et_chain}
+    audit_skip = {
+        "SVGElement", "SVGClipPathElement", "SVGSymbolElement", "SVGFEDropShadowElement",
+        "PerformanceNavigationTiming", "PerformanceResourceTiming", "PerformanceMark",
+        "PerformanceMeasure", "PerformancePaintTiming", "PerformanceServerTiming",
+    }
+    audit_chain = [
+        (n, v["proto"])
+        for n, v in sorted(shapes.items())
+        if isinstance(v, dict)
+        and v.get("proto") not in ("Object", "null", "?", None)
+        and n not in et_names
+        and n not in audit_skip
+        and v["proto"] != n
+        and n not in k96_set
+    ]
+    et_chain_lines = [f"    ({rust_str(n)}, {rust_str(p)})," for n, p in et_chain]
+    audit_chain_lines = [f"    ({rust_str(n)}, {rust_str(p)})," for n, p in audit_chain]
+    et_alias_lines = [
+        f"    ({rust_str(a)}, {rust_str(b)}),"
+        for a, b in (sorted(et_alias.items()) + k96_alias)
+    ]
+    et_single_lines = [f"    ({rust_str(a)}, {rust_str(b)})," for a, b in et_single]
+
     out = [
         "// GENERATED by `tools/webplatform/gen/gen_webidl_rust.py --finalize` from Chrome 157 truth",
-        "// (`shape-audit-truth-157.json`, `winorder-truth-157.json`, `ladders-*-truth-157.json`) — DO NOT EDIT.",
-        f"// Syms: {len(sym_lines)} | Shapes: {len(shape_lines)} | Window keys: {len(win_keys)} | Ladders: {len(ladder_lines)}",
+        "// (`shape-audit-truth-157.json`, `winorder-truth-157.json`, `ladders-*-truth-157.json`,",
+        "// `fp-chrome-*.json`, `eventtarget-chain-truth-157.json`) — DO NOT EDIT.",
+        f"// Syms: {len(sym_lines)} | Shapes: {len(shape_lines)} | Window keys: {len(win_keys)} | Ladders: {len(ladder_lines)} | Surface ctors: {len(throw_lines) + len(ok_lines)}",
         "",
         "#[allow(unused_imports)]",
         "use diting_runtime::webidl::{",
-        "    attr_flags as F, MethodLadderSpec, PropListSpec, ShapeIfaceSpec, ShapeKind as K,",
-        "    ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal as V, SymIfaceSpec,",
-        "    WellKnownSymbol as W,",
+        "    attr_flags as F, GlobalSurfaceSpec, MethodLadderSpec, NamedLenSpec, PropListSpec,",
+        "    ShapeIfaceSpec, ShapeKind as K, ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal as V,",
+        "    SymIfaceSpec, ThrowCtorSpec, WellKnownSymbol as W,",
         "};",
         "",
+        "const fn tc(name: &'static str, len: u8, msg: &'static str) -> ThrowCtorSpec {",
+        "    ThrowCtorSpec { name, len, msg }",
+        "}",
+        "const fn nl(name: &'static str, len: u8) -> NamedLenSpec {",
+        "    NamedLenSpec { name, len }",
+        "}",
         "const fn sa(sym: W, val: V, flags: u8) -> SymAddSpec {",
         "    SymAddSpec { sym, val, flags }",
         "}",
@@ -1045,6 +1182,63 @@ def generate_finalize():
         *ladder_lines,
         "];",
         "",
+        "#[rustfmt::skip]",
+        "const SURF_THROW: &[ThrowCtorSpec] = &[",
+        *throw_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_OK: &[NamedLenSpec] = &[",
+        *ok_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_METHODS: &[NamedLenSpec] = &[",
+        *method_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_CONST_TABLES: &[&str] = &[",
+        *const_table_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_OBJ_GETTERS: &[(&str, &str)] = &[",
+        *obj_getter_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_ET_CHAIN: &[(&str, &str)] = &[",
+        *et_chain_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_AUDIT_CHAIN: &[(&str, &str)] = &[",
+        *audit_chain_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_ET_ALIAS: &[(&str, &str)] = &[",
+        *et_alias_lines,
+        "];",
+        "",
+        "#[rustfmt::skip]",
+        "const SURF_ET_SINGLETON: &[(&str, &str)] = &[",
+        *et_single_lines,
+        "];",
+        "",
+        "pub static SURFACE: GlobalSurfaceSpec = GlobalSurfaceSpec {",
+        "    throw_ctors: SURF_THROW,",
+        "    ok_ctors: SURF_OK,",
+        "    methods: SURF_METHODS,",
+        "    const_tables: SURF_CONST_TABLES,",
+        "    obj_getters: SURF_OBJ_GETTERS,",
+        "    et_chain: SURF_ET_CHAIN,",
+        "    audit_chain: SURF_AUDIT_CHAIN,",
+        "    et_alias: SURF_ET_ALIAS,",
+        "    et_singleton: SURF_ET_SINGLETON,",
+        "};",
+        "",
         "pub static FINALIZE: SurfaceFinalize = SurfaceFinalize {",
         "    syms: SYM_SPECS,",
         "    shapes: SHAPE_SPECS,",
@@ -1063,6 +1257,9 @@ def generate_finalize():
         "window_keys": len(win_keys),
         "internal_names": len(internal_names),
         "method_ladders": len(ladder_lines),
+        "surface_throw": len(throw_lines),
+        "surface_ok": len(ok_lines),
+        "surface_chains": len(et_chain_lines) + len(audit_chain_lines),
     }
 
 
