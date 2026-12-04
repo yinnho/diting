@@ -90,6 +90,10 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::dom_ua_d1e::dom_ua_d1e_external_refs());
     refs.extend(super::blob_form_d1e::blob_form_d1e_external_refs());
     refs.extend(super::transfer_usp_d1e::transfer_usp_d1e_external_refs());
+    refs.extend(super::window_console_d1f::window_console_d1f_external_refs());
+    refs.extend(super::abort_sse_d1f::abort_sse_d1f_external_refs());
+    refs.extend(super::css_rects_d1f::css_rects_d1f_external_refs());
+    refs.extend(super::elem_media_d1f::elem_media_d1f_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

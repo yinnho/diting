@@ -1,0 +1,957 @@
+//! Phase D1f: AbortSignal / AbortController and EventSource (SSE).
+//!
+//! Replaces:
+//! - `abort_signals.js`
+//! - `eventsource.js`
+
+use v8::{
+    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
+};
+
+use super::blob_form_d1e::{
+    call_global, call_method, collect_iterable, def_named_accessor, get_prop, set_prop, v8_str,
+};
+use super::convert::{new_dom_exception, throw_type_error};
+use super::finalize_window::RawCb;
+use super::tail_chrome157::make_ctor;
+use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, proto_of, read_patch_slot};
+use super::value_families::reflect_construct;
+
+pub(crate) fn abort_sse_d1f_external_refs() -> [RawCb; 15] {
+    [
+        cb_abort_signal_ctor,
+        cb_as_aborted_get,
+        cb_as_reason_get,
+        cb_as_onabort_get,
+        cb_as_onabort_set,
+        cb_as_throw_if_aborted,
+        cb_as_signal_abort,
+        cb_as_static_abort,
+        cb_as_static_timeout,
+        cb_as_static_any,
+        cb_abort_controller_ctor,
+        cb_ac_abort,
+        cb_eventsource_ctor,
+        cb_es_close,
+        cb_as_unused,
+    ]
+}
+
+unsafe extern "C" fn cb_as_unused(_info: *const FunctionCallbackInfo) {}
+
+fn mark_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let _ = call_global(scope, global, "__diting_markNative", &[val]);
+}
+
+// ============================================================================
+// 1. abort_signals.js
+// ============================================================================
+
+// Gate object in patch slot holds `{ open: false }`.
+unsafe extern "C" fn cb_abort_signal_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let global = scope.get_current_context().global(scope);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Class constructor AbortSignal cannot be invoked without 'new'",
+        );
+        return;
+    }
+    let nt = args.new_target();
+    let nt_fn = Local::<v8::Function>::try_from(nt).ok().or_else(|| {
+        get_prop(scope, global, "AbortSignal").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    });
+    let Some(nt_fn) = nt_fn else {
+        return;
+    };
+    let Some(inst_v) = reflect_construct(scope, global, "EventTarget", &[], nt_fn.into()) else {
+        return;
+    };
+    let Ok(inst) = Local::<v8::Object>::try_from(inst_v) else {
+        return;
+    };
+
+    let gate_slot = args.data().int32_value(scope).unwrap_or(-1);
+    let gate = read_patch_slot(scope, global, gate_slot)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let is_open = gate
+        .and_then(|g| get_prop(scope, g, "open"))
+        .is_some_and(|v| v.boolean_value(scope));
+    if !is_open {
+        let nt_name = Local::<v8::Object>::try_from(nt)
+            .ok()
+            .and_then(|o| get_prop(scope, o, "name"))
+            .filter(|v| v.boolean_value(scope))
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "?".to_string());
+        let msg = format!("Failed to construct '{nt_name}': Illegal constructor");
+        throw_type_error(scope, &msg);
+        return;
+    }
+    if let Some(g) = gate {
+        let f = v8::Boolean::new(scope, false);
+        set_prop(scope, g, "open", f.into());
+    }
+    let f = v8::Boolean::new(scope, false);
+    let u = v8::undefined(scope);
+    let ka = v8_str(scope, "_aborted");
+    let kr = v8_str(scope, "_reason");
+    let _ = inst.define_own_property(scope, ka.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    let _ = inst.define_own_property(scope, kr.into(), u.into(), PropertyAttribute::DONT_ENUM);
+    rv.set(inst.into());
+}
+
+unsafe extern "C" fn cb_as_aborted_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if let Some(v) = get_prop(scope, args.this(), "_aborted") {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_as_reason_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if let Some(v) = get_prop(scope, args.this(), "_reason") {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_as_onabort_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let v = get_prop(scope, args.this(), "_onabort")
+        .filter(|x| x.boolean_value(scope))
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(v);
+}
+
+unsafe extern "C" fn cb_as_onabort_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let k = v8_str(scope, "_onabort");
+    let _ =
+        args.this()
+            .define_own_property(scope, k.into(), args.get(0), PropertyAttribute::DONT_ENUM);
+}
+
+unsafe extern "C" fn cb_as_throw_if_aborted(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if get_prop(scope, this, "_aborted").is_some_and(|v| v.boolean_value(scope)) {
+        let reason =
+            get_prop(scope, this, "_reason").unwrap_or_else(|| v8::undefined(scope).into());
+        scope.throw_exception(reason);
+    }
+}
+
+unsafe extern "C" fn cb_as_signal_abort(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if get_prop(scope, this, "_aborted").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let t = v8::Boolean::new(scope, true);
+    set_prop(scope, this, "_aborted", t.into());
+    let reason_arg = args.get(0);
+    let reason: Local<'_, v8::Value> = if !reason_arg.is_undefined() {
+        reason_arg
+    } else {
+        new_dom_exception(scope, "signal is aborted without reason", "AbortError")
+    };
+    set_prop(scope, this, "_reason", reason);
+    if let Some(ev_ctor_v) = get_prop(scope, global, "Event") {
+        if let Ok(ev_ctor) = Local::<v8::Function>::try_from(ev_ctor_v) {
+            let ab = v8_str(scope, "abort");
+            if let Some(ev) = ev_ctor.new_instance(scope, &[ab.into()]) {
+                let _ = call_method(scope, this, "dispatchEvent", &[ev.into()]);
+            }
+        }
+    }
+}
+
+fn new_abort_controller<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let ac_ctor_v = get_prop(scope, global, "AbortController")?;
+    let ac_ctor = Local::<v8::Function>::try_from(ac_ctor_v).ok()?;
+    ac_ctor.new_instance(scope, &[])
+}
+
+unsafe extern "C" fn cb_as_static_abort(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let global = scope.get_current_context().global(scope);
+    let Some(ac) = new_abort_controller(scope, global) else {
+        return;
+    };
+    let _ = call_method(scope, ac, "abort", &[args.get(0)]);
+    if let Some(sig) = get_prop(scope, ac, "signal") {
+        rv.set(sig);
+    }
+}
+
+unsafe extern "C" fn cb_as_static_timeout(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let global = scope.get_current_context().global(scope);
+    let ms_v = args.get(0);
+    let is_valid = ms_v.is_number()
+        && ms_v
+            .number_value(scope)
+            .is_some_and(|n| n.is_finite() && n >= 0.0);
+    if !is_valid {
+        throw_type_error(
+            scope,
+            "The provided value is negative or not a finite number",
+        );
+        return;
+    }
+    let Some(ac) = new_abort_controller(scope, global) else {
+        return;
+    };
+    if let Some(cb) = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         _rv: v8::ReturnValue<'_>| {
+            if let Ok(ac) = Local::<v8::Object>::try_from(args.data()) {
+                let err = new_dom_exception(scope, "signal timed out", "TimeoutError");
+                let _ = call_method(scope, ac, "abort", &[err]);
+            }
+        },
+    )
+    .data(ac.into())
+    .build(scope)
+    {
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), ms_v]);
+    }
+    if let Some(sig) = get_prop(scope, ac, "signal") {
+        rv.set(sig);
+    }
+}
+
+unsafe extern "C" fn cb_as_static_any(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let global = scope.get_current_context().global(scope);
+    let Some(ac) = new_abort_controller(scope, global) else {
+        return;
+    };
+    let signals_arg = args.get(0);
+    let list_v: Local<'_, v8::Value> = if signals_arg.boolean_value(scope) {
+        signals_arg
+    } else {
+        v8::Array::new(scope, 0).into()
+    };
+    let arr_ctor_v = get_prop(scope, global, "Array");
+    let arr_v = arr_ctor_v
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|o| call_method(scope, o, "from", &[list_v]));
+    let Some(arr_v) = arr_v else {
+        return;
+    };
+    let Ok(arr) = Local::<v8::Array>::try_from(arr_v) else {
+        return;
+    };
+    let ab_k = v8_str(scope, "abort");
+    for i in 0..arr.length() {
+        let s = arr
+            .get_index(scope, i)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if !s.is_object() || s.is_null() {
+            throw_type_error(scope, "Argument 1 can not be converted to a sequence");
+            return;
+        }
+        let s_obj = Local::<v8::Object>::try_from(s).unwrap();
+        if get_prop(scope, s_obj, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+            let reason =
+                get_prop(scope, s_obj, "reason").unwrap_or_else(|| v8::undefined(scope).into());
+            let _ = call_method(scope, ac, "abort", &[reason]);
+            break;
+        }
+        let pair = v8::Array::new_with_elements(scope, &[ac.into(), s_obj.into()]);
+        if let Some(cb) = v8::Function::builder(
+            |scope: &mut v8::PinScope<'_, '_>,
+             args: v8::FunctionCallbackArguments<'_>,
+             _rv: v8::ReturnValue<'_>| {
+                if let Ok(p) = Local::<v8::Array>::try_from(args.data()) {
+                    if let (Some(ac_v), Some(s_v)) = (p.get_index(scope, 0), p.get_index(scope, 1))
+                    {
+                        if let (Ok(ac), Ok(s_obj)) = (
+                            Local::<v8::Object>::try_from(ac_v),
+                            Local::<v8::Object>::try_from(s_v),
+                        ) {
+                            let reason = get_prop(scope, s_obj, "reason")
+                                .unwrap_or_else(|| v8::undefined(scope).into());
+                            let _ = call_method(scope, ac, "abort", &[reason]);
+                        }
+                    }
+                }
+            },
+        )
+        .data(pair.into())
+        .build(scope)
+        {
+            let _ = call_method(scope, s_obj, "addEventListener", &[ab_k.into(), cb.into()]);
+        }
+    }
+    if let Some(sig) = get_prop(scope, ac, "signal") {
+        rv.set(sig);
+    }
+}
+
+unsafe extern "C" fn cb_abort_controller_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Class constructor AbortController cannot be invoked without 'new'",
+        );
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let gate_slot = args.data().int32_value(scope).unwrap_or(-1);
+    if let Some(gate) = read_patch_slot(scope, global, gate_slot)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let t = v8::Boolean::new(scope, true);
+        set_prop(scope, gate, "open", t.into());
+    }
+    if let Some(as_ctor_v) = get_prop(scope, global, "AbortSignal") {
+        if let Ok(as_ctor) = Local::<v8::Function>::try_from(as_ctor_v) {
+            if let Some(sig) = as_ctor.new_instance(scope, &[]) {
+                if let Some(slot_v) =
+                    call_global(scope, global, "__diting_liftSlot", &[this.into()])
+                {
+                    if let Ok(slot) = Local::<v8::Object>::try_from(slot_v) {
+                        set_prop(scope, slot, "signal", sig.into());
+                    }
+                }
+            }
+        }
+    }
+    rv.set(this.into());
+}
+
+unsafe extern "C" fn cb_ac_abort(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    if let Some(sig_v) = get_prop(scope, args.this(), "signal") {
+        if let Ok(sig) = Local::<v8::Object>::try_from(sig_v) {
+            let _ = call_method(scope, sig, "_signalAbort", &[args.get(0)]);
+        }
+    }
+}
+
+pub fn install_abort_signals(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    let gate = v8::Object::new(scope);
+    let f = v8::Boolean::new(scope, false);
+    set_prop(scope, gate, "open", f.into());
+    let gate_slot = alloc_patch_slot(scope, global, gate.into());
+    let gate_smi = v8::Integer::new(scope, gate_slot);
+
+    let Some(as_ctor) = make_ctor(
+        scope,
+        cb_abort_signal_ctor,
+        "AbortSignal",
+        0,
+        Some(gate_smi.into()),
+    ) else {
+        return;
+    };
+    let as_proto = get_prop(scope, as_ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap();
+    if let Some(et_ctor) = get_prop(scope, global, "EventTarget") {
+        let _ = as_ctor.set_prototype(scope, et_ctor);
+    }
+    if let Some(et_proto) = proto_of(scope, global, "EventTarget") {
+        let _ = as_proto.set_prototype(scope, et_proto.into());
+    }
+    def_named_accessor(scope, as_proto, "aborted", Some(cb_as_aborted_get), None);
+    def_named_accessor(scope, as_proto, "reason", Some(cb_as_reason_get), None);
+    def_named_accessor(
+        scope,
+        as_proto,
+        "onabort",
+        Some(cb_as_onabort_get),
+        Some(cb_as_onabort_set),
+    );
+    define_method_on(
+        scope,
+        as_proto,
+        "throwIfAborted",
+        cb_as_throw_if_aborted,
+        0,
+        None,
+    );
+    define_method_on(scope, as_proto, "_signalAbort", cb_as_signal_abort, 1, None);
+    define_method_on(scope, as_ctor.into(), "abort", cb_as_static_abort, 1, None);
+    define_method_on(
+        scope,
+        as_ctor.into(),
+        "timeout",
+        cb_as_static_timeout,
+        1,
+        None,
+    );
+    define_method_on(scope, as_ctor.into(), "any", cb_as_static_any, 1, None);
+    set_prop(scope, global, "AbortSignal", as_ctor.into());
+
+    let Some(ac_ctor) = make_ctor(
+        scope,
+        cb_abort_controller_ctor,
+        "AbortController",
+        0,
+        Some(gate_smi.into()),
+    ) else {
+        return;
+    };
+    let ac_proto = get_prop(scope, ac_ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap();
+    define_method_on(scope, ac_proto, "abort", cb_ac_abort, 1, None);
+    set_prop(scope, global, "AbortController", ac_ctor.into());
+
+    mark_native(scope, global, as_ctor.into());
+    if let Some(m) = get_prop(scope, as_proto, "throwIfAborted") {
+        mark_native(scope, global, m);
+    }
+    for name in ["abort", "timeout", "any"] {
+        if let Some(m) = get_prop(scope, as_ctor.into(), name) {
+            mark_native(scope, global, m);
+        }
+    }
+    mark_native(scope, global, ac_ctor.into());
+}
+
+// ============================================================================
+// 2. eventsource.js
+// ============================================================================
+
+fn call_def(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    prop: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let k = v8_str(scope, prop);
+    let _ = call_global(scope, global, "__def", &[obj.into(), k.into(), val]);
+}
+
+fn dispatch_simple_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ev_ctor_v) = get_prop(tc, global, "Event") {
+        if let Ok(ev_ctor) = Local::<v8::Function>::try_from(ev_ctor_v) {
+            let t = v8_str(tc, ev_type);
+            if let Some(ev) = ev_ctor.new_instance(tc, &[t.into()]) {
+                let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+            }
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn try_url_href(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw: &str,
+    base: &str,
+) -> Option<String> {
+    v8::tc_scope!(let tc, scope);
+    let out = get_prop(tc, global, "URL")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|ctor| {
+            let rv = v8_str(tc, raw);
+            let bv = v8_str(tc, base);
+            ctor.new_instance(tc, &[rv.into(), bv.into()])
+        })
+        .and_then(|u| get_prop(tc, u, "href"))
+        .and_then(|v| v.to_string(tc))
+        .map(|s| s.to_rust_string_lossy(tc));
+    if tc.has_caught() {
+        tc.reset();
+        None
+    } else {
+        out
+    }
+}
+
+fn try_url_origin(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw: &str,
+) -> String {
+    v8::tc_scope!(let tc, scope);
+    let out = get_prop(tc, global, "URL")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|ctor| {
+            let rv = v8_str(tc, raw);
+            ctor.new_instance(tc, &[rv.into()])
+        })
+        .and_then(|u| get_prop(tc, u, "origin"))
+        .and_then(|v| v.to_string(tc))
+        .map(|s| s.to_rust_string_lossy(tc));
+    if tc.has_caught() {
+        tc.reset();
+        String::new()
+    } else {
+        out.unwrap_or_default()
+    }
+}
+
+unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Class constructor EventSource cannot be invoked without 'new'",
+        );
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let Some(raw_s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let raw_url = raw_s.to_rust_string_lossy(scope);
+    let loc_href = get_prop(scope, global, "location")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|o| get_prop(scope, o, "href"))
+        .filter(|v| v.boolean_value(scope))
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "about:blank".to_string());
+    let resolved = try_url_href(scope, global, &raw_url, &loc_href).unwrap_or(raw_url);
+    let with_creds = Local::<v8::Object>::try_from(args.get(1))
+        .ok()
+        .and_then(|o| get_prop(scope, o, "withCredentials"))
+        .is_some_and(|v| v.boolean_value(scope));
+
+    let res_v = v8_str(scope, &resolved);
+    let zero_v = v8::Integer::new(scope, 0);
+    let wc_v = v8::Boolean::new(scope, with_creds);
+    call_def(scope, global, this, "_url", res_v.into());
+    call_def(scope, global, this, "_readyState", zero_v.into());
+    call_def(scope, global, this, "_withCredentials", wc_v.into());
+    let nv = v8::null(scope);
+    set_prop(scope, this, "onopen", nv.into());
+    set_prop(scope, this, "onmessage", nv.into());
+    set_prop(scope, this, "onerror", nv.into());
+
+    // Increment per-realm sequence counter in patch slot
+    let seq_slot = args.data().int32_value(scope).unwrap_or(-1);
+    let seq_num = if let Some(box_obj) =
+        read_patch_slot(scope, global, seq_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let next = get_prop(scope, box_obj, "n")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            + 1;
+        let next_v = v8::Integer::new(scope, next);
+        set_prop(scope, box_obj, "n", next_v.into());
+        next
+    } else {
+        1
+    };
+    let req_id = format!("sse-{seq_num}");
+    let origin = try_url_origin(scope, global, &resolved);
+    let page_origin = try_url_origin(scope, global, &loc_href);
+
+    let ctx = v8::Object::new(scope);
+    set_prop(scope, ctx, "es", this.into());
+    let rv_s = v8_str(scope, &resolved);
+    let po_s = v8_str(scope, &page_origin);
+    let or_s = v8_str(scope, &origin);
+    let ri_s = v8_str(scope, &req_id);
+    set_prop(scope, ctx, "url", rv_s.into());
+    set_prop(scope, ctx, "pageOrigin", po_s.into());
+    set_prop(scope, ctx, "origin", or_s.into());
+    set_prop(scope, ctx, "reqId", ri_s.into());
+
+    let step1 = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         mut rv: v8::ReturnValue<'_>| {
+            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+                return;
+            };
+            let Some(es) =
+                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let rs = get_prop(scope, es, "readyState")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            if rs != 0 {
+                return;
+            }
+            let global = scope.get_current_context().global(scope);
+            let wc =
+                get_prop(scope, es, "_withCredentials").is_some_and(|v| v.boolean_value(scope));
+            let creds = v8_str(scope, if wc { "include" } else { "same-origin" });
+            let url_v = get_prop(scope, ctx, "url").unwrap_or_else(|| v8_str(scope, "").into());
+            let po_v =
+                get_prop(scope, ctx, "pageOrigin").unwrap_or_else(|| v8_str(scope, "").into());
+            let get_s = v8_str(scope, "GET");
+            let hdrs = v8_str(scope, r#"{"Accept":"text/event-stream"}"#);
+            let empty = v8_str(scope, "");
+            let cors = v8_str(scope, "cors");
+            let ref_s = v8_str(scope, "\u{0000}about:client");
+            if let Some(ops_v) = get_prop(scope, global, "_OPS") {
+                if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+                    if let Some(p) = call_method(
+                        scope,
+                        ops,
+                        "op_fetch_url",
+                        &[
+                            url_v,
+                            get_s.into(),
+                            hdrs.into(),
+                            empty.into(),
+                            po_v,
+                            cors.into(),
+                            creds.into(),
+                            ref_s.into(),
+                        ],
+                    ) {
+                        rv.set(p);
+                    }
+                }
+            }
+        },
+    )
+    .data(ctx.into())
+    .build(scope)
+    .unwrap();
+
+    let step2 = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         _rv: v8::ReturnValue<'_>| {
+            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+                return;
+            };
+            let Some(es) =
+                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let raw = args.get(0);
+            let rs = get_prop(scope, es, "readyState")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(2);
+            if !raw.boolean_value(scope) || rs == 2 {
+                return;
+            }
+            let global = scope.get_current_context().global(scope);
+            let parsed_obj: Option<Local<'_, v8::Object>> = {
+                v8::tc_scope!(let tc, scope);
+                let p = raw
+                    .to_string(tc)
+                    .and_then(|rs| v8::json::parse(tc, rs))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if tc.has_caught() {
+                    tc.reset();
+                    None
+                } else {
+                    p
+                }
+            };
+            let status_ok = parsed_obj
+                .and_then(|o| get_prop(scope, o, "status"))
+                .and_then(|v| v.number_value(scope))
+                .is_some_and(|s| (200.0..=299.0).contains(&s));
+            if !status_ok {
+                let two = v8::Integer::new(scope, 2);
+                call_def(scope, global, es, "_readyState", two.into());
+                dispatch_simple_event(scope, global, es, "error");
+                return;
+            }
+            let one = v8::Integer::new(scope, 1);
+            call_def(scope, global, es, "_readyState", one.into());
+            dispatch_simple_event(scope, global, es, "open");
+
+            let body = parsed_obj
+                .and_then(|o| get_prop(scope, o, "body"))
+                .filter(|v| v.is_string())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if body.is_empty() {
+                return;
+            }
+            let norm = body.replace("\r\n", "\n").replace('\r', "\n");
+            let origin = get_prop(scope, ctx, "origin")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let req_id = get_prop(scope, ctx, "reqId")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let mut last_id = String::new();
+            for block in norm.split("\n\n") {
+                if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+                    break;
+                }
+                if block.trim().is_empty() {
+                    continue;
+                }
+                let mut event_name = "message".to_string();
+                let mut data_lines: Vec<&str> = Vec::new();
+                for line in block.split('\n') {
+                    if line.is_empty() || line.starts_with(':') {
+                        continue;
+                    }
+                    let (field, mut val) = match line.find(':') {
+                        Some(idx) => (&line[..idx], &line[idx + 1..]),
+                        None => (line, ""),
+                    };
+                    if let Some(stripped) = val.strip_prefix(' ') {
+                        val = stripped;
+                    }
+                    if field == "event" {
+                        event_name = if val.is_empty() {
+                            "message".to_string()
+                        } else {
+                            val.to_string()
+                        };
+                    } else if field == "data" {
+                        data_lines.push(val);
+                    } else if field == "id" && !val.contains('\0') {
+                        last_id = val.to_string();
+                    }
+                }
+                if data_lines.is_empty() {
+                    continue;
+                }
+                let data = data_lines.join("\n");
+                // CDP event notification
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let ts = get_prop(tc, global, "Date")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|d| call_method(tc, d, "now", &[]))
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0)
+                        / 1000.0;
+                    let params = v8::Object::new(tc);
+                    let ri_v = v8_str(tc, &req_id);
+                    let ts_v = v8::Number::new(tc, ts);
+                    let en_v = v8_str(tc, &event_name);
+                    let ei_v = v8_str(tc, &last_id);
+                    let dt_v = v8_str(tc, &data);
+                    set_prop(tc, params, "requestId", ri_v.into());
+                    set_prop(tc, params, "timestamp", ts_v.into());
+                    set_prop(tc, params, "eventName", en_v.into());
+                    set_prop(tc, params, "eventId", ei_v.into());
+                    set_prop(tc, params, "data", dt_v.into());
+                    let payload = v8::Object::new(tc);
+                    let m_s = v8_str(tc, "Network.eventSourceMessageReceived");
+                    set_prop(tc, payload, "method", m_s.into());
+                    set_prop(tc, payload, "params", params.into());
+                    let js_str = get_prop(tc, global, "JSON")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|j| call_method(tc, j, "stringify", &[payload.into()]))
+                        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                        .map(|s| s.to_rust_string_lossy(tc));
+                    if let Some(js) = js_str {
+                        if let Some(ops_v) = get_prop(tc, global, "_OPS") {
+                            if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+                                let dl = v8_str(tc, "debug");
+                                let msg = format!("\x00__diting_cdp_ev__:{js}");
+                                let mv = v8_str(tc, &msg);
+                                let _ =
+                                    call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
+                            }
+                        }
+                    }
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                }
+                // Dispatch MessageEvent
+                {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(me_ctor_v) = get_prop(tc, global, "MessageEvent") {
+                        if let Ok(me_ctor) = Local::<v8::Function>::try_from(me_ctor_v) {
+                            let en_v = v8_str(tc, &event_name);
+                            let init = v8::Object::new(tc);
+                            let dv = v8_str(tc, &data);
+                            let ov = v8_str(tc, &origin);
+                            let lv = v8_str(tc, &last_id);
+                            set_prop(tc, init, "data", dv.into());
+                            set_prop(tc, init, "origin", ov.into());
+                            set_prop(tc, init, "lastEventId", lv.into());
+                            if let Some(ev) = me_ctor.new_instance(tc, &[en_v.into(), init.into()])
+                            {
+                                let _ = call_method(tc, es, "dispatchEvent", &[ev.into()]);
+                            }
+                        }
+                    }
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                }
+            }
+        },
+    )
+    .data(ctx.into())
+    .build(scope)
+    .unwrap();
+
+    let on_catch = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         _rv: v8::ReturnValue<'_>| {
+            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+                return;
+            };
+            let Some(es) =
+                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+                return;
+            }
+            let global = scope.get_current_context().global(scope);
+            let two = v8::Integer::new(scope, 2);
+            call_def(scope, global, es, "_readyState", two.into());
+            dispatch_simple_event(scope, global, es, "error");
+        },
+    )
+    .data(ctx.into())
+    .build(scope)
+    .unwrap();
+
+    if let Some(resolver) = v8::PromiseResolver::new(scope) {
+        let u = v8::undefined(scope);
+        let _ = resolver.resolve(scope, u.into());
+        let p0 = resolver.get_promise(scope);
+        if let Some(p1) = p0.then(scope, step1) {
+            if let Some(p2) = p1.then(scope, step2) {
+                let _ = p2.catch(scope, on_catch);
+            }
+        }
+    }
+
+    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
+    rv.set(this.into());
+}
+
+unsafe extern "C" fn cb_es_close(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let two = v8::Integer::new(scope, 2);
+    call_def(scope, global, args.this(), "_readyState", two.into());
+}
+
+pub fn install_eventsource(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    if get_prop(scope, global, "EventSource").is_some_and(|v| !v.is_undefined()) {
+        return;
+    }
+    let seq_box = v8::Object::new(scope);
+    let z = v8::Integer::new(scope, 0);
+    set_prop(scope, seq_box, "n", z.into());
+    let seq_slot = alloc_patch_slot(scope, global, seq_box.into());
+    let seq_smi = v8::Integer::new(scope, seq_slot);
+
+    let Some(ctor) = make_ctor(
+        scope,
+        cb_eventsource_ctor,
+        "EventSource",
+        2,
+        Some(seq_smi.into()),
+    ) else {
+        return;
+    };
+    let proto = get_prop(scope, ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap();
+    define_method_on(scope, proto, "close", cb_es_close, 0, None);
+    for (name, val) in [("CONNECTING", 0i32), ("OPEN", 1), ("CLOSED", 2)] {
+        let k = v8_str(scope, name);
+        let v = v8::Integer::new(scope, val);
+        let _ = ctor.define_own_property(scope, k.into(), v.into(), PropertyAttribute::NONE);
+    }
+    set_prop(scope, global, "EventSource", ctor.into());
+
+    let ro_names: Vec<Local<'_, v8::Value>> = ["url", "readyState", "withCredentials"]
+        .iter()
+        .map(|s| v8_str(scope, s).into())
+        .collect();
+    let ro_arr = v8::Array::new_with_elements(scope, &ro_names);
+    let _ = call_global(scope, global, "__accRo", &[ctor.into(), ro_arr.into()]);
+
+    let rw_names: Vec<Local<'_, v8::Value>> = ["onopen", "onmessage", "onerror"]
+        .iter()
+        .map(|s| v8_str(scope, s).into())
+        .collect();
+    let rw_arr = v8::Array::new_with_elements(scope, &rw_names);
+    let _ = call_global(scope, global, "__acc", &[ctor.into(), rw_arr.into()]);
+
+    let _ = collect_iterable;
+}

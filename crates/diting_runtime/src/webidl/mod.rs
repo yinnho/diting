@@ -13,6 +13,7 @@
 //! - [`OpStateSlot`] isolate slot so native callbacks reach `OpState` (`DomTree`,
 //!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
 
+pub mod abort_sse_d1f;
 pub mod anim_api;
 pub mod anim_effect;
 pub mod anim_math;
@@ -24,6 +25,7 @@ pub mod canvas_api;
 pub mod collections_api;
 pub mod convert;
 pub mod css_dom_d1e;
+pub mod css_rects_d1f;
 pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
@@ -33,6 +35,7 @@ pub mod dom_shims_d1d;
 pub mod dom_ua_d1e;
 pub mod domsmall_api;
 pub mod editctx_api;
+pub mod elem_media_d1f;
 pub mod event_subclasses;
 pub mod fetchapi_api;
 pub mod fetchbody;
@@ -78,6 +81,7 @@ pub mod uievent_defs;
 pub mod value_families;
 pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
+pub mod window_console_d1f;
 pub mod window_shims_d1d;
 pub mod xpath_api;
 pub mod xpath_bridge;
@@ -86,6 +90,7 @@ use crate::state::OpState;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use abort_sse_d1f::{install_abort_signals, install_eventsource};
 pub use anim_api::install_animation_api;
 pub use async_shims_d1d::{
     install_broadcastchannel, install_fetch_probe, install_filereader, install_resize_observer,
@@ -97,6 +102,7 @@ pub use collections_api::install_collections_api;
 pub use css_dom_d1e::{
     install_css_decl_door, install_css_names, install_dataset_style, install_list_reflect,
 };
+pub use css_rects_d1f::{install_client_rects, install_css_register};
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
@@ -118,6 +124,7 @@ pub use dom_ua_d1e::{
 };
 pub use domsmall_api::install_domsmall_api;
 pub use editctx_api::install_editctx_api;
+pub use elem_media_d1f::{install_element_internals, install_media_late};
 pub use event_subclasses::install_event_subclasses;
 pub use fetchapi_api::install_fetchapi_api;
 pub use finalize::{
@@ -169,6 +176,9 @@ pub use webapi_shims_d1c::{
 pub use webapi_takeovers::{
     install_idb_version_change_event, install_interest_for, install_native_clone_hooks,
     install_range_lift, install_text_cue, install_video_color_space,
+};
+pub use window_console_d1f::{
+    install_console_face, install_error_report, install_location_face, install_scroll_family,
 };
 pub use window_shims_d1d::{
     install_css_static_face, install_location_nav, install_uadata, install_window_misc,

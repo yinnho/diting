@@ -35,51 +35,16 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("deno_shell", "globalThis.Deno = { core: { ops: {}, setUnhandledPromiseRejectionHandler: __diting_set_unhandled_rejection_handler, setHandledPromiseRejectionHandler: __diting_set_handled_rejection_handler } };"),
     // Main script: the bootstrap god-file-turned-root.
     ("bootstrap.js", include_str!("js/bootstrap.js")),
-    // Phase B3b + D1c + D1d: `install_dom_op_tables`, `install_shallow_clone`,
-    // `install_mirror_select`, `apply_snapshot_sweeps`, `install_event_facade`,
-    // `install_document_membership`, `apply_window_flags`, `install_dom_parse`,
-    // `install_scan_bridge`, `apply_window_identity` run in native Rust right
-    // after `bootstrap.js` (retired 10 JS files).
-    // god-file split (刀74, Location face): _resolveUrl + __virtualUrl +
-    // __currentUrl + the __locParts memo + the location object + the
-    // unforgeable accessor. 刀74 人肉审: the only load-time snapshot of
-    // G.location is method_ladders at its later slot; every other consumer
-    // is runtime — the load window is empty by construction, and the
-    // analyzer's forward-load ratchet keeps it that way.
-    ("location_face.js", include_str!("js/location_face.js")),
-    // Phase D1a: `install_secure_context` runs in native Rust right after `location_face.js`
-    // (retired `secure_context.js`).
-    // god-file split (刀77, uncaught-error reporting): __diting_errors sink +
-    // default onerror capture + reportUncaught/reportUncaughtError pipeline.
-    // All consumers runtime (js member reads, Rust string bridge, console
-    // face lazy guard); after location_face to keep 刀74's first-slot law.
-    ("error_report.js", include_str!("js/error_report.js")),
+    // Phase B3b + D1a + D1c + D1d + D1f: 13 native Rust hooks run right after
+    // `bootstrap.js` (retired 13 JS files incl. `location_face.js`, `error_report.js`).
     // god-file split (刀59, console argument formatter): _fmtVal + _peek +
-    // the _FMT_* clamps — pure helpers, zero installs. _consoleFn calls
-    // them at runtime via the published hidden globals, and any load-time
-    // console use in later files resolves here whatever the slot order.
+    // the _FMT_* clamps — pure helpers, zero installs.
     ("console_format.js", include_str!("js/console_format.js")),
-    // god-file split (刀78, console face): _consoleFn + the globalThis.console
-    // install (createTask/context/assert). Consumes console_format's
-    // formatters one slot earlier at call time; the seven marked members
-    // self-mark here (marking travels — bootstrap would mark the host console).
-    ("console_face.js", include_str!("js/console_face.js")),
-    // god-file split (刀65, event subclass family): the _evx WeakMap state
-    // scheme, the deno_core unhandledrejection/rejectionhandled routing
-    // IIFE, and the subclass ladder (UIEvent brood + plain Event brood;
-    // the validating PromiseRejectionEvent install overwrites the routing
-    // block's basic one — both kept verbatim). Extends host-native Event/
-    // EventTarget at load; early slot so later files extending these
-    // classes (pointer_touch) and runtime dispatch all resolve.
+    // Phase D1f: `install_console_face` runs in native Rust right after `console_format.js`
+    // (retired `console_face.js`).
     ("event_classes.js", include_str!("js/event_classes.js")),
-    // Phase D1a: `install_lift_slot` + `install_error_face` run in native Rust
-    // right after `event_classes.js` (retired `lift_slot.js`, `error_face.js`).
-    // god-file split (刀66, abort family): AbortSignal/AbortController —
-    // abort reasons + event + static abort()/timeout()/any()/throwIfAborted
-    // replacing the dead stub; construction gate key is module-local.
-    // Extends host-native EventTarget; consumers (fetch family, worker,
-    // navigation) runtime or string tables — early slot for uniformity.
-    ("abort_signals.js", include_str!("js/abort_signals.js")),
+    // Phase D1a + D1f: `install_lift_slot` + `install_error_face` + `install_abort_signals`
+    // run in native Rust right after `event_classes.js` (retired 3 JS files).
     // god-file split (domcore ratchet repay, innerText machinery): the UA tag
     // tables + cascade pocket-read + block/cell separator walk. Pure helpers;
     // the sole consumer is domcore's innerText getter, at call time through
@@ -147,12 +112,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Sole installer; no mark entries; all consumers are call-time or sit
     // later in the order (worker.js realm capture, videoframe error strings).
     ("image_bitmap.js", include_str!("js/image_bitmap.js")),
-    // Phase D1d: `install_filereader` runs in native Rust right after `image_bitmap.js`
-    // (retired `filereader.js`).
-    // god-file split (刀11, EventSource family): the guarded SSE stub —
-    // fires `open` after a microtask (docs-site HMR shape), accessor fills
-    // on the 刀6 alias device.
-    ("eventsource.js", include_str!("js/eventsource.js")),
+    // Phase D1d + D1f: `install_filereader` + `install_eventsource` run in native Rust
+    // right after `image_bitmap.js` (retired `filereader.js`, `eventsource.js`).
     // god-file split (刀12, SharedWorker family): one script instance per
     // (url, name) with real MessagePort pairs (#213), the SharedWorkerGlobal-
     // Scope shape, inline _markNative — the serializer head-alias device.
@@ -223,20 +184,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // state included. domcore.js / event_hooks.js call the schedulers at
     // runtime from mutation hooks — order-free.
     ("animation_lifecycle.js", include_str!("js/animation_lifecycle.js")),
-    // god-file split (刀30, custom elements): CustomElementRegistry class +
-    // singleton install (constructor calls __hideOwn at load — published by
-    // bootstrap, which loads earlier) + the dynamic upgrade/disconnect walks.
-    // Cross-file consumers all RUNTIME: htmlelem.js Element constructor reads
-    // the live __ceUpgradeTarget (a() accessor), domcore.js insertion/removal
-    // paths and bootstrap's __prepareInsertedSubtree call the walks, ce_attr
-    // plugin module reached via optional __diting_ce* members. Order-free.
-    // god-file split (刀72, ElementInternals): form-associated custom
-    // element internals — validity/state faces + the 刀58 ARIAMixin belt
-    // (internal-only store, two independent stores from the element's
-    // own face). Synthetic: plain global install, no d() row, no native
-    // marking. attachInternals bodies consume at runtime. Custom-element
-    // cluster slot.
-    ("element_internals.js", include_str!("js/element_internals.js")),
+    // Phase D1f: `install_element_internals` runs in native Rust right after
+    // `animation_lifecycle.js` (retired `element_internals.js`).
     ("custom_elements.js", include_str!("js/custom_elements.js")),
     // god-file split (刀31, window named access #48): the _named* family +
     // the load-time _namedHolder IIFE (parks the gate proxy under
@@ -275,18 +224,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // __iframeBlankLoad) call the walkers at runtime; _loadIframeSrc is an
     // instance member. Registry is file-private.
     ("iframe_registry.js", include_str!("js/iframe_registry.js")),
-    // Phase D1a + D1c + D1e: `install_idle_callbacks`, `install_blob_file`,
-    // `install_data_transfer`, `install_form_data`, `install_url_search_params`,
-    // `install_crypto_fallback`, `install_interaction_handlers`, `install_hover_bridges`
-    // run in native Rust right after `iframe_registry.js` (retired 8 JS files).
-    // god-file split (刀45, window scroll family): _scrollRoot/_windowScroll
-    // + scrollTo/scrollBy/scroll installs (marked, alias head) + the
-    // read-only scrollX/pageXOffset/scrollY/pageYOffset accessor loop that
-    // replaces bootstrap's hard-coded 0 data properties (bootstrap loads
-    // first, so accessor-after-data order holds). No export rows, no pins.
-    ("scroll_family.js", include_str!("js/scroll_family.js")),
-    // Phase D1d: `install_window_misc` + `install_nodelist` run in native Rust right
-    // after `scroll_family.js` (retired `window_misc.js`, `nodelist.js`).
+    // Phase D1a + D1c + D1d + D1e + D1f: 11 native Rust hooks run right after
+    // `iframe_registry.js` (retired 11 JS files incl. `scroll_family.js`).
     // god-file split (刀57, URL face): _urlParseOp/_urlSetOp/
     // _urlResolveOp (Rust url crate delegation) + the URL constructor
     // (_URLw) with its load-time native marking. MUST load before
@@ -430,13 +369,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // touched at call time, by which point bootstrap.js has run. Must
     // precede xhr.js, whose send() rides __ditingFetchShim.
     ("webrtc.js", include_str!("js/webrtc.js")),
-    // Phase D1d + D1e: `install_location_nav`, `install_list_reflect`, `install_details_summary`
-    // run in native Rust right after `webrtc.js` (retired `location_nav.js`, `list_reflect.js`,
-    // `details_summary.js`).
-    ("css_register.js", include_str!("js/css_register.js")),
-    // Phase D1a + D1c + D1e: `install_css_decl_door`, `install_raf`, `install_computed_size`
-    // run in native Rust right after `css_register.js` (retired `css_decl_door.js`, `raf.js`,
-    // `computed_size.js`).
+    // Phase D1a + D1c + D1d + D1e + D1f: `install_location_nav`, `install_list_reflect`,
+    // `install_details_summary`, `install_css_register`, `install_css_decl_door`,
+    // `install_raf`, `install_computed_size` run in native Rust right after `webrtc.js`
+    // (retired 7 JS files incl. `css_register.js`).
     ("form_validation.js", include_str!("js/form_validation.js")),
     ("fetch.js", include_str!("js/fetch.js")),
     // Ratchet splits (pure moves): the audio/speechSynthesis faces, the
@@ -472,9 +408,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // #291 / #226 splits: message_port and the fetch-settlement registry —
     // both only touch bootstrap-defined bindings, and only at call time.
     ("message_port.js", include_str!("js/message_port.js")),
-    // Phase B3b-2 + D1d: `install_fetch_probe` + `apply_global_surface` run in native
-    // Rust right after `message_port.js` (retired `fetch_probe.js`, `global_surface.js`).
-    ("media_late.js", include_str!("js/media_late.js")),
+    // Phase B3b-2 + D1d + D1f: `install_fetch_probe` + `apply_global_surface` +
+    // `install_media_late` run in native Rust right after `message_port.js`
+    // (retired `fetch_probe.js`, `global_surface.js`, `media_late.js`).
     // 300015 P3: Chrome-exact toDataURL/toBlob bytes for blank canvases
     // (generated — see the file header). Wraps bootstrap's toDataURL; must
     // load before the sweep so the wrappers get native-marked with the rest.
@@ -505,9 +441,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase D1a: `install_range_lift` runs in native Rust right after `document_gaps.js`
     // (retired `range_lift.js`).
     ("navigation.js", include_str!("js/navigation.js")),
-    ("client_rects.js", include_str!("js/client_rects.js")),
-    // Phase D1a: `install_native_clone_hooks` runs in native Rust right after `client_rects.js`
-    // (retired `native_clone.js`).
+    // Phase D1a + D1f: `install_client_rects` + `install_native_clone_hooks` run in
+    // native Rust right after `navigation.js` (retired `client_rects.js`, `native_clone.js`).
     // Host hooks for the native EventTarget core (needs Node/Event from bootstrap).
     ("event_hooks.js", include_str!("js/event_hooks.js")),
     // Phase D1a: `install_video_color_space` + `install_idb_version_change_event` run in native
@@ -773,13 +708,17 @@ fn main() {
             diting_runtime::webidl::install_dom_parse(cs, global);
             diting_runtime::webidl::install_scan_bridge(cs, global);
             diting_runtime::webidl::apply_window_identity(cs, global);
-        }),
-        ("location_face.js", |cs, global| {
+            diting_runtime::webidl::install_location_face(cs, global);
             diting_runtime::webidl::install_secure_context(cs, global);
+            diting_runtime::webidl::install_error_report(cs, global);
+        }),
+        ("console_format.js", |cs, global| {
+            diting_runtime::webidl::install_console_face(cs, global);
         }),
         ("event_classes.js", |cs, global| {
             diting_runtime::webidl::install_lift_slot(cs, global);
             diting_runtime::webidl::install_error_face(cs, global);
+            diting_runtime::webidl::install_abort_signals(cs, global);
         }),
         ("domdocurl.js", |cs, global| {
             diting_runtime::webidl::install_html_input_conv(cs, global);
@@ -791,6 +730,7 @@ fn main() {
         }),
         ("image_bitmap.js", |cs, global| {
             diting_runtime::webidl::install_filereader(cs, global);
+            diting_runtime::webidl::install_eventsource(cs, global);
         }),
         ("sharedworker.js", |cs, global| {
             diting_runtime::webidl::install_ua_helpers(cs, global);
@@ -801,6 +741,9 @@ fn main() {
         ("intl_date_persona.js", |cs, global| {
             diting_runtime::webidl::install_css_names(cs, global);
             diting_runtime::webidl::install_dataset_style(cs, global);
+        }),
+        ("animation_lifecycle.js", |cs, global| {
+            diting_runtime::webidl::install_element_internals(cs, global);
         }),
         ("insertion_prep.js", |cs, global| {
             diting_runtime::webidl::install_btoa_atob(cs, global);
@@ -817,8 +760,7 @@ fn main() {
             diting_runtime::webidl::install_crypto_fallback(cs, global);
             diting_runtime::webidl::install_interaction_handlers(cs, global);
             diting_runtime::webidl::install_hover_bridges(cs, global);
-        }),
-        ("scroll_family.js", |cs, global| {
+            diting_runtime::webidl::install_scroll_family(cs, global);
             diting_runtime::webidl::install_window_misc(cs, global);
             diting_runtime::webidl::install_nodelist(cs, global);
         }),
@@ -840,8 +782,7 @@ fn main() {
             diting_runtime::webidl::install_location_nav(cs, global);
             diting_runtime::webidl::install_list_reflect(cs, global);
             diting_runtime::webidl::install_details_summary(cs, global);
-        }),
-        ("css_register.js", |cs, global| {
+            diting_runtime::webidl::install_css_register(cs, global);
             diting_runtime::webidl::install_css_decl_door(cs, global);
             diting_runtime::webidl::install_raf(cs, global);
             diting_runtime::webidl::install_computed_size(cs, global);
@@ -879,6 +820,7 @@ fn main() {
         ("message_port.js", |cs, global| {
             diting_runtime::webidl::install_fetch_probe(cs, global);
             diting_runtime::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
+            diting_runtime::webidl::install_media_late(cs, global);
         }),
         ("canvas_face.js", |cs, global| {
             diting_runtime::webidl::apply_interface_sweep(cs, global);
@@ -886,7 +828,8 @@ fn main() {
         ("document_gaps.js", |cs, global| {
             diting_runtime::webidl::install_range_lift(cs, global);
         }),
-        ("client_rects.js", |cs, global| {
+        ("navigation.js", |cs, global| {
+            diting_runtime::webidl::install_client_rects(cs, global);
             diting_runtime::webidl::install_native_clone_hooks(cs, global);
         }),
         ("event_hooks.js", |cs, global| {

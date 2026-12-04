@@ -77,8 +77,5 @@
   ],
   "media_queries.js": [
     "_MQ_PERSONA_BOOL"
-  ],
-  "location_face.js": [
-    "__locParts"
   ]
 }
