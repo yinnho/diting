@@ -13,6 +13,10 @@
 //! - [`OpStateSlot`] isolate slot so native callbacks reach `OpState` (`DomTree`,
 //!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
 
+pub mod anim_api;
+pub mod anim_effect;
+pub mod anim_math;
+pub mod anim_state;
 pub mod attributes_api;
 pub mod canvas_api;
 pub mod collections_api;
@@ -23,6 +27,8 @@ pub mod docmisc_api;
 pub mod dom_patches_api;
 pub mod editctx_api;
 pub mod event_subclasses;
+pub mod fetchapi_api;
+pub mod fetchbody;
 pub mod finalize;
 pub mod finalize_ladders;
 pub mod finalize_patches;
@@ -31,12 +37,14 @@ pub mod finalize_sweeps;
 pub mod finalize_window;
 pub mod fontface_api;
 pub mod fontfaceset_api;
+pub mod headers_api;
 pub mod install;
 pub mod intersection_api;
 pub mod media_rtc_values;
 pub mod notification_api;
 pub mod reflect;
 pub mod registry;
+pub mod request_api;
 pub mod sensor_api;
 pub mod speech_api;
 pub mod speech_types;
@@ -52,6 +60,7 @@ use crate::state::OpState;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use anim_api::install_animation_api;
 pub use attributes_api::install_attributes_api;
 pub use canvas_api::install_canvas_api;
 pub use collections_api::install_collections_api;
@@ -65,6 +74,7 @@ pub use docmisc_api::install_docmisc_api;
 pub use dom_patches_api::install_dom_patches_api;
 pub use editctx_api::install_editctx_api;
 pub use event_subclasses::install_event_subclasses;
+pub use fetchapi_api::install_fetchapi_api;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
     install_reorder_window_fn, register_window_order, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec,

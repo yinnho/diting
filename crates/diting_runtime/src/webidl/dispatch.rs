@@ -59,6 +59,13 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::attributes_api::attributes_external_refs());
     refs.extend(super::xpath_api::xpath_external_refs());
     refs.extend(super::uievent_api::uievent_external_refs());
+    refs.extend(super::headers_api::headers_external_refs());
+    refs.extend(super::fetchbody::fetchbody_external_refs());
+    refs.extend(super::request_api::request_external_refs());
+    refs.extend(super::fetchapi_api::fetchapi_external_refs());
+    refs.extend(super::anim_effect::anim_effect_external_refs());
+    refs.extend(super::anim_state::anim_state_external_refs());
+    refs.extend(super::anim_api::anim_api_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
