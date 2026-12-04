@@ -76,15 +76,22 @@
     'onfreeze', 'onprerenderingchange', 'onresume', 'onvisibilitychange']) installOn(n);
 
   // ---- webkit visibility + fullscreen mirrors --------------------------
-  // webkitVisibilityState/webkitHidden track the live pair; the four
-  // fullscreen faces mirror their standard twins (engine never enters
-  // fullscreen: IsFullScreen false, CurrentFullScreenElement null).
-  acc('webkitVisibilityState', function () { return this.visibilityState; }, null);
-  acc('webkitHidden', function () { return this.hidden; }, null);
+  // Capture the native standard getters at load time so polyfills that wire
+  // Document.prototype.hidden -> this.webkitHidden cannot infinitely recurse.
+  const stdGet = (prop, fallback) => {
+    const d = Object.getOwnPropertyDescriptor(DP, prop);
+    return d && typeof d.get === 'function' ? d.get : fallback;
+  };
+  const gVis = stdGet('visibilityState', () => 'visible');
+  const gHid = stdGet('hidden', () => false);
+  const gFsEn = stdGet('fullscreenEnabled', () => false);
+  const gFsEl = stdGet('fullscreenElement', () => null);
+  acc('webkitVisibilityState', function () { return gVis.call(this); }, null);
+  acc('webkitHidden', function () { return gHid.call(this); }, null);
   acc('webkitIsFullScreen', function () { return false; }, null);
   acc('webkitCurrentFullScreenElement', function () { return null; }, null);
-  acc('webkitFullscreenEnabled', function () { return this.fullscreenEnabled; }, null);
-  acc('webkitFullscreenElement', function () { return this.fullscreenElement; }, null);
+  acc('webkitFullscreenEnabled', function () { return gFsEn.call(this); }, null);
+  acc('webkitFullscreenElement', function () { return gFsEl.call(this); }, null);
 
   // ---- PermissionsPolicy (FeaturePolicy is the same interface) ---------
   // Chrome 157: one constructor, named PermissionsPolicy. document.featurePolicy

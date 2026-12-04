@@ -586,3 +586,67 @@ async fn test_cookie_store_async_roundtrip_and_locks_request() {
     assert_eq!(v["lockVal"], "res-1:shared");
     assert_eq!(v["hasHeld"], true);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_promise_stub_methods_and_webkit_document_alias_polyfill_safety() {
+    let (mut rt, _jar) = setup_runtime_with_cookies("<html><body></body></html>");
+    let script = r#"async () => {
+        const pkUv = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+        const pkCm = await PublicKeyCredential.isConditionalMediationAvailable();
+        const pkCaps = await PublicKeyCredential.getClientCapabilities();
+        const vidCfg = await VideoDecoder.isConfigSupported({ codec: 'vp8' });
+        const audCfg = await AudioDecoder.isConfigSupported({ codec: 'opus' });
+        const imgSup = await ImageDecoder.isTypeSupported('image/png');
+        const bcFmts = await BarcodeDetector.getSupportedFormats();
+        const dmPerm = await DeviceMotionEvent.requestPermission();
+        const usbDevs = await navigator.usb.getDevices();
+        const hidDevs = await navigator.hid.getDevices();
+        const serPorts = await navigator.serial.getPorts();
+        const clipRead = await navigator.clipboard.read();
+        let lockErr = 'none';
+        try { await screen.orientation.lock('portrait'); } catch (e) { lockErr = e.name; }
+        let badRecv = 'none';
+        try { Clipboard.prototype.read.call({}); } catch (e) { badRecv = e.name + ':' + e.message; }
+
+        // Polyfill safety: overriding Document.prototype.hidden to delegate to
+        // webkitHidden must not cause infinite recursion.
+        Object.defineProperty(Document.prototype, 'hidden', {
+            get() { return this.webkitHidden; },
+            configurable: true,
+        });
+        const hiddenVal = document.hidden;
+
+        return JSON.stringify({
+            pkUv, pkCm, pkCapsIsObj: pkCaps && typeof pkCaps === 'object',
+            vidSup: vidCfg && vidCfg.supported,
+            audSup: audCfg && audCfg.supported,
+            imgSup, bcLen: Array.isArray(bcFmts) ? bcFmts.length : -1,
+            dmPerm,
+            usbLen: Array.isArray(usbDevs) ? usbDevs.length : -1,
+            hidLen: Array.isArray(hidDevs) ? hidDevs.length : -1,
+            serLen: Array.isArray(serPorts) ? serPorts.length : -1,
+            clipLen: Array.isArray(clipRead) ? clipRead.length : -1,
+            lockErr, badRecv, hiddenVal,
+        });
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["pkUv"], false);
+    assert_eq!(v["pkCm"], false);
+    assert_eq!(v["pkCapsIsObj"], true);
+    assert_eq!(v["vidSup"], false);
+    assert_eq!(v["audSup"], false);
+    assert_eq!(v["imgSup"], false);
+    assert_eq!(v["bcLen"], 0);
+    assert_eq!(v["dmPerm"], "denied");
+    assert_eq!(v["usbLen"], 0);
+    assert_eq!(v["hidLen"], 0);
+    assert_eq!(v["serLen"], 0);
+    assert_eq!(v["clipLen"], 0);
+    assert_eq!(v["lockErr"], "NotSupportedError");
+    assert_eq!(v["badRecv"], "TypeError:Illegal invocation");
+    assert_eq!(v["hiddenVal"], false);
+}

@@ -58,64 +58,106 @@ fn rendered_text_is_short(text: &str) -> bool {
     text.chars().count() < SHORT_TEXT_CHARS
 }
 
-fn page_has_soon_work(page: &mut crate::page::Page) -> bool {
-    // A route `import()` or a stylesheet preload is invisible to the
-    // in-page fetch map. Arco's table doc is that chunk: the shell is
-    // already ~1KB, and a quiet probe used to return it before the
-    // README module arrived.
-    if page
+/// Snapshot of page-readiness signals collected once per settlement tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadinessSignals {
+    text_bytes: usize,
+    text_short: bool,
+    router_outlet_empty: bool,
+    main_outlet_empty: bool,
+    pending_module: bool,
+    soon_work: bool,
+}
+
+impl ReadinessSignals {
+    fn unfilled(self) -> bool {
+        self.router_outlet_empty || self.main_outlet_empty
+    }
+
+    fn grace_budget(self) -> std::time::Duration {
+        let ms = if self.unfilled() && (self.pending_module || self.soon_work) {
+            ROUTE_SHELL_GRACE_MS
+        } else if self.main_outlet_empty {
+            MAIN_OUTLET_GRACE_MS
+        } else {
+            EMPTY_TEXT_GRACE_MS
+        };
+        std::time::Duration::from_millis(ms)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadinessDecision {
+    /// Content meets all readiness criteria and can be returned immediately.
+    Ready,
+    /// Grace budget expired; return the best content rendered so far.
+    GraceExpired,
+    /// Keep pumping the event loop; payload names the active hold reason.
+    Wait(&'static str),
+}
+
+/// Pure readiness state-machine transition shared by Markdown and text fetch
+/// extraction. Keeps every hold/exit rule explicit and unit-testable.
+fn decide_readiness(signals: ReadinessSignals, elapsed: std::time::Duration) -> ReadinessDecision {
+    if elapsed >= signals.grace_budget() {
+        return ReadinessDecision::GraceExpired;
+    }
+    if signals.pending_module {
+        return ReadinessDecision::Wait("pending_module");
+    }
+    if signals.main_outlet_empty {
+        return ReadinessDecision::Wait("main_outlet_empty");
+    }
+    if !signals.text_short {
+        return ReadinessDecision::Ready;
+    }
+    // Title-only shells (< SHELL_BYTES) keep pumping for the whole grace.
+    // A quiet short page past SHELL_BYTES with filled outlets exits at once.
+    if signals.text_bytes >= SHELL_BYTES && !signals.soon_work && !signals.unfilled() {
+        return ReadinessDecision::Ready;
+    }
+    if signals.router_outlet_empty {
+        ReadinessDecision::Wait("router_outlet_empty")
+    } else if signals.soon_work {
+        ReadinessDecision::Wait("soon_work")
+    } else {
+        ReadinessDecision::Wait("short_shell")
+    }
+}
+
+/// Collect all JS-side readiness signals in a single V8 evaluation per tick:
+/// - `router_outlet_empty`: Angular `<router-outlet>` has no rendered sibling
+/// - `main_outlet_empty`: Docusaurus-class `main`/`[role=main]` has < 40 chars
+/// - `soon_work`: in-flight fetch, queued macrotask, or timer within `SOON_WORK_MS`
+fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> ReadinessSignals {
+    let pending_module = page
         .inner
         .js
         .as_ref()
-        .is_some_and(|js| js.has_pending_module_load())
-    {
-        return true;
-    }
-    // Missing probe reads as "nothing pending" so a realm without the
-    // helper does not sit out the whole grace.
+        .is_some_and(|js| js.has_pending_module_load());
     let expr = format!(
-        "globalThis.__diting_settle_quiet&&globalThis.__diting_settle_quiet({SOON_WORK_MS})"
-    );
-    match page.evaluate(&expr).as_bool() {
-        Some(quiet) => !quiet,
-        None => false,
-    }
-}
-
-/// Angular inserts the routed component as the next element sibling of
-/// `<router-outlet>`. Every outlet still empty means the shell has
-/// painted and the route has not. No outlet at all is not this case.
-fn router_outlet_unfilled(page: &mut crate::page::Page) -> bool {
-    page.evaluate(
-        "(function(){\
-            var list=document.querySelectorAll('router-outlet');\
-            if(!list.length) return false;\
-            for(var i=0;i<list.length;i++){\
-                var n=list[i].nextElementSibling;\
-                if(n && n.tagName!=='ROUTER-OUTLET') return false;\
-            }\
-            return true;\
-        })()",
-    )
-    .as_bool()
-    .unwrap_or(false)
-}
-
-/// The docusaurus-class shell: a long sidebar makes the body read as
-/// "done" while the routed document has not mounted yet. `main` (or
-/// `[role=main]`) exists but carries (almost) no text. No main element is
-/// not this case — pages that use neither keep their old behavior.
-fn main_outlet_unfilled(page: &mut crate::page::Page) -> bool {
-    page.evaluate(
-        "(function(){\
+        "(function(){{\
+            var ro=document.querySelectorAll('router-outlet');\
+            var rEmpty=ro.length>0;\
+            for(var i=0;i<ro.length;i++){{\
+                var n=ro[i].nextElementSibling;\
+                if(n&&n.tagName!=='ROUTER-OUTLET'){{rEmpty=false;break;}}\
+            }}\
             var m=document.querySelector('main,[role=main]');\
-            if(!m) return false;\
-            var t=(m.innerText||'').replace(/\\s+/g,' ').trim();\
-            return t.length<40;\
-        })()",
-    )
-    .as_bool()
-    .unwrap_or(false)
+            var mEmpty=!!m&&((m.innerText||'').replace(/\\s+/g,' ').trim().length<40);\
+            var quiet=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet({SOON_WORK_MS}):true;\
+            return (rEmpty?1:0)|(mEmpty?2:0)|(!quiet?4:0);\
+        }})()"
+    );
+    let mask = page.evaluate(&expr).as_u64().unwrap_or(0);
+    ReadinessSignals {
+        text_bytes: text.len(),
+        text_short: rendered_text_is_short(text),
+        router_outlet_empty: (mask & 1) != 0,
+        main_outlet_empty: (mask & 2) != 0,
+        pending_module,
+        soon_work: pending_module || (mask & 4) != 0,
+    }
 }
 
 async fn wait_for_rendered_content(
@@ -128,37 +170,19 @@ async fn wait_for_rendered_content(
         // (GitHub, WHATWG) is what pushes the response past the client
         // read timeout after the navigation deadline already fired.
         let text = extract(page);
-        let outlet_empty = main_outlet_unfilled(page);
-        let unfilled = router_outlet_unfilled(page) || outlet_empty;
-        let pending_module = page
-            .inner
-            .js
-            .as_ref()
-            .is_some_and(|js| js.has_pending_module_load());
-        let soon = pending_module || page_has_soon_work(page);
-        let grace = if unfilled && soon {
-            std::time::Duration::from_millis(ROUTE_SHELL_GRACE_MS)
-        } else if outlet_empty {
-            std::time::Duration::from_millis(MAIN_OUTLET_GRACE_MS)
-        } else {
-            std::time::Duration::from_millis(EMPTY_TEXT_GRACE_MS)
-        };
-        // A long body is done — unless its main outlet is still empty or a
-        // dynamic script/import() chunk is still on the wire (code-split SPAs
-        // like Dumi/Umi whose sidebar/nav already exceeds SHORT_TEXT_CHARS
-        // before the page's demo/body chunks land).
-        if (!rendered_text_is_short(&text) && !outlet_empty && !pending_module)
-            || started.elapsed() >= grace
-        {
-            return text;
+        let signals = probe_readiness_signals(page, &text);
+        match decide_readiness(signals, started.elapsed()) {
+            ReadinessDecision::Ready | ReadinessDecision::GraceExpired => return text,
+            ReadinessDecision::Wait(reason) => {
+                tracing::debug!(
+                    reason,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    text_bytes = signals.text_bytes,
+                    "fetch_text: waiting for rendered content"
+                );
+                page.pump_event_loop_slice(250).await;
+            }
         }
-        // Title-only shells keep pumping for the whole grace. A probe that
-        // fails on a wedged realm must not look like "nothing is coming".
-        // A toolbar past SHELL_BYTES with an empty outlet is still that shell.
-        if text.len() >= SHELL_BYTES && !soon && !unfilled {
-            return text;
-        }
-        page.pump_event_loop_slice(250).await;
     }
 }
 
@@ -243,7 +267,12 @@ pub(super) fn rendered_text(page: &mut crate::page::Page, selector: Option<&str>
 
 #[cfg(test)]
 mod tests {
-    use super::rendered_text_is_short;
+    use std::time::Duration;
+
+    use super::{
+        decide_readiness, rendered_text_is_short, ReadinessDecision, ReadinessSignals,
+        EMPTY_TEXT_GRACE_MS, MAIN_OUTLET_GRACE_MS, ROUTE_SHELL_GRACE_MS, SHELL_BYTES,
+    };
 
     #[test]
     fn chinese_nav_shell_is_still_short() {
@@ -252,5 +281,96 @@ mod tests {
         assert!(shell.chars().count() < 1_200);
         assert!(rendered_text_is_short(&shell));
         assert!(!rendered_text_is_short(&"a".repeat(1_200)));
+    }
+
+    #[test]
+    fn readiness_state_machine_covers_all_spa_and_static_transitions() {
+        let base = ReadinessSignals {
+            text_bytes: 2_000,
+            text_short: false,
+            router_outlet_empty: false,
+            main_outlet_empty: false,
+            pending_module: false,
+            soon_work: false,
+        };
+        // Long filled page is immediately ready.
+        assert_eq!(
+            decide_readiness(base, Duration::ZERO),
+            ReadinessDecision::Ready
+        );
+
+        // Long page with an in-flight dynamic module waits until module finishes or 6s grace.
+        let mod_hold = ReadinessSignals {
+            pending_module: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(mod_hold, Duration::from_millis(500)),
+            ReadinessDecision::Wait("pending_module")
+        );
+        assert_eq!(
+            decide_readiness(mod_hold, Duration::from_millis(EMPTY_TEXT_GRACE_MS)),
+            ReadinessDecision::GraceExpired
+        );
+
+        // Docusaurus-class shell: long sidebar but empty <main> gets 8s grace (15s if soon_work).
+        let main_quiet = ReadinessSignals {
+            main_outlet_empty: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(main_quiet, Duration::from_millis(7_000)),
+            ReadinessDecision::Wait("main_outlet_empty")
+        );
+        assert_eq!(
+            decide_readiness(main_quiet, Duration::from_millis(MAIN_OUTLET_GRACE_MS)),
+            ReadinessDecision::GraceExpired
+        );
+        let main_active = ReadinessSignals {
+            soon_work: true,
+            ..main_quiet
+        };
+        assert_eq!(
+            decide_readiness(main_active, Duration::from_millis(MAIN_OUTLET_GRACE_MS)),
+            ReadinessDecision::Wait("main_outlet_empty")
+        );
+        assert_eq!(
+            decide_readiness(main_active, Duration::from_millis(ROUTE_SHELL_GRACE_MS)),
+            ReadinessDecision::GraceExpired
+        );
+
+        // Quiet short static page (>= SHELL_BYTES) exits immediately without idling 6s.
+        let short_quiet = ReadinessSignals {
+            text_bytes: SHELL_BYTES,
+            text_short: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(short_quiet, Duration::from_millis(10)),
+            ReadinessDecision::Ready
+        );
+
+        // Title-only shell (< SHELL_BYTES) waits even when quiet; Angular router-outlet waits too.
+        let title_only = ReadinessSignals {
+            text_bytes: 40,
+            text_short: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(title_only, Duration::from_millis(10)),
+            ReadinessDecision::Wait("short_shell")
+        );
+        let angular_shell = ReadinessSignals {
+            text_bytes: 300,
+            text_short: true,
+            router_outlet_empty: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(angular_shell, Duration::from_millis(10_000)),
+            ReadinessDecision::Wait("router_outlet_empty")
+        );
     }
 }

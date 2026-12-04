@@ -698,3 +698,78 @@ fn bloom_filter_agrees_with_qsa_across_shadow_quirks_and_comma_lists() {
         }
     }
 }
+
+#[test]
+fn large_scale_dom_match_and_scoped_batch_perf() {
+    // Realistic heavy component-doc topology: 12,000 deeply nested syntax-token
+    // <span>s + 200 table rows + 100 scoped hosts, matched against 2,000 rules
+    // (descendant span rules, scoped [data-v-*] / [data-diting-css-host] attr
+    // rules, class rules, and comma lists). Verifies ancestor Bloom rejection,
+    // by_attr bucketing, and deduped parent_zones stay fast and exact.
+    let mut html = String::with_capacity(400_000);
+    html.push_str("<!doctype html><html><body><div id='app'><main><div id='batch'></div>");
+    for h in 0..100 {
+        html.push_str(&format!(
+            "<div class='host' data-diting-css-host='s{}' data-v-c{h}=''><pre><code>",
+            h % 3
+        ));
+        for t in 0..120 {
+            html.push_str(&format!(
+                "<span class='token {}'>t{t}</span>",
+                if t % 2 == 0 { "punctuation" } else { "keyword" }
+            ));
+        }
+        html.push_str("</code></pre></div>");
+    }
+    html.push_str("</main></div></body></html>");
+    let tree = parse_html(&html);
+
+    let mut owned: Vec<String> = Vec::with_capacity(2000);
+    for i in 0..800 {
+        owned.push(format!(".t-widget-{i} .t-inner-{i} span"));
+    }
+    for i in 0..800 {
+        owned.push(format!("[data-v-c{i}]"));
+    }
+    for i in 0..200 {
+        owned.push(format!("[data-diting-css-host~='s{i}']"));
+    }
+    for i in 0..197 {
+        owned.push(format!(".cls-{i}, .other-{i}"));
+    }
+    owned.push("#app .token.punctuation".into());
+    owned.push("#batch > span:first-child".into());
+    owned.push("#batch > span:last-child".into());
+    let sels: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+    let t0 = std::time::Instant::now();
+    let full = tree.rule_match_sets_incremental(&sels, 1);
+    let full_ms = t0.elapsed().as_millis();
+    assert_eq!(full.hits.get(&(sels.len() - 3)).map(Vec::len), Some(6000));
+    assert_eq!(full.hits.get(&1600).map(Vec::len), Some(34)); // s0 hits 0,3,6..99 = 34 hosts
+
+    // Insert 400 children into ONE container: must remain zone-scoped (1 parent anchor).
+    let batch = tree.get_element_by_id("batch").unwrap();
+    for _ in 0..400 {
+        let el = tree.new_node(element("span", "token"));
+        tree.append_child(batch, el);
+    }
+    let t1 = std::time::Instant::now();
+    let inc = tree.rule_match_sets_incremental(&sels, 1);
+    let inc_ms = t1.elapsed().as_millis();
+    assert!(
+        LAST_SYNC_SCOPED.with(|c| c.get()).is_some(),
+        "400 inserts into #batch must remain zone-scoped (full={full_ms}ms, inc={inc_ms}ms)"
+    );
+    assert_eq!(inc.hits.get(&(sels.len() - 2)).map(Vec::len), Some(1));
+    assert_eq!(inc.hits.get(&(sels.len() - 1)).map(Vec::len), Some(1));
+    // Generous debug-mode ceilings that still catch O(N^2) regressions.
+    assert!(
+        full_ms < 5_000,
+        "full match of 12k+ nodes x 2k rules regressed to {full_ms}ms"
+    );
+    assert!(
+        inc_ms < 1_000,
+        "scoped incremental sync of 400 inserts regressed to {inc_ms}ms"
+    );
+}

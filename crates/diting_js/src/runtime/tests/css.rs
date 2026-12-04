@@ -1424,6 +1424,58 @@ async fn test_shadow_adopted_shared_sheet_dedups_host_tokens() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
+    let mut rt = setup_runtime("<html><body><div id='root'></div></body></html>");
+    let v = rt
+        .evaluate(
+            r#"(() => {
+              const s1 = new CSSStyleSheet();
+              s1.replaceSync(':host{color:rgb(11, 22, 33)} .p{color:rgb(1, 2, 3)}');
+              const s2 = new CSSStyleSheet();
+              s2.replaceSync(':host{color:rgb(44, 55, 66)}');
+              const root = document.getElementById('root');
+              const g1 = [], g2 = [];
+              for (let i = 0; i < 100; i++) {
+                const el = document.createElement('div');
+                const sr = el.attachShadow({ mode: 'open' });
+                sr.adoptedStyleSheets = [s1];
+                root.appendChild(el);
+                g1.push(el);
+              }
+              for (let i = 0; i < 20; i++) {
+                const el = document.createElement('div');
+                const sr = el.attachShadow({ mode: 'open' });
+                sr.adoptedStyleSheets = [s2];
+                root.appendChild(el);
+                g2.push(el);
+              }
+              const tok1 = new Set(g1.map((e) => e.getAttribute('data-diting-css-host')));
+              const tok2 = new Set(g2.map((e) => e.getAttribute('data-diting-css-host')));
+              const c1 = getComputedStyle(g1[0]).color + '|' + getComputedStyle(g1[99]).color;
+              const c2 = getComputedStyle(g2[0]).color + '|' + getComputedStyle(g2[19]).color;
+              g1[0].shadowRoot.adoptedStyleSheets = [];
+              const afterClear = getComputedStyle(g1[0]).color + '|' + getComputedStyle(g1[99]).color;
+              return JSON.stringify({
+                tok1Size: tok1.size,
+                tok2Size: tok2.size,
+                distinct: [...tok1][0] !== [...tok2][0],
+                c1,
+                c2,
+                afterClear,
+              });
+            })()"#,
+        )
+        .unwrap();
+    let o: serde_json::Value = serde_json::from_str(v.as_str().unwrap()).unwrap();
+    assert_eq!(o["tok1Size"], 1);
+    assert_eq!(o["tok2Size"], 1);
+    assert_eq!(o["distinct"], true);
+    assert_eq!(o["c1"], "rgb(11, 22, 33)|rgb(11, 22, 33)");
+    assert_eq!(o["c2"], "rgb(44, 55, 66)|rgb(44, 55, 66)");
+    assert_eq!(o["afterClear"], "rgb(0, 0, 0)|rgb(11, 22, 33)");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_cssom_rule_tree_and_style_sheet_writes_reach_the_cascade() {
     // Chrome truth (headless Chrome, 2026-10-22): rule classes/types,
     // cssText spelling, nested rules, insertRule errors, and insertRule on a
