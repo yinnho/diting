@@ -1,0 +1,48 @@
+//! Generic native WebIDL binding kernel (Layer 1 of `docs/WEBIDL-NATIVE-REFACTOR.md`).
+//!
+//! Provides a fixed-`external_refs`, data-driven V8 binding substrate:
+//! - Static metadata descriptors ([`desc`]) supporting unlimited interfaces and
+//!   members in exact Chrome 157 mixed order;
+//! - Process-static multi-segment [`registry`] so `diting_runtime` stays
+//!   dependency-pure (R1) while upper crates (`diting_js::webapi`) register
+//!   full engine bindings directly into V8 snapshots and fresh realms;
+//! - O(1) Euler-interval unforgeable brand checks and `(brand, handle)`
+//!   internal-field accessors ([`dispatch`]);
+//! - Complete WebIDL value conversions and Chrome-shaped error helpers ([`convert`]);
+//! - Multi-realm installer ([`install`]) reusable for main realms and iframes;
+//! - [`OpStateSlot`] isolate slot so native callbacks reach `OpState` (`DomTree`,
+//!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
+
+pub mod convert;
+pub mod desc;
+pub mod dispatch;
+pub mod install;
+pub mod registry;
+
+use crate::state::OpState;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub use desc::{
+    attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
+    MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
+    WellKnownSymbol, WindowEntry,
+};
+pub use dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
+pub use install::{install_all, install_segment};
+pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
+
+/// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].
+pub(crate) type OpStateSlot = Rc<RefCell<OpState>>;
+
+/// Borrow the isolate's [`OpState`] from inside any native WebIDL callback.
+///
+/// Returns `None` if no `OpState` was installed on this isolate (e.g. during
+/// snapshot bake or in a bare `Vm::new()` without ops).
+pub fn with_op_state<R>(
+    scope: &v8::Isolate,
+    f: impl FnOnce(&Rc<RefCell<OpState>>) -> R,
+) -> Option<R> {
+    let slot = scope.get_slot::<OpStateSlot>()?.clone();
+    Some(f(&slot))
+}

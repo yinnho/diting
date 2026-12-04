@@ -1,0 +1,32 @@
+# Declarative binding manifest for `tools/webplatform/gen/gen_webidl_rust.py`.
+#
+# Phase A: `mode = "scoped"` validates end-to-end Chrome 157 codegen -> Rust
+# compilation -> V8 multi-realm instantiation -> `check_fresh.sh` freshness
+# without colliding with the legacy JS surface yet.
+# Phase B: flip `mode = "all"` to install the full Chrome 157 WebIDL catalog
+# from Rust and retire the 34 legacy JS patch/stub/sweep files.
+
+[scope]
+mode = "scoped"
+# Representative Chrome 157 families exercising deep inheritance, Promise-returning
+# instance & static methods, constants, well-known symbols, and Window ordering.
+interfaces = [
+    "PublicKeyCredential",
+    "CredentialsContainer",
+    "Clipboard",
+    "WakeLock",
+    "WakeLockSentinel",
+    "ScreenOrientation",
+    "USB",
+    "USBDevice",
+    "ImageDecoder",
+    "VideoDecoder",
+    "AudioDecoder",
+]
+exclude = []
+
+[ctors]
+# Interfaces with custom Rust constructors will be listed here as they migrate.
+
+[bindings]
+# "Interface.member" = "MemberHandler::NativeMethod(crate::webapi::...)"

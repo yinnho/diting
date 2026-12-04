@@ -770,14 +770,14 @@ unsafe extern "C" fn point_matrix_transform(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let ctx = "Failed to execute 'matrixTransform' on 'DOMPointReadOnly'";
     let this = args.this();
-    let branded = (|| -> Option<bool> {
-        if this.internal_field_count() != 5 {
-            return Some(false);
-        }
-        let tag: Local<v8::Value> = this.get_internal_field(scope, 0)?.try_into().ok()?;
-        Some(tag.int32_value(scope)? == 0x0D02)
-    })();
-    if branded != Some(true) {
+    let branded = this.internal_field_count() == 5
+        && crate::webidl::is_brand(
+            scope,
+            this,
+            super::builtin_registry::BRAND_POINT_RO,
+            super::builtin_registry::BRAND_POINT,
+        );
+    if !branded {
         illegal(scope);
         return;
     }

@@ -40,6 +40,7 @@ if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlmedia.gen.js gen/htmlmedia $WP/chrome/htmlmedia-truth-157.json patch-media
   python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlreflect.gen.js gen/htmlreflect $WP/chrome/htmlreflect-truth-157.json patch-reflect
   python3 $WP/gen/gen_reflect_specs.py
+  python3 $WP/gen/gen_webidl_rust.py
   python3 $WP/bundle.py
   (cd $WP/chrome && sha *.json > MANIFEST.sha256)
   echo "updated (font metrics regenerate separately: tools/webplatform/regen_font_metrics.sh)"; exit 0
@@ -137,6 +138,9 @@ gen_patch htmlmedia.json htmlreflect htmlreflect-truth-157.json patch-reflect
 python3 $WP/gen/gen_reflect_specs.py "$tmp/reflect_table.rs" >/dev/null
 diff -q "$tmp/reflect_table.rs" crates/diting_runtime/src/native/reflect_table.rs >/dev/null \
   || { echo "FAIL: crates/diting_runtime/src/native/reflect_table.rs is stale vs gen_reflect_specs.py" >&2; fail=1; }
+python3 $WP/gen/gen_webidl_rust.py "$tmp/tables_gen.rs" >/dev/null
+diff -q "$tmp/tables_gen.rs" crates/diting_js/src/webapi/tables_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_js/src/webapi/tables_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 python3 $WP/bundle.py "$tmp/platform_bundle.js" >/dev/null
 diff -q "$tmp/platform_bundle.js" crates/diting_js/js/platform_bundle.js >/dev/null \
   || { echo "FAIL: crates/diting_js/js/platform_bundle.js is stale vs bundle.py" >&2; fail=1; }

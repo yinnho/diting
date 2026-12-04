@@ -65,6 +65,7 @@ pub(crate) mod native;
 pub mod snapshot;
 pub mod state;
 pub mod vm;
+pub mod webidl;
 
 pub use driver::{AfterTicks, OpDriver};
 pub use modules::{

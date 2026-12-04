@@ -1,0 +1,654 @@
+//! Fixed generic V8 `extern "C"` callbacks serving all WebIDL interfaces.
+//!
+//! Exactly 10 raw callbacks are registered in [`external_refs`]. Every
+//! `FunctionTemplate` created by [`super::install`] carries a positive 29-bit
+//! Smi in its `data` slot indexing `(segment, local_index)` into the static
+//! [`super::registry`]. Adding any number of WebIDL interfaces or members
+//! never appends a single entry to V8's `external_references` table.
+
+use super::convert::{
+    illegal_constructor, illegal_invocation, new_dom_exception, throw_type_error,
+};
+use super::desc::{
+    CtorKind, IfaceDesc, MemberDesc, MemberHandler, MemberKey, SlotDefault, SlotDesc, SlotVal,
+    StubReturn, WebIdlRegistry,
+};
+use super::registry::{resolve_iface, resolve_member};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
+
+/// Fixed external references for the entire WebIDL binding kernel.
+/// Append-only contract: never reorder or remove entries once snapshotted.
+pub fn external_refs() -> Vec<v8::ExternalReference> {
+    [
+        cb_ctor as RawCb,
+        cb_illegal_ctor as RawCb,
+        cb_getter as RawCb,
+        cb_setter as RawCb,
+        cb_method as RawCb,
+        cb_static_get as RawCb,
+        cb_static_set as RawCb,
+        cb_static_method as RawCb,
+        cb_stub_sync as RawCb,
+        cb_stub_promise as RawCb,
+    ]
+    .into_iter()
+    .map(|f| v8::ExternalReference { function: f })
+    .collect()
+}
+
+/// O(1) unforgeable Euler-interval brand check against V8 internal field 0.
+#[inline]
+pub fn is_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    brand_id: u16,
+    subtree_end: u16,
+) -> bool {
+    if obj.internal_field_count() < 1 {
+        return false;
+    }
+    let Some(raw) = obj.get_internal_field(scope, 0) else {
+        return false;
+    };
+    let Ok(val): Result<Local<v8::Value>, _> = raw.try_into() else {
+        return false;
+    };
+    let Some(b) = val.int32_value(scope) else {
+        return false;
+    };
+    b >= i32::from(brand_id) && b <= i32::from(subtree_end)
+}
+
+#[inline]
+pub fn is_iface_instance(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    iface: &IfaceDesc,
+) -> bool {
+    is_brand(scope, obj, iface.brand_id, iface.subtree_end)
+}
+
+/// Write `(brand_id, handle)` into internal fields 0 and 1.
+#[inline]
+pub fn write_handle(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    brand_id: u16,
+    handle: u32,
+) {
+    let b = v8::Integer::new(scope, i32::from(brand_id));
+    let h = v8::Integer::new_from_unsigned(scope, handle);
+    obj.set_internal_field(0, b.into());
+    obj.set_internal_field(1, h.into());
+}
+
+/// Brand-checked read of the `u32` handle stored in internal field 1.
+#[inline]
+pub fn read_handle(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    brand_id: u16,
+    subtree_end: u16,
+) -> Option<u32> {
+    if obj.internal_field_count() < 2 || !is_brand(scope, obj, brand_id, subtree_end) {
+        return None;
+    }
+    let raw = obj.get_internal_field(scope, 1)?;
+    let val: Local<v8::Value> = raw.try_into().ok()?;
+    val.uint32_value(scope)
+}
+
+fn root_of(reg: &'static WebIdlRegistry, mut iface_idx: usize) -> &'static IfaceDesc {
+    while let Some(p) = reg.ifaces[iface_idx].parent {
+        iface_idx = p as usize;
+    }
+    &reg.ifaces[iface_idx]
+}
+
+fn value_slots_of(iface: &'static IfaceDesc) -> Option<&'static [SlotDesc]> {
+    match iface.ctor {
+        CtorKind::ValueSlots { slots, .. } => Some(slots),
+        _ => None,
+    }
+}
+
+fn conv_slot(
+    scope: &mut v8::PinScope<'_, '_>,
+    v: Local<v8::Value>,
+    def: SlotDefault,
+    use_default: bool,
+    prefix: &str,
+) -> Option<SlotVal> {
+    if v.is_undefined() && use_default {
+        return Some(match def {
+            SlotDefault::Num(n) => SlotVal::Num(n),
+            SlotDefault::Str(s) => SlotVal::Str(s.to_string()),
+        });
+    }
+    match def {
+        SlotDefault::Num(_) => {
+            if v.is_symbol() {
+                throw_type_error(
+                    scope,
+                    &format!("{prefix}: Cannot convert a Symbol value to a number"),
+                );
+                return None;
+            }
+            v.number_value(scope).map(SlotVal::Num)
+        }
+        SlotDefault::Str(_) => {
+            if v.is_symbol() {
+                throw_type_error(
+                    scope,
+                    &format!("{prefix}: Cannot convert a Symbol value to a string"),
+                );
+                return None;
+            }
+            let s = v.to_string(scope)?;
+            Some(SlotVal::Str(s.to_rust_string_lossy(scope)))
+        }
+    }
+}
+
+fn slot_to_js<'s>(scope: &mut v8::PinScope<'s, '_>, v: &SlotVal) -> Local<'s, v8::Value> {
+    match v {
+        SlotVal::Num(n) => v8::Number::new(scope, *n).into(),
+        SlotVal::Str(s) => v8::String::new(scope, s).unwrap().into(),
+    }
+}
+
+fn write_slots(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    brand_id: u16,
+    vals: &[SlotVal],
+) {
+    let b = v8::Integer::new(scope, i32::from(brand_id));
+    obj.set_internal_field(0, b.into());
+    for (i, val) in vals.iter().enumerate() {
+        let js = slot_to_js(scope, val);
+        obj.set_internal_field(i + 1, js.into());
+    }
+}
+
+fn read_slots(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    iface: &IfaceDesc,
+    slots: &[SlotDesc],
+) -> Option<Vec<SlotVal>> {
+    if !is_iface_instance(scope, obj, iface) {
+        return None;
+    }
+    if obj.internal_field_count() < 1 + slots.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(slots.len());
+    for (i, s) in slots.iter().enumerate() {
+        let f: Local<v8::Value> = obj.get_internal_field(scope, i + 1)?.try_into().ok()?;
+        out.push(match s.default {
+            SlotDefault::Num(_) => SlotVal::Num(f.number_value(scope)?),
+            SlotDefault::Str(_) => SlotVal::Str(f.to_string(scope)?.to_rust_string_lossy(scope)),
+        });
+    }
+    Some(out)
+}
+
+fn member_name_str(member: &MemberDesc) -> &'static str {
+    match member.key {
+        MemberKey::Str(s) => s,
+        MemberKey::Symbol(_) => "[Symbol]",
+    }
+}
+
+fn stub_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ret: StubReturn,
+    iface_name: &str,
+    member_name: &str,
+) -> Option<Local<'s, v8::Value>> {
+    match ret {
+        StubReturn::Undefined => Some(v8::undefined(scope).into()),
+        StubReturn::Null => Some(v8::null(scope).into()),
+        StubReturn::False => Some(v8::Boolean::new(scope, false).into()),
+        StubReturn::True => Some(v8::Boolean::new(scope, true).into()),
+        StubReturn::Zero => Some(v8::Integer::new(scope, 0).into()),
+        StubReturn::EmptyStr => Some(v8::String::new(scope, "").unwrap().into()),
+        StubReturn::EmptyArray => Some(v8::Array::new(scope, 0).into()),
+        StubReturn::EmptyObject => Some(v8::Object::new(scope).into()),
+        StubReturn::NotSupportedError => {
+            let exc = new_dom_exception(
+                scope,
+                &format!("Failed to execute '{member_name}' on '{iface_name}': Not supported."),
+                "NotSupportedError",
+            );
+            scope.throw_exception(exc);
+            None
+        }
+        StubReturn::NotAllowedError => {
+            let exc = new_dom_exception(
+                scope,
+                &format!("Failed to execute '{member_name}' on '{iface_name}': Permission denied."),
+                "NotAllowedError",
+            );
+            scope.throw_exception(exc);
+            None
+        }
+    }
+}
+
+fn emit_stub_promise(
+    scope: &mut v8::PinScope<'_, '_>,
+    ret: StubReturn,
+    iface_name: &str,
+    member_name: &str,
+    rv: &mut ReturnValue<'_, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    match ret {
+        StubReturn::NotSupportedError => {
+            let exc = new_dom_exception(
+                scope,
+                &format!("Failed to execute '{member_name}' on '{iface_name}': Not supported."),
+                "NotSupportedError",
+            );
+            resolver.reject(scope, exc);
+        }
+        StubReturn::NotAllowedError => {
+            let exc = new_dom_exception(
+                scope,
+                &format!("Failed to execute '{member_name}' on '{iface_name}': Permission denied."),
+                "NotAllowedError",
+            );
+            resolver.reject(scope, exc);
+        }
+        other => {
+            if let Some(val) = stub_value(scope, other, iface_name, member_name) {
+                resolver.resolve(scope, val);
+            }
+        }
+    }
+    rv.set(promise.into());
+}
+
+// ---- The 10 fixed raw V8 callbacks ----
+
+pub(crate) unsafe extern "C" fn cb_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((_reg, iface, _idx)) = resolve_iface(raw) else {
+        illegal_constructor(scope);
+        return;
+    };
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+                iface.name
+            ),
+        );
+        return;
+    }
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    match iface.ctor {
+        CtorKind::Illegal => illegal_constructor(scope),
+        CtorKind::ValueSlots { slots, .. } => {
+            let prefix = format!("Failed to construct '{}'", iface.name);
+            let mut vals = Vec::with_capacity(slots.len());
+            for (i, s) in slots.iter().enumerate() {
+                match conv_slot(scope, args.get(i as i32), s.default, true, &prefix) {
+                    Some(v) => vals.push(v),
+                    None => return,
+                }
+            }
+            write_slots(scope, args.this(), iface.brand_id, &vals);
+        }
+        CtorKind::Custom { func, .. } => {
+            func(scope, &args, iface, &mut rv);
+        }
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_illegal_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    illegal_constructor(scope);
+}
+
+pub(crate) unsafe extern "C" fn cb_getter(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    let this = args.this();
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    match member.handler {
+        MemberHandler::NativeGet(get_fn) | MemberHandler::NativeGetSet(get_fn, _) => {
+            if !is_iface_instance(scope, this, iface) {
+                illegal_invocation(scope);
+                return;
+            }
+            get_fn(scope, this, iface, member, &mut rv);
+        }
+        MemberHandler::ValueSlot { slot_idx, .. } => {
+            let root = root_of(reg, member.iface_id as usize);
+            let Some(slots) = value_slots_of(root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(vals) = read_slots(scope, this, iface, slots) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let js = slot_to_js(scope, &vals[slot_idx as usize]);
+            rv.set(js);
+        }
+        MemberHandler::DerivedSlot(f) => {
+            let root = root_of(reg, member.iface_id as usize);
+            let Some(slots) = value_slots_of(root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(vals) = read_slots(scope, this, iface, slots) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let js = slot_to_js(scope, &f(&vals));
+            rv.set(js);
+        }
+        MemberHandler::StubGetter(ret) | MemberHandler::StubGetSet(ret) => {
+            if !is_iface_instance(scope, this, iface) {
+                illegal_invocation(scope);
+                return;
+            }
+            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+                rv.set(v);
+            }
+        }
+        _ => illegal_invocation(scope),
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_setter(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    let this = args.this();
+    match member.handler {
+        MemberHandler::NativeGetSet(_, set_fn) => {
+            if !is_iface_instance(scope, this, iface) {
+                illegal_invocation(scope);
+                return;
+            }
+            set_fn(scope, this, args.get(0), iface, member);
+        }
+        MemberHandler::ValueSlot {
+            slot_idx,
+            writable: true,
+        } => {
+            let root = root_of(reg, member.iface_id as usize);
+            let Some(slots) = value_slots_of(root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(mut vals) = read_slots(scope, this, iface, slots) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let prefix = format!(
+                "Failed to set the '{}' property on '{}'",
+                member_name_str(member),
+                iface.name
+            );
+            let Some(n) = conv_slot(
+                scope,
+                args.get(0),
+                slots[slot_idx as usize].default,
+                false,
+                &prefix,
+            ) else {
+                return;
+            };
+            vals[slot_idx as usize] = n;
+            // Preserve the receiver's exact own brand_id (e.g. DOMRect stays DOMRect).
+            let current_brand = this
+                .get_internal_field(scope, 0)
+                .and_then(|f| Local::<v8::Value>::try_from(f).ok())
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(i32::from(iface.brand_id)) as u16;
+            write_slots(scope, this, current_brand, &vals);
+        }
+        MemberHandler::StubGetSet(_) => {
+            if !is_iface_instance(scope, this, iface) {
+                illegal_invocation(scope);
+            }
+        }
+        _ => illegal_invocation(scope),
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_method(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    let this = args.this();
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    match member.handler {
+        MemberHandler::NativeMethod(method_fn) => {
+            if !is_iface_instance(scope, this, iface) {
+                illegal_invocation(scope);
+                return;
+            }
+            method_fn(scope, &args, iface, member, &mut rv);
+        }
+        MemberHandler::ToJson => {
+            let root = root_of(reg, member.iface_id as usize);
+            let Some(slots) = value_slots_of(root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(vals) = read_slots(scope, this, root, slots) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let obj = v8::Object::new(scope);
+            let (start, len) = root.proto_members;
+            let end = (start + len) as usize;
+            for m in &reg.members[start as usize..end] {
+                let MemberKey::Str(name) = m.key else {
+                    continue;
+                };
+                let v = match m.handler {
+                    MemberHandler::ValueSlot { slot_idx, .. } => vals[slot_idx as usize].clone(),
+                    MemberHandler::DerivedSlot(f) => f(&vals),
+                    _ => continue,
+                };
+                let k = v8::String::new(scope, name).unwrap();
+                let js = slot_to_js(scope, &v);
+                obj.set(scope, k.into(), js);
+            }
+            rv.set(obj.into());
+        }
+        _ => illegal_invocation(scope),
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_static_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((_reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    match member.handler {
+        MemberHandler::StaticGet(get_fn) | MemberHandler::StaticGetSet(get_fn, _) => {
+            get_fn(scope, args.this(), iface, member, &mut rv);
+        }
+        _ => illegal_invocation(scope),
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_static_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((_reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    if let MemberHandler::StaticGetSet(_, set_fn) = member.handler {
+        set_fn(scope, args.this(), args.get(0), iface, member);
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_static_method(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((_reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    match member.handler {
+        MemberHandler::StaticMethod(method_fn) => {
+            method_fn(scope, &args, iface, member, &mut rv);
+        }
+        MemberHandler::StaticFactory {
+            dict_name,
+            dict_slots,
+        } => {
+            let fname = member_name_str(member);
+            let prefix = format!("Failed to execute '{fname}' on '{}'", iface.name);
+            let mut vals: Vec<SlotVal> = dict_slots
+                .iter()
+                .map(|s| match s.default {
+                    SlotDefault::Num(n) => SlotVal::Num(n),
+                    SlotDefault::Str(t) => SlotVal::Str(t.to_string()),
+                })
+                .collect();
+            let dict = args.get(0);
+            if dict.is_undefined() || dict.is_null() {
+                // empty dictionary -> defaults
+            } else if let Ok(d) = Local::<v8::Object>::try_from(dict) {
+                // WebIDL: dictionary members are read in lexicographic order.
+                let mut order: Vec<usize> = (0..dict_slots.len()).collect();
+                order.sort_by_key(|&i| dict_slots[i].name);
+                for i in order {
+                    let k = v8::String::new(scope, dict_slots[i].name).unwrap();
+                    let Some(got) = d.get(scope, k.into()) else {
+                        return;
+                    };
+                    let Some(n) = conv_slot(scope, got, dict_slots[i].default, true, &prefix)
+                    else {
+                        return;
+                    };
+                    vals[i] = n;
+                }
+            } else {
+                throw_type_error(
+                    scope,
+                    &format!("{prefix}: The provided value is not of type '{dict_name}'."),
+                );
+                return;
+            }
+            let global = scope.get_current_context().global(scope);
+            let k = v8::String::new(scope, iface.name).unwrap();
+            let Some(c) = global.get(scope, k.into()) else {
+                return;
+            };
+            let Ok(c) = Local::<v8::Function>::try_from(c) else {
+                return;
+            };
+            let argv: Vec<Local<v8::Value>> = vals.iter().map(|n| slot_to_js(scope, n)).collect();
+            if let Some(o) = c.new_instance(scope, &argv) {
+                rv.set(o.into());
+            }
+        }
+        MemberHandler::StaticStubSync(ret) => {
+            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+                rv.set(v);
+            }
+        }
+        MemberHandler::StaticStubPromise(ret) => {
+            emit_stub_promise(scope, ret, iface.name, member_name_str(member), &mut rv);
+        }
+        _ => illegal_invocation(scope),
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_stub_sync(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((_reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    if !is_iface_instance(scope, args.this(), iface) {
+        illegal_invocation(scope);
+        return;
+    }
+    if let MemberHandler::StubSync(ret) = member.handler {
+        let mut rv = ReturnValue::from_function_callback_info(info);
+        if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+            rv.set(v);
+        }
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_stub_promise(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let raw = args.data().int32_value(scope).unwrap_or(0);
+    let Some((_reg, iface, member)) = resolve_member(raw) else {
+        illegal_invocation(scope);
+        return;
+    };
+    if !is_iface_instance(scope, args.this(), iface) {
+        illegal_invocation(scope);
+        return;
+    }
+    if let MemberHandler::StubPromise(ret) = member.handler {
+        let mut rv = ReturnValue::from_function_callback_info(info);
+        emit_stub_promise(scope, ret, iface.name, member_name_str(member), &mut rv);
+    }
+}

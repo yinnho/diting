@@ -767,6 +767,8 @@ impl Vm {
     ) -> std::rc::Rc<std::cell::RefCell<crate::state::OpState>> {
         let set = crate::op_reg::OpSet::new(decls);
         let state = set.state();
+        self.isolate
+            .set_slot::<crate::webidl::OpStateSlot>(state.clone());
         unsafe { self.isolate.enter() };
         {
             v8::scope_with_context!(cs, &mut self.isolate, &self.context);
@@ -776,6 +778,13 @@ impl Vm {
         unsafe { self.isolate.exit() };
         self.ops = Some(set);
         state
+    }
+
+    /// Install an [`OpState`] cell directly onto this isolate so native WebIDL
+    /// callbacks can borrow host state via [`crate::webidl::with_op_state`]
+    /// even when no JS op table is installed.
+    pub fn set_op_state(&mut self, state: std::rc::Rc<std::cell::RefCell<crate::state::OpState>>) {
+        self.isolate.set_slot::<crate::webidl::OpStateSlot>(state);
     }
 
     /// Install sync ops into a NAMESPACE OBJECT reached by walking
@@ -793,6 +802,8 @@ impl Vm {
     ) -> std::rc::Rc<std::cell::RefCell<crate::state::OpState>> {
         let set = crate::op_reg::OpSet::new(decls);
         let state = set.state();
+        self.isolate
+            .set_slot::<crate::webidl::OpStateSlot>(state.clone());
         unsafe { self.isolate.enter() };
         {
             v8::scope_with_context!(cs, &mut self.isolate, &self.context);

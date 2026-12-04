@@ -4,6 +4,7 @@ mod layout_policy;
 pub mod module_loader;
 pub mod ops;
 pub mod runtime;
+pub mod webapi;
 pub mod ws;
 pub mod xpath_eval;
 
