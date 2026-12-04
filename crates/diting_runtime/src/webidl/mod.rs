@@ -23,6 +23,7 @@ pub mod attributes_api;
 pub mod blob_form_d1e;
 pub mod canvas_api;
 pub mod collections_api;
+pub mod console_img_d1g;
 pub mod convert;
 pub mod css_dom_d1e;
 pub mod css_rects_d1f;
@@ -32,11 +33,13 @@ pub mod docmisc_api;
 pub mod dom_patches_api;
 pub mod dom_shims_d1c;
 pub mod dom_shims_d1d;
+pub mod dom_tokens_life_d1g;
 pub mod dom_ua_d1e;
 pub mod domsmall_api;
 pub mod editctx_api;
 pub mod elem_media_d1f;
 pub mod event_subclasses;
+pub mod events_handlers_d1g;
 pub mod fetchapi_api;
 pub mod fetchbody;
 pub mod finalize;
@@ -78,6 +81,7 @@ pub mod transfer_usp_d1e;
 pub mod treewalker_api;
 pub mod uievent_api;
 pub mod uievent_defs;
+pub mod url_doc_d1g;
 pub mod value_families;
 pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
@@ -99,6 +103,7 @@ pub use attributes_api::install_attributes_api;
 pub use blob_form_d1e::{install_blob_file, install_form_data};
 pub use canvas_api::install_canvas_api;
 pub use collections_api::install_collections_api;
+pub use console_img_d1g::{install_console_format, install_image_bitmap};
 pub use css_dom_d1e::{
     install_css_decl_door, install_css_names, install_dataset_style, install_list_reflect,
 };
@@ -119,6 +124,7 @@ pub use dom_shims_d1c::{
 pub use dom_shims_d1d::{
     install_details_summary, install_domattr, install_event_facade, install_nodelist,
 };
+pub use dom_tokens_life_d1g::{install_domtokenlist, install_wrap_lifetime};
 pub use dom_ua_d1e::{
     install_blob_urls, install_dom_query, install_interaction_handlers, install_ua_helpers,
 };
@@ -126,6 +132,7 @@ pub use domsmall_api::install_domsmall_api;
 pub use editctx_api::install_editctx_api;
 pub use elem_media_d1f::{install_element_internals, install_media_late};
 pub use event_subclasses::install_event_subclasses;
+pub use events_handlers_d1g::{install_on_handlers_belt, install_pointer_touch};
 pub use fetchapi_api::install_fetchapi_api;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
@@ -168,6 +175,7 @@ pub use tail_xslt_pseudo::install_tail_members;
 pub use transfer_usp_d1e::{install_data_transfer, install_url_search_params};
 pub use treewalker_api::install_treewalker_api;
 pub use uievent_api::install_uievent_api;
+pub use url_doc_d1g::{install_domdocurl, install_url_face};
 pub use value_families::install_value_families;
 pub use webapi_shims_d1c::{
     install_cookie_gate, install_crypto_fallback, install_pi_attrs, install_speech_gaps,
