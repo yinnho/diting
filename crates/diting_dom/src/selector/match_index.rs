@@ -206,8 +206,8 @@ impl DomTree {
         &self,
         index: &RuleIndex,
         probe_ids: impl IntoIterator<Item = NodeId>,
-        hits: &mut HashMap<usize, Vec<usize>>,
-        pseudo_hits: &mut HashMap<usize, [Vec<usize>; 2]>,
+        hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+        pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
     ) {
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
@@ -266,24 +266,19 @@ impl DomTree {
             let element = DomElement::new(self, desc_id);
             for ri in candidates.drain(..) {
                 if let Some(list) = index.rules[ri].plain.as_ref() {
-                    if diting_selectors::matching::matches_selector_list(
-                        list,
-                        element,
-                        &mut context,
-                    ) {
-                        hits.entry(ri).or_default().push(desc_id.index());
+                    if let Some(spec) = matched_selector_specificity(list, element, &mut context) {
+                        hits.entry(ri).or_default().push((desc_id.index(), spec));
                     }
                 }
                 if let Some(routing) = index.rules[ri].routing.as_ref() {
                     let slots = [routing.before.as_ref(), routing.after.as_ref()];
                     for (slot, list) in slots.into_iter().enumerate() {
                         if let Some(list) = list {
-                            if diting_selectors::matching::matches_selector_list(
-                                list,
-                                element,
-                                &mut context,
-                            ) {
-                                pseudo_hits.entry(ri).or_default()[slot].push(desc_id.index());
+                            if let Some(spec) =
+                                matched_selector_specificity(list, element, &mut context)
+                            {
+                                pseudo_hits.entry(ri).or_default()[slot]
+                                    .push((desc_id.index(), spec));
                             }
                         }
                     }
@@ -297,7 +292,7 @@ impl DomTree {
                 .values_mut()
                 .flat_map(|rule_slots| rule_slots.iter_mut()),
         ) {
-            rule_hits.sort_unstable();
+            rule_hits.sort_unstable_by_key(|&(i, _)| i);
         }
     }
 
@@ -597,7 +592,7 @@ impl DomTree {
             .values_mut()
             .chain(sets.pseudo_hits.values_mut().flat_map(|s| s.iter_mut()))
         {
-            rule_hits.retain(|&i| !(i < slots && seen[i]));
+            rule_hits.retain(|&(i, _)| !(i < slots && seen[i]));
         }
         let attached: Vec<NodeId> = candidates
             .into_iter()
@@ -646,8 +641,9 @@ impl DomTree {
                     // Outside the zone the affected rules' hits cannot have
                     // moved (that is the zone invariant) — keep them;
                     // inside, purge and re-probe.
-                    let in_zone =
-                        |v: &mut Vec<usize>| v.retain(|&i| !(i < zone_seen.len() && zone_seen[i]));
+                    let in_zone = |v: &mut Vec<(usize, u32)>| {
+                        v.retain(|&(i, _)| !(i < zone_seen.len() && zone_seen[i]))
+                    };
                     for r in rules {
                         if let Some(v) = sets.hits.get_mut(r) {
                             in_zone(v);
@@ -689,11 +685,11 @@ impl DomTree {
                     // order — sort back.
                     for r in rules {
                         if let Some(v) = sets.hits.get_mut(r) {
-                            v.sort_unstable();
+                            v.sort_unstable_by_key(|&(i, _)| i);
                         }
                         if let Some(s) = sets.pseudo_hits.get_mut(r) {
                             for v in s.iter_mut() {
-                                v.sort_unstable();
+                                v.sort_unstable_by_key(|&(i, _)| i);
                             }
                         }
                     }
@@ -1193,6 +1189,26 @@ fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey>
     best
 }
 
+/// CSS Selectors §16: a comma-separated selector list carries the highest
+/// specificity among the sub-selectors that actually matched `element`, NEVER
+/// the specificity of an unrelated sibling selector in the same list (e.g.
+/// minified `#banner, .sidebar { display: none }` must give `.sidebar` class
+/// specificity `(0, 1, 0)`, not `#banner`'s ID specificity `(1, 0, 0)`).
+fn matched_selector_specificity(
+    selector_list: &SelectorList<DitingSelector>,
+    element: DomElement<'_>,
+    context: &mut MatchingContext<DitingSelector>,
+) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for selector in selector_list.slice() {
+        if diting_selectors::matching::matches_selector(selector, 0, None, element, context) {
+            let spec = selector.specificity();
+            best = Some(best.map_or(spec, |prev| prev.max(spec)));
+        }
+    }
+    best
+}
+
 /// Chrome-style rule-hash match sets for stylesheet application, built by
 /// [`DomTree::rule_match_sets`].
 ///
@@ -1207,19 +1223,16 @@ fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey>
 /// cannot land inside a long Rust phase).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleMatchSets {
-    /// Rule index to matching element node indices, ascending: ready for
-    /// the cascade's per-element binary-search membership test (which the
-    /// old code documented but then did linearly).
-    pub hits: HashMap<usize, Vec<usize>>,
-    /// Rule index to the rule selector's specificity, parsed once here
-    /// instead of re-parsed per matched element (the old cascade called
-    /// `compile_rule_selector` per element x matched rule).
+    /// Rule index to matching `(element node index, matched specificity)` pairs,
+    /// sorted ascending by node index.
+    pub hits: HashMap<usize, Vec<(usize, u32)>>,
+    /// Rule index to the first parsed sub-selector's specificity (validity
+    /// indicator; the cascade uses the per-hit specificity stored in `hits`
+    /// and `pseudo_hits`).
     pub specificity: Vec<Option<u32>>,
     /// Pseudo-element rule hit sets, slot-indexed (0 = `::before`, 1 =
-    /// `::after`): each rule's comma list routes its pseudo sub-selectors
-    /// per slot, so `.row:after,.row:before` fills both slots from one
-    /// rule while `.d3 p,.d3:after` feeds the normal cascade its `p`.
-    pub pseudo_hits: HashMap<usize, [Vec<usize>; 2]>,
+    /// `::after`): each hit is `(element node index, matched specificity)`.
+    pub pseudo_hits: HashMap<usize, [Vec<(usize, u32)>; 2]>,
 }
 
 /// Per-rule pseudo-element routing after comma-list splitting: the bases

@@ -1546,7 +1546,11 @@ mod tree_tests {
                     .query_selector_all_from(tree.document(), sel)
                     .map(|v| v.into_iter().map(|n| n.index()).collect())
                     .unwrap_or_default();
-                let got = sets.hits.get(&ri).cloned().unwrap_or_default();
+                let got: Vec<usize> = sets
+                    .hits
+                    .get(&ri)
+                    .map(|v| v.iter().map(|&(i, _)| i).collect())
+                    .unwrap_or_default();
                 assert_eq!(got, expected, "hit set diverged for rule {ri} `{sel}`");
                 // Ascending order is the cascade's binary-search contract.
                 assert!(
@@ -1876,19 +1880,19 @@ mod tree_tests {
                     let inc = tree.rule_match_sets_incremental(selectors, key);
                     let full = tree.rule_match_sets(selectors);
                     let at = attached_filter(&tree);
-                    let mask = |v: &[usize]| {
+                    let mask = |v: &[(usize, u32)]| {
                         v.iter()
                             .copied()
-                            .filter(|i| at.get(*i).copied().unwrap_or(false))
-                            .collect::<Vec<usize>>()
+                            .filter(|&(i, _)| at.get(i).copied().unwrap_or(false))
+                            .collect::<Vec<(usize, u32)>>()
                     };
                     for (ri, sel) in selectors.iter().enumerate() {
                         let a = mask(inc.hits.get(&ri).map(|v| v.as_slice()).unwrap_or(&[]));
                         let b = mask(full.hits.get(&ri).map(|v| v.as_slice()).unwrap_or(&[]));
                         if a != b {
-                            let only_inc: Vec<usize> =
+                            let only_inc: Vec<(usize, u32)> =
                                 a.iter().copied().filter(|i| !b.contains(i)).collect();
-                            let only_full: Vec<usize> =
+                            let only_full: Vec<(usize, u32)> =
                                 b.iter().copied().filter(|i| !a.contains(i)).collect();
                             panic!(
                             "seed {seed} diverged at `{stage}` rule {ri} `{sel}`: \
@@ -2097,7 +2101,11 @@ mod tree_tests {
                 .into_iter()
                 .map(|n| n.index())
                 .collect();
-            let got = sets.hits.get(&0).cloned().unwrap_or_default();
+            let got: Vec<usize> = sets
+                .hits
+                .get(&0)
+                .map(|v| v.iter().map(|&(i, _)| i).collect())
+                .unwrap_or_default();
             assert_eq!(got, expected, "attr-only rule lost its match");
             // `*` matches every element: html, head, body included.
             let star = sets.hits.get(&3).cloned().unwrap_or_default();
@@ -2168,8 +2176,44 @@ mod tree_tests {
                 .unwrap()[0]
                 .index();
             for slots in sets.pseudo_hits.values() {
-                assert!(!slots.iter().any(|v| v.contains(&section)));
+                assert!(!slots.iter().any(|v| v.iter().any(|&(i, _)| i == section)));
             }
+        }
+
+        #[test]
+        fn comma_list_specificity_uses_matched_selector_not_first() {
+            let tree = parse_html(
+                r#"<div id="banner"></div><aside class="sidebar"></aside><p id="both" class="sidebar"></p>"#,
+            );
+            let sets = tree.rule_match_sets(&["#banner, .sidebar, #both"]);
+            let banner = tree.get_element_by_id("banner").unwrap().index();
+            let sidebar = tree
+                .query_selector_all_from(tree.document(), "aside.sidebar")
+                .unwrap()[0]
+                .index();
+            let both = tree.get_element_by_id("both").unwrap().index();
+            let hits = sets.hits.get(&0).expect("rule matched all 3 elements");
+            let spec_of = |idx: usize| hits.iter().find(|&&(i, _)| i == idx).map(|&(_, s)| s);
+            let id_spec = tree.compile_rule_selector("#banner").unwrap().specificity();
+            let class_spec = tree
+                .compile_rule_selector(".sidebar")
+                .unwrap()
+                .specificity();
+            assert_eq!(
+                spec_of(banner),
+                Some(id_spec),
+                "#banner gets ID specificity"
+            );
+            assert_eq!(
+                spec_of(sidebar),
+                Some(class_spec),
+                ".sidebar must get class specificity, not #banner's ID specificity"
+            );
+            assert_eq!(
+                spec_of(both),
+                Some(id_spec),
+                "element matching both .sidebar and #both gets the highest matching specificity"
+            );
         }
 
         #[test]

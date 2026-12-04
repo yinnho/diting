@@ -75,7 +75,7 @@ pub fn container_rules_have_candidates(
             && sets
                 .hits
                 .values()
-                .any(|h| h.binary_search(&nid.index()).is_ok())
+                .any(|h| h.binary_search_by_key(&nid.index(), |&(i, _)| i).is_ok())
         {
             return true;
         }
@@ -146,7 +146,7 @@ pub fn container_plan(
                     if sets
                         .hits
                         .get(&ri)
-                        .is_none_or(|h| h.binary_search(&nid.index()).is_err())
+                        .is_none_or(|h| h.binary_search_by_key(&nid.index(), |&(i, _)| i).is_err())
                     {
                         continue;
                     }
@@ -743,15 +743,14 @@ fn compute_styles_impl(
     let mut normal_rows = Vec::new();
     let mut pseudo_rows = [Vec::new(), Vec::new()];
     for (ri, _) in rules.iter().enumerate() {
-        let spec = sets.specificity.get(ri).copied().flatten();
-        if let (Some(spec), Some(hits)) = (spec, sets.hits.get(&ri)) {
-            for &hi in hits {
+        if let Some(hits) = sets.hits.get(&ri) {
+            for &(hi, spec) in hits {
                 normal_rows.push((hi, ri, spec));
             }
         }
-        if let (Some(spec), Some(slots)) = (spec, sets.pseudo_hits.get(&ri)) {
+        if let Some(slots) = sets.pseudo_hits.get(&ri) {
             for (slot, hits) in slots.iter().enumerate() {
-                for &hi in hits {
+                for &(hi, spec) in hits {
                     pseudo_rows[slot].push((hi, ri, spec));
                 }
             }

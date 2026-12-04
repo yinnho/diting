@@ -404,8 +404,8 @@ fn check_attached(tree: &DomTree, sels: &[&str], stage: &str) {
     for d in tree.descendants(tree.document()) {
         at[d.index()] = true;
     }
-    let mask = |v: Option<&Vec<usize>>| -> Vec<usize> {
-        v.map(|v| v.iter().copied().filter(|&i| at[i]).collect())
+    let mask = |v: Option<&Vec<(usize, u32)>>| -> Vec<(usize, u32)> {
+        v.map(|v| v.iter().copied().filter(|&(i, _)| at[i]).collect())
             .unwrap_or_default()
     };
     for (ri, sel) in sels.iter().enumerate() {
