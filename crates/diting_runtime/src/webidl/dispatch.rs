@@ -118,6 +118,14 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::ed25519_d1j::ed25519_d1j_external_refs());
     refs.extend(super::videoframe_d1j::videoframe_d1j_external_refs());
     refs.extend(super::path2d_d1j::path2d_d1j_external_refs());
+    refs.extend(super::domparser_d1k::domparser_d1k_external_refs());
+    refs.extend(super::text_codec_d1k::text_codec_d1k_external_refs());
+    refs.extend(super::document_gaps_d1k::document_gaps_d1k_external_refs());
+    refs.extend(super::event_classes_d1k::event_classes_d1k_external_refs());
+    refs.extend(super::streams_d1k::streams_d1k_external_refs());
+    refs.extend(super::message_port_d1k::message_port_d1k_external_refs());
+    refs.extend(super::form_validation_d1k::form_validation_d1k_external_refs());
+    refs.extend(super::websocket_d1k::websocket_d1k_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

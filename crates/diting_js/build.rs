@@ -38,12 +38,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("deno_shell", "globalThis.Deno = { core: { ops: {}, setUnhandledPromiseRejectionHandler: __diting_set_unhandled_rejection_handler, setHandledPromiseRejectionHandler: __diting_set_handled_rejection_handler } };"),
     // Main script: the bootstrap god-file-turned-root.
     ("bootstrap.js", include_str!("js/bootstrap.js")),
-    // Phase B3b + D1a + D1c + D1d + D1f + D1g: 15 native Rust hooks run right after
-    // `bootstrap.js` (retired 15 JS files incl. `console_format.js`, `console_face.js`).
-    ("event_classes.js", include_str!("js/event_classes.js")),
-    // Phase D1a + D1f + D1g + D1i + D1j: `install_lift_slot` + `install_error_face` +
-    // `install_abort_signals` + `install_inner_text` + `install_wrap_lifetime` +
-    // `install_domhit` run in native Rust right after `event_classes.js` (retired 6 JS files).
+    // Phase B3b + D1a + D1c + D1d + D1f + D1g + D1i + D1j + D1k: 22 native Rust
+    // hooks run right after `bootstrap.js` (retired 22 JS files incl. `event_classes.js`).
     ("domcore.js", include_str!("js/domcore.js")),
     // Phase D1c + D1d + D1g + D1h: `install_domwrap`, `install_domtokenlist`,
     // `install_domdocurl`, `install_html_input_conv`, `install_domattr` run in
@@ -64,18 +60,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Before domparser.js (call-time) and web_api_gaps.js (load-time member
     // read on XMLSerializer.prototype).
     ("serializer.js", include_str!("js/serializer.js")),
-    // god-file split (刀5, streams family): _rsStream + the ReadableStream /
-    // WritableStream / TransformStream installs and their controller/reader
-    // faces. Everyone downstream (TextEncoderStream in bootstrap, fetch.js,
-    // interface_sweep.js) touches these at call time or via globalThis reads.
-    ("streams.js", include_str!("js/streams.js")),
-    // Phase D1a + D1c + D1d: `install_broadcastchannel` + `install_swc_stub` run in
-    // native Rust right after `streams.js` (retired `broadcastchannel.js`,
-    // `selection_range.js`, `swc_urlpattern.js`).
-    // god-file split (刀6, WebSocket family): the guarded install — class over
-    // the op_ws_* family, ready-state constants, 刀84 __accRo/__acc accessor
-    // installs. No load-time consumers anywhere ahead of it.
-    ("websocket.js", include_str!("js/websocket.js")),
+    // Phase D1a + D1c + D1d + D1k: `install_streams` + `install_broadcastchannel` +
+    // `install_swc_stub` + `install_websocket` run in native Rust right after
+    // `serializer.js` (retired `streams.js`, `broadcastchannel.js`, `selection_range.js`,
+    // `swc_urlpattern.js`, `websocket.js`).
     // god-file split (刀8, getComputedStyle family): the Chrome-145 longhand
     // table, camelCase cache, snapshot caches (element + pseudo), the gCS
     // install with its Proxy-backed declaration. All cross-file traffic is
@@ -166,11 +154,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // published hidden globals; message_port.js wraps the recover hook
     // late in the order.
     ("timer_belt.js", include_str!("js/timer_belt.js")),
-    // god-file split (刀55, text codec fallbacks): typeof-guarded
-    // TextEncoder/TextDecoder (pure-JS WHATWG UTF-8 decoder) +
-    // TextEncoderStream/TextDecoderStream. Host native wins when present;
-    // all consumers are runtime-only calls.
-    ("text_codec.js", include_str!("js/text_codec.js")),
+    // Phase D1k: `install_text_codec` runs in native Rust right after `timer_belt.js`
+    // (retired `text_codec.js`).
     // god-file split (刀56, dynamic script preparation):
     // __prepareInsertedScript in full — type triage, fetch-driven
     // execution with retry policy, JSONP/mtop, data:/blob: URLs, inline
@@ -210,11 +195,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // touched at call time, by which point bootstrap.js has run. Must
     // precede xhr.js, whose send() rides __ditingFetchShim.
     ("webrtc.js", include_str!("js/webrtc.js")),
-    // Phase D1a + D1c + D1d + D1e + D1f: `install_location_nav`, `install_list_reflect`,
+    // Phase D1a + D1c + D1d + D1e + D1f + D1k: `install_location_nav`, `install_list_reflect`,
     // `install_details_summary`, `install_css_register`, `install_css_decl_door`,
-    // `install_raf`, `install_computed_size` run in native Rust right after `webrtc.js`
-    // (retired 7 JS files incl. `css_register.js`).
-    ("form_validation.js", include_str!("js/form_validation.js")),
+    // `install_raf`, `install_computed_size`, `install_form_validation` run in native Rust
+    // right after `webrtc.js` (retired 8 JS files incl. `form_validation.js`).
     ("fetch.js", include_str!("js/fetch.js")),
     // Ratchet splits (pure moves): the audio/speechSynthesis faces, the
     // Worker family, media_source, iframe_realm, range_selection,
@@ -239,20 +223,14 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // wholesale — consumes the fetch shim closure and the initiator-hint
     // var fetch.js defined, both at class-definition and at send() time.
     ("xhr.js", include_str!("js/xhr.js")),
-    // #97 ratchet split: DOMParser wholesale — the XML gates and node
-    // classes it names are bootstrap bindings, touched only at
-    // parseFromString call time.
-    ("domparser.js", include_str!("js/domparser.js")),
+    // Phase D1k: `install_domparser` runs in native Rust right after `xhr.js`
+    // (retired `domparser.js`).
     // #98 ratchet split: the Performance family wholesale.
     ("performance.js", include_str!("js/performance.js")),
-    // Phase B3b: `apply_window_faces` runs in native Rust right after `performance.js`
-    // (retired `window_faces.js`).
-    // #291 / #226 splits: message_port and the fetch-settlement registry —
-    // both only touch bootstrap-defined bindings, and only at call time.
-    ("message_port.js", include_str!("js/message_port.js")),
-    // Phase B3b-2 + D1d + D1f + D1i: `install_fetch_probe` + `apply_global_surface` +
+    // Phase B3b + B3b-2 + D1d + D1f + D1i + D1k: `apply_window_faces` +
+    // `install_message_port` + `install_fetch_probe` + `apply_global_surface` +
     // `install_media_late` + `install_canvas_face` + `apply_interface_sweep` run in
-    // native Rust right after `message_port.js` (retired 5 JS files incl. `canvas_face.js`).
+    // native Rust right after `performance.js` (retired 7 JS files incl. `message_port.js`).
     // Load after the sweep: the CSSOM rule classes, scheduler & friends are minted by
     // global_surface; adopted_sheets wraps the sheet methods css_rules installs.
     ("css_rules.js", include_str!("js/css_rules.js")),
@@ -270,15 +248,11 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // value types were stub shells). After web_api_gaps so the minted shells
     // exist; before stub_members so the fill-if-missing pass stays out.
     ("svg_root.js", include_str!("js/svg_root.js")),
-    // 刀65: Document's 24 missing members + body setter + FeaturePolicy
-    // instance machinery. After web_api_gaps (wraps startViewTransition);
-    // BEFORE stub_members so the FeaturePolicy method takeover wins the
-    // fill-if-missing pass.
-    ("document_gaps.js", include_str!("js/document_gaps.js")),
-    // Phase B + D1a + D1b + D1c + D1f + D1h + D1i + D1j: `install_range_lift`,
-    // `install_navigation`, `install_client_rects`, `install_native_clone_hooks`,
-    // `install_event_hooks`, and ALL post-event_hooks native Rust passes run right
-    // after `document_gaps.js` (retired 26 JS files incl. `navigation.js`, `event_hooks.js`).
+    // Phase B + D1a + D1b + D1c + D1f + D1h + D1i + D1j + D1k: `install_document_gaps`,
+    // `install_range_lift`, `install_navigation`, `install_client_rects`,
+    // `install_native_clone_hooks`, `install_event_hooks`, and ALL post-event_hooks
+    // native Rust passes run right after `svg_root.js` (retired 27 JS files incl.
+    // `document_gaps.js`).
     // Chrome 157 sync HTML insertion (setHTML and the *HTML twins).
     ("html_insert.js", include_str!("js/html_insert.js")),
     // Phase B + D1c: `install_pi_attrs` + final Rust sweep hooks run right after
@@ -533,8 +507,7 @@ fn main() {
             diting_runtime::webidl::install_error_report(cs, global);
             diting_runtime::webidl::install_console_format(cs, global);
             diting_runtime::webidl::install_console_face(cs, global);
-        }),
-        ("event_classes.js", |cs, global| {
+            diting_runtime::webidl::install_event_classes(cs, global);
             diting_runtime::webidl::install_lift_slot(cs, global);
             diting_runtime::webidl::install_error_face(cs, global);
             diting_runtime::webidl::install_abort_signals(cs, global);
@@ -549,9 +522,11 @@ fn main() {
             diting_runtime::webidl::install_html_input_conv(cs, global);
             diting_runtime::webidl::install_domattr(cs, global);
         }),
-        ("streams.js", |cs, global| {
+        ("serializer.js", |cs, global| {
+            diting_runtime::webidl::install_streams(cs, global);
             diting_runtime::webidl::install_broadcastchannel(cs, global);
             diting_runtime::webidl::install_swc_stub(cs, global);
+            diting_runtime::webidl::install_websocket(cs, global);
         }),
         ("computed_style.js", |cs, global| {
             diting_runtime::webidl::install_image_bitmap(cs, global);
@@ -611,6 +586,9 @@ fn main() {
             diting_runtime::webidl::install_input_selection(cs, global);
             diting_runtime::webidl::install_on_handlers_belt(cs, global);
         }),
+        ("timer_belt.js", |cs, global| {
+            diting_runtime::webidl::install_text_codec(cs, global);
+        }),
         ("script_prep.js", |cs, global| {
             diting_runtime::webidl::install_plugins(cs, global);
             diting_runtime::webidl::install_uadata(cs, global);
@@ -633,6 +611,7 @@ fn main() {
             diting_runtime::webidl::install_css_decl_door(cs, global);
             diting_runtime::webidl::install_raf(cs, global);
             diting_runtime::webidl::install_computed_size(cs, global);
+            diting_runtime::webidl::install_form_validation(cs, global);
         }),
         ("indexeddb.js", |cs, global| {
             diting_runtime::webidl::install_cookie_gate(cs, global);
@@ -664,10 +643,12 @@ fn main() {
         ("crypto_subtle.js", |cs, global| {
             diting_runtime::webidl::install_ed25519(cs, global);
         }),
+        ("xhr.js", |cs, global| {
+            diting_runtime::webidl::install_domparser(cs, global);
+        }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);
-        }),
-        ("message_port.js", |cs, global| {
+            diting_runtime::webidl::install_message_port(cs, global);
             diting_runtime::webidl::install_fetch_probe(cs, global);
             diting_runtime::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
             diting_runtime::webidl::install_media_late(cs, global);
@@ -677,7 +658,8 @@ fn main() {
         ("css_rules.js", |cs, global| {
             diting_runtime::webidl::install_adopted_sheets(cs, global);
         }),
-        ("document_gaps.js", |cs, global| {
+        ("svg_root.js", |cs, global| {
+            diting_runtime::webidl::install_document_gaps(cs, global);
             diting_runtime::webidl::install_range_lift(cs, global);
             diting_runtime::webidl::install_navigation(cs, global);
             diting_runtime::webidl::install_client_rects(cs, global);

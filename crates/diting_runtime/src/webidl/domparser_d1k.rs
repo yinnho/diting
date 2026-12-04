@@ -1,0 +1,942 @@
+//! Phase D1k: Native `DOMParser`.
+//!
+//! Replaces: `domparser.js`
+
+use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::convert::throw_dom_exception;
+use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
+use super::finalize_window::{make_native_fn, RawCb};
+
+pub(crate) fn domparser_d1k_external_refs() -> [RawCb; 8] {
+    [
+        cb_dp_ctor,
+        cb_dp_parse,
+        cb_dp_doc_getter,
+        cb_dp_title_set,
+        cb_dp_doc_method,
+        cb_dp_loc_get,
+        cb_dp_loc_set,
+        cb_dp_ss_helper,
+    ]
+}
+
+fn walk_find_tag<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    tag: &str,
+) -> Option<Local<'s, v8::Object>> {
+    if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+        && get_prop(scope, node, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == tag)
+    {
+        return Some(node);
+    }
+    let children =
+        get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let len = get_prop(scope, children, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..len {
+        if let Some(ch) = children
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(found) = walk_find_tag(scope, ch, tag) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn walk_find_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+) -> Option<Local<'s, v8::Object>> {
+    if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+        && get_prop(scope, node, "getAttribute").is_some_and(|v| v.is_function())
+    {
+        let idk = v8_str(scope, "id");
+        if call_method(scope, node, "getAttribute", &[idk.into()])
+            .filter(|v| !v.is_null_or_undefined())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == needle)
+        {
+            return Some(node);
+        }
+    }
+    let children =
+        get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let len = get_prop(scope, children, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..len {
+        if let Some(ch) = children
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(found) = walk_find_id(scope, ch, needle) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.chars() {
+        if matches!(ch, '\t' | '\n' | '\x0c' | '\r' | ' ') {
+            if !in_ws && !out.is_empty() {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+unsafe extern "C" fn cb_dp_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    rv.set(args.this().into());
+}
+
+unsafe extern "C" fn cb_dp_loc_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    rv.set(v8::null(scope).into());
+}
+
+unsafe extern "C" fn cb_dp_loc_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let loc = get_prop(scope, args.this(), "location").unwrap_or_else(|| v8::null(scope).into());
+    if let Ok(lo) = Local::<v8::Object>::try_from(loc) {
+        set_prop(scope, lo, "href", args.get(0));
+    } else {
+        let msg = v8_str(scope, "Cannot set properties of null (setting 'href')");
+        let err = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(err);
+    }
+}
+
+// styleSheets helper: kind 0 = item() -> null, kind 1 = iterator() -> { next() { done: true } }, kind 2 = next()
+unsafe extern "C" fn cb_dp_ss_helper(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
+    match kind {
+        0 => rv.set(v8::null(scope).into()),
+        1 => {
+            let it = v8::Object::new(scope);
+            let k2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
+            let next = mk_fn(scope, cb_dp_ss_helper, "next", 0, k2);
+            set_prop(scope, it, "next", next.into());
+            rv.set(it.into());
+        }
+        2 => {
+            let r = v8::Object::new(scope);
+            let undef = v8::undefined(scope);
+            let tv = v8::Boolean::new(scope, true);
+            set_prop(scope, r, "value", undef.into());
+            set_prop(scope, r, "done", tv.into());
+            rv.set(r.into());
+        }
+        _ => {}
+    }
+}
+
+// Runtime docNode getters: data = Array [kind, root, isParserError, mimeType]
+unsafe extern "C" fn cb_dp_doc_getter(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let kind = ctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let root = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let is_pe = ctx
+        .get_index(scope, 2)
+        .is_some_and(|v| v.boolean_value(scope));
+    match kind {
+        // 0: documentElement
+        0 => {
+            let Some(r) = root else { return };
+            if is_pe {
+                rv.set(
+                    get_prop(scope, r, "firstElementChild")
+                        .unwrap_or_else(|| v8::null(scope).into()),
+                );
+            } else {
+                rv.set(r.into());
+            }
+        }
+        // 1: body
+        1 => {
+            let Some(r) = root else { return };
+            match walk_find_tag(scope, r, "BODY") {
+                Some(b) => rv.set(b.into()),
+                None => rv.set(v8::null(scope).into()),
+            }
+        }
+        // 2: head
+        2 => {
+            let Some(r) = root else { return };
+            match walk_find_tag(scope, r, "HEAD") {
+                Some(h) => rv.set(h.into()),
+                None => rv.set(v8::null(scope).into()),
+            }
+        }
+        // 3: title
+        3 => {
+            let Some(r) = root else { return };
+            let txt = walk_find_tag(scope, r, "TITLE")
+                .and_then(|t| get_prop(scope, t, "textContent"))
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| collapse_ws(&v.to_rust_string_lossy(scope)))
+                .unwrap_or_default();
+            rv.set(v8_str(scope, &txt).into());
+        }
+        // 4: empty string (referrer, referrerPolicy)
+        4 => rv.set(v8_str(scope, "").into()),
+        // 5: root (firstChild, lastChild)
+        5 => {
+            if let Some(r) = root {
+                rv.set(r.into());
+            }
+        }
+        // 6: [root] (children, childNodes)
+        6 => {
+            let arr = v8::Array::new(scope, 1);
+            if let Some(r) = root {
+                arr.set_index(scope, 0, r.into());
+            }
+            rv.set(arr.into());
+        }
+        // 7: "about:blank"
+        7 => rv.set(v8_str(scope, "about:blank").into()),
+        // 8: "CSS1Compat"
+        8 => rv.set(v8_str(scope, "CSS1Compat").into()),
+        // 9: "UTF-8"
+        9 => rv.set(v8_str(scope, "UTF-8").into()),
+        // 10: "complete"
+        10 => rv.set(v8_str(scope, "complete").into()),
+        // 11: styleSheets
+        11 => {
+            let ss = v8::Object::new(scope);
+            let z = v8::Integer::new(scope, 0);
+            set_prop(scope, ss, "length", z.into());
+            let k0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+            let item = mk_fn(scope, cb_dp_ss_helper, "item", 0, k0);
+            set_prop(scope, ss, "item", item.into());
+            let k1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+            let iter = mk_fn(scope, cb_dp_ss_helper, "", 0, k1);
+            let sym = v8::Symbol::get_iterator(scope);
+            ss.set(scope, sym.into(), iter.into());
+            rv.set(ss.into());
+        }
+        // 12: null (defaultView, ownerDocument, currentScript)
+        12 => rv.set(v8::null(scope).into()),
+        // 13..=16: scripts / forms / images / links
+        13..=16 => {
+            let sel = match kind {
+                13 => "script",
+                14 => "form",
+                15 => "img",
+                _ => "a[href], area[href]",
+            };
+            let s = v8_str(scope, sel);
+            if let Some(list) = call_method(scope, args.this(), "querySelectorAll", &[s.into()]) {
+                if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[list]) {
+                    rv.set(col);
+                }
+            }
+        }
+        // 17: doctype
+        17 => {
+            rv.set(
+                get_prop(scope, args.this(), "_docType").unwrap_or_else(|| v8::null(scope).into()),
+            );
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn cb_dp_title_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(root) = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(live_doc) =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let t = match walk_find_tag(scope, root, "TITLE") {
+        Some(el) => el,
+        None => {
+            let head = match walk_find_tag(scope, root, "HEAD") {
+                Some(h) => h,
+                None => {
+                    let hs = v8_str(scope, "head");
+                    let Some(h) = call_method(scope, live_doc, "createElement", &[hs.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        return;
+                    };
+                    let body: Local<v8::Value> = walk_find_tag(scope, root, "BODY")
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::null(scope).into());
+                    let _ = call_method(scope, root, "insertBefore", &[h.into(), body]);
+                    h
+                }
+            };
+            let ts = v8_str(scope, "title");
+            let Some(el) = call_method(scope, live_doc, "createElement", &[ts.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let _ = call_method(scope, head, "appendChild", &[el.into()]);
+            el
+        }
+    };
+    let val_s = args.get(0).to_rust_string_lossy(scope);
+    let vv = v8_str(scope, &val_s);
+    set_prop(scope, t, "textContent", vv.into());
+}
+
+// Runtime docNode methods: data = Array [kind, root, isParserError, mimeType, docNode]
+unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let kind = ctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let root = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let is_pe = ctx
+        .get_index(scope, 2)
+        .is_some_and(|v| v.boolean_value(scope));
+    let mime = ctx
+        .get_index(scope, 3)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let live_doc =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+
+    match kind {
+        // 0: createTreeWalker(r, ws, f), 1: createNodeIterator(r, ws, f)
+        0 | 1 => {
+            let (Some(ld), Some(r)) = (live_doc, root) else {
+                return;
+            };
+            let r_arg = if args.get(0).boolean_value(scope) {
+                args.get(0)
+            } else {
+                r.into()
+            };
+            let m = if kind == 0 {
+                "createTreeWalker"
+            } else {
+                "createNodeIterator"
+            };
+            if let Some(res) = call_method(scope, ld, m, &[r_arg, args.get(1), args.get(2)]) {
+                rv.set(res);
+            }
+        }
+        // 2: querySelector(s)
+        2 => {
+            let Some(r) = root else { return };
+            let sel = args.get(0);
+            if let Some(res) = call_method(scope, r, "querySelector", &[sel]) {
+                if res.boolean_value(scope) {
+                    rv.set(res);
+                    return;
+                }
+            }
+            if is_pe
+                && call_method(scope, r, "matches", &[sel]).is_some_and(|v| v.boolean_value(scope))
+            {
+                rv.set(r.into());
+            } else {
+                rv.set(v8::null(scope).into());
+            }
+        }
+        // 3: querySelectorAll(s), 4: getElementsByTagName(t)
+        3 | 4 => {
+            let Some(r) = root else { return };
+            if let Some(res) = call_method(scope, r, "querySelectorAll", &[args.get(0)]) {
+                rv.set(res);
+            }
+        }
+        // 5: getElementById(id)
+        5 => {
+            let Some(r) = root else { return };
+            let needle = args.get(0).to_rust_string_lossy(scope);
+            if needle.is_empty() {
+                rv.set(v8::null(scope).into());
+                return;
+            }
+            match walk_find_id(scope, r, &needle) {
+                Some(el) => rv.set(el.into()),
+                None => rv.set(v8::null(scope).into()),
+            }
+        }
+        // 6: getElementsByClassName(c)
+        6 => {
+            let Some(r) = root else { return };
+            if let Some(res) = call_global(
+                scope,
+                global,
+                "_getElementsByClassName",
+                &[r.into(), args.get(0)],
+            ) {
+                rv.set(res);
+            }
+        }
+        // 7: getElementsByName(n)
+        7 => {
+            let Some(r) = root else { return };
+            let n = args.get(0).to_rust_string_lossy(scope);
+            let sel = v8_str(scope, &format!("[name=\"{n}\"]"));
+            if let Some(res) = call_method(scope, r, "querySelectorAll", &[sel.into()]) {
+                rv.set(res);
+            }
+        }
+        // 8: createElement, 9: createElementNS
+        8 | 9 => {
+            let doc_node = ctx
+                .get_index(scope, 4)
+                .unwrap_or_else(|| args.this().into());
+            if let Some(dp) = get_prop(scope, global, "Document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let m = if kind == 8 {
+                    "createElement"
+                } else {
+                    "createElementNS"
+                };
+                if let Some(f) =
+                    get_prop(scope, dp, m).and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let mut a = Vec::with_capacity(args.length() as usize);
+                    for i in 0..args.length() {
+                        a.push(args.get(i));
+                    }
+                    if let Some(res) = f.call(scope, doc_node, &a) {
+                        rv.set(res);
+                    }
+                }
+            }
+        }
+        // 10: createTextNode, 11: createComment, 12: createDocumentFragment, 13: createEvent
+        10..=13 => {
+            let Some(ld) = live_doc else { return };
+            let m = match kind {
+                10 => "createTextNode",
+                11 => "createComment",
+                12 => "createDocumentFragment",
+                _ => "createEvent",
+            };
+            let res = if kind == 12 {
+                call_method(scope, ld, m, &[])
+            } else {
+                call_method(scope, ld, m, &[args.get(0)])
+            };
+            if let Some(r) = res {
+                rv.set(r);
+            }
+        }
+        // 14: createRange
+        14 => {
+            if let Some(rc) = get_prop(scope, global, "Range")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(r) = rc.new_instance(scope, &[]) {
+                    rv.set(r.into());
+                }
+            }
+        }
+        // 15: createCDATASection
+        15 => {
+            if mime.is_string() && mime.to_rust_string_lossy(scope) == "text/html" {
+                throw_dom_exception(
+                    scope,
+                    "createCDATASection is not supported in HTML documents",
+                    "NotSupportedError",
+                );
+                return;
+            }
+            let s = args.get(0).to_rust_string_lossy(scope);
+            if s.contains("]]>") {
+                throw_dom_exception(
+                    scope,
+                    "CDATA section data must not contain ']]>'",
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            if let (Some(ops), Some(ctor)) = (
+                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                get_prop(scope, global, "CDATASection")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                let sv = v8_str(scope, &s);
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
+                    if let Some(cd) = ctor.new_instance(scope, &[nid]) {
+                        rv.set(cd.into());
+                    }
+                }
+            }
+        }
+        // 16: createProcessingInstruction
+        16 => {
+            let t = args.get(0).to_rust_string_lossy(scope);
+            let s = args.get(1).to_rust_string_lossy(scope);
+            let tv = v8_str(scope, &t);
+            let valid = call_global(scope, global, "_isValidPITarget", &[tv.into()])
+                .is_some_and(|v| v.boolean_value(scope));
+            if !valid {
+                throw_dom_exception(
+                    scope,
+                    "Invalid processing instruction target",
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            if s.contains("?>") {
+                throw_dom_exception(
+                    scope,
+                    "Processing instruction data must not contain '?>'",
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            if let (Some(ops), Some(ctor)) = (
+                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                get_prop(scope, global, "ProcessingInstruction")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                let sv = v8_str(scope, &s);
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
+                    if let Some(pi) = ctor.new_instance(scope, &[nid, tv.into()]) {
+                        rv.set(pi.into());
+                    }
+                }
+            }
+        }
+        // 17: adoptNode / importNode
+        17 => rv.set(args.get(0)),
+        // 18: appendChild, 19: removeChild, 20: insertBefore
+        18..=20 => {
+            let n = args.get(0);
+            if let Some(r) = root {
+                v8::tc_scope!(let tc, scope);
+                match kind {
+                    18 => {
+                        let _ = call_method(tc, r, "appendChild", &[n]);
+                    }
+                    19 => {
+                        let _ = call_method(tc, r, "removeChild", &[n]);
+                    }
+                    _ => {
+                        let _ = call_method(tc, r, "insertBefore", &[n, args.get(1)]);
+                    }
+                }
+            }
+            rv.set(n);
+        }
+        // 21: cloneNode
+        21 => {
+            if let (Some(r), Some(dp_ctor)) = (
+                root,
+                get_prop(scope, global, "DOMParser")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                if let Some(dp) = dp_ctor.new_instance(scope, &[]) {
+                    let oh =
+                        get_prop(scope, r, "outerHTML").unwrap_or_else(|| v8_str(scope, "").into());
+                    if let Some(res) = call_method(scope, dp, "parseFromString", &[oh, mime]) {
+                        rv.set(res);
+                    }
+                }
+            }
+        }
+        // 22: contains
+        22 => {
+            let ok = root.is_some_and(|r| {
+                get_prop(scope, r, "contains").is_some_and(|v| v.is_function())
+                    && call_method(scope, r, "contains", &[args.get(0)])
+                        .is_some_and(|v| v.boolean_value(scope))
+            });
+            rv.set(v8::Boolean::new(scope, ok).into());
+        }
+        // 23: addEventListener / removeEventListener
+        23 => {}
+        // 24: dispatchEvent
+        24 => rv.set(v8::Boolean::new(scope, true).into()),
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+
+    let src_v = args.get(0);
+    let html = if src_v.is_null_or_undefined() {
+        String::new()
+    } else {
+        src_v.to_rust_string_lossy(scope)
+    };
+    let mime_v = args.get(1);
+    let mime_str = if mime_v.is_string() {
+        Some(mime_v.to_rust_string_lossy(scope))
+    } else {
+        None
+    };
+    let is_xml = mime_str
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("xml"));
+
+    let html_v = v8_str(scope, &html);
+    let xml_err = if is_xml {
+        call_global(scope, global, "_checkXmlWellFormed", &[html_v.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    } else {
+        None
+    };
+    let xml_err_bad = xml_err
+        .is_some_and(|e| !get_prop(scope, e, "wellFormed").is_some_and(|v| v.boolean_value(scope)));
+    let strict_bad = is_xml
+        && !call_global(scope, global, "_xmlWellFormed", &[html_v.into()])
+            .is_some_and(|v| v.boolean_value(scope));
+
+    let Some(live_doc) =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let html_tag = v8_str(scope, "html");
+    let Some(mut root) = call_method(scope, live_doc, "createElement", &[html_tag.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let built = if is_xml && !xml_err_bad && !strict_bad {
+        call_global(scope, global, "_xmlBuildTree", &[html_v.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    } else {
+        None
+    };
+
+    if let Some(b) = built {
+        root = b;
+    } else if xml_err_bad {
+        let pe_tag = v8_str(scope, "parsererror");
+        if let Some(pe) = call_method(scope, live_doc, "createElement", &[pe_tag.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(err_msg) = xml_err.and_then(|e| get_prop(scope, e, "error")) {
+                set_prop(scope, pe, "textContent", err_msg);
+            }
+            let _ = call_method(scope, root, "appendChild", &[pe.into()]);
+        }
+    } else if is_xml {
+        let emp = v8_str(scope, "");
+        let pe_tag = v8_str(scope, "parsererror");
+        let xmlns_k = v8_str(scope, "xmlns");
+        let xmlns_v = v8_str(scope, "http://www.w3.org/1999/xhtml");
+        let msg_v = v8_str(
+            scope,
+            "This page contains the following errors:<div>error while parsing XML</div>",
+        );
+        v8::tc_scope!(let tc, scope);
+        set_prop(tc, root, "innerHTML", emp.into());
+        if let Some(pe) = call_method(tc, live_doc, "createElement", &[pe_tag.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(tc, pe, "setAttribute", &[xmlns_k.into(), xmlns_v.into()]);
+            set_prop(tc, pe, "innerHTML", msg_v.into());
+            let _ = call_method(tc, root, "appendChild", &[pe.into()]);
+        }
+    } else {
+        v8::tc_scope!(let tc, scope);
+        set_prop(tc, root, "innerHTML", html_v.into());
+    }
+
+    let is_pe = built.is_none() && is_xml;
+    let doc_node = v8::Object::new(scope);
+    let Some(oc) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+
+    let fl = v8::Boolean::new(scope, false);
+    let tv = v8::Boolean::new(scope, true);
+    let def_data =
+        |sc: &mut v8::PinScope<'_, '_>, name: &str, val: Local<'_, v8::Value>, w: bool| {
+            let desc = v8::Object::new(sc);
+            let wb = v8::Boolean::new(sc, w);
+            set_prop(sc, desc, "value", val);
+            set_prop(sc, desc, "writable", wb.into());
+            set_prop(sc, desc, "enumerable", fl.into());
+            set_prop(sc, desc, "configurable", tv.into());
+            let ks = v8_str(sc, name);
+            let _ = call_method(
+                sc,
+                oc,
+                "defineProperty",
+                &[doc_node.into(), ks.into(), desc.into()],
+            );
+        };
+
+    let nn = v8_str(scope, "#document");
+    let nt = v8::Integer::new(scope, 9);
+    let ct_s = if is_xml {
+        mime_str
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/xml")
+    } else {
+        "text/html"
+    };
+    let ct = v8_str(scope, ct_s);
+    def_data(scope, "nodeName", nn.into(), true);
+    def_data(scope, "nodeType", nt.into(), true);
+    def_data(scope, "contentType", ct.into(), true);
+
+    let pe_b = v8::Boolean::new(scope, is_pe);
+    fn mk_gctx<'s>(
+        sc: &mut v8::PinScope<'s, '_>,
+        k: i32,
+        root: Local<'_, v8::Object>,
+        pe_b: Local<'_, v8::Boolean>,
+        mime_v: Local<'_, v8::Value>,
+    ) -> Local<'s, v8::Value> {
+        let a = v8::Array::new(sc, 4);
+        let kv = v8::Integer::new(sc, k);
+        a.set_index(sc, 0, kv.into());
+        a.set_index(sc, 1, root.into());
+        a.set_index(sc, 2, pe_b.into());
+        a.set_index(sc, 3, mime_v);
+        a.into()
+    }
+    let getters = [
+        ("documentElement", 0),
+        ("body", 1),
+        ("head", 2),
+        ("referrer", 4),
+        ("referrerPolicy", 4),
+        ("firstChild", 5),
+        ("lastChild", 5),
+        ("children", 6),
+        ("childNodes", 6),
+        ("URL", 7),
+        ("documentURI", 7),
+        ("baseURI", 7),
+        ("compatMode", 8),
+        ("characterSet", 9),
+        ("charset", 9),
+        ("inputEncoding", 9),
+        ("readyState", 10),
+        ("styleSheets", 11),
+        ("defaultView", 12),
+        ("ownerDocument", 12),
+        ("scripts", 13),
+        ("forms", 14),
+        ("images", 15),
+        ("links", 16),
+        ("currentScript", 12),
+        ("doctype", 17),
+    ];
+    for (name, k) in getters {
+        let gctx = mk_gctx(scope, k, root, pe_b, mime_v);
+        let gf = mk_fn(scope, cb_dp_doc_getter, &format!("get {name}"), 0, gctx);
+        let desc = v8::Object::new(scope);
+        set_prop(scope, desc, "get", gf.into());
+        set_prop(scope, desc, "enumerable", fl.into());
+        set_prop(scope, desc, "configurable", tv.into());
+        let ks = v8_str(scope, name);
+        let _ = call_method(
+            scope,
+            oc,
+            "defineProperty",
+            &[doc_node.into(), ks.into(), desc.into()],
+        );
+    }
+    // title getter + setter
+    {
+        let gctx = mk_gctx(scope, 3, root, pe_b, mime_v);
+        let gf = mk_fn(scope, cb_dp_doc_getter, "get title", 0, gctx);
+        let sf = mk_fn(scope, cb_dp_title_set, "set title", 1, gctx);
+        let desc = v8::Object::new(scope);
+        set_prop(scope, desc, "get", gf.into());
+        set_prop(scope, desc, "set", sf.into());
+        set_prop(scope, desc, "enumerable", fl.into());
+        set_prop(scope, desc, "configurable", tv.into());
+        let ks = v8_str(scope, "title");
+        let _ = call_method(
+            scope,
+            oc,
+            "defineProperty",
+            &[doc_node.into(), ks.into(), desc.into()],
+        );
+    }
+
+    let methods = [
+        ("createTreeWalker", 3, 0),
+        ("createNodeIterator", 3, 1),
+        ("querySelector", 1, 2),
+        ("querySelectorAll", 1, 3),
+        ("getElementsByTagName", 1, 4),
+        ("getElementById", 1, 5),
+        ("getElementsByClassName", 1, 6),
+        ("getElementsByName", 1, 7),
+        ("createElement", 1, 8),
+        ("createElementNS", 2, 9),
+        ("createTextNode", 1, 10),
+        ("createComment", 1, 11),
+        ("createDocumentFragment", 0, 12),
+        ("createEvent", 1, 13),
+        ("createRange", 0, 14),
+        ("createCDATASection", 1, 15),
+        ("createProcessingInstruction", 2, 16),
+        ("adoptNode", 1, 17),
+        ("importNode", 1, 17),
+        ("appendChild", 1, 18),
+        ("removeChild", 1, 19),
+        ("insertBefore", 2, 20),
+        ("cloneNode", 1, 21),
+        ("contains", 1, 22),
+        ("addEventListener", 0, 23),
+        ("removeEventListener", 0, 23),
+        ("dispatchEvent", 0, 24),
+    ];
+    for (name, len, k) in methods {
+        let mctx = v8::Array::new(scope, 5);
+        let kv = v8::Integer::new(scope, k);
+        mctx.set_index(scope, 0, kv.into());
+        mctx.set_index(scope, 1, root.into());
+        mctx.set_index(scope, 2, pe_b.into());
+        mctx.set_index(scope, 3, mime_v);
+        mctx.set_index(scope, 4, doc_node.into());
+        let mf = mk_fn(scope, cb_dp_doc_method, name, len, mctx.into());
+        def_data(scope, name, mf.into(), true);
+    }
+
+    let ctor_name = if is_xml {
+        "XMLDocument"
+    } else {
+        "HTMLDocument"
+    };
+    if let Some(proto) = get_prop(scope, global, ctor_name)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+    {
+        doc_node.set_prototype(scope, proto);
+    }
+
+    let nv = v8::null(scope);
+    def_data(scope, "_root", root.into(), true);
+    def_data(scope, "_docType", nv.into(), true);
+    let cd_cmd = v8_str(scope, "create_document");
+    let doc_nid = call_global(scope, global, "_dom", &[cd_cmd.into()])
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let nid_v = v8::Number::new(scope, doc_nid);
+    def_data(scope, "_nid", nid_v.into(), false);
+
+    if get_prop(scope, global, "__diting_ceBind").is_some_and(|v| v.is_function()) {
+        let _ = call_global(
+            scope,
+            global,
+            "__diting_ceBind",
+            &[doc_node.into(), nv.into()],
+        );
+    }
+
+    // LegacyUnforgeable `location` (enumerable: true, configurable: false)
+    {
+        let lg = make_native_fn(scope, cb_dp_loc_get, "get location", 0, None).unwrap();
+        let ls = make_native_fn(scope, cb_dp_loc_set, "set location", 1, None).unwrap();
+        let desc = v8::Object::new(scope);
+        set_prop(scope, desc, "get", lg.into());
+        set_prop(scope, desc, "set", ls.into());
+        set_prop(scope, desc, "enumerable", tv.into());
+        set_prop(scope, desc, "configurable", fl.into());
+        let lk = v8_str(scope, "location");
+        let _ = call_method(
+            scope,
+            oc,
+            "defineProperty",
+            &[doc_node.into(), lk.into(), desc.into()],
+        );
+    }
+
+    rv.set(doc_node.into());
+}
+
+pub fn install_domparser(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let ctor = mk_ctor(scope, cb_dp_ctor, "DOMParser", 0, undef);
+    let proto = get_prop(scope, ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap();
+    let pfn = make_native_fn(scope, cb_dp_parse, "parseFromString", 2, None).unwrap();
+    set_prop(scope, proto, "parseFromString", pfn.into());
+    set_prop(scope, global, "DOMParser", ctor.into());
+}
