@@ -291,6 +291,14 @@ pub fn parse_fragment(html: &str) -> DomTree {
     parse_fragment_with_context(html, context_name)
 }
 
+/// Parse an HTML fragment in the `<template>` insertion mode (HTML §13.2.6.4.18)
+/// so bare table/select elements (`<thead>`, `<tr>`, `<th>`, `<td>`, `<option>`)
+/// are preserved as children of `template.content` rather than stripped by `<body>`.
+pub fn parse_template_fragment(html: &str) -> DomTree {
+    let context_name = QualName::new(None, ns!(html), local_name!("template"));
+    parse_fragment_with_context(html, context_name)
+}
+
 /// Parse a fragment using the actual insertion element as html5ever's
 /// context. Table/select content (`<tr>`, `<td>`, `<option>`…) only survives
 /// parsing inside its proper ancestor context; a fixed `<body>` context drops

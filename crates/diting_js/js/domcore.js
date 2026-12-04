@@ -2107,9 +2107,16 @@ class DocumentFragment extends Node {
   }
   cloneNode(deep) {
     const frag = document.createDocumentFragment();
-    // 刀57: fragments lost their innerHTML face (Chrome truth); clone
-    // through the ops so `deep` still materializes children.
-    if (deep) _dom("set_inner_html", frag._nid, _domParse("inner_html", this._nid) ?? "");
+    if (deep) {
+      // Structural clone rather than innerHTML round-trip: preserves bare
+      // <tr>/<th>/<td>/<option>/SVG children and comments inside template.content
+      // (used by Lit's document.importNode(template.content, true)).
+      const kids = this.childNodes;
+      for (let i = 0; i < kids.length; i++) {
+        const cloned = kids[i] && kids[i].cloneNode(true);
+        if (cloned) frag.appendChild(cloned);
+      }
+    }
     return frag;
   }
 }

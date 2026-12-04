@@ -573,14 +573,14 @@ pub(crate) fn dom_cmd_mutate(
                 dom.detach(child);
             }
             if !arg2.is_empty() {
-                let context_name = dom
-                    .with_node(target, |node| match &node.data {
-                        NodeData::Element { name, .. } => Some(name.clone()),
-                        _ => None,
-                    })
-                    .flatten();
-                let fragment = match context_name {
-                    Some(name) => diting_dom::parse_fragment_with_context(&arg2, name),
+                let target_context = dom.with_node(target, |node| match &node.data {
+                    NodeData::Element { name, .. } => Some(Ok(name.clone())),
+                    NodeData::DocumentFragment => Some(Err(())),
+                    _ => None,
+                });
+                let fragment = match target_context.flatten() {
+                    Some(Ok(name)) => diting_dom::parse_fragment_with_context(&arg2, name),
+                    Some(Err(())) => diting_dom::parse_template_fragment(&arg2),
                     None => diting_dom::parse_fragment(&arg2),
                 };
                 let import_root = fragment.fragment_root();

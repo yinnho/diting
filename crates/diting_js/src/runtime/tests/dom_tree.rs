@@ -1542,3 +1542,42 @@ fn attribute_namespaces_are_tree_state() {
         .unwrap();
     assert_eq!(out, serde_json::json!("#a|#a|true|#a|v|v|v|null|null"));
 }
+
+#[test]
+fn template_inner_html_and_import_node_preserve_table_parts() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let v = rt
+        .evaluate(
+            r##"(() => {
+                const t = document.createElement('template');
+                t.innerHTML = '<!--mark--><thead><tr class="r"><th class="h">Col</th><td>Val</td></tr></thead>';
+                const cloned = document.importNode(t.content, true);
+                const tr = cloned.querySelector('tr.r');
+                const th = cloned.querySelector('th.h');
+                const td = cloned.querySelector('td');
+                const t2 = document.createElement('template');
+                t2.innerHTML = '<th class="solo">Chrome</th>';
+                const solo = document.importNode(t2.content, true).querySelector('th.solo');
+                return {
+                    hasComment: cloned.firstChild && cloned.firstChild.nodeType === 8,
+                    trTag: tr ? tr.tagName : null,
+                    thText: th ? th.textContent : null,
+                    tdText: td ? td.textContent : null,
+                    soloTag: solo ? solo.tagName : null,
+                    soloText: solo ? solo.textContent : null,
+                };
+            })()"##,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "hasComment": true,
+            "trTag": "TR",
+            "thText": "Col",
+            "tdText": "Val",
+            "soloTag": "TH",
+            "soloText": "Chrome",
+        })
+    );
+}
