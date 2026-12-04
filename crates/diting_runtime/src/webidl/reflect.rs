@@ -1,30 +1,24 @@
-//! Native HTML reflected-attribute accessors: the mass migration of
-//! gen/htmlreflect.gen.js's 237 measured reflectors. A reflector is pure
-//! data — an attribute name, a conversion kind, and the measured enum/
-//! default tables — so one pair of raw callbacks serves every member; the
-//! per-member spec rides the callback `data` word as an index into
-//! [`SPECS`]. The JS face (core.js P.reflector) delegates to the installer
-//! here whenever the measured table covers the member and keeps its
-//! closures for the rest.
+//! Native HTML reflected-attribute binding engine (Layer 1 of
+//! `docs/WEBIDL-NATIVE-REFACTOR.md`, Phase B4).
 //!
-//! Attribute access goes through the element's OWN JS methods
-//! (getAttribute/setAttribute/removeAttribute/hasAttribute) rather than a
-//! host bridge: every side effect living in those wrappers — mutation
-//! observer notification, custom-element reactions, the id/name registries,
-//! stylesheet restarts, the dom crate's mutation stamps — then applies to
-//! reflected writes exactly as it did when the reflectors were JS closures.
-//! Chrome internally bypasses the public API here, but the engine's
-//! pre-migration behavior is the compatibility bar.
+//! Replaces legacy `crates/diting_runtime/src/native/{reflect,reflect_table}.rs`.
+//! Brand checks and attribute reads go straight through [`ReflectHost`] into
+//! `diting_js::webapi::reflect` (`OpState -> DomTree`), eliminating all JS
+//! `tagName`/`getAttribute`/`hasAttribute` round-trips on reads while preserving
+//! JS mutation-hook side effects (`MutationObserver`, custom elements, id/name
+//! registries, stylesheet links) on writes until Phase D moves `setAttribute`
+//! into Rust.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use super::finalize::obj_helpers;
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
+use std::sync::OnceLock;
+use v8::{
+    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
+};
 
-use super::reflect_table::SPECS;
-
-/// Variants without a current table entry (BoolTrueFalse,
-/// UnsignedLongDim) stay: the generator emits the full kind vocabulary
-/// and a future measured member must not need an engine rebuild.
 #[allow(dead_code)]
-pub(crate) enum Kind {
+#[derive(Clone, Copy)]
+pub enum ReflectKind {
     String,
     StringNte,
     BoolPresence,
@@ -38,16 +32,17 @@ pub(crate) enum Kind {
     Url,
 }
 
-pub(crate) struct Spec {
+#[derive(Clone, Copy)]
+pub struct ReflectSpec {
     pub iface: &'static str,
     pub member: &'static str,
     pub attr: &'static str,
-    pub kind: Kind,
+    pub kind: ReflectKind,
     /// string default; enum missing-state value
     pub default: &'static str,
     /// enum invalid-state value
     pub invalid: &'static str,
-    /// enum empty-string value (None: '' falls through to invalid)
+    /// enum empty-string value (`None`: `""` falls through to invalid)
     pub empty: Option<&'static str>,
     /// enum keyword map: ascii-lowercased attribute value -> reflected value
     pub map: &'static [(&'static str, &'static str)],
@@ -55,21 +50,59 @@ pub(crate) struct Spec {
     pub min: u32,
     /// ulong-def numeric default
     pub udefault: u32,
-    /// url kind: an ABSENT attribute reads document.URL (formAction)
+    /// url kind: absent attribute reads `document.URL` (`formAction`)
     pub fallback_doc: bool,
     /// null/undefined set removes the attribute instead of stringifying
     pub null_removes: bool,
-    /// brand check: the lowercase tags whose element interface IS this
-    /// spec's interface (HTML spec element-interface table; every measured
-    /// spec sits on a concrete interface, so no inheritance walk is needed)
+    /// lowercase HTML tag names belonging to this concrete interface
     pub tags: &'static [&'static str],
+}
+
+/// Direct `DomTree` reader returning `(lowercase_html_tag, Option<attr_value>)`
+/// for HTML element `nid`.
+pub type TagAttrReadFn = fn(&v8::Isolate, u32, &str) -> Option<(String, Option<String>)>;
+
+/// Direct `DomTree` reader returning `lowercase_html_tag` for HTML element `nid`.
+pub type TagReadFn = fn(&v8::Isolate, u32) -> Option<String>;
+
+/// Host bridge registered by `diting_js::webapi::reflect` (and at snapshot bake
+/// time by `build.rs`) so `diting_runtime` stays dependency-pure (R1).
+pub struct ReflectHost {
+    pub specs: &'static [ReflectSpec],
+    /// Returns `None` if `nid` is missing, not an element, or not in the HTML namespace.
+    pub read_tag_and_attr: TagAttrReadFn,
+    /// Returns `None` if `nid` is missing, not an element, or not in the HTML namespace.
+    pub read_tag: TagReadFn,
+}
+
+static REFLECT_HOST: OnceLock<ReflectHost> = OnceLock::new();
+
+/// Register the embedder's reflection spec table and direct `DomTree` accessors.
+pub fn register_reflect_host(host: ReflectHost) {
+    let _ = REFLECT_HOST.set(host);
+}
+
+pub(crate) fn reflect_external_refs() -> [RawCb; 3] {
+    [cb_reflect_get, cb_reflect_set, cb_reflect_install_one]
+}
+
+/// Install `globalThis.__diting_reflect_one` ahead of `platform_bundle.js`.
+pub fn install_reflect_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_reflect_install_one,
+        "__diting_reflect_one",
+        3,
+        None,
+    ) {
+        let k = v8::String::new(scope, "__diting_reflect_one").unwrap();
+        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    }
 }
 
 fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let m = v8::String::new(scope, msg).unwrap();
     let e = v8::Exception::type_error(scope, m);
-    // core.js fail() shape: the decorated message is an ENUMERABLE data
-    // property (Blink sets it afterwards) — v8's own is non-enumerable.
     if let Ok(obj) = Local::<v8::Object>::try_from(e) {
         let key = v8::String::new(scope, "message").unwrap();
         obj.define_own_property(scope, key.into(), m.into(), PropertyAttribute::NONE);
@@ -81,7 +114,12 @@ fn illegal(scope: &mut v8::PinScope<'_, '_>) {
     throw_type_error(scope, "Illegal invocation");
 }
 
-// ---- attribute access through the element's own JS methods ----
+fn read_nid(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option<u32> {
+    let key = v8::String::new(scope, "_nid").unwrap();
+    let v = this.get(scope, key.into())?;
+    let n = v.int32_value(scope)?;
+    u32::try_from(n).ok()
+}
 
 fn call_method<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -95,28 +133,6 @@ fn call_method<'s>(
     f.call(scope, this.into(), argv)
 }
 
-fn get_attr(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<v8::Object>,
-    attr: &str,
-) -> Option<Option<String>> {
-    let key = v8::String::new(scope, attr).unwrap();
-    let v = call_method(scope, this, "getAttribute", &[key.into()])?;
-    if v.is_null() || v.is_undefined() {
-        Some(None)
-    } else {
-        let s = Local::<v8::String>::try_from(v).ok()?;
-        Some(Some(s.to_rust_string_lossy(scope)))
-    }
-}
-
-fn has_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str) -> bool {
-    let key = v8::String::new(scope, attr).unwrap();
-    call_method(scope, this, "hasAttribute", &[key.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-}
-
 fn set_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str, value: &str) {
     let k = v8::String::new(scope, attr).unwrap();
     let val = v8::String::new(scope, value).unwrap();
@@ -128,13 +144,12 @@ fn remove_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: 
     call_method(scope, this, "removeAttribute", &[k.into()]);
 }
 
-/// ownerDocument string property (baseURI / URL) for the url kind.
 fn doc_prop(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, prop: &str) -> String {
     let odk = v8::String::new(scope, "ownerDocument").unwrap();
-    let Some(doc) = this.get(scope, odk.into()) else {
-        return String::new();
-    };
-    let Ok(doc) = Local::<v8::Object>::try_from(doc) else {
+    let Some(doc) = this
+        .get(scope, odk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
         return String::new();
     };
     let key = v8::String::new(scope, prop).unwrap();
@@ -143,8 +158,6 @@ fn doc_prop(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, prop: &st
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default()
 }
-
-// ---- conversions: exact ports of the core.js reflector helpers ----
 
 fn ascii_lower(v: &str) -> String {
     v.chars()
@@ -158,8 +171,6 @@ fn ascii_lower(v: &str) -> String {
         .collect()
 }
 
-/// HTML_WS_INT: leading whitespace [\t\n\f\r ]*, optional sign, digits.
-/// None when the digits are missing.
 fn parse_int_attr(v: &str) -> Option<f64> {
     let b = v.as_bytes();
     let mut i = 0;
@@ -207,96 +218,48 @@ fn to_uint32(n: f64) -> u32 {
     t as i64 as u32
 }
 
-// ---- this -> nid: the element wrapper carries a hidden own `_nid` — its
-// absence means the accessor was invoked off-brand ----
-
-fn nid_present(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
-    let key = v8::String::new(scope, "_nid").unwrap();
-    this.get(scope, key.into())
-        .map(|v| v.is_number())
-        .unwrap_or(false)
-}
-
-// ---- brand check: Chrome tests the receiver's internal interface
-// identity, not its (forgeable) prototype chain — measured: a div with
-// `setPrototypeOf(div, HTMLAnchorElement.prototype)` still throws
-// "Illegal invocation" on anchor members, while q/blockquote share
-// HTMLQuoteElement and pass cross-tag. The unforgeable identity channel
-// is the element's tag: the shim captures Element.prototype's tagName
-// getter at install time into `__diting_reflect_priv` — calling that
-// captured function bypasses own-property shadowing and prototype
-// tampering because it resolves `_domParse("tag_name", this._nid)`.
-// A missing capture degrades to the `_nid` gate rather than breaking
-// every access; the coverage test pins the capture being present.
-
-fn brand_ok(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, spec: &Spec) -> bool {
-    let global = scope.get_current_context().global(scope);
-    let pk = v8::String::new(scope, "__diting_reflect_priv").unwrap();
-    let Some(privs) = global.get(scope, pk.into()) else {
-        return true;
-    };
-    if !privs.is_object() {
-        return true;
-    }
-    let Ok(privs) = Local::<v8::Object>::try_from(privs) else {
-        return true;
-    };
-    let tk = v8::String::new(scope, "tagGet").unwrap();
-    let Some(tag_get) = privs.get(scope, tk.into()) else {
-        return true;
-    };
-    let Ok(tag_get) = Local::<v8::Function>::try_from(tag_get) else {
-        return true;
-    };
-    let Some(tag) = tag_get.call(scope, this.into(), &[]) else {
-        return false;
-    };
-    if !tag.is_string() {
-        return false;
-    }
-    let tag = tag.to_rust_string_lossy(scope).to_ascii_lowercase();
-    spec.tags.iter().any(|t| *t == tag)
-}
-
-fn spec_from_args(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: &FunctionCallbackArguments,
-) -> &'static Spec {
-    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    &SPECS[idx]
-}
-
-// ---- the accessor callbacks ----
-
-unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
+unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let spec = spec_from_args(scope, &args);
     let mut rv = ReturnValue::from_function_callback_info(info);
+
+    let Some(host) = REFLECT_HOST.get() else {
+        illegal(scope);
+        return;
+    };
+    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let Some(spec) = host.specs.get(idx) else {
+        illegal(scope);
+        return;
+    };
     let this = args.this();
-    if !nid_present(scope, this) || !brand_ok(scope, this, spec) {
+    let Some(nid) = read_nid(scope, this) else {
+        illegal(scope);
+        return;
+    };
+    let Some((tag, attr)) = (host.read_tag_and_attr)(scope, nid, spec.attr) else {
+        illegal(scope);
+        return;
+    };
+    if !spec.tags.iter().any(|&t| t == tag) {
         illegal(scope);
         return;
     }
-    let attr = get_attr(scope, this, spec.attr).flatten();
+
     match spec.kind {
-        Kind::String | Kind::StringNte => {
-            let out = match &attr {
-                None => spec.default,
-                Some(v) => v.as_str(),
-            };
+        ReflectKind::String | ReflectKind::StringNte => {
+            let out = attr.as_deref().unwrap_or(spec.default);
             rv.set(v8::String::new(scope, out).unwrap().into());
         }
-        Kind::BoolPresence => {
-            let has = has_attr(scope, this, spec.attr);
-            rv.set(v8::Boolean::new(scope, has).into());
+        ReflectKind::BoolPresence => {
+            rv.set(v8::Boolean::new(scope, attr.is_some()).into());
         }
-        Kind::BoolTrueFalse => {
+        ReflectKind::BoolTrueFalse => {
             rv.set(v8::Boolean::new(scope, attr.as_deref() == Some("true")).into());
         }
-        Kind::Enum => {
+        ReflectKind::Enum => {
             let out: &str = match &attr {
                 None => spec.default,
                 Some(v) => {
@@ -306,8 +269,6 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
                         .iter()
                         .find(|(k, _)| *k == low)
                         .map(|(_, val)| *val);
-                    // empty-state value wins over the keyword map for '',
-                    // then the map, then the invalid-state fallback
                     if low.is_empty() {
                         spec.empty.or(keyed).unwrap_or(spec.invalid)
                     } else {
@@ -317,8 +278,8 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
             };
             rv.set(v8::String::new(scope, out).unwrap().into());
         }
-        Kind::UnsignedLong | Kind::UnsignedLongDim => {
-            let max = if matches!(spec.kind, Kind::UnsignedLong) {
+        ReflectKind::UnsignedLong | ReflectKind::UnsignedLongDim => {
+            let max = if matches!(spec.kind, ReflectKind::UnsignedLong) {
                 2147483647.0
             } else {
                 4294967295.0
@@ -332,7 +293,7 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
             };
             rv.set(v8::Number::new(scope, out).into());
         }
-        Kind::UlongDef => {
+        ReflectKind::UlongDef => {
             let out = match &attr {
                 None => f64::from(spec.udefault),
                 Some(v) => match parse_int_attr(v) {
@@ -342,7 +303,7 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
             };
             rv.set(v8::Number::new(scope, out).into());
         }
-        Kind::Long => {
+        ReflectKind::Long => {
             let out = match &attr {
                 None => 0.0,
                 Some(v) => match parse_int_attr(v) {
@@ -352,10 +313,8 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
             };
             rv.set(v8::Number::new(scope, out).into());
         }
-        Kind::Crossorigin => match &attr {
-            None => {
-                rv.set(v8::null(scope).into());
-            }
+        ReflectKind::Crossorigin => match &attr {
+            None => rv.set(v8::null(scope).into()),
             Some(v) => {
                 let out = if ascii_lower(v) == "use-credentials" {
                     "use-credentials"
@@ -365,7 +324,7 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
                 rv.set(v8::String::new(scope, out).unwrap().into());
             }
         },
-        Kind::Url => {
+        ReflectKind::Url => {
             let out = match &attr {
                 None => {
                     if spec.fallback_doc {
@@ -390,17 +349,35 @@ unsafe extern "C" fn reflect_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
+unsafe extern "C" fn cb_reflect_set(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let spec = spec_from_args(scope, &args);
+
+    let Some(host) = REFLECT_HOST.get() else {
+        illegal(scope);
+        return;
+    };
+    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let Some(spec) = host.specs.get(idx) else {
+        illegal(scope);
+        return;
+    };
     let this = args.this();
-    if !nid_present(scope, this) || !brand_ok(scope, this, spec) {
+    let Some(nid) = read_nid(scope, this) else {
+        illegal(scope);
+        return;
+    };
+    let Some(tag) = (host.read_tag)(scope, nid) else {
+        illegal(scope);
+        return;
+    };
+    if !spec.tags.iter().any(|&t| t == tag) {
         illegal(scope);
         return;
     }
+
     let v = args.get(0);
     let prefix = format!(
         "Failed to set the '{}' property on '{}'",
@@ -437,14 +414,14 @@ unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
         }};
     }
     match spec.kind {
-        Kind::BoolPresence => {
+        ReflectKind::BoolPresence => {
             if v.boolean_value(scope) {
                 set_attr(scope, this, spec.attr, "");
             } else {
                 remove_attr(scope, this, spec.attr);
             }
         }
-        Kind::BoolTrueFalse => {
+        ReflectKind::BoolTrueFalse => {
             let out = if v.boolean_value(scope) {
                 "true"
             } else {
@@ -452,13 +429,13 @@ unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
             };
             set_attr(scope, this, spec.attr, out);
         }
-        Kind::UnsignedLong | Kind::UnsignedLongDim => {
+        ReflectKind::UnsignedLong | ReflectKind::UnsignedLongDim => {
             let n = number!();
             let u = to_uint32(n);
             let out = if u > 2147483647 { 0 } else { u };
             set_attr(scope, this, spec.attr, &out.to_string());
         }
-        Kind::UlongDef => {
+        ReflectKind::UlongDef => {
             let n = number!();
             let u = to_uint32(n);
             let out = if u > 2147483647 || u < spec.min {
@@ -468,11 +445,11 @@ unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
             };
             set_attr(scope, this, spec.attr, &out.to_string());
         }
-        Kind::Long => {
+        ReflectKind::Long => {
             let n = number!();
             set_attr(scope, this, spec.attr, &to_int32(n).to_string());
         }
-        Kind::Crossorigin => {
+        ReflectKind::Crossorigin => {
             if v.is_null() || v.is_undefined() {
                 remove_attr(scope, this, spec.attr);
                 return;
@@ -480,7 +457,7 @@ unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
             let s = dom_string!();
             set_attr(scope, this, spec.attr, &s);
         }
-        Kind::StringNte => {
+        ReflectKind::StringNte => {
             let s = if v.is_null() {
                 String::new()
             } else {
@@ -489,9 +466,6 @@ unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
             set_attr(scope, this, spec.attr, &s);
         }
         _ => {
-            // string / url / enum: the attribute lands AS GIVEN (the getter
-            // normalizes); nullRemoves members treat null/undefined as
-            // "no value".
             if spec.null_removes && (v.is_null() || v.is_undefined()) {
                 remove_attr(scope, this, spec.attr);
                 return;
@@ -502,16 +476,7 @@ unsafe extern "C" fn reflect_set(info: *const FunctionCallbackInfo) {
     }
 }
 
-// ---- the installer: __diting_reflect_one(proto, member, iface) ----
-
-/// Called from core.js P.reflector during the bake for every member whose
-/// spec the measured table covers. Builds the accessor pair with the spec
-/// index as callback data and seats it through Object.defineProperty — the
-/// only path to the exact accessor descriptor (enumerable, configurable);
-/// v8's SetAccessor neither controls enumerability nor materializes the
-/// getter/setter function shapes the truth pins. Returns false when the
-/// table does not cover the member so the JS face keeps its own closure.
-unsafe extern "C" fn reflect_install_one(info: *const FunctionCallbackInfo) {
+unsafe extern "C" fn cb_reflect_install_one(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
@@ -523,90 +488,38 @@ unsafe extern "C" fn reflect_install_one(info: *const FunctionCallbackInfo) {
             return;
         }};
     }
+    let Some(host) = REFLECT_HOST.get() else {
+        fail!();
+    };
     let Ok(proto) = Local::<v8::Object>::try_from(args.get(0)) else {
         fail!();
     };
     let member = args.get(1).to_rust_string_lossy(scope);
     let iface = args.get(2).to_rust_string_lossy(scope);
-    // A/B mass measurement: DITING_REFLECT_OFF in the bake environment
-    // disables the native arm so the blob diff isolates exactly the
-    // native-vs-closure reflector mass (same JS, both arms).
     if std::env::var("DITING_REFLECT_OFF").is_ok() {
         fail!();
     }
-    let Some(idx) = SPECS
+    let Some(idx) = host
+        .specs
         .iter()
         .position(|s| s.iface == iface && s.member == member)
     else {
         fail!();
     };
-    let data = v8::Integer::new(scope, idx as i32);
-    let g_t = v8::FunctionTemplate::builder_raw(reflect_get)
-        .data(data.into())
-        .length(0)
-        .build(scope);
-    let gname = v8::String::new(scope, &format!("get {member}")).unwrap();
-    g_t.set_class_name(gname);
-    let s_t = v8::FunctionTemplate::builder_raw(reflect_set)
-        .data(data.into())
-        .length(1)
-        .build(scope);
-    let sname = v8::String::new(scope, &format!("set {member}")).unwrap();
-    s_t.set_class_name(sname);
-    let Some(g) = g_t.get_function(scope) else {
+    let data: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+    let gname = format!("get {member}");
+    let sname = format!("set {member}");
+    let Some(g) = make_native_fn(scope, cb_reflect_get, &gname, 0, Some(data)) else {
         fail!();
     };
-    let Some(s) = s_t.get_function(scope) else {
+    let Some(s) = make_native_fn(scope, cb_reflect_set, &sname, 1, Some(data)) else {
         fail!();
     };
-    let desc = v8::Object::new(scope);
-    let gk = v8::String::new(scope, "get").unwrap();
-    desc.set(scope, gk.into(), g.into());
-    let sk = v8::String::new(scope, "set").unwrap();
-    desc.set(scope, sk.into(), s.into());
-    let ek = v8::String::new(scope, "enumerable").unwrap();
-    desc.set(scope, ek.into(), v8::Boolean::new(scope, true).into());
-    let ck = v8::String::new(scope, "configurable").unwrap();
-    desc.set(scope, ck.into(), v8::Boolean::new(scope, true).into());
     let global = scope.get_current_context().global(scope);
-    let obj_key = v8::String::new(scope, "Object").unwrap();
-    let dp_key = v8::String::new(scope, "defineProperty").unwrap();
-    let define = global
-        .get(scope, obj_key.into())
-        .and_then(|o| Local::<v8::Object>::try_from(o).ok())
-        .and_then(|o| o.get(scope, dp_key.into()))
-        .and_then(|f| Local::<v8::Function>::try_from(f).ok());
-    let Some(define) = define else {
+    let Some(h) = obj_helpers(scope, global) else {
         fail!();
     };
-    let name_key = v8::String::new(scope, &member).unwrap();
-    let argv = [proto.into(), name_key.into(), desc.into()];
-    if define.call(scope, global.into(), &argv).is_some() {
-        rv.set(v8::Boolean::new(scope, true).into());
-    } else {
-        rv.set(v8::Boolean::new(scope, false).into());
-    }
-}
-
-type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
-
-pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
-    [
-        reflect_get as Cb,
-        reflect_set as Cb,
-        reflect_install_one as Cb,
-    ]
-    .into_iter()
-    .map(|f| v8::ExternalReference { function: f })
-    .collect()
-}
-
-/// Install the `__diting_reflect_one` global — runs in install_faces ahead
-/// of the platform bundle, like `__diting_spawn`.
-pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let f = v8::Function::new_raw(scope, reflect_install_one).unwrap();
-    let name = v8::String::new(scope, "__diting_reflect_one").unwrap();
-    // hidden like the spawn entry: op names never become enumerable window
-    // properties (the fingerprint face)
-    global.define_own_property(scope, name.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    let mk: Local<Name> = v8::String::new(scope, &member).unwrap().into();
+    define_accessor(scope, &h, proto, mk, Some(g), Some(s), true, true);
+    rv.set(v8::Boolean::new(scope, true).into());
 }

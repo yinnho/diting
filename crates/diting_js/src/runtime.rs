@@ -310,6 +310,7 @@ impl JsRuntime {
             diting_runtime::webidl::register_window_order(
                 crate::webapi::finalize_gen::WINDOW_ORDER,
             );
+            crate::webapi::reflect::register();
             let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
         };

@@ -23,6 +23,7 @@ pub mod finalize_surface;
 pub mod finalize_sweeps;
 pub mod finalize_window;
 pub mod install;
+pub mod reflect;
 pub mod registry;
 
 use crate::state::OpState;
@@ -52,6 +53,9 @@ pub use finalize_window::{
     apply_window_identity, install_and_run_window_accessors,
 };
 pub use install::{install_all, install_segment, patch_missing_segment};
+pub use reflect::{
+    install_reflect_fn, register_reflect_host, ReflectHost, ReflectKind, ReflectSpec,
+};
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

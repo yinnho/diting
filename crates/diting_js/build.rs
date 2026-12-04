@@ -8,6 +8,9 @@ mod webapi_tables {
 mod webapi_finalize {
     include!("src/webapi/finalize_gen.rs");
 }
+mod webapi_reflect {
+    include!("src/webapi/reflect_gen.rs");
+}
 
 // Snapshot scripts, in load order (table order = execution order). All run
 // in one realm inside the snapshot runtime; each script only declares
@@ -749,6 +752,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/webapi/tables_gen.rs");
     println!("cargo:rerun-if-changed=src/webapi/finalize_gen.rs");
+    println!("cargo:rerun-if-changed=src/webapi/reflect_gen.rs");
     println!("cargo:rerun-if-env-changed=DITING_REFLECT_OFF");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -959,6 +963,11 @@ fn main() {
 
     diting_runtime::webidl::register_embedder_registry(&webapi_tables::REGISTRY);
     diting_runtime::webidl::register_window_order(webapi_finalize::WINDOW_ORDER);
+    diting_runtime::webidl::register_reflect_host(diting_runtime::webidl::ReflectHost {
+        specs: webapi_reflect::SPECS,
+        read_tag_and_attr: |_, _, _| None,
+        read_tag: |_, _| None,
+    });
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[
         ("mirror_select.js", |cs, global| {
             diting_runtime::webidl::apply_snapshot_sweeps(cs, global);

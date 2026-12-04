@@ -5,6 +5,8 @@
 //! `tools/webplatform/check_fresh.sh`.
 
 pub mod finalize_gen;
+pub mod reflect;
+pub mod reflect_gen;
 pub mod tables_gen;
 
 #[cfg(test)]
@@ -64,6 +66,18 @@ mod tests {
                     void rect.transform.baseVal;
                     out.rectOwnKeys = Reflect.ownKeys(rect).map(String);
 
+                    // 6. Phase B4 direct OpState->DomTree HTML reflect (bypasses JS getAttribute & rejects SVG)
+                    const a = document.createElement('a');
+                    a.download = 'report.pdf';
+                    a.getAttribute = () => 'SPOOFED';
+                    out.directReflect = a.download;
+                    const svgA = document.createElementNS('http://www.w3.org/2000/svg', 'a');
+                    let svgReflectErr = '';
+                    try { Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, 'download').get.call(svgA); }
+                    catch (e) { svgReflectErr = e.message; }
+                    out.svgReflectErr = svgReflectErr;
+                    out.noReflectPriv = globalThis.__diting_reflect_priv === undefined;
+
                     return out;
                 })()"#,
             )
@@ -71,6 +85,9 @@ mod tests {
         assert_eq!(v["winSelf"], true);
         assert_eq!(v["coi"], false);
         assert_eq!(v["rectOwnKeys"], serde_json::json!([]));
+        assert_eq!(v["directReflect"], "report.pdf");
+        assert_eq!(v["svgReflectErr"], "Illegal invocation");
+        assert_eq!(v["noReflectPriv"], true);
         assert!(
             v["gpuCtorErr"]
                 .as_str()

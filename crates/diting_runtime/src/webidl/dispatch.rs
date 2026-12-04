@@ -39,6 +39,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::finalize_patches::slot_external_refs());
     refs.extend(super::finalize_surface::surface_external_refs());
     refs.extend(super::finalize_sweeps::sweep_external_refs());
+    refs.extend(super::reflect::reflect_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
