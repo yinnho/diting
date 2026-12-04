@@ -25,6 +25,7 @@ pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
 pub mod dom_patches_api;
+pub mod dom_shims_d1c;
 pub mod domsmall_api;
 pub mod editctx_api;
 pub mod event_subclasses;
@@ -69,6 +70,7 @@ pub mod treewalker_api;
 pub mod uievent_api;
 pub mod uievent_defs;
 pub mod value_families;
+pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
 pub mod xpath_api;
 pub mod xpath_bridge;
@@ -89,6 +91,11 @@ pub use desc::{
 pub use dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
 pub use docmisc_api::install_docmisc_api;
 pub use dom_patches_api::install_dom_patches_api;
+pub use dom_shims_d1c::{
+    install_computed_size, install_document_membership, install_dom_op_tables, install_dom_parse,
+    install_form_state, install_hover_bridges, install_html_input_conv, install_mirror_select,
+    install_scan_bridge, install_shallow_clone,
+};
 pub use domsmall_api::install_domsmall_api;
 pub use editctx_api::install_editctx_api;
 pub use event_subclasses::install_event_subclasses;
@@ -134,6 +141,10 @@ pub use tail_xslt_pseudo::install_tail_members;
 pub use treewalker_api::install_treewalker_api;
 pub use uievent_api::install_uievent_api;
 pub use value_families::install_value_families;
+pub use webapi_shims_d1c::{
+    install_cookie_gate, install_crypto_fallback, install_pi_attrs, install_speech_gaps,
+    install_svg_tags,
+};
 pub use webapi_takeovers::{
     install_idb_version_change_event, install_interest_for, install_native_clone_hooks,
     install_range_lift, install_text_cue, install_video_color_space,

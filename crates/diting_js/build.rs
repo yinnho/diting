@@ -35,28 +35,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("deno_shell", "globalThis.Deno = { core: { ops: {}, setUnhandledPromiseRejectionHandler: __diting_set_unhandled_rejection_handler, setHandledPromiseRejectionHandler: __diting_set_handled_rejection_handler } };"),
     // Main script: the bootstrap god-file-turned-root.
     ("bootstrap.js", include_str!("js/bootstrap.js")),
-    // god-file split (刀89, dom op data tables): the op channel's five data
-    // tables (epoch-bump set, #225 tree-edge memo pair, receiver-validation
-    // id/arg tables). Consumers (bootstrap's _domRaw/_dom, domcore's
-    // parentNode getter) read at call time through d()-published bindings;
-    // the Set/Map bindings are never reassigned so value publish is correct.
-    // Zero load-time callers exist anywhere, so the slot is free; it sits
-    // right after bootstrap today, but safety comes from the analyzer's
-    // forward-load ratchet (forwardLoadRefs = 0), not from adjacency.
-    ("dom_op_tables.js", include_str!("js/dom_op_tables.js")),
-    // god-file split (刀90, shallow clone): _shallowCloneNode — the one-node
-    // clone primitive behind domcore's cloneNode deep path. Free names are
-    // only document/node members read at call time; consumers (domcore
-    // cloneNode) call through the d()-published binding. Any slot safe.
-    ("shallow_clone.js", include_str!("js/shallow_clone.js")),
-    // god-file split (刀91, select label mirror): _mirrorSelectLabel — the
-    // live_value mirror write the form paint batch reads. Free names are
-    // member reads plus _domRaw, all call-time through the d()-published
-    // binding; consumers (domcore, htmlelem) call at call time. Any slot
-    // safe. Host pin flipped here from bootstrap in this knife.
-    ("mirror_select.js", include_str!("js/mirror_select.js")),
-    // Phase B3b-2: `apply_snapshot_sweeps` runs in native Rust right after `mirror_select.js`
-    // (retired `snapshot_sweeps.js`).
+    // Phase B3b-2 + D1c: `install_dom_op_tables`, `install_shallow_clone`,
+    // `install_mirror_select`, and `apply_snapshot_sweeps` run in native Rust
+    // right after `bootstrap.js` (retired `dom_op_tables.js`, `shallow_clone.js`,
+    // `mirror_select.js`, `snapshot_sweeps.js`).
     // god-file split (刀83, event-state facade + native trio): _eventState
     // capture off the engine-installed bridge global (deleted in the same
     // breath) + the M3-B1 addEventListener/removeEventListener/dispatchEvent
@@ -68,29 +50,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // adjacency to bootstrap is required. The d() row migrated with the
     // declaration; consumers (domcore, platform_bundle) read at call time.
     ("event_facade.js", include_str!("js/event_facade.js")),
-    // god-file split (刀84, document membership + shadow host gate):
-    // _nodeInDocument (the 200-step shadow-including document climb behind
-    // animation/lifecycle gating and named-scan reindex) + the attachShadow
-    // host-name allowlist (__diting_shadowHostNames; domcore reads the Set
-    // at call time). Pure function/data, zero load-time reads; the d() row
-    // migrated with the declaration. Early slot keeps the load window tight.
-    ("document_membership.js", include_str!("js/document_membership.js")),
-    // Phase B3b: `apply_window_flags` runs in native Rust right after `document_membership.js`
-    // (retired `window_flags.js`).
-    // god-file split (刀86, dom JSON face): _domParse — the JSON.parse
-    // wrapper over the _dom op channel (parse-or-null). Free _dom resolves
-    // at call time through the d()-published global; consumers (domcore,
-    // animation_lifecycle, cookie_gate) are all call-time. Any slot safe.
-    ("dom_parse.js", include_str!("js/dom_parse.js")),
-    // Phase 6 刀2: the scan family's typed bridge — binary decoder over the
-    // four peeled scan ops plus the epoch/edge-memo side effects _domRaw
-    // performed for the retired string commands. Pure call-time consumers
-    // (domcore insertion/removal, insertion_prep); any slot after the
-    // tables works, adjacency to dom_parse keeps the ops-channel files
-    // together.
-    ("scan_bridge.js", include_str!("js/scan_bridge.js")),
-    // Phase B3b: `apply_window_identity` runs in native Rust right after `scan_bridge.js`
-    // (retired `window_identity.js`).
+    // Phase B3b + D1c: `install_document_membership`, `apply_window_flags`,
+    // `install_dom_parse`, `install_scan_bridge`, `apply_window_identity` run
+    // in native Rust right after `event_facade.js` (retired `document_membership.js`,
+    // `dom_parse.js`, `scan_bridge.js`, `window_flags.js`, `window_identity.js`).
     // god-file split (刀74, Location face): _resolveUrl + __virtualUrl +
     // __currentUrl + the __locParts memo + the location object + the
     // unforgeable accessor. 刀74 人肉审: the only load-time snapshot of
@@ -155,10 +118,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("domtokenlist.js", include_str!("js/domtokenlist.js")),
     // Phase 7 batch 3: document URL/encoding helpers — pure functions.
     ("domdocurl.js", include_str!("js/domdocurl.js")),
-    // Phase 7 ratchet cleanup: pure input conversion helpers and the
-    // self-contained Attr interface. Neither file patches another file's
-    // prototype; domattr.js loads after domcore so globalThis.Node is published.
-    ("htmlinputconv.js", include_str!("js/htmlinputconv.js")),
+    // Phase D1c: `install_html_input_conv` runs in native Rust right after `domdocurl.js`
+    // (retired `htmlinputconv.js`).
     ("domattr.js", include_str!("js/domattr.js")),
     // god-file split (刀3, HTML elements): the interface mints, SVG family,
     // selection mirror, Image/Audio/Option factories and the body-window
@@ -186,13 +147,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // accessor installs on the 刀6 alias device (publishes pinned to
     // bootstrap). Sits before websocket to keep original statement order.
     ("broadcastchannel.js", include_str!("js/broadcastchannel.js")),
-    // god-file split (刀16, Selection/Range fallback stubs): the two guarded
-    // installs load ahead of the real selection implementation (刀73) so the
-    // platform phase still wins when it runs. Right after broadcastchannel
-    // to keep original statement order.
-    ("selection_range.js", include_str!("js/selection_range.js")),
-    // Phase D1a: `install_swc_stub` runs in native Rust right after `selection_range.js`
-    // (retired `swc_urlpattern.js`).
+    // Phase D1a + D1c: retired dead `selection_range.js` (superseded by `range_selection.js`);
+    // `install_swc_stub` runs in native Rust right after `broadcastchannel.js`.
     // god-file split (刀6, WebSocket family): the guarded install — class over
     // the op_ws_* family, ready-state constants, 刀84 __accRo/__acc accessor
     // installs. No load-time consumers anywhere ahead of it.
@@ -382,20 +338,15 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // serializers (_formEncode/_hexv). _hexv keeps bootstrap consumers as
     // cross-file runtime refs (published from here).
     ("url_search_params.js", include_str!("js/url_search_params.js")),
-    // god-file split (刀43, crypto fallback): getRandomValues + randomUUID.
-    // Guard already member form. crypto_subtle.js (#330) and ed25519.js
-    // (#331) read globalThis.crypto at their load time - both after this
-    // position, so the fallback is in place first.
-    ("crypto_fallback.js", include_str!("js/crypto_fallback.js")),
+    // Phase D1c: `install_crypto_fallback` runs in native Rust right after
+    // `url_search_params.js` (retired `crypto_fallback.js`).
     // god-file split (刀44, keyboard interaction handlers): the two CDP
     // keyDown arms - Escape closes the modal dialog (obscura#952), Tab
     // walks Chrome's focus order (#14). Plain member installs; consumers
     // are Rust (member form) and tests.
     ("interaction_handlers.js", include_str!("js/interaction_handlers.js")),
-    // god-file split (刀76, hover/active bridges): __diting_setHoverTree /
-    // __diting_setActiveTree — pure runtime bridges, only Rust-side runtime
-    // tests call them; _domRaw value-captured off __diting_domRaw (#1).
-    ("hover_bridges.js", include_str!("js/hover_bridges.js")),
+    // Phase D1c: `install_hover_bridges` runs in native Rust right after
+    // `interaction_handlers.js` (retired `hover_bridges.js`).
     // god-file split (刀45, window scroll family): _scrollRoot/_windowScroll
     // + scrollTo/scrollBy/scroll installs (marked, alias head) + the
     // read-only scrollX/pageXOffset/scrollY/pageYOffset accessor loop that
@@ -431,13 +382,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // became a note). Observer cluster slot. interface_sweep reads the
     // global at its load — this file is earlier.
     ("resize_observer.js", include_str!("js/resize_observer.js")),
-    // Phase D1a: `install_node_filter` runs in native Rust right after
-    // `resize_observer.js` (retired `node_filter.js`).
-    // god-file split (刀75, PerformanceObserver stub): the placeholder class
-    // performance.js replaces wholesale at its later slot; kept for the
-    // interface sweeps (#108 member read — far later). Observer cluster;
-    // the install self-marks (marking travels, 刀22/刀54).
-    ("performance_observer.js", include_str!("js/performance_observer.js")),
+    // Phase D1a + D1c: `install_node_filter` runs in native Rust right after
+    // `resize_observer.js` (retired `node_filter.js` and dead `performance_observer.js`).
     // god-file split (刀60, form activation belt): the pre/post click
     // activation machinery — lazy prototype-setter cache (bypasses instance
     // traps like React's _valueTracker), flip/cancel/commit triplet,
@@ -453,13 +399,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (domcore, form_activation, interaction_handlers) all runtime reads.
     ("form_controls.js", include_str!("js/form_controls.js")),
     ("form_activation.js", include_str!("js/form_activation.js")),
-    // god-file split (刀61, form state mirrors + FileList face): the four
-    // nid-keyed value mirrors (idempotent globalThis installs + const
-    // aliases) and the FileList-shaped face (illegal ctor, 刀75 prototype
-    // shape, WeakMap state, _makeFileList). domcore accessors and
-    // data_transfer's files getter read at runtime; FileList install is
-    // typeof-guarded (host native wins). No native marking — synthetic face.
-    ("form_state.js", include_str!("js/form_state.js")),
+    // Phase D1c: `install_form_state` runs in native Rust right after
+    // `form_activation.js` (retired `form_state.js`).
     // god-file split (刀62, DOM query + parser-visibility helpers): ASCII
     // whitespace splitting, shared getElementsByClassName (fast path +
     // O(n) fallback, collections via __diting_mkCollection), and the #120
@@ -590,8 +531,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("details_summary.js", include_str!("js/details_summary.js")),
     ("css_register.js", include_str!("js/css_register.js")),
     ("css_decl_door.js", include_str!("js/css_decl_door.js")),
-    // Phase D1a: `install_raf` runs in native Rust right after `css_decl_door.js` (retired `raf.js`).
-    ("computed_size.js", include_str!("js/computed_size.js")),
+    // Phase D1a + D1c: `install_raf` + `install_computed_size` run in native Rust
+    // right after `css_decl_door.js` (retired `raf.js`, `computed_size.js`).
     ("form_validation.js", include_str!("js/form_validation.js")),
     ("fetch.js", include_str!("js/fetch.js")),
     // Ratchet splits (pure moves): the audio/speechSynthesis faces, the
@@ -604,12 +545,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("iframe_realm.js", include_str!("js/iframe_realm.js")),
     ("range_selection.js", include_str!("js/range_selection.js")),
     ("indexeddb.js", include_str!("js/indexeddb.js")),
-    // Ratchet split (JS-SURFACE-PLAN step 3): the document.cookie access gate
-    // (legacy tier; leaves with the Document.cookie family).
-    ("cookie_gate.js", include_str!("js/cookie_gate.js")),
-    // Phase C complete: all 60 `platform/` modules + `platform_bundle.js` have
-    // been retired into native Rust (`diting_runtime::webidl::*`), installed by
-    // the `"cookie_gate.js"` snapshot hook below.
+    // Phase C + D1c: `install_cookie_gate` + all 24 Phase C native WebIDL APIs
+    // run in native Rust right after `indexeddb.js` (retired `cookie_gate.js` +
+    // all 60 `platform/` modules + `platform_bundle.js`).
     // Ratchet split: crypto.subtle / CryptoKey left bootstrap.js wholesale.
     // Touches _OPS and __diting_clone_hooks only at call time; basic
     // getRandomValues/randomUUID stay in bootstrap.
@@ -673,16 +611,12 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Rust right after `event_hooks.js` (retired `videoframe_gaps.js`, `idb_gaps.js`).
     // 刀69: WebGL extension objects (GENERATED from the Chrome capture; getExtension reads it at call time).
     ("webgl_ext.js", include_str!("js/webgl_ext.js")),
-    // 刀70: SpeechSynthesis voice instances + event ctor ladders (takeover of the minted faces).
-    ("speech_gaps.js", include_str!("js/speech_gaps.js")),
-    // Phase D1a: `install_interest_for` runs in native Rust right after `speech_gaps.js`
-    // (retired `interest_for.js`).
+    // Phase D1a + D1c: `install_speech_gaps` + `install_interest_for` run in native Rust
+    // right after `webgl_ext.js` (retired `speech_gaps.js`, `interest_for.js`).
     // 刀75: the missing-member tail (handlers, legacy constants, small reflections).
     ("sanitizer.js", include_str!("js/sanitizer.js")),
-    // Phase D1b: `install_tail_members` runs in native Rust right after `sanitizer.js`
-    // (retired `tail_members.js`, 1,369 lines).
-    // 刀77: SVG tags the engine still wrapped as bare SVGElement get their interface prototype.
-    ("svg_tags.js", include_str!("js/svg_tags.js")),
+    // Phase D1b + D1c: `install_tail_members` + `install_svg_tags` run in native Rust
+    // right after `sanitizer.js` (retired `tail_members.js`, `svg_tags.js`).
     // 刀77: real reflectors for the SVG interfaces that were pure stubs (GENERATED from the Chrome capture).
     ("svg_filters.js", include_str!("js/svg_filters.js")),
     // Phase B + D1a: Rust hooks run right after `svg_filters.js` (`apply_ctor_ladders`,
@@ -691,11 +625,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // `apply_method_ladders`, `apply_sym_fix`, `apply_window_extras`), replacing 12 retired JS files.
     // Chrome 157 sync HTML insertion (setHTML and the *HTML twins).
     ("html_insert.js", include_str!("js/html_insert.js")),
-    // Chrome 157 ProcessingInstruction pseudo-attributes.
-    ("pi_attrs.js", include_str!("js/pi_attrs.js")),
-    // Phase B: final Rust hooks run right after `pi_attrs.js` (`apply_shape_fix`,
-    // `apply_version_prune`, `install_and_run_window_accessors`, `apply_window_order`,
-    // `install_reorder_window_fn`, `apply_native_final_sweep`), replacing 5 retired JS files.
+    // Phase B + D1c: `install_pi_attrs` + final Rust sweep hooks run right after
+    // `html_insert.js` (retired `pi_attrs.js` + 5 Phase B sweep files).
 ];
 
 fn main() {
@@ -928,13 +859,17 @@ fn main() {
         read_tag: |_, _| None,
     });
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[
-        ("mirror_select.js", |cs, global| {
+        ("bootstrap.js", |cs, global| {
+            diting_runtime::webidl::install_dom_op_tables(cs, global);
+            diting_runtime::webidl::install_shallow_clone(cs, global);
+            diting_runtime::webidl::install_mirror_select(cs, global);
             diting_runtime::webidl::apply_snapshot_sweeps(cs, global);
         }),
-        ("document_membership.js", |cs, global| {
+        ("event_facade.js", |cs, global| {
+            diting_runtime::webidl::install_document_membership(cs, global);
             diting_runtime::webidl::apply_window_flags(cs, global);
-        }),
-        ("scan_bridge.js", |cs, global| {
+            diting_runtime::webidl::install_dom_parse(cs, global);
+            diting_runtime::webidl::install_scan_bridge(cs, global);
             diting_runtime::webidl::apply_window_identity(cs, global);
         }),
         ("location_face.js", |cs, global| {
@@ -944,7 +879,10 @@ fn main() {
             diting_runtime::webidl::install_lift_slot(cs, global);
             diting_runtime::webidl::install_error_face(cs, global);
         }),
-        ("selection_range.js", |cs, global| {
+        ("domdocurl.js", |cs, global| {
+            diting_runtime::webidl::install_html_input_conv(cs, global);
+        }),
+        ("broadcastchannel.js", |cs, global| {
             diting_runtime::webidl::install_swc_stub(cs, global);
         }),
         ("font_presence.js", |cs, global| {
@@ -956,13 +894,24 @@ fn main() {
         ("iframe_registry.js", |cs, global| {
             diting_runtime::webidl::install_idle_callbacks(cs, global);
         }),
+        ("url_search_params.js", |cs, global| {
+            diting_runtime::webidl::install_crypto_fallback(cs, global);
+        }),
+        ("interaction_handlers.js", |cs, global| {
+            diting_runtime::webidl::install_hover_bridges(cs, global);
+        }),
         ("resize_observer.js", |cs, global| {
             diting_runtime::webidl::install_node_filter(cs, global);
         }),
+        ("form_activation.js", |cs, global| {
+            diting_runtime::webidl::install_form_state(cs, global);
+        }),
         ("css_decl_door.js", |cs, global| {
             diting_runtime::webidl::install_raf(cs, global);
+            diting_runtime::webidl::install_computed_size(cs, global);
         }),
-        ("cookie_gate.js", |cs, global| {
+        ("indexeddb.js", |cs, global| {
+            diting_runtime::webidl::install_cookie_gate(cs, global);
             diting_runtime::webidl::install_prelude_bridge(cs, global);
             diting_runtime::webidl::install_event_subclasses(cs, global);
             diting_runtime::webidl::install_value_families(cs, global);
@@ -1007,11 +956,13 @@ fn main() {
             diting_runtime::webidl::install_video_color_space(cs, global);
             diting_runtime::webidl::install_idb_version_change_event(cs, global);
         }),
-        ("speech_gaps.js", |cs, global| {
+        ("webgl_ext.js", |cs, global| {
+            diting_runtime::webidl::install_speech_gaps(cs, global);
             diting_runtime::webidl::install_interest_for(cs, global);
         }),
         ("sanitizer.js", |cs, global| {
             diting_runtime::webidl::install_tail_members(cs, global);
+            diting_runtime::webidl::install_svg_tags(cs, global);
         }),
         ("svg_filters.js", |cs, global| {
             let fin = &webapi_finalize::FINALIZE;
@@ -1033,7 +984,8 @@ fn main() {
             diting_runtime::webidl::apply_sym_fix(cs, global, fin.syms);
             diting_runtime::webidl::apply_window_extras(cs, global);
         }),
-        ("pi_attrs.js", |cs, global| {
+        ("html_insert.js", |cs, global| {
+            diting_runtime::webidl::install_pi_attrs(cs, global);
             let fin = &webapi_finalize::FINALIZE;
             diting_runtime::webidl::apply_shape_fix(cs, global, fin.shapes);
             diting_runtime::webidl::apply_version_prune(cs, global);
