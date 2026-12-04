@@ -1061,6 +1061,11 @@ pub(crate) fn apply_flex_grid(
                 style.flex_shrink = Some(0.0);
                 style.flex_basis = None; // auto
                 true
+            } else if v.eq_ignore_ascii_case("auto") {
+                style.flex_grow = Some(1.0);
+                style.flex_shrink = Some(1.0);
+                style.flex_basis = None; // auto
+                true
             } else {
                 let mut grow: Option<f32> = None;
                 let mut shrink: Option<f32> = None;
@@ -1078,6 +1083,10 @@ pub(crate) fn apply_flex_grid(
                             grow = Some(n);
                         } else if shrink.is_none() {
                             shrink = Some(n);
+                        } else if n == 0.0 && basis.is_none() {
+                            // Unitless `0` is a valid `<length>` for `flex-basis`
+                            // (e.g. `flex: 1 1 0`, minified by Angular/cssnano/esbuild).
+                            basis = Some(Some(Length::Px(0.0)));
                         } else {
                             return Some(false);
                         }

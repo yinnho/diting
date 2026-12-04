@@ -3935,6 +3935,25 @@ fn flex_shorthand_expands_with_shorthand_initials() {
     assert_eq!(s.flex_shrink, Some(0.0));
     assert_eq!(s.flex_basis, None);
 
+    // Minified unitless zero basis (`flex: 1 1 0`) and keyword shorthands (`auto`, `initial`).
+    let mut s = ComputedStyle::default();
+    assert!(apply_declarations(&mut s, "flex: 1 1 0"));
+    assert_eq!(s.flex_grow, Some(1.0));
+    assert_eq!(s.flex_shrink, Some(1.0));
+    assert_eq!(s.flex_basis, Some(Length::Px(0.0)));
+
+    let mut s = ComputedStyle::default();
+    assert!(apply_declarations(&mut s, "flex: auto"));
+    assert_eq!(s.flex_grow, Some(1.0));
+    assert_eq!(s.flex_shrink, Some(1.0));
+    assert_eq!(s.flex_basis, None);
+
+    // CSS-wide `initial` resets all three flex longhands to initial (None).
+    assert!(apply_declarations(&mut s, "flex: initial"));
+    assert_eq!(s.flex_grow, None);
+    assert_eq!(s.flex_shrink, None);
+    assert_eq!(s.flex_basis, None);
+
     // `||` order freedom: basis before the numbers is valid CSS.
     let mut s = ComputedStyle::default();
     assert!(apply_declarations(&mut s, "flex: 100px 2"));

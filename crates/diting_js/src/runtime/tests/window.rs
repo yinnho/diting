@@ -1488,3 +1488,42 @@ async fn window_enumerable_own_keys_match_chrome_truth() {
         "extra {extra:?} missing {missing:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn navigator_permissions_query_returns_event_target_permission_status() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.evaluate(
+        r#"
+        globalThis.__permRes = null;
+        navigator.permissions.query({ name: 'clipboard-write' }).then(function (status) {
+            let fired = 0;
+            status.addEventListener('change', function () { fired++; });
+            status.dispatchEvent(new Event('change'));
+            globalThis.__permRes = JSON.stringify({
+                isStatus: status instanceof PermissionStatus,
+                isTarget: status instanceof EventTarget,
+                name: status.name,
+                state: status.state,
+                onchange: status.onchange,
+                fired: fired,
+                hasRemove: typeof status.removeEventListener === 'function',
+            });
+        }).catch(function (err) {
+            globalThis.__permRes = 'ERR:' + String(err);
+        });
+        "#,
+    )
+    .unwrap();
+    let _ = rt.run_event_loop_bounded(100).await;
+    let out = rt.evaluate("globalThis.__permRes").unwrap();
+    let raw = out.as_str().expect("expected __permRes string");
+    assert!(!raw.starts_with("ERR:"), "query failed: {raw}");
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(v["isStatus"], true);
+    assert_eq!(v["isTarget"], true);
+    assert_eq!(v["name"], "clipboard-write");
+    assert_eq!(v["state"], "granted");
+    assert_eq!(v["onchange"], serde_json::Value::Null);
+    assert_eq!(v["fired"], 1);
+    assert_eq!(v["hasRemove"], true);
+}

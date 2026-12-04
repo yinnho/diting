@@ -254,8 +254,16 @@ const __navStore = {
     encodingInfo() { return Promise.resolve({ supported: true, smooth: true, powerEfficient: true }); },
   },
   permissions: { query(params){
-    if (params?.name === 'notifications') return Promise.resolve({state:"prompt",onchange:null});
-    return Promise.resolve({state:"granted"});
+    const name = params && params.name != null ? String(params.name) : '';
+    const state = name === 'notifications' ? 'prompt' : 'granted';
+    const proto = globalThis.PermissionStatus ? globalThis.PermissionStatus.prototype : EventTarget.prototype;
+    const status = Object.create(proto);
+    Object.defineProperties(status, {
+      name: { value: name, enumerable: true, configurable: true },
+      state: { value: state, enumerable: true, configurable: true },
+      onchange: { value: null, writable: true, enumerable: true, configurable: true },
+    });
+    return Promise.resolve(status);
   } },
   devicePosture: { type: "continuous" },
   hid: { getDevices() { return Promise.resolve([]); }, requestDevice() { return Promise.reject(new DOMException("Permission denied.", "NotAllowedError")); } },
