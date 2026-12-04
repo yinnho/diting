@@ -981,6 +981,11 @@ fn main() {
         ("cookie_gate.js", |cs, global| {
             diting_runtime::webidl::install_event_subclasses(cs, global);
             diting_runtime::webidl::install_value_families(cs, global);
+            diting_runtime::webidl::install_canvas_api(cs, global);
+            diting_runtime::webidl::install_notification_api(cs, global);
+            diting_runtime::webidl::install_sensor_api(cs, global);
+            diting_runtime::webidl::install_editctx_api(cs, global);
+            diting_runtime::webidl::install_storage_api(cs, global);
         }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);

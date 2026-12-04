@@ -232,13 +232,89 @@ pub(super) fn define_wm_getter(
     }
 }
 
-fn object_create<'s>(
+pub(super) fn object_create<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     proto: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let obj = v8::Object::new(scope);
     obj.set_prototype(scope, proto.into())?;
     Some(obj)
+}
+
+pub(super) fn call_method<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    recv: Local<'_, v8::Object>,
+    name: &str,
+    call_args: &[Local<'_, v8::Value>],
+) -> Option<Local<'s, v8::Value>> {
+    let k = v8::String::new(scope, name).unwrap();
+    let f = Local::<v8::Function>::try_from(recv.get(scope, k.into())?).ok()?;
+    f.call(scope, recv.into(), call_args)
+}
+
+pub(super) fn build_sub_iface<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+    length: i32,
+    parent_name: &str,
+    cb: RawCb,
+    data: Option<Local<'s, v8::Value>>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let (parent_ctor, parent_proto) = super::finalize::get_proto(scope, global, parent_name)?;
+    let (ctor_obj, proto) = build_iface(scope, global, name, length, cb, data)?;
+    let _ = ctor_obj.set_prototype(scope, parent_ctor.into());
+    let _ = proto.set_prototype(scope, parent_proto.into());
+    Some((ctor_obj, proto))
+}
+
+pub(super) fn reflect_construct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    parent_name: &str,
+    ctor_args: &[Local<'_, v8::Value>],
+    new_target: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let pk = v8::String::new(scope, parent_name).unwrap();
+    let rk = v8::String::new(scope, "Reflect").unwrap();
+    let ck = v8::String::new(scope, "construct").unwrap();
+    let parent_ctor = Local::<v8::Function>::try_from(global.get(scope, pk.into())?).ok()?;
+    let reflect = Local::<v8::Object>::try_from(global.get(scope, rk.into())?).ok()?;
+    let construct_fn = Local::<v8::Function>::try_from(reflect.get(scope, ck.into())?).ok()?;
+    let arr = v8::Array::new(scope, ctor_args.len() as i32);
+    for (i, &a) in ctor_args.iter().enumerate() {
+        arr.set_index(scope, i as u32, a);
+    }
+    construct_fn.call(
+        scope,
+        reflect.into(),
+        &[parent_ctor.into(), arr.into(), new_target],
+    )
+}
+
+pub(super) fn is_instance_of_global(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    val: Local<v8::Value>,
+    ctor_name: &str,
+) -> bool {
+    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+        return false;
+    };
+    let Some((_, target_proto)) = super::finalize::get_proto(scope, global, ctor_name) else {
+        return false;
+    };
+    let mut cur = obj.get_prototype(scope);
+    while let Some(p) = cur {
+        if p.strict_equals(target_proto.into()) {
+            return true;
+        }
+        let Ok(po) = Local::<v8::Object>::try_from(p) else {
+            break;
+        };
+        cur = po.get_prototype(scope);
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

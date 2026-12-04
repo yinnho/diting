@@ -13,9 +13,11 @@
 //! - [`OpStateSlot`] isolate slot so native callbacks reach `OpState` (`DomTree`,
 //!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
 
+pub mod canvas_api;
 pub mod convert;
 pub mod desc;
 pub mod dispatch;
+pub mod editctx_api;
 pub mod event_subclasses;
 pub mod finalize;
 pub mod finalize_ladders;
@@ -25,20 +27,25 @@ pub mod finalize_sweeps;
 pub mod finalize_window;
 pub mod install;
 pub mod media_rtc_values;
+pub mod notification_api;
 pub mod reflect;
 pub mod registry;
+pub mod sensor_api;
+pub mod storage_api;
 pub mod value_families;
 
 use crate::state::OpState;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use canvas_api::install_canvas_api;
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
     WellKnownSymbol, WindowEntry,
 };
 pub use dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
+pub use editctx_api::install_editctx_api;
 pub use event_subclasses::install_event_subclasses;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
@@ -57,10 +64,13 @@ pub use finalize_window::{
     apply_window_identity, install_and_run_window_accessors,
 };
 pub use install::{install_all, install_segment, patch_missing_segment};
+pub use notification_api::install_notification_api;
 pub use reflect::{
     install_reflect_fn, register_reflect_host, ReflectHost, ReflectKind, ReflectSpec,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
+pub use sensor_api::install_sensor_api;
+pub use storage_api::install_storage_api;
 pub use value_families::install_value_families;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

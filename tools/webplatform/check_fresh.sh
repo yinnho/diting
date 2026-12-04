@@ -16,7 +16,6 @@ WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 
 if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_canvas_face.py
-  python3 $WP/gen/gen_iface.py $WP/spec/storage.json crates/diting_js/js/platform/gen/storage.gen.js gen/storage
   python3 $WP/gen/gen_iface.py $WP/spec/xpath-eval.json crates/diting_js/js/platform/gen/xpath.gen.js gen/xpath $WP/chrome/xpath-truth-157.json
   python3 $WP/gen/gen_iface.py $WP/spec/htmlelement.json crates/diting_js/js/platform/gen/htmlelement.gen.js gen/htmlelement $WP/chrome/htmlelement-truth-157.json patch-common
   python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlmedia.gen.js gen/htmlmedia $WP/chrome/htmlmedia-truth-157.json patch-media
@@ -39,9 +38,8 @@ for f in canvas_face.js; do
   fi
 done
 # 3. IDL-generated module skeletons, then the module bundle built from them
-python3 $WP/gen/gen_iface.py $WP/spec/storage.json "$tmp/storage.gen.js" gen/storage >/dev/null
-diff -q "$tmp/storage.gen.js" crates/diting_js/js/platform/gen/storage.gen.js >/dev/null \
-  || { echo "FAIL: crates/diting_js/js/platform/gen/storage.gen.js is stale vs gen_iface.py" >&2; fail=1; }
+# (Phase C3a: Storage/StorageEvent/CanvasObjects/CanvasState/Notification/Sensor/EditContext
+# moved to native Rust `diting_runtime::webidl::{canvas_api, sensor_notif_api, editctx_storage_api}`.)
 # 3a. the value-strategy modules (geometry, cssunit) carry their own truth
 # files; cssunit is the issue #67 gen-family pilot (ctor conversion preamble).
 gen_value() { # <spec> <name> <truth>

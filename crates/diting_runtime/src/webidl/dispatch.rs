@@ -43,6 +43,11 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::event_subclasses::event_sub_external_refs());
     refs.extend(super::value_families::value_family_external_refs());
     refs.extend(super::media_rtc_values::media_rtc_external_refs());
+    refs.extend(super::canvas_api::canvas_api_external_refs());
+    refs.extend(super::notification_api::notification_external_refs());
+    refs.extend(super::sensor_api::sensor_external_refs());
+    refs.extend(super::editctx_api::editctx_external_refs());
+    refs.extend(super::storage_api::storage_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
