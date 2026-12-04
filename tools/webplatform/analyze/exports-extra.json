@@ -5,9 +5,6 @@
     "__ditingReorderProto",
     "_markNativeProto"
   ],
-  "custom_elements.js": [
-    "__diting_ceBind"
-  ],
   "crypto_subtle.js": [
     "b64urlToBytes",
     "bytesToB64url",

@@ -142,6 +142,12 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::navigator_persona_d1m::navigator_persona_d1m_external_refs());
     refs.extend(super::css_rules_d1m::css_rules_d1m_external_refs());
     refs.extend(super::worker_d1m::worker_d1m_external_refs());
+    refs.extend(super::custom_elements_d1n::custom_elements_d1n_external_refs());
+    refs.extend(super::webgl_ext_d1n::webgl_ext_d1n_external_refs());
+    refs.extend(super::webgl_d1n::webgl_d1n_external_refs());
+    refs.extend(super::range_d1n::range_d1n_external_refs());
+    refs.extend(super::selection_d1n::selection_d1n_external_refs());
+    refs.extend(super::media_source_d1n::media_source_d1n_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

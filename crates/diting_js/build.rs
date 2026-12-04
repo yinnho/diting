@@ -73,11 +73,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // state included. domcore.js / event_hooks.js call the schedulers at
     // runtime from mutation hooks — order-free.
     ("animation_lifecycle.js", include_str!("js/animation_lifecycle.js")),
-    // Phase D1f: `install_element_internals` runs in native Rust right after
-    // `animation_lifecycle.js` (retired `element_internals.js`).
-    ("custom_elements.js", include_str!("js/custom_elements.js")),
-    // Phase D1a–D1l: 32 native Rust hooks run right after `custom_elements.js`
-    // (retired `named_access.js`, `iframe_registry.js`, `media_queries.js` + 31 earlier JS files).
+    // Phase D1a–D1n-1: `install_element_internals` + `install_custom_elements` + 32
+    // native Rust hooks run right after `animation_lifecycle.js` (retired
+    // `element_internals.js`, `custom_elements.js`, + 34 earlier JS files).
     // god-file split (刀54, timer wheel + macrotask trampoline belt): the
     // #38 sorted timer heap + patrol/arm/wake, the #30 macrotask trampoline
     // (drain/arm/run/window + #39 stall predicates + recover hook +
@@ -95,10 +93,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
     // the bitmap flush hook the host evaluates before a render.
     ("canvas2d.js", include_str!("js/canvas2d.js")),
-    // Phase D1j: `install_videoframe` runs in native Rust right after `canvas2d.js`
-    // (retired `videoframe.js`).
-    // god-file split: the WebGL context machinery (tables, state, 刀92 extension methods).
-    ("webgl.js", include_str!("js/webgl.js")),
+    // Phase D1j + D1n-1: `install_videoframe` + `install_webgl` run in native Rust
+    // right after `canvas2d.js` (retired `videoframe.js`, `webgl.js`).
     // (刀97) generated per-glyph canvas advance tables (Chrome 145 macOS
     // truth); measureText reads globalThis.__ditingFontMetrics at call time.
     ("font_metrics.js", include_str!("js/font_metrics.js")),
@@ -119,10 +115,11 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // indexeddb and crypto_subtle left bootstrap.js wholesale. All only
     // declare bindings at top level and touch bootstrap helpers at call time.
     ("audio.js", include_str!("js/audio.js")),
-    // Phase D1m-2: `install_worker` runs in native Rust right after `audio.js` (retired `worker.js`).
-    ("media_source.js", include_str!("js/media_source.js")),
+    // Phase D1m-2 + D1n-1: `install_worker` + `install_media_source` run in native Rust
+    // right after `audio.js` (retired `worker.js`, `media_source.js`).
     ("iframe_realm.js", include_str!("js/iframe_realm.js")),
-    ("range_selection.js", include_str!("js/range_selection.js")),
+    // Phase D1n-1: `install_range_selection` runs in native Rust right after
+    // `iframe_realm.js` (retired `range_selection.js`).
     ("indexeddb.js", include_str!("js/indexeddb.js")),
     // Phase C + D1c: `install_cookie_gate` + all 24 Phase C native WebIDL APIs
     // run in native Rust right after `indexeddb.js` (retired `cookie_gate.js` +
@@ -450,8 +447,7 @@ fn main() {
         }),
         ("animation_lifecycle.js", |cs, global| {
             diting_runtime::webidl::install_element_internals(cs, global);
-        }),
-        ("custom_elements.js", |cs, global| {
+            diting_runtime::webidl::install_custom_elements(cs, global);
             diting_runtime::webidl::install_named_access(cs, global);
             diting_runtime::webidl::install_insertion_prep(cs, global);
             diting_runtime::webidl::install_btoa_atob(cs, global);
@@ -496,6 +492,7 @@ fn main() {
         }),
         ("canvas2d.js", |cs, global| {
             diting_runtime::webidl::install_videoframe(cs, global);
+            diting_runtime::webidl::install_webgl(cs, global);
         }),
         ("font_metrics.js", |cs, global| {
             diting_runtime::webidl::install_cssom_sheets(cs, global);
@@ -514,6 +511,10 @@ fn main() {
         }),
         ("audio.js", |cs, global| {
             diting_runtime::webidl::install_worker(cs, global);
+            diting_runtime::webidl::install_media_source(cs, global);
+        }),
+        ("iframe_realm.js", |cs, global| {
+            diting_runtime::webidl::install_range_selection(cs, global);
         }),
         ("indexeddb.js", |cs, global| {
             diting_runtime::webidl::install_cookie_gate(cs, global);

@@ -35,6 +35,8 @@ pub mod css_rules_d1m;
 pub mod css_rules_parse_d1m;
 pub mod css_rules_sheet_d1m;
 pub mod cssom_sheets_d1h;
+pub mod custom_elements_core_d1n;
+pub mod custom_elements_d1n;
 pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
@@ -87,7 +89,9 @@ pub mod intersection_api;
 pub mod intl_date_d1m;
 pub mod media_queries_d1l;
 pub mod media_rtc_values;
+pub mod media_source_d1n;
 pub mod message_port_d1k;
+pub mod mp4_scan_d1n;
 pub mod named_access_d1l;
 pub mod nav_api_d1j;
 pub mod nav_core_d1j;
@@ -97,6 +101,7 @@ pub mod notification_api;
 pub mod path2d_d1j;
 pub mod plugins_d1h;
 pub mod prelude_bridge;
+pub mod range_d1n;
 pub mod reflect;
 pub mod reflect_elem_specs;
 pub mod registry;
@@ -105,6 +110,7 @@ pub mod runtime_shims;
 pub mod sanitizer_d1h;
 pub mod screen_cdp_d1h;
 pub mod script_prep_d1l;
+pub mod selection_d1n;
 pub mod sensor_api;
 pub mod serializer_d1m;
 pub mod speech_api;
@@ -131,6 +137,9 @@ pub mod value_families;
 pub mod videoframe_d1j;
 pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
+pub mod webgl_d1n;
+pub mod webgl_ext_d1n;
+pub mod webgl_tables_d1n;
 pub mod websocket_d1k;
 pub mod window_console_d1f;
 pub mod window_shims_d1d;
@@ -163,6 +172,7 @@ pub use css_dom_d1e::{
 pub use css_rects_d1f::{install_client_rects, install_css_register};
 pub use css_rules_sheet_d1m::install_css_rules;
 pub use cssom_sheets_d1h::{install_adopted_sheets, install_cssom_sheets};
+pub use custom_elements_d1n::install_custom_elements;
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
@@ -236,6 +246,7 @@ pub use install::{install_all, install_segment, patch_missing_segment};
 pub use intersection_api::install_intersection_api;
 pub use intl_date_d1m::install_intl_date_persona;
 pub use media_queries_d1l::install_media_queries;
+pub use media_source_d1n::install_media_source;
 pub use message_port_d1k::install_message_port;
 pub use named_access_d1l::install_named_access;
 pub use nav_api_d1j::install_navigation;
@@ -257,6 +268,7 @@ pub use runtime_shims::{
 pub use sanitizer_d1h::install_sanitizer;
 pub use screen_cdp_d1h::{install_cdp_emulation, install_screen_viewport};
 pub use script_prep_d1l::install_script_prep;
+pub use selection_d1n::install_range_selection;
 pub use sensor_api::install_sensor_api;
 pub use serializer_d1m::install_serializer;
 pub use speech_api::install_speech_api;
@@ -279,6 +291,7 @@ pub use webapi_takeovers::{
     install_idb_version_change_event, install_interest_for, install_native_clone_hooks,
     install_range_lift, install_text_cue, install_video_color_space,
 };
+pub use webgl_d1n::install_webgl;
 pub use websocket_d1k::install_websocket;
 pub use window_console_d1f::{
     install_console_face, install_error_report, install_location_face, install_scroll_family,
