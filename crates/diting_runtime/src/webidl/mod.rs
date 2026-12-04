@@ -39,12 +39,16 @@ pub mod dom_shims_d1d;
 pub mod dom_tokens_life_d1g;
 pub mod dom_ua_d1e;
 pub mod dom_wrap_sel_d1h;
+pub mod domhit_prep_d1j;
 pub mod domsmall_api;
+pub mod ed25519_d1j;
 pub mod editctx_api;
 pub mod elem_media_d1f;
+pub mod event_hooks_d1j;
 pub mod event_subclasses;
 pub mod events_handlers_d1g;
 pub mod extras_api_d1i;
+pub mod fetch_helpers_d1j;
 pub mod fetchapi_api;
 pub mod fetchbody;
 pub mod finalize;
@@ -53,6 +57,7 @@ pub mod finalize_patches;
 pub mod finalize_surface;
 pub mod finalize_sweeps;
 pub mod finalize_window;
+pub mod fingerprint_init_d1j;
 pub mod fontface_api;
 pub mod fontfaceset_api;
 pub mod forms_act_d1i;
@@ -66,7 +71,10 @@ pub mod inner_text_d1i;
 pub mod install;
 pub mod intersection_api;
 pub mod media_rtc_values;
+pub mod nav_api_d1j;
+pub mod nav_core_d1j;
 pub mod notification_api;
+pub mod path2d_d1j;
 pub mod plugins_d1h;
 pub mod prelude_bridge;
 pub mod reflect;
@@ -94,6 +102,7 @@ pub mod uievent_api;
 pub mod uievent_defs;
 pub mod url_doc_d1g;
 pub mod value_families;
+pub mod videoframe_d1j;
 pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
 pub mod window_console_d1f;
@@ -143,9 +152,12 @@ pub use dom_ua_d1e::{
     install_blob_urls, install_dom_query, install_interaction_handlers, install_ua_helpers,
 };
 pub use dom_wrap_sel_d1h::{install_domwrap, install_input_selection};
+pub use domhit_prep_d1j::{install_domhit, install_insertion_prep};
 pub use domsmall_api::install_domsmall_api;
+pub use ed25519_d1j::install_ed25519;
 pub use editctx_api::install_editctx_api;
 pub use elem_media_d1f::{install_element_internals, install_media_late};
+pub use event_hooks_d1j::install_event_hooks;
 pub use event_subclasses::install_event_subclasses;
 pub use events_handlers_d1g::{install_on_handlers_belt, install_pointer_touch};
 pub use extras_api_d1i::{
@@ -153,6 +165,7 @@ pub use extras_api_d1i::{
     CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,
     WebGlExtMember, WebGlExtSpec,
 };
+pub use fetch_helpers_d1j::install_fetch_helpers;
 pub use fetchapi_api::install_fetchapi_api;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
@@ -170,6 +183,7 @@ pub use finalize_window::{
     apply_native_final_sweep, apply_window_extras, apply_window_faces, apply_window_flags,
     apply_window_identity, install_and_run_window_accessors,
 };
+pub use fingerprint_init_d1j::{install_diting_init, install_fingerprint};
 pub use fontface_api::install_fontface_api;
 pub use forms_act_d1i::{install_form_activation, install_form_controls};
 pub use history_mo_d1i::{install_history_api, install_mutation_observer};
@@ -179,7 +193,9 @@ pub use htmlreflect_api::install_htmlreflect_api;
 pub use inner_text_d1i::install_inner_text;
 pub use install::{install_all, install_segment, patch_missing_segment};
 pub use intersection_api::install_intersection_api;
+pub use nav_api_d1j::install_navigation;
 pub use notification_api::install_notification_api;
+pub use path2d_d1j::install_path2d;
 pub use plugins_d1h::install_plugins;
 pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
@@ -203,6 +219,7 @@ pub use treewalker_api::install_treewalker_api;
 pub use uievent_api::install_uievent_api;
 pub use url_doc_d1g::{install_domdocurl, install_url_face};
 pub use value_families::install_value_families;
+pub use videoframe_d1j::install_videoframe;
 pub use webapi_shims_d1c::{
     install_cookie_gate, install_crypto_fallback, install_pi_attrs, install_speech_gaps,
     install_svg_tags,

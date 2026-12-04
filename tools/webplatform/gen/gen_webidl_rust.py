@@ -819,9 +819,6 @@ def generate_finalize():
                     src = open(os.path.join(root, fn), encoding="utf-8").read()
                     inames.update(rx1.findall(src))
                     inames.update(rx3.findall(src))
-    internal_names = sorted(n for n in inames if len(n) > 1)
-    internal_lines = [f"    {rust_str(n)}," for n in internal_names]
-
     # ---- Hide-priv prototype accessors (replaces hide_priv.js + hide_priv_extra.json) ----
     hide_priv_data = [
         ("AbortSignal", ["_reason"]),
@@ -863,6 +860,10 @@ def generate_finalize():
         ("WritableStream", ["_controller", "_locked", "_sink"]),
         ("XMLHttpRequest", ["_headers", "_method", "_responseHeaders", "_timedOut", "_timeoutTimer", "_url"]),
     ]
+    for _, vs in hide_priv_data:
+        inames.update(vs)
+    internal_names = sorted(n for n in inames if len(n) > 1)
+    internal_lines = [f"    {rust_str(n)}," for n in internal_names]
     hide_priv_lines = [
         f"    pl({rust_str(k)}, &[{', '.join(rust_str(x) for x in vs)}]),"
         for k, vs in hide_priv_data

@@ -41,10 +41,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase B3b + D1a + D1c + D1d + D1f + D1g: 15 native Rust hooks run right after
     // `bootstrap.js` (retired 15 JS files incl. `console_format.js`, `console_face.js`).
     ("event_classes.js", include_str!("js/event_classes.js")),
-    // Phase D1a + D1f + D1g + D1i: `install_lift_slot` + `install_error_face` +
-    // `install_abort_signals` + `install_inner_text` + `install_wrap_lifetime` run
-    // in native Rust right after `event_classes.js` (retired 5 JS files).
-    ("domhit.js", include_str!("js/domhit.js")),
+    // Phase D1a + D1f + D1g + D1i + D1j: `install_lift_slot` + `install_error_face` +
+    // `install_abort_signals` + `install_inner_text` + `install_wrap_lifetime` +
+    // `install_domhit` run in native Rust right after `event_classes.js` (retired 6 JS files).
     ("domcore.js", include_str!("js/domcore.js")),
     // Phase D1c + D1d + D1g + D1h: `install_domwrap`, `install_domtokenlist`,
     // `install_domdocurl`, `install_html_input_conv`, `install_domattr` run in
@@ -107,19 +106,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // is exports-extra-pinned for bootstrap's window-face getter;
     // __diting_launchQueue has zero readers and stays file-private.
     ("bchk_apis.js", include_str!("js/bchk_apis.js")),
-    // Phase D1h: `install_screen_viewport` runs in native Rust right after `bchk_apis.js`
-    // (retired `screen_viewport.js`).
-    // god-file split (刀24, fetch helper belt): byte codecs (base64 both
-    // ways, binary string, concat, ArrayBuffer view) + the wasm streaming
-    // fallback (+ its load-time install) + the WHATWG data: URL processor +
-    // percent-decode + the AbortSignal race + __recordFetchTiming + the
-    // guarded Headers polyfill. The two CDP intercept flags stay globalThis
-    // member installs. Runtime-only cross-file consumers (fetch.js, xhr.js,
-    // websocket.js, filereader.js, bootstrap's atob/init legs) — order-free;
-    // _percentDecodeToBytes is file-private (in-zone sole consumer).
-    ("fetch_helpers.js", include_str!("js/fetch_helpers.js")),
-    // Phase D1h + D1i: `install_history_api` + `install_structured_clone` run in
-    // native Rust right after `fetch_helpers.js` (retired `history_api.js`, `structured_clone.js`).
+    // Phase D1h + D1i + D1j: `install_screen_viewport` + `install_fetch_helpers` +
+    // `install_history_api` + `install_structured_clone` run in native Rust right after
+    // `bchk_apis.js` (retired 4 JS files incl. `fetch_helpers.js`).
     // god-file split (刀27, Intl/Date persona family): TZ/locale derivation
     // + Intl.DateTimeFormat proxy + Date prototype wall-clock wraps + the
     // __ditingNativeOf disguise map + the Function.prototype.toString
@@ -146,18 +135,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // at runtime; Rust entry points call globalThis._namedBoot
     // (analyzer-blind — pinned in exports-extra so the publish stays).
     ("named_access.js", include_str!("js/named_access.js")),
-    // god-file split (刀32, insertion preparation): the dynamic-insertion
-    // pipeline (subtree walk -> CE upgrades / script prep / stylesheet +
-    // style linking), <style>/<link> load-event faces, initial-parse
-    // stylesheet pass, parser-path script load/error events
-    // (globalThis.__fireParserScriptEvent — Rust scripts.rs, member
-    // install). domcore.js's hooks call every face at runtime;
-    // __prepareInitialStylesheets is also called via injected bare
-    // identifier (analyzer-blind — pinned in exports-extra).
-    ("insertion_prep.js", include_str!("js/insertion_prep.js")),
-    // Phase D1a + D1d + D1h: `install_btoa_atob` + `install_css_style_decl` +
-    // `install_css_static_face` run in native Rust right after `insertion_prep.js`
-    // (retired `btoa_atob.js`, `css_style_decl.js`, `css_static_face.js`).
+    // Phase D1a + D1d + D1h + D1j: `install_insertion_prep` + `install_btoa_atob` +
+    // `install_css_style_decl` + `install_css_static_face` run in native Rust right
+    // after `named_access.js` (retired 4 JS files incl. `insertion_prep.js`).
     // god-file split (刀36, iframe registration): the browsing-context
     // registry — insertion-time registration (numeric window indexing in
     // tree order), srcdoc script runs as a document load, insertion starts
@@ -165,16 +145,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // __iframeBlankLoad) call the walkers at runtime; _loadIframeSrc is an
     // instance member. Registry is file-private.
     ("iframe_registry.js", include_str!("js/iframe_registry.js")),
-    // Phase D1a + D1c + D1d + D1e + D1f + D1g + D1i: 19 native Rust hooks run right
-    // after `iframe_registry.js` (retired 20 JS files incl. `mutation_observer.js`,
-    // `form_controls.js`, `form_activation.js`).
-    // god-file split (刀63, persona fingerprint): _fpRand/_fpPlatform/
-    // _getFp/_fp + the mutable seed/cache pair. bootstrap's init and
-    // persona-apply WRITE _fpSeed/_fpCache through the a()-published
-    // accessors (sloppy global assignment routes into the setters);
-    // consumers (audio/bchk/canvas2d/nav_persona/perf/uadata/webrtc) read
-    // at runtime. Pins _getFp/_fpCache/_fpSeed flipped here (刀52).
-    ("fingerprint.js", include_str!("js/fingerprint.js")),
+    // Phase D1a + D1c + D1d + D1e + D1f + D1g + D1i + D1j: 20 native Rust hooks run right
+    // after `iframe_registry.js` (retired 21 JS files incl. `fingerprint.js`).
     // god-file split (刀64, media queries): persona/mobile/touch tables,
     // __diting_mqRecompute fold, _mqExpr/_mqClause/_mqMatches parser trio,
     // MediaQueryList + registry, __diting_mqFlush pump, matchMedia face.
@@ -182,19 +154,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // globalThis hooks at runtime;
     // tables publish via d(). Marking travels (install-site wrapper, 刀22).
     ("media_queries.js", include_str!("js/media_queries.js")),
-    // Phase D1h: `install_cdp_emulation` runs in native Rust right after `media_queries.js`
-    // (retired `cdp_emulation.js`).
-    // god-file split (刀88, per-realm initializer): __diting_init — the
-    // whole per-realm setup Rust calls after every context restore (fp
-    // seed redraw, on*/viewport accessor re-installs, persona, SAB
-    // intrinsic delete, NavigationTiming seeding, the interface hide
-    // belt, self-delete). Free names accessor/d()-mediated at call time;
-    // nothing captured at load; the install changes no visibility window
-    // (hide-list capture runs at bootstrap's load; init self-deletes).
-    ("diting_init.js", include_str!("js/diting_init.js")),
-    // Phase D1a + D1e + D1g + D1h: `install_blob_urls` + `install_input_selection` +
-    // `install_on_handlers_belt` run in native Rust right after `diting_init.js`
-    // (retired `blob_urls.js`, `input_selection.js`, `response_methods.js`, `on_handlers.js`).
+    // Phase D1a + D1e + D1g + D1h + D1j: `install_cdp_emulation` + `install_diting_init` +
+    // `install_blob_urls` + `install_input_selection` + `install_on_handlers_belt` run in
+    // native Rust right after `media_queries.js` (retired 6 JS files incl. `diting_init.js`).
     // god-file split (刀54, timer wheel + macrotask trampoline belt): the
     // #38 sorted timer heap + patrol/arm/wake, the #30 macrotask trampoline
     // (drain/arm/run/window + #39 stall predicates + recover hook +
@@ -227,17 +189,14 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     ("navigator_persona.js", include_str!("js/navigator_persona.js")),
     // god-file split: the canvas font shorthand parser (刀117), call-time only.
     ("canvas_font.js", include_str!("js/canvas_font.js")),
-    // god-file split (刀7, Path2D family): the guarded install — subpaths in
-    // user space, the SVG path-data constructor parser, addPath. Sits before
-    // canvas2d.js, whose context methods construct Path2D at call time
-    // (_p2d()/beginPath).
-    ("path2d.js", include_str!("js/path2d.js")),
+    // Phase D1j: `install_path2d` runs in native Rust right after `canvas_font.js`
+    // (retired `path2d.js`).
     // god-file split: the canvas 2D family — TextMetrics, the _Canvas2D class
     // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
     // the bitmap flush hook the host evaluates before a render.
     ("canvas2d.js", include_str!("js/canvas2d.js")),
-    // god-file split: VideoFrame (刀67) — before videoframe_gaps.js and the sweeps.
-    ("videoframe.js", include_str!("js/videoframe.js")),
+    // Phase D1j: `install_videoframe` runs in native Rust right after `canvas2d.js`
+    // (retired `videoframe.js`).
     // god-file split: the WebGL context machinery (tables, state, 刀92 extension methods).
     ("webgl.js", include_str!("js/webgl.js")),
     // (刀97) generated per-glyph canvas advance tables (Chrome 145 macOS
@@ -274,7 +233,8 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Touches _OPS and __diting_clone_hooks only at call time; basic
     // getRandomValues/randomUUID stay in bootstrap.
     ("crypto_subtle.js", include_str!("js/crypto_subtle.js")),
-    ("ed25519.js", include_str!("js/ed25519.js")),
+    // Phase D1j: `install_ed25519` runs in native Rust right after `crypto_subtle.js`
+    // (retired `ed25519.js`).
     // #236 absorption split: the XHR family moved out of bootstrap.js
     // wholesale — consumes the fetch shim closure and the initiator-hint
     // var fetch.js defined, both at class-definition and at send() time.
@@ -315,16 +275,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // BEFORE stub_members so the FeaturePolicy method takeover wins the
     // fill-if-missing pass.
     ("document_gaps.js", include_str!("js/document_gaps.js")),
-    // Phase D1a: `install_range_lift` runs in native Rust right after `document_gaps.js`
-    // (retired `range_lift.js`).
-    ("navigation.js", include_str!("js/navigation.js")),
-    // Phase D1a + D1f: `install_client_rects` + `install_native_clone_hooks` run in
-    // native Rust right after `navigation.js` (retired `client_rects.js`, `native_clone.js`).
-    // Host hooks for the native EventTarget core (needs Node/Event from bootstrap).
-    ("event_hooks.js", include_str!("js/event_hooks.js")),
-    // Phase B + D1a + D1b + D1c + D1h + D1i: ALL post-event_hooks native Rust passes
-    // run right after `event_hooks.js` (retired 21 JS files incl. `webgl_ext.js`,
-    // `sanitizer.js`, `svg_filters.js` — ZERO generated JS files left!).
+    // Phase B + D1a + D1b + D1c + D1f + D1h + D1i + D1j: `install_range_lift`,
+    // `install_navigation`, `install_client_rects`, `install_native_clone_hooks`,
+    // `install_event_hooks`, and ALL post-event_hooks native Rust passes run right
+    // after `document_gaps.js` (retired 26 JS files incl. `navigation.js`, `event_hooks.js`).
     // Chrome 157 sync HTML insertion (setHTML and the *HTML twins).
     ("html_insert.js", include_str!("js/html_insert.js")),
     // Phase B + D1c: `install_pi_attrs` + final Rust sweep hooks run right after
@@ -586,6 +540,7 @@ fn main() {
             diting_runtime::webidl::install_abort_signals(cs, global);
             diting_runtime::webidl::install_inner_text(cs, global);
             diting_runtime::webidl::install_wrap_lifetime(cs, global);
+            diting_runtime::webidl::install_domhit(cs, global);
         }),
         ("domcore.js", |cs, global| {
             diting_runtime::webidl::install_domwrap(cs, global);
@@ -610,8 +565,7 @@ fn main() {
         }),
         ("bchk_apis.js", |cs, global| {
             diting_runtime::webidl::install_screen_viewport(cs, global);
-        }),
-        ("fetch_helpers.js", |cs, global| {
+            diting_runtime::webidl::install_fetch_helpers(cs, global);
             diting_runtime::webidl::install_history_api(cs, global);
             diting_runtime::webidl::install_structured_clone(cs, global);
         }),
@@ -622,7 +576,8 @@ fn main() {
         ("animation_lifecycle.js", |cs, global| {
             diting_runtime::webidl::install_element_internals(cs, global);
         }),
-        ("insertion_prep.js", |cs, global| {
+        ("named_access.js", |cs, global| {
+            diting_runtime::webidl::install_insertion_prep(cs, global);
             diting_runtime::webidl::install_btoa_atob(cs, global);
             diting_runtime::webidl::install_css_style_decl(cs, global);
             diting_runtime::webidl::install_css_static_face(cs, global);
@@ -647,11 +602,11 @@ fn main() {
             diting_runtime::webidl::install_form_activation(cs, global);
             diting_runtime::webidl::install_form_state(cs, global);
             diting_runtime::webidl::install_dom_query(cs, global);
+            diting_runtime::webidl::install_fingerprint(cs, global);
         }),
         ("media_queries.js", |cs, global| {
             diting_runtime::webidl::install_cdp_emulation(cs, global);
-        }),
-        ("diting_init.js", |cs, global| {
+            diting_runtime::webidl::install_diting_init(cs, global);
             diting_runtime::webidl::install_blob_urls(cs, global);
             diting_runtime::webidl::install_input_selection(cs, global);
             diting_runtime::webidl::install_on_handlers_belt(cs, global);
@@ -659,6 +614,12 @@ fn main() {
         ("script_prep.js", |cs, global| {
             diting_runtime::webidl::install_plugins(cs, global);
             diting_runtime::webidl::install_uadata(cs, global);
+        }),
+        ("canvas_font.js", |cs, global| {
+            diting_runtime::webidl::install_path2d(cs, global);
+        }),
+        ("canvas2d.js", |cs, global| {
+            diting_runtime::webidl::install_videoframe(cs, global);
         }),
         ("font_metrics.js", |cs, global| {
             diting_runtime::webidl::install_cssom_sheets(cs, global);
@@ -700,6 +661,9 @@ fn main() {
             diting_runtime::webidl::install_htmlmedia_api(cs, global);
             diting_runtime::webidl::install_htmlreflect_api(cs, global, webapi_reflect::PLAN);
         }),
+        ("crypto_subtle.js", |cs, global| {
+            diting_runtime::webidl::install_ed25519(cs, global);
+        }),
         ("performance.js", |cs, global| {
             diting_runtime::webidl::apply_window_faces(cs, global);
         }),
@@ -715,12 +679,10 @@ fn main() {
         }),
         ("document_gaps.js", |cs, global| {
             diting_runtime::webidl::install_range_lift(cs, global);
-        }),
-        ("navigation.js", |cs, global| {
+            diting_runtime::webidl::install_navigation(cs, global);
             diting_runtime::webidl::install_client_rects(cs, global);
             diting_runtime::webidl::install_native_clone_hooks(cs, global);
-        }),
-        ("event_hooks.js", |cs, global| {
+            diting_runtime::webidl::install_event_hooks(cs, global);
             diting_runtime::webidl::install_video_color_space(cs, global);
             diting_runtime::webidl::install_idb_version_change_event(cs, global);
             diting_runtime::webidl::install_webgl_ext(cs, global);

@@ -109,6 +109,15 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::forms_act_d1i::forms_act_d1i_external_refs());
     refs.extend(super::history_mo_d1i::history_mo_d1i_external_refs());
     refs.extend(super::inner_text_d1i::inner_text_d1i_external_refs());
+    refs.extend(super::fingerprint_init_d1j::fingerprint_init_d1j_external_refs());
+    refs.extend(super::domhit_prep_d1j::domhit_prep_d1j_external_refs());
+    refs.extend(super::event_hooks_d1j::event_hooks_d1j_external_refs());
+    refs.extend(super::nav_core_d1j::nav_core_d1j_external_refs());
+    refs.extend(super::nav_api_d1j::nav_api_d1j_external_refs());
+    refs.extend(super::fetch_helpers_d1j::fetch_helpers_d1j_external_refs());
+    refs.extend(super::ed25519_d1j::ed25519_d1j_external_refs());
+    refs.extend(super::videoframe_d1j::videoframe_d1j_external_refs());
+    refs.extend(super::path2d_d1j::path2d_d1j_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
