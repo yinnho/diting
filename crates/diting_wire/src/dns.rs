@@ -8,6 +8,7 @@ use std::{
 mod gai;
 mod resolve;
 
+
 pub use self::{
     gai::GaiResolver,
     resolve::{Addrs, IntoResolve, Name, Resolve, Resolving},

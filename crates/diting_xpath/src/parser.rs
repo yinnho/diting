@@ -4,12 +4,12 @@
 
 use diting_markup5ever::{LocalName, Namespace, Prefix, QualName};
 
+use crate::NamespaceResolver;
 use crate::ast::{
     Axis, BinaryOperator, CoreFunction, Expression, FilterExpression, KindTest, Literal,
     LocationStepExpression, NodeTest, PathExpression, PredicateListExpression,
 };
-use crate::tokenizer::{tokenize, Error as TokenizerError, LiteralToken, OperatorToken, Token};
-use crate::NamespaceResolver;
+use crate::tokenizer::{Error as TokenizerError, LiteralToken, OperatorToken, Token, tokenize};
 
 #[derive(Clone, Debug)]
 pub enum Error {
@@ -612,7 +612,7 @@ impl<'a> From<LiteralToken<'a>> for Literal {
 // Test functions to verify the parsers:
 #[cfg(test)]
 mod tests {
-    use diting_markup5ever::{local_name, namespace_prefix, ns, LocalName, QualName};
+    use diting_markup5ever::{LocalName, QualName, local_name, namespace_prefix, ns};
 
     use super::*;
     use crate::NamespaceResolver;

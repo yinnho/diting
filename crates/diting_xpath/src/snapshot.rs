@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use diting_markup5ever::{namespace_url, ns, LocalName, Namespace, Prefix};
+use diting_markup5ever::{LocalName, Namespace, Prefix, namespace_url, ns};
 
 use crate::{
-    evaluate_parsed_xpath, parse, Attribute, Document, Dom, Element, NamespaceResolver, Node,
-    ProcessingInstruction, Value,
+    Attribute, Document, Dom, Element, NamespaceResolver, Node, ProcessingInstruction, Value,
+    evaluate_parsed_xpath, parse,
 };
 use crate::{Error as EvaluationError, ParserError};
 

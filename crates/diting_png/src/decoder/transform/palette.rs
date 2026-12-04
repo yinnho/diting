@@ -124,3 +124,5 @@ fn expand_paletted_into_rgba8(
         chunk.copy_from_slice(&rgba_palette[i as usize]);
     });
 }
+
+

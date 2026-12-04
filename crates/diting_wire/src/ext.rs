@@ -82,6 +82,7 @@ pub(crate) trait UriExt {
     /// Returns the port of the URI, or the default port for the scheme if none is specified.
     fn port_or_default(&self) -> u16;
 
+
     /// Returns the username and password from the URI's userinfo, if present.
     fn userinfo(&self) -> (Option<&str>, Option<&str>);
 
@@ -125,6 +126,7 @@ impl UriExt for Uri {
             _ => 80u16,
         }
     }
+
 
     fn userinfo(&self) -> (Option<&str>, Option<&str>) {
         self.authority()

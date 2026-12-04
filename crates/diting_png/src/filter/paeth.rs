@@ -342,3 +342,5 @@ pub(super) fn unfilter(tbpp: BytesPerPixel, previous: &[u8], current: &mut [u8])
         }
     }
 }
+
+

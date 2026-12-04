@@ -26,6 +26,7 @@ pub(crate) trait Http1Transaction {
 
     type Outgoing: Default;
 
+
     fn parse(
         bytes: &mut BytesMut,
         ctx: ParseContext<'_>,

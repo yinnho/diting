@@ -292,6 +292,7 @@ mod rewind {
                 inner: io,
             }
         }
+
     }
 
     impl<T> AsyncRead for Rewind<T>
@@ -359,4 +360,5 @@ mod rewind {
             self.inner.is_write_vectored()
         }
     }
+
 }

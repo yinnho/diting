@@ -45,32 +45,29 @@ impl<R: RegExp> Component<R> {
         let (regexp_string, name_list) =
             generate_regular_expression_and_name_list(&part_list, &options);
         let flags = if options.ignore_case { "ui" } else { "u" };
-        let regexp = R::parse(&regexp_string, flags)
-            .map(std::rc::Rc::new)
-            .map_err(|e| {
-                let _ = e;
-                // diting: liburlpattern reports the first individually-invalid regexp
-                // group — probe the parts in order to find it (measured wording). The
-                // error surfaces at transpose time, after the caller-side wrap point,
-                // so the wrap is baked in here.
-                let detail = 'detail: {
-                    for part in &part_list {
-                        if part.kind == PartType::Regexp
-                            && R::parse(&format!("^(?:{})$", part.value), "u").is_err()
-                        {
-                            break 'detail format!(
-                                "Custom regular expression group '{}' is invalid.",
-                                part.value
-                            );
-                        }
+        let regexp = R::parse(&regexp_string, flags).map(std::rc::Rc::new).map_err(|e| {
+            let _ = e;
+            // diting: liburlpattern reports the first individually-invalid regexp
+            // group — probe the parts in order to find it (measured wording). The
+            // error surfaces at transpose time, after the caller-side wrap point,
+            // so the wrap is baked in here.
+            let detail = 'detail: {
+                for part in &part_list {
+                    if part.kind == PartType::Regexp
+                        && R::parse(&format!("^(?:{})$", part.value), "u").is_err()
+                    {
+                        break 'detail format!(
+                            "Custom regular expression group '{}' is invalid.",
+                            part.value
+                        );
                     }
-                    format!("Custom regular expression group '{regexp_string}' is invalid.")
-                };
-                wrap(Error::Message(detail))
-            });
+                }
+                format!("Custom regular expression group '{regexp_string}' is invalid.")
+            };
+            wrap(Error::Message(detail))
+        });
         let pattern_string = generate_pattern_string(&part_list, &options);
-        let matcher =
-            generate_matcher::<R>(&part_list, &options, flags, regexp.as_ref().ok().cloned());
+        let matcher = generate_matcher::<R>(&part_list, &options, flags, regexp.as_ref().ok().cloned());
         Ok(Component {
             pattern_string,
             regexp,
@@ -369,9 +366,7 @@ fn generate_matcher<R: RegExp>(
         // may the component's own compile be shared.
         rest => {
             if !reduced {
-                InnerMatcher::RegExp {
-                    regexp: shared_regexp,
-                }
+                InnerMatcher::RegExp { regexp: shared_regexp }
             } else {
                 let (regexp_string, _) = generate_regular_expression_and_name_list(rest, options);
                 InnerMatcher::RegExp {

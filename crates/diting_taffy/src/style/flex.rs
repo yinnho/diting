@@ -1,8 +1,5 @@
 //! Style types for Flexbox layout
-use super::{
-    AlignContent, AlignItems, AlignSelf, CoreStyle, Dimension, JustifyContent, LengthPercentage,
-    Style,
-};
+use super::{AlignContent, AlignItems, AlignSelf, CoreStyle, Dimension, JustifyContent, LengthPercentage, Style};
 use crate::geometry::Size;
 
 /// The set of styles required for a Flexbox container
@@ -135,6 +132,8 @@ impl FlexWrap {
     }
 }
 
+
+
 /// The direction of the flexbox layout main axis.
 ///
 /// There are always two perpendicular layout axes: main (or primary) and cross (or secondary).
@@ -166,6 +165,7 @@ pub enum FlexDirection {
     /// Items will be added from bottom to top in a column.
     ColumnReverse,
 }
+
 
 impl FlexDirection {
     #[inline]
@@ -214,3 +214,4 @@ impl FlexDirection {
         }
     }
 }
+

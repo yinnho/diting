@@ -2,8 +2,7 @@
 //! in just 64 bits. Wrapped by types in the `super::dimension` and `super::grid` modules.
 use super::LengthPercentage;
 use crate::style_helpers::{
-    FromFr, FromLength, FromPercent, TaffyAuto, TaffyFitContent, TaffyMaxContent, TaffyMinContent,
-    TaffyZero,
+    FromFr, FromLength, FromPercent, TaffyAuto, TaffyFitContent, TaffyMaxContent, TaffyMinContent, TaffyZero,
 };
 
 /// Note: these two functions are copied directly from the std (core) library. But by duplicating them
@@ -25,12 +24,14 @@ mod compat {
         unsafe { core::mem::transmute(v) }
     }
 
+
     /// Tag a pointer exposing provenance (works back to Rust 1.0)
     #[inline(always)]
     #[cfg(target_pointer_width = "64")]
     pub fn tag_ptr(ptr: *const (), tag: usize) -> *const () {
         (ptr as usize | tag) as *const ()
     }
+
 
     /// Clear the tag bits of a pointer exposing provenance (works back to Rust 1.0)
     #[inline(always)]
@@ -108,6 +109,8 @@ mod inner {
         pub(super) fn value(self) -> f32 {
             f32_from_bits((self.tagged_ptr as usize >> 32) as u32)
         }
+
+
     }
 }
 
@@ -137,19 +140,13 @@ mod inner {
         /// Construct a `CompactLengthInner` from a tag and numeric value
         #[inline(always)]
         pub(super) const fn from_val(val: f32, tag: usize) -> Self {
-            Self {
-                ptr: f32_to_bits(val) as usize as *const (),
-                tag,
-            }
+            Self { ptr: f32_to_bits(val) as usize as *const (), tag }
         }
 
         /// Construct a `CompactLengthInner` from only a tag
         #[inline(always)]
         pub(super) const fn from_tag(tag: usize) -> Self {
-            Self {
-                ptr: 0 as *const (),
-                tag,
-            }
+            Self { ptr: 0 as *const (), tag }
         }
 
         /// Get the calc tag (low 3 bits)
@@ -176,6 +173,8 @@ mod inner {
         pub(super) fn value(self) -> f32 {
             f32_from_bits(self.ptr as u32)
         }
+
+
     }
 }
 
@@ -282,10 +281,7 @@ impl CompactLength {
     pub fn fit_content_calc(ptr: *const ()) -> Self {
         assert_ne!(ptr as u64, 0);
         assert_eq!(ptr as u64 & 0b111, 0);
-        Self(CompactLengthInner::from_ptr(
-            ptr,
-            Self::FIT_CONTENT_CALC_TAG,
-        ))
+        Self(CompactLengthInner::from_ptr(ptr, Self::FIT_CONTENT_CALC_TAG))
     }
 
     /// The dimension should be automatically computed according to algorithm-specific rules
@@ -328,10 +324,7 @@ impl CompactLength {
     /// by the min-content and max-content sizes.
     #[inline(always)]
     pub const fn fit_content_px(limit: f32) -> Self {
-        Self(CompactLengthInner::from_val(
-            limit,
-            Self::FIT_CONTENT_PX_TAG,
-        ))
+        Self(CompactLengthInner::from_val(limit, Self::FIT_CONTENT_PX_TAG))
     }
 
     /// The size should be computed according to the "fit content" formula:
@@ -345,10 +338,7 @@ impl CompactLength {
     /// by the min-content and max-content sizes.
     #[inline(always)]
     pub const fn fit_content_percent(limit: f32) -> Self {
-        Self(CompactLengthInner::from_val(
-            limit,
-            Self::FIT_CONTENT_PERCENT_TAG,
-        ))
+        Self(CompactLengthInner::from_val(limit, Self::FIT_CONTENT_PERCENT_TAG))
     }
 
     /// The size should be computed according to the "fit content" formula:
@@ -465,28 +455,22 @@ impl CompactLength {
     /// Returns true if the value is a fit-content(...) value
     #[inline(always)]
     pub fn is_fit_content(self) -> bool {
-        matches!(
-            self.tag(),
-            Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG
-        ) || self.is_fit_content_calc()
+        matches!(self.tag(), Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG) || self.is_fit_content_calc()
     }
 
     /// Returns true if the value is min-content, max-content, fit-content, fit-content(...), or stretch
     #[inline(always)]
     pub fn is_sizing_keyword(self) -> bool {
-        const MASK: usize = CompactLength::NON_POINTER_BIT
-            | CompactLength::KEYWORD_BIT
-            | CompactLength::SIZING_KEYWORD_BIT;
+        const MASK: usize =
+            CompactLength::NON_POINTER_BIT | CompactLength::KEYWORD_BIT | CompactLength::SIZING_KEYWORD_BIT;
         self.tag() & MASK == MASK || self.is_fit_content_calc()
     }
 
     /// Returns true if the value is max-content or a fit-content(...) value
     #[inline(always)]
     pub fn is_max_or_fit_content(self) -> bool {
-        matches!(
-            self.tag(),
-            Self::MAX_CONTENT_TAG | Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG
-        ) || self.is_fit_content_calc()
+        matches!(self.tag(), Self::MAX_CONTENT_TAG | Self::FIT_CONTENT_PX_TAG | Self::FIT_CONTENT_PERCENT_TAG)
+            || self.is_fit_content_calc()
     }
 
     /// Returns true if the max track sizing function is `MaxContent`, `FitContent` or `Auto` else false.
@@ -590,3 +574,6 @@ impl TaffyFitContent for CompactLength {
         }
     }
 }
+
+
+

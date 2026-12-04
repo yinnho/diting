@@ -22,6 +22,7 @@ impl FromPercent for LengthPercentage {
     }
 }
 
+
 impl LengthPercentage {
     /// An absolute length in some abstract units. Users of Taffy may define what they correspond
     /// to in their application (pixels, logical pixels, mm, etc) as they see fit.
@@ -110,6 +111,7 @@ impl From<ExpandedLengthPercentage> for LengthPercentage {
     }
 }
 
+
 /// A unit of linear measurement
 ///
 /// This is commonly combined with [`Rect`], [`Point`](crate::geometry::Point) and [`Size<T>`](crate::geometry::Size).
@@ -136,6 +138,7 @@ impl From<LengthPercentage> for LengthPercentageAuto {
         Self(input.0)
     }
 }
+
 
 impl LengthPercentageAuto {
     /// An absolute length in some abstract units. Users of Taffy may define what they correspond
@@ -188,11 +191,7 @@ impl LengthPercentageAuto {
     ///   - Some(resolved) using the provided context for Percent variants
     ///   - None for Auto variants
     #[inline(always)]
-    pub fn resolve_to_option(
-        self,
-        context: f32,
-        calc_resolver: impl Fn(*const (), f32) -> f32,
-    ) -> Option<f32> {
+    pub fn resolve_to_option(self, context: f32, calc_resolver: impl Fn(*const (), f32) -> f32) -> Option<f32> {
         match self.0.tag() {
             CompactLength::LENGTH_TAG => Some(self.0.value()),
             CompactLength::PERCENT_TAG => Some(context * self.0.value()),
@@ -262,6 +261,7 @@ impl From<ExpandedLengthPercentageAuto> for LengthPercentageAuto {
     }
 }
 
+
 /// A unit of linear measurement
 ///
 /// This is commonly combined with [`Rect`], [`Point`](crate::geometry::Point) and [`Size<T>`](crate::geometry::Size).
@@ -293,6 +293,7 @@ impl From<LengthPercentageAuto> for Dimension {
         Self(input.0)
     }
 }
+
 
 impl Dimension {
     /// An absolute length in some abstract units. Users of Taffy may define what they correspond
@@ -473,14 +474,10 @@ impl Dimension {
             CompactLength::MIN_CONTENT_TAG => ExpandedDimension::MinContent,
             CompactLength::MAX_CONTENT_TAG => ExpandedDimension::MaxContent,
             CompactLength::FIT_CONTENT_PX_TAG => ExpandedDimension::FitContentPx(self.0.value()),
-            CompactLength::FIT_CONTENT_PERCENT_TAG => {
-                ExpandedDimension::FitContentPercent(self.0.value())
-            }
+            CompactLength::FIT_CONTENT_PERCENT_TAG => ExpandedDimension::FitContentPercent(self.0.value()),
             CompactLength::FIT_CONTENT_KEYWORD_TAG => ExpandedDimension::FitContent,
             #[cfg(feature = "calc")]
-            _ if self.0.is_fit_content_calc() => {
-                ExpandedDimension::FitContentCalc(self.0.calc_value())
-            }
+            _ if self.0.is_fit_content_calc() => ExpandedDimension::FitContentCalc(self.0.calc_value()),
             CompactLength::STRETCH_TAG => ExpandedDimension::Stretch,
             CompactLength::CONTENT_TAG => ExpandedDimension::Content,
             #[cfg(feature = "calc")]
@@ -552,6 +549,7 @@ impl From<ExpandedDimension> for Dimension {
     }
 }
 
+
 impl Rect<Dimension> {
     /// Create a new Rect with length values
     #[must_use]
@@ -575,3 +573,4 @@ impl Rect<Dimension> {
         }
     }
 }
+

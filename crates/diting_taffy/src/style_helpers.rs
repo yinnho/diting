@@ -8,8 +8,8 @@ use crate::{
 use crate::{
     geometry::MinMax,
     style::{
-        GridTemplateComponent, GridTemplateRepetition, MaxTrackSizingFunction,
-        MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
+        GridTemplateComponent, GridTemplateRepetition, MaxTrackSizingFunction, MinTrackSizingFunction, RepetitionCount,
+        TrackSizingFunction,
     },
     util::sys::Vec,
     CheapCloneStr,
@@ -20,10 +20,7 @@ use core::fmt::Debug;
 /// Returns an auto-repeated track definition
 #[cfg(feature = "grid")]
 #[inline(always)]
-pub fn repeat<Input, S>(
-    repetition_kind: Input,
-    tracks: Vec<TrackSizingFunction>,
-) -> GridTemplateComponent<S>
+pub fn repeat<Input, S>(repetition_kind: Input, tracks: Vec<TrackSizingFunction>) -> GridTemplateComponent<S>
 where
     Input: TryInto<RepetitionCount>,
     <Input as TryInto<RepetitionCount>>::Error: Debug,
@@ -90,11 +87,7 @@ where
     Input: Into<f64> + Copy,
     Output: From<MinMax<MinTrackSizingFunction, MaxTrackSizingFunction>>,
 {
-    MinMax {
-        min: zero(),
-        max: fr(flex_fraction),
-    }
-    .into()
+    MinMax { min: zero(), max: fr(flex_fraction) }.into()
 }
 
 /// Returns the zero value for that type
@@ -115,10 +108,7 @@ impl<T: TaffyZero> TaffyZero for Option<T> {
     const ZERO: Option<T> = Some(T::ZERO);
 }
 impl<T: TaffyZero> TaffyZero for Point<T> {
-    const ZERO: Point<T> = Point {
-        x: T::ZERO,
-        y: T::ZERO,
-    };
+    const ZERO: Point<T> = Point { x: T::ZERO, y: T::ZERO };
 }
 impl<T: TaffyZero> Point<T> {
     /// Returns a Point where both the x and y values are the zero value of the contained type
@@ -129,10 +119,7 @@ impl<T: TaffyZero> Point<T> {
     }
 }
 impl<T: TaffyZero> TaffyZero for Line<T> {
-    const ZERO: Line<T> = Line {
-        start: T::ZERO,
-        end: T::ZERO,
-    };
+    const ZERO: Line<T> = Line { start: T::ZERO, end: T::ZERO };
 }
 impl<T: TaffyZero> Line<T> {
     /// Returns a Line where both the start and end values are the zero value of the contained type
@@ -143,10 +130,7 @@ impl<T: TaffyZero> Line<T> {
     }
 }
 impl<T: TaffyZero> TaffyZero for Size<T> {
-    const ZERO: Size<T> = Size {
-        width: T::ZERO,
-        height: T::ZERO,
-    };
+    const ZERO: Size<T> = Size { width: T::ZERO, height: T::ZERO };
 }
 impl<T: TaffyZero> Size<T> {
     /// Returns a Size where both the width and height values are the zero value of the contained type
@@ -157,12 +141,7 @@ impl<T: TaffyZero> Size<T> {
     }
 }
 impl<T: TaffyZero> TaffyZero for Rect<T> {
-    const ZERO: Rect<T> = Rect {
-        left: T::ZERO,
-        right: T::ZERO,
-        top: T::ZERO,
-        bottom: T::ZERO,
-    };
+    const ZERO: Rect<T> = Rect { left: T::ZERO, right: T::ZERO, top: T::ZERO, bottom: T::ZERO };
 }
 impl<T: TaffyZero> Rect<T> {
     /// Returns a Rect where the left, right, top, and bottom values are all the zero value of the contained type
@@ -188,10 +167,7 @@ impl<T: TaffyAuto> TaffyAuto for Option<T> {
     const AUTO: Option<T> = Some(T::AUTO);
 }
 impl<T: TaffyAuto> TaffyAuto for Point<T> {
-    const AUTO: Point<T> = Point {
-        x: T::AUTO,
-        y: T::AUTO,
-    };
+    const AUTO: Point<T> = Point { x: T::AUTO, y: T::AUTO };
 }
 impl<T: TaffyAuto> Point<T> {
     /// Returns a Point where both the x and y values are the auto value of the contained type
@@ -202,10 +178,7 @@ impl<T: TaffyAuto> Point<T> {
     }
 }
 impl<T: TaffyAuto> TaffyAuto for Line<T> {
-    const AUTO: Line<T> = Line {
-        start: T::AUTO,
-        end: T::AUTO,
-    };
+    const AUTO: Line<T> = Line { start: T::AUTO, end: T::AUTO };
 }
 impl<T: TaffyAuto> Line<T> {
     /// Returns a Line where both the start and end values are the auto value of the contained type
@@ -216,10 +189,7 @@ impl<T: TaffyAuto> Line<T> {
     }
 }
 impl<T: TaffyAuto> TaffyAuto for Size<T> {
-    const AUTO: Size<T> = Size {
-        width: T::AUTO,
-        height: T::AUTO,
-    };
+    const AUTO: Size<T> = Size { width: T::AUTO, height: T::AUTO };
 }
 impl<T: TaffyAuto> Size<T> {
     /// Returns a Size where both the width and height values are the auto value of the contained type
@@ -230,12 +200,7 @@ impl<T: TaffyAuto> Size<T> {
     }
 }
 impl<T: TaffyAuto> TaffyAuto for Rect<T> {
-    const AUTO: Rect<T> = Rect {
-        left: T::AUTO,
-        right: T::AUTO,
-        top: T::AUTO,
-        bottom: T::AUTO,
-    };
+    const AUTO: Rect<T> = Rect { left: T::AUTO, right: T::AUTO, top: T::AUTO, bottom: T::AUTO };
 }
 impl<T: TaffyAuto> Rect<T> {
     /// Returns a Rect where the left, right, top, and bottom values are all the auto value of the contained type
@@ -261,10 +226,7 @@ impl<T: TaffyMinContent> TaffyMinContent for Option<T> {
     const MIN_CONTENT: Option<T> = Some(T::MIN_CONTENT);
 }
 impl<T: TaffyMinContent> TaffyMinContent for Point<T> {
-    const MIN_CONTENT: Point<T> = Point {
-        x: T::MIN_CONTENT,
-        y: T::MIN_CONTENT,
-    };
+    const MIN_CONTENT: Point<T> = Point { x: T::MIN_CONTENT, y: T::MIN_CONTENT };
 }
 impl<T: TaffyMinContent> Point<T> {
     /// Returns a Point where both the x and y values are the min_content value of the contained type
@@ -275,10 +237,7 @@ impl<T: TaffyMinContent> Point<T> {
     }
 }
 impl<T: TaffyMinContent> TaffyMinContent for Line<T> {
-    const MIN_CONTENT: Line<T> = Line {
-        start: T::MIN_CONTENT,
-        end: T::MIN_CONTENT,
-    };
+    const MIN_CONTENT: Line<T> = Line { start: T::MIN_CONTENT, end: T::MIN_CONTENT };
 }
 impl<T: TaffyMinContent> Line<T> {
     /// Returns a Line where both the start and end values are the min_content value of the contained type
@@ -289,10 +248,7 @@ impl<T: TaffyMinContent> Line<T> {
     }
 }
 impl<T: TaffyMinContent> TaffyMinContent for Size<T> {
-    const MIN_CONTENT: Size<T> = Size {
-        width: T::MIN_CONTENT,
-        height: T::MIN_CONTENT,
-    };
+    const MIN_CONTENT: Size<T> = Size { width: T::MIN_CONTENT, height: T::MIN_CONTENT };
 }
 impl<T: TaffyMinContent> Size<T> {
     /// Returns a Size where both the width and height values are the min_content value of the contained type
@@ -303,12 +259,8 @@ impl<T: TaffyMinContent> Size<T> {
     }
 }
 impl<T: TaffyMinContent> TaffyMinContent for Rect<T> {
-    const MIN_CONTENT: Rect<T> = Rect {
-        left: T::MIN_CONTENT,
-        right: T::MIN_CONTENT,
-        top: T::MIN_CONTENT,
-        bottom: T::MIN_CONTENT,
-    };
+    const MIN_CONTENT: Rect<T> =
+        Rect { left: T::MIN_CONTENT, right: T::MIN_CONTENT, top: T::MIN_CONTENT, bottom: T::MIN_CONTENT };
 }
 impl<T: TaffyMinContent> Rect<T> {
     /// Returns a Rect where the left, right, top, and bottom values are all the min_content value of the contained type
@@ -334,10 +286,7 @@ impl<T: TaffyMaxContent> TaffyMaxContent for Option<T> {
     const MAX_CONTENT: Option<T> = Some(T::MAX_CONTENT);
 }
 impl<T: TaffyMaxContent> TaffyMaxContent for Point<T> {
-    const MAX_CONTENT: Point<T> = Point {
-        x: T::MAX_CONTENT,
-        y: T::MAX_CONTENT,
-    };
+    const MAX_CONTENT: Point<T> = Point { x: T::MAX_CONTENT, y: T::MAX_CONTENT };
 }
 impl<T: TaffyMaxContent> Point<T> {
     /// Returns a Point where both the x and y values are the max_content value of the contained type
@@ -348,10 +297,7 @@ impl<T: TaffyMaxContent> Point<T> {
     }
 }
 impl<T: TaffyMaxContent> TaffyMaxContent for Line<T> {
-    const MAX_CONTENT: Line<T> = Line {
-        start: T::MAX_CONTENT,
-        end: T::MAX_CONTENT,
-    };
+    const MAX_CONTENT: Line<T> = Line { start: T::MAX_CONTENT, end: T::MAX_CONTENT };
 }
 impl<T: TaffyMaxContent> Line<T> {
     /// Returns a Line where both the start and end values are the max_content value of the contained type
@@ -362,10 +308,7 @@ impl<T: TaffyMaxContent> Line<T> {
     }
 }
 impl<T: TaffyMaxContent> TaffyMaxContent for Size<T> {
-    const MAX_CONTENT: Size<T> = Size {
-        width: T::MAX_CONTENT,
-        height: T::MAX_CONTENT,
-    };
+    const MAX_CONTENT: Size<T> = Size { width: T::MAX_CONTENT, height: T::MAX_CONTENT };
 }
 impl<T: TaffyMaxContent> Size<T> {
     /// Returns a Size where both the width and height values are the max_content value of the contained type
@@ -376,12 +319,8 @@ impl<T: TaffyMaxContent> Size<T> {
     }
 }
 impl<T: TaffyMaxContent> TaffyMaxContent for Rect<T> {
-    const MAX_CONTENT: Rect<T> = Rect {
-        left: T::MAX_CONTENT,
-        right: T::MAX_CONTENT,
-        top: T::MAX_CONTENT,
-        bottom: T::MAX_CONTENT,
-    };
+    const MAX_CONTENT: Rect<T> =
+        Rect { left: T::MAX_CONTENT, right: T::MAX_CONTENT, top: T::MAX_CONTENT, bottom: T::MAX_CONTENT };
 }
 impl<T: TaffyMaxContent> Rect<T> {
     /// Returns a Rect where the left, right, top, and bottom values are all the max_content value of the contained type
@@ -407,10 +346,7 @@ pub trait TaffyFitContent {
 impl<T: TaffyFitContent> TaffyFitContent for Point<T> {
     #[inline(always)]
     fn fit_content(argument: LengthPercentage) -> Self {
-        Point {
-            x: T::fit_content(argument),
-            y: T::fit_content(argument),
-        }
+        Point { x: T::fit_content(argument), y: T::fit_content(argument) }
     }
 }
 impl<T: TaffyFitContent> Point<T> {
@@ -424,10 +360,7 @@ impl<T: TaffyFitContent> Point<T> {
 impl<T: TaffyFitContent> TaffyFitContent for Line<T> {
     #[inline(always)]
     fn fit_content(argument: LengthPercentage) -> Self {
-        Line {
-            start: T::fit_content(argument),
-            end: T::fit_content(argument),
-        }
+        Line { start: T::fit_content(argument), end: T::fit_content(argument) }
     }
 }
 impl<T: TaffyFitContent> Line<T> {
@@ -441,10 +374,7 @@ impl<T: TaffyFitContent> Line<T> {
 impl<T: TaffyFitContent> TaffyFitContent for Size<T> {
     #[inline(always)]
     fn fit_content(argument: LengthPercentage) -> Self {
-        Size {
-            width: T::fit_content(argument),
-            height: T::fit_content(argument),
-        }
+        Size { width: T::fit_content(argument), height: T::fit_content(argument) }
     }
 }
 impl<T: TaffyFitContent> Size<T> {
@@ -501,10 +431,7 @@ impl FromLength for Option<f32> {
 impl<T: FromLength> FromLength for Point<T> {
     #[inline(always)]
     fn from_length<Input: Into<f64> + Copy>(value: Input) -> Self {
-        Point {
-            x: T::from_length(value),
-            y: T::from_length(value),
-        }
+        Point { x: T::from_length(value), y: T::from_length(value) }
     }
 }
 impl<T: FromLength> Point<T> {
@@ -517,10 +444,7 @@ impl<T: FromLength> Point<T> {
 impl<T: FromLength> FromLength for Line<T> {
     #[inline(always)]
     fn from_length<Input: Into<f64> + Copy>(value: Input) -> Self {
-        Line {
-            start: T::from_length(value),
-            end: T::from_length(value),
-        }
+        Line { start: T::from_length(value), end: T::from_length(value) }
     }
 }
 impl<T: FromLength> Line<T> {
@@ -533,10 +457,7 @@ impl<T: FromLength> Line<T> {
 impl<T: FromLength> FromLength for Size<T> {
     #[inline(always)]
     fn from_length<Input: Into<f64> + Copy>(value: Input) -> Self {
-        Size {
-            width: T::from_length(value),
-            height: T::from_length(value),
-        }
+        Size { width: T::from_length(value), height: T::from_length(value) }
     }
 }
 impl<T: FromLength> Size<T> {
@@ -591,10 +512,7 @@ impl FromPercent for Option<f32> {
 impl<T: FromPercent> FromPercent for Point<T> {
     #[inline(always)]
     fn from_percent<Input: Into<f64> + Copy>(percent: Input) -> Self {
-        Point {
-            x: T::from_percent(percent),
-            y: T::from_percent(percent),
-        }
+        Point { x: T::from_percent(percent), y: T::from_percent(percent) }
     }
 }
 impl<T: FromPercent> Point<T> {
@@ -608,10 +526,7 @@ impl<T: FromPercent> Point<T> {
 impl<T: FromPercent> FromPercent for Line<T> {
     #[inline(always)]
     fn from_percent<Input: Into<f64> + Copy>(percent: Input) -> Self {
-        Line {
-            start: T::from_percent(percent),
-            end: T::from_percent(percent),
-        }
+        Line { start: T::from_percent(percent), end: T::from_percent(percent) }
     }
 }
 impl<T: FromPercent> Line<T> {
@@ -625,10 +540,7 @@ impl<T: FromPercent> Line<T> {
 impl<T: FromPercent> FromPercent for Size<T> {
     #[inline(always)]
     fn from_percent<Input: Into<f64> + Copy>(percent: Input) -> Self {
-        Size {
-            width: T::from_percent(percent),
-            height: T::from_percent(percent),
-        }
+        Size { width: T::from_percent(percent), height: T::from_percent(percent) }
     }
 }
 impl<T: FromPercent> Size<T> {
@@ -671,3 +583,4 @@ pub trait FromFr {
     /// Converts into an `Into<f64>` into Self
     fn from_fr<Input: Into<f64> + Copy>(flex: Input) -> Self;
 }
+

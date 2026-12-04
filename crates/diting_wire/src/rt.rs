@@ -97,6 +97,8 @@ impl Default for Executor {
             return Executor(Arc::new(diting_wire_rt::rt::tokio::TokioExecutor::new()))
         });
 
+
+
         if_no_rt!(block:{
             panic!(
                 "no async runtime feature enabled; at least one of `tokio-rt` or `compio-rt` must be active"
@@ -152,6 +154,8 @@ impl Default for Timer {
         if_tokio_rt!(block: {
             return Timer(rt::Time::Timer(Arc::new(diting_wire_rt::rt::tokio::TokioTimer::new())))
         });
+
+
 
         if_no_rt!(block: {
             Timer(Time::Empty)

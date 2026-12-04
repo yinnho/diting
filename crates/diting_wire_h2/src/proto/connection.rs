@@ -54,6 +54,7 @@ where
     /// Stream state handler
     streams: Streams<B, P>,
 
+
     /// Client or server
     _phantom: PhantomData<P>,
 }

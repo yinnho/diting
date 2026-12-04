@@ -30,9 +30,10 @@ where
     where
         T: IntoTargetAddr<'t>,
     {
-        let sock = Socks4Connector::new(CommandV4::Connect, target.into_target_addr()?)
-            .execute_with_socket(socket)
-            .await?;
+        let sock =
+            Socks4Connector::new(CommandV4::Connect, target.into_target_addr()?)
+                .execute_with_socket(socket)
+                .await?;
 
         Ok(sock)
     }
@@ -84,10 +85,10 @@ impl<'t> Socks4Connector<'t> {
                 self.buf[2..4].copy_from_slice(&addr.port().to_be_bytes());
                 self.buf[4..8].copy_from_slice(&addr.ip().octets());
                 self.len = 8;
-            }
+            },
             TargetAddr::Ip(SocketAddr::V6(_)) => {
                 return Err(Error::AddressTypeNotSupported);
-            }
+            },
             TargetAddr::Domain(domain, port) => {
                 // SOCKS4a: bogus IP 0.0.0.1 marks the trailing bytes as a
                 // domain for the proxy to resolve.
@@ -98,7 +99,7 @@ impl<'t> Socks4Connector<'t> {
                 let domain_len = domain.len();
                 self.buf[self.len..self.len + domain_len].copy_from_slice(domain);
                 self.len += domain_len;
-            }
+            },
         }
         self.buf[self.len] = 0; // null terminator
         self.len += 1;
@@ -135,10 +136,10 @@ impl<'t> Socks4Connector<'t> {
         }
 
         match self.buf[1] {
-            0x5A => {}                                            // request granted
+            0x5A => {},                                           // request granted
             0x5B => return Err(Error::GeneralSocksServerFailure), // connection rejected/failed
-            0x5C => return Err(Error::IdentdAuthFailure), // cannot connect to identd on the client
-            0x5D => return Err(Error::InvalidUserIdAuthFailure), // different user-ids
+            0x5C => return Err(Error::IdentdAuthFailure),         // cannot connect to identd on the client
+            0x5D => return Err(Error::InvalidUserIdAuthFailure),  // different user-ids
             _ => return Err(Error::UnknownError),
         }
 

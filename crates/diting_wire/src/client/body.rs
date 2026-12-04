@@ -50,6 +50,8 @@ impl Body {
         ))
     }
 
+
+
     #[inline]
     pub(crate) fn empty() -> Body {
         Body::reusable(Bytes::new())
@@ -59,6 +61,7 @@ impl Body {
     pub(crate) fn reusable(chunk: Bytes) -> Body {
         Body(Either::Left(Full::new(chunk)))
     }
+
 
     #[inline]
     pub(crate) fn try_clone(&self) -> Option<Body> {
@@ -117,6 +120,7 @@ impl From<&'static str> for Body {
         s.as_bytes().into()
     }
 }
+
 
 impl HttpBody for Body {
     type Data = Bytes;

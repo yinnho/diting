@@ -50,12 +50,7 @@ pub(crate) fn compute_scrollable_overflow_contribution(
     container: &ScrollableOverflowContainer,
     margin: Rect<f32>,
 ) -> Rect<f32> {
-    let ScrollableOverflowContainer {
-        parent_is_scroll_container,
-        parent_size,
-        reversed,
-        padding,
-    } = *container;
+    let ScrollableOverflowContainer { parent_is_scroll_container, parent_size, reversed, padding } = *container;
     let scrollable_overflow_rect = Rect {
         left: scrollable_overflow_rect.left + border.left,
         right: scrollable_overflow_rect.right + border.left,
@@ -69,31 +64,15 @@ pub(crate) fn compute_scrollable_overflow_contribution(
         y: !is_scroll_container && !overflow_is_contained && overflow.y == Overflow::Visible,
     };
     let end_extent = Size {
-        width: if propagates.x {
-            f32_max(size.width, scrollable_overflow_rect.right)
-        } else {
-            size.width
-        },
-        height: if propagates.y {
-            f32_max(size.height, scrollable_overflow_rect.bottom)
-        } else {
-            size.height
-        },
+        width: if propagates.x { f32_max(size.width, scrollable_overflow_rect.right) } else { size.width },
+        height: if propagates.y { f32_max(size.height, scrollable_overflow_rect.bottom) } else { size.height },
     };
     if end_extent.width <= 0.0 || end_extent.height <= 0.0 {
         return Rect::ZERO;
     }
     let start_extent = Point {
-        x: if propagates.x {
-            f32_min(0.0, scrollable_overflow_rect.left)
-        } else {
-            0.0
-        },
-        y: if propagates.y {
-            f32_min(0.0, scrollable_overflow_rect.top)
-        } else {
-            0.0
-        },
+        x: if propagates.x { f32_min(0.0, scrollable_overflow_rect.left) } else { 0.0 },
+        y: if propagates.y { f32_min(0.0, scrollable_overflow_rect.top) } else { 0.0 },
     };
     let contribution = Rect {
         left: location.x + start_extent.x,
@@ -101,41 +80,25 @@ pub(crate) fn compute_scrollable_overflow_contribution(
         top: location.y + start_extent.y,
         bottom: location.y + end_extent.height,
     };
-    let is_wholly_unreachable = (if reversed.x {
-        contribution.left >= parent_size.width
-    } else {
-        contribution.right <= 0.0
-    }) || (if reversed.y {
-        contribution.top >= parent_size.height
-    } else {
-        contribution.bottom <= 0.0
-    });
+    let is_wholly_unreachable =
+        (if reversed.x { contribution.left >= parent_size.width } else { contribution.right <= 0.0 })
+            || (if reversed.y { contribution.top >= parent_size.height } else { contribution.bottom <= 0.0 });
     if parent_is_scroll_container && is_wholly_unreachable {
         Rect::ZERO
     } else {
         if parent_is_scroll_container {
             let mut padded = contribution;
             if reversed.x {
-                padded.left = f32_min(
-                    padded.left,
-                    location.x - f32_max(0.0, padding.left + margin.left),
-                );
+                padded.left = f32_min(padded.left, location.x - f32_max(0.0, padding.left + margin.left));
             } else {
-                padded.right = f32_max(
-                    padded.right,
-                    location.x + size.width + f32_max(0.0, padding.right + margin.right),
-                );
+                padded.right =
+                    f32_max(padded.right, location.x + size.width + f32_max(0.0, padding.right + margin.right));
             }
             if reversed.y {
-                padded.top = f32_min(
-                    padded.top,
-                    location.y - f32_max(0.0, padding.top + margin.top),
-                );
+                padded.top = f32_min(padded.top, location.y - f32_max(0.0, padding.top + margin.top));
             } else {
-                padded.bottom = f32_max(
-                    padded.bottom,
-                    location.y + size.height + f32_max(0.0, padding.bottom + margin.bottom),
-                );
+                padded.bottom =
+                    f32_max(padded.bottom, location.y + size.height + f32_max(0.0, padding.bottom + margin.bottom));
             }
             padded
         } else {
@@ -152,10 +115,7 @@ pub(crate) fn finalize_scrollable_overflow(
     reversed: Point<bool>,
     is_scroll_container: bool,
 ) -> ScrollableOverflow {
-    let size = Size {
-        width: f32_max(size.width, 0.0),
-        height: f32_max(size.height, 0.0),
-    };
+    let size = Size { width: f32_max(size.width, 0.0), height: f32_max(size.height, 0.0) };
     let reversed = if is_scroll_container {
         if reversed.x {
             rect.right = f32_min(rect.right, size.width);

@@ -5,6 +5,7 @@ use crate::{
     Size,
 };
 
+
 /// The amount of space available to a node in a given axis
 /// <https://www.w3.org/TR/css-sizing-3/#available>
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -30,6 +31,7 @@ impl FromLength for AvailableSpace {
         Self::Definite(value.into() as f32)
     }
 }
+
 
 impl AvailableSpace {
     /// Returns true for definite values, else false
@@ -134,17 +136,11 @@ impl From<Option<f32>> for AvailableSpace {
 impl Size<AvailableSpace> {
     /// Convert `Size<AvailableSpace>` into `Size<Option<f32>>`
     pub fn into_options(self) -> Size<Option<f32>> {
-        Size {
-            width: self.width.into_option(),
-            height: self.height.into_option(),
-        }
+        Size { width: self.width.into_option(), height: self.height.into_option() }
     }
 
     /// If passed value is Some then return AvailableSpace::Definite containing that value, else return self
     pub fn maybe_set(self, value: Size<Option<f32>>) -> Size<AvailableSpace> {
-        Size {
-            width: self.width.maybe_set(value.width),
-            height: self.height.maybe_set(value.height),
-        }
+        Size { width: self.width.maybe_set(value.width), height: self.height.maybe_set(value.height) }
     }
 }

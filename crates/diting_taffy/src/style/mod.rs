@@ -14,14 +14,14 @@ mod float;
 mod grid;
 
 pub use self::alignment::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety,
-    JustifyContent, JustifyItems, JustifySelf,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, JustifyContent,
+    JustifyItems, JustifySelf,
 };
 pub use self::available_space::AvailableSpace;
 pub use self::compact_length::CompactLength;
 pub use self::dimension::{
-    Dimension, ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto,
-    LengthPercentage, LengthPercentageAuto,
+    Dimension, ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto, LengthPercentage,
+    LengthPercentageAuto,
 };
 use crate::sys::DefaultCheapStr;
 
@@ -33,10 +33,9 @@ pub use self::flex::{FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItem
 pub use self::float::{Clear, Float, FloatDirection};
 #[cfg(feature = "grid")]
 pub use self::grid::{
-    ExpandedMaxTrackSizingFunction, ExpandedMinTrackSizingFunction, GenericGridPlacement,
-    GenericGridTemplateComponent, GenericRepetition, GridAutoFlow, GridAutoTracks,
-    GridContainerStyle, GridItemStyle, GridPlacement, GridTemplateComponent,
-    GridTemplateRepetition, GridTemplateTracks, MaxTrackSizingFunction, MinTrackSizingFunction,
+    ExpandedMaxTrackSizingFunction, ExpandedMinTrackSizingFunction, GenericGridPlacement, GenericGridTemplateComponent,
+    GenericRepetition, GridAutoFlow, GridAutoTracks, GridContainerStyle, GridItemStyle, GridPlacement,
+    GridTemplateComponent, GridTemplateRepetition, GridTemplateTracks, MaxTrackSizingFunction, MinTrackSizingFunction,
     RepetitionCount, TrackSizingFunction,
 };
 #[cfg(feature = "grid")]
@@ -60,27 +59,11 @@ use crate::sys::String;
 /// Trait that represents a cheaply clonable string. If you're unsure what to use here
 /// consider `Arc<str>` or `string_cache::Atom`.
 pub trait CheapCloneStr:
-    AsRef<str>
-    + for<'a> From<&'a str>
-    + From<String>
-    + PartialEq
-    + Eq
-    + Clone
-    + Default
-    + Debug
-    + 'static
+    AsRef<str> + for<'a> From<&'a str> + From<String> + PartialEq + Eq + Clone + Default + Debug + 'static
 {
 }
 impl<T> CheapCloneStr for T where
-    T: AsRef<str>
-        + for<'a> From<&'a str>
-        + From<String>
-        + PartialEq
-        + Eq
-        + Clone
-        + Default
-        + Debug
-        + 'static
+    T: AsRef<str> + for<'a> From<&'a str> + From<String> + PartialEq + Eq + Clone + Default + Debug + 'static
 {
 }
 
@@ -171,10 +154,7 @@ pub trait CoreStyle {
     /// `filter` or `will-change` in a full CSS implementation) establish a containing block.
     #[inline(always)]
     fn is_containing_block(&self) -> ContainingBlockClaims {
-        ContainingBlockClaims {
-            absolute: self.position().is_positioned(),
-            fixed: false,
-        }
+        ContainingBlockClaims { absolute: self.position().is_positioned(), fixed: false }
     }
 
     // Size properies
@@ -292,19 +272,11 @@ impl Display {
     pub const DEFAULT: Display = Display::Grid;
 
     /// The default Display mode
-    #[cfg(all(
-        feature = "block_layout",
-        not(feature = "flexbox"),
-        not(feature = "grid")
-    ))]
+    #[cfg(all(feature = "block_layout", not(feature = "flexbox"), not(feature = "grid")))]
     pub const DEFAULT: Display = Display::Block;
 
     /// The default Display mode
-    #[cfg(all(
-        not(feature = "flexbox"),
-        not(feature = "grid"),
-        not(feature = "block_layout")
-    ))]
+    #[cfg(all(not(feature = "flexbox"), not(feature = "grid"), not(feature = "block_layout")))]
     pub const DEFAULT: Display = Display::None;
 }
 
@@ -313,6 +285,7 @@ impl Default for Display {
         Self::DEFAULT
     }
 }
+
 
 impl core::fmt::Display for Display {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -414,15 +387,9 @@ pub struct ContainingBlockClaims {
 
 impl ContainingBlockClaims {
     /// Claims nothing
-    pub const NONE: Self = Self {
-        absolute: false,
-        fixed: false,
-    };
+    pub const NONE: Self = Self { absolute: false, fixed: false };
     /// Claims every out-of-flow box (the initial containing block)
-    pub const ALL: Self = Self {
-        absolute: true,
-        fixed: true,
-    };
+    pub const ALL: Self = Self { absolute: true, fixed: true };
 
     /// Whether the node is the containing block for a box with the given `position`
     #[inline(always)]
@@ -434,6 +401,7 @@ impl ContainingBlockClaims {
         }
     }
 }
+
 
 /// Specifies whether size styles for this node are assigned to the node's "content box" or "border box"
 ///
@@ -456,6 +424,7 @@ pub enum BoxSizing {
     /// Size styles such size, min_size, max_size specify the box's "content box" (the size excluding padding/border/margin)
     ContentBox,
 }
+
 
 /// How children overflowing their container should affect layout
 ///
@@ -509,6 +478,7 @@ impl Overflow {
         }
     }
 }
+
 
 /// The layout-affecting parts of the CSS `contain` property.
 ///
@@ -602,6 +572,7 @@ impl core::ops::BitOrAssign for Contain {
     }
 }
 
+
 /// Sets the direction of text, table and grid columns, and horizontal overflow.
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/direction>
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -620,6 +591,7 @@ impl Direction {
         matches!(self, Direction::Rtl)
     }
 }
+
 
 /// A typed representation of the CSS style information for a single node.
 ///
@@ -803,10 +775,7 @@ impl<S: CheapCloneStr> Style<S> {
         item_is_compressible_replaced: false,
         box_sizing: BoxSizing::BorderBox,
         direction: Direction::Ltr,
-        overflow: Point {
-            x: Overflow::Visible,
-            y: Overflow::Visible,
-        },
+        overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
         scrollbar_width: 0.0,
         contain: Contain::NONE,
         #[cfg(feature = "float_layout")]
@@ -869,15 +838,9 @@ impl<S: CheapCloneStr> Style<S> {
         #[cfg(feature = "grid")]
         grid_auto_flow: GridAutoFlow::Row,
         #[cfg(feature = "grid")]
-        grid_row: Line {
-            start: GridPlacement::<S>::Auto,
-            end: GridPlacement::<S>::Auto,
-        },
+        grid_row: Line { start: GridPlacement::<S>::Auto, end: GridPlacement::<S>::Auto },
         #[cfg(feature = "grid")]
-        grid_column: Line {
-            start: GridPlacement::<S>::Auto,
-            end: GridPlacement::<S>::Auto,
-        },
+        grid_column: Line { start: GridPlacement::<S>::Auto, end: GridPlacement::<S>::Auto },
     };
 }
 
@@ -1323,9 +1286,7 @@ impl<S: CheapCloneStr> GridContainerStyle for Style<S> {
     type TemplateTrackList<'a>
         = core::iter::Map<
         core::slice::Iter<'a, GridTemplateComponent<S>>,
-        fn(
-            &'a GridTemplateComponent<S>,
-        ) -> GenericGridTemplateComponent<S, &'a GridTemplateRepetition<S>>,
+        fn(&'a GridTemplateComponent<S>) -> GenericGridTemplateComponent<S, &'a GridTemplateRepetition<S>>,
     >
     where
         Self: 'a;
@@ -1337,10 +1298,7 @@ impl<S: CheapCloneStr> GridContainerStyle for Style<S> {
 
     #[cfg(feature = "grid")]
     type TemplateLineNames<'a>
-        = core::iter::Map<
-        core::slice::Iter<'a, GridTrackVec<S>>,
-        fn(&GridTrackVec<S>) -> core::slice::Iter<'_, S>,
-    >
+        = core::iter::Map<core::slice::Iter<'a, GridTrackVec<S>>, fn(&GridTrackVec<S>) -> core::slice::Iter<'_, S>>
     where
         Self: 'a;
     #[cfg(feature = "grid")]
@@ -1355,11 +1313,7 @@ impl<S: CheapCloneStr> GridContainerStyle for Style<S> {
     }
     #[inline(always)]
     fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> {
-        Some(
-            self.grid_template_columns
-                .iter()
-                .map(|c| c.as_component_ref()),
-        )
+        Some(self.grid_template_columns.iter().map(|c| c.as_component_ref()))
     }
     #[inline(always)]
     fn grid_auto_rows(&self) -> Self::AutoTrackList<'_> {
@@ -1397,45 +1351,29 @@ impl<S: CheapCloneStr> GridContainerStyle for Style<S> {
     #[inline(always)]
     #[cfg(feature = "grid")]
     fn grid_template_areas(&self) -> Option<Self::GridTemplateAreas<'_>> {
-        self.grid_template_areas
-            .as_ref()
-            .map(|template| template.areas.iter().cloned())
+        self.grid_template_areas.as_ref().map(|template| template.areas.iter().cloned())
     }
     #[inline(always)]
     #[cfg(feature = "grid")]
     fn grid_template_area_row_count(&self) -> u16 {
-        self.grid_template_areas
-            .as_ref()
-            .map(|template| template.row_count)
-            .unwrap_or(0)
+        self.grid_template_areas.as_ref().map(|template| template.row_count).unwrap_or(0)
     }
     #[inline(always)]
     #[cfg(feature = "grid")]
     fn grid_template_area_column_count(&self) -> u16 {
-        self.grid_template_areas
-            .as_ref()
-            .map(|template| template.column_count)
-            .unwrap_or(0)
+        self.grid_template_areas.as_ref().map(|template| template.column_count).unwrap_or(0)
     }
 
     #[inline(always)]
     #[cfg(feature = "grid")]
     fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> {
-        Some(
-            self.grid_template_column_names
-                .iter()
-                .map(|names| names.iter()),
-        )
+        Some(self.grid_template_column_names.iter().map(|names| names.iter()))
     }
 
     #[inline(always)]
     #[cfg(feature = "grid")]
     fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> {
-        Some(
-            self.grid_template_row_names
-                .iter()
-                .map(|names| names.iter()),
-        )
+        Some(self.grid_template_row_names.iter().map(|names| names.iter()))
     }
 }
 
@@ -1574,3 +1512,4 @@ impl<T: GridItemStyle> GridItemStyle for &'_ T {
         (*self).justify_self()
     }
 }
+

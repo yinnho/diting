@@ -260,6 +260,8 @@ macro_rules! if_tokio_rt {
     )*};
 }
 
+
+
 macro_rules! if_any_rt {
     ($($item:item)*) => {$(
         #[cfg(feature = "tokio-rt")]
@@ -547,3 +549,4 @@ pub fn options<T: IntoUri>(uri: T) -> RequestBuilder {
 pub fn request<T: IntoUri>(method: Method, uri: T) -> RequestBuilder {
     Client::new().request(method, uri)
 }
+

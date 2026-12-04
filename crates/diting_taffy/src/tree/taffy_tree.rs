@@ -11,15 +11,15 @@ use crate::geometry::Size;
 use crate::style::{AvailableSpace, Display, Style};
 use crate::sys::DefaultCheapStr;
 use crate::tree::{
-    Cache, ClearState, Layout, LayoutContainingBlock, LayoutInput, LayoutOutput, LayoutPartialTree,
-    NodeId, PrintTree, RoundTree, RunMode, TraversePartialTree, TraverseTree,
+    Cache, ClearState, Layout, LayoutContainingBlock, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, PrintTree,
+    RoundTree, RunMode, TraversePartialTree, TraverseTree,
 };
 use crate::util::debug::{debug_log, debug_log_node};
 use crate::util::sys::{new_const_children_vec, new_vec_with_capacity, Box, ChildrenVec, Vec};
 
 use crate::compute::{
-    compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout,
-    compute_root_layout, round_layout,
+    compute_cached_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
+    round_layout,
 };
 use crate::CacheTree;
 
@@ -60,22 +60,14 @@ pub enum TaffyError {
 impl core::fmt::Display for TaffyError {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
-            TaffyError::ChildIndexOutOfBounds {
-                parent,
-                child_index,
-                child_count,
-            } => {
+            TaffyError::ChildIndexOutOfBounds { parent, child_index, child_count } => {
                 write!(f, "Index (is {child_index}) should be < child_count ({child_count}) for parent node {parent:?}")
             }
             TaffyError::InvalidParentNode(parent) => {
                 write!(f, "Parent Node {parent:?} is not in the TaffyTree instance")
             }
-            TaffyError::InvalidChildNode(child) => {
-                write!(f, "Child Node {child:?} is not in the TaffyTree instance")
-            }
-            TaffyError::InvalidInputNode(node) => {
-                write!(f, "Supplied Node {node:?} is not in the TaffyTree instance")
-            }
+            TaffyError::InvalidChildNode(child) => write!(f, "Child Node {child:?} is not in the TaffyTree instance"),
+            TaffyError::InvalidInputNode(node) => write!(f, "Supplied Node {node:?} is not in the TaffyTree instance"),
         }
     }
 }
@@ -336,9 +328,7 @@ where
                     let node_key = node_id.into();
                     let style = &tree.taffy.nodes[node_key].style;
                     let has_context = tree.taffy.nodes[node_key].has_context;
-                    let node_context = has_context
-                        .then(|| tree.taffy.node_context_data.get_mut(node_key))
-                        .flatten();
+                    let node_context = has_context.then(|| tree.taffy.node_context_data.get_mut(node_key)).flatten();
                     (tree.measure_function)(inputs, node_id, node_context, style)
                 }
             };
@@ -358,8 +348,7 @@ where
 }
 
 // TraversePartialTree impl for TaffyView
-impl<NodeContext, MeasureFunction> TraversePartialTree
-    for TaffyView<'_, NodeContext, MeasureFunction>
+impl<NodeContext, MeasureFunction> TraversePartialTree for TaffyView<'_, NodeContext, MeasureFunction>
 where
     MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
 {
@@ -428,8 +417,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFunction> LayoutContainingBlock
-    for TaffyView<'_, NodeContext, MeasureFunction>
+impl<NodeContext, MeasureFunction> LayoutContainingBlock for TaffyView<'_, NodeContext, MeasureFunction>
 where
     MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
 {
@@ -450,9 +438,7 @@ where
 
     #[inline(always)]
     fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
-        self.taffy.nodes[node_id.into()]
-            .hoisted_children
-            .extend_from_slice(hoisted);
+        self.taffy.nodes[node_id.into()].hoisted_children.extend_from_slice(hoisted);
     }
 
     #[inline(always)]
@@ -470,9 +456,7 @@ where
     }
 
     fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
-        self.taffy.nodes[node_id.into()]
-            .cache
-            .store(input, layout_output)
+        self.taffy.nodes[node_id.into()].cache.store(input, layout_output)
     }
 
     fn cache_clear(&mut self, node_id: NodeId) {
@@ -481,8 +465,7 @@ where
 }
 
 #[cfg(feature = "block_layout")]
-impl<NodeContext, MeasureFunction> LayoutBlockContainer
-    for TaffyView<'_, NodeContext, MeasureFunction>
+impl<NodeContext, MeasureFunction> LayoutBlockContainer for TaffyView<'_, NodeContext, MeasureFunction>
 where
     MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
 {
@@ -517,8 +500,7 @@ where
 }
 
 #[cfg(feature = "flexbox")]
-impl<NodeContext, MeasureFunction> LayoutFlexboxContainer
-    for TaffyView<'_, NodeContext, MeasureFunction>
+impl<NodeContext, MeasureFunction> LayoutFlexboxContainer for TaffyView<'_, NodeContext, MeasureFunction>
 where
     MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
 {
@@ -543,8 +525,7 @@ where
 }
 
 #[cfg(feature = "grid")]
-impl<NodeContext, MeasureFunction> LayoutGridContainer
-    for TaffyView<'_, NodeContext, MeasureFunction>
+impl<NodeContext, MeasureFunction> LayoutGridContainer for TaffyView<'_, NodeContext, MeasureFunction>
 where
     MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
 {
@@ -569,8 +550,7 @@ where
 
     #[inline(always)]
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
-        self.taffy.nodes[node_id.into()].detailed_layout_info =
-            DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
+        self.taffy.nodes[node_id.into()].detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
     }
 }
 
@@ -652,11 +632,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// Creates and adds a new unattached leaf node to the tree, and returns the [`NodeId`] of the new node
     ///
     /// Creates and adds a new leaf node with a supplied context
-    pub fn new_leaf_with_context(
-        &mut self,
-        layout: Style,
-        context: NodeContext,
-    ) -> TaffyResult<NodeId> {
+    pub fn new_leaf_with_context(&mut self, layout: Style, context: NodeContext) -> TaffyResult<NodeId> {
         let mut data = NodeData::new(layout);
         data.has_context = true;
 
@@ -677,9 +653,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
             self.parents[(*child).into()] = Some(id);
         }
 
-        let _ = self
-            .children
-            .insert(children.iter().copied().collect::<_>());
+        let _ = self.children.insert(children.iter().copied().collect::<_>());
         let _ = self.parents.insert(None);
 
         Ok(id)
@@ -725,11 +699,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
     /// Sets the context data associated with the node
     #[inline]
-    pub fn set_node_context(
-        &mut self,
-        node: NodeId,
-        measure: Option<NodeContext>,
-    ) -> TaffyResult<()> {
+    pub fn set_node_context(&mut self, node: NodeId, measure: Option<NodeContext>) -> TaffyResult<()> {
         let key = node.into();
         if let Some(measure) = measure {
             self.nodes[key].has_context = true;
@@ -761,8 +731,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         &mut self,
         keys: [NodeId; N],
     ) -> Option<[&mut NodeContext; N]> {
-        self.node_context_data
-            .get_disjoint_mut(keys.map(|k| k.into()))
+        self.node_context_data.get_disjoint_mut(keys.map(|k| k.into()))
     }
 
     /// Adds a `child` node under the supplied `parent`
@@ -777,21 +746,12 @@ impl<NodeContext> TaffyTree<NodeContext> {
     }
 
     /// Inserts a `child` node at the given `child_index` under the supplied `parent`, shifting all children after it to the right.
-    pub fn insert_child_at_index(
-        &mut self,
-        parent: NodeId,
-        child_index: usize,
-        child: NodeId,
-    ) -> TaffyResult<()> {
+    pub fn insert_child_at_index(&mut self, parent: NodeId, child_index: usize, child: NodeId) -> TaffyResult<()> {
         let parent_key = parent.into();
 
         let child_count = self.children[parent_key].len();
         if child_index > child_count {
-            return Err(TaffyError::ChildIndexOutOfBounds {
-                parent,
-                child_index,
-                child_count,
-            });
+            return Err(TaffyError::ChildIndexOutOfBounds { parent, child_index, child_count });
         }
 
         self.parents[child.into()] = Some(parent);
@@ -821,9 +781,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
         let parent_children = &mut self.children[parent_key];
         parent_children.clear();
-        children
-            .iter()
-            .for_each(|child| parent_children.push(*child));
+        children.iter().for_each(|child| parent_children.push(*child));
 
         self.mark_dirty(parent)?;
 
@@ -834,29 +792,18 @@ impl<NodeContext> TaffyTree<NodeContext> {
     ///
     /// The child is not removed from the tree entirely, it is simply no longer attached to its previous parent.
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> TaffyResult<NodeId> {
-        let index = self.children[parent.into()]
-            .iter()
-            .position(|n| *n == child)
-            .unwrap();
+        let index = self.children[parent.into()].iter().position(|n| *n == child).unwrap();
         self.remove_child_at_index(parent, index)
     }
 
     /// Removes the child at the given `index` from the `parent`
     ///
     /// The child is not removed from the tree entirely, it is simply no longer attached to its previous parent.
-    pub fn remove_child_at_index(
-        &mut self,
-        parent: NodeId,
-        child_index: usize,
-    ) -> TaffyResult<NodeId> {
+    pub fn remove_child_at_index(&mut self, parent: NodeId, child_index: usize) -> TaffyResult<NodeId> {
         let parent_key = parent.into();
         let child_count = self.children[parent_key].len();
         if child_index >= child_count {
-            return Err(TaffyError::ChildIndexOutOfBounds {
-                parent,
-                child_index,
-                child_count,
-            });
+            return Err(TaffyError::ChildIndexOutOfBounds { parent, child_index, child_count });
         }
 
         let child = self.children[parent_key].remove(child_index);
@@ -898,11 +845,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
 
         let child_count = self.children[parent_key].len();
         if child_index >= child_count {
-            return Err(TaffyError::ChildIndexOutOfBounds {
-                parent,
-                child_index,
-                child_count,
-            });
+            return Err(TaffyError::ChildIndexOutOfBounds { parent, child_index, child_count });
         }
 
         self.parents[new_child.into()] = Some(parent);
@@ -920,11 +863,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         let parent_key = parent.into();
         let child_count = self.children[parent_key].len();
         if child_index >= child_count {
-            return Err(TaffyError::ChildIndexOutOfBounds {
-                parent,
-                child_index,
-                child_count,
-            });
+            return Err(TaffyError::ChildIndexOutOfBounds { parent, child_index, child_count });
         }
 
         Ok(self.children[parent_key][child_index])
@@ -1036,14 +975,10 @@ impl<NodeContext> TaffyTree<NodeContext> {
         measure_function: MeasureFunction,
     ) -> Result<(), TaffyError>
     where
-        MeasureFunction:
-            FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+        MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
     {
         let use_rounding = self.config.use_rounding;
-        let mut taffy_view = TaffyView {
-            taffy: self,
-            measure_function,
-        };
+        let mut taffy_view = TaffyView { taffy: self, measure_function };
         compute_root_layout(&mut taffy_view, node_id, available_space);
         if use_rounding {
             round_layout(&mut taffy_view, node_id);
@@ -1052,11 +987,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     }
 
     /// Updates the stored layout of the provided `node` and its children
-    pub fn compute_layout(
-        &mut self,
-        node: NodeId,
-        available_space: Size<AvailableSpace>,
-    ) -> Result<(), TaffyError> {
+    pub fn compute_layout(&mut self, node: NodeId, available_space: Size<AvailableSpace>) -> Result<(), TaffyError> {
         self.compute_layout_with_measure(node, available_space, |inputs, _, _, style| {
             compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
         })
@@ -1067,4 +998,6 @@ impl<NodeContext> TaffyTree<NodeContext> {
     pub fn print_tree(&mut self, root: NodeId) {
         crate::util::print_tree(self, root)
     }
+
 }
+
