@@ -160,12 +160,16 @@ const SET = {
   part(el, v) { el.setAttribute('part', v === undefined || v === null ? '' : String(v)); },
 };
 
+const _nativeMatches = globalThis.Element && globalThis.Element.prototype && globalThis.Element.prototype.matches;
+
 const CALL = {
   hasAttributeNS(el, ctx, args) {
     return el.getAttributeNS(args[0], args[1]) !== null;
   },
   scrollIntoViewIfNeeded(el) { el.scrollIntoView(); return undefined; },
-  webkitMatchesSelector(el, ctx, args) { return el.matches(args[0]); },
+  webkitMatchesSelector(el, ctx, args) {
+    return _nativeMatches ? _nativeMatches.call(el, args[0]) : el.matches(args[0]);
+  },
 
   // ---- staged families (knife 4; every message pinned by
   // element-staged-truth-157.json mb.*/rfs.*/rpl.* keys)

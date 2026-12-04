@@ -148,11 +148,14 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         dom.text_content(node_id)
     };
     let is_importmap = script_type == "importmap";
-    let executable = is_importmap
-        || script_type.is_empty()
-        || script_type == "module"
+    let is_module = script_type == "module";
+    let is_classic = script_type.is_empty()
         || script_type == "text/javascript"
         || script_type == "application/javascript";
+    if is_classic && attr("nomodule").is_some() {
+        return r#"{"kind":"inert"}"#.into();
+    }
+    let executable = is_importmap || is_module || is_classic;
     if !executable {
         return r#"{"kind":"inert"}"#.into();
     }

@@ -256,6 +256,11 @@ impl Page {
                                 "module" => ScriptKind::Module,
                                 "importmap" => ScriptKind::ImportMap,
                                 "" | "text/javascript" | "application/javascript" => {
+                                    // HTML §4.12.1.1 step 15: a module-capable UA MUST NOT
+                                    // execute classic scripts carrying the `nomodule` attribute.
+                                    if node.get_attribute("nomodule").is_some() {
+                                        continue;
+                                    }
                                     ScriptKind::Classic
                                 }
                                 _ => continue,

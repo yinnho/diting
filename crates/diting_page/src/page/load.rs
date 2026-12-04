@@ -164,7 +164,18 @@ pub(super) fn collect_preload_script_urls(
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
-        // Skip non-JS data blocks (`application/ld+json`, `importmap`, etc.).
+        // Skip non-JS data blocks (`application/ld+json`, `importmap`, etc.)
+        // and classic `<script nomodule>` legacy bundles (HTML §4.12.1.1).
+        let is_module = node.get_attribute("type").is_some_and(|ty| {
+            ty.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("module")
+        });
+        if !is_module && node.get_attribute("nomodule").is_some() {
+            continue;
+        }
         if let Some(ty) = node.get_attribute("type") {
             let t = ty.split(';').next().unwrap_or("").trim();
             if !t.is_empty()

@@ -1082,3 +1082,64 @@ async fn dynamic_script_retries_once_on_network_failure_not_on_404() {
         "404 errors without retry: {v:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn classic_nomodule_script_does_not_execute_but_module_nomodule_does() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/page");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                window.__ranClassicNoModule = false;
+                window.__ranClassicNormal = false;
+                window.__ranModuleNoModule = false;
+
+                const s1 = document.createElement('script');
+                s1.setAttribute('nomodule', '');
+                s1.textContent = 'window.__ranClassicNoModule = true;';
+                document.body.appendChild(s1);
+
+                const s2 = document.createElement('script');
+                s2.textContent = 'window.__ranClassicNormal = true;';
+                document.body.appendChild(s2);
+
+                const s3 = document.createElement('script');
+                s3.type = 'module';
+                s3.setAttribute('nomodule', '');
+                s3.textContent = 'window.__ranModuleNoModule = true;';
+                document.body.appendChild(s3);
+
+                await new Promise(r => setTimeout(r, 30));
+                return {
+                    classicNoModule: window.__ranClassicNoModule,
+                    classicNormal: window.__ranClassicNormal,
+                    moduleNoModule: window.__ranModuleNoModule,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["classicNoModule"], serde_json::json!(false));
+    assert_eq!(v["classicNormal"], serde_json::json!(true));
+    assert_eq!(v["moduleNoModule"], serde_json::json!(true));
+}
+
+#[test]
+fn webkit_matches_selector_survives_matches_alias_polyfill() {
+    let mut rt = setup_runtime("<html><body><div id='x' class='a'></div></body></html>");
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                Element.prototype.matches = Element.prototype.webkitMatchesSelector;
+                const el = document.getElementById('x');
+                return [el.matches('div.a'), el.webkitMatchesSelector('#x'), el.matches('span')];
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(v, serde_json::json!([true, true, false]));
+}

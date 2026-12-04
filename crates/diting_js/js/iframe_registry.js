@@ -123,6 +123,7 @@ function _runSrcdocScripts(el, seq) {
       const type = (s.getAttribute('type') || 'text/javascript').toLowerCase();
       if (type !== 'text/javascript' && type !== 'module' &&
           type !== 'application/javascript' && type !== 'application/ecmascript') continue;
+      if (type !== 'module' && s.hasAttribute('nomodule')) continue;
       const srcAttr = s.getAttribute('src');
       if (!srcAttr) { evalInFrame(s.textContent || '', 'frame-inline'); continue; }
       const abs = (function() { try { return new URL(srcAttr, base).href; } catch (e) { return null; } })();
