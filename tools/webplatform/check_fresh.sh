@@ -16,8 +16,6 @@ WINORDER=$WP/chrome/winorder-truth-$MAJ.json
 
 if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_canvas_face.py
-  python3 $WP/gen/gen_iface.py $WP/spec/htmlelement.json crates/diting_js/js/platform/gen/htmlelement.gen.js gen/htmlelement $WP/chrome/htmlelement-truth-157.json patch-common
-  python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlmedia.gen.js gen/htmlmedia $WP/chrome/htmlmedia-truth-157.json patch-media
   python3 $WP/gen/gen_iface.py $WP/spec/htmlmedia.json crates/diting_js/js/platform/gen/htmlreflect.gen.js gen/htmlreflect $WP/chrome/htmlreflect-truth-157.json patch-reflect
   python3 $WP/gen/gen_webidl_rust.py
   python3 $WP/bundle.py
@@ -61,8 +59,8 @@ gen_patch() { # <spec> <name> <truth> <strategy>
   diff -q "$tmp/$2.gen.js" "crates/diting_js/js/platform/gen/$2.gen.js" >/dev/null \
     || { echo "FAIL: crates/diting_js/js/platform/gen/$2.gen.js is stale vs gen_iface.py ($4)" >&2; fail=1; }
 }
-gen_patch htmlelement.json htmlelement htmlelement-truth-157.json patch-common
-gen_patch htmlmedia.json htmlmedia htmlmedia-truth-157.json patch-media
+# (Phase C3c-4a: stylemap/htmlelement/domsmall/htmlmedia/imagestate moved to
+# native Rust `diting_runtime::webidl::{stylemap_api, htmlelement_api, domsmall_api, htmlmedia_api}`.)
 gen_patch htmlmedia.json htmlreflect htmlreflect-truth-157.json patch-reflect
 python3 $WP/gen/gen_webidl_rust.py "$tmp/tables_gen.rs" >/dev/null
 diff -q "$tmp/tables_gen.rs" crates/diting_js/src/webapi/tables_gen.rs >/dev/null \

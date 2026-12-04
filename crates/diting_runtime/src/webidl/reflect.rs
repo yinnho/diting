@@ -9,8 +9,9 @@
 //! registries, stylesheet links) on writes until Phase D moves `setAttribute`
 //! into Rust.
 
-use super::finalize::obj_helpers;
+use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{define_accessor, make_native_fn, RawCb};
+use super::reflect_elem_specs::{find_elem_spec, ELEM_REFLECT_SPECS};
 use std::sync::OnceLock;
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
@@ -82,8 +83,14 @@ pub fn register_reflect_host(host: ReflectHost) {
     let _ = REFLECT_HOST.set(host);
 }
 
-pub(crate) fn reflect_external_refs() -> [RawCb; 3] {
-    [cb_reflect_get, cb_reflect_set, cb_reflect_install_one]
+pub(crate) fn reflect_external_refs() -> [RawCb; 5] {
+    [
+        cb_reflect_get,
+        cb_reflect_set,
+        cb_reflect_install_one,
+        cb_elem_reflect_get,
+        cb_elem_reflect_set,
+    ]
 }
 
 /// Install `globalThis.__diting_reflect_one` ahead of `platform_bundle.js`.
@@ -144,22 +151,62 @@ fn remove_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: 
     call_method(scope, this, "removeAttribute", &[k.into()]);
 }
 
-fn doc_prop(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, prop: &str) -> String {
+pub(crate) fn doc_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    prop: &str,
+) -> String {
     let odk = v8::String::new(scope, "ownerDocument").unwrap();
-    let Some(doc) = this
+    let key = v8::String::new(scope, prop).unwrap();
+    if let Some(doc) = this
         .get(scope, odk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return String::new();
-    };
-    let key = v8::String::new(scope, prop).unwrap();
-    doc.get(scope, key.into())
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    {
+        if let Some(s) = doc
+            .get(scope, key.into())
+            .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        {
+            let out = s.to_rust_string_lossy(scope);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let dk = v8::String::new(scope, "document").unwrap();
+    if let Some(doc) = global
+        .get(scope, dk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(s) = doc
+            .get(scope, key.into())
+            .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        {
+            let out = s.to_rust_string_lossy(scope);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    if prop == "baseURI" {
+        let lk = v8::String::new(scope, "location").unwrap();
+        let hk = v8::String::new(scope, "href").unwrap();
+        if let Some(loc) = global
+            .get(scope, lk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(s) = loc
+                .get(scope, hk.into())
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            {
+                return s.to_rust_string_lossy(scope);
+            }
+        }
+    }
+    String::new()
 }
 
-fn ascii_lower(v: &str) -> String {
+pub(crate) fn ascii_lower(v: &str) -> String {
     v.chars()
         .map(|c| {
             if c.is_ascii_uppercase() {
@@ -171,7 +218,7 @@ fn ascii_lower(v: &str) -> String {
         .collect()
 }
 
-fn parse_int_attr(v: &str) -> Option<f64> {
+pub(crate) fn parse_int_attr(v: &str) -> Option<f64> {
     let b = v.as_bytes();
     let mut i = 0;
     while i < b.len() && matches!(b[i], b'\t' | b'\n' | 0x0c | b'\r' | b' ') {
@@ -196,7 +243,7 @@ fn parse_int_attr(v: &str) -> Option<f64> {
     Some(if neg { -n } else { n })
 }
 
-fn to_int32(n: f64) -> i32 {
+pub(crate) fn to_int32(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }
@@ -209,7 +256,7 @@ fn to_int32(n: f64) -> i32 {
     }
 }
 
-fn to_uint32(n: f64) -> u32 {
+pub(crate) fn to_uint32(n: f64) -> u32 {
     if !n.is_finite() {
         return 0;
     }
@@ -218,46 +265,20 @@ fn to_uint32(n: f64) -> u32 {
     t as i64 as u32
 }
 
-unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-
-    let Some(host) = REFLECT_HOST.get() else {
-        illegal(scope);
-        return;
-    };
-    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let Some(spec) = host.specs.get(idx) else {
-        illegal(scope);
-        return;
-    };
-    let this = args.this();
-    let Some(nid) = read_nid(scope, this) else {
-        illegal(scope);
-        return;
-    };
-    let Some((tag, attr)) = (host.read_tag_and_attr)(scope, nid, spec.attr) else {
-        illegal(scope);
-        return;
-    };
-    if !spec.tags.iter().any(|&t| t == tag) {
-        illegal(scope);
-        return;
-    }
-
+fn reflect_eval_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<v8::Object>,
+    spec: &ReflectSpec,
+    attr: Option<String>,
+) -> Local<'s, v8::Value> {
     match spec.kind {
         ReflectKind::String | ReflectKind::StringNte => {
             let out = attr.as_deref().unwrap_or(spec.default);
-            rv.set(v8::String::new(scope, out).unwrap().into());
+            v8::String::new(scope, out).unwrap().into()
         }
-        ReflectKind::BoolPresence => {
-            rv.set(v8::Boolean::new(scope, attr.is_some()).into());
-        }
+        ReflectKind::BoolPresence => v8::Boolean::new(scope, attr.is_some()).into(),
         ReflectKind::BoolTrueFalse => {
-            rv.set(v8::Boolean::new(scope, attr.as_deref() == Some("true")).into());
+            v8::Boolean::new(scope, attr.as_deref() == Some("true")).into()
         }
         ReflectKind::Enum => {
             let out: &str = match &attr {
@@ -276,7 +297,7 @@ unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
                     }
                 }
             };
-            rv.set(v8::String::new(scope, out).unwrap().into());
+            v8::String::new(scope, out).unwrap().into()
         }
         ReflectKind::UnsignedLong | ReflectKind::UnsignedLongDim => {
             let max = if matches!(spec.kind, ReflectKind::UnsignedLong) {
@@ -291,7 +312,7 @@ unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
                     _ => 0.0,
                 },
             };
-            rv.set(v8::Number::new(scope, out).into());
+            v8::Number::new(scope, out).into()
         }
         ReflectKind::UlongDef => {
             let out = match &attr {
@@ -301,7 +322,7 @@ unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
                     _ => f64::from(spec.udefault),
                 },
             };
-            rv.set(v8::Number::new(scope, out).into());
+            v8::Number::new(scope, out).into()
         }
         ReflectKind::Long => {
             let out = match &attr {
@@ -311,17 +332,17 @@ unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
                     _ => 0.0,
                 },
             };
-            rv.set(v8::Number::new(scope, out).into());
+            v8::Number::new(scope, out).into()
         }
         ReflectKind::Crossorigin => match &attr {
-            None => rv.set(v8::null(scope).into()),
+            None => v8::null(scope).into(),
             Some(v) => {
                 let out = if ascii_lower(v) == "use-credentials" {
                     "use-credentials"
                 } else {
                     "anonymous"
                 };
-                rv.set(v8::String::new(scope, out).unwrap().into());
+                v8::String::new(scope, out).unwrap().into()
             }
         },
         ReflectKind::Url => {
@@ -344,41 +365,17 @@ unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
                     }
                 }
             };
-            rv.set(v8::String::new(scope, &out).unwrap().into());
+            v8::String::new(scope, &out).unwrap().into()
         }
     }
 }
 
-unsafe extern "C" fn cb_reflect_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(host) = REFLECT_HOST.get() else {
-        illegal(scope);
-        return;
-    };
-    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let Some(spec) = host.specs.get(idx) else {
-        illegal(scope);
-        return;
-    };
-    let this = args.this();
-    let Some(nid) = read_nid(scope, this) else {
-        illegal(scope);
-        return;
-    };
-    let Some(tag) = (host.read_tag)(scope, nid) else {
-        illegal(scope);
-        return;
-    };
-    if !spec.tags.iter().any(|&t| t == tag) {
-        illegal(scope);
-        return;
-    }
-
-    let v = args.get(0);
+fn reflect_eval_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    spec: &ReflectSpec,
+    v: Local<v8::Value>,
+) {
     let prefix = format!(
         "Failed to set the '{}' property on '{}'",
         spec.member, spec.iface
@@ -474,6 +471,136 @@ unsafe extern "C" fn cb_reflect_set(info: *const FunctionCallbackInfo) {
             set_attr(scope, this, spec.attr, &s);
         }
     }
+}
+
+unsafe extern "C" fn cb_reflect_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+
+    let Some(host) = REFLECT_HOST.get() else {
+        illegal(scope);
+        return;
+    };
+    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let Some(spec) = host.specs.get(idx) else {
+        illegal(scope);
+        return;
+    };
+    let this = args.this();
+    let Some(nid) = read_nid(scope, this) else {
+        illegal(scope);
+        return;
+    };
+    let Some((tag, attr)) = (host.read_tag_and_attr)(scope, nid, spec.attr) else {
+        illegal(scope);
+        return;
+    };
+    if !spec.tags.iter().any(|&t| t == tag) {
+        illegal(scope);
+        return;
+    }
+    let val = reflect_eval_get(scope, this, spec, attr);
+    rv.set(val);
+}
+
+unsafe extern "C" fn cb_reflect_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+
+    let Some(host) = REFLECT_HOST.get() else {
+        illegal(scope);
+        return;
+    };
+    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let Some(spec) = host.specs.get(idx) else {
+        illegal(scope);
+        return;
+    };
+    let this = args.this();
+    let Some(nid) = read_nid(scope, this) else {
+        illegal(scope);
+        return;
+    };
+    let Some(tag) = (host.read_tag)(scope, nid) else {
+        illegal(scope);
+        return;
+    };
+    if !spec.tags.iter().any(|&t| t == tag) {
+        illegal(scope);
+        return;
+    }
+    reflect_eval_set(scope, this, spec, args.get(0));
+}
+
+unsafe extern "C" fn cb_elem_reflect_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let Some(spec) = ELEM_REFLECT_SPECS.get(idx) else {
+        return;
+    };
+    let this = args.this();
+    let ak = v8::String::new(scope, spec.attr).unwrap();
+    let attr = if matches!(spec.kind, ReflectKind::BoolPresence) {
+        let has = call_method(scope, this, "hasAttribute", &[ak.into()])
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        has.then(String::new)
+    } else {
+        let Some(v) = call_method(scope, this, "getAttribute", &[ak.into()]) else {
+            return;
+        };
+        if v.is_null_or_undefined() {
+            None
+        } else {
+            Some(v.to_rust_string_lossy(scope))
+        }
+    };
+    let val = reflect_eval_get(scope, this, spec, attr);
+    ReturnValue::from_function_callback_info(info).set(val);
+}
+
+unsafe extern "C" fn cb_elem_reflect_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let Some(spec) = ELEM_REFLECT_SPECS.get(idx) else {
+        return;
+    };
+    reflect_eval_set(scope, args.this(), spec, args.get(0));
+}
+
+pub(super) fn install_elem_reflector(
+    scope: &mut v8::PinScope<'_, '_>,
+    h: &ObjHelpers<'_>,
+    proto: Local<v8::Object>,
+    iface: &str,
+    member: &str,
+) -> bool {
+    let Some(idx) = find_elem_spec(iface, member) else {
+        return false;
+    };
+    let data: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+    let gname = format!("get {member}");
+    let sname = format!("set {member}");
+    let (Some(g), Some(s)) = (
+        make_native_fn(scope, cb_elem_reflect_get, &gname, 0, Some(data)),
+        make_native_fn(scope, cb_elem_reflect_set, &sname, 1, Some(data)),
+    ) else {
+        return false;
+    };
+    let mk: Local<Name> = v8::String::new(scope, member).unwrap().into();
+    define_accessor(scope, h, proto, mk, Some(g), Some(s), true, true);
+    true
 }
 
 unsafe extern "C" fn cb_reflect_install_one(info: *const FunctionCallbackInfo) {
