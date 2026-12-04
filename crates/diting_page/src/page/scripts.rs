@@ -510,12 +510,21 @@ impl Page {
         use futures::StreamExt as _;
         let external_total = fetch_futures.len();
         // Per fetch: does it block parsing (classic sync / defer — Chrome
-        // waits for these however long the network takes), and has its
-        // response started (headers back = a live transfer, not a dead
-        // server)? See the deadline rule on the loop below.
+        // waits for these however long the network takes) or is it a same-site
+        // `<script async>` app bundle (Gatsby/Webpack/Grommet ship the entire
+        // SPA as same-origin `<script async>` — cutting those at 400ms kills
+        // app boot)? Only cross-site `<script async>` trackers/widgets fall
+        // under ASYNC_ONLY_GRACE.
         let blocking: Vec<bool> = fetch_tasks
             .iter()
-            .map(|(idx, _)| !all_to_execute[*idx].is_async)
+            .map(|(idx, url)| {
+                !all_to_execute[*idx].is_async
+                    || self.url.as_ref().is_some_and(|doc_url| {
+                        url::Url::parse(url)
+                            .ok()
+                            .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
+                    })
+            })
             .collect();
         let fetch_futures: Vec<_> = fetch_futures
             .into_iter()

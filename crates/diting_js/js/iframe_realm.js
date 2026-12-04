@@ -186,6 +186,78 @@ function _makeFrameLocation(win, iframeEl, initialUrl) {
     reload() { navigateTo(parse().href); },
   };
 }
+function _makeFrameHistory(win) {
+  const stack = [{ state: null, url: win._url || 'about:blank' }];
+  let idx = 0;
+  let sr = 'auto';
+  const resolveUrl = (url) => {
+    const cur = win._url || 'about:blank';
+    if (url === null || url === undefined) return cur;
+    const raw = String(url);
+    if ((cur.startsWith('about:') || !cur.includes('://')) && raw.startsWith('#')) {
+      return cur.split('#')[0] + raw;
+    }
+    let curOrigin = 'null';
+    try { curOrigin = new URL(cur).origin; } catch (e) {}
+    let resolved;
+    try { resolved = new URL(raw, cur); } catch (e) {
+      throw new DOMException(
+        "A history state object with URL '" + raw + "' cannot be created in a document with origin '" + curOrigin + "'",
+        'SecurityError'
+      );
+    }
+    if (resolved.origin !== curOrigin) {
+      throw new DOMException(
+        "A history state object with URL '" + resolved.href + "' cannot be created in a document with origin '" + curOrigin + "'",
+        'SecurityError'
+      );
+    }
+    return resolved.href;
+  };
+  const h = Object.create(globalThis.History ? globalThis.History.prototype : Object.prototype);
+  Object.defineProperties(h, {
+    length: { get() { return stack.length; }, enumerable: true, configurable: true },
+    state: { get() { return stack[idx] ? stack[idx].state : null; }, enumerable: true, configurable: true },
+    scrollRestoration: {
+      get() { return sr; },
+      set(v) { if (v === 'auto' || v === 'manual') sr = v; },
+      enumerable: true, configurable: true,
+    },
+    pushState: {
+      value(state, _title, url) {
+        const nextUrl = resolveUrl(url);
+        stack.length = idx + 1;
+        stack.push({ state: state === undefined ? null : state, url: nextUrl });
+        idx = stack.length - 1;
+        win._url = nextUrl;
+        if (win.document) win.document._url = nextUrl;
+      },
+      writable: true, enumerable: true, configurable: true,
+    },
+    replaceState: {
+      value(state, _title, url) {
+        const nextUrl = resolveUrl(url);
+        stack[idx] = { state: state === undefined ? null : state, url: nextUrl };
+        win._url = nextUrl;
+        if (win.document) win.document._url = nextUrl;
+      },
+      writable: true, enumerable: true, configurable: true,
+    },
+    back: { value() { h.go(-1); }, writable: true, enumerable: true, configurable: true },
+    forward: { value() { h.go(1); }, writable: true, enumerable: true, configurable: true },
+    go: {
+      value(delta) {
+        const target = idx + (delta | 0);
+        if (target < 0 || target >= stack.length || target === idx) return;
+        idx = target;
+        win._url = stack[idx].url;
+        if (win.document) win.document._url = win._url;
+      },
+      writable: true, enumerable: true, configurable: true,
+    },
+  });
+  return h;
+}
 const _XO_WIN_ALLOWED = new Set([
   'postMessage', 'closed', 'frames', 'length', 'location',
   'opener', 'parent', 'self', 'top', 'window', 'blur', 'close', 'focus', 'then',
@@ -298,6 +370,7 @@ class _IframeWindow {
     this.console = globalThis.console;
     this.chrome = globalThis.chrome;
     this.location = _makeFrameLocation(this, ownerEl, url);
+    this.history = _makeFrameHistory(this);
     // Scoped eval on the frame window: indirect calls like `globalThis.eval(s)`
     // (used by Playwright's UtilityScript inside child-frame contexts) must
     // resolve `document`/`window`/`location` against THIS frame, not the top
@@ -355,13 +428,16 @@ class _IframeWindow {
         }
       } catch (e) {}
     }
-    // Census parity: every other name the main window owns but this frame only
-    // inherits (close, postMessage, on* handlers, ...) becomes an own property
-    // carrying the inherited descriptor. The getter/method keeps running
-    // against THIS window (`this`), so per-frame behavior is unchanged; only
-    // the own-key census now matches Chrome's contentWindow.
+    // Census parity: every other built-in name the main window owns at
+    // bootstrap end (close, postMessage, on* handlers, ...) becomes an own
+    // property carrying the inherited descriptor. Read the bootstrap-time
+    // snapshot (`__diting_frame_own_names`) rather than live
+    // `Object.getOwnPropertyNames(globalThis)` so author globals installed by
+    // parent-page scripts (e.g. `webpackChunk`, `Vue`, `React`) NEVER leak
+    // into an iframe's window and hijack same-origin iframe bundles into the
+    // parent document.
     {
-      const __mainNames = Object.getOwnPropertyNames(globalThis);
+      const __mainNames = globalThis.__diting_frame_own_names || Object.getOwnPropertyNames(globalThis);
       for (let i = 0; i < __mainNames.length; i++) {
         const k = __mainNames[i];
         if (k === 'constructor' || k.startsWith('_') || k.includes('diting') || k.includes('Diting')) continue;

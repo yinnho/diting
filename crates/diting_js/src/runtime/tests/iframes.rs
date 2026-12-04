@@ -811,3 +811,71 @@ async fn test_iframe_realm_dispatch_rides_native_core() {
         "native dedup/remove semantics on the frame doc: {v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_does_not_inherit_parent_author_globals() {
+    let mut rt = setup_runtime("<html><body><div id='app'>parent</div></body></html>");
+    rt.set_url("https://example.com/docs/");
+    let script = r##"async () => {
+        window.webpackChunk = ['parent'];
+        window.customAuthorGlobal = 42;
+        const f = document.createElement('iframe');
+        f.setAttribute(
+            'srcdoc',
+            '<body><div id="app">child</div><script>(self.webpackChunk = self.webpackChunk || []).push("child");</script></body>'
+        );
+        document.body.appendChild(f);
+        await new Promise(r => setTimeout(r, 40));
+        const w = f.contentWindow;
+        return {
+            parentChunks: window.webpackChunk,
+            childChunks: w.webpackChunk,
+            leakedCustom: 'customAuthorGlobal' in w,
+            hasBuiltinSetTimeout: typeof w.setTimeout === 'function',
+            hasBuiltinPostMessage: typeof w.postMessage === 'function',
+            hasBuiltinOnclick: 'onclick' in w,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["parentChunks"], serde_json::json!(["parent"]));
+    assert_eq!(v["childChunks"], serde_json::json!(["child"]));
+    assert_eq!(v["leakedCustom"], serde_json::json!(false));
+    assert_eq!(v["hasBuiltinSetTimeout"], serde_json::json!(true));
+    assert_eq!(v["hasBuiltinPostMessage"], serde_json::json!(true));
+    assert_eq!(v["hasBuiltinOnclick"], serde_json::json!(true));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_history_isolated_from_parent() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/page#parent");
+    let script = r##"async () => {
+        history.replaceState({ from: 'parent' }, '', '#parent');
+        const f = document.createElement('iframe');
+        f.setAttribute(
+            'srcdoc',
+            '<body><script>history.replaceState({ from: "child" }, "", "#child-route");</script></body>'
+        );
+        document.body.appendChild(f);
+        await new Promise(r => setTimeout(r, 40));
+        return {
+            parentHash: location.hash,
+            parentState: history.state,
+            childState: f.contentWindow.history.state,
+            childDiffHistory: f.contentWindow.history !== window.history,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["parentHash"], serde_json::json!("#parent"));
+    assert_eq!(v["parentState"], serde_json::json!({"from": "parent"}));
+    assert_eq!(v["childState"], serde_json::json!({"from": "child"}));
+    assert_eq!(v["childDiffHistory"], serde_json::json!(true));
+}

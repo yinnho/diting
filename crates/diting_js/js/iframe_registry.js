@@ -109,7 +109,7 @@ function _runSrcdocScripts(el, seq) {
         code);
       const prev = globalThis.__diting_incumbentWindow;
       globalThis.__diting_incumbentWindow = win;
-      try { fn.call(win, win, doc, win, win.parent || globalThis, globalThis, el, win, win.location, win, globalThis.history); }
+      try { fn.call(win, win, doc, win, win.parent || globalThis, globalThis, el, win, win.location, win, win.history || globalThis.history); }
       finally { globalThis.__diting_incumbentWindow = prev; }
     } catch (e) {
       globalThis.__diting_reportUncaughtError?.(e);

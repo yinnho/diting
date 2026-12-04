@@ -130,7 +130,12 @@ async fn wait_for_rendered_content(
         let text = extract(page);
         let outlet_empty = main_outlet_unfilled(page);
         let unfilled = router_outlet_unfilled(page) || outlet_empty;
-        let soon = page_has_soon_work(page);
+        let pending_module = page
+            .inner
+            .js
+            .as_ref()
+            .is_some_and(|js| js.has_pending_module_load());
+        let soon = pending_module || page_has_soon_work(page);
         let grace = if unfilled && soon {
             std::time::Duration::from_millis(ROUTE_SHELL_GRACE_MS)
         } else if outlet_empty {
@@ -138,10 +143,13 @@ async fn wait_for_rendered_content(
         } else {
             std::time::Duration::from_millis(EMPTY_TEXT_GRACE_MS)
         };
-        // A long body is done — unless its main outlet is still empty and
-        // the route grace has not expired: that body is the sidebar, not
-        // the document.
-        if (!rendered_text_is_short(&text) && !outlet_empty) || started.elapsed() >= grace {
+        // A long body is done — unless its main outlet is still empty or a
+        // dynamic script/import() chunk is still on the wire (code-split SPAs
+        // like Dumi/Umi whose sidebar/nav already exceeds SHORT_TEXT_CHARS
+        // before the page's demo/body chunks land).
+        if (!rendered_text_is_short(&text) && !outlet_empty && !pending_module)
+            || started.elapsed() >= grace
+        {
             return text;
         }
         // Title-only shells keep pumping for the whole grace. A probe that

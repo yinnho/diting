@@ -172,6 +172,9 @@ try {
   if (globalThis.__diting_frame_globals_build) {
     globalThis.__diting_frame_globals = globalThis.__diting_frame_globals_build();
   }
+  if (globalThis.__diting_frame_own_names_build) {
+    globalThis.__diting_frame_own_names = globalThis.__diting_frame_own_names_build();
+  }
 } catch (e) {}
 
 // fp-diff-1015 descriptor parity pass. Chrome exposes the classic window
