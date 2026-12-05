@@ -30,17 +30,5 @@
     "rsaUnflat",
     "runOp",
     "subtleCipher"
-  ],
-  "iframe_realm.js": [
-    "_IframeWindow"
-  ],
-  "timer_belt.js": [
-    "_fetchRing",
-    "_mtQueue",
-    "_mtWindow",
-    "_timerArmNext",
-    "_timerArmed",
-    "_timerHeap",
-    "_timerPatrol"
   ]
 }

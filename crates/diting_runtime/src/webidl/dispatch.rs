@@ -148,6 +148,16 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::range_d1n::range_d1n_external_refs());
     refs.extend(super::selection_d1n::selection_d1n_external_refs());
     refs.extend(super::media_source_d1n::media_source_d1n_external_refs());
+    refs.extend(super::iframe_doc_d1n::iframe_doc_d1n_external_refs());
+    refs.extend(super::iframe_nav_d1n::iframe_nav_d1n_external_refs());
+    refs.extend(super::iframe_win_d1n::iframe_win_d1n_external_refs());
+    refs.extend(super::html_controls_d1n::html_controls_d1n_external_refs());
+    refs.extend(super::html_controls_sel_d1n::html_controls_sel_d1n_external_refs());
+    refs.extend(super::audio_nodes_d1n::audio_nodes_d1n_external_refs());
+    refs.extend(super::audio_ctx_d1n::audio_ctx_d1n_external_refs());
+    refs.extend(super::audio_speech_d1n::audio_speech_d1n_external_refs());
+    refs.extend(super::timer_wheel_d1n::timer_wheel_d1n_external_refs());
+    refs.extend(super::timer_belt_d1n::timer_belt_d1n_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

@@ -48,16 +48,11 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // selection mirror, Image/Audio/Option factories and the body-window
     // on* cluster. After domcore.js: its mints extend the core classes.
     ("htmlelem.js", include_str!("js/htmlelem.js")),
-    // Phase D1l: `install_html_table` runs in native Rust right after `htmlelem.js`
-    // (retired `html_table.js`).
-    // HTML Form Controls DOM API family (input/select/option/textarea/button/
-    // label/optgroup/fieldset/legend/datalist/progress): lives directly on its
-    // owning prototypes instead of Element.prototype.
-    ("html_controls.js", include_str!("js/html_controls.js")),
-    // Phase D1a + D1c + D1d + D1k + D1m-1: `install_serializer` + `install_streams` +
-    // `install_broadcastchannel` + `install_swc_stub` + `install_websocket` run in native
-    // Rust right after `html_controls.js` (retired `serializer.js`, `streams.js`,
-    // `broadcastchannel.js`, `selection_range.js`, `swc_urlpattern.js`, `websocket.js`).
+    // Phase D1a–D1n-2: `install_html_table` + `install_html_controls` + `install_serializer` +
+    // `install_streams` + `install_broadcastchannel` + `install_swc_stub` + `install_websocket`
+    // run in native Rust right after `htmlelem.js` (retired `html_table.js`, `html_controls.js`,
+    // `serializer.js`, `streams.js`, `broadcastchannel.js`, `selection_range.js`,
+    // `swc_urlpattern.js`, `websocket.js`).
     // god-file split (刀8, getComputedStyle family): the Chrome-145 longhand
     // table, camelCase cache, snapshot caches (element + pseudo), the gCS
     // install with its Proxy-backed declaration. All cross-file traffic is
@@ -73,22 +68,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // state included. domcore.js / event_hooks.js call the schedulers at
     // runtime from mutation hooks — order-free.
     ("animation_lifecycle.js", include_str!("js/animation_lifecycle.js")),
-    // Phase D1a–D1n-1: `install_element_internals` + `install_custom_elements` + 32
-    // native Rust hooks run right after `animation_lifecycle.js` (retired
-    // `element_internals.js`, `custom_elements.js`, + 34 earlier JS files).
-    // god-file split (刀54, timer wheel + macrotask trampoline belt): the
-    // #38 sorted timer heap + patrol/arm/wake, the #30 macrotask trampoline
-    // (drain/arm/run/window + #39 stall predicates + recover hook +
-    // __MT_STATE dump), the #240 fetch post-mortem ring, and the
-    // setTimeout/Interval/rAF/queueMicrotask faces with their migrated
-    // native marking. Cross-file consumers are all runtime reads of
-    // published hidden globals; message_port.js wraps the recover hook
-    // late in the order.
-    ("timer_belt.js", include_str!("js/timer_belt.js")),
-    // Phase D1d + D1h + D1j + D1k + D1l + D1m: `install_text_codec` + `install_script_prep` +
-    // `install_plugins` + `install_uadata` + `install_navigator_persona` + `install_canvas_font` +
-    // `install_path2d` run in native Rust right after `timer_belt.js` (retired 7 JS files incl.
-    // `navigator_persona.js`).
+    // Phase D1a–D1n-2: `install_element_internals` + `install_custom_elements` + 32
+    // hooks + `install_timer_belt` + `install_text_codec`..`install_path2d` run in native
+    // Rust right after `animation_lifecycle.js` (retired `element_internals.js`,
+    // `custom_elements.js`, `timer_belt.js`, + 41 earlier JS files).
     // god-file split: the canvas 2D family — TextMetrics, the _Canvas2D class
     // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
     // the bitmap flush hook the host evaluates before a render.
@@ -106,20 +89,11 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // touched at call time, by which point bootstrap.js has run. Must
     // precede xhr.js, whose send() rides __ditingFetchShim.
     ("webrtc.js", include_str!("js/webrtc.js")),
-    // Phase D1a + D1c + D1d + D1e + D1f + D1k + D1l: `install_location_nav`, `install_list_reflect`,
-    // `install_details_summary`, `install_css_register`, `install_css_decl_door`,
-    // `install_raf`, `install_computed_size`, `install_form_validation`, `install_fetch`
-    // run in native Rust right after `webrtc.js` (retired 9 JS files incl. `fetch.js`).
-    // Ratchet splits (pure moves): the audio/speechSynthesis faces, the
-    // Worker family, media_source, iframe_realm, range_selection,
-    // indexeddb and crypto_subtle left bootstrap.js wholesale. All only
-    // declare bindings at top level and touch bootstrap helpers at call time.
-    ("audio.js", include_str!("js/audio.js")),
-    // Phase D1m-2 + D1n-1: `install_worker` + `install_media_source` run in native Rust
-    // right after `audio.js` (retired `worker.js`, `media_source.js`).
-    ("iframe_realm.js", include_str!("js/iframe_realm.js")),
-    // Phase D1n-1: `install_range_selection` runs in native Rust right after
-    // `iframe_realm.js` (retired `range_selection.js`).
+    // Phase D1a–D1n-2: `install_location_nav`..`install_fetch` + `install_audio_and_speech` +
+    // `install_worker` + `install_media_source` + `install_iframe_realm` +
+    // `install_range_selection` run in native Rust right after `webrtc.js` (retired 14 JS files
+    // incl. `fetch.js`, `audio.js`, `worker.js`, `media_source.js`, `iframe_realm.js`,
+    // `range_selection.js`).
     ("indexeddb.js", include_str!("js/indexeddb.js")),
     // Phase C + D1c: `install_cookie_gate` + all 24 Phase C native WebIDL APIs
     // run in native Rust right after `indexeddb.js` (retired `cookie_gate.js` +
@@ -420,8 +394,7 @@ fn main() {
         }),
         ("htmlelem.js", |cs, global| {
             diting_runtime::webidl::install_html_table(cs, global);
-        }),
-        ("html_controls.js", |cs, global| {
+            diting_runtime::webidl::install_html_controls(cs, global);
             diting_runtime::webidl::install_serializer(cs, global);
             diting_runtime::webidl::install_streams(cs, global);
             diting_runtime::webidl::install_broadcastchannel(cs, global);
@@ -480,8 +453,7 @@ fn main() {
             diting_runtime::webidl::install_blob_urls(cs, global);
             diting_runtime::webidl::install_input_selection(cs, global);
             diting_runtime::webidl::install_on_handlers_belt(cs, global);
-        }),
-        ("timer_belt.js", |cs, global| {
+            diting_runtime::webidl::install_timer_belt(cs, global);
             diting_runtime::webidl::install_text_codec(cs, global);
             diting_runtime::webidl::install_script_prep(cs, global);
             diting_runtime::webidl::install_plugins(cs, global);
@@ -508,12 +480,10 @@ fn main() {
             diting_runtime::webidl::install_computed_size(cs, global);
             diting_runtime::webidl::install_form_validation(cs, global);
             diting_runtime::webidl::install_fetch(cs, global);
-        }),
-        ("audio.js", |cs, global| {
+            diting_runtime::webidl::install_audio_and_speech(cs, global);
             diting_runtime::webidl::install_worker(cs, global);
             diting_runtime::webidl::install_media_source(cs, global);
-        }),
-        ("iframe_realm.js", |cs, global| {
+            diting_runtime::webidl::install_iframe_realm(cs, global);
             diting_runtime::webidl::install_range_selection(cs, global);
         }),
         ("indexeddb.js", |cs, global| {
