@@ -27,7 +27,7 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 
 | Engine | Version | Passed / Total | Pass rate |
 | --- | --- | ---: | ---: |
-| **Diting** | **0.12.1 (`b238f889`)** | **1,925 / 1,928** | **99.84%** |
+| **Diting** | **0.12.1 (`0f091750`)** | **1,925 / 1,928** | **99.84%** |
 | [Moli](https://github.com/lexmount/moli) | 1.1.17 | 1,795 / 1,928 | 93.10% |
 | [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% |
 | [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% |
@@ -35,7 +35,7 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 - **17 / 18 subsets at 100.00%**: all 14 external L1 driver/tool suites (`l1.playwright` 142/142, `l1.puppeteer` 143/143, `l1.selenium` 87/87, `l1.agent_browser_tool` 78/78, `l1.chrome_devtools_mcp` 90/90, `l1.chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 92/92 each, `l1.agent_browser_scenarios`) plus all 3 L2 web-platform suites `l2.web_platform`, `l2.playwright`, and `l2.puppeteer` (`188 / 188`).
 - **`l1.raw_cdp`: 372 / 375 (99.20%)** with native V8 Inspector (`Debugger.*` 26/26, `Profiler.*` 11/11, `Tracing.*` 3/3).
 - **Only 3 remaining tasks**: 2 assertions requiring `Browser.getVersion().product` to contain `"Chrome"` (Diting honestly reports `diting/0.12.1`) and 1 Service Worker runtime test (`v2_t2_net_bypass_service_worker`).
-- *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_0_12_1_fixed_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m22s) with `cargo build --release -p diting-browser --features screenshot`.
+- *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_0f091750_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m12s) with `cargo build --release -p diting-browser --features screenshot`.
 
 ## What it does
 

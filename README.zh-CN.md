@@ -38,7 +38,7 @@ Agent 的总成本 = 浏览器效率 × 模型效率。这里是浏览器那一�
 
 | 引擎 | 版本 | 通过 / 总题数 | 通过率 |
 | --- | --- | ---: | ---: |
-| **Diting** | **0.12.1 (`b238f889`)** | **1,925 / 1,928** | **99.84%** |
+| **Diting** | **0.12.1 (`0f091750`)** | **1,925 / 1,928** | **99.84%** |
 | [Moli](https://github.com/lexmount/moli) | 1.1.17 | 1,795 / 1,928 | 93.10% |
 | [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% |
 | [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% |
@@ -46,7 +46,7 @@ Agent 的总成本 = 浏览器效率 × 模型效率。这里是浏览器那一�
 - **17 / 18 个子集满分 100.00%**：全部 14 个外部 L1 驱动与工具套件（`l1.playwright` 142/142、`l1.puppeteer` 143/143、`l1.selenium` 87/87、`l1.agent_browser_tool` 78/78、`l1.chrome_devtools_mcp` 90/90、`chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 全部 92/92、`l1.agent_browser_scenarios`）及全部 3 个 L2 Web 平台套件 `l2.web_platform`、`l2.playwright`、`l2.puppeteer`（`188 / 188`）。
 - **`l1.raw_cdp`：372 / 375（99.20%）**，接入原生 V8 Inspector（`Debugger.*` 26/26、`Profiler.*` 11/11、`Tracing.*` 3/3）。
 - **全量仅剩 3 题**：其中 2 题硬编码要求 `Browser.getVersion().product` 包含 `"Chrome"`（Diting 坚持诚实自报 `diting/0.12.1`），另 1 题为 Service Worker 运行时（`v2_t2_net_bypass_service_worker`）。
-- *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_0_12_1_fixed_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 22 秒，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
+- *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_0f091750_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 12 秒，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
 
 ## 它能做什么
 
