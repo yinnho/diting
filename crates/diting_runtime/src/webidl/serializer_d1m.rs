@@ -45,7 +45,7 @@ fn strip_xml_non_tags(html: &str) -> String {
                 continue;
             }
         } else if i + 10 <= n
-            && html[i..i + 9].eq_ignore_ascii_case("<!doctype")
+            && b[i..i + 9].eq_ignore_ascii_case(b"<!doctype")
             && b[i + 9].is_ascii_whitespace()
         {
             if let Some(e) = html[i + 10..].find('>') {
@@ -405,7 +405,9 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             };
-            let Some(cdata) = cd_ctor.new_instance(tc, &[nid]) else {
+            let mint = get_prop(tc, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(tc).into());
+            let Some(cdata) = cd_ctor.new_instance(tc, &[mint, nid]) else {
                 rv.set_null();
                 return;
             };
@@ -422,7 +424,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 return;
             };
             let body = &s[i + 2..i + 2 + e];
-            let (target, pi_data) = match body.find(char::is_whitespace) {
+            let (target, pi_data) = match body.find([' ', '\t', '\r', '\n']) {
                 Some(sp) => (&body[..sp], &body[sp + 1..]),
                 None => (body, ""),
             };

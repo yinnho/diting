@@ -318,7 +318,7 @@ fn opt_or_null<'s>(
     k: &str,
 ) -> Local<'s, v8::Value> {
     o.and_then(|obj| get_prop(scope, obj, k))
-        .filter(|v| v.boolean_value(scope))
+        .filter(|v| !v.is_undefined())
         .unwrap_or_else(|| v8::null(scope).into())
 }
 
@@ -328,7 +328,7 @@ fn opt_or_zero<'s>(
     k: &str,
 ) -> Local<'s, v8::Value> {
     o.and_then(|obj| get_prop(scope, obj, k))
-        .filter(|v| v.boolean_value(scope))
+        .filter(|v| !v.is_undefined())
         .unwrap_or_else(|| v8::Integer::new(scope, 0).into())
 }
 
@@ -337,9 +337,15 @@ fn opt_or_empty<'s>(
     o: Option<Local<'s, v8::Object>>,
     k: &str,
 ) -> Local<'s, v8::Value> {
-    o.and_then(|obj| get_prop(scope, obj, k))
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8_str(scope, "").into())
+    if let Some(v) = o
+        .and_then(|obj| get_prop(scope, obj, k))
+        .filter(|v| !v.is_undefined())
+    {
+        if let Some(s) = v.to_string(scope) {
+            return s.into();
+        }
+    }
+    v8_str(scope, "").into()
 }
 
 fn opt_bool<'s>(

@@ -84,7 +84,9 @@ unsafe extern "C" fn cb_css_supports(info: *const FunctionCallbackInfo) {
                 .map(|s| s.to_rust_string_lossy(tc))
                 .unwrap_or_default()
         };
-        let qs = v8::String::new(tc, &query).unwrap();
+        let Some(qs) = v8::String::new(tc, &query) else {
+            return;
+        };
         let val = global
             .get(tc, ok.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -122,7 +124,12 @@ unsafe extern "C" fn cb_css_escape(info: *const FunctionCallbackInfo) {
             out.push(c);
         }
     }
-    let res = v8::String::new(scope, &out).unwrap();
+    let Some(res) = v8::String::new(scope, &out) else {
+        let msg = v8::String::new(scope, "Invalid string length").unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    };
     ReturnValue::from_function_callback_info(info).set(res.into());
 }
 
@@ -535,6 +542,7 @@ fn loc_go_raw(
                     }
                 }
             }
+            super::history_mo_d1i::hist_fire_hashchange(scope, global, &cur);
         }
         loc_scroll_to_fragment(scope, global, &normalized);
         return;

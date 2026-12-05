@@ -184,15 +184,21 @@ fn xslt_select(
         .unwrap_or_default()
 }
 
-fn xslt_fill(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<v8::Object>,
-    ce_fn: Local<v8::Function>,
-    ct_fn: Local<v8::Function>,
-    src: Option<Local<v8::Object>>,
-    parent: Local<v8::Object>,
-    node: Local<v8::Object>,
+#[allow(clippy::too_many_arguments)]
+fn xslt_fill<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'s, v8::Object>,
+    ce_fn: Local<'s, v8::Function>,
+    ct_fn: Local<'s, v8::Function>,
+    src: Option<Local<'s, v8::Object>>,
+    parent: Local<'s, v8::Object>,
+    node: Local<'s, v8::Object>,
+    ancestors: &mut Vec<Local<'s, v8::Object>>,
 ) {
+    if ancestors.len() >= 32 || ancestors.iter().any(|a| a.strict_equals(node.into())) {
+        return;
+    }
+    ancestors.push(node);
     let Some(kids) = nodes_of(scope, node) else {
         return;
     };
@@ -200,7 +206,8 @@ fn xslt_fill(
     let len = kids
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(65536);
     let apk = v8::String::new(scope, "appendChild").unwrap();
     let Some(append_fn) = parent
         .get(scope, apk.into())
@@ -239,29 +246,34 @@ fn xslt_fill(
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
                 let text = xslt_select(scope, src, &sel);
-                let ts = v8::String::new(scope, &text).unwrap();
+                let Some(ts) = v8::String::new(scope, &text) else {
+                    return;
+                };
                 if let Some(tn) = ct_fn.call(scope, doc.into(), &[ts.into()]) {
                     let _ = append_fn.call(scope, parent.into(), &[tn]);
                 }
             } else {
-                let lns = v8::String::new(scope, &ln).unwrap();
+                let Some(lns) = v8::String::new(scope, &ln) else {
+                    return;
+                };
                 if let Some(elem) = ce_fn
                     .call(scope, doc.into(), &[lns.into()])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    xslt_fill(scope, doc, ce_fn, ct_fn, src, elem, c);
+                    xslt_fill(scope, doc, ce_fn, ct_fn, src, elem, c, ancestors);
                     let _ = append_fn.call(scope, parent.into(), &[elem.into()]);
                 }
             }
         }
     }
+    ancestors.pop();
 }
 
 fn xslt_produce<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    sheet: Local<v8::Object>,
-    source: Local<v8::Object>,
+    global: Local<'s, v8::Object>,
+    sheet: Local<'s, v8::Object>,
+    source: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let dek = v8::String::new(scope, "documentElement").unwrap();
     let root = if node_type_num(scope, sheet) == 9 {
@@ -324,10 +336,20 @@ fn xslt_produce<'s>(
     let ce_fn = Local::<v8::Function>::try_from(doc.get(scope, cek.into())?).ok()?;
     let ct_fn = Local::<v8::Function>::try_from(doc.get(scope, ctk.into())?).ok()?;
     let ln = node_local_name(scope, elems[0]);
-    let lns = v8::String::new(scope, &ln).unwrap();
+    let lns = v8::String::new(scope, &ln)?;
     let out_el =
         Local::<v8::Object>::try_from(ce_fn.call(scope, doc.into(), &[lns.into()])?).ok()?;
-    xslt_fill(scope, doc, ce_fn, ct_fn, src, out_el, elems[0]);
+    let mut ancestors = Vec::new();
+    xslt_fill(
+        scope,
+        doc,
+        ce_fn,
+        ct_fn,
+        src,
+        out_el,
+        elems[0],
+        &mut ancestors,
+    );
     let doc_out = v8::Object::new(scope);
     let ntk = v8::String::new(scope, "nodeType").unwrap();
     let nine = v8::Integer::new(scope, 9);
@@ -626,24 +648,48 @@ unsafe extern "C" fn cb_xslt_reset(info: *const FunctionCallbackInfo) {
 // 2. Chrome 157 Iterator.prototype.{join, includes}
 // ---------------------------------------------------------------------------
 
+fn iter_close_suppress<'s>(scope: &mut v8::PinScope<'s, '_>, iter: Local<'_, v8::Value>) {
+    let Ok(obj) = Local::<v8::Object>::try_from(iter) else {
+        return;
+    };
+    v8::tc_scope!(let tc, scope);
+    let rk = v8::String::new(tc, "return").unwrap();
+    if let Some(ret_fn) = obj
+        .get(tc, rk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let _ = ret_fn.call(tc, iter, &[]);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
 unsafe extern "C" fn cb_iter_join(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let sep = if args.length() > 0 {
+    let this = args.this();
+    if !this.is_object() && !this.is_function() {
+        fail(scope, "Iterator.prototype.join called on non-object");
+        return;
+    }
+    let sep = if args.length() > 0 && !args.get(0).is_undefined() {
         let Some(s) = args.get(0).to_string(scope) else {
+            iter_close_suppress(scope, this.into());
             return;
         };
         s.to_rust_string_lossy(scope)
     } else {
         ",".to_string()
     };
-    let this = args.this();
     let nk = v8::String::new(scope, "next").unwrap();
     let dk = v8::String::new(scope, "done").unwrap();
     let vk = v8::String::new(scope, "value").unwrap();
     let mut out = String::new();
+    let mut utf16_len: usize = 0;
+    let sep_u16 = sep.encode_utf16().count();
     let mut first = true;
     loop {
         let Some(next_val) = this.get(scope, nk.into()) else {
@@ -666,21 +712,58 @@ unsafe extern "C" fn cb_iter_join(info: *const FunctionCallbackInfo) {
         if done_v.boolean_value(scope) {
             break;
         }
+        let Some(val) = step.get(scope, vk.into()) else {
+            return;
+        };
+        let piece = if !val.is_null_or_undefined() {
+            let v_res = {
+                v8::tc_scope!(let tc, scope);
+                match val.to_string(tc) {
+                    Some(vs) => Ok(vs),
+                    None => {
+                        let ex = tc.exception();
+                        tc.reset();
+                        Err(ex)
+                    }
+                }
+            };
+            let vs = match v_res {
+                Ok(vs) => vs,
+                Err(ex) => {
+                    iter_close_suppress(scope, this.into());
+                    if let Some(e) = ex {
+                        scope.throw_exception(e);
+                    }
+                    return;
+                }
+            };
+            Some((vs.length(), vs.to_rust_string_lossy(scope)))
+        } else {
+            None
+        };
+        let add_u16 = (if first { 0 } else { sep_u16 }) + piece.as_ref().map_or(0, |(n, _)| *n);
+        if utf16_len.saturating_add(add_u16) > v8::String::MAX_LENGTH {
+            iter_close_suppress(scope, this.into());
+            let msg = v8::String::new(scope, "Invalid string length").unwrap();
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return;
+        }
         if !first {
             out.push_str(&sep);
         }
         first = false;
-        let Some(val) = step.get(scope, vk.into()) else {
-            return;
-        };
-        if !val.is_null_or_undefined() {
-            let Some(vs) = val.to_string(scope) else {
-                return;
-            };
-            out.push_str(&vs.to_rust_string_lossy(scope));
+        if let Some((_, ps)) = piece {
+            out.push_str(&ps);
         }
+        utf16_len += add_u16;
     }
-    let res = v8::String::new(scope, &out).unwrap();
+    let Some(res) = v8::String::new(scope, &out) else {
+        let msg = v8::String::new(scope, "Invalid string length").unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    };
     ReturnValue::from_function_callback_info(info).set(res.into());
 }
 

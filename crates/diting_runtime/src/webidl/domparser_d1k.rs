@@ -5,7 +5,7 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::convert::throw_dom_exception;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, RawCb};
 
@@ -531,7 +531,9 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
             ) {
                 let sv = v8_str(scope, &s);
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
-                    if let Some(cd) = ctor.new_instance(scope, &[nid]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(cd) = ctor.new_instance(scope, &[mint, nid]) {
                         rv.set(cd.into());
                     }
                 }
@@ -635,21 +637,27 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
 
-    let src_v = args.get(0);
-    let html = if src_v.is_null_or_undefined() {
-        String::new()
-    } else {
-        src_v.to_rust_string_lossy(scope)
+    let Some(src_js) = args.get(0).to_string(scope) else {
+        return;
     };
-    let mime_v = args.get(1);
-    let mime_str = if mime_v.is_string() {
-        Some(mime_v.to_rust_string_lossy(scope))
-    } else {
-        None
+    let html = src_js.to_rust_string_lossy(scope);
+    let Some(mime_js) = args.get(1).to_string(scope) else {
+        return;
     };
-    let is_xml = mime_str
-        .as_deref()
-        .is_some_and(|m| m.to_ascii_lowercase().contains("xml"));
+    let mime_v: Local<v8::Value> = mime_js.into();
+    let mime_s = mime_js.to_rust_string_lossy(scope);
+    if !matches!(
+        mime_s.as_str(),
+        "text/html" | "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
+    ) {
+        throw_type_error(
+            scope,
+            "Failed to execute 'parseFromString' on 'DOMParser': The provided value is not a valid enum value of type DOMParserSupportedType.",
+        );
+        return;
+    }
+    let is_xml = mime_s != "text/html";
+    let mime_str = Some(mime_s);
 
     let html_v = v8_str(scope, &html);
     let xml_err = if is_xml {

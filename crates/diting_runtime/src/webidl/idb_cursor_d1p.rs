@@ -371,7 +371,7 @@ unsafe extern "C" fn cb_idb_cursor_step_mt(info: *const FunctionCallbackInfo) {
         let nul = v8::null(scope);
         set_prop(scope, rs, "result", nul.into());
         if let Some(ev) = idb_new_event(scope, global, "success", false, false) {
-            idb_fire(scope, req, ev);
+            let _ = super::idb_range_d1p::idb_fire_in_tx(scope, global, req, ev, Some(tx), Some(t));
         }
     } else if let Some(row) = list
         .get_index(scope, target)
@@ -433,7 +433,7 @@ unsafe extern "C" fn cb_idb_cursor_step_mt(info: *const FunctionCallbackInfo) {
         set_prop(scope, cs, "got", tru.into());
         set_prop(scope, rs, "result", cur_inst.into());
         if let Some(ev) = idb_new_event(scope, global, "success", false, false) {
-            idb_fire(scope, req, ev);
+            let _ = super::idb_range_d1p::idb_fire_in_tx(scope, global, req, ev, Some(tx), Some(t));
         }
     }
 

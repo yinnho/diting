@@ -1,0 +1,883 @@
+//! Regression tests for native Rust WebIDL post-D2b audit fixes.
+use super::common::setup_runtime;
+
+#[test]
+fn utf8_multibyte_boundaries_and_overflow_guards_do_not_panic() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='d'></div></body></html>");
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const d = document.getElementById('d');
+                d.style.color = '😀😀';
+                void d.style.color;
+                d.style.textEmphasisStyle = '😀😀';
+                void getComputedStyle(d).textEmphasis;
+
+                let cssNumErr = false;
+                try { CSSNumericValue.parse('😀😀)'); } catch { cssNumErr = true; }
+
+                const ff1 = new FontFace('f', 'local(x)', { style: '😀😀' });
+                const ff2 = new FontFace('f', 'local(x)', { style: 'oblique 10😀' });
+                const ff3 = new FontFace('f', 'local(x)', { unicodeRange: '😀' });
+
+                if (typeof d.setHTMLUnsafe === 'function') {
+                    d.setHTMLUnsafe('<a href="1234567890😀">x</a><p 😀="1"></p>');
+                }
+                if (typeof d.setHTML === 'function') {
+                    try { d.setHTML('<a href="1234567890😀">x</a><p 😀="1"></p>'); } catch {}
+                }
+
+                const ifr = document.createElement('iframe');
+                ifr.srcdoc = '<p>hello中文</p><ab😀cd>';
+                document.body.appendChild(ifr);
+                ifr.remove();
+
+                const xml1 = new DOMParser().parseFromString('<?pi\u00A0data?><r/>', 'text/xml');
+                const xml2 = new DOMParser().parseFromString('<!123456😀 ><r/>', 'text/xml');
+
+                const inpTime = document.createElement('input');
+                inpTime.type = 'time';
+                inpTime.value = '12:😀';
+                const inpDt = document.createElement('input');
+                inpDt.type = 'datetime-local';
+                inpDt.value = '2024-01-01T12:😀';
+
+                const inpDate = document.createElement('input');
+                inpDate.type = 'date';
+                inpDate.min = '2024-01-😀';
+                inpDate.value = '2020-01-01';
+                void inpDate.validationMessage;
+
+                const inpNum = document.createElement('input');
+                inpNum.type = 'number';
+                inpNum.value = '0';
+                inpNum.stepDown(-2147483648);
+
+                const twRoot = document.createElement('div');
+                const fakeNode = document.createElement('span');
+                twRoot.appendChild(fakeNode);
+                Object.defineProperty(fakeNode, 'nodeType', { value: 33, configurable: true });
+                const twHit = document.createTreeWalker(twRoot).firstChild();
+
+                return JSON.stringify({
+                    cssNumErr,
+                    ffStatuses: [ff1.status, ff2.status, ff3.status],
+                    timeVal: inpTime.value,
+                    dtVal: inpDt.value,
+                    xmlOk: !!xml1 && !!xml2,
+                    twNull: twHit === null,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.as_str().unwrap()).unwrap();
+    assert_eq!(v["cssNumErr"], true);
+    assert_eq!(v["timeVal"], "");
+    assert_eq!(v["dtVal"], "");
+    assert_eq!(v["xmlOk"], true);
+    assert_eq!(v["twNull"], true);
+}
+
+#[test]
+fn path2d_imagedata_font_metrics_and_recursion_guards() {
+    let mut rt = setup_runtime("<!doctype html><html><body><canvas id='c'></canvas></body></html>");
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const p = new Path2D();
+                // Must finish in O(1), not loop on 1e20 or Infinity
+                p.arc(0, 0, 10, 0, -1e20, false);
+                p.arc(0, 0, 10, 0, Infinity, false);
+
+                let negArcName = '';
+                try { p.arc(0, 0, -1, 0, 1); } catch (e) { negArcName = e.name; }
+                let negEllName = '';
+                try { p.ellipse(0, 0, 5, -2, 0, 0, 1); } catch (e) { negEllName = e.name; }
+                let symArcType = false;
+                try { p.arc(0, 0, Symbol(), 0, 1); } catch (e) { symArcType = e instanceof TypeError; }
+
+                let infImgErr = false;
+                try { new ImageData(Infinity, 1); } catch (e) { infImgErr = e instanceof TypeError; }
+                let hugeImgName = '';
+                try { new ImageData(100000, 100000); } catch (e) { hugeImgName = e.name; }
+
+                const c = document.getElementById('c');
+                const ctx = c.getContext('2d');
+                const negCid = ctx.createImageData(-4, -5);
+                let zeroGidName = '';
+                try { ctx.getImageData(0, 0, 0, 1); } catch (e) { zeroGidName = e.name; }
+
+                // Detached ArrayBuffer in Response & _bodyToUint8Array must not panic
+                let detachedRespErr = false;
+                if (typeof ArrayBuffer.prototype.transfer === 'function') {
+                    const ab = new ArrayBuffer(8);
+                    ab.transfer();
+                    try { new Response(ab); } catch (e) { detachedRespErr = e instanceof TypeError; }
+                    if (typeof globalThis._bodyToUint8Array === 'function') {
+                        try { globalThis._bodyToUint8Array(ab); } catch {}
+                    }
+                } else {
+                    detachedRespErr = true;
+                }
+
+                // Non-BMP codepoint must not collide with BMP kerning lane ("T\u{10061}" vs "Ua")
+                ctx.font = '20px Arial';
+                const wT = ctx.measureText('T').width;
+                const wAstral = ctx.measureText('\u{10061}').width;
+                const wPair = ctx.measureText('T\u{10061}').width;
+                const astralNoKern = Math.abs(wPair - (wT + wAstral)) < 1e-4;
+
+                // Cyclic object in XSLTProcessor and deep calc() in DOMMatrix must not stack-overflow
+                const cyc = { nodeType: 1, localName: 'div', childNodes: [] };
+                cyc.childNodes.push(cyc);
+                const xp = new XSLTProcessor();
+                xp.importStylesheet({
+                    nodeType: 1,
+                    localName: 'stylesheet',
+                    childNodes: [{ nodeType: 1, localName: 'template', childNodes: [cyc] }],
+                });
+                void xp.transformToDocument({ nodeType: 1, localName: 'r' });
+
+                let deepCalcErr = false;
+                try {
+                    new DOMMatrix('translate(calc(' + '('.repeat(200) + '1px' + ')'.repeat(200) + '))');
+                } catch {
+                    deepCalcErr = true;
+                }
+
+                const iterJoinUndef = [1, 2].values().join(undefined);
+
+                const savedET = window.EventTarget;
+                window.EventTarget = null;
+                const navOk = navigation.currentEntry !== undefined;
+                window.EventTarget = savedET;
+
+                return JSON.stringify({
+                    negArcName,
+                    negEllName,
+                    symArcType,
+                    infImgErr,
+                    hugeImgName,
+                    cidDims: [negCid.width, negCid.height, negCid.data.length],
+                    zeroGidName,
+                    detachedRespErr,
+                    astralNoKern,
+                    deepCalcErr,
+                    iterJoinUndef,
+                    navOk,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.as_str().unwrap()).unwrap();
+    assert_eq!(v["negArcName"], "IndexSizeError");
+    assert_eq!(v["negEllName"], "IndexSizeError");
+    assert_eq!(v["symArcType"], true);
+    assert_eq!(v["infImgErr"], true);
+    assert_eq!(v["hugeImgName"], "IndexSizeError");
+    assert_eq!(v["cidDims"], serde_json::json!([4, 5, 80]));
+    assert_eq!(v["zeroGidName"], "IndexSizeError");
+    assert_eq!(v["detachedRespErr"], true);
+    assert_eq!(v["astralNoKern"], true);
+    assert_eq!(v["deepCalcErr"], true);
+    assert_eq!(v["iterJoinUndef"], "1,2");
+    assert_eq!(v["navOk"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn videoframe_copyto_shared_and_detached_buffers_and_timer_guards() {
+    let mut rt = setup_runtime("<body></body>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. _mtWindow uncaught exception must not wedge timer wheel
+                try { _mtWindow(() => { throw new Error('boom'); }); } catch {}
+
+                // 2. Null-prototype timer callback must still execute
+                let nullProtoRan = false;
+                const nullFn = Object.setPrototypeOf(() => { nullProtoRan = true; }, null);
+                setTimeout(nullFn, 0);
+
+                // 3. setTimeout(fn, Symbol()) must throw TypeError AND never fire fn
+                let symFired = false;
+                let symThrew = false;
+                try {
+                    setTimeout(() => { symFired = true; }, Symbol());
+                } catch (e) {
+                    symThrew = e instanceof TypeError;
+                }
+
+                // 4. clearTimeout must cancel setInterval, and string ID must cancel setTimeout
+                let ivCount = 0;
+                const ivId = setInterval(() => { ivCount++; }, 1);
+                clearTimeout(ivId);
+
+                let strClearedRan = false;
+                const stId = setTimeout(() => { strClearedRan = true; }, 1);
+                clearTimeout(String(stId));
+
+                await new Promise(r => setTimeout(r, 25));
+
+                // 5. VideoFrame.copyTo on SharedArrayBuffer view & detached ArrayBuffer
+                const vf = new VideoFrame(new Uint8Array(16).fill(42), {
+                    format: 'RGBA',
+                    codedWidth: 2,
+                    codedHeight: 2,
+                    timestamp: 0,
+                });
+                let sabOk = true;
+                if (typeof SharedArrayBuffer === 'function') {
+                    const sabView = new Uint8Array(new SharedArrayBuffer(16));
+                    await vf.copyTo(sabView);
+                    sabOk = sabView[0] === 42 && sabView[15] === 42;
+                }
+                let detachedRejected = true;
+                if (typeof ArrayBuffer.prototype.transfer === 'function') {
+                    const ab = new ArrayBuffer(16);
+                    ab.transfer();
+                    detachedRejected = false;
+                    try {
+                        await vf.copyTo(ab);
+                    } catch {
+                        detachedRejected = true;
+                    }
+                }
+                vf.close();
+
+                return JSON.stringify({
+                    nullProtoRan,
+                    symThrew,
+                    symFired,
+                    ivCount,
+                    strClearedRan,
+                    sabOk,
+                    detachedRejected,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["nullProtoRan"], true);
+    assert_eq!(v["symThrew"], true);
+    assert_eq!(v["symFired"], false);
+    assert_eq!(v["ivCount"], 0);
+    assert_eq!(v["strClearedRan"], false);
+    assert_eq!(v["sabOk"], true);
+    assert_eq!(v["detachedRejected"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_patch_slots_and_mo_map_do_not_leak() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='root'></div></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // Warm lazy one-time getters first if any, then measure steady-state delta
+                const baseSlots = globalThis.__diting_patch_slots.length;
+
+                // 1. document.implementation + DOMParser documents
+                for (let i = 0; i < 5; i++) {
+                    const d = new DOMParser().parseFromString('<p>hi</p>', 'text/html');
+                    void d.implementation.hasFeature();
+                    void document.implementation.createHTMLDocument('t');
+                }
+                void document.links.length;
+
+                // 2. customElements.whenDefined
+                void customElements.whenDefined('x-never-' + Math.random().toString(36).slice(2));
+
+                // 3. navigator.locks.request
+                let lockVal = 0;
+                await navigator.locks.request('l1', () => { lockVal = 7; });
+
+                // 4. MediaSource + SourceBuffer + TimeRanges
+                const ms = new MediaSource();
+                const vid = document.createElement('video');
+                ms._attachToElement(vid);
+                await new Promise(r => setTimeout(r, 5));
+                const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                sb.appendBuffer(new Uint8Array(64));
+                await new Promise(r => queueMicrotask(r));
+                void sb.buffered;
+
+                // 5. WebGL loseContext / restoreContext
+                const cv = document.createElement('canvas');
+                cv.addEventListener('webglcontextlost', e => e.preventDefault());
+                const gl = cv.getContext('webgl');
+                const lc = gl.getExtension('WEBGL_lose_context');
+                lc.loseContext();
+                await new Promise(r => setTimeout(r, 5));
+                lc.restoreContext();
+                await new Promise(r => setTimeout(r, 5));
+
+                // 6. Worker with URL object + multiple pre-boot postMessages + terminate
+                const wBlob = new Blob(['onmessage = e => postMessage(e.data * 2);']);
+                const wUrl = new URL(URL.createObjectURL(wBlob));
+                const w = new Worker(wUrl);
+                const wOut = [];
+                w.onmessage = e => wOut.push(e.data);
+                w.postMessage(3);
+                w.postMessage(5);
+                await new Promise(r => setTimeout(r, 30));
+                w.terminate();
+
+                // 7. Iframe creation, postMessage, and removal
+                for (let i = 0; i < 3; i++) {
+                    const ifr = document.createElement('iframe');
+                    document.body.appendChild(ifr);
+                    ifr.contentWindow.postMessage({ n: i }, '*');
+                    await new Promise(r => queueMicrotask(r));
+                    ifr.remove();
+                }
+
+                // 8. MutationObserver __moById cleanup on disconnect()
+                const moBefore = globalThis.__moById ? globalThis.__moById.size : 0;
+                for (let i = 0; i < 10; i++) {
+                    const mo = new MutationObserver(() => {});
+                    mo.observe(document.body, { childList: true });
+                    mo.disconnect();
+                }
+                const moAfter = globalThis.__moById ? globalThis.__moById.size : 0;
+
+                const endSlots = globalThis.__diting_patch_slots.length;
+                return JSON.stringify({
+                    slotDelta: endSlots - baseSlots,
+                    lockVal,
+                    wOut,
+                    moDelta: moAfter - moBefore,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(
+        v["slotDelta"], 0,
+        "__diting_patch_slots grew at runtime: {v}"
+    );
+    assert_eq!(v["lockVal"], 7);
+    assert_eq!(v["wOut"], serde_json::json!([6, 10]));
+    assert_eq!(
+        v["moDelta"], 0,
+        "__moById leaked disconnected observers: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn structured_clone_ports_textencoder_crypto_and_brands() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. structuredClone ignores Symbol keys & preserves shared ArrayBuffer across views
+                const sym = Symbol('s');
+                const srcObj = { a: 1, [sym]: 2 };
+                const clonedObj = structuredClone(srcObj);
+                const symIgnored = clonedObj.a === 1 && !(sym in clonedObj);
+
+                const rawBuf = new ArrayBuffer(8);
+                new Uint8Array(rawBuf).set([10, 20, 30, 40, 50, 60, 70, 80]);
+                const v1 = new Uint8Array(rawBuf, 2, 4);
+                const v2 = new DataView(rawBuf, 1, 6);
+                const clonedViews = structuredClone({ v1, v2 });
+                new Uint8Array(rawBuf).fill(0);
+                const sharedBufOk =
+                    clonedViews.v1.buffer === clonedViews.v2.buffer &&
+                    clonedViews.v1.buffer !== rawBuf &&
+                    clonedViews.v1.byteOffset === 2 &&
+                    clonedViews.v1.byteLength === 4 &&
+                    clonedViews.v1[0] === 30 &&
+                    clonedViews.v2.getUint8(1) === 30;
+
+                // 2. MessagePort & BroadcastChannel synchronous structuredClone
+                const mc = new MessageChannel();
+                let mcSyncCloneErr = '';
+                try { mc.port1.postMessage(() => {}); } catch (e) { mcSyncCloneErr = e.name; }
+                const mutPayload = { x: 1 };
+                let mcGot = 0;
+                mc.port2.onmessage = e => { mcGot = e.data.x; };
+                mc.port1.postMessage(mutPayload);
+                mutPayload.x = 999;
+
+                const bc1 = new BroadcastChannel('audit-ch');
+                const bc2 = new BroadcastChannel('audit-ch');
+                let bcSyncCloneErr = '';
+                try { bc1.postMessage(() => {}); } catch (e) { bcSyncCloneErr = e.name; }
+                const bcMut = { y: 2 };
+                let bcGot = 0;
+                bc2.onmessage = e => { bcGot = e.data.y; };
+                bc1.postMessage(bcMut);
+                bcMut.y = 888;
+                await new Promise(r => setTimeout(r, 15));
+                bc1.close();
+                bc2.close();
+                mc.port1.close();
+                mc.port2.close();
+
+                // 3. TextEncoder.encodeInto validation, UTF-8 boundary, and subarray offset
+                const te = new TextEncoder();
+                let eiNoArgsErr = false;
+                try { te.encodeInto('a'); } catch (e) { eiNoArgsErr = e instanceof TypeError; }
+                let eiWrongViewErr = false;
+                try { te.encodeInto('a', new Int8Array(4)); } catch (e) { eiWrongViewErr = e instanceof TypeError; }
+                const shortDest = new Uint8Array(3).fill(7);
+                const emojiRes = te.encodeInto('😀', shortDest);
+                const emojiBoundaryOk =
+                    emojiRes.read === 0 && emojiRes.written === 0 && shortDest[0] === 7;
+                const backing = new Uint8Array(6);
+                const sub = backing.subarray(2, 5);
+                const subRes = te.encodeInto('abc', sub);
+                const subOffsetOk =
+                    subRes.read === 3 &&
+                    subRes.written === 3 &&
+                    Array.from(backing).join(',') === '0,0,97,98,99,0';
+
+                // 4. SubtleCrypto HMAC rejects AES key & non-BufferSource data
+                const aesKey = await crypto.subtle.generateKey(
+                    { name: 'AES-GCM', length: 128 },
+                    false,
+                    ['encrypt', 'decrypt']
+                );
+                let hmacAesRejected = false;
+                try {
+                    await crypto.subtle.sign('HMAC', aesKey, new Uint8Array(4));
+                } catch {
+                    hmacAesRejected = true;
+                }
+                const hmacKey = await crypto.subtle.generateKey(
+                    { name: 'HMAC', hash: 'SHA-256' },
+                    false,
+                    ['sign', 'verify']
+                );
+                let signBadDataRejected = false;
+                try {
+                    await crypto.subtle.sign('HMAC', hmacKey, {});
+                } catch (e) {
+                    signBadDataRejected = e instanceof TypeError;
+                }
+
+                // 5. Receiver brand checks & AudioBuffer bounds check
+                let fontsBrandErr = false;
+                try {
+                    Object.getOwnPropertyDescriptor(Document.prototype, 'fonts').get.call({});
+                } catch (e) {
+                    fontsBrandErr = e instanceof TypeError;
+                }
+                let timelineBrandErr = false;
+                try {
+                    Object.getOwnPropertyDescriptor(Document.prototype, 'timeline').get.call({});
+                } catch (e) {
+                    timelineBrandErr = e instanceof TypeError;
+                }
+                let webglBrandErr = false;
+                try {
+                    WebGLRenderingContext.prototype.getContextAttributes.call({});
+                } catch (e) {
+                    webglBrandErr = e instanceof TypeError;
+                }
+                const abuf = new AudioBuffer({ length: 8, numberOfChannels: 1, sampleRate: 8000 });
+                let abufBoundsName = '';
+                try { abuf.getChannelData(2); } catch (e) { abufBoundsName = e.name; }
+
+                return JSON.stringify({
+                    symIgnored,
+                    sharedBufOk,
+                    mcSyncCloneErr,
+                    mcGot,
+                    bcSyncCloneErr,
+                    bcGot,
+                    eiNoArgsErr,
+                    eiWrongViewErr,
+                    emojiBoundaryOk,
+                    subOffsetOk,
+                    hmacAesRejected,
+                    signBadDataRejected,
+                    fontsBrandErr,
+                    timelineBrandErr,
+                    webglBrandErr,
+                    abufBoundsName,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["symIgnored"], true, "{v}");
+    assert_eq!(v["sharedBufOk"], true, "{v}");
+    assert_eq!(v["mcSyncCloneErr"], "DataCloneError", "{v}");
+    assert_eq!(v["mcGot"], 1, "{v}");
+    assert_eq!(v["bcSyncCloneErr"], "DataCloneError", "{v}");
+    assert_eq!(v["bcGot"], 2, "{v}");
+    assert_eq!(v["eiNoArgsErr"], true, "{v}");
+    assert_eq!(v["eiWrongViewErr"], true, "{v}");
+    assert_eq!(v["emojiBoundaryOk"], true, "{v}");
+    assert_eq!(v["subOffsetOk"], true, "{v}");
+    assert_eq!(v["hmacAesRejected"], true, "{v}");
+    assert_eq!(v["signBadDataRejected"], true, "{v}");
+    assert_eq!(v["fontsBrandErr"], true, "{v}");
+    assert_eq!(v["timelineBrandErr"], true, "{v}");
+    assert_eq!(v["webglBrandErr"], true, "{v}");
+    assert_eq!(v["abufBoundsName"], "IndexSizeError", "{v}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dom_ctors_ce_recovery_dialog_forms_url_and_idb_abort() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. Internal _nid minting blocked; public Text/Comment/DocumentFragment/Image/Option work
+                let elemIllegal = (() => {
+                    try { new Element(1); return false; } catch (e) {
+                        if (!(e instanceof TypeError)) return false;
+                    }
+                    try { new HTMLDivElement(1); return false; } catch (e) {
+                        return e instanceof TypeError;
+                    }
+                })();
+                let htmlDocIllegal = false;
+                try { new HTMLDocument(1); } catch (e) { htmlDocIllegal = e instanceof TypeError; }
+
+                const t1 = new Text('hello');
+                const t2 = new Text();
+                const c1 = new Comment('note');
+                const df = new DocumentFragment();
+                let splitBounds = '';
+                try { t1.splitText(99); } catch (e) { splitBounds = e.name; }
+
+                let imgNoNewErr = false;
+                try { Image(); } catch (e) { imgNoNewErr = e instanceof TypeError; }
+                const img = new Image(120, 80);
+
+                let optNoNewErr = false;
+                try { Option(); } catch (e) { optNoNewErr = e instanceof TypeError; }
+                const optNull = new Option(null, null);
+
+                // 2. customElements.define recovers _defining after throwing observedAttributes getter
+                class BadCE extends HTMLElement {
+                    attributeChangedCallback() {}
+                    static get observedAttributes() { throw new Error('obs-boom'); }
+                }
+                let ceThrew = false;
+                try { customElements.define('x-bad-audit', BadCE); } catch { ceThrew = true; }
+                class GoodCE extends HTMLElement {}
+                customElements.define('x-good-audit', GoodCE);
+                const ceRecovered = customElements.get('x-good-audit') === GoodCE;
+
+                // 3. dialog.close(Symbol()) throws TypeError BEFORE mutating open
+                const dlg = document.createElement('dialog');
+                document.body.appendChild(dlg);
+                dlg.show();
+                let dlgSymErr = false;
+                try { dlg.close(Symbol()); } catch (e) { dlgSymErr = e instanceof TypeError; }
+                const dlgStillOpen = dlg.open === true;
+                dlg.remove();
+
+                // 4. URL null base, URLSearchParams primitive coercion, FormData.set dedup
+                let urlNullBaseErr = false;
+                try { new URL('a', null); } catch (e) { urlNullBaseErr = e instanceof TypeError; }
+                const uspPrim = new URLSearchParams(123).toString();
+                const fd = new FormData();
+                fd.append('k', '1');
+                fd.append('k', '2');
+                fd.set('k', '3');
+                const fdDedup = fd.getAll('k').join(',');
+
+                // 5. Uncaught exception in IDBRequest onsuccess aborts transaction
+                const idbAborted = await new Promise(resolve => {
+                    const openReq = indexedDB.open('audit_abort_db', 1);
+                    openReq.onupgradeneeded = () => {
+                        openReq.result.createObjectStore('s');
+                    };
+                    openReq.onsuccess = () => {
+                        const db = openReq.result;
+                        const tx = db.transaction('s', 'readwrite');
+                        tx.onabort = () => { db.close(); resolve(true); };
+                        tx.oncomplete = () => { db.close(); resolve(false); };
+                        const req = tx.objectStore('s').put('val', 'key');
+                        req.onsuccess = () => {
+                            throw new Error('listener-boom');
+                        };
+                    };
+                });
+
+                return JSON.stringify({
+                    elemIllegal,
+                    htmlDocIllegal,
+                    txt: [t1.data, t2.data, c1.data, df.nodeType],
+                    splitBounds,
+                    imgNoNewErr,
+                    imgAttrs: [img.getAttribute('width'), img.getAttribute('height')],
+                    optNoNewErr,
+                    optLen: Option.length,
+                    optNull: [optNull.text, optNull.value],
+                    ceThrew,
+                    ceRecovered,
+                    dlgSymErr,
+                    dlgStillOpen,
+                    urlNullBaseErr,
+                    uspPrim,
+                    fdDedup,
+                    idbAborted,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["elemIllegal"], true, "{v}");
+    assert_eq!(v["htmlDocIllegal"], true, "{v}");
+    assert_eq!(
+        v["txt"],
+        serde_json::json!(["hello", "", "note", 11]),
+        "{v}"
+    );
+    assert_eq!(v["splitBounds"], "IndexSizeError", "{v}");
+    assert_eq!(v["imgNoNewErr"], true, "{v}");
+    assert_eq!(v["imgAttrs"], serde_json::json!(["120", "80"]), "{v}");
+    assert_eq!(v["optNoNewErr"], true, "{v}");
+    assert_eq!(v["optLen"], 0, "{v}");
+    assert_eq!(v["optNull"], serde_json::json!(["null", "null"]), "{v}");
+    assert_eq!(v["ceThrew"], true, "{v}");
+    assert_eq!(v["ceRecovered"], true, "{v}");
+    assert_eq!(v["dlgSymErr"], true, "{v}");
+    assert_eq!(v["dlgStillOpen"], true, "{v}");
+    assert_eq!(v["urlNullBaseErr"], true, "{v}");
+    assert_eq!(v["uspPrim"], "123=", "{v}");
+    assert_eq!(v["fdDedup"], "3", "{v}");
+    assert_eq!(v["idbAborted"], true, "{v}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streams_dom_mutators_range_select_css_and_history_specs() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><div id='sec'></div><div id='sec2'></div></body></html>",
+    );
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. Streams lock checks, reader.closed identity/resolution, pull tee(), async TransformStream
+                const rsLock = new ReadableStream({ start(c) { c.enqueue('x'); c.close(); } });
+                const rdr = rsLock.getReader();
+                const closedSame = rdr.closed === rdr.closed;
+                let secondReaderErr = false;
+                try { rsLock.getReader(); } catch (e) { secondReaderErr = e instanceof TypeError; }
+                let lockedCancelRejected = false;
+                try { await rsLock.cancel(); } catch (e) { lockedCancelRejected = e instanceof TypeError; }
+                await rdr.read();
+                await rdr.read();
+                let closedSettled = false;
+                await rdr.closed.then(() => { closedSettled = true; });
+
+                const wsLock = new WritableStream();
+                wsLock.getWriter();
+                let secondWriterErr = false;
+                try { wsLock.getWriter(); } catch (e) { secondWriterErr = e instanceof TypeError; }
+
+                let n = 0;
+                const pullRs = new ReadableStream({
+                    pull(c) {
+                        n++;
+                        if (n <= 2) c.enqueue('p' + n);
+                        else c.close();
+                    }
+                });
+                const [b1, b2] = pullRs.tee();
+                const pullLocked = pullRs.locked === true;
+                const readAll = async s => {
+                    const out = [];
+                    const r = s.getReader();
+                    while (true) {
+                        const { value, done } = await r.read();
+                        if (done) break;
+                        out.push(value);
+                    }
+                    return out.join(',');
+                };
+                const [t1Out, t2Out] = await Promise.all([readAll(b1), readAll(b2)]);
+
+                const ts = new TransformStream({
+                    async transform(ch, ctrl) {
+                        await new Promise(r => setTimeout(r, 2));
+                        ctrl.enqueue(ch.toUpperCase());
+                    },
+                    async flush(ctrl) {
+                        await new Promise(r => setTimeout(r, 2));
+                        ctrl.enqueue('END');
+                    }
+                });
+                const tw = ts.writable.getWriter();
+                const readTsPromise = readAll(ts.readable);
+                await tw.write('hi');
+                await tw.close();
+                const tsOut = await readTsPromise;
+
+                // 2. ChildNode.replaceWith(self) & ChildNode.after(existingSibling, newSibling)
+                const box = document.createElement('div');
+                const a = document.createElement('span'); a.id = 'a';
+                const b = document.createElement('span'); b.id = 'b';
+                const c = document.createElement('span'); c.id = 'c';
+                const d = document.createElement('span'); d.id = 'd';
+                box.append(a, b, c);
+                b.replaceWith(b);
+                const selfKept = Array.from(box.children).map(x => x.id).join(',') === 'a,b,c';
+                a.after(b, d);
+                const afterOrder = Array.from(box.children).map(x => x.id).join(',');
+
+                // 3. Range offset coercion & insertNode on Text
+                const holder = document.createElement('p');
+                const txt = new Text('hello');
+                holder.appendChild(txt);
+                const rng = document.createRange();
+                rng.setStart(txt, '2');
+                rng.setEnd(txt, 2);
+                const rngCoerced = rng.startOffset === 2 && rng.collapsed === true;
+                const mark = document.createElement('b');
+                mark.textContent = '!';
+                rng.insertNode(mark);
+                const insertedHtml = holder.innerHTML;
+
+                // 4. <select> selectedIndex = -1 / '1' & live FormData
+                const form = document.createElement('form');
+                const sel = document.createElement('select');
+                sel.name = 'choice';
+                sel.innerHTML = '<option value="v0">Zero</option><option value="v1">One</option>';
+                form.appendChild(sel);
+                sel.selectedIndex = '1';
+                const selOne = [sel.selectedIndex, sel.value, new FormData(form).get('choice')];
+                sel.selectedIndex = -1;
+                const selMinusOne = [sel.selectedIndex, sel.value, new FormData(form).get('choice')];
+
+                // 5. Table insertRow(null) vs insertRow(undefined)
+                const tbl = document.createElement('table');
+                const rA = tbl.insertRow();
+                rA.id = 'rA';
+                const rB = tbl.insertRow(null);
+                rB.id = 'rB';
+                const tblOrder = Array.from(tbl.rows).map(r => r.id).join(',');
+
+                // 6. DOMParser invalid mime, getElementsByTagName('div:span'), insertAdjacentElement
+                let dpBadMimeErr = false;
+                try { new DOMParser().parseFromString('<a/>', 'text/plain'); } catch (e) { dpBadMimeErr = e instanceof TypeError; }
+                const tagColonLen = document.body.getElementsByTagName('div:span').length;
+                let iaeTypeErr = false;
+                try { box.insertAdjacentElement('beforeend', 'not-el'); } catch (e) { iaeTypeErr = e instanceof TypeError; }
+                let iaeSynName = '';
+                try { box.insertAdjacentElement('nowhere', d); } catch (e) { iaeSynName = e.name; }
+                const iaeDetachedNull = document.createElement('div').insertAdjacentElement('beforebegin', document.createElement('i')) === null;
+
+                // 7. Read-only getComputedStyle, CSSStyleSheet.replace rejection, Highlight negative priority
+                const csTarget = document.getElementById('sec');
+                let csSetPropName = '';
+                try { getComputedStyle(csTarget).setProperty('color', 'red'); } catch (e) { csSetPropName = e.name; }
+                let csAssignName = '';
+                try { 'use strict'; getComputedStyle(csTarget).color = 'red'; } catch (e) { csAssignName = e.name; }
+                const inlineUntouched = csTarget.style.color === '';
+
+                let sheetReplaceRejected = false;
+                try { await new CSSStyleSheet().replace(Symbol()); } catch (e) { sheetReplaceRejected = e instanceof TypeError; }
+
+                const hl = new Highlight();
+                hl.priority = -1;
+                const hlPrio = hl.priority;
+
+                // 8. history.pushState('#sec2') does NOT fire hashchange; location.hash = '#sec' DOES
+                let hcCount = 0;
+                const onHc = () => { hcCount++; };
+                window.addEventListener('hashchange', onHc);
+                history.pushState(null, '', '#sec2');
+                const hcAfterPush = hcCount;
+                location.hash = '#sec';
+                const hcAfterLoc = hcCount;
+                window.removeEventListener('hashchange', onHc);
+
+                return JSON.stringify({
+                    closedSame,
+                    secondReaderErr,
+                    lockedCancelRejected,
+                    closedSettled,
+                    secondWriterErr,
+                    pullLocked,
+                    t1Out,
+                    t2Out,
+                    tsOut,
+                    selfKept,
+                    afterOrder,
+                    rngCoerced,
+                    insertedHtml,
+                    selOne,
+                    selMinusOne,
+                    tblOrder,
+                    dpBadMimeErr,
+                    tagColonLen,
+                    iaeTypeErr,
+                    iaeSynName,
+                    iaeDetachedNull,
+                    csSetPropName,
+                    csAssignName,
+                    inlineUntouched,
+                    sheetReplaceRejected,
+                    hlPrio,
+                    hcAfterPush,
+                    hcAfterLoc,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["closedSame"], true, "{v}");
+    assert_eq!(v["secondReaderErr"], true, "{v}");
+    assert_eq!(v["lockedCancelRejected"], true, "{v}");
+    assert_eq!(v["closedSettled"], true, "{v}");
+    assert_eq!(v["secondWriterErr"], true, "{v}");
+    assert_eq!(v["pullLocked"], true, "{v}");
+    assert_eq!(v["t1Out"], "p1,p2", "{v}");
+    assert_eq!(v["t2Out"], "p1,p2", "{v}");
+    assert_eq!(v["tsOut"], "HI,END", "{v}");
+    assert_eq!(v["selfKept"], true, "{v}");
+    assert_eq!(v["afterOrder"], "a,b,d,c", "{v}");
+    assert_eq!(v["rngCoerced"], true, "{v}");
+    assert_eq!(v["insertedHtml"], "he<b>!</b>llo", "{v}");
+    assert_eq!(v["selOne"], serde_json::json!([1, "v1", "v1"]), "{v}");
+    assert_eq!(v["selMinusOne"], serde_json::json!([-1, "", ""]), "{v}");
+    assert_eq!(v["tblOrder"], "rB,rA", "{v}");
+    assert_eq!(v["dpBadMimeErr"], true, "{v}");
+    assert_eq!(v["tagColonLen"], 0, "{v}");
+    assert_eq!(v["iaeTypeErr"], true, "{v}");
+    assert_eq!(v["iaeSynName"], "SyntaxError", "{v}");
+    assert_eq!(v["iaeDetachedNull"], true, "{v}");
+    assert_eq!(v["csSetPropName"], "NoModificationAllowedError", "{v}");
+    assert_eq!(v["csAssignName"], "NoModificationAllowedError", "{v}");
+    assert_eq!(v["inlineUntouched"], true, "{v}");
+    assert_eq!(v["sheetReplaceRejected"], true, "{v}");
+    assert_eq!(v["hlPrio"], -1, "{v}");
+    assert_eq!(v["hcAfterPush"], 0, "{v}");
+    assert_eq!(v["hcAfterLoc"], 1, "{v}");
+}

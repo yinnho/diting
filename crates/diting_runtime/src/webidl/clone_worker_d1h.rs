@@ -8,7 +8,6 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_dom_exception;
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
 pub(crate) fn clone_worker_d1h_external_refs() -> [RawCb; 8] {
     [
@@ -23,17 +22,41 @@ pub(crate) fn clone_worker_d1h_external_refs() -> [RawCb; 8] {
     ]
 }
 
-fn read_slot_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
-
 // ============================================================================
 // 1. structured_clone.js
 // ============================================================================
+
+fn clone_array_buffer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    buf: Local<'s, v8::ArrayBuffer>,
+    seen: Local<'_, v8::Map>,
+) -> Option<Local<'s, v8::Value>> {
+    let bv: Local<v8::Value> = buf.into();
+    if seen.has(scope, bv).unwrap_or(false) {
+        return seen.get(scope, bv);
+    }
+    if buf.was_detached() {
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'structuredClone': An ArrayBuffer is detached and could not be cloned.",
+            "DataCloneError",
+        );
+        return None;
+    }
+    let zero = v8::Integer::new(scope, 0);
+    let copy = call_method(scope, buf.into(), "slice", &[zero.into()])?;
+    let _ = seen.set(scope, bv, copy);
+    Some(copy)
+}
+
+pub(crate) fn structured_clone_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    value: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let seen = v8::Map::new(scope);
+    structured_clone_rec(scope, global, value, seen)
+}
 
 fn structured_clone_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -59,31 +82,37 @@ fn structured_clone_rec<'s>(
 
     // ArrayBufferView (DataView / TypedArray)
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(value) {
+        let off = view.byte_offset();
+        let blen = view.byte_length();
+        let cloned_buf: Local<v8::Value> = if let Some(ab) = view.buffer(scope) {
+            clone_array_buffer(scope, ab, seen)?
+        } else {
+            get_prop(scope, obj, "buffer").filter(|v| v.is_shared_array_buffer())?
+        };
+        let off_v = v8::Number::new(scope, off as f64);
         if value.is_data_view() {
-            let buf = view.buffer(scope)?;
-            let off = v8::Number::new(scope, view.byte_offset() as f64);
-            let end = v8::Number::new(scope, (view.byte_offset() + view.byte_length()) as f64);
-            let sliced = call_method(scope, buf.into(), "slice", &[off.into(), end.into()])?;
+            let len_v = v8::Number::new(scope, blen as f64);
             let dv_ctor = get_prop(scope, global, "DataView")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-            let copy = dv_ctor.new_instance(scope, &[sliced])?;
+            let copy = dv_ctor.new_instance(scope, &[cloned_buf, off_v.into(), len_v.into()])?;
             let _ = seen.set(scope, value, copy.into());
             return Some(copy.into());
         }
         let ctor = get_prop(scope, obj, "constructor")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-        let sliced = call_method(scope, obj, "slice", &[])?;
-        let copy = ctor.new_instance(scope, &[sliced])?;
+        let bpe = get_prop(scope, ctor.into(), "BYTES_PER_ELEMENT")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(1)
+            .max(1) as usize;
+        let elem_len = v8::Number::new(scope, (blen / bpe) as f64);
+        let copy = ctor.new_instance(scope, &[cloned_buf, off_v.into(), elem_len.into()])?;
         let _ = seen.set(scope, value, copy.into());
         return Some(copy.into());
     }
 
     // ArrayBuffer
-    if value.is_array_buffer() {
-        let zero = v8::Integer::new(scope, 0);
-        let copy = call_method(scope, obj, "slice", &[zero.into()])?;
-        let _ = seen.set(scope, value, copy);
-        return Some(copy);
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(value) {
+        return clone_array_buffer(scope, ab, seen);
     }
 
     // File
@@ -277,35 +306,6 @@ fn structured_clone_rec<'s>(
         }
     }
 
-    // Own symbol-keyed data properties
-    if let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(syms) = call_method(scope, obj_ctor, "getOwnPropertySymbols", &[obj.into()])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            for i in 0..syms.length() {
-                let Some(sym) = syms.get_index(scope, i) else {
-                    continue;
-                };
-                if let Some(desc) = call_method(
-                    scope,
-                    obj_ctor,
-                    "getOwnPropertyDescriptor",
-                    &[obj.into(), sym],
-                )
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let vk = v8_str(scope, "value");
-                    if desc.has(scope, vk.into()).unwrap_or(false) {
-                        let dv = desc.get(scope, vk.into())?;
-                        let cloned = structured_clone_rec(scope, global, dv, seen)?;
-                        let _ = out.set(scope, sym, cloned);
-                    }
-                }
-            }
-        }
-    }
     Some(out.into())
 }
 
@@ -315,8 +315,7 @@ unsafe extern "C" fn cb_structured_clone(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let seen = v8::Map::new(scope);
-    if let Some(res) = structured_clone_rec(scope, global, args.get(0), seen) {
+    if let Some(res) = structured_clone_value(scope, global, args.get(0)) {
         ReturnValue::from_function_callback_info(info).set(res);
     }
 }
@@ -380,9 +379,7 @@ unsafe extern "C" fn cb_sw_scope_add(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(wscope) = read_slot_obj(scope, global, slot) {
+    if let Ok(wscope) = Local::<v8::Object>::try_from(args.data()) {
         let ty = args.get(0).to_rust_string_lossy(scope);
         set_prop(scope, wscope, &format!("on{ty}"), args.get(1));
     }
@@ -393,9 +390,7 @@ unsafe extern "C" fn cb_sw_scope_remove(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(wscope) = read_slot_obj(scope, global, slot) {
+    if let Ok(wscope) = Local::<v8::Object>::try_from(args.data()) {
         let key = format!("on{}", args.get(0).to_rust_string_lossy(scope));
         if let Some(cur) = get_prop(scope, wscope, &key) {
             if cur.strict_equals(args.get(1)) {
@@ -411,9 +406,7 @@ unsafe extern "C" fn cb_sw_scope_close(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(shim) = read_slot_obj(scope, global, slot) {
+    if let Ok(shim) = Local::<v8::Object>::try_from(args.data()) {
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, shim, "_closed", tr.into());
     }
@@ -430,13 +423,15 @@ fn sw_make_scope<'s>(
     let null_v = v8::null(scope);
     set_prop(scope, wscope, "onconnect", null_v.into());
     set_prop(scope, wscope, "onmessage", null_v.into());
-    let ws_idx = alloc_patch_slot(scope, global, wscope.into());
-    let sh_idx = alloc_patch_slot(scope, global, shim.into());
-    let ws_slot: Local<v8::Value> = v8::Integer::new(scope, ws_idx).into();
-    let sh_slot: Local<v8::Value> = v8::Integer::new(scope, sh_idx).into();
-    let f_add = mk_fn(scope, cb_sw_scope_add, "addEventListener", 2, ws_slot);
-    let f_rem = mk_fn(scope, cb_sw_scope_remove, "removeEventListener", 2, ws_slot);
-    let f_close = mk_fn(scope, cb_sw_scope_close, "close", 0, sh_slot);
+    let f_add = mk_fn(scope, cb_sw_scope_add, "addEventListener", 2, wscope.into());
+    let f_rem = mk_fn(
+        scope,
+        cb_sw_scope_remove,
+        "removeEventListener",
+        2,
+        wscope.into(),
+    );
+    let f_close = mk_fn(scope, cb_sw_scope_close, "close", 0, shim.into());
     set_prop(scope, wscope, "addEventListener", f_add.into());
     set_prop(scope, wscope, "removeEventListener", f_rem.into());
     set_prop(scope, wscope, "close", f_close.into());

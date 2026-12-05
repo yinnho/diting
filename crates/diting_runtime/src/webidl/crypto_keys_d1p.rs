@@ -903,6 +903,42 @@ pub(super) fn require_buffer_member<'s>(
     Ok(to_bytes_vec(scope, v))
 }
 
+pub(super) fn require_buf_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: Local<'_, v8::Value>,
+    method: &str,
+    idx: usize,
+) -> Result<Vec<u8>, Local<'s, v8::Value>> {
+    if !v.is_array_buffer() && !v.is_array_buffer_view() {
+        return Err(sc_type_err(
+            scope,
+            &format!(
+                "Failed to execute '{method}' on 'SubtleCrypto': parameter {idx} is not of type 'ArrayBuffer or ArrayBufferView'."
+            ),
+        ));
+    }
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(v) {
+        if ab.was_detached() {
+            return Err(sc_type_err(
+                scope,
+                &format!(
+                    "Failed to execute '{method}' on 'SubtleCrypto': parameter {idx} contains a detached ArrayBuffer."
+                ),
+            ));
+        }
+    } else if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(v) {
+        if view.buffer(scope).is_some_and(|ab| ab.was_detached()) {
+            return Err(sc_type_err(
+                scope,
+                &format!(
+                    "Failed to execute '{method}' on 'SubtleCrypto': parameter {idx} contains a detached ArrayBuffer."
+                ),
+            ));
+        }
+    }
+    Ok(to_bytes_vec(scope, v))
+}
+
 pub(super) fn check_usage_strings<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     method: &str,

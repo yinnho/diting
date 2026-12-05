@@ -208,7 +208,8 @@ fn is_js_url(name: &str, value: &str) -> bool {
         return false;
     }
     let t = value.trim_start();
-    t.len() >= 11 && t[..11].eq_ignore_ascii_case("javascript:")
+    t.get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
 }
 
 fn attr_ok(
@@ -218,7 +219,7 @@ fn attr_ok(
     aname: &str,
     aval: &str,
 ) -> bool {
-    if aname.len() >= 2 && aname[..2].eq_ignore_ascii_case("on") {
+    if aname.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
         return false;
     }
     let data_attrs = get_prop(scope, cfg, "dataAttributes").is_some_and(|v| v.boolean_value(scope));

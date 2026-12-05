@@ -122,16 +122,14 @@ fn whatwg_utf8_decode_u16(bytes: &[u8], start: usize) -> Vec<u16> {
     out
 }
 
-fn read_u16_units(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Vec<u16> {
-    let Some(s) = val.to_string(scope) else {
-        return Vec::new();
-    };
+fn read_u16_units(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<Vec<u16>> {
+    let s = val.to_string(scope)?;
     let len = s.length();
     let mut buf = vec![0u16; len];
     if len > 0 {
         s.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     }
-    buf
+    Some(buf)
 }
 
 fn u16_to_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, units: &[u16]) -> Local<'s, v8::String> {
@@ -176,7 +174,10 @@ unsafe extern "C" fn cb_te_encode(info: *const FunctionCallbackInfo) {
     let units = if args.length() == 0 || args.get(0).is_undefined() {
         Vec::new()
     } else {
-        read_u16_units(scope, args.get(0))
+        let Some(u) = read_u16_units(scope, args.get(0)) else {
+            return;
+        };
+        u
     };
     let bytes = encode_utf8_from_utf16(&units);
     rv.set(vec_to_u8_array(scope, &bytes).into());
@@ -188,20 +189,99 @@ unsafe extern "C" fn cb_te_encode_into(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let units = read_u16_units(scope, args.get(0));
-    let bytes = encode_utf8_from_utf16(&units);
-    let Ok(dest) = Local::<v8::Uint8Array>::try_from(args.get(1)) else {
+    if args.length() < 2 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute 'encodeInto' on 'TextEncoder': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
+        return;
+    }
+    let Some(units) = read_u16_units(scope, args.get(0)) else {
         return;
     };
+    let Ok(dest) = Local::<v8::Uint8Array>::try_from(args.get(1)) else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.",
+        );
+        return;
+    };
+    let dest_off = dest.byte_offset();
     let dest_len = dest.byte_length();
-    let written = bytes.len().min(dest_len);
+    let detached = dest.buffer(scope).is_some_and(|ab| ab.was_detached());
+    let cap = if detached { 0 } else { dest_len };
+
+    let mut read_u16 = 0usize;
+    let mut out_bytes = Vec::with_capacity(units.len().min(cap));
+    let mut i = 0usize;
+    while i < units.len() {
+        let c = units[i] as u32;
+        let mut tmp = [0u8; 4];
+        let (u16_step, b_len) = if c < 0x80 {
+            tmp[0] = c as u8;
+            (1usize, 1usize)
+        } else if c < 0x800 {
+            tmp[0] = (0xC0 | (c >> 6)) as u8;
+            tmp[1] = (0x80 | (c & 0x3F)) as u8;
+            (1, 2)
+        } else if !(0xD800..0xE000).contains(&c) {
+            tmp[0] = (0xE0 | (c >> 12)) as u8;
+            tmp[1] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+            tmp[2] = (0x80 | (c & 0x3F)) as u8;
+            (1, 3)
+        } else if c <= 0xDBFF
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&(units[i + 1] as u32))
+        {
+            let next = units[i + 1] as u32;
+            let cp = 0x10000 + (((c & 0x3FF) << 10) | (next & 0x3FF));
+            tmp[0] = (0xF0 | (cp >> 18)) as u8;
+            tmp[1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+            tmp[2] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+            tmp[3] = (0x80 | (cp & 0x3F)) as u8;
+            (2, 4)
+        } else {
+            tmp[0] = 0xEF;
+            tmp[1] = 0xBF;
+            tmp[2] = 0xBD;
+            (1, 3)
+        };
+        if out_bytes.len() + b_len > cap {
+            break;
+        }
+        out_bytes.extend_from_slice(&tmp[..b_len]);
+        read_u16 += u16_step;
+        i += u16_step;
+    }
+
+    let written = out_bytes.len();
     if written > 0 {
-        let slice = vec_to_u8_array(scope, &bytes[..written]);
-        let _ = call_method(scope, dest.into(), "set", &[slice.into()]);
+        if let Some(ab) = dest.buffer(scope) {
+            if !ab.was_detached() {
+                let store = ab.get_backing_store();
+                for (j, &b) in out_bytes.iter().enumerate() {
+                    if let Some(cell) = store.get(dest_off + j) {
+                        cell.set(b);
+                    }
+                }
+            }
+        } else if let Some(sab) = get_prop(scope, dest.into(), "buffer")
+            .and_then(|v| Local::<v8::SharedArrayBuffer>::try_from(v).ok())
+        {
+            let store = sab.get_backing_store();
+            for (j, &b) in out_bytes.iter().enumerate() {
+                if let Some(cell) = store.get(dest_off + j) {
+                    cell.set(b);
+                }
+            }
+        }
     }
     let out = v8::Object::new(scope);
-    let rv_n = v8::Integer::new_from_unsigned(scope, units.len() as u32);
-    let wv_n = v8::Integer::new_from_unsigned(scope, written as u32);
+    let rv_n = v8::Number::new(scope, read_u16 as f64);
+    let wv_n = v8::Number::new(scope, written as f64);
     set_prop(scope, out, "read", rv_n.into());
     set_prop(scope, out, "written", wv_n.into());
     rv.set(out.into());
@@ -467,9 +547,12 @@ unsafe extern "C" fn cb_tes_transformer(info: *const FunctionCallbackInfo) {
     let mut units = pend_box
         .get_index(scope, 0)
         .filter(|v| v.boolean_value(scope))
-        .map(|v| read_u16_units(scope, v))
+        .and_then(|v| read_u16_units(scope, v))
         .unwrap_or_default();
-    units.extend_from_slice(&read_u16_units(scope, args.get(0)));
+    let Some(chunk_units) = read_u16_units(scope, args.get(0)) else {
+        return;
+    };
+    units.extend_from_slice(&chunk_units);
     let emp = v8_str(scope, "");
     pend_box.set_index(scope, 0, emp.into());
     if let Some(&last) = units.last() {

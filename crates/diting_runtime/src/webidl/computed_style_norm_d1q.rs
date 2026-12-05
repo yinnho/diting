@@ -1,6 +1,9 @@
 //! Phase D1q: Pure-Rust CSS color, keyword, and shorthand normalizers for `getComputedStyle`.
 
-use super::computed_style_tables_d1q::named_color;
+use super::blob_form_d1e::v8_str;
+use super::computed_style_tables_d1q::{named_color, COMPUTED_PROPS_KEBAB};
+use super::convert::throw_dom_exception;
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, ReturnValue};
 
 fn js_parse_float_prefix(s: &str) -> Option<f64> {
     let t = s.trim_start();
@@ -490,7 +493,10 @@ pub(super) fn emphasis_style(style: &str) -> String {
     if style.is_empty() {
         return String::new();
     }
-    if style.len() >= 7 && style[..7].eq_ignore_ascii_case("filled ") {
+    if style
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("filled "))
+    {
         style[7..].to_string()
     } else {
         style.to_string()
@@ -673,4 +679,52 @@ pub(super) fn is_rebuilt_shorthand(kebab: &str) -> bool {
             | "grid"
             | "grid-area"
     )
+}
+
+pub(super) unsafe extern "C" fn cb_cs_readonly_throw(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    throw_dom_exception(
+        scope,
+        "These styles are computed, and therefore the styles are read-only.",
+        "NoModificationAllowedError",
+    );
+}
+
+pub(super) unsafe extern "C" fn cb_cs_px_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    throw_dom_exception(
+        scope,
+        "Failed to set an indexed or named property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+        "NoModificationAllowedError",
+    );
+}
+
+pub(super) unsafe extern "C" fn cb_cs_get_prop_prio(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    rv.set(v8_str(scope, "").into());
+}
+
+pub(super) unsafe extern "C" fn cb_cs_item(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX) as usize;
+    let s = COMPUTED_PROPS_KEBAB.get(idx).copied().unwrap_or("");
+    rv.set(v8_str(scope, s).into());
+}
+
+pub(super) fn parse_canonical_uint(s: &str) -> Option<usize> {
+    if s == "0" {
+        return Some(0);
+    }
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok()
 }

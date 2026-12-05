@@ -100,7 +100,7 @@ fn fetch_input_url(
             }
         }
     };
-    if !url.is_empty() && !url.contains("://") {
+    if !url.starts_with("data:") && !url.starts_with("blob:") {
         v8::tc_scope!(let tc, scope);
         if let (Some(uct), Some(base)) = (
             get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
@@ -190,11 +190,16 @@ fn continue_network_fetch<'s>(
         .or_else(|| req_obj.and_then(|r| get_prop(scope, r, "headers")));
     let hdr_obj = v8::Object::new(scope);
     if let Some(hs) = hsrc.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-        let is_hdrs = get_prop(scope, global, "Headers")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, hs.into(), c));
-        if is_hdrs {
-            if let Some(it) = call_method(scope, hs, "entries", &[])
+        let hdrs_ctor = get_prop(scope, global, "Headers")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let is_hdrs = hdrs_ctor.is_some_and(|c| is_instance_of_ctor(scope, hs.into(), c.into()));
+        let norm_hdrs = if is_hdrs {
+            Some(hs)
+        } else {
+            hdrs_ctor.and_then(|c| c.new_instance(scope, &[hs.into()]))
+        };
+        if let Some(nh) = norm_hdrs {
+            if let Some(it) = call_method(scope, nh, "entries", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 while let Some(step) = call_method(scope, it, "next", &[])
@@ -210,27 +215,6 @@ fn continue_network_fetch<'s>(
                             (pair.get_index(scope, 0), pair.get_index(scope, 1))
                         {
                             let _ = hdr_obj.set(scope, k, v);
-                        }
-                    }
-                }
-            }
-        } else if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(entries) = call_method(scope, oc, "entries", &[hs.into()])
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                for i in 0..entries.length() {
-                    if let Some(pair) = entries
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        if let (Some(k), Some(v)) =
-                            (pair.get_index(scope, 0), pair.get_index(scope, 1))
-                        {
-                            let vs = v.to_rust_string_lossy(scope);
-                            let vsv = v8_str(scope, &vs);
-                            let _ = hdr_obj.set(scope, k, vsv.into());
                         }
                     }
                 }
@@ -985,7 +969,10 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     set_prop(scope, global, "_initiatorHint", nv.into());
 
     // Local data: URL
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+    if url
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         if method != "GET" {
             let m = v8_str(
                 scope,
@@ -1035,7 +1022,10 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     }
 
     // Local blob: URL
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("blob:") {
+    if url
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
+    {
         let blob = get_prop(scope, global, "__blobObjs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|m| get_prop(scope, m, &url))

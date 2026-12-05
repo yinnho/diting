@@ -82,18 +82,12 @@ fn mk_collection<'s>(
     call_global(scope, global, "__diting_mkCollection", &[arr.into()])
 }
 
-fn parse_table_index(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> i64 {
-    if val.is_null_or_undefined() {
-        return -1;
+fn parse_table_index(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<i64> {
+    if val.is_undefined() {
+        return Some(-1);
     }
-    let Some(n) = val.number_value(scope) else {
-        return -1;
-    };
-    if n.is_nan() {
-        -1
-    } else {
-        n.trunc() as i64
-    }
+    let i = val.int32_value(scope)?;
+    Some(i as i64)
 }
 
 fn insert_table_row<'s>(
@@ -107,7 +101,7 @@ fn insert_table_row<'s>(
     let rows = rows_obj
         .map(|o| collect_array_like(scope, o))
         .unwrap_or_default();
-    let index = parse_table_index(scope, idx_val);
+    let index = parse_table_index(scope, idx_val)?;
     let owner = if is_table {
         "HTMLTableElement"
     } else {
@@ -163,7 +157,9 @@ fn delete_table_row(
     is_table: bool,
     idx_val: Local<'_, v8::Value>,
 ) {
-    let index = parse_table_index(scope, idx_val);
+    let Some(index) = parse_table_index(scope, idx_val) else {
+        return;
+    };
     let rows_obj = get_prop(scope, el, "rows").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let rows = rows_obj
         .map(|o| collect_array_like(scope, o))
@@ -559,7 +555,9 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let index = parse_table_index(scope, args.get(0));
+    let Some(index) = parse_table_index(scope, args.get(0)) else {
+        return;
+    };
     let cells = get_prop(scope, this, "cells")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .map(|o| collect_array_like(scope, o))

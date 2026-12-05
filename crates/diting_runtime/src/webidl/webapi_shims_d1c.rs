@@ -264,9 +264,12 @@ unsafe extern "C" fn cb_tag_wrapper_ctor(info: *const FunctionCallbackInfo) {
         "HTMLElement"
     };
     let global = scope.get_current_context().global(scope);
-    let nid = args.get(0);
+    let mut argv = Vec::with_capacity(args.length() as usize);
+    for i in 0..args.length() {
+        argv.push(args.get(i));
+    }
     let nt = args.new_target();
-    if let Some(el) = reflect_construct(scope, global, parent, &[nid], nt) {
+    if let Some(el) = reflect_construct(scope, global, parent, &argv, nt) {
         ReturnValue::from_function_callback_info(info).set(el);
     }
 }
@@ -277,9 +280,12 @@ unsafe extern "C" fn cb_math_el_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let nid = args.get(0);
+    let mut argv = Vec::with_capacity(args.length() as usize);
+    for i in 0..args.length() {
+        argv.push(args.get(i));
+    }
     let nt = args.new_target();
-    let Some(el_v) = reflect_construct(scope, global, "Element", &[nid], nt) else {
+    let Some(el_v) = reflect_construct(scope, global, "Element", &argv, nt) else {
         return;
     };
     if let Ok(el) = Local::<v8::Object>::try_from(el_v) {
@@ -1030,7 +1036,12 @@ fn pi_write_pairs(
         .collect::<Vec<_>>()
         .join(" ");
     let dk = v8::String::new(scope, "data").unwrap();
-    let sv = v8::String::new(scope, &serialized).unwrap();
+    let Some(sv) = v8::String::new(scope, &serialized) else {
+        let msg = v8::String::new(scope, "Invalid string length").unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    };
     this.set(scope, dk.into(), sv.into());
 }
 

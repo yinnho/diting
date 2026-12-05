@@ -71,13 +71,13 @@ fn url_parse_op<'s>(
     url: Local<'_, v8::Value>,
     base: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    v8::tc_scope!(let tc, scope);
-    let url_s = url.to_string(tc)?;
-    let base_s = if base.is_null_or_undefined() {
-        v8_str(tc, "")
+    let url_s = url.to_string(scope)?;
+    let base_s = if base.is_undefined() {
+        v8_str(scope, "")
     } else {
-        base.to_string(tc)?
+        base.to_string(scope)?
     };
+    v8::tc_scope!(let tc, scope);
     let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let raw = call_method(tc, ops, "op_url_parse", &[url_s.into(), base_s.into()]);
     if tc.has_caught() {
@@ -105,10 +105,10 @@ fn url_set_op<'s>(
     part: &str,
     value: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
+    let href_s = href.to_string(scope)?;
+    let part_s = v8_str(scope, part);
+    let val_s = value.to_string(scope)?;
     v8::tc_scope!(let tc, scope);
-    let href_s = href.to_string(tc)?;
-    let part_s = v8_str(tc, part);
-    let val_s = value.to_string(tc)?;
     let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let raw = call_method(
         tc,
@@ -140,13 +140,13 @@ fn url_resolve_op<'s>(
     href: Local<'_, v8::Value>,
     base: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    v8::tc_scope!(let tc, scope);
-    let href_s = href.to_string(tc)?;
-    let base_s = if base.is_null_or_undefined() {
-        v8_str(tc, "")
+    let href_s = href.to_string(scope)?;
+    let base_s = if base.is_undefined() {
+        v8_str(scope, "")
     } else {
-        base.to_string(tc)?
+        base.to_string(scope)?
     };
+    v8::tc_scope!(let tc, scope);
     let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let res = call_method(tc, ops, "op_url_resolve", &[href_s.into(), base_s.into()]);
     if tc.has_caught() {

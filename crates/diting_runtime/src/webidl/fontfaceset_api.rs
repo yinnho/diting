@@ -744,6 +744,15 @@ pub(super) unsafe extern "C" fn cb_doc_fonts_get(info: *const FunctionCallbackIn
         return;
     };
     let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let is_doc =
+        super::value_families::is_instance_of_global(scope, global, this.into(), "Document")
+            && get_proto(scope, global, "Document")
+                .is_none_or(|(_, dp)| !this.strict_equals(dp.into()));
+    if !is_doc {
+        illegal_invocation(scope);
+        return;
+    }
     if let Some(existing) = wm_get(scope, insts_wm, this.into()) {
         if !existing.is_undefined() {
             rv.set(existing);

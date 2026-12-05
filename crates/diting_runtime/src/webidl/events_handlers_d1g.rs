@@ -455,12 +455,16 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let type_arg = args.get(0);
     let opts_raw = args.get(1);
-    let opts = if opts_raw.is_undefined() {
+    let opts = if opts_raw.is_null_or_undefined() {
         v8::Object::new(scope)
+    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
+        o
     } else {
-        opts_raw
-            .to_object(scope)
-            .unwrap_or_else(|| v8::Object::new(scope))
+        throw_type_error(
+            scope,
+            "Failed to construct 'PointerEvent': The provided value is not of type 'PointerEventInit'.",
+        );
+        return;
     };
     let nt = args.new_target();
     let Some(inst_v) = reflect_construct(scope, global, "MouseEvent", &[type_arg, opts.into()], nt)
@@ -645,10 +649,22 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
     let opts_raw = args.get(0);
     let opts = if opts_raw.is_undefined() {
         v8::Object::new(scope)
+    } else if !opts_raw.is_null() {
+        if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
+            o
+        } else {
+            throw_type_error(
+                scope,
+                "Failed to construct 'Touch': The provided value is not of type 'TouchInit'.",
+            );
+            return;
+        }
     } else {
-        opts_raw
-            .to_object(scope)
-            .unwrap_or_else(|| v8::Object::new(scope))
+        throw_type_error(
+            scope,
+            "Failed to construct 'Touch': The provided value is not of type 'TouchInit'.",
+        );
+        return;
     };
     if let Some(s_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
         if let Ok(s) = Local::<v8::Object>::try_from(s_v) {
@@ -709,12 +725,16 @@ unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let type_arg = args.get(0);
     let opts_raw = args.get(1);
-    let opts = if opts_raw.is_undefined() {
+    let opts = if opts_raw.is_null_or_undefined() {
         v8::Object::new(scope)
+    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
+        o
     } else {
-        opts_raw
-            .to_object(scope)
-            .unwrap_or_else(|| v8::Object::new(scope))
+        throw_type_error(
+            scope,
+            "Failed to construct 'TouchEvent': The provided value is not of type 'TouchEventInit'.",
+        );
+        return;
     };
     let nt = args.new_target();
     let Some(inst_v) = reflect_construct(scope, global, "UIEvent", &[type_arg, opts.into()], nt)

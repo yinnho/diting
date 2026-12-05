@@ -655,7 +655,7 @@ fn is_zh(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> boo
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|n| get_prop(scope, n, "language"))
         .map(|v| v.to_rust_string_lossy(scope))
-        .is_some_and(|s| s.len() >= 2 && s[..2].eq_ignore_ascii_case("zh"))
+        .is_some_and(|s| s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("zh")))
 }
 
 fn fmt_date(t: &str, s: &str, zh: bool) -> String {
@@ -667,7 +667,9 @@ fn fmt_date(t: &str, s: &str, zh: bool) -> String {
             && parts[2].len() >= 2
             && parts[0].bytes().all(|c| c.is_ascii_digit())
             && parts[1].bytes().all(|c| c.is_ascii_digit())
-            && parts[2][..2].bytes().all(|c| c.is_ascii_digit())
+            && parts[2]
+                .get(..2)
+                .is_some_and(|d| d.bytes().all(|c| c.is_ascii_digit()))
         {
             let d2 = &parts[2][..2];
             if zh {

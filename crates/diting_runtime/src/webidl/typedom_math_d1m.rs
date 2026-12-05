@@ -1131,7 +1131,10 @@ unsafe extern "C" fn cb_parse_static(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    if st.len() >= 6 && st[..5].eq_ignore_ascii_case("calc(") && st.ends_with(')') {
+    if st.len() >= 6
+        && st.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("calc("))
+        && st.ends_with(')')
+    {
         let inner = st[5..st.len() - 1].trim();
         if let Some(v) = parse_calc_rust(scope, global, st, inner) {
             rv.set(v);

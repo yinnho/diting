@@ -345,13 +345,21 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
         }
         4 => {
             // readPixels(x,y,w,h,f,t,d)
-            if let Ok(d) = Local::<v8::Object>::try_from(args.get(6)) {
-                let len = get_prop(scope, d, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let zero = v8::Integer::new(scope, 0);
-                for i in 0..len {
-                    d.set_index(scope, i, zero.into());
+            let rw = args.get(2).int32_value(scope).unwrap_or(0).max(0) as usize;
+            let rh = args.get(3).int32_value(scope).unwrap_or(0).max(0) as usize;
+            let max_elems = rw
+                .saturating_mul(rh)
+                .saturating_mul(4)
+                .min(16 * 1024 * 1024);
+            if args.get(6).is_array_buffer_view() {
+                if let Ok(d) = Local::<v8::Object>::try_from(args.get(6)) {
+                    let len = get_prop(scope, d, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0) as usize;
+                    let zero = v8::Integer::new(scope, 0);
+                    for i in 0..len.min(max_elems) {
+                        d.set_index(scope, i as u32, zero.into());
+                    }
                 }
             }
         }
@@ -485,6 +493,13 @@ unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
                 return;
             };
             let b = gl_base(scope, st, args.this().into());
+            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
+                return;
+            };
+            if !wm_has(scope, cmap, b) {
+                throw_type_error(scope, "Illegal invocation");
+                return;
+            }
             let a = st_obj(scope, st, ST_ATTRS)
                 .and_then(|m| wm_get(scope, m, b))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -552,12 +567,18 @@ unsafe extern "C" fn cb_gl_canvas_get(info: *const FunctionCallbackInfo) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
-    if let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) {
-        if let Some(c) = wm_get(scope, cmap, args.this().into()) {
-            if !c.is_undefined() {
-                rv.set(c);
-                return;
-            }
+    let b = gl_base(scope, st, args.this().into());
+    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
+        return;
+    };
+    if !wm_has(scope, cmap, b) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    if let Some(c) = wm_get(scope, cmap, b) {
+        if !c.is_undefined() {
+            rv.set(c);
+            return;
         }
     }
     rv.set(v8::null(scope).into());
@@ -572,14 +593,18 @@ unsafe extern "C" fn cb_gl_buf_width_get(info: *const FunctionCallbackInfo) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
-    if let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) {
-        if let Some(c) = wm_get(scope, cmap, args.this().into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(w) = get_prop(scope, c, "width") {
-                rv.set(w);
-                return;
-            }
+    let b = gl_base(scope, st, args.this().into());
+    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
+        return;
+    };
+    if !wm_has(scope, cmap, b) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    if let Some(c) = wm_get(scope, cmap, b).and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+        if let Some(w) = get_prop(scope, c, "width") {
+            rv.set(w);
+            return;
         }
     }
     rv.set(v8::Integer::new(scope, 300).into());
@@ -594,14 +619,18 @@ unsafe extern "C" fn cb_gl_buf_height_get(info: *const FunctionCallbackInfo) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
-    if let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) {
-        if let Some(c) = wm_get(scope, cmap, args.this().into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(h) = get_prop(scope, c, "height") {
-                rv.set(h);
-                return;
-            }
+    let b = gl_base(scope, st, args.this().into());
+    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
+        return;
+    };
+    if !wm_has(scope, cmap, b) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    if let Some(c) = wm_get(scope, cmap, b).and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+        if let Some(h) = get_prop(scope, c, "height") {
+            rv.set(h);
+            return;
         }
     }
     rv.set(v8::Integer::new(scope, 150).into());
@@ -609,8 +638,21 @@ unsafe extern "C" fn cb_gl_buf_height_get(info: *const FunctionCallbackInfo) {
 
 unsafe extern "C" fn cb_gl_buf_format_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let Some(st) = get_state(scope, args.data()) else {
+        return;
+    };
+    let b = gl_base(scope, st, args.this().into());
+    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
+        return;
+    };
+    if !wm_has(scope, cmap, b) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     rv.set(v8::Integer::new(scope, 0x8058).into());
 }
 
@@ -1089,7 +1131,7 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
             }
-            if let Some(gf) = make_native_fn(scope, cb_gl_buf_format_get, "", 0, None) {
+            if let Some(gf) = make_native_fn(scope, cb_gl_buf_format_get, "", 0, Some(slot)) {
                 def_accessor(scope, global, proto, "drawingBufferFormat", gf, None);
             }
             if let Some(f) = make_native_fn(

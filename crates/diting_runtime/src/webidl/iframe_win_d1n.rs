@@ -312,8 +312,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
             cfg.set_index(scope, 0, doc);
             let bw = v8::Boolean::new(scope, is_w);
             cfg.set_index(scope, 1, bw.into());
-            let slot = alloc_patch_slot(scope, global, cfg.into());
-            if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, "", 0, Some(slot)) {
+            if let Some(gf) = make_native_fn(scope, cb_iframe_win_vp, "", 0, Some(cfg.into())) {
                 let desc = v8::Object::new(scope);
                 let tr = v8::Boolean::new(scope, true);
                 set_prop(scope, desc, "get", gf.into());
@@ -338,8 +337,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         let ecfg = v8::Array::new(scope, 2);
         ecfg.set_index(scope, 0, this.into());
         ecfg.set_index(scope, 1, eh);
-        let eslot = alloc_patch_slot(scope, global, ecfg.into());
-        if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(eslot)) {
+        if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(ecfg.into())) {
             set_prop(scope, this, "eval", ef.into());
         }
     }
@@ -416,10 +414,9 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                 let bs = v8::Boolean::new(scope, is_sec);
                 cfg.set_index(scope, 0, orig_g);
                 cfg.set_index(scope, 1, bs.into());
-                let gslot = alloc_patch_slot(scope, global, cfg.into());
                 let gn = format!("get {k}");
                 if let Some(gf) =
-                    make_native_fn(scope, cb_iframe_win_forced_get, &gn, 0, Some(gslot))
+                    make_native_fn(scope, cb_iframe_win_forced_get, &gn, 0, Some(cfg.into()))
                 {
                     let _ = call_global(scope, global, "_markNative", &[gf.into()]);
                     let nd = v8::Object::new(scope);
@@ -502,12 +499,23 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                             let ocfg = v8::Array::new(scope, 2);
                             ocfg.set_index(scope, 0, wm.into());
                             ocfg.set_index(scope, 1, kv);
-                            let oslot = alloc_patch_slot(scope, global, ocfg.into());
                             let gn = format!("get {ks}");
                             let sn = format!("set {ks}");
                             if let (Some(gf), Some(sf)) = (
-                                make_native_fn(scope, cb_iframe_win_on_get, &gn, 0, Some(oslot)),
-                                make_native_fn(scope, cb_iframe_win_on_set, &sn, 1, Some(oslot)),
+                                make_native_fn(
+                                    scope,
+                                    cb_iframe_win_on_get,
+                                    &gn,
+                                    0,
+                                    Some(ocfg.into()),
+                                ),
+                                make_native_fn(
+                                    scope,
+                                    cb_iframe_win_on_set,
+                                    &sn,
+                                    1,
+                                    Some(ocfg.into()),
+                                ),
                             ) {
                                 let _ = call_global(scope, global, "_markNative", &[gf.into()]);
                                 let _ = call_global(scope, global, "_markNative", &[sf.into()]);
@@ -648,9 +656,8 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                 set_prop(scope, init, "source", this.into());
                 let mt = v8_str(scope, "message");
                 if let Some(ev) = me_ctor.new_instance(scope, &[mt.into(), init.into()]) {
-                    let slot = alloc_patch_slot(scope, global, ev.into());
                     if let Some(cb) =
-                        make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(slot))
+                        make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(ev.into()))
                     {
                         if let Some(pr_ctor) = get_prop(scope, global, "Promise")
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -753,8 +760,7 @@ unsafe extern "C" fn cb_iframe_blank_load(info: *const FunctionCallbackInfo) {
     }
     let bk = v8_str(scope, "_blankLoadedIn");
     let _ = call_global(scope, global, "__def", &[f.into(), bk.into(), parent]);
-    let slot = alloc_patch_slot(scope, global, f.into());
-    if let Some(cb) = make_native_fn(scope, cb_iframe_blank_reset, "", 0, Some(slot)) {
+    if let Some(cb) = make_native_fn(scope, cb_iframe_blank_reset, "", 0, Some(f.into())) {
         let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
     }
     let caught = {

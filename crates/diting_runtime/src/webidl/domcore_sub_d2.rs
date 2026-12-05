@@ -72,20 +72,27 @@ unsafe extern "C" fn cb_doc_frag_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let a0 = args.get(0);
-    let valid_num =
-        !a0.is_null_or_undefined() && a0.number_value(scope).is_some_and(|n| !n.is_nan());
-    let nid_v: Local<v8::Value> = if valid_num {
-        a0
+    let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let is_minted = args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).number_value(scope).is_some_and(|n| !n.is_nan());
+    let nid_v: Local<v8::Value> = if is_minted {
+        args.get(1)
     } else {
-        let global = scope.get_current_context().global(scope);
         let emp = v8_str(scope, "");
         let Some(ns) = dom_checked(scope, global, "create_document_fragment", emp.into(), None)
         else {
             return;
         };
         let n = ns.number_value(scope).unwrap_or(0.0);
-        v8::Number::new(scope, n).into()
+        let nv = v8::Number::new(scope, n);
+        if let Some(cache) =
+            get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            let _ = cache.set(scope, nv.into(), args.this().into());
+        }
+        nv.into()
     };
     let this = args.this();
     def_own_hidden(scope, this, "_nid", nid_v);
@@ -266,8 +273,12 @@ unsafe extern "C" fn cb_htmldoc_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let nid = args.get(0);
-    if !nid.is_number() {
+    let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let ok = args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number();
+    if !ok {
         let nm = new_target_name(scope, args.new_target(), "?");
         svg_throw_type(
             scope,
@@ -276,7 +287,7 @@ unsafe extern "C" fn cb_htmldoc_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let this = args.this();
-    def_own_hidden(scope, this, "_nid", nid);
+    def_own_hidden(scope, this, "_nid", args.get(1));
     hide_own_underscore_props(scope, this);
 }
 

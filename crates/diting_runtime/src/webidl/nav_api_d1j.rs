@@ -835,9 +835,16 @@ pub fn install_navigation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     state.set_index(scope, 8, real_replace);
     state.set_index(scope, 9, real_go);
     state.set_index(scope, 10, orig_add);
-    for i in 11..15 {
+    for i in 11..13 {
         state.set_index(scope, i, nv.into());
     }
+    state.set_index(scope, 13, et_ctor.into());
+    let nhe_proto = get_prop(scope, global, "NavigationHistoryEntry")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .or_else(|| get_prop(scope, et_ctor.into(), "prototype"))
+        .unwrap_or_else(|| nv.into());
+    state.set_index(scope, 14, nhe_proto);
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 

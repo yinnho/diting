@@ -752,19 +752,37 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         sc_set_f64(scope, sc, "mtTaskMax", dt);
     }
     if dt > 500.0 {
-        let tag = fn_val
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|o| get_prop(scope, o, "_dtag"))
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| {
+        let tag = {
+            v8::tc_scope!(let tc, scope);
+            let fn_obj = fn_val.and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let explicit = fn_obj
+                .and_then(|o| get_prop(tc, o, "_dtag"))
+                .filter(|v| v.boolean_value(tc))
+                .and_then(|v| v.to_string(tc))
+                .map(|s| s.to_rust_string_lossy(tc));
+            let res = if let Some(t) = explicit {
+                t
+            } else if let Some((k, h)) = fn_obj.and_then(|o| {
+                let k = get_prop(tc, o, "_dkind")?.to_string(tc)?;
+                let h = get_prop(tc, o, "_dhandler")?;
+                Some((k.to_rust_string_lossy(tc), h))
+            }) {
+                let hs: String = h
+                    .to_string(tc)
+                    .map(|s| s.to_rust_string_lossy(tc).chars().take(4000).collect())
+                    .unwrap_or_else(|| "<fn>".to_string());
+                format!("{k}:{hs}")
+            } else {
                 fn_val
-                    .map(|v| {
-                        let s = v.to_rust_string_lossy(scope);
-                        s.chars().take(4000).collect()
-                    })
+                    .and_then(|v| v.to_string(tc))
+                    .map(|s| s.to_rust_string_lossy(tc).chars().take(4000).collect())
                     .unwrap_or_else(|| "?".to_string())
-            });
+            };
+            if tc.has_caught() {
+                tc.reset();
+            }
+            res
+        };
         if let Some(sr) = st_vec(scope, st, ST_SLOW_RING) {
             let pair = v8::Array::new(scope, 2);
             let dtv = v8::Number::new(scope, dt);

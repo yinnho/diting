@@ -63,10 +63,12 @@ fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rem = &input[i..];
-            let is_open = rem.len() >= open_pat.len()
-                && rem[..open_pat.len()].eq_ignore_ascii_case(&open_pat);
-            let is_close = rem.len() >= close_pat.len()
-                && rem[..close_pat.len()].eq_ignore_ascii_case(&close_pat);
+            let is_open = rem
+                .get(..open_pat.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&open_pat));
+            let is_close = rem
+                .get(..close_pat.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat));
             if is_open || is_close {
                 if let Some(gt) = rem.find('>') {
                     i += gt + 1;
@@ -84,7 +86,9 @@ fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
 fn extract_body_content(html: &str) -> String {
     let mut s = html.to_string();
     // ^<!DOCTYPE[^>]*>
-    if s.len() >= 9 && s[..9].eq_ignore_ascii_case("<!doctype") {
+    if s.get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+    {
         if let Some(gt) = s.find('>') {
             s = s[gt + 1..].to_string();
         }

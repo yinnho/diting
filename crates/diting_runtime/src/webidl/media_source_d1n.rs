@@ -77,8 +77,7 @@ fn make_time_ranges<'s>(
         cfg.set_index(sc, 0, pairs.into());
         let b = v8::Boolean::new(sc, is_end);
         cfg.set_index(sc, 1, b.into());
-        let slot = alloc_patch_slot(sc, global, cfg.into());
-        if let Some(f) = make_native_fn(sc, cb_time_ranges_bound, name, 1, Some(slot)) {
+        if let Some(f) = make_native_fn(sc, cb_time_ranges_bound, name, 1, Some(cfg.into())) {
             set_prop(sc, o, name, f.into());
         }
     };
@@ -645,8 +644,7 @@ unsafe extern "C" fn cb_sb_method(info: *const FunctionCallbackInfo) {
             cfg.set_index(scope, 0, k0.into());
             cfg.set_index(scope, 1, this.into());
             cfg.set_index(scope, 2, bytes_val);
-            let slot = alloc_patch_slot(scope, global, cfg.into());
-            if let Some(cb) = make_native_fn(scope, cb_sb_microtask, "", 0, Some(slot)) {
+            if let Some(cb) = make_native_fn(scope, cb_sb_microtask, "", 0, Some(cfg.into())) {
                 let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
             }
         }
@@ -693,8 +691,7 @@ unsafe extern "C" fn cb_sb_method(info: *const FunctionCallbackInfo) {
             cfg.set_index(scope, 1, this.into());
             cfg.set_index(scope, 2, sv.into());
             cfg.set_index(scope, 3, ev.into());
-            let slot = alloc_patch_slot(scope, global, cfg.into());
-            if let Some(cb) = make_native_fn(scope, cb_sb_microtask, "", 0, Some(slot)) {
+            if let Some(cb) = make_native_fn(scope, cb_sb_microtask, "", 0, Some(cfg.into())) {
                 let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
             }
         }
@@ -988,8 +985,7 @@ unsafe extern "C" fn cb_ms_method(info: *const FunctionCallbackInfo) {
             cfg.set_index(scope, 0, k2.into());
             cfg.set_index(scope, 1, this.into());
             cfg.set_index(scope, 2, el.into());
-            let slot = alloc_patch_slot(scope, global, cfg.into());
-            if let Some(cb) = make_native_fn(scope, cb_sb_microtask, "", 0, Some(slot)) {
+            if let Some(cb) = make_native_fn(scope, cb_sb_microtask, "", 0, Some(cfg.into())) {
                 let z = v8::Integer::new(scope, 0);
                 let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
             }

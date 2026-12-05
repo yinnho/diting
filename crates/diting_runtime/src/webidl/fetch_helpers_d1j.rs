@@ -253,16 +253,27 @@ unsafe extern "C" fn cb_body_to_u8(info: *const FunctionCallbackInfo) {
     }
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(body) {
         let len = ab.byte_length();
-        rv.set(v8::Uint8Array::new(scope, ab, 0, len).unwrap().into());
+        let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len) else {
+            return;
+        };
+        rv.set(u8a.into());
         return;
     }
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(body) {
+        let len = view.byte_length();
         if let Some(ab) = view.buffer(scope) {
             let off = view.byte_offset();
-            let len = view.byte_length();
-            rv.set(v8::Uint8Array::new(scope, ab, off, len).unwrap().into());
+            let Some(u8a) = v8::Uint8Array::new(scope, ab, off, len) else {
+                return;
+            };
+            rv.set(u8a.into());
             return;
         }
+        let mut tmp = vec![0u8; len];
+        let copied = view.copy_contents(&mut tmp);
+        tmp.truncate(copied);
+        rv.set(vec_to_u8_array(scope, &tmp).into());
+        return;
     }
     if let Ok(obj) = Local::<v8::Object>::try_from(body) {
         if let Some(b) = get_prop(scope, obj, "_bytes") {

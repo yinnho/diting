@@ -72,12 +72,19 @@ unsafe extern "C" fn cb_svg_element_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let nid = args.get(0);
-    if nid.is_number() {
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    if args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number()
+    {
         if let Some(el_ctor) = get_prop(scope, global, "Element") {
-            if let Some(inst) =
-                reflect_construct_val(scope, global, el_ctor, &[nid], args.new_target())
-            {
+            if let Some(inst) = reflect_construct_val(
+                scope,
+                global,
+                el_ctor,
+                &[args.get(0), args.get(1)],
+                args.new_target(),
+            ) {
                 rv.set(inst);
             }
         }
@@ -437,7 +444,7 @@ unsafe extern "C" fn cb_canvas_dim_get(info: *const FunctionCallbackInfo) {
     let fallback = if is_w { 300 } else { 150 };
     let val = el_get_attr(scope, args.this(), dim)
         .and_then(|s| parse_js_int10(&s))
-        .filter(|&v| v >= 0)
+        .filter(|&v| (0..=i32::MAX as i64).contains(&v))
         .map(|v| v as i32)
         .unwrap_or(fallback);
     rv.set(v8::Integer::new(scope, val).into());
@@ -861,6 +868,14 @@ fn dialog_close_impl(
     result: Local<'_, v8::Value>,
     fire_close: bool,
 ) {
+    let coerced_ret = if result.is_undefined() {
+        None
+    } else {
+        let Some(rs) = result.to_string(scope) else {
+            return;
+        };
+        Some(rs)
+    };
     if !el_has_attr(scope, el, "open") {
         return;
     }
@@ -870,10 +885,8 @@ fn dialog_close_impl(
     el_rm_attr(scope, el, "open");
     let bf = v8::Boolean::new(scope, false);
     def_own_hidden(scope, el, "_dialogModal", bf.into());
-    if !result.is_undefined() {
-        if let Some(rs) = result.to_string(scope) {
-            set_prop(scope, el, "_returnValue", rs.into());
-        }
+    if let Some(rs) = coerced_ret {
+        set_prop(scope, el, "_returnValue", rs.into());
     }
     schedule_dialog_timer(scope, global, el, 0);
     if fire_close {
@@ -1048,7 +1061,7 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_dialogCancelFiring", bt.into());
     let mut canceled = false;
-    {
+    let caught = {
         v8::tc_scope!(let tc, scope);
         if let Some(ev_ctor) =
             get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -1059,15 +1072,24 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
             let tv = v8_str(tc, "cancel");
             if let Some(ev) = ev_ctor.new_instance(tc, &[tv.into(), init.into()]) {
                 let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
-                canceled =
-                    get_prop(tc, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(tc));
+                if !tc.has_caught() {
+                    canceled =
+                        get_prop(tc, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(tc));
+                }
             }
         }
-        set_bool(tc, this, "_dialogCancelFiring", false);
         if tc.has_caught() {
-            tc.rethrow();
-            return;
+            let ex = tc.exception();
+            tc.reset();
+            ex
+        } else {
+            None
         }
+    };
+    set_bool(scope, this, "_dialogCancelFiring", false);
+    if let Some(ex) = caught {
+        scope.throw_exception(ex);
+        return;
     }
     if !canceled {
         dialog_close_impl(scope, global, this, args.get(0), true);

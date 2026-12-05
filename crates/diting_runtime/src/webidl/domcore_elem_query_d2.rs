@@ -125,11 +125,56 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name(info: *const FunctionCallbackI
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let Some(nl) = call_method(scope, args.this(), "querySelectorAll", &[args.get(0)]) else {
+    let Some(qn_js) = args.get(0).to_string(scope) else {
         return;
     };
+    let qn = qn_js.to_rust_string_lossy(scope);
     let global = scope.get_current_context().global(scope);
-    if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[nl]) {
+    let star = v8_str(scope, "*");
+    let Some(all_v) = call_method(scope, args.this(), "querySelectorAll", &[star.into()]) else {
+        return;
+    };
+    if qn == "*" {
+        if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[all_v]) {
+            rv.set(col);
+        }
+        return;
+    }
+    let Ok(all_o) = Local::<v8::Object>::try_from(all_v) else {
+        return;
+    };
+    let len = get_prop(scope, all_o, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let out = v8::Array::new(scope, 0);
+    let qn_lower = qn.to_ascii_lowercase();
+    let mut k = 0u32;
+    for i in 0..len {
+        let Some(el) = all_o
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let ns = get_prop(scope, el, "namespaceURI")
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let ln = get_prop(scope, el, "localName")
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let matched = if ns == "http://www.w3.org/1999/xhtml" || ns.is_empty() {
+            ln == qn_lower
+        } else {
+            ln == qn
+        };
+        if matched {
+            out.set_index(scope, k, el.into());
+            k += 1;
+        }
+    }
+    if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[out.into()]) {
         rv.set(col);
     }
 }
@@ -424,20 +469,34 @@ unsafe extern "C" fn cb_el_insert_adj_elem(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    let Some(pos_raw_js) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let pos_raw = pos_raw_js.to_rust_string_lossy(scope);
+    let pos = pos_raw.to_ascii_lowercase();
     let elem = args.get(1);
-    let pos = args
-        .get(0)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let is_elem = Local::<v8::Object>::try_from(elem)
+        .ok()
+        .and_then(|o| get_prop(scope, o, "nodeType"))
+        .and_then(|v| v.int32_value(scope))
+        == Some(1);
+    if !is_elem {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'insertAdjacentElement' on 'Element': parameter 2 is not of type 'Element'.",
+        );
+        return;
+    }
     let parent =
         get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     match pos.as_str() {
         "beforebegin" => {
-            if let Some(p) = parent {
-                if call_method(scope, p, "insertBefore", &[elem, this.into()]).is_none() {
-                    return;
-                }
+            let Some(p) = parent else {
+                rv.set_null();
+                return;
+            };
+            if call_method(scope, p, "insertBefore", &[elem, this.into()]).is_none() {
+                return;
             }
         }
         "afterbegin" => {
@@ -453,15 +512,26 @@ unsafe extern "C" fn cb_el_insert_adj_elem(info: *const FunctionCallbackInfo) {
             }
         }
         "afterend" => {
-            if let Some(p) = parent {
-                let next =
-                    get_prop(scope, this, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
-                if call_method(scope, p, "insertBefore", &[elem, next]).is_none() {
-                    return;
-                }
+            let Some(p) = parent else {
+                rv.set_null();
+                return;
+            };
+            let next =
+                get_prop(scope, this, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
+            if call_method(scope, p, "insertBefore", &[elem, next]).is_none() {
+                return;
             }
         }
-        _ => {}
+        _ => {
+            svg_throw_dom(
+                scope,
+                &format!(
+                    "Failed to execute 'insertAdjacentElement' on 'Element': The value provided ('{pos_raw}') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'."
+                ),
+                "SyntaxError",
+            );
+            return;
+        }
     }
     rv.set(elem);
 }

@@ -722,9 +722,11 @@ fn invoke<'a>(
                     hf.call(tc, o.into(), &[evv]);
                 }
                 None => {
-                    let m = s(tc, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
-                    let ex = v8::Exception::type_error(tc, m);
-                    tc.throw_exception(ex);
+                    if !tc.has_caught() {
+                        let m = s(tc, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
+                        let ex = v8::Exception::type_error(tc, m);
+                        tc.throw_exception(ex);
+                    }
                 }
             }
         }

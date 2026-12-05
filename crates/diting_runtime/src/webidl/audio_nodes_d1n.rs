@@ -508,7 +508,20 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
             else {
                 return;
             };
-            let c = args.get(0).uint32_value(scope).unwrap_or(0);
+            let Some(c) = args.get(0).uint32_value(scope) else {
+                return;
+            };
+            if c >= chs.length() {
+                super::convert::throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute 'getChannelData' on 'AudioBuffer': channel index ({c}) exceeds number of channels ({})",
+                        chs.length()
+                    ),
+                    "IndexSizeError",
+                );
+                return;
+            }
             if let Some(existing) = chs.get_index(scope, c) {
                 if existing.boolean_value(scope) {
                     rv.set(existing);

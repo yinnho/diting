@@ -51,9 +51,12 @@ fn format_css_color_read_value(name: &str, value: &str) -> String {
     while i < len {
         // Case-insensitive check for "rgb(" or "rgba("
         let rem = &value[i..];
-        let prefix_len = if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("rgba(") {
+        let prefix_len = if rem
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("rgba("))
+        {
             Some(5)
-        } else if rem.len() >= 4 && rem[..4].eq_ignore_ascii_case("rgb(") {
+        } else if rem.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rgb(")) {
             Some(4)
         } else {
             None

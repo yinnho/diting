@@ -1001,6 +1001,13 @@ unsafe extern "C" fn cb_image_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.new_target().is_undefined() {
+        svg_throw_type(
+            scope,
+            "Failed to construct 'Image': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(doc) =
         get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1013,9 +1020,22 @@ unsafe extern "C" fn cb_image_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    if attach_img_state_impl(scope, global, img, args.get(0), args.get(1)).is_some() {
-        rv.set(img.into());
+    let w_arg = args.get(0);
+    let h_arg = args.get(1);
+    let Some(st) = attach_img_state_impl(scope, global, img, w_arg, h_arg) else {
+        return;
+    };
+    if !w_arg.is_undefined() {
+        if let Some(u) = get_prop(scope, st, "w").and_then(|v| v.uint32_value(scope)) {
+            el_set_attr(scope, img, "width", &u.to_string());
+        }
     }
+    if !h_arg.is_undefined() {
+        if let Some(u) = get_prop(scope, st, "h").and_then(|v| v.uint32_value(scope)) {
+            el_set_attr(scope, img, "height", &u.to_string());
+        }
+    }
+    rv.set(img.into());
 }
 
 unsafe extern "C" fn cb_audio_ctor(info: *const FunctionCallbackInfo) {

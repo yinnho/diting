@@ -1162,13 +1162,7 @@ unsafe extern "C" fn cb_bc_deliver(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let global = scope.get_current_context().global(scope);
-    let sck = v8::String::new(scope, "structuredClone").unwrap();
-    let cloned = global
-        .get(scope, sck.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, global.into(), &[msg]))
-        .unwrap_or(msg);
-    bc_fire(scope, global, ch, cloned);
+    bc_fire(scope, global, ch, msg);
 }
 
 unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallbackInfo) {
@@ -1215,7 +1209,12 @@ unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallbackInfo) {
         return;
     };
     let msg = args.get(0);
+    let Some(first_clone) = super::clone_worker_d1h::structured_clone_value(scope, global, msg)
+    else {
+        return;
+    };
     let arr = set.as_array(scope);
+    let mut used_first = false;
     for i in 0..arr.length() {
         let Some(ch) = arr
             .get_index(scope, i)
@@ -1233,9 +1232,16 @@ unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallbackInfo) {
         {
             continue;
         }
+        let payload = if !used_first {
+            used_first = true;
+            first_clone
+        } else {
+            super::clone_worker_d1h::structured_clone_value(scope, global, first_clone)
+                .unwrap_or(first_clone)
+        };
         let pair = v8::Array::new(scope, 2);
         pair.set_index(scope, 0, ch.into());
-        pair.set_index(scope, 1, msg);
+        pair.set_index(scope, 1, payload);
         if let Some(cb) = v8::Function::builder_raw(cb_bc_deliver)
             .data(pair.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)

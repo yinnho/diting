@@ -51,7 +51,8 @@ unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(0));
+    let undef = v8::undefined(scope);
+    def_own_hidden(scope, this, "_nid", undef.into());
     hide_own_underscore_props(scope, this);
 }
 
@@ -346,7 +347,6 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 return;
             }
             let impl_o = v8::Object::new(scope);
-            let owner_slot = alloc_patch_slot(scope, global, this.into());
             for (mname, arity, mode) in [
                 ("createHTMLDocument", 1, 0),
                 ("createDocument", 3, 1),
@@ -356,9 +356,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 let cfg = v8::Array::new(scope, 2);
                 let mv = v8::Integer::new(scope, mode);
                 cfg.set_index(scope, 0, mv.into());
-                cfg.set_index(scope, 1, owner_slot);
-                let cslot = alloc_patch_slot(scope, global, cfg.into());
-                if let Some(f) = make_native_fn(scope, cb_doc_impl_mth, mname, arity, Some(cslot)) {
+                cfg.set_index(scope, 1, this.into());
+                if let Some(f) =
+                    make_native_fn(scope, cb_doc_impl_mth, mname, arity, Some(cfg.into()))
+                {
                     set_prop(scope, impl_o, mname, f.into());
                 }
             }
@@ -733,7 +734,9 @@ unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallbackInfo) {
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
             ) {
                 if let Some(nid) = call_method(scope, ops, "op_create_comment_node", &[ts.into()]) {
-                    if let Some(inst) = cm_ctor.new_instance(scope, &[nid]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = cm_ctor.new_instance(scope, &[mint, nid]) {
                         if let Some(c) = cache {
                             let _ = c.set(scope, nid, inst.into());
                         }
@@ -776,7 +779,9 @@ unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallbackInfo) {
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
             ) {
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[ds.into()]) {
-                    if let Some(inst) = cd_ctor.new_instance(scope, &[nid]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = cd_ctor.new_instance(scope, &[mint, nid]) {
                         if let Some(c) = cache {
                             let _ = c.set(scope, nid, inst.into());
                         }
@@ -843,7 +848,9 @@ unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallbackInfo) {
                 .or_else(|| get_prop(scope, global, "DocumentFragment"))
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
-                if let Some(frag) = df_ctor.new_instance(scope, &[nv.into()]) {
+                let mint = get_prop(scope, global, "__diting_ctorMint")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                if let Some(frag) = df_ctor.new_instance(scope, &[mint, nv.into()]) {
                     if let Some(c) = cache {
                         let _ = c.set(scope, nv.into(), frag.into());
                     }

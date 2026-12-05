@@ -146,14 +146,34 @@ fn seq_double<'s>(
         );
         return None;
     };
-    let iter = Local::<v8::Object>::try_from(iter_fn.call(scope, obj.into(), &[])?).ok()?;
+    let iter_v = iter_fn.call(scope, obj.into(), &[])?;
+    let Ok(iter) = Local::<v8::Object>::try_from(iter_v) else {
+        fail(
+            scope,
+            "Result of the Symbol.iterator method is not an object",
+            Some(tail),
+        );
+        return None;
+    };
     let next_k = v8::String::new(scope, "next").unwrap();
     let done_k = v8::String::new(scope, "done").unwrap();
     let val_k = v8::String::new(scope, "value").unwrap();
-    let next_fn = Local::<v8::Function>::try_from(iter.get(scope, next_k.into())?).ok()?;
+    let next_v = iter.get(scope, next_k.into())?;
+    let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+        fail(
+            scope,
+            "The iterator's 'next' property is not callable.",
+            Some(tail),
+        );
+        return None;
+    };
     let mut vals = Vec::new();
     loop {
-        let step = Local::<v8::Object>::try_from(next_fn.call(scope, iter.into(), &[])?).ok()?;
+        let step_v = next_fn.call(scope, iter.into(), &[])?;
+        let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
+            fail(scope, "Iterator result is not an object", Some(tail));
+            return None;
+        };
         if step
             .get(scope, done_k.into())
             .map(|v| v.boolean_value(scope))

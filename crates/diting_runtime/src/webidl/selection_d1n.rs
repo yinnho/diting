@@ -844,9 +844,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         3 => {
             // getRangeAt(i)
-            let i = args.get(0).number_value(scope).unwrap_or(f64::NAN);
+            let Some(i) = args.get(0).uint32_value(scope) else {
+                return;
+            };
             let r = get_prop(scope, this, "_range").filter(|v| v.boolean_value(scope));
-            if r.is_none() || i < 0.0 || i > 0.0 || i.is_nan() {
+            if r.is_none() || i != 0 {
                 throw_dom_exception(
                     scope,
                     "The index provided is out of range.",

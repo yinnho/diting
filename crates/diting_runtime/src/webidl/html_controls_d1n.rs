@@ -137,7 +137,7 @@ fn step_by(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-    delta: i32,
+    delta: i64,
 ) {
     let t = input_type(scope, el);
     let sk = v8_str(scope, "step");
@@ -983,10 +983,13 @@ unsafe extern "C" fn cb_input_step(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let is_down = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let n = if args.get(0).is_undefined() {
+    let n: i64 = if args.get(0).is_undefined() {
         1
     } else {
-        args.get(0).int32_value(scope).unwrap_or(0)
+        let Some(v) = args.get(0).int32_value(scope) else {
+            return;
+        };
+        i64::from(v)
     };
     step_by(scope, global, args.this(), if is_down { -n } else { n });
 }
@@ -1261,7 +1264,7 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         .unwrap_or(false);
     if !has_opt {
         let tmpl = v8::FunctionTemplate::builder_raw(cb_option_factory)
-            .length(4)
+            .length(0)
             .build(scope);
         let oname = v8_str(scope, "Option");
         tmpl.set_class_name(oname);

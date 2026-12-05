@@ -356,11 +356,26 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             let _ = call_method(scope, this, "_cssomChanged", &[]);
         }
         6 => {
-            let _ = call_method(scope, this, "replaceSync", &[args.get(0)]);
+            let caught = {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, this, "replaceSync", &[args.get(0)]);
+                if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    ex
+                } else {
+                    None
+                }
+            };
             if let Some(pc) = get_prop(scope, global, "Promise")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if let Some(p) = call_method(scope, pc, "resolve", &[this.into()]) {
+                let p = if let Some(ex) = caught {
+                    call_method(scope, pc, "reject", &[ex])
+                } else {
+                    call_method(scope, pc, "resolve", &[this.into()])
+                };
+                if let Some(p) = p {
                     rv.set(p);
                 }
             }

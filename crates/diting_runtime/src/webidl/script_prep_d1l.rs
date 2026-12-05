@@ -233,9 +233,12 @@ fn drain_iorder(
         };
         let body = get_prop(scope, entry, "body").filter(|v| !v.is_null_or_undefined());
         let failed = get_prop(scope, entry, "failed").is_some_and(|v| v.boolean_value(scope));
-        if let (Some(b), false) = (body, failed) {
-            let url = get_prop(scope, entry, "url");
-            global_eval_code(scope, global, ops, enid_v, b, url);
+        let is_mod = get_prop(scope, entry, "module").is_some_and(|v| v.boolean_value(scope));
+        if !failed && (body.is_some() || is_mod) {
+            if let (Some(b), false) = (body, is_mod) {
+                let url = get_prop(scope, entry, "url");
+                global_eval_code(scope, global, ops, enid_v, b, url);
+            }
             if let Some(e) = el {
                 dispatch_simple_event(scope, global, e, "load");
             }
@@ -739,11 +742,28 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 let inorder = fctx
                     .get_index(scope, 4)
                     .is_some_and(|v| v.boolean_value(scope));
-                if !inorder {
-                    if let Some(script) = fctx
-                        .get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                if let Some(script) = fctx
+                    .get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if inorder {
+                        let slot = fctx
+                            .get_index(scope, 0)
+                            .and_then(|v| v.int32_value(scope))
+                            .unwrap_or(-1);
+                        if let Some(map) = sp_state(scope, global, slot)
+                            .and_then(|s| s.get_index(scope, 0))
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        {
+                            if let Some(nid) = get_prop(scope, script, "_nid") {
+                                let entry = v8::Object::new(scope);
+                                let tv = v8::Boolean::new(scope, true);
+                                set_prop(scope, entry, "module", tv.into());
+                                let _ = map.set(scope, nid, entry.into());
+                                drain_iorder(scope, global, slot, nid);
+                            }
+                        }
+                    } else {
                         dispatch_simple_event(scope, global, script, "load");
                     }
                 }

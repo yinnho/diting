@@ -140,21 +140,29 @@ pub(super) fn nav_mk_entry<'s>(
     let Ok(entry) = Local::<v8::Object>::try_from(stack_val) else {
         return v8::null(scope).into();
     };
-    let wrappers = state
+    let Some(wrappers) = state
         .get_index(scope, 1)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    else {
+        return v8::null(scope).into();
+    };
     if let Some(w) = wm_get(scope, wrappers, entry.into()).filter(|v| !v.is_undefined()) {
         return w;
     }
-    let et_ctor = get_prop(scope, global, "EventTarget")
+    let et_ctor = state
+        .get_index(scope, 13)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .unwrap();
-    let w = et_ctor.new_instance(scope, &[]).unwrap();
+        .or_else(|| {
+            get_prop(scope, global, "EventTarget")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        });
+    let w = et_ctor
+        .and_then(|c| c.new_instance(scope, &[]))
+        .unwrap_or_else(|| v8::Object::new(scope));
     let proto = get_prop(scope, global, "NavigationHistoryEntry")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .or_else(|| get_prop(scope, et_ctor.into(), "prototype"));
+        .or_else(|| state.get_index(scope, 14).filter(|v| v.is_object()));
     if let Some(p) = proto {
         w.set_prototype(scope, p);
     }

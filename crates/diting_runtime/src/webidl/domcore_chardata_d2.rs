@@ -14,7 +14,7 @@ use super::domcore_node_d2::{
 };
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
-use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_type};
+use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
 pub(crate) fn domcore_chardata_external_refs() -> [RawCb; 24] {
     [
@@ -511,6 +511,20 @@ fn to_uint32_clamped(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) 
     v.uint32_value(scope).map(|u| u as usize)
 }
 
+fn check_cd_offset(scope: &mut v8::PinScope<'_, '_>, off: usize, len: usize, mth: &str) -> bool {
+    if off > len {
+        svg_throw_dom(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on 'CharacterData': The offset {off} is greater than the node's length ({len})."
+            ),
+            "IndexSizeError",
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -526,6 +540,9 @@ unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
     let Some(cnt) = to_uint32_clamped(scope, args.get(1)) else {
         return;
     };
+    if !check_cd_offset(scope, off, ds.length(), "substringData") {
+        return;
+    }
     let mut buf = vec![0u16; ds.length()];
     ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     let out = utf16_slice(&buf, off, off.saturating_add(cnt));
@@ -568,6 +585,9 @@ unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
     let Some(ins) = args.get(1).to_string(scope) else {
         return;
     };
+    if !check_cd_offset(scope, off, ds.length(), "insertData") {
+        return;
+    }
     let mut buf = vec![0u16; ds.length()];
     ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     let next = format!(
@@ -595,6 +615,9 @@ unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
     let Some(cnt) = to_uint32_clamped(scope, args.get(1)) else {
         return;
     };
+    if !check_cd_offset(scope, off, ds.length(), "deleteData") {
+        return;
+    }
     let mut buf = vec![0u16; ds.length()];
     ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     let next = format!(
@@ -624,6 +647,9 @@ unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
     let Some(ins) = args.get(2).to_string(scope) else {
         return;
     };
+    if !check_cd_offset(scope, off, ds.length(), "replaceData") {
+        return;
+    }
     let mut buf = vec![0u16; ds.length()];
     ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     let next = format!(
@@ -668,6 +694,16 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
+    if off > ds.length() {
+        svg_throw_dom(
+            scope,
+            &format!(
+                "Failed to execute 'splitText' on 'Text': The offset {off} is larger than the Text node's length."
+            ),
+            "IndexSizeError",
+        );
+        return;
+    }
     let mut buf = vec![0u16; ds.length()];
     ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     let head = utf16_slice(&buf, 0, off);
@@ -733,7 +769,9 @@ unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
             ) {
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[data_v]) {
-                    if let Some(inst) = ctor.new_instance(scope, &[nid]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = ctor.new_instance(scope, &[mint, nid]) {
                         rv.set(inst.into());
                     }
                 }

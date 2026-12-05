@@ -255,7 +255,7 @@ fn hist_sync_css_target(
     }
 }
 
-fn hist_fire_hashchange(
+pub(super) fn hist_fire_hashchange(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     prev_url: &str,
@@ -369,7 +369,6 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
         return;
     };
     hist_ensure_seed(scope, global, hst);
-    let prev_url = hist_current_url(scope, global);
     let Some(resolved) = hist_resolve_state_url(scope, global, args.get(2)) else {
         return;
     };
@@ -394,7 +393,9 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
     let new_idx = v8::Integer::new_from_unsigned(scope, idx + 1);
     set_prop(scope, hst, "idx", new_idx.into());
     hist_apply_virtual(scope, global, hst);
-    hist_fire_hashchange(scope, global, &prev_url);
+    if !resolved.is_empty() {
+        hist_sync_css_target(scope, global, &resolved);
+    }
 }
 
 unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
@@ -408,7 +409,6 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
         return;
     };
     hist_ensure_seed(scope, global, hst);
-    let prev_url = hist_current_url(scope, global);
     let Some(resolved) = hist_resolve_state_url(scope, global, args.get(2)) else {
         return;
     };
@@ -429,7 +429,9 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     let entry = hist_make_entry(scope, state_v, rv.into(), false);
     stack.set_index(scope, idx, entry.into());
     hist_apply_virtual(scope, global, hst);
-    hist_fire_hashchange(scope, global, &prev_url);
+    if !resolved.is_empty() {
+        hist_sync_css_target(scope, global, &resolved);
+    }
 }
 
 unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
@@ -733,11 +735,6 @@ unsafe extern "C" fn cb_mo_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, st, "callback", args.get(0));
     set_prop(scope, st, "moid", moid);
     wm_set(scope, wm, this.into(), st.into());
-    if let Some(by_id) =
-        get_prop(scope, global, "__moById").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        let _ = by_id.set(scope, moid, this.into());
-    }
 }
 
 unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
@@ -840,6 +837,11 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
                 fs_v.into(),
             ],
         ) {
+            if let Some(by_id) =
+                get_prop(scope, global, "__moById").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            {
+                let _ = by_id.set(scope, moid, args.this().into());
+            }
             set_prop(scope, global, "__moCount", cnt);
         }
     }
@@ -859,6 +861,11 @@ unsafe extern "C" fn cb_mo_disconnect(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    if let Some(by_id) =
+        get_prop(scope, global, "__moById").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        let _ = by_id.delete(scope, moid);
+    }
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {

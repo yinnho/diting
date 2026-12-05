@@ -746,8 +746,11 @@ unsafe extern "C" fn cb_usp_ctor(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-        } else if init.is_string() {
-            let s = init.to_string(scope).unwrap().to_rust_string_lossy(scope);
+        } else if !init.is_object() {
+            let Some(is) = init.to_string(scope) else {
+                return;
+            };
+            let s = is.to_rust_string_lossy(scope);
             usp_parse_string_into(scope, this, &s);
         } else if init.boolean_value(scope) && has_symbol_iterator(scope, init) {
             let Some(entries) = collect_iterable(scope, init) else {

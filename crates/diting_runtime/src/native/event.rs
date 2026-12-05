@@ -312,26 +312,25 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
     if !(d.is_undefined() || d.is_null()) {
         if let Ok(dict) = Local::<v8::Object>::try_from(d) {
             let kb = s(scope, "bubbles");
-            bubbles = dict
-                .get(scope, kb.into())
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let Some(bv) = dict.get(scope, kb.into()) else {
+                return;
+            };
+            bubbles = bv.boolean_value(scope);
             let kc = s(scope, "cancelable");
-            cancelable = dict
-                .get(scope, kc.into())
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let Some(cv) = dict.get(scope, kc.into()) else {
+                return;
+            };
+            cancelable = cv.boolean_value(scope);
             let kp = s(scope, "composed");
-            composed = dict
-                .get(scope, kp.into())
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let Some(pv) = dict.get(scope, kp.into()) else {
+                return;
+            };
+            composed = pv.boolean_value(scope);
             if it.parent.is_some() {
                 let kd = s(scope, "detail");
                 // `any detail = null`: undefined reads back as null.
-                let dv = match dict.get(scope, kd.into()) {
-                    Some(v) => v,
-                    None => v8::undefined(scope).into(),
+                let Some(dv) = dict.get(scope, kd.into()) else {
+                    return;
                 };
                 if !dv.is_undefined() {
                     detail = dv;

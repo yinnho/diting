@@ -575,13 +575,15 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let o_val = args.get(1);
-            let o_num = o_val.number_value(scope).unwrap_or(f64::NAN);
-            if !rng_check_offset(scope, n, o_num) {
+            let Some(o) = o_val.uint32_value(scope) else {
+                return;
+            };
+            if !rng_check_offset(scope, n, o as f64) {
                 return;
             }
-            let o = o_num as u32;
+            let oi: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, o).into();
             set_prop(scope, this, "_sc", n.into());
-            set_prop(scope, this, "_so", o_val);
+            set_prop(scope, this, "_so", oi);
             let ec_opt =
                 get_prop(scope, this, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let eo = get_prop(scope, this, "_eo")
@@ -596,7 +598,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             };
             if collapse {
                 set_prop(scope, this, "_ec", n.into());
-                set_prop(scope, this, "_eo", o_val);
+                set_prop(scope, this, "_eo", oi);
             }
         }
         1 => {
@@ -605,13 +607,15 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let o_val = args.get(1);
-            let o_num = o_val.number_value(scope).unwrap_or(f64::NAN);
-            if !rng_check_offset(scope, n, o_num) {
+            let Some(o) = o_val.uint32_value(scope) else {
+                return;
+            };
+            if !rng_check_offset(scope, n, o as f64) {
                 return;
             }
-            let o = o_num as u32;
+            let oi: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, o).into();
             set_prop(scope, this, "_ec", n.into());
-            set_prop(scope, this, "_eo", o_val);
+            set_prop(scope, this, "_eo", oi);
             let sc_opt =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let so = get_prop(scope, this, "_so")
@@ -626,7 +630,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             };
             if collapse {
                 set_prop(scope, this, "_sc", n.into());
-                set_prop(scope, this, "_so", o_val);
+                set_prop(scope, this, "_so", oi);
             }
         }
         2..=5 => {
@@ -1011,13 +1015,54 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             if let Some(sc) =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if get_prop(scope, sc, "insertBefore")
+                let so = get_prop(scope, this, "_so")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                if node_type(scope, sc) == 3 {
+                    let Some(parent) = get_prop(scope, sc, "parentNode")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        throw_dom_exception(
+                            scope,
+                            "Failed to execute 'insertNode' on 'Range': The start node is a Text node with no parent.",
+                            "HierarchyRequestError",
+                        );
+                        return;
+                    };
+                    let so_v = v8::Integer::new_from_unsigned(scope, so);
+                    let Some(split_sib) = call_method(scope, sc, "splitText", &[so_v.into()])
+                    else {
+                        return;
+                    };
+                    let ec =
+                        get_prop(scope, this, "_ec").unwrap_or_else(|| v8::undefined(scope).into());
+                    let eo = get_prop(scope, this, "_eo")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    let same_end = rng_same(scope, sc.into(), ec);
+                    if call_method(scope, parent, "insertBefore", &[node, split_sib]).is_none() {
+                        return;
+                    }
+                    if same_end && eo > so {
+                        let new_eo = v8::Integer::new_from_unsigned(scope, eo - so);
+                        set_prop(scope, this, "_ec", split_sib);
+                        set_prop(scope, this, "_eo", new_eo.into());
+                    } else if same_end && eo == so {
+                        if let Ok(so_obj) = Local::<v8::Object>::try_from(split_sib) {
+                            let sib_idx = rng_node_index(scope, global, so_obj);
+                            let new_eo = v8::Integer::new_from_unsigned(scope, sib_idx);
+                            let new_so =
+                                v8::Integer::new_from_unsigned(scope, sib_idx.saturating_sub(1));
+                            set_prop(scope, this, "_sc", parent.into());
+                            set_prop(scope, this, "_so", new_so.into());
+                            set_prop(scope, this, "_ec", parent.into());
+                            set_prop(scope, this, "_eo", new_eo.into());
+                        }
+                    }
+                } else if get_prop(scope, sc, "insertBefore")
                     .map(|v| v.is_function())
                     .unwrap_or(false)
                 {
-                    let so = get_prop(scope, this, "_so")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
                     let ref_node = get_prop(scope, sc, "childNodes")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         .and_then(|kids| kids.get_index(scope, so))

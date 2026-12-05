@@ -487,6 +487,56 @@ pub(super) fn idb_fire(
     }
 }
 
+pub(super) fn idb_fire_in_tx(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+    tx_opt: Option<Local<'_, v8::Object>>,
+    t_opt: Option<Local<'_, v8::Object>>,
+) -> bool {
+    let tap = get_prop(scope, global, "__diting_etErrTap")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(tp) = tap {
+        let act = get_prop(scope, tp, "active")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        let av = v8::Integer::new(scope, act + 1);
+        let nv = v8::null(scope);
+        set_prop(scope, tp, "active", av.into());
+        set_prop(scope, tp, "err", nv.into());
+    }
+    idb_fire(scope, target, ev);
+    let mut listener_threw = false;
+    if let Some(tp) = tap {
+        let act = get_prop(scope, tp, "active")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(1);
+        let av = v8::Integer::new(scope, (act - 1).max(0));
+        set_prop(scope, tp, "active", av.into());
+        if get_prop(scope, tp, "err").is_some_and(|v| !v.is_null_or_undefined()) {
+            let nv = v8::null(scope);
+            set_prop(scope, tp, "err", nv.into());
+            listener_threw = true;
+            if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
+                let still_open = !get_prop(scope, t, "aborted")
+                    .is_some_and(|v| v.boolean_value(scope))
+                    && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope));
+                if still_open {
+                    let abort_err = super::idb_keys_d1p::idb_err(
+                        scope,
+                        global,
+                        "AbortError",
+                        "The transaction was aborted due to an uncaught exception in an event listener.",
+                    );
+                    super::idb_tx_d1p::idb_abort(scope, global, tx, Some(abort_err));
+                }
+            }
+        }
+    }
+    listener_threw
+}
+
 pub(super) fn idb_new_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -692,9 +742,11 @@ pub(super) fn idb_record<'s>(
                     v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
                     let ver = get_prop(tc, meta, "v")
-                        .and_then(|v| v.int32_value(tc))
-                        .unwrap_or(0);
-                    let vv = v8::Integer::new(tc, ver);
+                        .and_then(|v| v.number_value(tc))
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map(|n| n.trunc())
+                        .unwrap_or(0.0);
+                    let vv = v8::Number::new(tc, ver);
                     set_prop(tc, rec, "version", vv.into());
                     if let Some(sa) =
                         get_prop(tc, meta, "s").and_then(|v| Local::<v8::Array>::try_from(v).ok())

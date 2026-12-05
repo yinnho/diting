@@ -100,7 +100,9 @@ fn validate_ff_desc(slot: &str, raw: &str) -> Option<String> {
             if t.eq_ignore_ascii_case("normal") || t.eq_ignore_ascii_case("italic") {
                 return Some(t.to_string());
             }
-            if t.len() >= 7 && t[..7].eq_ignore_ascii_case("oblique") {
+            if t.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("oblique"))
+            {
                 let rest = &t[7..];
                 if rest.is_empty() {
                     return Some(t.to_string());
@@ -111,8 +113,12 @@ fn validate_ff_desc(slot: &str, raw: &str) -> Option<String> {
                         .strip_suffix("deg")
                         .or_else(|| deg.strip_suffix("DEG"))
                         .or_else(|| {
-                            if deg.len() >= 3 && deg[deg.len() - 3..].eq_ignore_ascii_case("deg") {
-                                Some(&deg[..deg.len() - 3])
+                            let cut = deg.len().checked_sub(3)?;
+                            if deg
+                                .get(cut..)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("deg"))
+                            {
+                                deg.get(..cut)
                             } else {
                                 None
                             }
@@ -181,7 +187,7 @@ fn validate_ff_desc(slot: &str, raw: &str) -> Option<String> {
             let mut out = Vec::new();
             for part in raw.split(',') {
                 let p = part.trim();
-                let rest = if p.len() >= 2 && p[..2].eq_ignore_ascii_case("u+") {
+                let rest = if p.get(..2).is_some_and(|q| q.eq_ignore_ascii_case("u+")) {
                     &p[2..]
                 } else {
                     return None;

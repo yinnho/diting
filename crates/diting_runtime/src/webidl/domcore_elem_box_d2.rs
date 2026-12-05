@@ -1312,18 +1312,35 @@ unsafe extern "C" fn cb_el_before_after_replace(info: *const FunctionCallbackInf
     let Some(conv) = convert_nodes(scope, global, &args) else {
         return;
     };
-    let ref_v = if mode == 1 {
-        get_prop(scope, this, "nextSibling").unwrap_or_else(|| v8::null(scope).into())
-    } else {
-        this.into()
+    let in_conv = |cand: Local<'_, v8::Value>| -> bool {
+        conv.iter().any(|n| {
+            let nv: Local<v8::Value> = (*n).into();
+            nv.strict_equals(cand)
+        })
     };
+    let mut cur = if mode == 0 {
+        Some(this.into())
+    } else {
+        get_prop(scope, this, "nextSibling")
+    };
+    while let Some(c) = cur.filter(|v| !v.is_null_or_undefined()) {
+        if !in_conv(c) {
+            break;
+        }
+        cur = Local::<v8::Object>::try_from(c)
+            .ok()
+            .and_then(|co| get_prop(scope, co, "nextSibling"));
+    }
+    let ref_v = cur
+        .filter(|v| !v.is_null_or_undefined())
+        .unwrap_or_else(|| v8::null(scope).into());
+    if mode == 2 && !in_conv(this.into()) {
+        let _ = call_method(scope, parent, "removeChild", &[this.into()]);
+    }
     for n in conv {
         if call_method(scope, parent, "insertBefore", &[n.into(), ref_v]).is_none() {
             return;
         }
-    }
-    if mode == 2 {
-        let _ = call_method(scope, parent, "removeChild", &[this.into()]);
     }
 }
 

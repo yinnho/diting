@@ -11,8 +11,8 @@ use super::crypto_cipher_kdf_d1p::{hash_block_size, is_kdf, subtle_cipher};
 use super::crypto_keys_d1p::{
     bytes_to_ab, call_op_raw, check_key_usages, check_usage_strings, enforce_int_member,
     key_raw_bytes, key_usages_vec, make_key, normalize_algo, normalize_hash, off_thread_promise,
-    read_usages_arg, require_base_key, require_crypto_key, require_hash_param, sc_dom_err,
-    sc_reject, sc_resolve, set_str, set_u8a, to_bytes_vec, val_to_str, ULONG, USHORT,
+    read_usages_arg, require_base_key, require_buf_arg, require_crypto_key, require_hash_param,
+    sc_dom_err, sc_reject, sc_resolve, set_str, set_u8a, val_to_str, ULONG, USHORT,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
@@ -338,7 +338,7 @@ pub(super) unsafe extern "C" fn cb_sc_sign(info: *const FunctionCallbackInfo) {
     let res = (|| -> Result<ValOrProm, Local<v8::Value>> {
         let key = require_crypto_key(scope, global, args.get(1), "sign", 2)?;
         let (alg_name, alg) = normalize_algo(scope, global, args.get(0))?;
-        let data = to_bytes_vec(scope, args.get(2));
+        let data = require_buf_arg(scope, args.get(2), "sign", 3)?;
         let k_alg_o =
             get_prop(scope, key, "algorithm").and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let k_alg_name = k_alg_o
@@ -450,8 +450,9 @@ pub(super) unsafe extern "C" fn cb_sc_sign(info: *const FunctionCallbackInfo) {
             )));
         }
 
-        let bytes = key_raw_bytes(scope, global, key.into())?;
         if alg_name == "HMAC" {
+            require_base_key(scope, global, key, "HMAC", "sign")?;
+            let bytes = key_raw_bytes(scope, global, key.into())?;
             let hash = match k_hash_val {
                 Some(v) => v.to_rust_string_lossy(scope),
                 None => {
@@ -497,8 +498,8 @@ pub(super) unsafe extern "C" fn cb_sc_verify(info: *const FunctionCallbackInfo) 
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let key = require_crypto_key(scope, global, args.get(1), "verify", 2)?;
         let (alg_name, alg) = normalize_algo(scope, global, args.get(0))?;
-        let sig = to_bytes_vec(scope, args.get(2));
-        let data = to_bytes_vec(scope, args.get(3));
+        let sig = require_buf_arg(scope, args.get(2), "verify", 3)?;
+        let data = require_buf_arg(scope, args.get(3), "verify", 4)?;
         let k_alg_o =
             get_prop(scope, key, "algorithm").and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let k_alg_name = k_alg_o
@@ -600,8 +601,9 @@ pub(super) unsafe extern "C" fn cb_sc_verify(info: *const FunctionCallbackInfo) 
             );
         }
 
-        let bytes = key_raw_bytes(scope, global, key.into())?;
         if alg_name == "HMAC" {
+            require_base_key(scope, global, key, "HMAC", "verify")?;
+            let bytes = key_raw_bytes(scope, global, key.into())?;
             let hash = match k_hash_val {
                 Some(v) => v.to_rust_string_lossy(scope),
                 None => {
@@ -652,7 +654,7 @@ pub(super) unsafe extern "C" fn cb_sc_encrypt(info: *const FunctionCallbackInfo)
     let global = scope.get_current_context().global(scope);
     let res = (|| {
         let key = require_crypto_key(scope, global, args.get(1), "encrypt", 2)?;
-        let input = to_bytes_vec(scope, args.get(2));
+        let input = require_buf_arg(scope, args.get(2), "encrypt", 3)?;
         subtle_cipher(scope, global, true, args.get(0), key, &input, false)
     })();
     match res {
@@ -670,7 +672,7 @@ pub(super) unsafe extern "C" fn cb_sc_decrypt(info: *const FunctionCallbackInfo)
     let global = scope.get_current_context().global(scope);
     let res = (|| {
         let key = require_crypto_key(scope, global, args.get(1), "decrypt", 2)?;
-        let input = to_bytes_vec(scope, args.get(2));
+        let input = require_buf_arg(scope, args.get(2), "decrypt", 3)?;
         subtle_cipher(scope, global, false, args.get(0), key, &input, false)
     })();
     match res {

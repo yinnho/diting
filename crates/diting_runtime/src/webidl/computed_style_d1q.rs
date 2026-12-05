@@ -8,17 +8,18 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnVal
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::computed_style_norm_d1q::{
-    columns_string, css_animation_shorthand, css_collapse4, css_computed_color,
-    css_computed_keyword, css_expand4, css_pair, css_transition_shorthand, emphasis_style,
-    font_synthesis_bits, is_computed_color_prop, is_css_wide_kw, is_len_unit_tok,
-    is_rebuilt_shorthand, parse_border_edge, parse_columns, parse_text_decoration, prop_to_kebab,
+    cb_cs_get_prop_prio, cb_cs_item, cb_cs_px_set, cb_cs_readonly_throw, columns_string,
+    css_animation_shorthand, css_collapse4, css_computed_color, css_computed_keyword, css_expand4,
+    css_pair, css_transition_shorthand, emphasis_style, font_synthesis_bits,
+    is_computed_color_prop, is_css_wide_kw, is_len_unit_tok, is_rebuilt_shorthand,
+    parse_border_edge, parse_canonical_uint, parse_columns, parse_text_decoration, prop_to_kebab,
 };
 use super::computed_style_tables_d1q::{default_kebab, COMPUTED_PROPS_KEBAB};
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb};
 
-pub(crate) fn computed_style_external_refs() -> [RawCb; 9] {
+pub(crate) fn computed_style_external_refs() -> [RawCb; 11] {
     [
         cb_get_computed_style,
         cb_cs_lookup_fn,
@@ -26,9 +27,11 @@ pub(crate) fn computed_style_external_refs() -> [RawCb; 9] {
         cb_cs_get_prop_prio,
         cb_cs_item,
         cb_cs_px_get,
+        cb_cs_px_set,
         cb_cs_px_own_keys,
         cb_cs_px_gopd,
         cb_cs_px_has,
+        cb_cs_readonly_throw,
     ]
 }
 
@@ -1162,34 +1165,6 @@ unsafe extern "C" fn cb_cs_get_prop_val(info: *const FunctionCallbackInfo) {
     cb_cs_lookup_fn(info);
 }
 
-unsafe extern "C" fn cb_cs_get_prop_prio(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    rv.set(v8_str(scope, "").into());
-}
-
-unsafe extern "C" fn cb_cs_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX) as usize;
-    let s = COMPUTED_PROPS_KEBAB.get(idx).copied().unwrap_or("");
-    rv.set(v8_str(scope, s).into());
-}
-
-fn parse_canonical_uint(s: &str) -> Option<usize> {
-    if s == "0" {
-        return Some(0);
-    }
-    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<usize>().ok()
-}
-
 fn css_names_has(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1271,18 +1246,22 @@ unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) {
             }
             return;
         }
+        "setProperty" | "removeProperty" => {
+            if let Some(f) = v8::Function::builder_raw(cb_cs_readonly_throw)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)
+            {
+                rv.set(f.into());
+            }
+            return;
+        }
         "length" => {
-            rv.set(v8::Integer::new_from_unsigned(scope, COMPUTED_PROPS_KEBAB.len() as u32).into());
-            return;
+            return rv.set(
+                v8::Integer::new_from_unsigned(scope, COMPUTED_PROPS_KEBAB.len() as u32).into(),
+            )
         }
-        "cssText" => {
-            rv.set(v8_str(scope, "").into());
-            return;
-        }
-        "parentRule" => {
-            rv.set_null();
-            return;
-        }
+        "cssText" => return rv.set(v8_str(scope, "").into()),
+        "parentRule" => return rv.set_null(),
         _ => {}
     }
 
@@ -1464,6 +1443,7 @@ unsafe extern "C" fn cb_get_computed_style(info: *const FunctionCallbackInfo) {
     let handler = v8::Object::new(scope);
     for (tname, tcb) in [
         ("get", cb_cs_px_get as RawCb),
+        ("set", cb_cs_px_set as RawCb),
         ("ownKeys", cb_cs_px_own_keys as RawCb),
         ("getOwnPropertyDescriptor", cb_cs_px_gopd as RawCb),
         ("has", cb_cs_px_has as RawCb),

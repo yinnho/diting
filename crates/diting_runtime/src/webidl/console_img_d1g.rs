@@ -11,7 +11,7 @@ use v8::{
 use super::blob_form_d1e::{
     call_global, call_method, collect_iterable, get_prop, set_prop, v8_str,
 };
-use super::convert::new_dom_exception;
+use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
@@ -602,39 +602,134 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+const MAX_IMAGE_DATA_BYTES: usize = 128 * 1024 * 1024;
+
 unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'ImageData': Please use the 'new' operator.",
+        );
+        return;
+    }
+    if args.length() < 2 {
+        throw_type_error(
+            scope,
+            "Failed to construct 'ImageData': 2 arguments required.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let w_arg = args.get(0);
     let h_arg = args.get(1);
-    let slot = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let dk = v8_str(scope, "data");
+    let enforce_ul = |sc: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> Option<u32> {
+        let n = v.number_value(sc)?.trunc();
+        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 {
+            throw_type_error(
+                sc,
+                "Failed to construct 'ImageData': Value is outside the 'unsigned long' range.",
+            );
+            return None;
+        }
+        Some(n as u32)
+    };
     if w_arg.is_uint8_clamped_array() {
+        let Some(sw) = enforce_ul(scope, h_arg) else {
+            return;
+        };
+        if sw == 0 {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'ImageData': The source width is zero.",
+                "IndexSizeError",
+            );
+            return;
+        }
+        let len = Local::<v8::ArrayBufferView>::try_from(w_arg)
+            .map(|v| v.byte_length())
+            .unwrap_or(0);
+        if len == 0 || len % 4 != 0 {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'ImageData': The input data length is not a nonzero multiple of 4.",
+                "InvalidStateError",
+            );
+            return;
+        }
+        let pixels = len / 4;
+        if pixels % (sw as usize) != 0 {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'ImageData': The input data length is not a multiple of (4 * width).",
+                "IndexSizeError",
+            );
+            return;
+        }
+        let calc_h = (pixels / (sw as usize)) as u32;
+        let sh = if args.length() >= 3 && !args.get(2).is_undefined() && !args.get(2).is_object() {
+            let Some(h_in) = enforce_ul(scope, args.get(2)) else {
+                return;
+            };
+            if h_in != calc_h {
+                throw_dom_exception(
+                    scope,
+                    "Failed to construct 'ImageData': The input data length is not equal to (4 * width * height).",
+                    "IndexSizeError",
+                );
+                return;
+            }
+            h_in
+        } else {
+            calc_h
+        };
         let _ = this.define_own_property(scope, dk.into(), w_arg, PropertyAttribute::NONE);
-        if let Some(is) = slot {
-            let w_num = h_arg.number_value(scope).unwrap_or(0.0);
-            let len = Local::<v8::ArrayBufferView>::try_from(w_arg)
-                .map(|v| v.byte_length() as f64)
-                .unwrap_or(0.0);
-            let h_num = len / (4.0 * w_num);
-            let hv = v8::Number::new(scope, h_num);
-            set_prop(scope, is, "width", h_arg);
+        if let Some(is) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let wv = v8::Integer::new_from_unsigned(scope, sw);
+            let hv = v8::Integer::new_from_unsigned(scope, sh);
+            set_prop(scope, is, "width", wv.into());
             set_prop(scope, is, "height", hv.into());
         }
     } else {
-        if let Some(is) = slot {
-            set_prop(scope, is, "width", w_arg);
-            set_prop(scope, is, "height", h_arg);
+        let (Some(sw), Some(sh)) = (enforce_ul(scope, w_arg), enforce_ul(scope, h_arg)) else {
+            return;
+        };
+        if sw == 0 || sh == 0 {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'ImageData': The source width or height is zero.",
+                "IndexSizeError",
+            );
+            return;
         }
-        let w = w_arg.number_value(scope).unwrap_or(0.0);
-        let h = h_arg.number_value(scope).unwrap_or(0.0);
-        let byte_len = ((w * h * 4.0).max(0.0)) as usize;
+        let Some(byte_len) = (sw as usize)
+            .checked_mul(sh as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= MAX_IMAGE_DATA_BYTES)
+        else {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'ImageData': Requested ImageData size exceeds maximum.",
+                "IndexSizeError",
+            );
+            return;
+        };
+        if let Some(is) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let wv = v8::Integer::new_from_unsigned(scope, sw);
+            let hv = v8::Integer::new_from_unsigned(scope, sh);
+            set_prop(scope, is, "width", wv.into());
+            set_prop(scope, is, "height", hv.into());
+        }
         let ab = v8::ArrayBuffer::new(scope, byte_len);
         if let Some(arr) = v8::Uint8ClampedArray::new(scope, ab, 0, byte_len) {
             let _ = this.define_own_property(scope, dk.into(), arr.into(), PropertyAttribute::NONE);

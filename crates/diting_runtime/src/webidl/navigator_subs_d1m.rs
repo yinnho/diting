@@ -2,7 +2,8 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::navigator_persona_d1m::{alloc_slot, get_slot, mk_fn};
+use super::finalize_window::make_native_fn;
+use super::navigator_persona_d1m::mk_fn;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 pub(super) fn promise_resolve<'s>(
@@ -333,18 +334,20 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             let hu_v = v8_str(scope, &su_href);
             ctx.set_index(scope, 0, sc_v.into());
             ctx.set_index(scope, 1, hu_v.into());
-            let cslot = alloc_slot(scope, global, ctx.into());
             if let Some(fp) = call_global(scope, global, "fetch", &[hu_v.into()]) {
                 if let Ok(po) = Local::<v8::Object>::try_from(fp) {
                     if let Some(then_f) = get_prop(scope, po, "then")
                         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                     {
-                        let on_ok = mk_fn(scope, cb_sw_reg_then, "", 1, cslot);
-                        let on_err = mk_fn(scope, cb_sw_reg_catch, "", 1, cslot);
-                        if let Some(res) =
-                            then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
-                        {
-                            rv.set(res);
+                        if let (Some(on_ok), Some(on_err)) = (
+                            make_native_fn(scope, cb_sw_reg_then, "", 1, Some(ctx.into())),
+                            make_native_fn(scope, cb_sw_reg_catch, "", 1, Some(ctx.into())),
+                        ) {
+                            if let Some(res) =
+                                then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
+                            {
+                                rv.set(res);
+                            }
                         }
                     }
                 }
@@ -389,16 +392,18 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, cb_v);
             pair.set_index(scope, 1, lock.into());
-            let pslot = alloc_slot(scope, global, pair.into());
             let u = v8::undefined(scope);
             if let Some(p) = promise_resolve(scope, global, u.into()) {
                 if let Ok(po) = Local::<v8::Object>::try_from(p) {
                     if let Some(tf) = get_prop(scope, po, "then")
                         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                     {
-                        let f = mk_fn(scope, cb_locks_then, "", 0, pslot);
-                        if let Some(res) = tf.call(scope, po.into(), &[f.into()]) {
-                            rv.set(res);
+                        if let Some(f) =
+                            make_native_fn(scope, cb_locks_then, "", 0, Some(pair.into()))
+                        {
+                            if let Some(res) = tf.call(scope, po.into(), &[f.into()]) {
+                                rv.set(res);
+                            }
                         }
                     }
                 }
@@ -490,11 +495,8 @@ pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let cslot = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let Some(ctx) =
-        get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
     let scope_str = ctx
@@ -560,11 +562,7 @@ pub(super) unsafe extern "C" fn cb_sw_reg_catch(info: *const FunctionCallbackInf
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let cslot = args.data().int32_value(scope).unwrap_or(0);
-    let global = scope.get_current_context().global(scope);
-    let Some(ctx) =
-        get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
     let scope_str = ctx
@@ -589,11 +587,8 @@ pub(super) unsafe extern "C" fn cb_locks_then(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let pslot = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let Some(pair) =
-        get_slot(scope, global, pslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
     let Some(cb) = pair

@@ -132,15 +132,28 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
         6 => {
             let d = sc_f64(scope, sc, "mtDepth") + 1.0;
             sc_set_f64(scope, sc, "mtDepth", d);
-            let res = if let Ok(body) = Local::<v8::Function>::try_from(args.get(0)) {
-                body.call(scope, global.into(), &[])
+            let call_res = if let Ok(body) = Local::<v8::Function>::try_from(args.get(0)) {
+                v8::tc_scope!(let tc, scope);
+                match body.call(tc, global.into(), &[]) {
+                    Some(v) => Ok(Some(v)),
+                    None => {
+                        let ex = tc.exception();
+                        tc.reset();
+                        Err(ex)
+                    }
+                }
             } else {
-                None
+                Ok(None)
             };
-            let d2 = sc_f64(scope, sc, "mtDepth") - 1.0;
+            let d2 = (sc_f64(scope, sc, "mtDepth") - 1.0).max(0.0);
             sc_set_f64(scope, sc, "mtDepth", d2);
-            if let Some(v) = res {
-                rv.set(v);
+            match call_res {
+                Ok(Some(v)) => rv.set(v),
+                Ok(None) => {}
+                Err(Some(ex)) => {
+                    scope.throw_exception(ex);
+                }
+                Err(None) => {}
             }
         }
         7 => {
@@ -443,9 +456,8 @@ unsafe extern "C" fn cb_tb_payload(info: *const FunctionCallbackInfo) {
         if !active {
             return;
         }
-    } else {
-        let cleared = st_obj(scope, st, ST_CLEARED)
-            .and_then(|s| call_method(scope, s, "has", &[id_v]))
+    } else if let Some(cl) = st_obj(scope, st, ST_CLEARED) {
+        let cleared = call_method(scope, cl, "delete", &[id_v])
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
         if cleared {
@@ -527,13 +539,9 @@ unsafe extern "C" fn cb_tb_timer_fire(info: *const FunctionCallbackInfo) {
         pcfg.set_index(scope, 4, handler);
         pcfg.set_index(scope, 5, extra);
         if let Some(payload) = make_native_fn(scope, cb_tb_payload, "", 0, Some(pcfg.into())) {
-            let h_s: String = handler
-                .to_rust_string_lossy(scope)
-                .chars()
-                .take(4000)
-                .collect();
-            let tag = v8_str(scope, &format!("timeout:{h_s}"));
-            set_prop(scope, payload.into(), "_dtag", tag.into());
+            let kind = v8_str(scope, "timeout");
+            set_prop(scope, payload.into(), "_dkind", kind.into());
+            set_prop(scope, payload.into(), "_dhandler", handler);
             run_as_macrotask(scope, global, slot_v, st, payload.into());
         }
     } else {
@@ -567,13 +575,9 @@ unsafe extern "C" fn cb_tb_timer_fire(info: *const FunctionCallbackInfo) {
         pcfg.set_index(scope, 4, handler);
         pcfg.set_index(scope, 5, extra);
         if let Some(payload) = make_native_fn(scope, cb_tb_payload, "", 0, Some(pcfg.into())) {
-            let h_s: String = handler
-                .to_rust_string_lossy(scope)
-                .chars()
-                .take(4000)
-                .collect();
-            let tag = v8_str(scope, &format!("interval:{h_s}"));
-            set_prop(scope, payload.into(), "_dtag", tag.into());
+            let kind = v8_str(scope, "interval");
+            set_prop(scope, payload.into(), "_dkind", kind.into());
+            set_prop(scope, payload.into(), "_dhandler", handler);
             run_as_macrotask(scope, global, slot_v, st, payload.into());
         }
         let still = st_obj(scope, st, ST_INTERVALS)
@@ -623,10 +627,26 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
     match op {
         0 | 2 => {
             let fn_arg = args.get(0);
-            let handler: Option<Local<v8::Function>> = if fn_arg.is_string() {
-                make_native_fn(scope, cb_tb_str_eval, "", 0, Some(fn_arg))
+            let handler: Option<Local<v8::Function>> =
+                if let Ok(f) = Local::<v8::Function>::try_from(fn_arg) {
+                    Some(f)
+                } else {
+                    let Some(s) = fn_arg.to_string(scope) else {
+                        return;
+                    };
+                    make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into()))
+                };
+            let delay = if args.get(1).is_undefined() {
+                0.0
             } else {
-                Local::<v8::Function>::try_from(fn_arg).ok()
+                let Some(d) = args.get(1).number_value(scope) else {
+                    return;
+                };
+                if d.is_finite() && d > 0.0 {
+                    d
+                } else {
+                    0.0
+                }
             };
             let id = sc_f64(scope, sc, "tid") + 1.0;
             sc_set_f64(scope, sc, "tid", id);
@@ -635,11 +655,6 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
                 rv.set(id_v.into());
                 return;
             };
-            let delay = args
-                .get(1)
-                .number_value(scope)
-                .filter(|x| !x.is_nan() && *x > 0.0)
-                .unwrap_or(0.0);
             let extra_cnt = (args.length() - 2).max(0);
             let extra = v8::Array::new(scope, extra_cnt);
             for i in 0..extra_cnt {
@@ -686,17 +701,25 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
             }
             rv.set(id_v.into());
         }
-        1 => {
-            if let Some(cl) = st_obj(scope, st, ST_CLEARED) {
-                let _ = call_method(scope, cl, "add", &[args.get(0)]);
+        1 | 3 => {
+            if args.get(0).is_undefined() {
+                return;
             }
-        }
-        3 => {
-            if let Some(ivs) = st_obj(scope, st, ST_INTERVALS) {
-                let _ = call_method(scope, ivs, "delete", &[args.get(0)]);
+            let Some(id_i32) = args.get(0).int32_value(scope) else {
+                return;
+            };
+            if id_i32 <= 0 {
+                return;
             }
-            if let Some(cl) = st_obj(scope, st, ST_CLEARED) {
-                let _ = call_method(scope, cl, "add", &[args.get(0)]);
+            let id_f = f64::from(id_i32);
+            let id_v = v8::Number::new(scope, id_f);
+            let was_iv = st_obj(scope, st, ST_INTERVALS)
+                .and_then(|ivs| call_method(scope, ivs, "delete", &[id_v.into()]))
+                .is_some_and(|v| v.boolean_value(scope));
+            if !was_iv && id_f <= sc_f64(scope, sc, "tid") {
+                if let Some(cl) = st_obj(scope, st, ST_CLEARED) {
+                    let _ = call_method(scope, cl, "add", &[id_v.into()]);
+                }
             }
         }
         _ => {}

@@ -51,6 +51,9 @@ pub(super) fn read_patch_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     idx_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    if !idx_val.is_int32() {
+        return Some(v8::Local::new(scope, idx_val));
+    }
     let idx = idx_val.uint32_value(scope)?;
     let global = scope.get_current_context().global(scope);
     let k = v8::String::new(scope, "__diting_patch_slots").unwrap();

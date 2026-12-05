@@ -846,8 +846,9 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
                     let pair = v8::Array::new(scope, 2);
                     pair.set_index(scope, 0, xst.into());
                     pair.set_index(scope, 1, c);
-                    let slot = alloc_patch_slot(scope, global, pair.into());
-                    if let Some(cb) = make_native_fn(scope, cb_gl_lose_timer, "", 0, Some(slot)) {
+                    if let Some(cb) =
+                        make_native_fn(scope, cb_gl_lose_timer, "", 0, Some(pair.into()))
+                    {
                         let z = v8::Integer::new(scope, 0);
                         let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
                     }
@@ -873,8 +874,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, xst.into());
             pair.set_index(scope, 1, c);
-            let slot = alloc_patch_slot(scope, global, pair.into());
-            if let Some(cb) = make_native_fn(scope, cb_gl_restore_timer, "", 0, Some(slot)) {
+            if let Some(cb) = make_native_fn(scope, cb_gl_restore_timer, "", 0, Some(pair.into())) {
                 let z = v8::Integer::new(scope, 0);
                 let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
             }

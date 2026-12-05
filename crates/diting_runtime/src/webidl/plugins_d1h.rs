@@ -175,9 +175,12 @@ unsafe extern "C" fn cb_plugin_item(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let Some(idx) = args.get(0).uint32_value(scope) else {
+        return;
+    };
     let out = args
         .this()
-        .get(scope, args.get(0))
+        .get_index(scope, idx)
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::null(scope).into());
     ReturnValue::from_function_callback_info(info).set(out);

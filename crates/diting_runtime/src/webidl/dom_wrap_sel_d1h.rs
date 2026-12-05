@@ -209,26 +209,40 @@ fn wrap_impl<'s>(
         .unwrap_or(0);
     let node_val: Option<Local<'s, v8::Value>> = match t {
         1 => {
+            let mint = get_prop(scope, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(scope).into());
             let ctor_v = element_class_for_impl(scope, global, state, nid);
             if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
-                ctor.new_instance(scope, &[nid])
+                ctor.new_instance(scope, &[mint, nid])
                     .map(|el| maybe_proxy_form(scope, global, ctor_v, el))
             } else {
                 None
             }
         }
-        3 => get_prop(scope, global, "Text")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|c| c.new_instance(scope, &[nid]))
-            .map(Into::into),
-        8 => get_prop(scope, global, "Comment")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|c| c.new_instance(scope, &[nid]))
-            .map(Into::into),
-        9 => get_prop(scope, global, "HTMLDocument")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|c| c.new_instance(scope, &[nid]))
-            .map(Into::into),
+        3 => {
+            let mint = get_prop(scope, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            get_prop(scope, global, "Text")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                .map(Into::into)
+        }
+        8 => {
+            let mint = get_prop(scope, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            get_prop(scope, global, "Comment")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                .map(Into::into)
+        }
+        9 => {
+            let mint = get_prop(scope, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            get_prop(scope, global, "HTMLDocument")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                .map(Into::into)
+        }
         7 => {
             let nm = ops
                 .and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
@@ -239,10 +253,14 @@ fn wrap_impl<'s>(
                 .and_then(|c| c.new_instance(scope, &[nid, nm]))
                 .map(Into::into)
         }
-        _ => get_prop(scope, global, "Node")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|c| c.new_instance(scope, &[nid]))
-            .map(Into::into),
+        _ => {
+            let mint = get_prop(scope, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            get_prop(scope, global, "Node")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                .map(Into::into)
+        }
     };
     let n = match node_val {
         Some(v) => v,
@@ -304,7 +322,9 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
     let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) else {
         return;
     };
-    let Some(el) = ctor.new_instance(scope, &[nid]) else {
+    let mint =
+        get_prop(scope, global, "__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
+    let Some(el) = ctor.new_instance(scope, &[mint, nid]) else {
         return;
     };
     let n = maybe_proxy_form(scope, global, ctor_v, el);
@@ -523,6 +543,9 @@ fn parse_digits(s: &str, len: usize) -> Option<i32> {
 }
 
 fn parse_time_part(s: &str) -> Option<String> {
+    if !s.is_ascii() {
+        return None;
+    }
     let b = s.as_bytes();
     if b.len() < 5 || b[2] != b':' {
         return None;
@@ -555,6 +578,9 @@ fn parse_time_part(s: &str) -> Option<String> {
 }
 
 fn sanitize_date_str(ty: &str, raw: &str) -> String {
+    if matches!(ty, "date" | "month" | "week" | "time" | "datetime-local") && !raw.is_ascii() {
+        return String::new();
+    }
     match ty {
         "date" => {
             let b = raw.as_bytes();

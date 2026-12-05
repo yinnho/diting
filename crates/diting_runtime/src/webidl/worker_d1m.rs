@@ -47,6 +47,31 @@ pub(super) fn mk_fn<'s>(
     make_native_fn(scope, cb, name, len, Some(dv.into())).unwrap()
 }
 
+pub(super) fn mk_step_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cb: RawCb,
+    name: &str,
+    len: i32,
+    op: i32,
+    payload: Local<'s, v8::Value>,
+) -> Local<'s, v8::Function> {
+    let pair = v8::Array::new(scope, 2);
+    let ov = v8::Integer::new(scope, op);
+    pair.set_index(scope, 0, ov.into());
+    pair.set_index(scope, 1, payload);
+    make_native_fn(scope, cb, name, len, Some(pair.into())).unwrap()
+}
+
+pub(super) fn unpack_step_data<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: Local<'s, v8::Value>,
+) -> Option<(i32, Local<'s, v8::Value>)> {
+    let pair = Local::<v8::Array>::try_from(data).ok()?;
+    let op = pair.get_index(scope, 0)?.int32_value(scope)?;
+    let payload = pair.get_index(scope, 1)?;
+    Some((op, payload))
+}
+
 // State array inside slot:
 // 0: _mainMaskSaved.list (Array or null)
 pub(super) const ST_MASK_SAVED: u32 = 0;
@@ -196,11 +221,12 @@ fn worker_source_for<'s>(
     url_val: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let null_v: Local<v8::Value> = v8::null(scope).into();
-    if !url_val.is_string() {
+    if url_val.is_null_or_undefined() {
         let r = make_source_res(scope, null_v, null_v, null_v);
         return promise_resolve(scope, global, r.into());
     }
-    let url = url_val.to_rust_string_lossy(scope);
+    let url_js = url_val.to_string(scope)?;
+    let url = url_js.to_rust_string_lossy(scope);
     if let Some(bs) =
         get_prop(scope, global, "__blobStore").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -219,7 +245,7 @@ fn worker_source_for<'s>(
         {
             if let Some(tp) = call_method(scope, obj, "text", &[]) {
                 if let Ok(tpo) = Local::<v8::Object>::try_from(tp) {
-                    let f = mk_fn(scope, cb_async_step, "", 1, pack_data(0, 0));
+                    let f = mk_step_fn(scope, cb_async_step, "", 1, 0, null_v);
                     return call_method(scope, tpo, "then", &[f.into()]);
                 }
             }
@@ -259,12 +285,11 @@ fn worker_source_for<'s>(
     let abs_low = abs.to_ascii_lowercase();
     if abs_low.starts_with("http:") || abs_low.starts_with("https:") {
         let av = v8_str(scope, &abs);
-        let cslot = alloc_slot(scope, global, av.into());
         if let Some(fp) = call_global(scope, global, "fetch", &[av.into()]) {
             if let Ok(fpo) = Local::<v8::Object>::try_from(fp) {
-                let f_text = mk_fn(scope, cb_async_step, "", 1, pack_data(cslot, 1));
-                let f_ok = mk_fn(scope, cb_async_step, "", 1, pack_data(cslot, 2));
-                let f_err = mk_fn(scope, cb_async_step, "", 1, pack_data(cslot, 3));
+                let f_text = mk_step_fn(scope, cb_async_step, "", 1, 1, av.into());
+                let f_ok = mk_step_fn(scope, cb_async_step, "", 1, 2, av.into());
+                let f_err = mk_step_fn(scope, cb_async_step, "", 1, 3, av.into());
                 if let Some(p1) = call_method(scope, fpo, "then", &[f_text.into()]) {
                     if let Ok(p1o) = Local::<v8::Object>::try_from(p1) {
                         if let Some(p2) = call_method(scope, p1o, "then", &[f_ok.into()]) {
@@ -357,12 +382,11 @@ fn preload_wave<'s>(
             ctx.set_index(scope, 0, imp_map.into());
             ctx.set_index(scope, 1, uk.into());
             ctx.set_index(scope, 2, next_frontier.into());
-            let cslot = alloc_slot(scope, global, ctx.into());
             if let Some(fp) = call_global(scope, global, "fetch", &[uk.into()]) {
                 if let Ok(fpo) = Local::<v8::Object>::try_from(fp) {
-                    let f_chk = mk_fn(scope, cb_async_step, "", 1, pack_data(cslot, 10));
-                    let f_store = mk_fn(scope, cb_async_step, "", 1, pack_data(cslot, 11));
-                    let f_fail = mk_fn(scope, cb_async_step, "", 1, pack_data(cslot, 12));
+                    let f_chk = mk_step_fn(scope, cb_async_step, "", 1, 10, ctx.into());
+                    let f_store = mk_step_fn(scope, cb_async_step, "", 1, 11, ctx.into());
+                    let f_fail = mk_step_fn(scope, cb_async_step, "", 1, 12, ctx.into());
                     if let Some(p1) = call_method(scope, fpo, "then", &[f_chk.into()]) {
                         if let Ok(p1o) = Local::<v8::Object>::try_from(p1) {
                             if let Some(p2) = call_method(scope, p1o, "then", &[f_store.into()]) {
@@ -391,8 +415,7 @@ fn preload_wave<'s>(
     wctx.set_index(scope, 1, next_frontier.into());
     let nw = v8::Integer::new(scope, wave + 1);
     wctx.set_index(scope, 2, nw.into());
-    let wslot = alloc_slot(scope, global, wctx.into());
-    let f_next = mk_fn(scope, cb_async_step, "", 0, pack_data(wslot, 13));
+    let f_next = mk_step_fn(scope, cb_async_step, "", 0, 13, wctx.into());
     call_method(scope, all_po, "then", &[f_next.into()])
 }
 
@@ -456,30 +479,25 @@ fn boot_worker<'s>(
     ctx.set_index(scope, 0, sv.into());
     ctx.set_index(scope, 1, worker.into());
     ctx.set_index(scope, 2, wself.into());
-    let cslot = alloc_slot(scope, global, ctx.into());
 
-    let f_pm = mk_fn(
-        scope,
-        cb_worker_self_fn,
-        "postMessage",
-        1,
-        pack_data(cslot, 0),
-    );
-    let f_add = mk_fn(
+    let f_pm = mk_step_fn(scope, cb_worker_self_fn, "postMessage", 1, 0, ctx.into());
+    let f_add = mk_step_fn(
         scope,
         cb_worker_self_fn,
         "addEventListener",
         2,
-        pack_data(cslot, 1),
+        1,
+        ctx.into(),
     );
-    let f_rem = mk_fn(
+    let f_rem = mk_step_fn(
         scope,
         cb_worker_self_fn,
         "removeEventListener",
         0,
-        pack_data(cslot, 2),
+        2,
+        ctx.into(),
     );
-    let f_cls = mk_fn(scope, cb_worker_self_fn, "close", 0, pack_data(cslot, 3));
+    let f_cls = mk_step_fn(scope, cb_worker_self_fn, "close", 0, 3, ctx.into());
     set_prop(scope, wself, "postMessage", f_pm.into());
     set_prop(scope, wself, "addEventListener", f_add.into());
     set_prop(scope, wself, "removeEventListener", f_rem.into());
@@ -598,6 +616,27 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
+    if !args.is_construct_call() {
+        let msg = v8_str(
+            scope,
+            "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        let err = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    }
+    if args.length() < 1 {
+        let msg = v8_str(
+            scope,
+            "Failed to construct 'Worker': 1 argument required, but only 0 present.",
+        );
+        let err = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    }
+    let Some(url_str) = args.get(0).to_string(scope) else {
+        return;
+    };
 
     // Construct via Reflect.construct(EventTarget, [], newTarget)
     let Some(et) = get_prop(scope, global, "EventTarget") else {
@@ -631,18 +670,16 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, worker, "_pending", null_v);
     set_prop(scope, worker, "_workerSelf", null_v);
 
-    let url_v = args.get(0);
     let wctx = v8::Array::new(scope, 2);
     let sv = v8::Integer::new(scope, slot);
     wctx.set_index(scope, 0, sv.into());
     wctx.set_index(scope, 1, worker.into());
-    let wslot = alloc_slot(scope, global, wctx.into());
 
-    if let Some(p0) = worker_source_for(scope, global, url_v) {
+    if let Some(p0) = worker_source_for(scope, global, url_str.into()) {
         if let Ok(p0o) = Local::<v8::Object>::try_from(p0) {
-            let f1 = mk_fn(scope, cb_async_step, "", 1, pack_data(wslot, 20));
-            let f2 = mk_fn(scope, cb_async_step, "", 1, pack_data(wslot, 21));
-            let f3 = mk_fn(scope, cb_async_step, "", 1, pack_data(wslot, 22));
+            let f1 = mk_step_fn(scope, cb_async_step, "", 1, 20, wctx.into());
+            let f2 = mk_step_fn(scope, cb_async_step, "", 1, 21, wctx.into());
+            let f3 = mk_step_fn(scope, cb_async_step, "", 1, 22, wctx.into());
             if let Some(p1) = call_method(scope, p0o, "then", &[f1.into()]) {
                 if let Ok(p1o) = Local::<v8::Object>::try_from(p1) {
                     if let Some(p2) = call_method(scope, p1o, "then", &[f2.into()]) {
@@ -720,8 +757,7 @@ unsafe extern "C" fn cb_worker_method(info: *const FunctionCallbackInfo) {
     actx.set_index(scope, 1, worker.into());
     actx.set_index(scope, 2, msg.into());
     actx.set_index(scope, 3, dv.into());
-    let aslot = alloc_slot(scope, global, actx.into());
-    let attempt = mk_fn(scope, cb_async_step, "", 0, pack_data(aslot, 30));
+    let attempt = mk_step_fn(scope, cb_async_step, "", 0, 30, actx.into());
     let zv = v8::Integer::new(scope, 0);
     let _ = call_global(scope, global, "setTimeout", &[attempt.into(), zv.into()]);
 }
@@ -810,9 +846,9 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let cslot = unpack_slot(packed);
-    let op = unpack_op(packed);
+    let Some((op, payload)) = unpack_step_data(scope, args.data()) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let null_v: Local<v8::Value> = v8::null(scope).into();
 
@@ -829,13 +865,11 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            let abs = get_slot(scope, global, cslot).unwrap_or(null_v);
-            let r = make_source_res(scope, args.get(0), abs, null_v);
+            let r = make_source_res(scope, args.get(0), payload, null_v);
             rv.set(r.into());
         }
         3 => {
-            let abs = get_slot(scope, global, cslot).unwrap_or(null_v);
-            let r = make_source_res(scope, null_v, abs, args.get(0));
+            let r = make_source_res(scope, null_v, payload, args.get(0));
             rv.set(r.into());
         }
         10 => {
@@ -859,9 +893,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         11 => {
-            let Some(ctx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Ok(ctx) = Local::<v8::Array>::try_from(payload) else {
                 return;
             };
             let (Some(imp_map), Some(uk), Some(nf)) = (
@@ -883,9 +915,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         12 => {
-            if let Some(ctx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Ok(ctx) = Local::<v8::Array>::try_from(payload) {
                 if let (Some(imp_map), Some(uk)) = (
                     ctx.get_index(scope, 0)
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
@@ -896,9 +926,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         13 => {
-            let Some(wctx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Ok(wctx) = Local::<v8::Array>::try_from(payload) else {
                 return;
             };
             let (Some(worker), Some(nf)) = (
@@ -924,9 +952,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         20 => {
-            let Some(wctx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Ok(wctx) = Local::<v8::Array>::try_from(payload) else {
                 return;
             };
             let Some(worker) = wctx
@@ -951,9 +977,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         21 => {
-            let Some(wctx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Ok(wctx) = Local::<v8::Array>::try_from(payload) else {
                 return;
             };
             let Some(worker) = wctx
@@ -965,8 +989,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             let code = args.get(0);
             if let Some(pp) = preload_worker_imports(scope, global, worker, code) {
                 if let Ok(ppo) = Local::<v8::Object>::try_from(pp) {
-                    let kslot = alloc_slot(scope, global, code);
-                    let f_ret = mk_fn(scope, cb_async_step, "", 0, pack_data(kslot, 23));
+                    let f_ret = mk_step_fn(scope, cb_async_step, "", 0, 23, code);
                     if let Some(p) = call_method(scope, ppo, "then", &[f_ret.into()]) {
                         rv.set(p);
                     }
@@ -974,9 +997,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         22 => {
-            let Some(wctx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Ok(wctx) = Local::<v8::Array>::try_from(payload) else {
                 return;
             };
             let slot = wctx
@@ -1005,30 +1026,31 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             if let Some(pend) = get_prop(scope, worker, "_pending")
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
-                if pend.length() > 0 {
-                    if let Some(mv) = call_method(scope, pend.into(), "shift", &[]) {
-                        if let Ok(m) = Local::<v8::Object>::try_from(mv) {
-                            if !get_prop(scope, m, "delivered")
-                                .map(|v| v.boolean_value(scope))
-                                .unwrap_or(false)
-                            {
-                                set_prop(scope, m, "delivered", t.into());
-                                if code.boolean_value(scope) {
-                                    let data = get_prop(scope, m, "data")
-                                        .unwrap_or_else(|| v8::undefined(scope).into());
-                                    run_worker_message(scope, global, slot, worker, data);
-                                } else {
-                                    let err = get_prop(scope, worker, "_fetchError")
-                                        .filter(|v| v.boolean_value(scope))
-                                        .unwrap_or_else(|| {
-                                            let ms = v8_str(
-                                                scope,
-                                                "Worker script failed to load or execute (no message from browser)",
-                                            );
-                                            v8::Exception::error(scope, ms)
-                                        });
-                                    fire_worker_error(scope, global, worker, err);
-                                }
+                while pend.length() > 0 {
+                    let Some(mv) = call_method(scope, pend.into(), "shift", &[]) else {
+                        break;
+                    };
+                    if let Ok(m) = Local::<v8::Object>::try_from(mv) {
+                        if !get_prop(scope, m, "delivered")
+                            .map(|v| v.boolean_value(scope))
+                            .unwrap_or(false)
+                        {
+                            set_prop(scope, m, "delivered", t.into());
+                            if code.boolean_value(scope) {
+                                let data = get_prop(scope, m, "data")
+                                    .unwrap_or_else(|| v8::undefined(scope).into());
+                                run_worker_message(scope, global, slot, worker, data);
+                            } else {
+                                let err = get_prop(scope, worker, "_fetchError")
+                                    .filter(|v| v.boolean_value(scope))
+                                    .unwrap_or_else(|| {
+                                        let ms = v8_str(
+                                            scope,
+                                            "Worker script failed to load or execute (no message from browser)",
+                                        );
+                                        v8::Exception::error(scope, ms)
+                                    });
+                                fire_worker_error(scope, global, worker, err);
                             }
                         }
                     }
@@ -1036,14 +1058,10 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
             }
         }
         23 => {
-            if let Some(code) = get_slot(scope, global, cslot) {
-                rv.set(code);
-            }
+            rv.set(payload);
         }
         30 => {
-            let Some(actx) =
-                get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Ok(actx) = Local::<v8::Array>::try_from(payload) else {
                 return;
             };
             let slot = actx
@@ -1081,7 +1099,7 @@ unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo) {
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(0.0);
                 if now < deadline {
-                    let retry = mk_fn(scope, cb_async_step, "", 0, pack_data(cslot, 30));
+                    let retry = mk_step_fn(scope, cb_async_step, "", 0, 30, payload);
                     let ms = v8::Integer::new(scope, 8);
                     let _ = call_global(scope, global, "setTimeout", &[retry.into(), ms.into()]);
                 }
@@ -1122,16 +1140,14 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let cslot = unpack_slot(packed);
-    let op = unpack_op(packed);
+    let Some((op, payload)) = unpack_step_data(scope, args.data()) else {
+        return;
+    };
     if op == 2 {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(ctx) =
-        get_slot(scope, global, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(ctx) = Local::<v8::Array>::try_from(payload) else {
         return;
     };
     let slot = ctx

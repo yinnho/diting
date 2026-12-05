@@ -44,78 +44,82 @@ struct VfPlane {
     n: usize,
 }
 
-fn vf_planes(fmt: &str, w: usize, h: usize) -> Vec<VfPlane> {
+const MAX_VF_BYTES: usize = 256 * 1024 * 1024;
+
+fn vf_planes_checked(fmt: &str, w: usize, h: usize) -> Option<Vec<VfPlane>> {
     let c2w = w.div_ceil(2);
     let c2h = h.div_ceil(2);
-    let y = w * h;
-    match fmt {
-        "I420" => vec![
-            VfPlane { o: 0, s: w, n: y },
-            VfPlane {
-                o: y,
-                s: c2w,
-                n: c2w * c2h,
-            },
-            VfPlane {
-                o: y + c2w * c2h,
-                s: c2w,
-                n: c2w * c2h,
-            },
-        ],
-        "I420A" => vec![
-            VfPlane { o: 0, s: w, n: y },
-            VfPlane {
-                o: y,
-                s: c2w,
-                n: c2w * c2h,
-            },
-            VfPlane {
-                o: y + c2w * c2h,
-                s: c2w,
-                n: c2w * c2h,
-            },
-            VfPlane {
-                o: y + 2 * c2w * c2h,
-                s: w,
-                n: y,
-            },
-        ],
-        "I422" => vec![
-            VfPlane { o: 0, s: w, n: y },
-            VfPlane {
-                o: y,
-                s: c2w,
-                n: c2w * h,
-            },
-            VfPlane {
-                o: y + c2w * h,
-                s: c2w,
-                n: c2w * h,
-            },
-        ],
-        "I444" => vec![
-            VfPlane { o: 0, s: w, n: y },
-            VfPlane { o: y, s: w, n: y },
-            VfPlane {
-                o: 2 * y,
-                s: w,
-                n: y,
-            },
-        ],
-        "NV12" => vec![
-            VfPlane { o: 0, s: w, n: y },
-            VfPlane {
-                o: y,
-                s: w,
-                n: w * c2h,
-            },
-        ],
-        _ => vec![VfPlane {
-            o: 0,
-            s: w * 4,
-            n: w * h * 4,
-        }],
+    let y = w.checked_mul(h)?;
+    let planes = match fmt {
+        "I420" => {
+            let c = c2w.checked_mul(c2h)?;
+            let o2 = y.checked_add(c)?;
+            o2.checked_add(c)?;
+            vec![
+                VfPlane { o: 0, s: w, n: y },
+                VfPlane { o: y, s: c2w, n: c },
+                VfPlane {
+                    o: o2,
+                    s: c2w,
+                    n: c,
+                },
+            ]
+        }
+        "I420A" => {
+            let c = c2w.checked_mul(c2h)?;
+            let o2 = y.checked_add(c)?;
+            let o3 = o2.checked_add(c)?;
+            o3.checked_add(y)?;
+            vec![
+                VfPlane { o: 0, s: w, n: y },
+                VfPlane { o: y, s: c2w, n: c },
+                VfPlane {
+                    o: o2,
+                    s: c2w,
+                    n: c,
+                },
+                VfPlane { o: o3, s: w, n: y },
+            ]
+        }
+        "I422" => {
+            let c = c2w.checked_mul(h)?;
+            let o2 = y.checked_add(c)?;
+            o2.checked_add(c)?;
+            vec![
+                VfPlane { o: 0, s: w, n: y },
+                VfPlane { o: y, s: c2w, n: c },
+                VfPlane {
+                    o: o2,
+                    s: c2w,
+                    n: c,
+                },
+            ]
+        }
+        "I444" => {
+            let o2 = y.checked_mul(2)?;
+            o2.checked_add(y)?;
+            vec![
+                VfPlane { o: 0, s: w, n: y },
+                VfPlane { o: y, s: w, n: y },
+                VfPlane { o: o2, s: w, n: y },
+            ]
+        }
+        "NV12" => {
+            let uv = w.checked_mul(c2h)?;
+            y.checked_add(uv)?;
+            vec![VfPlane { o: 0, s: w, n: y }, VfPlane { o: y, s: w, n: uv }]
+        }
+        _ => {
+            let s = w.checked_mul(4)?;
+            let n = y.checked_mul(4)?;
+            vec![VfPlane { o: 0, s, n }]
+        }
+    };
+    let total = planes.last().and_then(|p| p.o.checked_add(p.n))?;
+    if total > MAX_VF_BYTES {
+        return None;
     }
+    Some(planes)
 }
 
 fn vf_ul(
@@ -500,6 +504,13 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
                     Some(x) if !x.is_undefined() => x.to_number(scope)?.value(),
                     _ => 0.0,
                 };
+                if !num.is_finite() || num < (i64::MIN as f64) || num >= (i64::MAX as f64) {
+                    throw_type_error(
+                        scope,
+                        "Failed to construct 'VideoFrame': Invalid visibleRect.",
+                    );
+                    return None;
+                }
                 Some(num.floor() as i64)
             };
             let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
@@ -541,26 +552,34 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
             }
             let rwu = rw.max(0) as usize;
             let rhu = rh.max(0) as usize;
-            if sx + rwu > cw as usize {
+            let sx_end = sx.saturating_add(rwu);
+            if sx_end > cw as usize {
                 let msg = format!(
-                    "Failed to construct 'VideoFrame': Invalid visibleRect. right {} exceeds codedWidth {cw}.",
-                    sx + rwu
+                    "Failed to construct 'VideoFrame': Invalid visibleRect. right {sx_end} exceeds codedWidth {cw}."
                 );
                 throw_type_error(scope, &msg);
                 return;
             }
-            if sy + rhu > ch as usize {
+            let sy_end = sy.saturating_add(rhu);
+            if sy_end > ch as usize {
                 let msg = format!(
-                    "Failed to construct 'VideoFrame': Invalid visibleRect. bottom {} exceeds codedHeight {ch}.",
-                    sy + rhu
+                    "Failed to construct 'VideoFrame': Invalid visibleRect. bottom {sy_end} exceeds codedHeight {ch}."
                 );
                 throw_type_error(scope, &msg);
                 return;
             }
             vw = rwu as u32;
             vh = rhu as u32;
-            let src_p = vf_planes(&fmt, cw as usize, ch as usize);
-            let dst_p = vf_planes(&fmt, vw as usize, vh as usize);
+            let (Some(src_p), Some(dst_p)) = (
+                vf_planes_checked(&fmt, cw as usize, ch as usize),
+                vf_planes_checked(&fmt, vw as usize, vh as usize),
+            ) else {
+                throw_type_error(
+                    scope,
+                    "Failed to construct 'VideoFrame': data is not large enough.",
+                );
+                return;
+            };
             let need_p = src_p.last().map(|p| p.o + p.n).unwrap_or(0);
             if view.len() < need_p {
                 throw_type_error(
@@ -598,7 +617,13 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
         } else {
             vw = cw;
             vh = ch;
-            let planes = vf_planes(&fmt, cw as usize, ch as usize);
+            let Some(planes) = vf_planes_checked(&fmt, cw as usize, ch as usize) else {
+                throw_type_error(
+                    scope,
+                    "Failed to construct 'VideoFrame': data is not large enough.",
+                );
+                return;
+            };
             let need = planes.last().map(|p| p.o + p.n).unwrap_or(0);
             if view.len() < need {
                 throw_type_error(
@@ -1036,8 +1061,9 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 .get_index(scope, 6)
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
-            let p = vf_planes(&fmt, vw as usize, vh as usize);
-            let sz = p.last().map(|x| x.o + x.n).unwrap_or(0);
+            let sz = vf_planes_checked(&fmt, vw as usize, vh as usize)
+                .and_then(|p| p.last().map(|x| x.o + x.n))
+                .unwrap_or(0);
             rv.set(v8::Number::new(scope, sz as f64).into());
         }
         // 1: metadata()
@@ -1090,7 +1116,10 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
         // 3: copyTo(dst)
         3 => {
             let dst = args.get(0);
-            if !dst.is_array_buffer() && !dst.is_array_buffer_view() {
+            if !dst.is_array_buffer()
+                && !dst.is_shared_array_buffer()
+                && !dst.is_array_buffer_view()
+            {
                 let msg = v8_str(
                     scope,
                     "Failed to execute 'copyTo' on 'VideoFrame': The provided value is not of type '([AllowShared] ArrayBuffer or [AllowShared] ArrayBufferView)'.",
@@ -1121,14 +1150,50 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 .get_index(scope, 6)
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
-            let planes = vf_planes(&fmt, vw as usize, vh as usize);
+            let Some(planes) = vf_planes_checked(&fmt, vw as usize, vh as usize) else {
+                let msg = v8_str(
+                    scope,
+                    "Failed to execute 'copyTo' on 'VideoFrame': destination is not large enough.",
+                );
+                let err = v8::Exception::type_error(scope, msg);
+                rv.set(vf_reject(scope, global, err));
+                return;
+            };
             let need = planes.last().map(|p| p.o + p.n).unwrap_or(0);
-            let dst_len = if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(dst) {
-                ab.byte_length()
+            let (dst_len, buf_val, byte_off) = if let Ok(ab) =
+                Local::<v8::ArrayBuffer>::try_from(dst)
+            {
+                if ab.was_detached() {
+                    let msg = v8_str(
+                        scope,
+                        "Failed to execute 'copyTo' on 'VideoFrame': Cannot copy to a detached ArrayBuffer.",
+                    );
+                    let err = v8::Exception::type_error(scope, msg);
+                    rv.set(vf_reject(scope, global, err));
+                    return;
+                }
+                (ab.byte_length(), dst, 0usize)
+            } else if let Ok(sab) = Local::<v8::SharedArrayBuffer>::try_from(dst) {
+                (sab.byte_length(), dst, 0usize)
             } else if let Ok(v) = Local::<v8::ArrayBufferView>::try_from(dst) {
-                v.byte_length()
+                if let Some(ab) = v.buffer(scope) {
+                    if ab.was_detached() {
+                        let msg = v8_str(
+                            scope,
+                            "Failed to execute 'copyTo' on 'VideoFrame': Cannot copy to a detached ArrayBuffer.",
+                        );
+                        let err = v8::Exception::type_error(scope, msg);
+                        rv.set(vf_reject(scope, global, err));
+                        return;
+                    }
+                }
+                let bv = Local::<v8::Object>::try_from(dst)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "buffer"))
+                    .unwrap_or(dst);
+                (v.byte_length(), bv, v.byte_offset())
             } else {
-                0
+                (0, dst, 0)
             };
             if dst_len < need {
                 let msg = v8_str(
@@ -1139,13 +1204,30 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 rv.set(vf_reject(scope, global, err));
                 return;
             }
-            let out: Local<v8::Uint8Array> = if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(dst)
-            {
-                v8::Uint8Array::new(scope, ab, 0, ab.byte_length()).unwrap()
-            } else {
-                let view = Local::<v8::ArrayBufferView>::try_from(dst).unwrap();
-                let ab = view.buffer(scope).unwrap();
-                v8::Uint8Array::new(scope, ab, view.byte_offset(), need).unwrap()
+            let Some(u8_ctor) = get_prop(scope, global, "Uint8Array")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let off_v = v8::Number::new(scope, byte_off as f64);
+            let len_v = v8::Number::new(scope, need as f64);
+            let out_res = {
+                v8::tc_scope!(let tc, scope);
+                match u8_ctor.new_instance(tc, &[buf_val, off_v.into(), len_v.into()]) {
+                    Some(arr) => Ok(arr),
+                    None => {
+                        let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                        tc.reset();
+                        Err(ex)
+                    }
+                }
+            };
+            let out = match out_res {
+                Ok(arr) => arr,
+                Err(ex) => {
+                    rv.set(vf_reject(scope, global, ex));
+                    return;
+                }
             };
             let src = rec
                 .get_index(scope, 12)

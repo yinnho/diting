@@ -48,8 +48,13 @@ pub(crate) fn blob_form_d1e_external_refs() -> [RawCb; 20] {
 pub(super) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
     if s.len() <= 32 && s.is_ascii() {
         v8::String::new_from_one_byte(scope, s.as_bytes(), v8::NewStringType::Internalized).unwrap()
+    } else if let Some(st) = v8::String::new(scope, s) {
+        st
     } else {
-        v8::String::new(scope, s).unwrap()
+        let msg = v8::String::new(scope, "Invalid string length").unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        v8::String::empty(scope)
     }
 }
 
@@ -574,7 +579,14 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     let s = if start_v.is_undefined() {
         0.0
     } else {
-        let sn = start_v.number_value(scope).unwrap_or(0.0);
+        let Some(mut sn) = start_v.number_value(scope) else {
+            return;
+        };
+        if sn.is_nan() {
+            sn = 0.0;
+        } else if sn.is_finite() {
+            sn = sn.trunc();
+        }
         if sn < 0.0 {
             (len + sn).max(0.0)
         } else {
@@ -585,7 +597,14 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     let mut e = if end_v.is_undefined() {
         len
     } else {
-        let en = end_v.number_value(scope).unwrap_or(0.0);
+        let Some(mut en) = end_v.number_value(scope) else {
+            return;
+        };
+        if en.is_nan() {
+            en = 0.0;
+        } else if en.is_finite() {
+            en = en.trunc();
+        }
         if en < 0.0 {
             (len + en).max(0.0)
         } else {
@@ -595,6 +614,15 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     if e < s {
         e = s;
     }
+    let ct = args.get(2);
+    let ct_s = if ct.is_undefined() {
+        None
+    } else {
+        let Some(cs) = ct.to_string(scope) else {
+            return;
+        };
+        Some(cs)
+    };
     let bytes = read_blob_bytes(scope, this);
     let si = (s.max(0.0) as usize).min(bytes.len());
     let ei = (e.max(0.0) as usize).min(bytes.len());
@@ -611,9 +639,8 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     };
     let empty_arr = v8::Array::new(scope, 0);
     let opts = v8::Object::new(scope);
-    let ct = args.get(2);
-    if !ct.is_null_or_undefined() {
-        set_prop(scope, opts, "type", ct);
+    if let Some(cs) = ct_s {
+        set_prop(scope, opts, "type", cs.into());
     }
     let Some(out_obj) = blob_ctor.new_instance(scope, &[empty_arr.into(), opts.into()]) else {
         return;
@@ -717,9 +744,12 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
             let Some(lm_raw) = get_prop(scope, opts_obj, "lastModified") else {
                 return;
             };
-            let lm_val: Local<'_, v8::Value> = if !lm_raw.is_null_or_undefined() {
-                let n = lm_raw.number_value(scope).unwrap_or(f64::NAN);
-                v8::Number::new(scope, n).into()
+            let lm_val: Local<'_, v8::Value> = if !lm_raw.is_undefined() {
+                let Some(n) = lm_raw.number_value(scope) else {
+                    return;
+                };
+                let clamped = if n.is_nan() { 0.0 } else { n.trunc() };
+                v8::Number::new(scope, clamped).into()
             } else {
                 get_prop(scope, global, "Date")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1013,7 +1043,8 @@ unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(d) = get_fd_array(scope, this) else {
         return;
     };
     let Some(k) = args.get(0).to_string(scope) else {
@@ -1024,22 +1055,31 @@ unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
         return;
     };
     let len = d.length();
+    let mut replaced = false;
+    let mut kept = Vec::with_capacity(len as usize + 1);
     for i in 0..len {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
                 if let Some(pk) = p.get_index(scope, 0) {
-                    if let Some(pks) = pk.to_string(scope) {
-                        if pks.to_rust_string_lossy(scope) == k_rs {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
+                        if !replaced {
                             let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
-                            let _ = d.set_index(scope, i, pair.into());
-                            return;
+                            kept.push(pair.into());
+                            replaced = true;
                         }
+                        continue;
                     }
                 }
             }
+            kept.push(p_v);
         }
     }
-    form_data_push_pair(scope, d, k.into(), v);
+    if !replaced {
+        let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
+        kept.push(pair.into());
+    }
+    let next = v8::Array::new_with_elements(scope, &kept);
+    set_prop(scope, this, "_d", next.into());
 }
 
 unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) {
@@ -1051,14 +1091,17 @@ unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) {
     let Some(d) = get_fd_array(scope, this) else {
         return;
     };
-    let k_v = args.get(0);
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
     let len = d.length();
     let mut kept = Vec::new();
     for i in 0..len {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
                 if let Some(pk) = p.get_index(scope, 0) {
-                    if !pk.strict_equals(k_v) {
+                    if pk.to_rust_string_lossy(scope) != k_rs {
                         kept.push(p_v);
                     }
                 }
@@ -1075,16 +1118,19 @@ unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
     let Some(d) = get_fd_array(scope, args.this()) else {
         rv.set_null();
         return;
     };
-    let k_v = args.get(0);
     for i in 0..d.length() {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
                 if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.strict_equals(k_v) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
                         if let Some(pv) = p.get_index(scope, 1) {
                             rv.set(pv);
                             return;
@@ -1103,17 +1149,20 @@ unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
     let Some(d) = get_fd_array(scope, args.this()) else {
         rv.set(v8::Array::new(scope, 0).into());
         return;
     };
-    let k_v = args.get(0);
     let mut out = Vec::new();
     for i in 0..d.length() {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
                 if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.strict_equals(k_v) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
                         if let Some(pv) = p.get_index(scope, 1) {
                             out.push(pv);
                         }
@@ -1131,16 +1180,19 @@ unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
     let Some(d) = get_fd_array(scope, args.this()) else {
         rv.set_bool(false);
         return;
     };
-    let k_v = args.get(0);
     for i in 0..d.length() {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
                 if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.strict_equals(k_v) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
                         rv.set_bool(true);
                         return;
                     }

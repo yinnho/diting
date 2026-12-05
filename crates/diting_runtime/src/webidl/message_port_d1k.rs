@@ -5,6 +5,7 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::clone_worker_d1h::structured_clone_value;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
@@ -614,6 +615,9 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
     match kind {
         // 0: postMessage(data)
         0 => {
+            let Some(cloned) = structured_clone_value(scope, global, args.get(0)) else {
+                return;
+            };
             if rec
                 .get_index(scope, 5)
                 .is_some_and(|v| v.boolean_value(scope))
@@ -627,7 +631,7 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             if let Some(orec) = mp_rec(scope, global, slot, other) {
-                mp_enqueue(scope, global, other, orec, args.get(0));
+                mp_enqueue(scope, global, other, orec, cloned);
             }
         }
         // 1: start()

@@ -149,20 +149,23 @@ unsafe extern "C" fn cb_idb_queue_mt(info: *const FunctionCallbackInfo) {
         set_prop(scope, rs, "error", err);
         set_prop(scope, rs, "result", undef.into());
         if let Some(ev) = idb_err_event(scope, global) {
-            idb_fire(scope, req, ev);
+            let listener_threw =
+                super::idb_range_d1p::idb_fire_in_tx(scope, global, req, ev, tx_opt, t_opt);
             let prevented =
                 get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
-            if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
-                let still_open = !get_prop(scope, t, "aborted")
-                    .is_some_and(|v| v.boolean_value(scope))
-                    && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope));
-                if !prevented && still_open {
-                    idb_abort(scope, global, tx, Some(err));
+            if !listener_threw {
+                if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
+                    let still_open = !get_prop(scope, t, "aborted")
+                        .is_some_and(|v| v.boolean_value(scope))
+                        && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope));
+                    if !prevented && still_open {
+                        idb_abort(scope, global, tx, Some(err));
+                    }
                 }
             }
         }
     } else if let Some(ev) = idb_new_event(scope, global, "success", false, false) {
-        idb_fire(scope, req, ev);
+        let _ = super::idb_range_d1p::idb_fire_in_tx(scope, global, req, ev, tx_opt, t_opt);
     }
 
     if let (Some(tx), Some(t)) = (tx_opt, t_opt) {

@@ -270,7 +270,6 @@ unsafe extern "C" fn cb_dm_live_coll_get(info: *const FunctionCallbackInfo) {
     let Ok(target) = Local::<v8::Object>::try_from(target_v) else {
         return;
     };
-    let sel_slot = alloc_patch_slot(scope, global, sel_v);
     let handler = v8::Object::new(scope);
     for (tname, cb, len) in [
         ("get", cb_dm_live_get as RawCb, 2),
@@ -278,7 +277,7 @@ unsafe extern "C" fn cb_dm_live_coll_get(info: *const FunctionCallbackInfo) {
         ("ownKeys", cb_dm_live_ownkeys as RawCb, 0),
         ("getOwnPropertyDescriptor", cb_dm_live_gopd as RawCb, 2),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, tname, len, Some(sel_slot)) {
+        if let Some(f) = make_native_fn(scope, cb, tname, len, Some(sel_v)) {
             let k = v8::String::new(scope, tname).unwrap();
             let _ = handler.set(scope, k.into(), f.into());
         }

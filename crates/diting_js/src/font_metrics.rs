@@ -419,6 +419,9 @@ fn kern_of(
     fr: Option<&HashMap<u32, f64>>,
     sc: bool,
 ) -> f64 {
+    if a >= 0x10000 || b >= 0x10000 {
+        return 0.0;
+    }
     let key = (a << 16) | b;
     let mut v_opt = m
         .get(&key)
@@ -498,6 +501,9 @@ fn kern_face(
     px: f64,
     sc: bool,
 ) -> f64 {
+    if a >= 0x10000 || b >= 0x10000 {
+        return 0.0;
+    }
     let key = (a << 16) | b;
     let Some(&k) = kk_m.get(&key) else {
         return 0.0;
@@ -630,10 +636,11 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
         }
         w += adv(tbl, c, px);
 
+        let c_bmp = c < 0x10000;
         let mut ak_skip = false;
         let mut ak_add = 0.0;
         let mut ak_sup = false;
-        if ak_t.is_some() && p1 >= 0 {
+        if ak_t.is_some() && p1 >= 0 && c_bmp {
             let wk3: u64 = if p2 >= 0 {
                 ((p2 as u64) << 32) | ((p1 as u64) << 16) | u64::from(c)
             } else {
@@ -677,7 +684,7 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
         let g2 = gaps.as_ref().map(|g| g[vp]).unwrap_or(0);
 
         let mut ct_hit = false;
-        if gaps.is_some() && p1 >= 0 {
+        if gaps.is_some() && p1 >= 0 && c_bmp {
             if let Some(tm_map) = tm.as_deref() {
                 if p2 >= 0
                     && tm_map
@@ -692,8 +699,10 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
                             nk = 0x10000 + ((nk - 0xD800) << 10) + (lo2 - 0xDC00);
                         }
                     }
-                    if tm_map
-                        .contains_key(&(((p1 as u64) << 32) | (u64::from(c) << 16) | u64::from(nk)))
+                    if nk < 0x10000
+                        && tm_map.contains_key(
+                            &(((p1 as u64) << 32) | (u64::from(c) << 16) | u64::from(nk)),
+                        )
                     {
                         ct_hit = true;
                     }
@@ -701,7 +710,7 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
             }
         }
 
-        if p1 >= 0 && !ak_skip {
+        if p1 >= 0 && !ak_skip && c_bmp {
             if let Some(m_map) = m.as_deref() {
                 let le = if gaps.is_some() && !ct_hit {
                     let qk = ((p1 as u32) << 16) | c;
@@ -741,7 +750,7 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
             w += ak_add;
         }
 
-        if p2 >= 0 && (tm.is_some() || k3m.is_some() || k3k.is_some() || k3s.is_some()) {
+        if c_bmp && p2 >= 0 && (tm.is_some() || k3m.is_some() || k3k.is_some() || k3s.is_some()) {
             let q = ((p2 as u64) << 32) | ((p1 as u64) << 16) | u64::from(c);
             let mut tv = if let Some(&ov) = k3m.and_then(|x| x.get(&q)) {
                 Some(ov)
@@ -814,7 +823,7 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
             a_b1 = n_b;
         }
         p2 = p1;
-        p1 = c as i32;
+        p1 = if c_bmp { c as i32 } else { -1 };
         vp += 1;
         i += 1;
     }
@@ -835,7 +844,7 @@ fn vertical(tbl: &FontTbl, px: f64) -> [i32; 2] {
 pub(crate) fn measure_text_host(
     req: &mut diting_runtime::webidl::FontMeasureReq<'_>,
 ) -> diting_runtime::webidl::FontMeasureOut {
-    if req.px <= 0.0 {
+    if !req.px.is_finite() || req.px <= 0.0 {
         return diting_runtime::webidl::FontMeasureOut {
             width: 0.0,
             vmet: None,
@@ -923,7 +932,12 @@ pub(crate) fn measure_text_host(
     };
 
     let raw_w = sum_width(&ftbl, req.text_utf16, req.px) * factor;
-    let width = js_round(raw_w * 1e6) / 1e6;
+    let scaled = raw_w * 1e6;
+    let width = if scaled.is_finite() {
+        js_round(scaled) / 1e6
+    } else {
+        raw_w
+    };
     let vmet = Some(vertical(&ftbl, req.px));
     diting_runtime::webidl::FontMeasureOut { width, vmet }
 }

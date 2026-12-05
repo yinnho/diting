@@ -3,7 +3,7 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
 use super::iframe_doc_d1n::def_own_val;
 use super::value_families::{call_method, object_create};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
@@ -236,7 +236,7 @@ unsafe extern "C" fn cb_frame_loc_method(info: *const FunctionCallbackInfo) {
 
 fn mk_loc_cfg_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
     iframe_el: Local<'_, v8::Value>,
     op: i32,
@@ -246,7 +246,7 @@ fn mk_loc_cfg_slot<'s>(
     cfg.set_index(scope, 1, iframe_el);
     let ov = v8::Integer::new(scope, op);
     cfg.set_index(scope, 2, ov.into());
-    alloc_patch_slot(scope, global, cfg.into())
+    cfg.into()
 }
 
 pub(super) fn make_frame_location<'s>(
@@ -527,7 +527,7 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
 
 fn mk_hist_cfg_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     hst: Local<'_, v8::Object>,
     op: i32,
 ) -> Local<'s, v8::Value> {
@@ -535,7 +535,7 @@ fn mk_hist_cfg_slot<'s>(
     cfg.set_index(scope, 0, hst.into());
     let ov = v8::Integer::new(scope, op);
     cfg.set_index(scope, 1, ov.into());
-    alloc_patch_slot(scope, global, cfg.into())
+    cfg.into()
 }
 
 pub(super) fn make_frame_history<'s>(
@@ -735,9 +735,16 @@ unsafe extern "C" fn cb_xo_loc_trap(info: *const FunctionCallbackInfo) {
         if prop.is_string() {
             let ps = prop.to_rust_string_lossy(scope);
             if ps == "replace" {
-                let tslot = alloc_patch_slot(scope, global, target.into());
-                if let Some(f) = make_native_fn(scope, cb_xo_loc_replace, "replace", 1, Some(tslot))
+                if let Some(cached) =
+                    get_prop(scope, target, "_xoReplaceFn").filter(|v| v.is_function())
                 {
+                    rv.set(cached);
+                    return;
+                }
+                if let Some(f) =
+                    make_native_fn(scope, cb_xo_loc_replace, "replace", 1, Some(target.into()))
+                {
+                    def_own_val(scope, global, target, "_xoReplaceFn", f.into());
                     rv.set(f.into());
                 }
                 return;
@@ -910,16 +917,14 @@ pub(super) unsafe extern "C" fn cb_frame_window_face(info: *const FunctionCallba
     loc_get_cfg.set_index(scope, 0, target.into());
     let fl = v8::Boolean::new(scope, false);
     loc_get_cfg.set_index(scope, 1, fl.into());
-    let loc_get_slot = alloc_patch_slot(scope, global, loc_get_cfg.into());
-    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "get", 2, Some(loc_get_slot)) {
+    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "get", 2, Some(loc_get_cfg.into())) {
         set_prop(scope, loc_handler, "get", f.into());
     }
     let loc_set_cfg = v8::Array::new(scope, 2);
     loc_set_cfg.set_index(scope, 0, target.into());
     let tr = v8::Boolean::new(scope, true);
     loc_set_cfg.set_index(scope, 1, tr.into());
-    let loc_set_slot = alloc_patch_slot(scope, global, loc_set_cfg.into());
-    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "set", 3, Some(loc_set_slot)) {
+    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "set", 3, Some(loc_set_cfg.into())) {
         set_prop(scope, loc_handler, "set", f.into());
     }
     let loc_target = v8::Object::new(scope);
@@ -940,8 +945,7 @@ pub(super) unsafe extern "C" fn cb_frame_window_face(info: *const FunctionCallba
         cfg.set_index(scope, 1, holder.into());
         let ov = v8::Integer::new(scope, op);
         cfg.set_index(scope, 2, ov.into());
-        let slot = alloc_patch_slot(scope, global, cfg.into());
-        if let Some(f) = make_native_fn(scope, cb_xo_win_trap, tname, len, Some(slot)) {
+        if let Some(f) = make_native_fn(scope, cb_xo_win_trap, tname, len, Some(cfg.into())) {
             set_prop(scope, win_handler, tname, f.into());
         }
     }

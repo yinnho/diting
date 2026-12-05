@@ -5,7 +5,7 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
-use super::convert::throw_type_error;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
@@ -232,46 +232,30 @@ fn p2d_ellipse(
     st: Local<'_, v8::Array>,
     x: f64,
     y: f64,
-    rx_in: f64,
-    ry_in: f64,
+    rx: f64,
+    ry: f64,
     rot: f64,
     start: f64,
     end: f64,
     ccw: bool,
 ) {
-    let rx = if rx_in.is_nan() { 0.0 } else { rx_in.abs() };
-    let ry = if ry_in.is_nan() { 0.0 } else { ry_in.abs() };
-    let start = if start.is_nan() { 0.0 } else { start };
-    let end = if end.is_nan() { 0.0 } else { end };
-    let rot = if rot.is_nan() { 0.0 } else { rot };
-    let mut sweep = end - start;
     let tau = std::f64::consts::TAU;
-    if !ccw {
-        while sweep < 0.0 {
-            sweep += tau;
+    let sweep = if !ccw {
+        if end - start >= tau {
+            tau
+        } else {
+            (end - start).rem_euclid(tau)
         }
-        if sweep > tau {
-            sweep = tau;
-        }
-        if sweep == 0.0 && (rx != 0.0 || ry != 0.0) {
-            sweep = tau;
-        }
+    } else if start - end >= tau {
+        -tau
     } else {
-        while sweep > 0.0 {
-            sweep -= tau;
+        let d = (start - end).rem_euclid(tau);
+        if d == 0.0 {
+            0.0
+        } else {
+            -d
         }
-        if sweep < -tau {
-            sweep = -tau;
-        }
-        if sweep == 0.0 && (rx != 0.0 || ry != 0.0) {
-            sweep = -tau;
-        }
-    }
-    if rx == 0.0 || ry == 0.0 {
-        p2d_line_to(scope, st, x, y);
-        return;
-    }
-    let n = ((sweep.abs() / (std::f64::consts::PI / 32.0)).ceil() as usize).max(8);
+    };
     let cos_r = rot.cos();
     let sin_r = rot.sin();
     let pt_at = |a: f64| -> (f64, f64) {
@@ -282,10 +266,17 @@ fn p2d_ellipse(
     let has_cur = st
         .get_index(scope, 1)
         .is_some_and(|v| v.is_object() && !v.is_null());
+    let (p0x, p0y) = pt_at(start);
     if !has_cur {
-        let (p0x, p0y) = pt_at(start);
         p2d_move_to(scope, st, p0x, p0y);
+    } else {
+        p2d_line_to(scope, st, p0x, p0y);
     }
+    if sweep == 0.0 || (rx == 0.0 && ry == 0.0) {
+        p2d_clear_lc(scope, st);
+        return;
+    }
+    let n = ((sweep.abs() / (std::f64::consts::PI / 32.0)).ceil() as usize).clamp(8, 256);
     for i in 1..=n {
         let (px, py) = pt_at(start + sweep * (i as f64) / (n as f64));
         if let Some(cur) = st
@@ -685,26 +676,40 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
     let Some(st) = p2d_state(scope, global, slot, args.this()) else {
         return;
     };
-    let arg_f = |sc: &mut v8::PinScope<'_, '_>, idx: i32| -> f64 {
-        args.get(idx).number_value(sc).unwrap_or(f64::NAN)
+    let arg_f = |sc: &mut v8::PinScope<'_, '_>, idx: i32| -> Option<f64> {
+        let v = args.get(idx);
+        if v.is_undefined() {
+            Some(f64::NAN)
+        } else {
+            v.number_value(sc)
+        }
     };
     match kind {
         0 => {
-            let x = arg_f(scope, 0);
-            let y = arg_f(scope, 1);
+            let (Some(x), Some(y)) = (arg_f(scope, 0), arg_f(scope, 1)) else {
+                return;
+            };
             p2d_move_to(scope, st, x, y);
         }
         1 => {
-            let x = arg_f(scope, 0);
-            let y = arg_f(scope, 1);
+            let (Some(x), Some(y)) = (arg_f(scope, 0), arg_f(scope, 1)) else {
+                return;
+            };
             p2d_line_to(scope, st, x, y);
         }
         2 => p2d_close_path(scope, st),
         3 => {
-            let x = arg_f(scope, 0);
-            let y = arg_f(scope, 1);
-            let w = arg_f(scope, 2);
-            let h = arg_f(scope, 3);
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                arg_f(scope, 0),
+                arg_f(scope, 1),
+                arg_f(scope, 2),
+                arg_f(scope, 3),
+            ) else {
+                return;
+            };
+            if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+                return;
+            }
             p2d_move_to(scope, st, x, y);
             p2d_line_to(scope, st, x + w, y);
             p2d_line_to(scope, st, x + w, y + h);
@@ -712,51 +717,98 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
             p2d_close_path(scope, st);
         }
         4 => {
-            let c1x = arg_f(scope, 0);
-            let c1y = arg_f(scope, 1);
-            let c2x = arg_f(scope, 2);
-            let c2y = arg_f(scope, 3);
-            let x = arg_f(scope, 4);
-            let y = arg_f(scope, 5);
+            let (Some(c1x), Some(c1y), Some(c2x), Some(c2y), Some(x), Some(y)) = (
+                arg_f(scope, 0),
+                arg_f(scope, 1),
+                arg_f(scope, 2),
+                arg_f(scope, 3),
+                arg_f(scope, 4),
+                arg_f(scope, 5),
+            ) else {
+                return;
+            };
             p2d_bezier_to(scope, st, c1x, c1y, c2x, c2y, x, y);
         }
         5 => {
-            let cx = arg_f(scope, 0);
-            let cy = arg_f(scope, 1);
-            let x = arg_f(scope, 2);
-            let y = arg_f(scope, 3);
+            let (Some(cx), Some(cy), Some(x), Some(y)) = (
+                arg_f(scope, 0),
+                arg_f(scope, 1),
+                arg_f(scope, 2),
+                arg_f(scope, 3),
+            ) else {
+                return;
+            };
             p2d_quad_to(scope, st, cx, cy, x, y);
         }
         6 => {
-            let x = arg_f(scope, 0);
-            let y = arg_f(scope, 1);
-            let r = arg_f(scope, 2);
-            let s = arg_f(scope, 3);
-            let e = arg_f(scope, 4);
+            let (Some(x), Some(y), Some(r), Some(s), Some(e)) = (
+                arg_f(scope, 0),
+                arg_f(scope, 1),
+                arg_f(scope, 2),
+                arg_f(scope, 3),
+                arg_f(scope, 4),
+            ) else {
+                return;
+            };
             let ccw = args.get(5).boolean_value(scope);
+            if ![x, y, r, s, e].iter().all(|v| v.is_finite()) {
+                return;
+            }
+            if r < 0.0 {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'arc' on 'Path2D': The radius provided is negative.",
+                    "IndexSizeError",
+                );
+                return;
+            }
             p2d_ellipse(scope, st, x, y, r, r, 0.0, s, e, ccw);
         }
         7 => {
-            let x = arg_f(scope, 0);
-            let y = arg_f(scope, 1);
-            let rx = arg_f(scope, 2);
-            let ry = arg_f(scope, 3);
-            let rot = arg_f(scope, 4);
-            let s = arg_f(scope, 5);
-            let e = arg_f(scope, 6);
+            let (Some(x), Some(y), Some(rx), Some(ry), Some(rot), Some(s), Some(e)) = (
+                arg_f(scope, 0),
+                arg_f(scope, 1),
+                arg_f(scope, 2),
+                arg_f(scope, 3),
+                arg_f(scope, 4),
+                arg_f(scope, 5),
+                arg_f(scope, 6),
+            ) else {
+                return;
+            };
             let ccw = args.get(7).boolean_value(scope);
+            if ![x, y, rx, ry, rot, s, e].iter().all(|v| v.is_finite()) {
+                return;
+            }
+            if rx < 0.0 || ry < 0.0 {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'ellipse' on 'Path2D': The radius provided is negative.",
+                    "IndexSizeError",
+                );
+                return;
+            }
             p2d_ellipse(scope, st, x, y, rx, ry, rot, s, e, ccw);
         }
         8 => {
-            let x1 = arg_f(scope, 0);
-            let y1 = arg_f(scope, 1);
-            let x2 = arg_f(scope, 2);
-            let y2 = arg_f(scope, 3);
-            let r = arg_f(scope, 4);
-            if r.is_nan() || r < 0.0 {
-                let msg = v8_str(scope, "IndexSizeError");
-                let err = v8::Exception::range_error(scope, msg);
-                scope.throw_exception(err);
+            let (Some(x1), Some(y1), Some(x2), Some(y2), Some(r)) = (
+                arg_f(scope, 0),
+                arg_f(scope, 1),
+                arg_f(scope, 2),
+                arg_f(scope, 3),
+                arg_f(scope, 4),
+            ) else {
+                return;
+            };
+            if ![x1, y1, x2, y2, r].iter().all(|v| v.is_finite()) {
+                return;
+            }
+            if r < 0.0 {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'arcTo' on 'Path2D': The radius provided is negative.",
+                    "IndexSizeError",
+                );
                 return;
             }
             let x0 = p2d_f64(scope, st, 2);

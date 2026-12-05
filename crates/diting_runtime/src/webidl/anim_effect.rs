@@ -800,6 +800,16 @@ unsafe extern "C" fn cb_doc_timeline_get(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let is_doc =
+        super::value_families::is_instance_of_global(scope, global, this.into(), "Document")
+            && super::finalize::get_proto(scope, global, "Document")
+                .is_none_or(|(_, dp)| !this.strict_equals(dp.into()));
+    if !is_doc {
+        super::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     let Some(actx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {

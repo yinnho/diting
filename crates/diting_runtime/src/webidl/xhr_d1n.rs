@@ -770,12 +770,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let Some(xs) = lift_slot(scope, global, this) else {
                 return;
             };
-            let url_val = get_prop(scope, bag, "url");
-            let mut url = match url_val.filter(|v| v.is_string()) {
-                Some(v) => v.to_rust_string_lossy(scope),
-                None => String::new(),
-            };
-            if url.is_empty() {
+            let Some(url_v) = get_prop(scope, bag, "url").filter(|v| v.is_string()) else {
                 throw_dom_exception(
                     scope,
                     global,
@@ -783,8 +778,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                     "InvalidStateError",
                 );
                 return;
-            }
-            if !url.contains("://") {
+            };
+            let mut url = url_v.to_rust_string_lossy(scope);
+            if !url.starts_with("data:") && !url.starts_with("blob:") {
                 v8::tc_scope!(let tc, scope);
                 if let (Some(base), Some(uc)) = (
                     call_global(tc, global, "_docBase", &[]),

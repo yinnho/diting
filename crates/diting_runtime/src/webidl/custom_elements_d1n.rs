@@ -15,16 +15,16 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::RawCb;
+use super::finalize_window::{make_native_fn, RawCb};
 use super::value_families::{build_iface, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::custom_elements_core_d1n::{
     alloc_slot, call_method, ce_bind, ce_get, ce_get_binding, ce_name_registered, ce_option,
     ce_registry_id, ce_set, ce_set_upgraded, ce_upgrade_from, custom_registry_map,
-    fire_disconnected, get_slot, get_state, is_constructor_ce, is_instance_of, is_valid_ce_name,
-    mk_fn, pack_data, unpack_op, unpack_slot, upgrade_element, ST_BINDS_EVER, ST_ORIG_CREATE,
-    ST_ORIG_NS, ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
+    fire_disconnected, get_state, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn,
+    pack_data, unpack_op, unpack_slot, upgrade_element, ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS,
+    ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
 };
 
 pub(crate) fn custom_elements_d1n_external_refs() -> [RawCb; 7] {
@@ -160,41 +160,62 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             let f = v8::Boolean::new(scope, false);
             set_prop(scope, this, "_defining", t.into());
             let mut obs_vec = Vec::new();
-            let mut failed = false;
-            if get_prop(scope, global, "__diting_ceCapture")
+            let caught_exc = if get_prop(scope, global, "__diting_ceCapture")
                 .map(|v| v.is_function())
                 .unwrap_or(false)
             {
-                match call_global(scope, global, "__diting_ceCapture", &[cls]) {
-                    Some(arr_v) => {
+                v8::tc_scope!(let tc, scope);
+                match call_global(tc, global, "__diting_ceCapture", &[cls]) {
+                    Some(arr_v) if !tc.has_caught() => {
                         if let Ok(arr) = Local::<v8::Array>::try_from(arr_v) {
                             for i in 0..arr.length() {
-                                if let Some(v) = arr.get_index(scope, i) {
-                                    obs_vec.push(v.to_rust_string_lossy(scope));
+                                if let Some(v) = arr.get_index(tc, i) {
+                                    obs_vec.push(v.to_rust_string_lossy(tc));
                                 }
                             }
                         }
+                        None
                     }
-                    None => {
-                        failed = true;
+                    _ => {
+                        let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                        tc.reset();
+                        Some(ex)
                     }
                 }
+            } else {
+                None
+            };
+            if let Some(ex) = caught_exc {
+                set_prop(scope, this, "_defining", f.into());
+                scope.throw_exception(ex);
+                return;
             }
-            if !failed {
-                let rid = ce_registry_id(scope, global, slot, this);
-                let cmd = v8_str(scope, "ce_define_observed");
-                let rv_id = v8::Number::new(scope, rid as f64);
-                let payload = v8_str(scope, &format!("{name}\0{}", obs_vec.join("\0")));
+            let inner_exc = {
+                v8::tc_scope!(let tc, scope);
+                let rid = ce_registry_id(tc, global, slot, this);
+                let cmd = v8_str(tc, "ce_define_observed");
+                let rv_id = v8::Number::new(tc, rid as f64);
+                let payload = v8_str(tc, &format!("{name}\0{}", obs_vec.join("\0")));
                 let _ = call_global(
-                    scope,
+                    tc,
                     global,
                     "_dom",
                     &[cmd.into(), rv_id.into(), payload.into()],
                 );
-                let _ = call_method(scope, by_ctor, "set", &[cls, name_v]);
-                let _ = call_method(scope, this, "_defineInner", &[name_v, cls, opts]);
-            }
+                let _ = call_method(tc, by_ctor, "set", &[cls, name_v]);
+                let _ = call_method(tc, this, "_defineInner", &[name_v, cls, opts]);
+                if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    ex
+                } else {
+                    None
+                }
+            };
             set_prop(scope, this, "_defining", f.into());
+            if let Some(ex) = inner_exc {
+                scope.throw_exception(ex);
+            }
         }
         1 => {
             let name_v = args.get(0);
@@ -318,11 +339,12 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             let ctx = v8::Array::new(scope, 2);
             ctx.set_index(scope, 0, this.into());
             ctx.set_index(scope, 1, name_v);
-            let cslot = alloc_slot(scope, global, ctx.into());
-            let exec = mk_fn(scope, cb_when_defined_exec, "", 1, cslot);
-            if let Ok(pfn) = Local::<v8::Function>::try_from(Local::<v8::Value>::from(pc)) {
-                if let Some(p) = pfn.new_instance(scope, &[exec.into()]) {
-                    rv.set(p.into());
+            if let Some(exec) = make_native_fn(scope, cb_when_defined_exec, "", 1, Some(ctx.into()))
+            {
+                if let Ok(pfn) = Local::<v8::Function>::try_from(Local::<v8::Value>::from(pc)) {
+                    if let Some(p) = pfn.new_instance(scope, &[exec.into()]) {
+                        rv.set(p.into());
+                    }
                 }
             }
         }
@@ -453,9 +475,7 @@ unsafe extern "C" fn cb_when_defined_exec(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let cslot = args.data().int32_value(scope).unwrap_or(0);
-    let Some(ctx) = get_slot(scope, cslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
     let (Some(reg_obj), Some(name_v)) = (

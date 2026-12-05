@@ -2,9 +2,10 @@
 //! `importScripts` runtime for `worker_d1m.rs` (Phase D1m-2).
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::finalize_window::make_native_fn;
 use super::worker_d1m::{
-    alloc_slot, call_method, get_slot, mk_fn, pack_data, promise_reject, promise_resolve,
-    resolve_import_url, unpack_op, unpack_slot, ST_MASK_SAVED,
+    call_method, get_slot, mk_fn, mk_step_fn, promise_reject, promise_resolve, resolve_import_url,
+    unpack_step_data, ST_MASK_SAVED,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -220,16 +221,17 @@ pub(super) fn mask_main_thread_globals<'s>(
     global: Local<'s, v8::Object>,
     slot: i32,
 ) -> Local<'s, v8::Function> {
+    let null_v = v8::null(scope);
     let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
-        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+        return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     };
     if st
         .get_index(scope, ST_MASK_SAVED)
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
     {
-        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+        return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     }
     let obj_ctor =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -301,8 +303,7 @@ pub(super) fn mask_main_thread_globals<'s>(
     let slot_v = v8::Integer::new(scope, slot);
     pair.set_index(scope, 0, slot_v.into());
     pair.set_index(scope, 1, saved.into());
-    let pslot = alloc_slot(scope, global, pair.into());
-    mk_fn(scope, cb_mask_toggle, "", 0, pack_data(pslot, 1))
+    mk_step_fn(scope, cb_mask_toggle, "", 0, 1, pair.into())
 }
 
 pub(super) fn unmask_main_thread_globals<'s>(
@@ -310,25 +311,24 @@ pub(super) fn unmask_main_thread_globals<'s>(
     global: Local<'s, v8::Object>,
     slot: i32,
 ) -> Local<'s, v8::Function> {
+    let null_v = v8::null(scope);
     let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
-        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+        return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     };
     let Some(saved) = st
         .get_index(scope, ST_MASK_SAVED)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
-        return mk_fn(scope, cb_mask_toggle, "", 0, pack_data(slot, 0));
+        return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     };
-    let null_v = v8::null(scope);
     st.set_index(scope, ST_MASK_SAVED, null_v.into());
     restore_main_mask(scope, global, saved);
     let pair = v8::Array::new(scope, 2);
     let slot_v = v8::Integer::new(scope, slot);
     pair.set_index(scope, 0, slot_v.into());
     pair.set_index(scope, 1, saved.into());
-    let pslot = alloc_slot(scope, global, pair.into());
-    mk_fn(scope, cb_mask_toggle, "", 0, pack_data(pslot, 2))
+    mk_step_fn(scope, cb_mask_toggle, "", 0, 2, pair.into())
 }
 
 pub(super) fn build_worker_surface<'s>(
@@ -444,7 +444,7 @@ pub(super) fn worker_scope_chain<'s>(
 
 pub(super) fn make_import_scripts_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
+    _global: Local<'s, v8::Object>,
     slot: i32,
     import_shim: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Function> {
@@ -452,8 +452,14 @@ pub(super) fn make_import_scripts_fn<'s>(
     let sv = v8::Integer::new(scope, slot);
     pair.set_index(scope, 0, sv.into());
     pair.set_index(scope, 1, import_shim);
-    let pslot = alloc_slot(scope, global, pair.into());
-    mk_fn(scope, cb_import_scripts_call, "importScripts", 0, pslot)
+    make_native_fn(
+        scope,
+        cb_import_scripts_call,
+        "importScripts",
+        0,
+        Some(pair.into()),
+    )
+    .unwrap()
 }
 
 pub(super) unsafe extern "C" fn cb_scope_proxy(info: *const FunctionCallbackInfo) {
@@ -497,16 +503,14 @@ pub(super) unsafe extern "C" fn cb_mask_toggle(info: *const FunctionCallbackInfo
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let pslot = unpack_slot(packed);
-    let op = unpack_op(packed);
+    let Some((op, payload)) = unpack_step_data(scope, args.data()) else {
+        return;
+    };
     if op == 0 {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(pair) =
-        get_slot(scope, global, pslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(pair) = Local::<v8::Array>::try_from(payload) else {
         return;
     };
     let slot = pair
@@ -587,11 +591,8 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let pslot = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let Some(pair) =
-        get_slot(scope, global, pslot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
     let slot = pair

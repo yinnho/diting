@@ -279,11 +279,11 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let nm = read_patch_slot(scope, args.data())
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "Node".to_string());
     if !args.is_construct_call() {
-        let nm = read_patch_slot(scope, args.data())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "Node".to_string());
         svg_throw_type(
             scope,
             &format!("Class constructor {nm} cannot be invoked without 'new'"),
@@ -291,7 +291,58 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
         return;
     }
     let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(0));
+    if nm == "Text" || nm == "Comment" {
+        let global = scope.get_current_context().global(scope);
+        let mint = get_prop(scope, global, "__diting_ctorMint");
+        let is_minted = args.length() >= 2
+            && mint.is_some_and(|m| args.get(0).strict_equals(m))
+            && args.get(1).is_number();
+        let nid = if is_minted {
+            args.get(1)
+        } else {
+            let data_s = if args.length() == 0 || args.get(0).is_undefined() {
+                v8_str(scope, "")
+            } else {
+                let Some(s) = args.get(0).to_string(scope) else {
+                    return;
+                };
+                s
+            };
+            let op_name = if nm == "Text" {
+                "op_create_text_node"
+            } else {
+                "op_create_comment_node"
+            };
+            let Some(ops) = ops_obj(scope, global) else {
+                return;
+            };
+            let Some(new_nid) = call_method(scope, ops, op_name, &[data_s.into()]) else {
+                return;
+            };
+            if let Some(cache) =
+                get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            {
+                let _ = cache.set(scope, new_nid, this.into());
+            }
+            new_nid
+        };
+        def_own_hidden(scope, this, "_nid", nid);
+        hide_own_underscore_props(scope, this);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let is_minted = args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number();
+    if !is_minted {
+        svg_throw_type(
+            scope,
+            &format!("Failed to construct '{nm}': Illegal constructor"),
+        );
+        return;
+    }
+    def_own_hidden(scope, this, "_nid", args.get(1));
     hide_own_underscore_props(scope, this);
 }
 

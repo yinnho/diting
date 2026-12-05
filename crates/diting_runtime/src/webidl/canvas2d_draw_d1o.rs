@@ -8,7 +8,10 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribu
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::canvas2d_elem_d1o::parse_css_color;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+
+const MAX_C2D_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) fn canvas2d_draw_external_refs() -> [RawCb; 4] {
     [
@@ -51,9 +54,12 @@ pub(super) fn init_c2d_state(
     h: i32,
     reset_comp: bool,
 ) {
-    let w = w.max(0);
-    let h = h.max(0);
+    let w = w.clamp(0, 16384);
+    let h = h.clamp(0, 16384);
     let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if byte_len > MAX_C2D_BYTES {
+        return;
+    }
     let ab = v8::ArrayBuffer::new(scope, byte_len);
     let Some(buf) = v8::Uint8ClampedArray::new(scope, ab, 0, byte_len) else {
         return;
@@ -272,9 +278,20 @@ fn stamp_seg(
     rad: i32,
     rgba: [u8; 4],
 ) {
+    if ![p[0], p[1], q[0], q[1]].iter().all(|v| v.is_finite()) || w <= 0 || h <= 0 {
+        return;
+    }
+    let rad = rad.clamp(1, w.max(h).max(1));
+    let min_x = p[0].min(q[0]) - rad as f64;
+    let max_x = p[0].max(q[0]) + rad as f64;
+    let min_y = p[1].min(q[1]) - rad as f64;
+    let max_y = p[1].max(q[1]) + rad as f64;
+    if max_x < 0.0 || min_x >= w as f64 || max_y < 0.0 || min_y >= h as f64 {
+        return;
+    }
     let dx = q[0] - p[0];
     let dy = q[1] - p[1];
-    let steps = (((dx.abs() + dy.abs()) * 2.0).ceil() as i32).max(1);
+    let steps = (((dx.abs() + dy.abs()) * 2.0).ceil() as i64).clamp(1, 32768) as i32;
     for i in 0..=steps {
         let x = p[0] + dx * (i as f64) / (steps as f64);
         let y = p[1] + dy * (i as f64) / (steps as f64);
@@ -445,22 +462,72 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
-    // createImageData(w, h) does not even touch `st` except receiver
+    // createImageData(w, h) or createImageData(imagedata)
     if op == 5 {
-        let Some(wf) = args.get(0).number_value(scope) else {
+        let (wf, hf) = if args.length() == 1 {
+            let Ok(im) = Local::<v8::Object>::try_from(args.get(0)) else {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'createImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.",
+                );
+                return;
+            };
+            let (Some(iw), Some(ih)) = (
+                get_prop(scope, im, "width").and_then(|v| v.number_value(scope)),
+                get_prop(scope, im, "height").and_then(|v| v.number_value(scope)),
+            ) else {
+                return;
+            };
+            (iw, ih)
+        } else {
+            let Some(wf) = args.get(0).number_value(scope) else {
+                return;
+            };
+            let Some(hf) = args.get(1).number_value(scope) else {
+                return;
+            };
+            (wf, hf)
+        };
+        if !wf.is_finite() || !hf.is_finite() {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'createImageData' on 'CanvasRenderingContext2D': The source width or height is non-finite.",
+                "NotSupportedError",
+            );
+            return;
+        }
+        let w = wf.abs().trunc();
+        let h = hf.abs().trunc();
+        if w < 1.0 || h < 1.0 {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'createImageData' on 'CanvasRenderingContext2D': The source width or height is zero.",
+                "IndexSizeError",
+            );
+            return;
+        }
+        let wu = w as usize;
+        let hu = h as usize;
+        let Some(blen) = wu
+            .checked_mul(hu)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= MAX_C2D_BYTES)
+        else {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'createImageData' on 'CanvasRenderingContext2D': Requested ImageData size exceeds maximum.",
+                "IndexSizeError",
+            );
             return;
         };
-        let Some(hf) = args.get(1).number_value(scope) else {
-            return;
-        };
-        let w = wf.max(0.0) as usize;
-        let h = hf.max(0.0) as usize;
-        let ab = v8::ArrayBuffer::new(scope, w.saturating_mul(h).saturating_mul(4));
-        if let Some(data) = v8::Uint8ClampedArray::new(scope, ab, 0, ab.byte_length()) {
+        let ab = v8::ArrayBuffer::new(scope, blen);
+        if let Some(data) = v8::Uint8ClampedArray::new(scope, ab, 0, blen) {
             let out = v8::Object::new(scope);
+            let wv = v8::Number::new(scope, wu as f64);
+            let hv = v8::Number::new(scope, hu as f64);
             set_prop(scope, out, "data", data.into());
-            set_prop(scope, out, "width", args.get(0));
-            set_prop(scope, out, "height", args.get(1));
+            set_prop(scope, out, "width", wv.into());
+            set_prop(scope, out, "height", hv.into());
             rv.set(out.into());
         }
         return;
@@ -660,41 +727,72 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
-            let x = js_round(xf) as i32;
-            let y = js_round(yf) as i32;
-            let rw = (js_round(wf) as i32).max(0);
-            let rh = (js_round(hf) as i32).max(0);
+            if ![xf, yf, wf, hf].iter().all(|v| v.is_finite()) {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source rectangle contains non-finite values.",
+                    "NotSupportedError",
+                );
+                return;
+            }
+            let sw_i = wf.trunc();
+            let sh_i = hf.trunc();
+            if sw_i == 0.0 || sh_i == 0.0 {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source width or height is zero.",
+                    "IndexSizeError",
+                );
+                return;
+            }
+            let x = js_round(if sw_i < 0.0 { xf + sw_i } else { xf }) as i64;
+            let y = js_round(if sh_i < 0.0 { yf + sh_i } else { yf }) as i64;
+            let rw = sw_i.abs() as usize;
+            let rh = sh_i.abs() as usize;
+            let Some(dst_len) = rw
+                .checked_mul(rh)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| n <= MAX_C2D_BYTES)
+            else {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'getImageData' on 'CanvasRenderingContext2D': Requested ImageData size exceeds maximum.",
+                    "IndexSizeError",
+                );
+                return;
+            };
             let Some(src_ab) =
                 get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
             else {
                 return;
             };
-            let dst_len = (rw as usize).saturating_mul(rh as usize).saturating_mul(4);
             let dst_ab = v8::ArrayBuffer::new(scope, dst_len);
             {
                 let src = src_ab.get_backing_store();
                 let dst = dst_ab.get_backing_store();
-                for py in 0..rh {
-                    for px in 0..rw {
-                        let sx = x + px;
-                        let sy = y + py;
-                        if sx >= 0 && sx < w && sy >= 0 && sy < h {
-                            let si = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
-                            let di = ((py as usize) * (rw as usize) + (px as usize)) * 4;
-                            if si + 3 < src.len() && di + 3 < dst.len() {
-                                dst[di].set(src[si].get());
-                                dst[di + 1].set(src[si + 1].get());
-                                dst[di + 2].set(src[si + 2].get());
-                                dst[di + 3].set(src[si + 3].get());
-                            }
+                let py_lo = (-y).clamp(0, rh as i64) as usize;
+                let py_hi = ((h as i64) - y).clamp(0, rh as i64) as usize;
+                let px_lo = (-x).clamp(0, rw as i64) as usize;
+                let px_hi = ((w as i64) - x).clamp(0, rw as i64) as usize;
+                for py in py_lo..py_hi {
+                    for px in px_lo..px_hi {
+                        let sx = (x + px as i64) as usize;
+                        let sy = (y + py as i64) as usize;
+                        let si = (sy * (w as usize) + sx) * 4;
+                        let di = (py * rw + px) * 4;
+                        if si + 3 < src.len() && di + 3 < dst.len() {
+                            dst[di].set(src[si].get());
+                            dst[di + 1].set(src[si + 1].get());
+                            dst[di + 2].set(src[si + 2].get());
+                            dst[di + 3].set(src[si + 3].get());
                         }
                     }
                 }
             }
             if let Some(data) = v8::Uint8ClampedArray::new(scope, dst_ab, 0, dst_len) {
                 let out = v8::Object::new(scope);
-                let wv = v8::Integer::new(scope, rw);
-                let hv = v8::Integer::new(scope, rh);
+                let wv = v8::Number::new(scope, rw as f64);
+                let hv = v8::Number::new(scope, rh as f64);
                 set_prop(scope, out, "data", data.into());
                 set_prop(scope, out, "width", wv.into());
                 set_prop(scope, out, "height", hv.into());
@@ -730,19 +828,23 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                 return;
             };
             let dst = dst_ab.get_backing_store();
-            for py in 0..ih {
-                for px in 0..iw {
+            let iw = iw.max(0);
+            let ih = ih.max(0);
+            let py_lo = (-dy).clamp(0, ih);
+            let py_hi = (h - dy).clamp(0, ih);
+            let px_lo = (-dx).clamp(0, iw);
+            let px_hi = (w - dx).clamp(0, iw);
+            for py in py_lo..py_hi {
+                for px in px_lo..px_hi {
                     let x = dx + px;
                     let y = dy + py;
-                    if x >= 0 && x < w && y >= 0 && y < h {
-                        let si = ((py as usize) * (iw as usize) + (px as usize)) * 4;
-                        let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
-                        if si + 3 < src_bytes.len() && di + 3 < dst.len() {
-                            dst[di].set(src_bytes[si]);
-                            dst[di + 1].set(src_bytes[si + 1]);
-                            dst[di + 2].set(src_bytes[si + 2]);
-                            dst[di + 3].set(src_bytes[si + 3]);
-                        }
+                    let si = ((py as usize) * (iw as usize) + (px as usize)) * 4;
+                    let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    if si + 3 < src_bytes.len() && di + 3 < dst.len() {
+                        dst[di].set(src_bytes[si]);
+                        dst[di + 1].set(src_bytes[si + 1]);
+                        dst[di + 2].set(src_bytes[si + 2]);
+                        dst[di + 3].set(src_bytes[si + 3]);
                     }
                 }
             }
@@ -819,8 +921,6 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             }
             let fx = sw / cap_dw;
             let fy = sh / cap_dh;
-            let x0 = js_round(cap_dx) as i32;
-            let y0 = js_round(cap_dy) as i32;
             let ga = get_prop(scope, this, "globalAlpha")
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(1.0);
@@ -838,19 +938,25 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             let src_copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
             let dst = dst_ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let dw_lim = cap_dw.ceil() as i32;
-            let dh_lim = cap_dh.ceil() as i32;
-            for py in 0..dh_lim {
+            let dw_lim = (cap_dw.ceil() as i64).clamp(0, i64::MAX);
+            let dh_lim = (cap_dh.ceil() as i64).clamp(0, i64::MAX);
+            let x0_i64 = js_round(cap_dx) as i64;
+            let y0_i64 = js_round(cap_dy) as i64;
+            let py_lo = (-y0_i64).clamp(0, dh_lim);
+            let py_hi = ((h as i64) - y0_i64).clamp(0, dh_lim);
+            let px_lo = (-x0_i64).clamp(0, dw_lim);
+            let px_hi = ((w as i64) - x0_i64).clamp(0, dw_lim);
+            for py in py_lo..py_hi {
                 if (py as f64) >= cap_dh {
                     break;
                 }
-                for px in 0..dw_lim {
+                for px in px_lo..px_hi {
                     if (px as f64) >= cap_dw {
                         break;
                     }
-                    let src_x = (sx + (px as f64) * fx).floor() as i32;
-                    let src_y = (sy + (py as f64) * fy).floor() as i32;
-                    if src_x >= 0 && src_x < src_w && src_y >= 0 && src_y < src_h {
+                    let src_x = (sx + (px as f64) * fx).floor() as i64;
+                    let src_y = (sy + (py as f64) * fy).floor() as i64;
+                    if src_x >= 0 && src_x < src_w as i64 && src_y >= 0 && src_y < src_h as i64 {
                         let si = ((src_y as usize) * (src_w as usize) + (src_x as usize)) * 4;
                         if si + 3 < src_copy.len() {
                             c2d_set_pixel(
@@ -859,8 +965,8 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                                 w,
                                 h,
                                 ga,
-                                x0 + px,
-                                y0 + py,
+                                (x0_i64 + px) as i32,
+                                (y0_i64 + py) as i32,
                                 [
                                     src_copy[si],
                                     src_copy[si + 1],

@@ -306,14 +306,16 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
         }
         9 => {
             let p = wm_get(scope, hprio_wm, this_v)
-                .filter(|v| v.boolean_value(scope))
+                .filter(|v| !v.is_null_or_undefined())
                 .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
             rv.set(p);
         }
         10 => {
-            let u = args.get(0).uint32_value(scope).unwrap_or(0);
-            let uv = v8::Integer::new_from_unsigned(scope, u);
-            wm_set(scope, hprio_wm, this_v, uv.into());
+            let Some(i) = args.get(0).int32_value(scope) else {
+                return;
+            };
+            let iv = v8::Integer::new(scope, i);
+            wm_set(scope, hprio_wm, this_v, iv.into());
         }
         11 => rv.set(v8_str(scope, "highlight").into()),
         12 => {} // type setter no-op

@@ -656,7 +656,7 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
                     .map(|v| v.to_rust_string_lossy(tc))
                 {
                     if let Some(nm) = ks.strip_prefix("__diting_idb__") {
-                        let mut ver = 0i32;
+                        let mut ver = 0.0;
                         let kv = v8_str(tc, &ks);
                         if let Some(raw) = call_method(tc, ls, "getItem", &[kv.into()])
                             .and_then(|v| Local::<v8::String>::try_from(v).ok())
@@ -665,8 +665,10 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             {
                                 ver = get_prop(tc, parsed, "v")
-                                    .and_then(|v| v.int32_value(tc))
-                                    .unwrap_or(0);
+                                    .and_then(|v| v.number_value(tc))
+                                    .filter(|n| n.is_finite() && *n >= 0.0)
+                                    .map(|n| n.trunc())
+                                    .unwrap_or(0.0);
                             }
                         }
                         if tc.has_caught() {
@@ -675,7 +677,7 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
                         let entry = v8::Object::new(tc);
                         let nv = v8_str(tc, nm);
                         set_prop(tc, entry, "name", nv.into());
-                        let vv = v8::Integer::new(tc, ver);
+                        let vv = v8::Number::new(tc, ver);
                         set_prop(tc, entry, "version", vv.into());
                         out.set_index(tc, idx, entry.into());
                         idx += 1;

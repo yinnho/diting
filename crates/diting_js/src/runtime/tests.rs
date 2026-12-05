@@ -83,6 +83,9 @@ mod media;
 mod mutation;
 
 #[cfg(test)]
+mod native_audit_regressions;
+
+#[cfg(test)]
 mod net_fetch;
 
 #[cfg(test)]

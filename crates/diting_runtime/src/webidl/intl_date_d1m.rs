@@ -181,7 +181,7 @@ fn resolve_locale_arg<'s>(
     let empty_arr = Local::<v8::Array>::try_from(locales)
         .map(|a| a.length() == 0)
         .unwrap_or(false);
-    if locales.is_undefined() || locales.is_null() || empty_arr {
+    if locales.is_undefined() || empty_arr {
         if let Some(pin) = get_prop(scope, global, "__diting_locale") {
             if pin.is_string() {
                 let s = pin.to_rust_string_lossy(scope);
@@ -584,13 +584,20 @@ fn zoned_set<'s>(
         vals.push(v);
     }
     let alen = args_arr.length() as usize;
-    for (i, &widx) in writes.iter().enumerate() {
+    let mut coerced_args: Vec<Local<v8::Value>> = Vec::with_capacity(writes.len());
+    for (i, _) in writes.iter().enumerate() {
         if i >= alen {
             break;
         }
-        if let Some(av) = args_arr.get_index(scope, i as u32) {
-            vals[widx] = av;
+        let av = args_arr.get_index(scope, i as u32)?;
+        let num = av.number_value(scope)?;
+        coerced_args.push(v8::Number::new(scope, num).into());
+    }
+    for (i, &widx) in writes.iter().enumerate() {
+        if i >= coerced_args.len() {
+            break;
         }
+        vals[widx] = coerced_args[i];
     }
     let w = date_utc(scope, global, &vals);
     let mut t = f64::NAN;
@@ -610,67 +617,103 @@ fn bind_dtf_args<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     args_arr: Local<'s, v8::Array>,
-) {
-    let a1 = args_arr
-        .get_index(scope, 1)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let opts = if !a1.boolean_value(scope) {
-        let o = v8::Object::new(scope);
-        args_arr.set_index(scope, 1, o.into());
-        o
-    } else if let Ok(o) = Local::<v8::Object>::try_from(a1) {
-        o
-    } else {
-        let o = v8::Object::new(scope);
-        args_arr.set_index(scope, 1, o.into());
-        o
-    };
-    let has_tz = get_prop(scope, opts, "timeZone")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if !has_tz {
-        let tz = resolve_tz(scope, global);
-        let tz_v = v8_str(scope, &tz);
-        set_prop(scope, opts, "timeZone", tz_v.into());
-    }
+) -> bool {
     let a0 = args_arr
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let loc = resolve_locale_arg(scope, global, a0);
     args_arr.set_index(scope, 0, loc);
+
+    let a1 = args_arr
+        .get_index(scope, 1)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    if a1.is_undefined() {
+        let o = v8::Object::new(scope);
+        let tz = resolve_tz(scope, global);
+        let tz_v = v8_str(scope, &tz);
+        set_prop(scope, o, "timeZone", tz_v.into());
+        args_arr.set_index(scope, 1, o.into());
+        return true;
+    }
+    if a1.is_null() || !a1.is_object() {
+        return true;
+    }
+    let Ok(orig_opts) = Local::<v8::Object>::try_from(a1) else {
+        return true;
+    };
+    let Some(tz_prop) = get_prop(scope, orig_opts, "timeZone") else {
+        return false;
+    };
+    if tz_prop.is_undefined() {
+        if let Some(obj_ctor) =
+            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(derived) = call_method(scope, obj_ctor, "create", &[orig_opts.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let tz = resolve_tz(scope, global);
+                let tz_v = v8_str(scope, &tz);
+                let mut d = v8::PropertyDescriptor::new_from_value_writable(tz_v.into(), true);
+                d.set_enumerable(true);
+                d.set_configurable(true);
+                let k = v8_str(scope, "timeZone");
+                let _ = derived.define_property(scope, k.into(), &d);
+                args_arr.set_index(scope, 1, derived.into());
+            }
+        }
+    }
+    true
 }
 
 fn build_locale_date_args<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     args_arr: Local<'s, v8::Array>,
-) -> Local<'s, v8::Array> {
-    let options = v8::Object::new(scope);
-    if let Some(a1) = args_arr.get_index(scope, 1) {
-        if !a1.is_undefined() && !a1.is_null() {
-            if let Some(obj_ctor) = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, obj_ctor, "assign", &[options.into(), a1]);
-            }
-        }
-    }
-    let has_tz = get_prop(scope, options, "timeZone")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if !has_tz {
-        let tz = resolve_tz(scope, global);
-        let tz_v = v8_str(scope, &tz);
-        set_prop(scope, options, "timeZone", tz_v.into());
-    }
+) -> Option<Local<'s, v8::Array>> {
     let a0 = args_arr
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let loc = resolve_locale_arg(scope, global, a0);
+    let a1 = args_arr
+        .get_index(scope, 1)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    if !a1.is_undefined() && (a1.is_null() || !a1.is_object()) {
+        let out = v8::Array::new(scope, 2);
+        out.set_index(scope, 0, loc);
+        out.set_index(scope, 1, a1);
+        return Some(out);
+    }
+    let options: Local<v8::Object> = if a1.is_undefined() {
+        let o = v8::Object::new(scope);
+        let tz = resolve_tz(scope, global);
+        let tz_v = v8_str(scope, &tz);
+        set_prop(scope, o, "timeZone", tz_v.into());
+        o
+    } else if let Ok(orig_opts) = Local::<v8::Object>::try_from(a1) {
+        let tz_prop = get_prop(scope, orig_opts, "timeZone")?;
+        if !tz_prop.is_undefined() {
+            orig_opts
+        } else {
+            let obj_ctor = get_prop(scope, global, "Object")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let derived = call_method(scope, obj_ctor, "create", &[orig_opts.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let tz = resolve_tz(scope, global);
+            let tz_v = v8_str(scope, &tz);
+            let mut d = v8::PropertyDescriptor::new_from_value_writable(tz_v.into(), true);
+            d.set_enumerable(true);
+            d.set_configurable(true);
+            let k = v8_str(scope, "timeZone");
+            let _ = derived.define_property(scope, k.into(), &d);
+            derived
+        }
+    } else {
+        v8::Object::new(scope)
+    };
     let out = v8::Array::new(scope, 2);
     out.set_index(scope, 0, loc);
     out.set_index(scope, 1, options.into());
-    out
+    Some(out)
 }
 
 unsafe extern "C" fn cb_lang_list(info: *const FunctionCallbackInfo) {
@@ -739,7 +782,9 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let a = args.get(1);
             let nt = args.get(2);
             if let Ok(arr) = Local::<v8::Array>::try_from(a) {
-                bind_dtf_args(scope, global, arr);
+                if !bind_dtf_args(scope, global, arr) {
+                    return;
+                }
             }
             if let Some(res) = reflect_construct(scope, global, target, a, nt) {
                 rv.set(res);
@@ -749,7 +794,9 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let target = args.get(0);
             let a = args.get(2);
             if let Ok(arr) = Local::<v8::Array>::try_from(a) {
-                bind_dtf_args(scope, global, arr);
+                if !bind_dtf_args(scope, global, arr) {
+                    return;
+                }
             }
             if let Some(res) = reflect_construct(scope, global, target, a, target) {
                 rv.set(res);
@@ -804,7 +851,9 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                 7 => {
                     let arr = Local::<v8::Array>::try_from(a)
                         .unwrap_or_else(|_| v8::Array::new(scope, 0));
-                    let new_args = build_locale_date_args(scope, global, arr);
+                    let Some(new_args) = build_locale_date_args(scope, global, arr) else {
+                        return;
+                    };
                     if let Some(res) =
                         reflect_apply(scope, global, target, this_arg, new_args.into())
                     {
@@ -863,10 +912,12 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                     } else {
                         let arr = Local::<v8::Array>::try_from(a)
                             .unwrap_or_else(|_| v8::Array::new(scope, 0));
-                        let mut y = arr
+                        let y_raw = arr
                             .get_index(scope, 0)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(f64::NAN);
+                            .unwrap_or_else(|| v8::undefined(scope).into());
+                        let Some(mut y) = y_raw.number_value(scope) else {
+                            return;
+                        };
                         if (0.0..=99.0).contains(&y) {
                             y += 1900.0;
                         }
@@ -887,10 +938,12 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let nt = args.get(2);
             if let Ok(arr) = Local::<v8::Array>::try_from(a) {
                 if arr.length() >= 2 && !host_matches_tz(scope, global, st) {
-                    let mut y = arr
+                    let y_raw = arr
                         .get_index(scope, 0)
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(f64::NAN);
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let Some(mut y) = y_raw.number_value(scope) else {
+                        return;
+                    };
                     if (0.0..=99.0).contains(&y) {
                         y += 1900.0;
                     }
@@ -898,10 +951,13 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                         Vec::with_capacity(arr.length() as usize);
                     parts.push(v8::Number::new(scope, y).into());
                     for i in 1..arr.length() {
-                        parts.push(
-                            arr.get_index(scope, i)
-                                .unwrap_or_else(|| v8::undefined(scope).into()),
-                        );
+                        let iv = arr
+                            .get_index(scope, i)
+                            .unwrap_or_else(|| v8::undefined(scope).into());
+                        let Some(n) = iv.number_value(scope) else {
+                            return;
+                        };
+                        parts.push(v8::Number::new(scope, n).into());
                     }
                     let w = date_utc(scope, global, &parts);
                     let mut t = w;

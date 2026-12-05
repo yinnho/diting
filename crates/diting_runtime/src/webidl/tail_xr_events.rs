@@ -44,17 +44,27 @@ unsafe extern "C" fn cb_um_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let name = UM_NAMES.get(idx).copied().unwrap_or("HTMLCameraElement");
-    let nid = args.get(0);
-    if !nid.is_number() {
+    let global = scope.get_current_context().global(scope);
+    let mk = v8::String::new(scope, "__diting_ctorMint").unwrap();
+    let mint = global.get(scope, mk.into());
+    let is_minted = args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number();
+    if !is_minted {
         fail(
             scope,
             &format!("Failed to construct '{name}': Illegal constructor"),
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let nt = args.new_target();
-    if let Some(inst) = reflect_construct(scope, global, "HTMLElement", &[nid], nt) {
+    if let Some(inst) = reflect_construct(
+        scope,
+        global,
+        "HTMLElement",
+        &[args.get(0), args.get(1)],
+        nt,
+    ) {
         ReturnValue::from_function_callback_info(info).set(inst);
     }
 }

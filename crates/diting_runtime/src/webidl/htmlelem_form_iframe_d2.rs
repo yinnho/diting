@@ -142,24 +142,13 @@ fn read_control_val(
     tag: &str,
 ) -> String {
     if tag == "select" {
-        let sel1 = v8_str(scope, "option[selected]");
-        let sel2 = v8_str(scope, "option");
-        let opt = call_method(scope, f, "querySelector", &[sel1.into()])
-            .filter(|v| !v.is_null_or_undefined())
-            .or_else(|| {
-                call_method(scope, f, "querySelector", &[sel2.into()])
-                    .filter(|v| !v.is_null_or_undefined())
-            })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let Some(o) = opt else { return String::new() };
-        if let Some(av) = el_get_attr(scope, o, "value") {
-            return av;
+        if let Some(v) = get_prop(scope, f, "value")
+            .filter(|x| !x.is_null_or_undefined())
+            .and_then(|x| x.to_string(scope))
+        {
+            return v.to_rust_string_lossy(scope);
         }
-        return get_prop(scope, o, "textContent")
-            .filter(|v| !v.is_null_or_undefined())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        return String::new();
     }
     if tag == "textarea" {
         if let Some(v) = get_prop(scope, f, "value")
@@ -711,12 +700,11 @@ unsafe extern "C" fn cb_form_px_get(info: *const FunctionCallbackInfo) {
     let prop = args.get(1);
     let receiver = args.get(2);
     let global = scope.get_current_context().global(scope);
-    if let Some(v) = reflect_get(scope, global, target, prop, receiver) {
-        if !v.is_undefined() || !prop.is_string() {
-            rv.set(v);
-            return;
-        }
-    } else if !prop.is_string() {
+    let Some(v) = reflect_get(scope, global, target, prop, receiver) else {
+        return;
+    };
+    if !v.is_undefined() || !prop.is_string() {
+        rv.set(v);
         return;
     }
     if let Some(els) =

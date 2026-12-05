@@ -84,16 +84,13 @@ fn node_verdict(
     node: Local<v8::Object>,
 ) -> Option<u8> {
     let ntk = v8::String::new(scope, "nodeType").unwrap();
-    let nt = node
-        .get(scope, ntk.into())?
-        .uint32_value(scope)
-        .unwrap_or(0);
+    let nt = node.get(scope, ntk.into())?.uint32_value(scope)?;
     let wtk = v8::String::new(scope, "whatToShow").unwrap();
     let wts = state
         .get(scope, wtk.into())?
         .uint32_value(scope)
         .unwrap_or(SHOW_ALL);
-    if nt == 0 || ((wts >> (nt - 1)) & 1) == 0 {
+    if !(1..=32).contains(&nt) || ((wts >> (nt - 1)) & 1) == 0 {
         return Some(3);
     }
     let fk = v8::String::new(scope, "filter").unwrap();

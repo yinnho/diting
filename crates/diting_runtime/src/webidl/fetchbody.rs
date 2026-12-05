@@ -414,6 +414,21 @@ pub(super) fn extract_body<'s>(
         return Some((Some(make_bytes_body(scope, u8a)), ct));
     }
     if v.is_array_buffer() || v.is_array_buffer_view() {
+        let detached = if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(v) {
+            ab.was_detached()
+        } else if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(v) {
+            view.buffer(scope).is_some_and(|ab| ab.was_detached())
+        } else {
+            false
+        };
+        if detached {
+            fail(
+                scope,
+                "Cannot construct a body from a detached ArrayBuffer",
+                Some(pre),
+            );
+            return None;
+        }
         let u8a = to_bytes_u8(scope, v);
         return Some((Some(make_bytes_body(scope, u8a)), None));
     }

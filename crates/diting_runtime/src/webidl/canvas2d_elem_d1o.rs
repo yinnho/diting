@@ -779,7 +779,7 @@ fn encode_canvas_bytes(
                 if let Some(ab) = get_prop(scope, st, "ab")
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
                 {
-                    let px = v8::Uint8Array::new(scope, ab, 0, ab.byte_length()).unwrap();
+                    let px = v8::Uint8Array::new(scope, ab, 0, ab.byte_length())?;
                     let wv = v8::Integer::new(scope, w);
                     let hv = v8::Integer::new(scope, h);
                     if is_jpeg {
@@ -817,9 +817,12 @@ fn encode_canvas_bytes(
     if get_prop(scope, ops, "op_canvas_png").is_some_and(|v| v.is_function()) {
         let w = canvas_dim_or_default(scope, canvas, "width", 300).max(0);
         let h = canvas_dim_or_default(scope, canvas, "height", 150).max(0);
-        let blen = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let blen = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= 64 * 1024 * 1024)?;
         let ab = v8::ArrayBuffer::new(scope, blen);
-        let px = v8::Uint8Array::new(scope, ab, 0, blen).unwrap();
+        let px = v8::Uint8Array::new(scope, ab, 0, blen)?;
         let wv = v8::Integer::new(scope, w);
         let hv = v8::Integer::new(scope, h);
         let png_opt = {
@@ -952,7 +955,9 @@ unsafe extern "C" fn cb_flush_canvas_bitmaps(info: *const FunctionCallbackInfo) 
         else {
             continue;
         };
-        let px = v8::Uint8Array::new(scope, ab, 0, ab.byte_length()).unwrap();
+        let Some(px) = v8::Uint8Array::new(scope, ab, 0, ab.byte_length()) else {
+            continue;
+        };
         let wv = v8::Integer::new(scope, w);
         let hv = v8::Integer::new(scope, h);
         v8::tc_scope!(let tc, scope);

@@ -327,7 +327,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
         }
         fn calc_value(&mut self) -> Result<f64, ParseErr> {
             self.i += 5; // past 'calc('
-            let val = self.calc_expr()?;
+            let val = self.calc_expr(0)?;
             self.skip_ws();
             if self.i >= self.b.len() || self.b[self.i] != b')' {
                 return Err(ParseErr::Failed);
@@ -343,8 +343,11 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 self.i += 1;
             }
         }
-        fn calc_expr(&mut self) -> Result<Option<f64>, ParseErr> {
-            let mut v = self.calc_term()?;
+        fn calc_expr(&mut self, depth: u32) -> Result<Option<f64>, ParseErr> {
+            if depth > 64 {
+                return Err(ParseErr::Failed);
+            }
+            let mut v = self.calc_term(depth)?;
             loop {
                 self.skip_ws();
                 let op = if self.i < self.b.len() {
@@ -354,7 +357,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 };
                 if op == b'+' || op == b'-' {
                     self.i += 1;
-                    let r = self.calc_term()?;
+                    let r = self.calc_term(depth)?;
                     v = match (v, r) {
                         (Some(a), Some(b)) => Some(if op == b'+' { a + b } else { a - b }),
                         _ => None,
@@ -364,9 +367,9 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 }
             }
         }
-        fn calc_term(&mut self) -> Result<Option<f64>, ParseErr> {
+        fn calc_term(&mut self, depth: u32) -> Result<Option<f64>, ParseErr> {
             self.skip_ws();
-            let mut v = self.calc_prim()?;
+            let mut v = self.calc_prim(depth)?;
             loop {
                 self.skip_ws();
                 let op = if self.i < self.b.len() {
@@ -376,7 +379,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 };
                 if op == b'*' || op == b'/' {
                     self.i += 1;
-                    let r = self.calc_prim()?;
+                    let r = self.calc_prim(depth)?;
                     v = match (v, r) {
                         (Some(a), Some(b)) => Some(if op == b'*' { a * b } else { a / b }),
                         _ => None,
@@ -386,10 +389,10 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 }
             }
         }
-        fn calc_prim(&mut self) -> Result<Option<f64>, ParseErr> {
+        fn calc_prim(&mut self, depth: u32) -> Result<Option<f64>, ParseErr> {
             if self.i < self.b.len() && self.b[self.i] == b'(' {
                 self.i += 1;
-                let v = self.calc_expr()?;
+                let v = self.calc_expr(depth + 1)?;
                 self.skip_ws();
                 if self.i >= self.b.len() || self.b[self.i] != b')' {
                     return Ok(None);

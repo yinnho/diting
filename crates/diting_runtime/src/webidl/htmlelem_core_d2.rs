@@ -165,12 +165,19 @@ unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let nid = args.get(0);
-    if nid.is_number() {
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    if args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number()
+    {
         if let Some(el_ctor) = get_prop(scope, global, "Element") {
-            if let Some(inst) =
-                reflect_construct_val(scope, global, el_ctor, &[nid], args.new_target())
-            {
+            if let Some(inst) = reflect_construct_val(
+                scope,
+                global,
+                el_ctor,
+                &[args.get(0), args.get(1)],
+                args.new_target(),
+            ) {
                 rv.set(inst);
             }
         }
@@ -260,8 +267,11 @@ unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let nid = args.get(0);
-    if !nid.is_number() {
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let is_minted = args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number();
+    if !is_minted {
         svg_throw_type(
             scope,
             &format!("Failed to construct '{name}': Illegal constructor"),
@@ -269,9 +279,13 @@ unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     if let Some(base_ctor) = cfg.get_index(scope, 1) {
-        if let Some(inst) =
-            reflect_construct_val(scope, global, base_ctor, &[nid], args.new_target())
-        {
+        if let Some(inst) = reflect_construct_val(
+            scope,
+            global,
+            base_ctor,
+            &[args.get(0), args.get(1)],
+            args.new_target(),
+        ) {
             rv.set(inst);
         }
     }
@@ -859,7 +873,9 @@ unsafe extern "C" fn cb_template_content_get(info: *const FunctionCallbackInfo) 
                     else {
                         return;
                     };
-                    let Some(c) = df_ctor.new_instance(scope, &[nid_v.into()]) else {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let Some(c) = df_ctor.new_instance(scope, &[mint, nid_v.into()]) else {
                         return;
                     };
                     let _ = cache.set(scope, nid_v.into(), c.into());
