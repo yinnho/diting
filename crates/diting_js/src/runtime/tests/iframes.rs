@@ -879,3 +879,55 @@ async fn test_iframe_history_isolated_from_parent() {
     assert_eq!(v["childState"], serde_json::json!({"from": "child"}));
     assert_eq!(v["childDiffHistory"], serde_json::json!(true));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_window_eval_survives_snapshot_restore() {
+    let mut rt = setup_runtime(r#"<html><body><div id="top-only">top</div></body></html>"#);
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        f.setAttribute('srcdoc', '<body><div id="child-only">9yx</div></body>');
+        document.body.appendChild(f);
+        await new Promise(r => setTimeout(r, 40));
+        const w = f.contentWindow;
+        return {
+            evalText: w.eval("document.getElementById('child-only').textContent"),
+            evalWinEq: w.eval("window === self && top === window.parent && document.getElementById('top-only') === null"),
+            nonStringPassthrough: w.eval(42),
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["evalText"], serde_json::json!("9yx"));
+    assert_eq!(v["evalWinEq"], serde_json::json!(true));
+    assert_eq!(v["nonStringPassthrough"], serde_json::json!(42));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_nested_iframe_dynamic_append_without_mutation_observer() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        f.setAttribute(
+            'srcdoc',
+            "<body><script>var g = document.createElement('iframe'); g.setAttribute('srcdoc', '<body><div id=\"leaf\">child-leaf-42</div></body>'); document.body.appendChild(g);</script></body>"
+        );
+        document.getElementById('slot').appendChild(f);
+        await new Promise(r => setTimeout(r, 80));
+        return {
+            topLen: window.frames.length,
+            childLen: window.frames[0].frames.length,
+            leafText: window.frames[0].frames[0].document.getElementById('leaf').textContent,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["topLen"], serde_json::json!(1));
+    assert_eq!(v["childLen"], serde_json::json!(1));
+    assert_eq!(v["leafText"], serde_json::json!("child-leaf-42"));
+}

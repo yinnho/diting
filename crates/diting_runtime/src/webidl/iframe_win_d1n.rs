@@ -60,7 +60,7 @@ unsafe extern "C" fn cb_iframe_win_vp(info: *const FunctionCallbackInfo) {
     }
 }
 
-// data: [win, eval_helper_fn]
+// data: win
 unsafe extern "C" fn cb_iframe_win_eval(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -73,22 +73,46 @@ unsafe extern "C" fn cb_iframe_win_eval(info: *const FunctionCallbackInfo) {
         rv.set(code);
         return;
     }
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let Some(w) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
-    let Some(w) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(helper) = cfg
-        .get_index(scope, 1)
+    let helper = match get_prop(scope, global, "__diting_iframeEvalHelper")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
+    {
+        Some(h) => h,
+        None => {
+            // Compile lazily in the live isolate (never during SnapshotCreator):
+            // V8 snapshot-serialized direct-eval functions leave a dangling weak
+            // eval_scope_info slot that aborts at runtime.
+            let Some(fc) = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let params: [Local<v8::Value>; 11] = [
+                v8_str(scope, "window").into(),
+                v8_str(scope, "document").into(),
+                v8_str(scope, "self").into(),
+                v8_str(scope, "location").into(),
+                v8_str(scope, "frames").into(),
+                v8_str(scope, "parent").into(),
+                v8_str(scope, "top").into(),
+                v8_str(scope, "frameElement").into(),
+                v8_str(scope, "globalThis").into(),
+                v8_str(scope, "code").into(),
+                v8_str(scope, "return eval(code);").into(),
+            ];
+            let Some(h) = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            else {
+                return;
+            };
+            install_hidden_val(scope, global, "__diting_iframeEvalHelper", h.into());
+            h
+        }
     };
     let d = get_prop(scope, w, "document").unwrap_or_else(|| v8::undefined(scope).into());
     let loc = get_prop(scope, w, "location").unwrap_or_else(|| v8::undefined(scope).into());
@@ -236,7 +260,6 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     let frame_on_wm = state
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let eval_helper = state.get_index(scope, 1);
 
     let doc = args.get(0);
     let url = args.get(1);
@@ -333,13 +356,8 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     let hist = make_frame_history(scope, global, this);
     set_prop(scope, this, "history", hist.into());
 
-    if let Some(eh) = eval_helper {
-        let ecfg = v8::Array::new(scope, 2);
-        ecfg.set_index(scope, 0, this.into());
-        ecfg.set_index(scope, 1, eh);
-        if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(ecfg.into())) {
-            set_prop(scope, this, "eval", ef.into());
-        }
+    if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(this.into())) {
+        set_prop(scope, this, "eval", ef.into());
     }
 
     if let Some(oc) = obj_ctor {
@@ -799,44 +817,8 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         return;
     };
 
-    // Build scoped eval helper via JS Function constructor once at install time.
-    let eval_helper = get_prop(scope, global, "Function")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|fc| {
-            let p0 = v8_str(scope, "window");
-            let p1 = v8_str(scope, "document");
-            let p2 = v8_str(scope, "self");
-            let p3 = v8_str(scope, "location");
-            let p4 = v8_str(scope, "frames");
-            let p5 = v8_str(scope, "parent");
-            let p6 = v8_str(scope, "top");
-            let p7 = v8_str(scope, "frameElement");
-            let p8 = v8_str(scope, "globalThis");
-            let p9 = v8_str(scope, "code");
-            let body = v8_str(scope, "return eval(code);");
-            fc.new_instance(
-                scope,
-                &[
-                    p0.into(),
-                    p1.into(),
-                    p2.into(),
-                    p3.into(),
-                    p4.into(),
-                    p5.into(),
-                    p6.into(),
-                    p7.into(),
-                    p8.into(),
-                    p9.into(),
-                    body.into(),
-                ],
-            )
-        })
-        .map(Into::into)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-
-    let state = v8::Array::new(scope, 2);
+    let state = v8::Array::new(scope, 1);
     state.set_index(scope, 0, frame_on_wm.into());
-    state.set_index(scope, 1, eval_helper);
     let slot = alloc_patch_slot(scope, global, state.into());
 
     if let Some((win_ctor, win_proto)) = build_iface(

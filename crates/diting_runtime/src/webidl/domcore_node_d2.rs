@@ -514,6 +514,20 @@ fn post_remove_scan_reactions(
     );
 }
 
+fn in_iframe_doc_root(scope: &mut v8::PinScope<'_, '_>, node_w: Local<'_, v8::Value>) -> bool {
+    let mut cur = Local::<v8::Object>::try_from(node_w).ok();
+    for _ in 0..512 {
+        let Some(n) = cur else { return false };
+        if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            return true;
+        }
+        cur = get_prop(scope, n, "parentNode")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    false
+}
+
 fn post_insert_scan_reactions(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -546,6 +560,26 @@ fn post_insert_scan_reactions(
             .is_some_and(|a| a.length() > 0)
         {
             let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sc.into()]);
+        } else if !get_prop(scope, sc, "c").is_some_and(|v| v.boolean_value(scope))
+            && get_prop(scope, global, "__diting_iframeDocCount")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0)
+                > 0
+            && in_iframe_doc_root(scope, node_w)
+        {
+            if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+                let nid = nid_val(scope, no);
+                if let Some(sub) = call_global(scope, global, "_scanSubtree", &[nid])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|o| {
+                        o.get(scope, k_f.into())
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                            .is_some_and(|a| a.length() > 0)
+                    })
+                {
+                    let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
+                }
+            }
         }
         let k_nd = istr(scope, b"nd");
         if let Some(nd) = sc
