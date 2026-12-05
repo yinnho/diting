@@ -29,7 +29,12 @@ pub(super) fn alloc_patch_slot<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let k = v8::String::new(scope, "__diting_patch_slots").unwrap();
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"__diting_patch_slots",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
     let arr = match global
         .get(scope, k.into())
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -56,7 +61,12 @@ pub(super) fn read_patch_slot<'s>(
     }
     let idx = idx_val.uint32_value(scope)?;
     let global = scope.get_current_context().global(scope);
-    let k = v8::String::new(scope, "__diting_patch_slots").unwrap();
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"__diting_patch_slots",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
     let arr = Local::<v8::Array>::try_from(global.get(scope, k.into())?).ok()?;
     arr.get_index(scope, idx)
 }
@@ -84,7 +94,8 @@ pub(super) fn new_weak_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, "WeakMap").unwrap();
+    let k =
+        v8::String::new_from_one_byte(scope, b"WeakMap", v8::NewStringType::Internalized).unwrap();
     let ctor = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
     ctor.new_instance(scope, &[])
 }
@@ -94,7 +105,7 @@ pub(super) fn wm_get<'s>(
     wm: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let gk = v8::String::new(scope, "get").unwrap();
+    let gk = v8::String::new_from_one_byte(scope, b"get", v8::NewStringType::Internalized).unwrap();
     let gfn = Local::<v8::Function>::try_from(wm.get(scope, gk.into())?).ok()?;
     v8::tc_scope!(let tc, scope);
     gfn.call(tc, wm.into(), &[key])
@@ -106,7 +117,7 @@ pub(super) fn wm_set(
     key: Local<'_, v8::Value>,
     val: Local<'_, v8::Value>,
 ) {
-    let sk = v8::String::new(scope, "set").unwrap();
+    let sk = v8::String::new_from_one_byte(scope, b"set", v8::NewStringType::Internalized).unwrap();
     if let Some(sfn) = wm
         .get(scope, sk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())

@@ -6,8 +6,8 @@
 //! `__diting_cssomBump`.
 
 use super::anim_transition_d1n::{
-    anim_cannot_animate, animation_css_gate, cb_cancel_transitions, cb_schedule_transition,
-    css_seconds, js_parse_float, transition_check_one,
+    anim_cannot_animate, animation_css_gate, cancel_transitions_in_subtree, cb_cancel_transitions,
+    cb_schedule_transition, css_seconds, js_parse_float, transition_check_one,
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{
@@ -810,6 +810,14 @@ fn animation_check_in(
         let mut wlen: u32 = 1;
         let stamp = if solo {
             0
+        } else if !root.is_proxy() {
+            let pk =
+                v8::String::new_from_one_byte(tc, b"diting:ains", v8::NewStringType::Internalized)
+                    .unwrap();
+            let priv_k = v8::Private::for_api(tc, Some(pk));
+            root.get_private(tc, priv_k)
+                .and_then(|v| v.int32_value(tc))
+                .unwrap_or(0)
         } else {
             st_obj(tc, state, ST_ANIM_INSERT_STAMP)
                 .and_then(|wm| wm_get(tc, wm, root.into()))
@@ -1109,27 +1117,34 @@ unsafe extern "C" fn cb_anim_microtask_drain(info: *const FunctionCallbackInfo) 
     }
 }
 
-unsafe extern "C" fn cb_schedule_anim(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+fn schedule_anim_with_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Array>,
+    root: Local<'_, v8::Object>,
+    inserted: bool,
+    is_elem_known: bool,
+) {
+    if !is_elem_known
+        && !super::domcore_node_d2::is_element_proto_fast(scope, global, root)
+        && get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1)
+    {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(state) = read_state(scope, global, args.data()) else {
-        return;
-    };
-    let inserted = args.get(1).boolean_value(scope);
     if inserted {
         let g = st_i32(scope, state, ST_ANIM_INSERT_GEN) + 1;
         st_set_i32(scope, state, ST_ANIM_INSERT_GEN, g);
-        if let Some(wm) = st_obj(scope, state, ST_ANIM_INSERT_STAMP) {
-            let gv = v8::Integer::new(scope, g);
+        let gv = v8::Integer::new(scope, g);
+        if !root.is_proxy() {
+            let pk = v8::String::new_from_one_byte(
+                scope,
+                b"diting:ains",
+                v8::NewStringType::Internalized,
+            )
+            .unwrap();
+            let priv_k = v8::Private::for_api(scope, Some(pk));
+            let _ = root.set_private(scope, priv_k, gv.into());
+        } else if let Some(wm) = st_obj(scope, state, ST_ANIM_INSERT_STAMP) {
             wm_set(scope, wm, root.into(), gv.into());
         }
     }
@@ -1150,6 +1165,97 @@ unsafe extern "C" fn cb_schedule_anim(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, p, "then", &[mfn]);
         }
     }
+}
+
+pub(crate) fn schedule_anim_insert_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state_opt: Option<Local<'_, v8::Array>>,
+    root_v: Local<'_, v8::Value>,
+    is_elem_known: bool,
+) {
+    let Ok(root) = Local::<v8::Object>::try_from(root_v) else {
+        return;
+    };
+    if let Some(state) = state_opt {
+        schedule_anim_with_state(scope, global, state, root, true, is_elem_known);
+    } else {
+        let tv = v8::Boolean::new(scope, true);
+        let _ = call_global(
+            scope,
+            global,
+            "_scheduleAnimationCheck",
+            &[root_v, tv.into()],
+        );
+    }
+}
+
+pub(crate) fn cancel_anims_and_transitions_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state_opt: Option<Local<'_, v8::Array>>,
+    root_v: Local<'_, v8::Value>,
+    scan: Option<Local<'_, v8::Object>>,
+    bits: i32,
+    is_elem_known: bool,
+) {
+    let Some(state) = state_opt else {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        let _ = call_global(scope, global, "_cancelAnimationsInSubtree", &[root_v, nv]);
+        let _ = call_global(scope, global, "_cancelTransitionsInSubtree", &[root_v, nv]);
+        return;
+    };
+    let anim_active = st_map(scope, state, ST_ANIM_TRACKED).is_some_and(|m| m.size() > 0);
+    let trans_active = st_map(scope, state, ST_TRANS_TRACKED).is_some_and(|m| m.size() > 0);
+    if !anim_active && !trans_active {
+        return;
+    }
+    let Ok(root) = Local::<v8::Object>::try_from(root_v) else {
+        return;
+    };
+    let scan_set = if (bits & 0x400) != 0 {
+        scan.and_then(|sc| {
+            let ek = v8::String::new_from_one_byte(scope, b"e", v8::NewStringType::Internalized)
+                .unwrap();
+            let e_arr = sc
+                .get(scope, ek.into())
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            if e_arr.length() <= 1 {
+                return None;
+            }
+            let set = v8::Set::new(scope);
+            for i in 0..e_arr.length() {
+                if let Some(ev) = e_arr.get_index(scope, i) {
+                    let _ = set.add(scope, ev);
+                }
+            }
+            Local::<v8::Object>::try_from(Local::<v8::Value>::from(set)).ok()
+        })
+    } else {
+        None
+    };
+    if anim_active {
+        cancel_animations_in_subtree(scope, global, state, root, scan_set);
+    }
+    if trans_active {
+        cancel_transitions_in_subtree(scope, global, state, root, scan_set, is_elem_known);
+    }
+}
+
+unsafe extern "C" fn cb_schedule_anim(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(state) = read_state(scope, global, args.data()) else {
+        return;
+    };
+    let inserted = args.get(1).boolean_value(scope);
+    schedule_anim_with_state(scope, global, state, root, inserted, false);
 }
 
 unsafe extern "C" fn cb_cancel_anims(info: *const FunctionCallbackInfo) {
@@ -1257,6 +1363,7 @@ pub fn install_animation_lifecycle(
     state.set_index(scope, ST_ANIM_DRAINING_DEFERRED, f.into());
     state.set_index(scope, ST_TRANS_PENDING, s4.into());
     state.set_index(scope, ST_TRANS_TRACKED, m2.into());
+    super::domcore_node_d2::cache_anim_state(scope, global, state);
 
     let slot = alloc_patch_slot(scope, global, state.into());
     if let Some(dfn) = make_native_fn(scope, cb_drain_sweep_slice, "", 0, Some(slot)) {

@@ -72,6 +72,7 @@ pub mod domcore_elem_d2;
 pub mod domcore_elem_ext_d2;
 pub mod domcore_elem_query_d2;
 pub mod domcore_node_d2;
+pub mod domcore_scan_d2;
 pub mod domcore_sub_d2;
 pub mod domhit_prep_d1j;
 pub mod domparser_d1k;

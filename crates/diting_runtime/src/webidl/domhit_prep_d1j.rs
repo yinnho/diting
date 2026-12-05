@@ -1053,6 +1053,90 @@ fn prepare_stylesheet_links_in(
     }
 }
 
+pub(crate) fn prepare_inserted_subtree_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Value>,
+    scan: Local<'_, v8::Object>,
+    bits: i32,
+    anim_state: Option<Local<'_, v8::Array>>,
+    is_elem_known: bool,
+) {
+    if (bits & 0x001) == 0 || !root.boolean_value(scope) {
+        return;
+    }
+    if (bits & 0x080) != 0 {
+        let tv = v8::Boolean::new(scope, true);
+        let _ = call_global(
+            scope,
+            global,
+            "__upgradeCustomElementsIn",
+            &[root, tv.into(), scan.into()],
+        );
+    }
+    if (bits & 0x008) != 0 {
+        let sk =
+            v8::String::new_from_one_byte(scope, b"s", v8::NewStringType::Internalized).unwrap();
+        if let Some(s_arr) = scan
+            .get(scope, sk.into())
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            let mut scripts: Vec<Local<v8::Object>> = Vec::new();
+            let mut seen: HashSet<i64> = HashSet::new();
+            let slen = s_arr.length();
+            for i in 0..slen {
+                let Some(nv) = s_arr.get_index(scope, i) else {
+                    continue;
+                };
+                let n = nv.number_value(scope).unwrap_or(0.0);
+                let num_v = v8::Number::new(scope, n);
+                if let Some(script) = call_global(scope, global, "_wrapEl", &[num_v.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let snid = get_prop(scope, script, "_nid")
+                        .and_then(|v| v.integer_value(scope))
+                        .unwrap_or(0);
+                    if seen.insert(snid) {
+                        scripts.push(script);
+                    }
+                }
+            }
+            for script in scripts {
+                let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
+            }
+        }
+    }
+    if (bits & 0x010) != 0 {
+        let lk =
+            v8::String::new_from_one_byte(scope, b"l", v8::NewStringType::Internalized).unwrap();
+        if let Some(l_arr) = scan
+            .get(scope, lk.into())
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .filter(|a| a.length() > 0)
+        {
+            prepare_stylesheet_links_in(scope, global, root, true, l_arr.into());
+        }
+    }
+    if (bits & 0x020) != 0 {
+        let yk =
+            v8::String::new_from_one_byte(scope, b"y", v8::NewStringType::Internalized).unwrap();
+        if let Some(y_arr) = scan
+            .get(scope, yk.into())
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .filter(|a| a.length() > 0)
+        {
+            prepare_styles_in(scope, global, root, true, y_arr.into());
+        }
+    }
+    super::anim_lifecycle_d1n::schedule_anim_insert_direct(
+        scope,
+        global,
+        anim_state,
+        root,
+        is_elem_known,
+    );
+}
+
 unsafe extern "C" fn cb_prepare_inserted_subtree(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();

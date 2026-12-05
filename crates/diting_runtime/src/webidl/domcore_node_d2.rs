@@ -10,6 +10,10 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::bootstrap_d2::{bump_mutation_epoch, hide_own_underscore_props};
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_chardata_d2::install_node_tail_and_chardata;
+pub(crate) use super::domcore_scan_d2::post_insert_scan_reactions;
+use super::domcore_scan_d2::{
+    post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
+};
 use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
@@ -67,7 +71,7 @@ pub(crate) fn init_native_shadow_roots(
     else {
         return;
     };
-    let arr = v8::Array::new(scope, 4);
+    let arr = v8::Array::new(scope, 6);
     arr.set_index(scope, 0, ws.into());
     arr.set_index(scope, 1, has_fn);
     arr.set_index(scope, 2, add_fn);
@@ -76,36 +80,54 @@ pub(crate) fn init_native_shadow_roots(
     push_hide_list(scope, global, SR_WS_SLOT_KEY);
 }
 
+#[inline]
+pub(crate) fn sr_slot_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let k = istr(scope, SR_WS_SLOT_KEY.as_bytes());
+    global
+        .get(scope, k.into())
+        .and_then(|sv| read_patch_slot(scope, sv))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
 pub(crate) fn cache_element_proto(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     ep: Local<'_, v8::Object>,
 ) {
-    let k = istr(scope, SR_WS_SLOT_KEY.as_bytes());
-    if let Some(arr) = global
-        .get(scope, k.into())
-        .and_then(|sv| read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = sr_slot_arr(scope, global) {
         arr.set_index(scope, 3, ep.into());
     }
 }
 
-fn is_element_proto_fast(
+pub(crate) fn cache_anim_state(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) {
+    if let Some(arr) = sr_slot_arr(scope, global) {
+        arr.set_index(scope, 4, st.into());
+    }
+}
+
+pub(crate) fn cache_ir_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) {
+    if let Some(arr) = sr_slot_arr(scope, global) {
+        arr.set_index(scope, 5, st.into());
+    }
+}
+
+#[inline]
+fn has_proto_fast(
+    scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
+    ep: Local<'_, v8::Value>,
 ) -> bool {
-    let k = istr(scope, SR_WS_SLOT_KEY.as_bytes());
-    let Some(ep) = global
-        .get(scope, k.into())
-        .and_then(|sv| read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|arr| arr.get_index(scope, 3))
-        .filter(|v| v.is_object())
-    else {
-        return false;
-    };
     let mut cur = if let Ok(px) = Local::<v8::Proxy>::try_from(obj) {
         let mut t = px.get_target(scope);
         while let Ok(px2) = Local::<v8::Proxy>::try_from(t) {
@@ -131,6 +153,20 @@ fn is_element_proto_fast(
         cur = po.get_prototype(scope);
     }
     false
+}
+
+pub(crate) fn is_element_proto_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let Some(ep) = sr_slot_arr(scope, global)
+        .and_then(|arr| arr.get_index(scope, 3))
+        .filter(|v| v.is_object())
+    else {
+        return false;
+    };
+    has_proto_fast(scope, obj, ep)
 }
 
 pub(crate) fn is_native_shadow_root(
@@ -443,158 +479,6 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-fn post_remove_scan_reactions(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    node_w: Local<'_, v8::Value>,
-    scan: Option<Local<'_, v8::Object>>,
-) {
-    if let Some(sc) = scan {
-        let has_frames = get_prop(scope, global, "length")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            > 0
-            || get_prop(scope, global, "__diting_iframeDocCount")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0)
-                > 0;
-        if has_frames {
-            let _ = call_global(scope, global, "__diting_pruneRemovedFrames", &[sc.into()]);
-        }
-    }
-    let sc_arg: Local<v8::Value> = scan
-        .map(|s| s.into())
-        .unwrap_or_else(|| v8::null(scope).into());
-    let _ = call_global(
-        scope,
-        global,
-        "__disconnectCustomElementsIn",
-        &[node_w, sc_arg],
-    );
-    if let Some(sc) = scan {
-        let k_nd = istr(scope, b"nd");
-        if let Some(nd) = sc
-            .get(scope, k_nd.into())
-            .filter(|v| Local::<v8::Array>::try_from(*v).is_ok_and(|a| a.length() > 0))
-        {
-            let _ = call_global(scope, global, "_namedDelta", &[nd]);
-        }
-    }
-    let scan_set: Local<v8::Value> = if let Some(sc) = scan {
-        let k_e = istr(scope, b"e");
-        if let Some(e_arr) = sc
-            .get(scope, k_e.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .filter(|a| a.length() > 1)
-        {
-            let set = v8::Set::new(scope);
-            for i in 0..e_arr.length() {
-                if let Some(ev) = e_arr.get_index(scope, i) {
-                    let _ = set.add(scope, ev);
-                }
-            }
-            set.into()
-        } else {
-            v8::null(scope).into()
-        }
-    } else {
-        v8::null(scope).into()
-    };
-    let _ = call_global(
-        scope,
-        global,
-        "_cancelAnimationsInSubtree",
-        &[node_w, scan_set],
-    );
-    let _ = call_global(
-        scope,
-        global,
-        "_cancelTransitionsInSubtree",
-        &[node_w, scan_set],
-    );
-}
-
-fn in_iframe_doc_root(scope: &mut v8::PinScope<'_, '_>, node_w: Local<'_, v8::Value>) -> bool {
-    let mut cur = Local::<v8::Object>::try_from(node_w).ok();
-    for _ in 0..512 {
-        let Some(n) = cur else { return false };
-        if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
-            return true;
-        }
-        cur = get_prop(scope, n, "parentNode")
-            .filter(|v| !v.is_null_or_undefined())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    false
-}
-
-pub(crate) fn post_insert_scan_reactions(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    node_w: Local<'_, v8::Value>,
-    scan_v: Local<'_, v8::Value>,
-) {
-    let k_s = istr(scope, b"s");
-    let scan_ok = Local::<v8::Object>::try_from(scan_v)
-        .ok()
-        .filter(|o| o.get(scope, k_s.into()).is_some_and(|v| v.is_array()));
-    if let Some(sc) = scan_ok {
-        let k_mo = istr(scope, b"mo");
-        if sc
-            .get(scope, k_mo.into())
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            let _ = call_global(scope, global, "__moArm", &[]);
-        }
-        let k_mc = istr(scope, b"mc");
-        if sc
-            .get(scope, k_mc.into())
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            let _ = call_global(scope, global, "__disconnectMovedElements", &[sc.into()]);
-        }
-        let k_f = istr(scope, b"f");
-        if sc
-            .get(scope, k_f.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .is_some_and(|a| a.length() > 0)
-        {
-            let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sc.into()]);
-        } else if !get_prop(scope, sc, "c").is_some_and(|v| v.boolean_value(scope))
-            && get_prop(scope, global, "__diting_iframeDocCount")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0)
-                > 0
-            && in_iframe_doc_root(scope, node_w)
-        {
-            if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
-                let nid = nid_val(scope, no);
-                if let Some(sub) = call_global(scope, global, "_scanSubtree", &[nid])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .filter(|o| {
-                        o.get(scope, k_f.into())
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                            .is_some_and(|a| a.length() > 0)
-                    })
-                {
-                    let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
-                }
-            }
-        }
-        let k_nd = istr(scope, b"nd");
-        if let Some(nd) = sc
-            .get(scope, k_nd.into())
-            .filter(|v| Local::<v8::Array>::try_from(*v).is_ok_and(|a| a.length() > 0))
-        {
-            let _ = call_global(scope, global, "_namedDelta", &[nd]);
-        }
-    }
-    let sc_arg: Local<v8::Value> = scan_ok
-        .map(|s| s.into())
-        .unwrap_or_else(|| v8::null(scope).into());
-    let _ = call_global(scope, global, "__prepareInsertedSubtree", &[node_w, sc_arg]);
-}
-
 pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -689,12 +573,14 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
             &[cl.into(), nid, added.into(), old_children.into()],
         );
     }
+    let sr_arr = sr_slot_arr(scope, global);
     for (c, scan_ok) in removed {
-        if scan_ok.is_none() {
+        let Some(sc) = scan_ok else {
             continue;
-        }
+        };
+        let bits = scan_bits_of(scope, sc).unwrap_or(0x7ff);
         let w = wrap_node(scope, global, c);
-        post_remove_scan_reactions(scope, global, w, scan_ok);
+        post_remove_scan_reactions_ex(scope, global, sr_arr, w, Some(sc), bits, false);
     }
 }
 
@@ -857,8 +743,9 @@ fn is_unwrappable_fragment(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
+    is_elem: bool,
 ) -> bool {
-    if is_element_proto_fast(scope, global, node) {
+    if is_elem {
         return false;
     }
     get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(11)
@@ -889,12 +776,12 @@ pub(crate) fn collect_array_like<'s>(
 
 fn check_doc_single_element(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
     child: Local<'_, v8::Object>,
+    parent_is_elem: bool,
     mth: &str,
 ) -> bool {
-    if is_element_proto_fast(scope, global, parent) {
+    if parent_is_elem {
         return true;
     }
     if get_prop(scope, parent, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
@@ -983,7 +870,12 @@ unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let batch = args.get(1);
     let global = scope.get_current_context().global(scope);
-    if is_unwrappable_fragment(scope, global, c) {
+    let sr_arr = sr_slot_arr(scope, global);
+    let ep = sr_arr
+        .and_then(|a| a.get_index(scope, 3))
+        .filter(|v| v.is_object());
+    let c_is_elem = ep.is_some_and(|p| has_proto_fast(scope, c, p));
+    if is_unwrappable_fragment(scope, global, c, c_is_elem) {
         let kids = get_prop(scope, c, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
@@ -998,15 +890,20 @@ unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallbackInfo) {
         rv.set(c_v);
         return;
     }
-    if !check_doc_single_element(scope, global, this, c, "appendChild") {
+    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    if !check_doc_single_element(scope, this, c, this_is_elem, "appendChild") {
         return;
     }
     let pnid = nid_val(scope, this);
     let cnid = nid_val(scope, c);
-    let Some(scan_v) = call_global(scope, global, "_scanAppend", &[pnid, cnid, batch]) else {
+    let hint = cnid.int32_value(scope).map(|id| (id, c));
+    let is_batch = batch.boolean_value(scope);
+    let Some(scan_v) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, cnid, is_batch, hint)
+    else {
         return;
     };
-    post_insert_scan_reactions(scope, global, c_v, scan_v);
+    post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
     rv.set(c_v);
 }
 
@@ -1026,19 +923,33 @@ unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallbackInfo) {
         return;
     };
     let global = scope.get_current_context().global(scope);
+    let sr_arr = sr_slot_arr(scope, global);
+    let c_is_elem = sr_arr
+        .and_then(|a| a.get_index(scope, 3))
+        .filter(|v| v.is_object())
+        .is_some_and(|p| has_proto_fast(scope, c, p));
     let cnid = nid_val(scope, c);
-    let Some(scan_v) = call_global(scope, global, "_scanRemove", &[cnid, args.get(1)]) else {
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let is_batch = args.get(1).boolean_value(scope);
+    let Some(scan_v) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 2, cnid, undef, is_batch, None)
+    else {
         return;
     };
-    let scan_ok = Local::<v8::Object>::try_from(scan_v)
-        .ok()
-        .filter(|o| get_prop(scope, *o, "e").is_some_and(|e| e.is_array()));
-    if let Some(sc) = scan_ok {
-        if get_prop(scope, sc, "mo").is_some_and(|v| v.boolean_value(scope)) {
-            let _ = call_global(scope, global, "__moArm", &[]);
+    let mut bits = 0i32;
+    let scan_ok = Local::<v8::Object>::try_from(scan_v).ok().filter(|o| {
+        if let Some(b) = scan_bits_of(scope, *o) {
+            bits = b;
+            true
+        } else {
+            bits = 0x7ff;
+            get_prop(scope, *o, "e").is_some_and(|e| e.is_array())
         }
+    });
+    if (bits & 0x004) != 0 {
+        let _ = call_global(scope, global, "__moArm", &[]);
     }
-    post_remove_scan_reactions(scope, global, c_v, scan_ok);
+    post_remove_scan_reactions_ex(scope, global, sr_arr, c_v, scan_ok, bits, c_is_elem);
     rv.set(c_v);
 }
 
@@ -1063,7 +974,12 @@ unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallbackInfo) {
     };
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if is_unwrappable_fragment(scope, global, new_c) {
+    let sr_arr = sr_slot_arr(scope, global);
+    let ep = sr_arr
+        .and_then(|a| a.get_index(scope, 3))
+        .filter(|v| v.is_object());
+    let new_is_elem = ep.is_some_and(|p| has_proto_fast(scope, new_c, p));
+    if is_unwrappable_fragment(scope, global, new_c, new_is_elem) {
         let kids = get_prop(scope, new_c, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
@@ -1079,19 +995,23 @@ unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallbackInfo) {
         rv.set(old_v);
         return;
     }
-    let bt = v8::Boolean::new(scope, true);
     let nnid = nid_val(scope, new_c);
     let onid = nid_val(scope, old_c);
-    let Some(in_scan) = call_global(scope, global, "_scanInsertBefore", &[nnid, onid, bt.into()])
+    let hint = nnid.int32_value(scope).map(|id| (id, new_c));
+    let Some(in_scan) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, onid, true, hint)
     else {
         return;
     };
-    let Some(out_scan) = call_global(scope, global, "_scanRemove", &[onid, bt.into()]) else {
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let Some(out_scan) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 2, onid, undef, true, None)
+    else {
         return;
     };
-    let out_ok = Local::<v8::Object>::try_from(out_scan)
-        .ok()
-        .filter(|o| get_prop(scope, *o, "e").is_some_and(|e| e.is_array()));
+    let out_ok = Local::<v8::Object>::try_from(out_scan).ok().filter(|o| {
+        scan_bits_of(scope, *o).is_some() || get_prop(scope, *o, "e").is_some_and(|e| e.is_array())
+    });
     if let Some(sc) = out_ok {
         let _ = call_global(scope, global, "__diting_pruneRemovedFrames", &[sc.into()]);
     }
@@ -1141,7 +1061,7 @@ unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallbackInfo) {
             ],
         );
     }
-    post_insert_scan_reactions(scope, global, new_v, in_scan);
+    post_insert_scan_reactions_ex(scope, global, sr_arr, new_v, in_scan, new_is_elem);
     rv.set(old_v);
 }
 
@@ -1173,7 +1093,12 @@ unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallbackInfo) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if is_unwrappable_fragment(scope, global, n_o) {
+    let sr_arr = sr_slot_arr(scope, global);
+    let ep = sr_arr
+        .and_then(|a| a.get_index(scope, 3))
+        .filter(|v| v.is_object());
+    let n_is_elem = ep.is_some_and(|p| has_proto_fast(scope, n_o, p));
+    if is_unwrappable_fragment(scope, global, n_o, n_is_elem) {
         let kids = get_prop(scope, n_o, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
@@ -1195,15 +1120,20 @@ unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallbackInfo) {
         rv.set(n_v);
         return;
     }
-    if !check_doc_single_element(scope, global, this, n_o, "insertBefore") {
+    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    if !check_doc_single_element(scope, this, n_o, this_is_elem, "insertBefore") {
         return;
     }
     let nnid = nid_val(scope, n_o);
     let rnid = nid_val(scope, ref_o);
-    let Some(scan_v) = call_global(scope, global, "_scanInsertBefore", &[nnid, rnid, batch]) else {
+    let hint = nnid.int32_value(scope).map(|id| (id, n_o));
+    let is_batch = batch.boolean_value(scope);
+    let Some(scan_v) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, rnid, is_batch, hint)
+    else {
         return;
     };
-    post_insert_scan_reactions(scope, global, n_v, scan_v);
+    post_insert_scan_reactions_ex(scope, global, sr_arr, n_v, scan_v, n_is_elem);
     rv.set(n_v);
 }
 

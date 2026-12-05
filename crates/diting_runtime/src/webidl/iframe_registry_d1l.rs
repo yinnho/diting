@@ -1150,6 +1150,39 @@ unsafe extern "C" fn cb_prune_removed_frames(info: *const FunctionCallbackInfo) 
     }
 }
 
+pub(crate) fn has_registered_frames_in_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Array>,
+) -> bool {
+    if st
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .is_some_and(|a| a.length() > 0)
+    {
+        return true;
+    }
+    let Some(fregs) = st
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    else {
+        return false;
+    };
+    if fregs.size() <= 1 {
+        return false;
+    }
+    let regs_arr = fregs.as_array(scope);
+    for i in 0..regs_arr.length() {
+        if regs_arr
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .is_some_and(|r| r.length() > 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 4);
     let top_reg = v8::Array::new(scope, 0);
@@ -1159,6 +1192,7 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     state.set_index(scope, 0, top_reg.into());
     state.set_index(scope, 1, frame_regs.into());
     state.set_index(scope, 2, by_id.into());
+    super::domcore_node_d2::cache_ir_state(scope, global, state);
     if let Some(ops) = get_prop(scope, global, "Deno")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|d| get_prop(scope, d, "core"))

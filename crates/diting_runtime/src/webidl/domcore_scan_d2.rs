@@ -1,0 +1,189 @@
+//! Direct Rust post-scan reaction pipeline for native `Node` tree mutators.
+//!
+//! Consumes the bitmask (`k`) emitted by `ScanPayload::to_v8_object` so plain
+//! leaf/subtree mutations short-circuit quiescent subsystems (Custom Elements,
+//! iframes, named-access deltas, `<script>`/`<link>`/`<style>` prep, and
+//! inactive CSS animation/transition tracking) without bouncing through V8
+//! global function lookups.
+
+use v8::Local;
+
+use super::blob_form_d1e::{call_global, get_prop};
+use super::domcore_node_d2::{nid_val, sr_slot_arr};
+
+#[inline]
+fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
+    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
+}
+
+#[inline]
+pub(crate) fn scan_bits_of(
+    scope: &mut v8::PinScope<'_, '_>,
+    sc: Local<'_, v8::Object>,
+) -> Option<i32> {
+    let kk = istr(scope, b"k");
+    sc.get(scope, kk.into()).and_then(|v| v.int32_value(scope))
+}
+
+pub(crate) fn post_remove_scan_reactions_ex(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    node_w: Local<'_, v8::Value>,
+    scan: Option<Local<'_, v8::Object>>,
+    bits: i32,
+    is_elem_known: bool,
+) {
+    if let Some(sc) = scan {
+        let has_frames = sr_arr
+            .and_then(|a| a.get_index(scope, 5))
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .map(|ir| super::iframe_registry_d1l::has_registered_frames_in_state(scope, ir))
+            .unwrap_or_else(|| {
+                get_prop(scope, global, "length")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0)
+                    > 0
+            })
+            || get_prop(scope, global, "__diting_iframeDocCount")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0)
+                > 0;
+        if has_frames {
+            let _ = call_global(scope, global, "__diting_pruneRemovedFrames", &[sc.into()]);
+        }
+        if (bits & 0x080) != 0 {
+            let _ = call_global(
+                scope,
+                global,
+                "__disconnectCustomElementsIn",
+                &[node_w, sc.into()],
+            );
+        }
+        if (bits & 0x200) != 0 {
+            let k_nd = istr(scope, b"nd");
+            if let Some(nd) = sc.get(scope, k_nd.into()) {
+                let _ = call_global(scope, global, "_namedDelta", &[nd]);
+            }
+        }
+    } else {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
+    }
+    let anim_st = sr_arr
+        .and_then(|a| a.get_index(scope, 4))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    super::anim_lifecycle_d1n::cancel_anims_and_transitions_direct(
+        scope,
+        global,
+        anim_st,
+        node_w,
+        scan,
+        bits,
+        is_elem_known,
+    );
+}
+
+fn in_iframe_doc_root(scope: &mut v8::PinScope<'_, '_>, node_w: Local<'_, v8::Value>) -> bool {
+    let mut cur = Local::<v8::Object>::try_from(node_w).ok();
+    for _ in 0..512 {
+        let Some(n) = cur else { return false };
+        if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            return true;
+        }
+        cur = get_prop(scope, n, "parentNode")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    false
+}
+
+pub(crate) fn post_insert_scan_reactions_ex(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    node_w: Local<'_, v8::Value>,
+    scan_v: Local<'_, v8::Value>,
+    is_elem_known: bool,
+) {
+    let Ok(sc) = Local::<v8::Object>::try_from(scan_v) else {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        let _ = call_global(scope, global, "__prepareInsertedSubtree", &[node_w, nv]);
+        return;
+    };
+    let Some(bits) = scan_bits_of(scope, sc) else {
+        let k_s = istr(scope, b"s");
+        if !sc.get(scope, k_s.into()).is_some_and(|v| v.is_array()) {
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            let _ = call_global(scope, global, "__prepareInsertedSubtree", &[node_w, nv]);
+            return;
+        }
+        let _ = call_global(
+            scope,
+            global,
+            "__prepareInsertedSubtree",
+            &[node_w, sc.into()],
+        );
+        return;
+    };
+    if (bits & 0x004) != 0 {
+        let _ = call_global(scope, global, "__moArm", &[]);
+    }
+    if (bits & 0x002) != 0 {
+        let _ = call_global(scope, global, "__disconnectMovedElements", &[sc.into()]);
+    }
+    if (bits & 0x040) != 0 {
+        let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sc.into()]);
+    } else if (bits & 0x001) == 0
+        && get_prop(scope, global, "__diting_iframeDocCount")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            > 0
+        && in_iframe_doc_root(scope, node_w)
+    {
+        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            let nid = nid_val(scope, no);
+            let k_f = istr(scope, b"f");
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            if let Some(sub) =
+                super::dom_tokens_life_d1g::run_scan_op(scope, global, 3, nid, undef, false, None)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|o| {
+                        o.get(scope, k_f.into())
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                            .is_some_and(|a| a.length() > 0)
+                    })
+            {
+                let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
+            }
+        }
+    }
+    if (bits & 0x200) != 0 {
+        let k_nd = istr(scope, b"nd");
+        if let Some(nd) = sc.get(scope, k_nd.into()) {
+            let _ = call_global(scope, global, "_namedDelta", &[nd]);
+        }
+    }
+    let anim_st = sr_arr
+        .and_then(|a| a.get_index(scope, 4))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    super::domhit_prep_d1j::prepare_inserted_subtree_direct(
+        scope,
+        global,
+        node_w,
+        sc,
+        bits,
+        anim_st,
+        is_elem_known,
+    );
+}
+
+pub(crate) fn post_insert_scan_reactions(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node_w: Local<'_, v8::Value>,
+    scan_v: Local<'_, v8::Value>,
+) {
+    let sr_arr = sr_slot_arr(scope, global);
+    post_insert_scan_reactions_ex(scope, global, sr_arr, node_w, scan_v, false);
+}

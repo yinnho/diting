@@ -425,28 +425,26 @@ pub(super) fn transition_check_one(
     wm_set(scope, tlast, el.into(), now_obj.into());
 }
 
-pub(super) unsafe extern "C" fn cb_cancel_transitions(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let Some(state) = read_state(scope, global, args.data()) else {
-        return;
-    };
+pub(super) fn cancel_transitions_in_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Array>,
+    root: Local<'_, v8::Object>,
+    scan_set: Option<Local<'_, v8::Object>>,
+    is_elem_known: bool,
+) {
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
     if tracked.size() == 0 {
         return;
     }
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+    if !is_elem_known
+        && !super::domcore_node_d2::is_element_proto_fast(scope, global, root)
+        && get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1)
+    {
         return;
     }
-    let scan_set = Local::<v8::Object>::try_from(args.get(1)).ok();
     let flat = tracked.as_array(scope);
     let len = flat.length();
     let mut i = 0u32;
@@ -506,6 +504,22 @@ pub(super) unsafe extern "C" fn cb_cancel_transitions(info: *const FunctionCallb
         }
         let _ = tracked.delete(scope, nid);
     }
+}
+
+pub(super) unsafe extern "C" fn cb_cancel_transitions(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let scan_set = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let global = scope.get_current_context().global(scope);
+    let Some(state) = read_state(scope, global, args.data()) else {
+        return;
+    };
+    cancel_transitions_in_subtree(scope, global, state, root, scan_set, false);
 }
 
 pub(super) unsafe extern "C" fn cb_schedule_transition(info: *const FunctionCallbackInfo) {

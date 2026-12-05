@@ -847,18 +847,47 @@ fn is_weak_ref(
     super::value_families::is_instance_of_global(scope, global, val, "WeakRef")
 }
 
+#[inline]
+fn istr_lt<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
+    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
+}
+
+#[inline]
+fn wr_priv_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> (Local<'s, v8::Private>, Local<'s, v8::Private>) {
+    let wr_k = istr_lt(scope, b"diting:wr");
+    let is_k = istr_lt(scope, b"diting:iswr");
+    (
+        v8::Private::for_api(scope, Some(wr_k)),
+        v8::Private::for_api(scope, Some(is_k)),
+    )
+}
+
 fn cache_live_lookup<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     nid: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let cache =
-        get_prop(scope, global, "_cacheRef").and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let ck = istr_lt(scope, b"_cacheRef");
+    let cache = global
+        .get(scope, ck.into())
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
     let e = cache.get(scope, nid)?;
     if e.is_undefined() {
         return None;
     }
-    if is_weak_ref(scope, global, e) {
+    let (_, is_wr_priv) = wr_priv_keys(scope);
+    let is_wr = if let Ok(eo) = Local::<v8::Object>::try_from(e) {
+        if !eo.is_proxy() && eo.has_private(scope, is_wr_priv).unwrap_or(false) {
+            true
+        } else {
+            is_weak_ref(scope, global, e)
+        }
+    } else {
+        false
+    };
+    if is_wr {
         if let Ok(wr) = Local::<v8::Object>::try_from(e) {
             if let Some(w) = call_method(scope, wr, "deref", &[]) {
                 if !w.is_undefined() {
@@ -970,6 +999,202 @@ unsafe extern "C" fn cb_wrap_birth(info: *const FunctionCallbackInfo) {
     rv.set(w);
 }
 
+pub(crate) fn wrap_promote_scan(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    scan: Local<'_, v8::Object>,
+    hint_node: Option<(i32, Local<'_, v8::Object>)>,
+) {
+    let ak = istr_lt(scope, b"a");
+    let Some(arr) = scan
+        .get(scope, ak.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = arr.length();
+    if len == 0 {
+        return;
+    }
+    let ck = istr_lt(scope, b"_cacheRef");
+    let Some(cache) = global
+        .get(scope, ck.into())
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return;
+    };
+    let (_, is_wr_priv) = wr_priv_keys(scope);
+    if len == 1 {
+        if let (Some((hnid, hobj)), Some(nid)) = (hint_node, arr.get_index(scope, 0)) {
+            if nid.int32_value(scope) == Some(hnid) {
+                if let Some(eo) = cache
+                    .get(scope, nid)
+                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
+                {
+                    if !eo.is_proxy() && eo.has_private(scope, is_wr_priv).unwrap_or(false) {
+                        let _ = cache.set(scope, nid, hobj.into());
+                        return;
+                    }
+                    if !eo.is_proxy() {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+    let dk = istr_lt(scope, b"deref");
+    for i in 0..len {
+        let Some(nid) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Some(e) = cache.get(scope, nid) else {
+            continue;
+        };
+        let Ok(eo) = Local::<v8::Object>::try_from(e) else {
+            continue;
+        };
+        let is_wr = if !eo.is_proxy() && eo.has_private(scope, is_wr_priv).unwrap_or(false) {
+            true
+        } else {
+            is_weak_ref(scope, global, e)
+        };
+        if is_wr {
+            if let Some(dfn) = eo
+                .get(scope, dk.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(w) = dfn.call(scope, eo.into(), &[]) {
+                    if !w.is_undefined() {
+                        let _ = cache.set(scope, nid, w);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn wrap_demote_scan(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    scan: Local<'_, v8::Object>,
+) {
+    let ak = istr_lt(scope, b"a");
+    let Some(arr) = scan
+        .get(scope, ak.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = arr.length();
+    if len == 0 {
+        return;
+    }
+    let ck = istr_lt(scope, b"_cacheRef");
+    let Some(cache) = global
+        .get(scope, ck.into())
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return;
+    };
+    let (wr_priv, is_wr_priv) = wr_priv_keys(scope);
+    let mut wr_ctor: Option<Local<v8::Function>> = None;
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    for i in 0..len {
+        let Some(nid) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Some(e) = cache.get(scope, nid) else {
+            continue;
+        };
+        let Ok(eo) = Local::<v8::Object>::try_from(e) else {
+            continue;
+        };
+        if !eo.is_proxy() {
+            if eo.has_private(scope, is_wr_priv).unwrap_or(false) {
+                continue;
+            }
+            if let Some(cached_wr) = eo.get_private(scope, wr_priv).filter(|v| v.is_object()) {
+                let _ = cache.set(scope, nid, cached_wr);
+                continue;
+            }
+        } else if is_weak_ref(scope, global, e) {
+            continue;
+        }
+        let ctor = match wr_ctor {
+            Some(c) => c,
+            None => {
+                let wk = istr_lt(scope, b"WeakRef");
+                let Some(c) = global
+                    .get(scope, wk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                else {
+                    return;
+                };
+                wr_ctor = Some(c);
+                c
+            }
+        };
+        if let Some(wr) = ctor.new_instance(scope, &[e]) {
+            let _ = wr.set_private(scope, is_wr_priv, tv);
+            if !eo.is_proxy() {
+                let _ = eo.set_private(scope, wr_priv, wr.into());
+            }
+            let _ = cache.set(scope, nid, wr.into());
+        }
+    }
+}
+
+pub(crate) fn run_scan_op<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    kind: i32,
+    a0: Local<'_, v8::Value>,
+    a1: Local<'_, v8::Value>,
+    batch: bool,
+    hint_node: Option<(i32, Local<'_, v8::Object>)>,
+) -> Option<Local<'s, v8::Value>> {
+    let ok = istr_lt(scope, b"_OPS");
+    let ops = global
+        .get(scope, ok.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let op_bytes: &[u8] = match kind {
+        0 => b"op_scan_append",
+        1 => b"op_scan_insert_before",
+        2 => b"op_scan_remove",
+        3 => b"op_scan_subtree",
+        _ => return None,
+    };
+    let fk = istr_lt(scope, op_bytes);
+    let op_fn = ops
+        .get(scope, fk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let scan_val = match kind {
+        0 | 1 => {
+            let b = v8::Boolean::new(scope, batch);
+            op_fn.call(scope, ops.into(), &[a0, a1, b.into()])?
+        }
+        2 => {
+            let b = v8::Boolean::new(scope, batch);
+            op_fn.call(scope, ops.into(), &[a0, b.into()])?
+        }
+        3 => op_fn.call(scope, ops.into(), &[a0])?,
+        _ => return None,
+    };
+    if kind != 3 {
+        super::bootstrap_d2::bump_mutation_epoch(scope, global);
+    }
+    if let Ok(scan_obj) = Local::<v8::Object>::try_from(scan_val) {
+        match kind {
+            0 | 1 => wrap_promote_scan(scope, global, scan_obj, hint_node),
+            2 => wrap_demote_scan(scope, global, scan_obj),
+            _ => {}
+        }
+    }
+    Some(scan_val)
+}
+
 unsafe extern "C" fn cb_wrap_promote(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -978,35 +1203,8 @@ unsafe extern "C" fn cb_wrap_promote(info: *const FunctionCallbackInfo) {
     let Ok(scan) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    let Some(a_v) = get_prop(scope, scan, "a") else {
-        return;
-    };
-    let Ok(arr) = Local::<v8::Array>::try_from(a_v) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
-    let Some(cache) =
-        get_prop(scope, global, "_cacheRef").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
-        return;
-    };
-    for i in 0..arr.length() {
-        let Some(nid) = arr.get_index(scope, i) else {
-            continue;
-        };
-        let Some(e) = cache.get(scope, nid) else {
-            continue;
-        };
-        if is_weak_ref(scope, global, e) {
-            if let Ok(wr) = Local::<v8::Object>::try_from(e) {
-                if let Some(w) = call_method(scope, wr, "deref", &[]) {
-                    if !w.is_undefined() {
-                        let _ = cache.set(scope, nid, w);
-                    }
-                }
-            }
-        }
-    }
+    wrap_promote_scan(scope, global, scan, None);
 }
 
 unsafe extern "C" fn cb_wrap_demote(info: *const FunctionCallbackInfo) {
@@ -1017,36 +1215,8 @@ unsafe extern "C" fn cb_wrap_demote(info: *const FunctionCallbackInfo) {
     let Ok(scan) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    let Some(a_v) = get_prop(scope, scan, "a") else {
-        return;
-    };
-    let Ok(arr) = Local::<v8::Array>::try_from(a_v) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
-    let Some(cache) =
-        get_prop(scope, global, "_cacheRef").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(wr_ctor) =
-        get_prop(scope, global, "WeakRef").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    for i in 0..arr.length() {
-        let Some(nid) = arr.get_index(scope, i) else {
-            continue;
-        };
-        let Some(e) = cache.get(scope, nid) else {
-            continue;
-        };
-        if !e.is_undefined() && !is_weak_ref(scope, global, e) {
-            if let Some(wr) = wr_ctor.new_instance(scope, &[e]) {
-                let _ = cache.set(scope, nid, wr.into());
-            }
-        }
-    }
+    wrap_demote_scan(scope, global, scan);
 }
 
 pub fn install_wrap_lifetime(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

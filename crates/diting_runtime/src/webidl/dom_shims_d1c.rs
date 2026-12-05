@@ -74,13 +74,7 @@ fn make_string_set<'s>(scope: &mut v8::PinScope<'s, '_>, items: &[&str]) -> Loca
 }
 
 fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let ek = v8::String::new(scope, "_ditingMutationEpoch").unwrap();
-    let cur = global
-        .get(scope, ek.into())
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let next = v8::Number::new(scope, cur + 1.0);
-    global.set(scope, ek.into(), next.into());
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
 }
 
 // ---------------------------------------------------------------------------
@@ -519,57 +513,22 @@ unsafe extern "C" fn cb_scan_op(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let kind = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let ok = v8::String::new(scope, "_OPS").unwrap();
-    let Some(ops) = global
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
+    let batch = match kind {
+        0 | 1 => args.get(2).boolean_value(scope),
+        2 => args.get(1).boolean_value(scope),
+        _ => false,
     };
-    let (op_name, hook_name, mutates) = match kind {
-        0 => ("op_scan_append", Some("_wrapPromote"), true),
-        1 => ("op_scan_insert_before", Some("_wrapPromote"), true),
-        2 => ("op_scan_remove", Some("_wrapDemote"), true),
-        3 => ("op_scan_subtree", None, false),
-        _ => return,
-    };
-    let fk = v8::String::new(scope, op_name).unwrap();
-    let Some(op_fn) = ops
-        .get(scope, fk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let scan = match kind {
-        0 | 1 => {
-            let b = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
-            op_fn.call(scope, ops.into(), &[args.get(0), args.get(1), b.into()])
-        }
-        2 => {
-            let b = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
-            op_fn.call(scope, ops.into(), &[args.get(0), b.into()])
-        }
-        3 => op_fn.call(scope, ops.into(), &[args.get(0)]),
-        _ => None,
-    };
-    let Some(scan_val) = scan else {
-        return;
-    };
-    if mutates {
-        bump_mutation_epoch(scope, global);
+    if let Some(scan_val) = super::dom_tokens_life_d1g::run_scan_op(
+        scope,
+        global,
+        kind,
+        args.get(0),
+        args.get(1),
+        batch,
+        None,
+    ) {
+        ReturnValue::from_function_callback_info(info).set(scan_val);
     }
-    if let Some(hk) = hook_name {
-        let k = v8::String::new(scope, hk).unwrap();
-        if let Some(hf) = global
-            .get(scope, k.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            if hf.call(scope, global.into(), &[scan_val]).is_none() {
-                return;
-            }
-        }
-    }
-    ReturnValue::from_function_callback_info(info).set(scan_val);
 }
 
 pub fn install_scan_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
