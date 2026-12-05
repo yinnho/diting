@@ -17,26 +17,20 @@ crates/diting_cssparser/** linguist-vendored
 crates/diting_selectors/** linguist-vendored
 crates/diting_swash/** linguist-vendored
 crates/diting_taffy/** linguist-vendored
+crates/diting_xpath/** linguist-vendored
+crates/diting_urlpattern/** linguist-vendored
 
 # Partial upstream intake embedded in a first-party crate.
 crates/diting_layout/src/image/jpeg_encode.rs linguist-vendored
 
-# Checked-in generated JavaScript/runtime artifacts. Their sources of truth are
-# the generators, specs, and pinned truth inputs under tools/webplatform/.
-crates/diting_js/js/platform/gen/*.gen.js linguist-generated
-crates/diting_js/js/platform_bundle.js linguist-generated
-crates/diting_js/js/global_surface.js linguist-generated
-crates/diting_js/js/canvas_face.js linguist-generated
-crates/diting_js/js/window_order.js linguist-generated
-crates/diting_js/js/stub_members.js linguist-generated
-crates/diting_js/js/font_metrics.js linguist-generated
+# Checked-in generated Rust WebIDL tables and font-metrics runtime artifacts.
+# Their sources of truth are the generators and pinned truth inputs under
+# tools/webplatform/ (verified by tools/webplatform/check_fresh.sh).
+crates/diting_js/src/webapi/*_gen.rs linguist-generated
 crates/diting_js/js/font_metrics_index.json linguist-generated
 crates/diting_js/js/font_metrics_data.zst linguist-generated
-crates/diting_js/js/webgl_ext.js linguist-generated
-crates/diting_js/js/sym_fix.js linguist-generated
-crates/diting_js/js/svg_filters.js linguist-generated
-crates/diting_js/js/shape_fix.js linguist-generated
-crates/diting_js/js/method_ladders.js linguist-generated
-crates/diting_js/js/lift_own.js linguist-generated
-crates/diting_js/js/internal_names.js linguist-generated
-crates/diting_js/js/hide_priv.js linguist-generated
+
+# Chrome truth-capture probes and test-only target-site JS fixtures (evaluated
+# inside V8 during conformance/WAF tests, not first-party product source).
+tools/webplatform/chrome/*-probe.js linguist-documentation
+crates/diting_page/tests/*.js linguist-documentation

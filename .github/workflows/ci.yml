@@ -58,9 +58,9 @@ jobs:
         run: cargo test -p diting_swash -p diting_taffy --doc
 
   webplatform-fresh:
-    # JS-PLATFORM-ARCH M0: generated JS must equal what the checked-in
-    # generators emit from the checked-in Chrome truth (and the truth files
-    # must not drift silently). Seconds, no Rust toolchain.
+    # Generated WebIDL Rust tables and font artifacts must equal what the
+    # checked-in generators emit from the checked-in Chrome truth (and the truth
+    # files must not drift silently). Seconds, no Rust toolchain.
     name: webplatform generated files fresh
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -76,22 +76,6 @@ jobs:
         run: |
           python3 tools/apply_chrome_target.py --check
           python3 tools/check_coherence.py
-
-  webplatform-deps:
-    # JS-PLATFORM-ARCH M1: static dependency ratchet over the snapshot scripts
-    # (load-time forward refs, TDZ, late-minted internal names, cross-file
-    # load-time / prototype coupling may only go DOWN vs baseline.json).
-    name: JS platform dependency ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install analyzer deps (pinned, lockfile committed)
-        working-directory: tools/webplatform/analyze
-        run: npm ci --no-audit --no-fund
-      - name: Ratchet
-        working-directory: tools/webplatform/analyze
-        run: node analyze.mjs --check baseline.json
 
   clippy:
     # #27: lint gate. The disallowed list lives in clippy.toml, the enforcement
