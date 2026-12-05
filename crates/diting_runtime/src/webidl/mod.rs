@@ -152,9 +152,15 @@ pub mod value_families;
 pub mod videoframe_d1j;
 pub mod webapi_shims_d1c;
 pub mod webapi_takeovers;
+pub mod webgaps_core_d1n;
+pub mod webgaps_css_cookie_d1n;
+pub mod webgaps_rtc_d1n;
 pub mod webgl_d1n;
 pub mod webgl_ext_d1n;
 pub mod webgl_tables_d1n;
+pub mod webrtc_media_d1n;
+pub mod webrtc_pc_d1n;
+pub mod webrtc_sats_d1n;
 pub mod websocket_d1k;
 pub mod window_console_d1f;
 pub mod window_shims_d1d;
@@ -314,7 +320,9 @@ pub use webapi_takeovers::{
     install_idb_version_change_event, install_interest_for, install_native_clone_hooks,
     install_range_lift, install_text_cue, install_video_color_space,
 };
+pub use webgaps_css_cookie_d1n::install_web_api_gaps;
 pub use webgl_d1n::install_webgl;
+pub use webrtc_sats_d1n::install_webrtc;
 pub use websocket_d1k::install_websocket;
 pub use window_console_d1f::{
     install_console_face, install_error_report, install_location_face, install_scroll_family,

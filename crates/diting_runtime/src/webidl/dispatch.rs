@@ -165,6 +165,12 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::perf_api_d1n::perf_api_external_refs());
     refs.extend(super::xhr_d1n::xhr_external_refs());
     refs.extend(super::xhr_gate_d1n::xhr_gate_external_refs());
+    refs.extend(super::webrtc_media_d1n::webrtc_media_external_refs());
+    refs.extend(super::webrtc_pc_d1n::webrtc_pc_external_refs());
+    refs.extend(super::webrtc_sats_d1n::webrtc_sats_external_refs());
+    refs.extend(super::webgaps_core_d1n::webgaps_core_external_refs());
+    refs.extend(super::webgaps_rtc_d1n::webgaps_rtc_external_refs());
+    refs.extend(super::webgaps_css_cookie_d1n::webgaps_css_cookie_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

@@ -73,19 +73,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // (刀97) generated per-glyph canvas advance tables (Chrome 145 macOS
     // truth); measureText reads globalThis.__ditingFontMetrics at call time.
     ("font_metrics.js", include_str!("js/font_metrics.js")),
-    // Phase D1g + D1h: `install_cssom_sheets` + `install_pointer_touch` run in native
-    // Rust right after `font_metrics.js` (retired `cssom_sheets.js`, `pointer_touch.js`).
-    // #252 god-file ratchet split: the fetch family moved out of
-    // bootstrap.js wholesale. Its top level only declares bindings; every
-    // helper it references (_docBase, __recordFetchTiming, Headers…) is
-    // touched at call time, by which point bootstrap.js has run. Must
-    // precede xhr.js, whose send() rides __ditingFetchShim.
-    ("webrtc.js", include_str!("js/webrtc.js")),
-    // Phase D1a–D1n-2: `install_location_nav`..`install_fetch` + `install_audio_and_speech` +
-    // `install_worker` + `install_media_source` + `install_iframe_realm` +
-    // `install_range_selection` run in native Rust right after `webrtc.js` (retired 14 JS files
-    // incl. `fetch.js`, `audio.js`, `worker.js`, `media_source.js`, `iframe_realm.js`,
-    // `range_selection.js`).
+    // Phase D1g + D1h + D1n-3b: `install_cssom_sheets` + `install_pointer_touch` +
+    // `install_webrtc` + `install_location_nav`..`install_range_selection` run in native Rust
+    // right after `font_metrics.js` (retired `cssom_sheets.js`, `pointer_touch.js`, `webrtc.js`
+    // + 14 earlier JS files).
     ("indexeddb.js", include_str!("js/indexeddb.js")),
     // Phase C + D1c: `install_cookie_gate` + all 24 Phase C native WebIDL APIs
     // run in native Rust right after `indexeddb.js` (retired `cookie_gate.js` +
@@ -94,13 +85,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Touches _OPS and __diting_clone_hooks only at call time; basic
     // getRandomValues/randomUUID stay in bootstrap.
     ("crypto_subtle.js", include_str!("js/crypto_subtle.js")),
-    // Phase B3b–D1n-3a: `install_ed25519` + `install_xhr` + `install_domparser` +
-    // `install_performance` + `apply_window_faces`..`install_adopted_sheets` run in native
-    // Rust right after `crypto_subtle.js` (retired `ed25519.js`, `xhr.js`, `domparser.js`,
-    // `performance.js` + 9 earlier JS files).
-    ("web_api_gaps.js", include_str!("js/web_api_gaps.js")),
-    // Phase D1m-1: `install_typedom_math` runs in native Rust right after
-    // `web_api_gaps.js` (retired `typedom_math.js`).
+    // Phase B3b–D1n-3b: `install_ed25519`..`install_adopted_sheets` + `install_web_api_gaps` +
+    // `install_typedom_math` run in native Rust right after `crypto_subtle.js` (retired
+    // `web_api_gaps.js`, `typedom_math.js` + 13 earlier JS files).
     // 刀59: the SVG root face — SVGSVGElement's 34 missing members + 3 zoom
     // statics, and the real storage the face reaches through (the legacy SVG
     // value types were stub shells). After web_api_gaps so the minted shells
@@ -451,8 +438,7 @@ fn main() {
         ("font_metrics.js", |cs, global| {
             diting_runtime::webidl::install_cssom_sheets(cs, global);
             diting_runtime::webidl::install_pointer_touch(cs, global);
-        }),
-        ("webrtc.js", |cs, global| {
+            diting_runtime::webidl::install_webrtc(cs, global);
             diting_runtime::webidl::install_location_nav(cs, global);
             diting_runtime::webidl::install_list_reflect(cs, global);
             diting_runtime::webidl::install_details_summary(cs, global);
@@ -509,8 +495,7 @@ fn main() {
             diting_runtime::webidl::apply_interface_sweep(cs, global);
             diting_runtime::webidl::install_css_rules(cs, global);
             diting_runtime::webidl::install_adopted_sheets(cs, global);
-        }),
-        ("web_api_gaps.js", |cs, global| {
+            diting_runtime::webidl::install_web_api_gaps(cs, global);
             diting_runtime::webidl::install_typedom_math(cs, global);
         }),
         ("svg_root.js", |cs, global| {
