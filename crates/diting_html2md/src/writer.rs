@@ -270,7 +270,8 @@ impl<'a> Writer<'a> {
             }
             let next_ch = iter.peek().map(|&(_, c)| c);
             match ch {
-                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
+                '`' => self.output.push_str("&#96;"),
+                '\\' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -376,7 +377,8 @@ impl<'a> Writer<'a> {
         self.output.push_str("![");
         for ch in clean_attribute(alt) {
             match ch {
-                '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '$' => {
+                '`' => self.output.push_str("&#96;"),
+                '\\' | '[' | ']' | '*' | '_' | '<' | '>' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -662,6 +664,7 @@ impl<'a> Writer<'a> {
                     '&' => self.output.push_str("&amp;"),
                     '<' => self.output.push_str("&lt;"),
                     '>' => self.output.push_str("&gt;"),
+                    '`' => self.output.push_str("&#96;"),
                     ch if ch.is_ascii_punctuation() => {
                         self.output.push('\\');
                         self.output.push(ch);
@@ -740,6 +743,9 @@ fn destination(output: &mut String, href: &str, title: Option<&str>) {
                     output.push(ch);
                 }
                 '&' => output.push_str("&amp;"),
+                '<' => output.push_str("&lt;"),
+                '>' => output.push_str("&gt;"),
+                '`' => output.push_str("&#96;"),
                 _ => output.push(ch),
             }
         }
@@ -753,4 +759,94 @@ fn clean_attribute(value: &str) -> impl Iterator<Item = char> + '_ {
         .filter(|word| !word.is_empty())
         .enumerate()
         .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{convert, Dom, NodeKind};
+
+    struct TestNode {
+        kind: NodeKind<'static>,
+        kids: Vec<usize>,
+        attrs: Vec<(&'static str, &'static str)>,
+    }
+
+    struct MiniDom {
+        nodes: Vec<TestNode>,
+    }
+
+    impl Dom for MiniDom {
+        type NodeId = usize;
+        fn node_kind(&self, n: usize) -> NodeKind<'_> {
+            self.nodes[n].kind
+        }
+        fn first_child(&self, n: usize) -> Option<usize> {
+            self.nodes[n].kids.first().copied()
+        }
+        fn next_sibling(&self, n: usize) -> Option<usize> {
+            self.nodes.iter().find_map(|nd| {
+                let pos = nd.kids.iter().position(|&c| c == n)?;
+                nd.kids.get(pos + 1).copied()
+            })
+        }
+        fn children(&self, n: usize) -> impl Iterator<Item = usize> {
+            self.nodes[n].kids.clone().into_iter()
+        }
+        fn attribute(&self, n: usize, name: &str) -> Option<&str> {
+            self.nodes[n]
+                .attrs
+                .iter()
+                .find_map(|&(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
+        }
+    }
+
+    #[test]
+    fn literal_backticks_and_link_title_delimiters_use_character_references() {
+        let node = |kind, kids, attrs| TestNode { kind, kids, attrs };
+        let dom = MiniDom {
+            nodes: vec![
+                node(NodeKind::Document, vec![1], vec![]),
+                node(NodeKind::Element("p"), vec![2, 3, 5, 6], vec![]),
+                node(NodeKind::Text("quote `tick` and "), vec![], vec![]),
+                node(
+                    NodeKind::Element("a"),
+                    vec![4],
+                    vec![
+                        ("href", "https://example.test/commit"),
+                        ("title", "fix `parse` by <dev@example.test>"),
+                    ],
+                ),
+                node(NodeKind::Text("commit"), vec![], vec![]),
+                node(
+                    NodeKind::Element("img"),
+                    vec![],
+                    vec![("src", "https://example.test/a.png"), ("alt", "alt `x`")],
+                ),
+                node(NodeKind::Element("code"), vec![7], vec![]),
+                node(NodeKind::Text("<script>"), vec![], vec![]),
+            ],
+        };
+        let md = convert(&dom, 0);
+        assert!(
+            md.contains("quote &#96;tick&#96; and "),
+            "prose literal backticks must use &#96;: {md}"
+        );
+        assert!(
+            md.contains("\"fix &#96;parse&#96; by &lt;dev@example.test&gt;\""),
+            "link title must escape backticks and angle brackets: {md}"
+        );
+        assert!(
+            md.contains("![alt &#96;x&#96;]"),
+            "image alt backticks must use &#96;: {md}"
+        );
+        assert!(
+            md.contains("`<script>`"),
+            "genuine code spans keep backtick delimiters: {md}"
+        );
+        assert_eq!(
+            md.matches('`').count(),
+            2,
+            "only real code-span delimiters may emit raw backticks: {md}"
+        );
+    }
 }

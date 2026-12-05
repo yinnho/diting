@@ -250,10 +250,8 @@ async fn navigate_with_recovery(
     );
     page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     page.inner.set_pump_task_watchdog_ms(Some(8_000));
-    if req.layout {
-        page.inner
-            .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
-    }
+    page.inner
+        .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
 
     let nav_progress = page.inner.nav_progress();
     let nav_result = if starve_ms > 0 {
@@ -313,9 +311,10 @@ async fn navigate_with_recovery(
                 || msg.contains("TimedOut")
                 || msg.contains("timed out")
                 || msg.contains("Connection refused")
+                || msg.contains("SendRequest")
                 || msg.contains("error sending request")
                 || msg.contains("upstream proxy");
-            if transport && direct_leg && proxy_configured {
+            if transport && !req.use_proxy && proxy_configured {
                 tracing::info!(url = %req.url, "fetch: direct transport error; retrying through proxy");
                 let cause = format!("direct navigation failed ({msg})");
                 (page, browser) =
@@ -481,6 +480,16 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                         break;
                     }
                 }
+            }
+
+            // When `layout: true` is requested, warm geometry BEFORE the
+            // readiness/stability loop so `IntersectionObserver`-gated lazy
+            // demos, tables, and code blocks observe real viewport boxes and
+            // mount inside `wait_dom_stable` rather than after extraction.
+            if req.layout {
+                let _ = page.evaluate(
+                    "void(document.documentElement&&document.documentElement.scrollHeight)",
+                );
             }
 
             let deadline_ms = req

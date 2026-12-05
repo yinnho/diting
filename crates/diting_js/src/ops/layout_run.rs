@@ -92,14 +92,33 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         for el in els {
             let meta = dom.with_node(el, |n| {
                 let tag = n.as_element()?.local.to_ascii_lowercase();
+                if &*tag == "link" && n.get_attribute("disabled").is_some() {
+                    return None;
+                }
                 Some((
                     tag,
                     n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
                     n.get_attribute("href").map(|v| v.to_string()),
+                    n.get_attribute("media")
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
+                        .map(|m| m.to_string()),
                 ))
             });
-            let Some((tag, rel, href)) = meta.flatten() else {
+            let Some((tag, rel, href, media)) = meta.flatten() else {
                 continue;
+            };
+            let push_sheet = |out: &mut String, body: &str, media: Option<&str>| {
+                if let Some(mq) = media {
+                    out.push_str("@media ");
+                    out.push_str(mq);
+                    out.push_str(" {\n");
+                    out.push_str(body);
+                    out.push_str("\n}\n");
+                } else {
+                    out.push_str(body);
+                    out.push('\n');
+                }
             };
             match &*tag {
                 "style" => {
@@ -111,15 +130,16 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                         .get(&format!("\u{0}style:{}", el.raw()))
                         .and_then(|v| v.strip_prefix('\u{2}'))
                     {
-                        Some(edited) => css.push_str(edited),
-                        None => css.push_str(&dom.text_content(el)),
+                        Some(edited) => push_sheet(&mut css, edited, media.as_deref()),
+                        None => push_sheet(&mut css, &dom.text_content(el), media.as_deref()),
                     }
-                    css.push('\n');
                 }
                 "link" => {
-                    let is_sheet = rel
-                        .as_deref()
-                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "stylesheet"));
+                    let is_sheet = rel.as_deref().is_some_and(|r| {
+                        let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
+                        let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
+                        has_sheet && !is_alt
+                    });
                     if !is_sheet {
                         continue;
                     }
@@ -132,8 +152,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                         .map(|u| u.to_string());
                     let Some(abs) = abs else { continue };
                     if let Some(body) = gs.ext_sheets.borrow().get(&abs) {
-                        css.push_str(body);
-                        css.push('\n');
+                        push_sheet(&mut css, body, media.as_deref());
                     }
                 }
                 _ => {}

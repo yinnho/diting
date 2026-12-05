@@ -16,6 +16,31 @@ impl Page {
     /// DOM + `<slot>` projection, loaded `<iframe>` subdocuments with their own
     /// base URLs, live form control values, and optional CSS selector scoping.
     pub fn export_rendered_markdown(&mut self, selector: Option<&str>) -> String {
+        if selector.map(str::trim).is_none_or(str::is_empty)
+            && self.content_type().eq_ignore_ascii_case("text/plain")
+        {
+            if let Some(plain) = self
+                .with_dom(|dom| {
+                    let body = dom.query_selector("body").ok().flatten()?;
+                    let children = dom.children(body);
+                    if children.len() == 1
+                        && dom
+                            .with_node(children[0], |n| {
+                                n.as_element()
+                                    .is_some_and(|el| el.local.as_str().eq_ignore_ascii_case("pre"))
+                            })
+                            .unwrap_or(false)
+                    {
+                        Some(dom.text_content(children[0]))
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+            {
+                return plain;
+            }
+        }
         let (base_url_str, frame_map) = self.collect_frame_map_and_base(true);
         let styles = self.js.as_ref().and_then(|js| js.export_markdown_styles());
         self.with_dom(|dom| {
@@ -951,6 +976,20 @@ mod tests {
         assert!(
             md.contains("Open Popover Text") && md.contains("Visible Heading"),
             "showPopover() must match :popover-open and remain visible: {md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_plain_document_exports_unwrapped_markdown_body() {
+        let mut page = crate::page::tests::test_page();
+        page.navigate("data:text/plain,RFC%209110%0A%0A1.%20Introduction%0APlain%20text%20body.")
+            .await
+            .unwrap();
+        assert_eq!(page.content_type(), "text/plain");
+        let md = page.export_rendered_markdown(None);
+        assert_eq!(
+            md, "RFC 9110\n\n1. Introduction\nPlain text body.",
+            "text/plain document must not be wrapped in code fences: {md}"
         );
     }
 }

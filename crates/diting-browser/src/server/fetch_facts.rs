@@ -6,8 +6,8 @@
 /// of render.rs::collect_media (the Tier-1 static twin) — keep the two in
 /// sync when adding a source.
 pub(super) const MEDIA_PROBE: &str = r#"(function(){
-var out=[],seen={};
-function add(u,base){if(!u)return;u=String(u).trim();if(!u||u.indexOf('data:')===0)return;try{if(base)u=new URL(u,base).href}catch(e){}if(seen[u])return;seen[u]=1;out.push(u)}
+var out=[],seen={},sawBlobMedia=false;
+function add(u,base){if(!u)return;u=String(u).trim();if(!u||u.indexOf('data:')===0||u.indexOf('blob:')===0)return;try{if(base)u=new URL(u,base).href}catch(e){}if(seen[u])return;seen[u]=1;out.push(u)}
 function plain(el,names,base){for(var i=0;i<names.length;i++){var v=el.getAttribute(names[i]);if(v)add(v,base)}}
 function srcset(el,names,base){for(var i=0;i<names.length;i++){var v=el.getAttribute(names[i]);if(!v)continue;var parts=v.split(',');for(var j=0;j<parts.length;j++){var p=parts[j].trim().split(/\s+/)[0];if(p)add(p,base)}}}
 function scan(root,base){
@@ -15,7 +15,7 @@ function scan(root,base){
   var ms=root.querySelectorAll('meta[property="og:image"],meta[name="og:image"],meta[name="twitter:image"],meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"]');
   for(var i=0;i<ms.length;i++){add(ms[i].getAttribute('content'),base)}
   var vs=root.querySelectorAll('video,audio,video source,audio source');
-  for(var i=0;i<vs.length;i++){var v=vs[i];add(v.currentSrc,base);add(v.src,base);plain(v,['src','data-src','poster'],base)}
+  for(var i=0;i<vs.length;i++){var v=vs[i];if((v.currentSrc&&String(v.currentSrc).indexOf('blob:')===0)||(v.src&&String(v.src).indexOf('blob:')===0))sawBlobMedia=true;add(v.currentSrc,base);add(v.src,base);plain(v,['src','data-src','poster'],base)}
   var imgs=root.querySelectorAll('img');
   for(var i=0;i<imgs.length;i++){var im=imgs[i];add(im.currentSrc,base);plain(im,['src','data-src','data-original','data-lazy-src'],base);srcset(im,['srcset','data-srcset'],base)}
   var srcs=root.querySelectorAll('picture source');
@@ -26,6 +26,13 @@ function scan(root,base){
   for(var i=0;i<frms.length&&i<20;i++){try{var d=frms[i].contentDocument;if(d)scan(d,d.baseURI||base)}catch(e){}}
 }
 scan(document,document.baseURI||location.href);
+if(sawBlobMedia&&typeof performance!=='undefined'&&performance.getEntriesByType){
+  var entries=performance.getEntriesByType('resource')||[];
+  for(var k=0;k<entries.length;k++){
+    var name=entries[k]&&entries[k].name;
+    if(name&&/\.(?:m3u8|mpd|mp4|webm|mov|m4v)(?:[?#]|$)/i.test(name)){add(name,null)}
+  }
+}
 return JSON.stringify(out)})()"#;
 
 /// Parse the MEDIA_PROBE result (a JSON string of URLs) into the response's

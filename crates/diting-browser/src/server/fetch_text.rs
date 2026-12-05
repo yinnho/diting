@@ -50,6 +50,13 @@ const SOON_WORK_MS: u64 = 3_500;
 /// Non-short pages and interval/storm pages never enter this branch.
 const DELAYED_SHELL_GRACE_MS: u64 = 11_000;
 
+/// Maximum hold on a non-short page (`>= SHORT_TEXT_CHARS`) while active
+/// scripted `fetch()`/XHR or dynamic chunk/script requests are still in flight.
+const IN_FLIGHT_NET_GRACE_MS: u64 = 3_500;
+/// Active scripted fetch age cap for `in_flight_network` so long-poll/SSE
+/// connections older than 5s never block extraction.
+const IN_FLIGHT_NET_MAX_AGE_MS: u64 = 5_000;
+
 /// A body under [`SHORT_TEXT_CHARS`]. Byte length is only a fast path:
 /// anything past four bytes per character cannot still be short, and a
 /// pure-ASCII page never pays for a char walk.
@@ -71,6 +78,7 @@ struct ReadinessSignals {
     router_outlet_empty: bool,
     main_outlet_empty: bool,
     pending_module: bool,
+    in_flight_network: bool,
     soon_work: bool,
     delayed_oneshot: bool,
 }
@@ -116,6 +124,11 @@ fn decide_readiness(signals: ReadinessSignals, elapsed: std::time::Duration) -> 
     if signals.main_outlet_empty {
         return ReadinessDecision::Wait("main_outlet_empty");
     }
+    if signals.in_flight_network
+        && elapsed < std::time::Duration::from_millis(IN_FLIGHT_NET_GRACE_MS)
+    {
+        return ReadinessDecision::Wait("in_flight_network");
+    }
     if !signals.text_short {
         return ReadinessDecision::Ready;
     }
@@ -147,6 +160,15 @@ fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> Readines
         .js
         .as_ref()
         .is_some_and(|js| js.has_pending_module_load());
+    let now_ms = diting::diting_net::client::epoch_ms();
+    let in_flight_network =
+        page.inner
+            .scripted_in_flight()
+            .iter()
+            .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < IN_FLIGHT_NET_MAX_AGE_MS)
+            || page.inner.js.as_ref().is_some_and(|js| {
+                js.has_pending_dynamic_imports() || js.has_pending_dynamic_scripts()
+            });
     let expr = format!(
         "(function(){{\
             var ro=document.querySelectorAll('router-outlet');\
@@ -179,7 +201,8 @@ fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> Readines
         router_outlet_empty: (mask & 1) != 0,
         main_outlet_empty: (mask & 2) != 0,
         pending_module,
-        soon_work: pending_module || (mask & 4) != 0,
+        in_flight_network,
+        soon_work: pending_module || in_flight_network || (mask & 4) != 0,
         delayed_oneshot: (mask & 8) != 0,
     }
 }
@@ -295,8 +318,8 @@ mod tests {
 
     use super::{
         decide_readiness, rendered_text_is_short, ReadinessDecision, ReadinessSignals,
-        DELAYED_SHELL_GRACE_MS, EMPTY_TEXT_GRACE_MS, MAIN_OUTLET_GRACE_MS, ROUTE_SHELL_GRACE_MS,
-        SHELL_BYTES,
+        DELAYED_SHELL_GRACE_MS, EMPTY_TEXT_GRACE_MS, IN_FLIGHT_NET_GRACE_MS, MAIN_OUTLET_GRACE_MS,
+        ROUTE_SHELL_GRACE_MS, SHELL_BYTES,
     };
 
     #[test]
@@ -316,6 +339,7 @@ mod tests {
             router_outlet_empty: false,
             main_outlet_empty: false,
             pending_module: false,
+            in_flight_network: false,
             soon_work: false,
             delayed_oneshot: false,
         };
@@ -421,6 +445,20 @@ mod tests {
         };
         assert_eq!(
             decide_readiness(delayed_long, Duration::ZERO),
+            ReadinessDecision::Ready
+        );
+
+        let inflight_long = ReadinessSignals {
+            in_flight_network: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(inflight_long, Duration::from_millis(500)),
+            ReadinessDecision::Wait("in_flight_network")
+        );
+        assert_eq!(
+            decide_readiness(inflight_long, Duration::from_millis(IN_FLIGHT_NET_GRACE_MS)),
             ReadinessDecision::Ready
         );
     }

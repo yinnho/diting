@@ -623,6 +623,7 @@ fn escape_character(ch: char, output: &mut String) {
         '<' => output.push_str("&lt;"),
         '>' => output.push_str("&gt;"),
         '"' => output.push_str("&quot;"),
+        '`' => output.push_str("&#96;"),
         '\n' => output.push_str("&#10;"),
         '\r' => output.push_str("&#13;"),
         _ => output.push(ch),
