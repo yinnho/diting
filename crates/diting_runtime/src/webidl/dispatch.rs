@@ -174,6 +174,18 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::canvas2d_text_d1o::canvas2d_text_external_refs());
     refs.extend(super::canvas2d_draw_d1o::canvas2d_draw_external_refs());
     refs.extend(super::canvas2d_elem_d1o::canvas2d_elem_external_refs());
+    refs.extend(super::idb_keys_d1p::idb_keys_external_refs());
+    refs.extend(super::idb_range_d1p::idb_range_external_refs());
+    refs.extend(super::idb_tx_d1p::idb_tx_external_refs());
+    refs.extend(super::idb_cursor_d1p::idb_cursor_external_refs());
+    refs.extend(super::idb_store_d1p::idb_store_external_refs());
+    refs.extend(super::idb_db_index_d1p::idb_db_index_external_refs());
+    refs.extend(super::idb_factory_d1p::idb_factory_external_refs());
+    refs.extend(super::crypto_keys_d1p::crypto_keys_external_refs());
+    refs.extend(super::crypto_asym_d1p::crypto_asym_external_refs());
+    refs.extend(super::crypto_cipher_kdf_d1p::crypto_cipher_kdf_external_refs());
+    refs.extend(super::crypto_sign_gen_d1p::crypto_sign_gen_external_refs());
+    refs.extend(super::crypto_subtle_d1p::crypto_subtle_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

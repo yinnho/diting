@@ -4,31 +4,5 @@
     "__accRo",
     "__ditingReorderProto",
     "_markNativeProto"
-  ],
-  "crypto_subtle.js": [
-    "b64urlToBytes",
-    "bytesToB64url",
-    "checkKeyUsages",
-    "checkUsageStrings",
-    "ecMaterial",
-    "ecUsagesFor",
-    "ecdsaUnflat",
-    "jwkMemberBytes",
-    "jwkRequire",
-    "jwkValidateCommon",
-    "keyAlgorithmFor",
-    "keyBytes",
-    "makeKey",
-    "normalizeAlgo",
-    "normalizeHash",
-    "requireEcdsaUsages",
-    "requireHashParam",
-    "rsaFace",
-    "rsaGenerateKey",
-    "rsaImportKey",
-    "rsaMaterial",
-    "rsaUnflat",
-    "runOp",
-    "subtleCipher"
   ]
 }

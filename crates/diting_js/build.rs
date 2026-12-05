@@ -60,21 +60,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // the epoch let (the mutation choke point) and publishes _ditingEpochNow
     // so the snapshot staleness read stays live.
     ("computed_style.js", include_str!("js/computed_style.js")),
-    // Phase D1a–D1o: `install_image_bitmap`..`install_path2d` + `install_canvas2d` +
-    // `install_videoframe` + `install_webgl` + `install_cssom_sheets`..`install_range_selection`
-    // run in native Rust right after `computed_style.js` (retired `canvas2d.js`,
-    // `font_metrics.js`, `webrtc.js` + 78 earlier JS files).
-    ("indexeddb.js", include_str!("js/indexeddb.js")),
-    // Phase C + D1c: `install_cookie_gate` + all 24 Phase C native WebIDL APIs
-    // run in native Rust right after `indexeddb.js` (retired `cookie_gate.js` +
-    // all 60 `platform/` modules + `platform_bundle.js`).
-    // Ratchet split: crypto.subtle / CryptoKey left bootstrap.js wholesale.
-    // Touches _OPS and __diting_clone_hooks only at call time; basic
-    // getRandomValues/randomUUID stay in bootstrap.
-    ("crypto_subtle.js", include_str!("js/crypto_subtle.js")),
-    // Phase B3b–D1n-3b: `install_ed25519`..`install_adopted_sheets` + `install_web_api_gaps` +
-    // `install_typedom_math` run in native Rust right after `crypto_subtle.js` (retired
-    // `web_api_gaps.js`, `typedom_math.js` + 13 earlier JS files).
+    // Phase B–D1p: 112+ native Rust installers (`install_image_bitmap`..`install_indexeddb` +
+    // Phase C WebIDL APIs + `install_crypto_subtle` + `install_ed25519`..`install_typedom_math`)
+    // run in exact load order right after `computed_style.js` (retired `indexeddb.js`,
+    // `crypto_subtle.js`, `canvas2d.js`, `font_metrics.js`, `webrtc.js`, `platform/` + 93 JS files).
     // 刀59: the SVG root face — SVGSVGElement's 34 missing members + 3 zoom
     // statics, and the real storage the face reaches through (the legacy SVG
     // value types were stub shells). After web_api_gaps so the minted shells
@@ -437,8 +426,7 @@ fn main() {
             diting_runtime::webidl::install_media_source(cs, global);
             diting_runtime::webidl::install_iframe_realm(cs, global);
             diting_runtime::webidl::install_range_selection(cs, global);
-        }),
-        ("indexeddb.js", |cs, global| {
+            diting_runtime::webidl::install_indexeddb(cs, global);
             diting_runtime::webidl::install_cookie_gate(cs, global);
             diting_runtime::webidl::install_prelude_bridge(cs, global);
             diting_runtime::webidl::install_event_subclasses(cs, global);
@@ -464,8 +452,7 @@ fn main() {
             diting_runtime::webidl::install_domsmall_api(cs, global);
             diting_runtime::webidl::install_htmlmedia_api(cs, global);
             diting_runtime::webidl::install_htmlreflect_api(cs, global, webapi_reflect::PLAN);
-        }),
-        ("crypto_subtle.js", |cs, global| {
+            diting_runtime::webidl::install_crypto_subtle(cs, global);
             diting_runtime::webidl::install_ed25519(cs, global);
             diting_runtime::webidl::install_xhr(cs, global);
             diting_runtime::webidl::install_domparser(cs, global);
