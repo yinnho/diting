@@ -783,6 +783,22 @@ pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate
     }
 }
 
+#[diting_op]
+pub(super) fn op_set_popover_open(state: &OpState, nid: i32, open: bool) {
+    let nid = NodeId::new(nid.max(0) as u32);
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    if let Some(dom) = &gs.dom {
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(nid) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        dom.set_popover_open(nid, open);
+    }
+}
+
 /// Single-source scroll offsets: viewport root lives in `SharedState::scroll_offset`
 /// (screenshot) or `DomTree::scroll_offsets`, and element scrollers live in
 /// `DomTree::scroll_offsets`. No JS `_scrollLeft`/`_scrollTop` mirror exists.

@@ -1095,9 +1095,11 @@ pub(crate) fn export_computed_styles_map<R>(
     f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>) -> R,
 ) -> Option<R> {
     let epoch = dom.layout_epoch();
-    // Always bypass the burst window at final Markdown export so every DOM
-    // mutation settled right before extraction gets fresh computed styles.
+    // Always bypass both the OnDemand burst window and the Mock 600-node
+    // cascade freeze at final Markdown export so every DOM mutation and
+    // stylesheet settled right before extraction gets fresh computed styles.
     gs.last_layout_solve_at.set(None);
+    gs.mock_cascade_done.set(false);
     ensure_layout_run_needed(gs, dom, epoch, None);
     if gs.layout_policy.uses_real_layout() {
         gs.layout_cache

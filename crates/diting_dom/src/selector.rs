@@ -109,6 +109,8 @@ pub enum PseudoClass {
     /// Selectors-4 state pseudo-class (open pickers are not modelled, same
     /// posture as :hover before the interaction layer landed).
     Open,
+    /// HTML Popover API `:popover-open` state pseudo-class.
+    PopoverOpen,
     /// #333: `:dir(rtl)` / `:dir(ltr)` — resolved directionality, not the
     /// raw attribute (an `ltr` child inside an `rtl` ancestor is `:dir(rtl)`
     /// until its own `dir` overrides).
@@ -154,6 +156,7 @@ impl ToCss for PseudoClass {
             PseudoClass::ReadOnly => dest.write_str(":read-only"),
             PseudoClass::ReadWrite => dest.write_str(":read-write"),
             PseudoClass::Open => dest.write_str(":open"),
+            PseudoClass::PopoverOpen => dest.write_str(":popover-open"),
             PseudoClass::Dir { rtl: true } => dest.write_str(":dir(rtl)"),
             PseudoClass::Dir { rtl: false } => dest.write_str(":dir(ltr)"),
             PseudoClass::Target => dest.write_str(":target"),
@@ -228,6 +231,7 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "read-write" => Ok(PseudoClass::ReadWrite),
             // #333: :open is a bare Selectors-4 state pseudo-class.
             "open" => Ok(PseudoClass::Open),
+            "popover-open" => Ok(PseudoClass::PopoverOpen),
             "target" => Ok(PseudoClass::Target),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
@@ -818,9 +822,19 @@ impl<'a> Element for DomElement<'a> {
                 .tree
                 .with_node(self.node_id, |n| {
                     n.as_element().is_some_and(|e| {
-                        matches!(e.local.as_str(), "details" | "dialog")
-                            && n.get_attribute("open").is_some()
+                        (matches!(e.local.as_str(), "details" | "dialog")
+                            && n.get_attribute("open").is_some())
+                            || (n.get_attribute("popover").is_some()
+                                && self.tree.is_popover_open(self.node_id))
                     })
+                })
+                .unwrap_or(false),
+            PseudoClass::PopoverOpen => self
+                .tree
+                .with_node(self.node_id, |n| {
+                    n.as_element().is_some()
+                        && n.get_attribute("popover").is_some()
+                        && self.tree.is_popover_open(self.node_id)
                 })
                 .unwrap_or(false),
             // #333: :dir() matches RESOLVED directionality — the nearest dir

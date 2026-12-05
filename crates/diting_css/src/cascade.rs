@@ -115,14 +115,22 @@ pub fn cascade_element(
         list_style_type: ua_list_style(tag),
         ..Default::default()
     };
-    // HTML UA: `dialog:not([open]) { display: none }`. The seed is still a
-    // UA value, so a later author `display` replaces it and clears
-    // `display_from_ua`. An open dialog keeps the block default.
-    if tag.eq_ignore_ascii_case("dialog")
-        && !tree
-            .with_node(node_id, |n| n.get_attribute("open").is_some())
-            .unwrap_or(false)
-    {
+    // HTML UA: `dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }`.
+    // The seed is still a UA value, so a later author `display` replaces it and clears
+    // `display_from_ua`. An open dialog or showing popover keeps the block default.
+    let is_dialog = tag.eq_ignore_ascii_case("dialog");
+    let (has_open_attr, has_popover_attr) = tree
+        .with_node(node_id, |n| {
+            (
+                n.get_attribute("open").is_some(),
+                n.get_attribute("popover").is_some(),
+            )
+        })
+        .unwrap_or((false, false));
+    let closed_dialog = is_dialog && !has_open_attr;
+    let closed_popover =
+        has_popover_attr && !(is_dialog && has_open_attr) && !tree.is_popover_open(node_id);
+    if closed_dialog || closed_popover {
         style.display = Some(Display::None);
     }
     if let Some((px, line)) = ua_border(tag) {

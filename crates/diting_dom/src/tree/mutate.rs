@@ -392,6 +392,7 @@ impl DomTree {
                 // Slot recycle safety: the freed NodeId can come back as a
                 // different node — its scroll offset must not follow it.
                 inner.scroll_offsets.remove(&id);
+                inner.open_popovers.remove(&id);
             }
         }
     }

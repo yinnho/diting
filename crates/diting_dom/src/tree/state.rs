@@ -211,4 +211,27 @@ impl DomTree {
     pub fn scroll_gen(&self) -> u64 {
         self.inner.borrow().scroll_gen
     }
+
+    pub fn is_popover_open(&self, id: NodeId) -> bool {
+        self.inner.borrow().open_popovers.contains(&id)
+    }
+
+    pub fn set_popover_open(&self, id: NodeId, open: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = if open {
+                inner.open_popovers.insert(id)
+            } else {
+                inner.open_popovers.remove(&id)
+            };
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
 }

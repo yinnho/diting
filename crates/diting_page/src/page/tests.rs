@@ -168,7 +168,7 @@ fn local_http_server_bytes(routes: Vec<(&'static str, u16, &'static str, Vec<u8>
     port
 }
 
-fn test_page() -> Page {
+pub(super) fn test_page() -> Page {
     let context = Arc::new(BrowserContext::with_storage_and_network(
         "test".into(),
         None,

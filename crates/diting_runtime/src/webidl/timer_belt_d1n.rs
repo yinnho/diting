@@ -375,6 +375,12 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
 
             let w = v8::Object::new(scope);
             let hlen = st_vec(scope, st, ST_HEAP).map(|h| h.length()).unwrap_or(0);
+            let iv_len = st
+                .get_index(scope, ST_INTERVALS)
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .map(|s| s.size() as u32)
+                .unwrap_or(0);
+            let wh_ivs = v8::Integer::new_from_unsigned(scope, iv_len);
             let armed_d = sc_f64(scope, sc, "timerArmed");
             let armed_in: Local<v8::Value> = if armed_d == f64::INFINITY {
                 v8::null(scope).into()
@@ -395,6 +401,7 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
             let wh_pa = v8::Number::new(scope, n_pa);
             let wh_rd = v8::Number::new(scope, n_rd);
             set_prop(scope, w, "heap", wh_len.into());
+            set_prop(scope, w, "intervals", wh_ivs.into());
             set_prop(scope, w, "armedIn", armed_in);
             set_prop(scope, w, "patrol", wh_pat.into());
             set_prop(scope, w, "wakes", wh_wk.into());

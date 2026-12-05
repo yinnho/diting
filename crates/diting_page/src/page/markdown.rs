@@ -931,4 +931,26 @@ mod tests {
             "table must stay clean after suppressing hidden markers and measure row: {md}"
         );
     }
+
+    #[tokio::test]
+    async fn closed_popover_is_hidden_and_show_popover_reveals_it() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><body>\
+            <div id='menu' popover='auto'><a href='/p'>Closed Menu Item</a></div>\
+            <div id='openpop' popover='manual'>Open Popover Text</div>\
+            <main><h1>Visible Heading</h1></main>\
+            <script>document.getElementById('openpop').showPopover();</script>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            !md.contains("Closed Menu Item"),
+            "closed [popover] must be hidden by UA display:none: {md}"
+        );
+        assert!(
+            md.contains("Open Popover Text") && md.contains("Visible Heading"),
+            "showPopover() must match :popover-open and remain visible: {md}"
+        );
+    }
 }

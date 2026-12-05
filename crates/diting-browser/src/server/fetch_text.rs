@@ -44,6 +44,11 @@ const MAIN_OUTLET_GRACE_MS: u64 = 8_000;
 /// `settle_quiet` window. A 3s delayed paint is still pending; a 5s
 /// heartbeat is not, so the grace does not idle out on analytics timers.
 const SOON_WORK_MS: u64 = 3_500;
+/// Extended grace for a short shell (`< SHORT_TEXT_CHARS`) that has a small
+/// number of pending one-shot `setTimeout`s (`1..=4`, zero `setInterval`s)
+/// within 11s — e.g. intentional delayed-render pages (`setTimeout(render, 10000)`).
+/// Non-short pages and interval/storm pages never enter this branch.
+const DELAYED_SHELL_GRACE_MS: u64 = 11_000;
 
 /// A body under [`SHORT_TEXT_CHARS`]. Byte length is only a fast path:
 /// anything past four bytes per character cannot still be short, and a
@@ -67,6 +72,7 @@ struct ReadinessSignals {
     main_outlet_empty: bool,
     pending_module: bool,
     soon_work: bool,
+    delayed_oneshot: bool,
 }
 
 impl ReadinessSignals {
@@ -79,6 +85,8 @@ impl ReadinessSignals {
             ROUTE_SHELL_GRACE_MS
         } else if self.main_outlet_empty {
             MAIN_OUTLET_GRACE_MS
+        } else if self.text_short && self.delayed_oneshot {
+            DELAYED_SHELL_GRACE_MS
         } else {
             EMPTY_TEXT_GRACE_MS
         };
@@ -113,12 +121,16 @@ fn decide_readiness(signals: ReadinessSignals, elapsed: std::time::Duration) -> 
     }
     // Title-only shells (< SHELL_BYTES) keep pumping for the whole grace.
     // A quiet short page past SHELL_BYTES with filled outlets exits at once.
-    if signals.text_bytes >= SHELL_BYTES && !signals.soon_work && !signals.unfilled() {
+    if signals.text_bytes >= SHELL_BYTES
+        && !signals.soon_work
+        && !signals.delayed_oneshot
+        && !signals.unfilled()
+    {
         return ReadinessDecision::Ready;
     }
     if signals.router_outlet_empty {
         ReadinessDecision::Wait("router_outlet_empty")
-    } else if signals.soon_work {
+    } else if signals.soon_work || signals.delayed_oneshot {
         ReadinessDecision::Wait("soon_work")
     } else {
         ReadinessDecision::Wait("short_shell")
@@ -146,7 +158,10 @@ fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> Readines
             var m=document.querySelector('main,[role=main]');\
             var mEmpty=!!m&&((m.innerText||'').replace(/\\s+/g,' ').trim().length<40);\
             var quiet=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet({SOON_WORK_MS}):true;\
-            return (rEmpty?1:0)|(mEmpty?2:0)|(!quiet?4:0);\
+            var st=globalThis.__MT_STATE?globalThis.__MT_STATE():null;\
+            var w=st&&st.wheel;\
+            var dly=!!(w&&w.heap>0&&w.heap<=4&&!w.intervals&&w.armedIn!==null&&w.armedIn<={DELAYED_SHELL_GRACE_MS});\
+            return (rEmpty?1:0)|(mEmpty?2:0)|(!quiet?4:0)|(dly?8:0);\
         }})()"
     );
     let mask = page.evaluate(&expr).as_u64().unwrap_or(0);
@@ -157,6 +172,7 @@ fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> Readines
         main_outlet_empty: (mask & 2) != 0,
         pending_module,
         soon_work: pending_module || (mask & 4) != 0,
+        delayed_oneshot: (mask & 8) != 0,
     }
 }
 
@@ -271,7 +287,8 @@ mod tests {
 
     use super::{
         decide_readiness, rendered_text_is_short, ReadinessDecision, ReadinessSignals,
-        EMPTY_TEXT_GRACE_MS, MAIN_OUTLET_GRACE_MS, ROUTE_SHELL_GRACE_MS, SHELL_BYTES,
+        DELAYED_SHELL_GRACE_MS, EMPTY_TEXT_GRACE_MS, MAIN_OUTLET_GRACE_MS, ROUTE_SHELL_GRACE_MS,
+        SHELL_BYTES,
     };
 
     #[test]
@@ -292,6 +309,7 @@ mod tests {
             main_outlet_empty: false,
             pending_module: false,
             soon_work: false,
+            delayed_oneshot: false,
         };
         // Long filled page is immediately ready.
         assert_eq!(
@@ -371,6 +389,31 @@ mod tests {
         assert_eq!(
             decide_readiness(angular_shell, Duration::from_millis(10_000)),
             ReadinessDecision::Wait("router_outlet_empty")
+        );
+
+        // Short shell with a pending one-shot delayed timer waits up to DELAYED_SHELL_GRACE_MS,
+        // while a non-short page ignores delayed_oneshot and exits immediately.
+        let delayed_short = ReadinessSignals {
+            text_bytes: 260,
+            text_short: true,
+            delayed_oneshot: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(delayed_short, Duration::from_millis(8_000)),
+            ReadinessDecision::Wait("soon_work")
+        );
+        assert_eq!(
+            decide_readiness(delayed_short, Duration::from_millis(DELAYED_SHELL_GRACE_MS)),
+            ReadinessDecision::GraceExpired
+        );
+        let delayed_long = ReadinessSignals {
+            delayed_oneshot: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(delayed_long, Duration::ZERO),
+            ReadinessDecision::Ready
         );
     }
 }

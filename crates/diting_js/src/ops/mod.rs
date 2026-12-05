@@ -131,6 +131,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_set_live_checked(),
         dom::op_get_live_indeterminate(),
         dom::op_set_live_indeterminate(),
+        dom::op_set_popover_open(),
         dom::op_get_scroll_x(),
         dom::op_get_scroll_y(),
         dom::op_set_scroll_x(),

@@ -7,7 +7,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::domcore_elem_box_d2::install_element_box_and_mutators;
 use super::domcore_elem_query_d2::install_element_aria_and_shadow;
-use super::domcore_node_d2::nid_val;
+use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
@@ -386,6 +386,21 @@ unsafe extern "C" fn cb_popover_timer(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn sync_popover_open(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    open: bool,
+) {
+    let nid = nid_val(scope, el);
+    if nid.is_number() {
+        if let Some(ops) = ops_obj(scope, global) {
+            let bv = v8::Boolean::new(scope, open);
+            let _ = call_method(scope, ops, "op_set_popover_open", &[nid, bv.into()]);
+        }
+    }
+}
+
 pub(crate) fn popover_type_maybe_changed(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -404,6 +419,7 @@ pub(crate) fn popover_type_maybe_changed(
         }
         let hs = v8_str(scope, "hidden");
         def_own_hidden(scope, el, "_popoverState", hs.into());
+        sync_popover_open(scope, global, el, false);
         schedule_popover_toggle(scope, global, el, false);
     }
 }
@@ -472,6 +488,7 @@ unsafe extern "C" fn cb_show_popover(info: *const FunctionCallbackInfo) {
     }
     let sh = v8_str(scope, "showing");
     def_own_hidden(scope, this, "_popoverState", sh.into());
+    sync_popover_open(scope, global, this, true);
     schedule_popover_toggle(scope, global, this, true);
 }
 
@@ -490,6 +507,7 @@ unsafe extern "C" fn cb_hide_popover(info: *const FunctionCallbackInfo) {
     }
     let hd = v8_str(scope, "hidden");
     def_own_hidden(scope, this, "_popoverState", hd.into());
+    sync_popover_open(scope, global, this, false);
     schedule_popover_toggle(scope, global, this, false);
 }
 

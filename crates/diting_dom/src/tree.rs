@@ -1,6 +1,6 @@
 use diting_html5ever::{LocalName, Namespace, QualName};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use super::selector::{MatchCacheBox, MatchDirty};
@@ -307,6 +307,9 @@ pub(crate) struct DomTreeInner {
     /// Text selection in a text-entry control as (node, start, end) — see
     /// [`DomTree::selection`].
     selection: Option<(NodeId, usize, usize)>,
+    /// Elements currently in the popover `showing` state (`showPopover()`),
+    /// matching `:popover-open` and exempt from the `[popover]` UA `display: none`.
+    pub(crate) open_popovers: HashSet<NodeId>,
     /// Per-node element-scroller offsets (scrollTop/scrollLeft mirrors,
     /// sticky v2). Truth lives HERE, not in a JsState map: NodeId slots are
     /// recycled through `free_list`, so a side table that outlives its node
@@ -396,6 +399,7 @@ impl DomTree {
                 active_node: None,
                 css_target: String::new(),
                 selection: None,
+                open_popovers: HashSet::new(),
                 scroll_offsets: HashMap::new(),
                 scroll_gen: 0,
                 epoch_gen: 0,
