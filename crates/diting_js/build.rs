@@ -60,23 +60,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // the epoch let (the mutation choke point) and publishes _ditingEpochNow
     // so the snapshot staleness read stays live.
     ("computed_style.js", include_str!("js/computed_style.js")),
-    // Phase D1a–D1n-3a: `install_image_bitmap`..`install_dataset_style` +
-    // `install_animation_lifecycle` + `install_element_internals`..`install_path2d`
-    // run in native Rust right after `computed_style.js` (retired `animation_lifecycle.js`
-    // + 59 earlier JS files).
-    // god-file split: the canvas 2D family — TextMetrics, the _Canvas2D class
-    // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
-    // the bitmap flush hook the host evaluates before a render.
-    ("canvas2d.js", include_str!("js/canvas2d.js")),
-    // Phase D1j + D1n-1: `install_videoframe` + `install_webgl` run in native Rust
-    // right after `canvas2d.js` (retired `videoframe.js`, `webgl.js`).
-    // (刀97) generated per-glyph canvas advance tables (Chrome 145 macOS
-    // truth); measureText reads globalThis.__ditingFontMetrics at call time.
-    ("font_metrics.js", include_str!("js/font_metrics.js")),
-    // Phase D1g + D1h + D1n-3b: `install_cssom_sheets` + `install_pointer_touch` +
-    // `install_webrtc` + `install_location_nav`..`install_range_selection` run in native Rust
-    // right after `font_metrics.js` (retired `cssom_sheets.js`, `pointer_touch.js`, `webrtc.js`
-    // + 14 earlier JS files).
+    // Phase D1a–D1o: `install_image_bitmap`..`install_path2d` + `install_canvas2d` +
+    // `install_videoframe` + `install_webgl` + `install_cssom_sheets`..`install_range_selection`
+    // run in native Rust right after `computed_style.js` (retired `canvas2d.js`,
+    // `font_metrics.js`, `webrtc.js` + 78 earlier JS files).
     ("indexeddb.js", include_str!("js/indexeddb.js")),
     // Phase C + D1c: `install_cookie_gate` + all 24 Phase C native WebIDL APIs
     // run in native Rust right after `indexeddb.js` (retired `cookie_gate.js` +
@@ -430,12 +417,9 @@ fn main() {
             diting_runtime::webidl::install_navigator_persona(cs, global);
             diting_runtime::webidl::install_canvas_font(cs, global);
             diting_runtime::webidl::install_path2d(cs, global);
-        }),
-        ("canvas2d.js", |cs, global| {
+            diting_runtime::webidl::install_canvas2d(cs, global);
             diting_runtime::webidl::install_videoframe(cs, global);
             diting_runtime::webidl::install_webgl(cs, global);
-        }),
-        ("font_metrics.js", |cs, global| {
             diting_runtime::webidl::install_cssom_sheets(cs, global);
             diting_runtime::webidl::install_pointer_touch(cs, global);
             diting_runtime::webidl::install_webrtc(cs, global);

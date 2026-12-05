@@ -866,7 +866,8 @@ def generate_finalize():
     # `value_families.rs`) whose JS source (`web_api_gaps.js`) has been retired.
     inames.update([
         "_id", "_name", "_password", "_type", "_lim", "_u", "_v",
-        "_onchange", "_timestamp",
+        "_onchange", "_timestamp", "_ctx", "_ctxType", "_glCtx", "_subs",
+        "_buf", "_parseColor", "_resize",
     ])
     internal_names = sorted(n for n in inames if len(n) > 1)
     internal_lines = [f"    {rust_str(n)}," for n in internal_names]

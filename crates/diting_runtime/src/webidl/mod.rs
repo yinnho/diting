@@ -27,6 +27,9 @@ pub mod audio_nodes_d1n;
 pub mod audio_speech_d1n;
 pub mod bchk_apis_d1m;
 pub mod blob_form_d1e;
+pub mod canvas2d_draw_d1o;
+pub mod canvas2d_elem_d1o;
+pub mod canvas2d_text_d1o;
 pub mod canvas_api;
 pub mod canvas_font_d1m;
 pub mod clone_worker_d1h;
@@ -185,6 +188,10 @@ pub use attributes_api::install_attributes_api;
 pub use audio_speech_d1n::install_audio_and_speech;
 pub use bchk_apis_d1m::install_bchk_apis;
 pub use blob_form_d1e::{install_blob_file, install_form_data};
+pub use canvas2d_elem_d1o::install_canvas2d;
+pub use canvas2d_text_d1o::{
+    register_font_metrics_host, FontMeasureOut, FontMeasureReq, FontMetricsHost,
+};
 pub use canvas_api::install_canvas_api;
 pub use canvas_font_d1m::install_canvas_font;
 pub use clone_worker_d1h::{install_sharedworker, install_structured_clone};

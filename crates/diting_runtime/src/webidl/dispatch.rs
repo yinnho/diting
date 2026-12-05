@@ -171,6 +171,9 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::webgaps_core_d1n::webgaps_core_external_refs());
     refs.extend(super::webgaps_rtc_d1n::webgaps_rtc_external_refs());
     refs.extend(super::webgaps_css_cookie_d1n::webgaps_css_cookie_external_refs());
+    refs.extend(super::canvas2d_text_d1o::canvas2d_text_external_refs());
+    refs.extend(super::canvas2d_draw_d1o::canvas2d_draw_external_refs());
+    refs.extend(super::canvas2d_elem_d1o::canvas2d_elem_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

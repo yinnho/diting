@@ -9,6 +9,9 @@ fn geometry_restore_payoff() {
     diting_runtime::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
     diting_runtime::webidl::register_window_order(crate::webapi::finalize_gen::WINDOW_ORDER);
     diting_runtime::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
+    diting_runtime::webidl::register_font_metrics_host(diting_runtime::webidl::FontMetricsHost {
+        measure: crate::font_metrics::measure_text_host,
+    });
     crate::webapi::reflect::register();
     for _ in 0..3 {
         let _ = diting_runtime::vm::Vm::from_snapshot(super::super::SNAPSHOT).unwrap();

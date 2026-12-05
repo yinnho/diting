@@ -20,6 +20,9 @@ pub use runtime::MarkdownStyle;
 pub mod snapshot_sources {
     include!(concat!(env!("OUT_DIR"), "/snapshot_sources_ascii.rs"));
 }
+pub(crate) mod font_metrics;
+mod font_metrics_cache;
+mod font_metrics_consts;
 pub(crate) mod font_tables;
 mod import_map;
 mod write_stream;

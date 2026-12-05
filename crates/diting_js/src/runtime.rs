@@ -311,6 +311,11 @@ impl JsRuntime {
                 crate::webapi::finalize_gen::WINDOW_ORDER,
             );
             diting_runtime::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
+            diting_runtime::webidl::register_font_metrics_host(
+                diting_runtime::webidl::FontMetricsHost {
+                    measure: crate::font_metrics::measure_text_host,
+                },
+            );
             crate::webapi::reflect::register();
             let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
