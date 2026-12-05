@@ -197,6 +197,18 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::htmlelem_form_iframe_d2::htmlelem_form_iframe_external_refs());
     refs.extend(super::htmlelem_svg_canvas_d2::htmlelem_svg_canvas_external_refs());
     refs.extend(super::htmlelem_media_img_d2::htmlelem_media_img_external_refs());
+    refs.extend(super::bootstrap_d2::bootstrap_external_refs());
+    refs.extend(super::domcore_node_d2::domcore_node_external_refs());
+    refs.extend(super::domcore_node_d2::domcore_node_pos_external_refs());
+    refs.extend(super::domcore_chardata_d2::domcore_chardata_external_refs());
+    refs.extend(super::domcore_elem_d2::domcore_elem_external_refs());
+    refs.extend(super::domcore_elem_query_d2::domcore_elem_query_external_refs());
+    refs.extend(super::domcore_elem_ext_d2::domcore_elem_ext_external_refs());
+    refs.extend(super::domcore_elem_box_d2::domcore_elem_box_external_refs());
+    refs.extend(super::domcore_doc_d2::domcore_doc_external_refs());
+    refs.extend(super::domcore_doc_ops_d2::domcore_doc_ops_external_refs());
+    refs.extend(super::domcore_sub_d2::domcore_sub_external_refs());
+    refs.extend(super::domcore_sub_d2::domcore_sub_extra_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

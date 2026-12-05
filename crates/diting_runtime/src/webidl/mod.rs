@@ -27,6 +27,7 @@ pub mod audio_nodes_d1n;
 pub mod audio_speech_d1n;
 pub mod bchk_apis_d1m;
 pub mod blob_form_d1e;
+pub mod bootstrap_d2;
 pub mod canvas2d_draw_d1o;
 pub mod canvas2d_elem_d1o;
 pub mod canvas2d_text_d1o;
@@ -63,6 +64,15 @@ pub mod dom_shims_d1d;
 pub mod dom_tokens_life_d1g;
 pub mod dom_ua_d1e;
 pub mod dom_wrap_sel_d1h;
+pub mod domcore_chardata_d2;
+pub mod domcore_doc_d2;
+pub mod domcore_doc_ops_d2;
+pub mod domcore_elem_box_d2;
+pub mod domcore_elem_d2;
+pub mod domcore_elem_ext_d2;
+pub mod domcore_elem_query_d2;
+pub mod domcore_node_d2;
+pub mod domcore_sub_d2;
 pub mod domhit_prep_d1j;
 pub mod domparser_d1k;
 pub mod domsmall_api;
@@ -213,6 +223,7 @@ pub use attributes_api::install_attributes_api;
 pub use audio_speech_d1n::install_audio_and_speech;
 pub use bchk_apis_d1m::install_bchk_apis;
 pub use blob_form_d1e::{install_blob_file, install_form_data};
+pub use bootstrap_d2::install_bootstrap;
 pub use canvas2d_elem_d1o::install_canvas2d;
 pub use canvas2d_text_d1o::{
     register_font_metrics_host, FontMeasureOut, FontMeasureReq, FontMetricsHost,
@@ -254,6 +265,7 @@ pub use dom_ua_d1e::{
     install_blob_urls, install_dom_query, install_interaction_handlers, install_ua_helpers,
 };
 pub use dom_wrap_sel_d1h::{install_domwrap, install_input_selection};
+pub use domcore_sub_d2::install_domcore;
 pub use domhit_prep_d1j::{install_domhit, install_insertion_prep};
 pub use domparser_d1k::install_domparser;
 pub use domsmall_api::install_domsmall_api;

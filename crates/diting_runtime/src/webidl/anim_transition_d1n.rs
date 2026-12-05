@@ -433,10 +433,6 @@ pub(super) unsafe extern "C" fn cb_cancel_transitions(info: *const FunctionCallb
     let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
-        return;
-    }
-    let scan_set = Local::<v8::Object>::try_from(args.get(1)).ok();
     let global = scope.get_current_context().global(scope);
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
@@ -444,6 +440,13 @@ pub(super) unsafe extern "C" fn cb_cancel_transitions(info: *const FunctionCallb
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
+    if tracked.size() == 0 {
+        return;
+    }
+    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+        return;
+    }
+    let scan_set = Local::<v8::Object>::try_from(args.get(1)).ok();
     let flat = tracked.as_array(scope);
     let len = flat.length();
     let mut i = 0u32;

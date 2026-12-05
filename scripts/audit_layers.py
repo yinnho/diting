@@ -119,7 +119,7 @@ GOD_FILE_GRANDFATHER = {
     # diting_dom/src/tree.rs retired 2026-11-13: shadow-root walks left
     # the file under the cap. The ordinary 1,500-line gate holds it now.
     # svg_root.js retired to native Rust in Phase D1q (svg_*_d1q.rs).
-    "crates/diting_js/js/domcore.js": 2700,  # DOM inheritance spine (Node/Element/Document); shrunk from 4,836 via dead-code + kitchen-sink cleanup (no forwarding shells)
+    # domcore.js retired to native Rust in Phase D2b (domcore_*_d2.rs).
 }
 
 # Generated concatenations. platform_bundle.js is bundle.py's output over the

@@ -46,7 +46,11 @@ pub(crate) fn blob_form_d1e_external_refs() -> [RawCb; 20] {
 
 #[inline]
 pub(super) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
-    v8::String::new(scope, s).unwrap()
+    if s.len() <= 32 && s.is_ascii() {
+        v8::String::new_from_one_byte(scope, s.as_bytes(), v8::NewStringType::Internalized).unwrap()
+    } else {
+        v8::String::new(scope, s).unwrap()
+    }
 }
 
 #[inline]

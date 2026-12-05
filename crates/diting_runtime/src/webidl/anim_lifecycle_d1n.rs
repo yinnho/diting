@@ -710,12 +710,15 @@ fn cancel_animations_in_subtree(
     root: Local<'_, v8::Object>,
     scan_set: Option<Local<'_, v8::Object>>,
 ) {
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
-        return;
-    }
     let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) else {
         return;
     };
+    if tracked.size() == 0 {
+        return;
+    }
+    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+        return;
+    }
     let flat = tracked.as_array(scope);
     let len = flat.length();
     let mut i = 0u32;

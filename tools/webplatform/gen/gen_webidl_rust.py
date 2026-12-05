@@ -868,7 +868,7 @@ def generate_finalize():
         "_id", "_name", "_password", "_type", "_lim", "_u", "_v",
         "_onchange", "_timestamp", "_ctx", "_ctxType", "_glCtx", "_subs",
         "_buf", "_parseColor", "_resize",
-        "__diting_impl", "__inlineHandlerCache", "_classList", "_contentType",
+        "__diting_impl", "__inlineHandlerCache", "_adoptedStyleSheets", "_classList", "_contentType",
         "_currentTime", "_dialogCancelFiring", "_dialogModal", "_ditingClickInProgress",
         "_docType", "_doctype", "_domainOverride", "_iframeDoc", "_iframeLoadSeq",
         "_iframeLoadUrl", "_iframeWin", "_iframeXWin", "_internalsAttached",

@@ -1,0 +1,680 @@
+//! Phase D2b: Native `Document` dynamic markup insertion (`write`, `writeln`,
+//! `open`, `close`), `hasFocus`, `execCommand`, Storage Access API,
+//! `importNode`/`adoptNode`, `elementFromPoint`/`elementsFromPoint`, and
+//! `createAttribute`/`createAttributeNS`.
+
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::crypto_keys_d1p::set_bool;
+use super::domcore_node_d2::{dom_checked, nid_val, ops_obj, wrap_node};
+use super::finalize_window::RawCb;
+use super::htmlelem_core_d2::def_own_hidden;
+use super::svg_values_d1q::{svg_dmth, svg_throw_dom};
+
+pub(crate) fn domcore_doc_ops_external_refs() -> [RawCb; 13] {
+    [
+        cb_doc_write,
+        cb_doc_writeln,
+        cb_doc_open,
+        cb_doc_close,
+        cb_doc_has_focus,
+        cb_doc_exec_command,
+        cb_doc_storage_access,
+        cb_doc_import_node,
+        cb_doc_adopt_node,
+        cb_doc_elem_from_point,
+        cb_doc_elems_from_point,
+        cb_doc_create_attr,
+        cb_doc_create_attr_ns,
+    ]
+}
+
+// ---------- write / writeln / open / close / execCommand / misc -------------
+
+fn join_write_args(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &FunctionCallbackArguments<'_>,
+) -> Option<String> {
+    let mut out = String::new();
+    for i in 0..args.length() {
+        let s = args.get(i).to_string(scope)?;
+        out.push_str(&s.to_rust_string_lossy(scope));
+    }
+    Some(out)
+}
+
+unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(html) = join_write_args(scope, &args) else {
+        return;
+    };
+    if html.is_empty() {
+        return;
+    }
+    let this = args.this();
+    let Some(body) =
+        get_prop(scope, this, "body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let cur_script = call_method(scope, ops, "op_current_script_get", &[])
+        .filter(|v| v.boolean_value(scope))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    if cur_script == 0.0
+        && !get_prop(scope, this, "_writeStreamOpen").is_some_and(|v| v.boolean_value(scope))
+        && call_method(scope, this, "open", &[]).is_none()
+    {
+        return;
+    }
+    let cmd = v8_str(scope, "document_write");
+    let emp = v8_str(scope, "");
+    let hv = v8_str(scope, &html);
+    let placements = call_global(
+        scope,
+        global,
+        "_domParse",
+        &[cmd.into(), emp.into(), hv.into()],
+    )
+    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    .unwrap_or_else(|| v8::Array::new(scope, 0));
+
+    let script_nid = call_method(scope, ops, "op_current_script_get", &[])
+        .filter(|v| v.boolean_value(scope))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let mut after_opt: Option<Local<v8::Object>> = None;
+    if script_nid != 0.0 {
+        let same_scr = get_prop(scope, this, "_writeAnchorScript")
+            .and_then(|v| v.number_value(scope))
+            .is_some_and(|n| n == script_nid);
+        let anchor_nid = if same_scr {
+            get_prop(scope, this, "_writeAnchorNid")
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(script_nid)
+        } else {
+            script_nid
+        };
+        let anv = v8::Number::new(scope, anchor_nid);
+        if let Ok(ao) = Local::<v8::Object>::try_from(wrap_node(scope, global, anv.into())) {
+            if get_prop(scope, ao, "parentNode").is_some_and(|v| v.boolean_value(scope)) {
+                after_opt = Some(ao);
+            }
+        }
+    }
+
+    for i in 0..placements.length() {
+        let Some(pair) = placements
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let p_nid = pair
+            .get_index(scope, 0)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let n_nid = pair
+            .get_index(scope, 1)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(f64::NAN);
+        let nnv = v8::Number::new(scope, n_nid);
+        let node_v = wrap_node(scope, global, nnv.into());
+        let Ok(node_o) = Local::<v8::Object>::try_from(node_v) else {
+            continue;
+        };
+        if !node_v.boolean_value(scope) {
+            continue;
+        }
+        if p_nid != 0.0 && !p_nid.is_nan() {
+            let pnv = v8::Number::new(scope, p_nid);
+            if let Ok(po) = Local::<v8::Object>::try_from(wrap_node(scope, global, pnv.into())) {
+                if po.boolean_value(scope) {
+                    let _ = call_method(scope, po, "appendChild", &[node_o.into()]);
+                }
+            }
+            continue;
+        }
+        if let Some(after) = after_opt {
+            if let Some(ap) = get_prop(scope, after, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let ns =
+                    get_prop(scope, after, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
+                let _ = call_method(scope, ap, "insertBefore", &[node_o.into(), ns]);
+                after_opt = Some(node_o);
+            }
+        } else {
+            let _ = call_method(scope, body, "appendChild", &[node_o.into()]);
+        }
+    }
+    if script_nid != 0.0 {
+        if let Some(after) = after_opt {
+            let sv = v8::Number::new(scope, script_nid);
+            def_own_hidden(scope, this, "_writeAnchorScript", sv.into());
+            let an = nid_val(scope, after);
+            def_own_hidden(scope, this, "_writeAnchorNid", an);
+        }
+    }
+}
+
+unsafe extern "C" fn cb_doc_writeln(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(mut html) = join_write_args(scope, &args) else {
+        return;
+    };
+    html.push('\n');
+    let hv = v8_str(scope, &html);
+    let _ = call_method(scope, args.this(), "write", &[hv.into()]);
+}
+
+unsafe extern "C" fn cb_doc_open(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if let Some(body) =
+        get_prop(scope, this, "body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let emp = v8_str(scope, "");
+        let ik: Local<Name> = v8_str(scope, "innerHTML").into();
+        let _ = body.set(scope, ik.into(), emp.into());
+    }
+    let global = scope.get_current_context().global(scope);
+    let emp = v8_str(scope, "");
+    if dom_checked(scope, global, "document_write_reset", emp.into(), None).is_none() {
+        return;
+    }
+    let z = v8::Integer::new(scope, 0);
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_writeAnchorScript", z.into());
+    def_own_hidden(scope, this, "_writeAnchorNid", z.into());
+    def_own_hidden(scope, this, "_writeStreamOpen", bt.into());
+    rv.set(this.into());
+}
+
+unsafe extern "C" fn cb_doc_close(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let bf = v8::Boolean::new(scope, false);
+    def_own_hidden(scope, args.this(), "_writeStreamOpen", bf.into());
+}
+
+unsafe extern "C" fn cb_doc_has_focus(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    ReturnValue::<v8::Value>::from_function_callback_info(info).set_bool(true);
+}
+
+unsafe extern "C" fn cb_doc_exec_command(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let cmd_arg = args.get(0);
+    let cmd = if cmd_arg.boolean_value(scope) {
+        let Some(s) = cmd_arg.to_string(scope) else {
+            return;
+        };
+        s.to_rust_string_lossy(scope).to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let val = args.get(2);
+    if cmd != "inserttext" || val.is_null_or_undefined() {
+        rv.set_bool(false);
+        return;
+    }
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let Some(el) =
+        get_prop(scope, this, "activeElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        rv.set_bool(false);
+        return;
+    };
+    if !call_global(scope, global, "_ns_isTextEntry", &[el.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, el, "disabled").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, el, "readOnly").is_some_and(|v| v.boolean_value(scope))
+    {
+        rv.set_bool(false);
+        return;
+    }
+    let Some(txt_js) = val.to_string(scope) else {
+        return;
+    };
+    let txt_rust = txt_js.to_rust_string_lossy(scope);
+    let Some(ie_ctor) =
+        get_prop(scope, global, "InputEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        rv.set_bool(false);
+        return;
+    };
+    let it_s = v8_str(scope, "insertText");
+    let bi_init = v8::Object::new(scope);
+    set_prop(scope, bi_init, "inputType", it_s.into());
+    set_prop(scope, bi_init, "data", txt_js.into());
+    set_bool(scope, bi_init, "bubbles", true);
+    set_bool(scope, bi_init, "cancelable", true);
+    let bi_t = v8_str(scope, "beforeinput");
+    if let Some(bi_raw) = ie_ctor.new_instance(scope, &[bi_t.into(), bi_init.into()]) {
+        let bi = call_global(scope, global, "__diting_markTrusted", &[bi_raw.into()])
+            .unwrap_or_else(|| bi_raw.into());
+        if !call_method(scope, el, "dispatchEvent", &[bi]).is_some_and(|v| v.boolean_value(scope)) {
+            rv.set_bool(true);
+            return;
+        }
+    }
+    let cur_js = get_prop(scope, el, "value")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.to_string(scope))
+        .unwrap_or_else(|| v8_str(scope, ""));
+    let mut u16s = vec![0u16; cur_js.length()];
+    cur_js.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
+    let s_off = get_prop(scope, global, "_ns_selectionStart")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|m| call_method(scope, m, "get", &[el.into()]))
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.uint32_value(scope))
+        .map(|u| (u as usize).min(u16s.len()))
+        .unwrap_or(u16s.len());
+    let e_off = get_prop(scope, global, "_ns_selectionEnd")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|m| call_method(scope, m, "get", &[el.into()]))
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.uint32_value(scope))
+        .map(|u| (u as usize).clamp(s_off, u16s.len()))
+        .unwrap_or(u16s.len());
+    let new_val = format!(
+        "{}{}{}",
+        String::from_utf16_lossy(&u16s[..s_off]),
+        txt_rust,
+        String::from_utf16_lossy(&u16s[e_off..])
+    );
+    let nvv = v8_str(scope, &new_val);
+    let vk: Local<Name> = v8_str(scope, "value").into();
+    let _ = el.set(scope, vk.into(), nvv.into());
+    let caret = v8::Integer::new_from_unsigned(scope, (s_off + txt_js.length()) as u32);
+    let _ = call_method(
+        scope,
+        el,
+        "setSelectionRange",
+        &[caret.into(), caret.into()],
+    );
+    let in_init = v8::Object::new(scope);
+    set_prop(scope, in_init, "inputType", it_s.into());
+    set_prop(scope, in_init, "data", txt_js.into());
+    set_bool(scope, in_init, "bubbles", true);
+    let in_t = v8_str(scope, "input");
+    if let Some(in_raw) = ie_ctor.new_instance(scope, &[in_t.into(), in_init.into()]) {
+        let in_ev = call_global(scope, global, "__diting_markTrusted", &[in_raw.into()])
+            .unwrap_or_else(|| in_raw.into());
+        let _ = call_method(scope, el, "dispatchEvent", &[in_ev]);
+    }
+    rv.set_bool(true);
+}
+
+// mode: 0 = hasStorageAccess (-> true), 1 = requestStorageAccess (-> undefined)
+unsafe extern "C" fn cb_doc_storage_access(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    if let Some(res) = v8::PromiseResolver::new(scope) {
+        let v: Local<v8::Value> = if args.data().int32_value(scope).unwrap_or(0) == 0 {
+            v8::Boolean::new(scope, true).into()
+        } else {
+            v8::undefined(scope).into()
+        };
+        let _ = res.resolve(scope, v);
+        rv.set(res.get_promise(scope).into());
+    }
+}
+
+unsafe extern "C" fn cb_doc_import_node(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(no) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_null();
+        return;
+    };
+    let dv = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
+    let Some(c) = call_method(scope, no, "cloneNode", &[dv.into()]) else {
+        return;
+    };
+    if c.boolean_value(scope) {
+        rv.set(c);
+    } else {
+        rv.set_null();
+    }
+}
+
+unsafe extern "C" fn cb_doc_adopt_node(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let n_v = args.get(0);
+    if !n_v.boolean_value(scope) {
+        rv.set_null();
+        return;
+    }
+    let Ok(no) = Local::<v8::Object>::try_from(n_v) else {
+        rv.set(n_v);
+        return;
+    };
+    if let Some(p) =
+        get_prop(scope, no, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if call_method(scope, p, "removeChild", &[n_v]).is_none() {
+            return;
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = call_method(scope, od, "set", &[n_v, args.this().into()]);
+    }
+    rv.set(n_v);
+}
+
+unsafe extern "C" fn cb_doc_elem_from_point(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let fn_s = v8_str(scope, "elementFromPoint");
+    let argc_v = v8::Integer::new(scope, args.length());
+    let x = args.get(0);
+    let y = args.get(1);
+    if call_global(
+        scope,
+        global,
+        "__ditingPointArgs",
+        &[fn_s.into(), argc_v.into(), x, y],
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(hc_fn) = get_prop(scope, global, "__ditingHitCandidates")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        rv.set_null();
+        return;
+    };
+    let Some(cands_v) = hc_fn.call(scope, this.into(), &[x, y]) else {
+        return;
+    };
+    if cands_v.is_null() {
+        rv.set_null();
+        return;
+    }
+    if let Ok(arr) = Local::<v8::Array>::try_from(cands_v) {
+        if arr.length() > 0 {
+            if let Some(c0) = arr.get_index(scope, 0) {
+                rv.set(c0);
+                return;
+            }
+        }
+    }
+    let fb = get_prop(scope, this, "body")
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)))
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(fb);
+}
+
+unsafe extern "C" fn cb_doc_elems_from_point(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let fn_s = v8_str(scope, "elementsFromPoint");
+    let argc_v = v8::Integer::new(scope, args.length());
+    let x = args.get(0);
+    let y = args.get(1);
+    if call_global(
+        scope,
+        global,
+        "__ditingPointArgs",
+        &[fn_s.into(), argc_v.into(), x, y],
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(hc_fn) = get_prop(scope, global, "__ditingHitCandidates")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    };
+    let Some(cands_v) = hc_fn.call(scope, this.into(), &[x, y]) else {
+        return;
+    };
+    if cands_v.is_null() {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    }
+    let Ok(arr) = Local::<v8::Array>::try_from(cands_v) else {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    };
+    if arr.length() == 0 {
+        if let Some(el) = get_prop(scope, this, "body")
+            .filter(|v| v.boolean_value(scope))
+            .or_else(|| get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)))
+        {
+            arr.set_index(scope, 0, el);
+        }
+    }
+    for root_k in ["body", "documentElement"] {
+        if let Some(r) = get_prop(scope, this, root_k).filter(|v| v.boolean_value(scope)) {
+            let mut present = false;
+            for i in 0..arr.length() {
+                if arr.get_index(scope, i).is_some_and(|x| x.strict_equals(r)) {
+                    present = true;
+                    break;
+                }
+            }
+            if !present {
+                let len = arr.length();
+                arr.set_index(scope, len, r);
+            }
+        }
+    }
+    rv.set(arr.into());
+}
+
+fn is_valid_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'))
+}
+
+unsafe extern "C" fn cb_doc_create_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let a0 = args.get(0);
+    let name = if a0.boolean_value(scope) {
+        let Some(s) = a0.to_string(scope) else {
+            return;
+        };
+        s.to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if !is_valid_xml_name(&name) {
+        svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let nv = v8_str(scope, &name);
+    let emp = v8_str(scope, "");
+    let nl = v8::null(scope);
+    if let Some(attr) = call_global(
+        scope,
+        global,
+        "__diting_mkAttr",
+        &[nv.into(), emp.into(), nl.into(), nl.into()],
+    ) {
+        rv.set(attr);
+    }
+}
+
+unsafe extern "C" fn cb_doc_create_attr_ns(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let ns_arg = args.get(0);
+    let ns_v: Local<v8::Value> = if ns_arg.boolean_value(scope) {
+        let Some(s) = ns_arg.to_string(scope) else {
+            return;
+        };
+        s.into()
+    } else {
+        v8::null(scope).into()
+    };
+    let q_arg = args.get(1);
+    let qn = if q_arg.boolean_value(scope) {
+        let Some(s) = q_arg.to_string(scope) else {
+            return;
+        };
+        s.to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if qn.is_empty() {
+        svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
+        return;
+    }
+    let (prefix_opt, local_name) = if let Some((p, l)) = qn.split_once(':') {
+        if !is_valid_xml_name(p) || !is_valid_xml_name(l) {
+            svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
+            return;
+        }
+        (Some(p), l)
+    } else {
+        if !is_valid_xml_name(&qn) {
+            svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
+            return;
+        }
+        (None, qn.as_str())
+    };
+    let global = scope.get_current_context().global(scope);
+    let qnv = v8_str(scope, &qn);
+    let emp = v8_str(scope, "");
+    let pv: Local<v8::Value> = match prefix_opt {
+        Some(p) => v8_str(scope, p).into(),
+        None => v8::null(scope).into(),
+    };
+    if let Some(attr) = call_global(
+        scope,
+        global,
+        "__diting_mkAttr",
+        &[qnv.into(), emp.into(), ns_v, pv],
+    ) {
+        if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[attr])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let lnv = v8_str(scope, local_name);
+            set_prop(scope, slot_o, "localName", lnv.into());
+        }
+        rv.set(attr);
+    }
+}
+
+pub(crate) fn install_document_ops(scope: &mut v8::PinScope<'_, '_>, dp: Local<'_, v8::Object>) {
+    svg_dmth(scope, dp, "write", 0, cb_doc_write, None);
+    svg_dmth(scope, dp, "writeln", 0, cb_doc_writeln, None);
+    svg_dmth(scope, dp, "open", 0, cb_doc_open, None);
+    svg_dmth(scope, dp, "close", 0, cb_doc_close, None);
+    svg_dmth(scope, dp, "hasFocus", 0, cb_doc_has_focus, None);
+    svg_dmth(scope, dp, "execCommand", 3, cb_doc_exec_command, None);
+
+    let i0 = v8::Integer::new(scope, 0);
+    let i1 = v8::Integer::new(scope, 1);
+    svg_dmth(
+        scope,
+        dp,
+        "hasStorageAccess",
+        0,
+        cb_doc_storage_access,
+        Some(i0.into()),
+    );
+    svg_dmth(
+        scope,
+        dp,
+        "requestStorageAccess",
+        0,
+        cb_doc_storage_access,
+        Some(i1.into()),
+    );
+    svg_dmth(scope, dp, "importNode", 1, cb_doc_import_node, None);
+    svg_dmth(scope, dp, "adoptNode", 1, cb_doc_adopt_node, None);
+    svg_dmth(
+        scope,
+        dp,
+        "elementFromPoint",
+        2,
+        cb_doc_elem_from_point,
+        None,
+    );
+    svg_dmth(
+        scope,
+        dp,
+        "elementsFromPoint",
+        2,
+        cb_doc_elems_from_point,
+        None,
+    );
+    svg_dmth(scope, dp, "createAttribute", 1, cb_doc_create_attr, None);
+    svg_dmth(
+        scope,
+        dp,
+        "createAttributeNS",
+        2,
+        cb_doc_create_attr_ns,
+        None,
+    );
+}

@@ -1,0 +1,1075 @@
+//! Phase D2b: Native `Node` tail methods (`getRootNode`, `normalize`, `isEqualNode`,
+//! `isSameNode`, `lookupNamespaceURI`, `lookupPrefix`, `isDefaultNamespace`),
+//! `CharacterData`, `Text`, `Comment`, `CDATASection`, `ProcessingInstruction`,
+//! and `_isValidPITarget`.
+
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::bootstrap_d2::{bump_mutation_epoch, hide_own_underscore_props};
+use super::dom_shims_d1c::install_hidden_val;
+use super::domcore_node_d2::{
+    cb_dom_nid_ctor, cb_node_text_content_get, collect_array_like, dom_checked, nid_val, ops_obj,
+    wrap_node,
+};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
+use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_type};
+
+pub(crate) fn domcore_chardata_external_refs() -> [RawCb; 24] {
+    [
+        cb_pi_ctor,
+        cb_node_get_root_node,
+        cb_node_normalize,
+        cb_node_is_equal_node,
+        cb_node_is_same_node,
+        cb_node_lookup_ns_uri,
+        cb_node_lookup_prefix,
+        cb_node_is_default_ns,
+        cb_cd_data_get,
+        cb_cd_data_set,
+        cb_cd_length_get,
+        cb_cd_substring_data,
+        cb_cd_append_data,
+        cb_cd_insert_data,
+        cb_cd_delete_data,
+        cb_cd_replace_data,
+        cb_const_str_get,
+        cb_const_int_get,
+        cb_text_split_text,
+        cb_leaf_clone_node,
+        cb_cdata_pi_val_get,
+        cb_cdata_pi_val_set,
+        cb_pi_target_get,
+        cb_is_valid_pi_target,
+    ]
+}
+
+unsafe extern "C" fn cb_pi_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        svg_throw_type(
+            scope,
+            "Class constructor ProcessingInstruction cannot be invoked without 'new'",
+        );
+        return;
+    }
+    let this = args.this();
+    def_own_hidden(scope, this, "_nid", args.get(0));
+    def_own_hidden(scope, this, "_target", args.get(1));
+    hide_own_underscore_props(scope, this);
+}
+
+unsafe extern "C" fn cb_node_get_root_node(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let composed = Local::<v8::Object>::try_from(args.get(0))
+        .ok()
+        .and_then(|o| get_prop(scope, o, "composed"))
+        .is_some_and(|v| v.boolean_value(scope));
+    let cmd = if composed {
+        "shadow_including_root"
+    } else {
+        "tree_scope_root"
+    };
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let a1 = nid_val(scope, this);
+    let Some(rn_s) = dom_checked(scope, global, cmd, a1, None) else {
+        return;
+    };
+    let rn = rn_s.number_value(scope).unwrap_or(-1.0);
+    if rn >= 0.0 {
+        let nv = v8::Number::new(scope, rn);
+        let w = wrap_node(scope, global, nv.into());
+        if w.boolean_value(scope) {
+            rv.set(w);
+            return;
+        }
+    }
+    rv.set(this.into());
+}
+
+unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let mut child_opt =
+        get_prop(scope, this, "firstChild").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    while let Some(child) = child_opt {
+        let next = get_prop(scope, child, "nextSibling")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let ct = get_prop(scope, child, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if ct == 3 {
+            let orig_data = get_prop(scope, child, "data")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let mut data = orig_data.clone();
+            let mut sib_opt = next;
+            while let Some(sib) = sib_opt {
+                if get_prop(scope, sib, "nodeType").and_then(|v| v.int32_value(scope)) != Some(3) {
+                    break;
+                }
+                let after = get_prop(scope, sib, "nextSibling")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if let Some(sd) = get_prop(scope, sib, "data").and_then(|v| v.to_string(scope)) {
+                    data.push_str(&sd.to_rust_string_lossy(scope));
+                }
+                let _ = call_method(scope, this, "removeChild", &[sib.into()]);
+                sib_opt = after;
+            }
+            if data.is_empty() {
+                let _ = call_method(scope, this, "removeChild", &[child.into()]);
+                child_opt = sib_opt;
+                continue;
+            }
+            if data != orig_data {
+                let dv = v8_str(scope, &data);
+                set_prop(scope, child, "data", dv.into());
+            }
+            child_opt = sib_opt;
+            continue;
+        } else if ct == 1 || ct == 11 {
+            let _ = call_method(scope, child, "normalize", &[]);
+        }
+        child_opt = next;
+    }
+}
+
+unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(other) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_bool(false);
+        return;
+    };
+    let this = args.this();
+    if nid_val(scope, this).strict_equals(nid_val(scope, other)) {
+        rv.set_bool(true);
+        return;
+    }
+    for prop in ["nodeType", "nodeName", "nodeValue"] {
+        let v1 = get_prop(scope, this, prop).unwrap_or_else(|| v8::undefined(scope).into());
+        let v2 = get_prop(scope, other, prop).unwrap_or_else(|| v8::undefined(scope).into());
+        if !v1.strict_equals(v2) {
+            rv.set_bool(false);
+            return;
+        }
+    }
+    let a = get_prop(scope, this, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let b =
+        get_prop(scope, other, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let alen = a
+        .and_then(|o| get_prop(scope, o, "length"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let blen = b
+        .and_then(|o| get_prop(scope, o, "length"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if alen > 0 || blen > 0 {
+        let (Some(ao), Some(_)) = (a, b) else {
+            rv.set_bool(false);
+            return;
+        };
+        if alen != blen {
+            rv.set_bool(false);
+            return;
+        }
+        for i in 0..alen {
+            let Some(ai) = ao
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                rv.set_bool(false);
+                return;
+            };
+            let an = get_prop(scope, ai, "name").unwrap_or_else(|| v8::undefined(scope).into());
+            let av = get_prop(scope, ai, "value").unwrap_or_else(|| v8::undefined(scope).into());
+            let ov = call_method(scope, other, "getAttribute", &[an])
+                .unwrap_or_else(|| v8::null(scope).into());
+            if !ov.strict_equals(av) {
+                rv.set_bool(false);
+                return;
+            }
+        }
+    }
+    let ca =
+        get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let cb =
+        get_prop(scope, other, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let calen = ca
+        .and_then(|o| get_prop(scope, o, "length"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let cblen = cb
+        .and_then(|o| get_prop(scope, o, "length"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if calen != cblen {
+        rv.set_bool(false);
+        return;
+    }
+    if let (Some(cao), Some(cbo)) = (ca, cb) {
+        for i in 0..calen {
+            let Some(ka) = cao
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                rv.set_bool(false);
+                return;
+            };
+            let kb = cbo
+                .get_index(scope, i)
+                .unwrap_or_else(|| v8::null(scope).into());
+            if !call_method(scope, ka, "isEqualNode", &[kb]).is_some_and(|v| v.boolean_value(scope))
+            {
+                rv.set_bool(false);
+                return;
+            }
+        }
+    }
+    rv.set_bool(true);
+}
+
+unsafe extern "C" fn cb_node_is_same_node(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(other) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_bool(false);
+        return;
+    };
+    rv.set_bool(nid_val(scope, args.this()).strict_equals(nid_val(scope, other)));
+}
+
+unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let p_arg = args.get(0);
+    let prefix = if p_arg.boolean_value(scope) {
+        p_arg
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+    } else {
+        None
+    };
+    let mut node_opt = Some(args.this());
+    if let Some(n) = node_opt {
+        if get_prop(scope, n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+            node_opt = get_prop(scope, n, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        }
+    }
+    let Some(start) = node_opt
+        .filter(|n| get_prop(scope, *n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
+    else {
+        rv.set_null();
+        return;
+    };
+    if let Some(ref p) = prefix {
+        if p == "xml" {
+            rv.set(v8_str(scope, "http://www.w3.org/XML/1998/namespace").into());
+            return;
+        }
+        if p == "xmlns" {
+            rv.set(v8_str(scope, "http://www.w3.org/2000/xmlns/").into());
+            return;
+        }
+    }
+    let mut cur = Some(start);
+    while let Some(node) = cur {
+        if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+            break;
+        }
+        if let Some(ref p) = prefix {
+            let np_match = get_prop(scope, node, "prefix")
+                .filter(|v| v.is_string())
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| &s.to_rust_string_lossy(scope) == p);
+            if np_match {
+                if let Some(ns) =
+                    get_prop(scope, node, "namespaceURI").filter(|v| v.boolean_value(scope))
+                {
+                    rv.set(ns);
+                    return;
+                }
+            }
+            let ak = v8_str(scope, &format!("xmlns:{p}"));
+            if let Some(attr_v) =
+                call_method(scope, node, "getAttribute", &[ak.into()]).filter(|v| !v.is_null())
+            {
+                if attr_v.boolean_value(scope) {
+                    rv.set(attr_v);
+                } else {
+                    rv.set_null();
+                }
+                return;
+            }
+        } else {
+            let ak = v8_str(scope, "xmlns");
+            if let Some(def_ns) =
+                call_method(scope, node, "getAttribute", &[ak.into()]).filter(|v| !v.is_null())
+            {
+                if def_ns.boolean_value(scope) {
+                    rv.set(def_ns);
+                } else {
+                    rv.set_null();
+                }
+                return;
+            }
+            let p_is_null = get_prop(scope, node, "prefix").is_some_and(|v| v.is_null());
+            if p_is_null {
+                if let Some(ns) =
+                    get_prop(scope, node, "namespaceURI").filter(|v| v.boolean_value(scope))
+                {
+                    rv.set(ns);
+                    return;
+                }
+            }
+        }
+        cur = get_prop(scope, node, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    rv.set_null();
+}
+
+unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let ns_arg = args.get(0);
+    let ns_v: Local<v8::Value> = if ns_arg.boolean_value(scope) {
+        ns_arg
+    } else {
+        v8::null(scope).into()
+    };
+    let mut node_opt = Some(args.this());
+    if let Some(n) = node_opt {
+        if get_prop(scope, n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+            node_opt = get_prop(scope, n, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        }
+    }
+    let Some(start) = node_opt
+        .filter(|n| get_prop(scope, *n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
+    else {
+        rv.set_null();
+        return;
+    };
+    if ns_v.is_string() {
+        let ns_s = ns_v
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if ns_s == "http://www.w3.org/XML/1998/namespace" {
+            rv.set(v8_str(scope, "xml").into());
+            return;
+        }
+        if ns_s == "http://www.w3.org/2000/xmlns/" {
+            rv.set(v8_str(scope, "xmlns").into());
+            return;
+        }
+    }
+    let mut cur = Some(start);
+    while let Some(node) = cur {
+        if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+            break;
+        }
+        if get_prop(scope, node, "namespaceURI").is_some_and(|v| v.strict_equals(ns_v)) {
+            if let Some(p) = get_prop(scope, node, "prefix").filter(|v| v.boolean_value(scope)) {
+                rv.set(p);
+                return;
+            }
+        }
+        if let Some(attrs) =
+            get_prop(scope, node, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            for attr in collect_array_like(scope, attrs) {
+                let an = get_prop(scope, attr, "name")
+                    .filter(|v| v.boolean_value(scope))
+                    .or_else(|| {
+                        get_prop(scope, attr, "nodeName").filter(|v| v.boolean_value(scope))
+                    })
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let av = get_prop(scope, attr, "value")
+                    .filter(|v| v.boolean_value(scope))
+                    .or_else(|| {
+                        get_prop(scope, attr, "nodeValue").filter(|v| v.boolean_value(scope))
+                    })
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                if an == "xmlns" && av.strict_equals(ns_v) {
+                    rv.set(v8_str(scope, "").into());
+                    return;
+                }
+                if let Some(pfx) = an.strip_prefix("xmlns:") {
+                    if av.strict_equals(ns_v) {
+                        rv.set(v8_str(scope, pfx).into());
+                        return;
+                    }
+                }
+            }
+        }
+        cur = get_prop(scope, node, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    rv.set_null();
+}
+
+unsafe extern "C" fn cb_node_is_default_ns(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let nl = v8::null(scope);
+    let looked = call_method(scope, args.this(), "lookupNamespaceURI", &[nl.into()])
+        .unwrap_or_else(|| nl.into());
+    let want: Local<v8::Value> = if args.get(0).boolean_value(scope) {
+        args.get(0)
+    } else {
+        nl.into()
+    };
+    rv.set_bool(looked.strict_equals(want));
+}
+
+// ---------- CharacterData / Text / Comment / CDATASection / PI --------------
+
+unsafe extern "C" fn cb_cd_data_get(info: *const FunctionCallbackInfo) {
+    cb_node_text_content_get(info);
+}
+
+unsafe extern "C" fn cb_cd_data_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    bump_mutation_epoch(scope, global);
+    let val = args.get(0);
+    let sv = if val.is_null_or_undefined() {
+        v8_str(scope, "")
+    } else {
+        let Some(s) = val.to_string(scope) else {
+            return;
+        };
+        s
+    };
+    let nid = nid_val(scope, args.this());
+    if let Some(ops) = ops_obj(scope, global) {
+        if call_method(scope, ops, "op_set_text_content", &[nid, sv.into()])
+            .is_some_and(|r| r.boolean_value(scope))
+        {
+            let _ = call_global(scope, global, "__moArm", &[]);
+        }
+    }
+}
+
+unsafe extern "C" fn cb_cd_length_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let len = get_prop(scope, args.this(), "data")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.length() as u32)
+        .unwrap_or(0);
+    rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+}
+
+fn utf16_slice(u16s: &[u16], start: usize, end: usize) -> String {
+    let s = start.min(u16s.len());
+    let e = end.clamp(s, u16s.len());
+    String::from_utf16_lossy(&u16s[s..e])
+}
+
+fn to_uint32_clamped(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> Option<usize> {
+    v.uint32_value(scope).map(|u| u as usize)
+}
+
+unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(ds) = get_prop(scope, args.this(), "data").and_then(|v| v.to_string(scope)) else {
+        return;
+    };
+    let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
+        return;
+    };
+    let Some(cnt) = to_uint32_clamped(scope, args.get(1)) else {
+        return;
+    };
+    let mut buf = vec![0u16; ds.length()];
+    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    let out = utf16_slice(&buf, off, off.saturating_add(cnt));
+    rv.set(v8_str(scope, &out).into());
+}
+
+unsafe extern "C" fn cb_cd_append_data(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(d0) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
+        return;
+    };
+    let Some(s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let next = format!(
+        "{}{}",
+        d0.to_rust_string_lossy(scope),
+        s.to_rust_string_lossy(scope)
+    );
+    let nv = v8_str(scope, &next);
+    set_prop(scope, this, "data", nv.into());
+}
+
+unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
+        return;
+    };
+    let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
+        return;
+    };
+    let Some(ins) = args.get(1).to_string(scope) else {
+        return;
+    };
+    let mut buf = vec![0u16; ds.length()];
+    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    let next = format!(
+        "{}{}{}",
+        utf16_slice(&buf, 0, off),
+        ins.to_rust_string_lossy(scope),
+        utf16_slice(&buf, off, buf.len())
+    );
+    let nv = v8_str(scope, &next);
+    set_prop(scope, this, "data", nv.into());
+}
+
+unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
+        return;
+    };
+    let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
+        return;
+    };
+    let Some(cnt) = to_uint32_clamped(scope, args.get(1)) else {
+        return;
+    };
+    let mut buf = vec![0u16; ds.length()];
+    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    let next = format!(
+        "{}{}",
+        utf16_slice(&buf, 0, off),
+        utf16_slice(&buf, off.saturating_add(cnt), buf.len())
+    );
+    let nv = v8_str(scope, &next);
+    set_prop(scope, this, "data", nv.into());
+}
+
+unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
+        return;
+    };
+    let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
+        return;
+    };
+    let Some(cnt) = to_uint32_clamped(scope, args.get(1)) else {
+        return;
+    };
+    let Some(ins) = args.get(2).to_string(scope) else {
+        return;
+    };
+    let mut buf = vec![0u16; ds.length()];
+    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    let next = format!(
+        "{}{}{}",
+        utf16_slice(&buf, 0, off),
+        ins.to_rust_string_lossy(scope),
+        utf16_slice(&buf, off.saturating_add(cnt), buf.len())
+    );
+    let nv = v8_str(scope, &next);
+    set_prop(scope, this, "data", nv.into());
+}
+
+pub(crate) unsafe extern "C" fn cb_const_str_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    if let Some(s) = read_patch_slot(scope, args.data()) {
+        rv.set(s);
+    }
+}
+
+pub(crate) unsafe extern "C" fn cb_const_int_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    rv.set(args.data());
+}
+
+unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
+        return;
+    };
+    let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
+        return;
+    };
+    let mut buf = vec![0u16; ds.length()];
+    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    let head = utf16_slice(&buf, 0, off);
+    let tail = utf16_slice(&buf, off, buf.len());
+    let hv = v8_str(scope, &head);
+    set_prop(scope, this, "data", hv.into());
+    let global = scope.get_current_context().global(scope);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let tv = v8_str(scope, &tail);
+    let Some(new_nid) = call_method(scope, ops, "op_create_text_node", &[tv.into()]) else {
+        return;
+    };
+    let new_w = wrap_node(scope, global, new_nid);
+    if let Some(parent) =
+        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let ref_n = get_prop(scope, this, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
+        let _ = call_method(scope, parent, "insertBefore", &[new_w, ref_n]);
+    }
+    rv.set(new_w);
+}
+
+// data slot: [mode: 0=Text, 1=Comment, 2=CDATASection, 3=PI; ctor_opt]
+unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let data_v = get_prop(scope, this, "data").unwrap_or_else(|| v8_str(scope, "").into());
+    let global = scope.get_current_context().global(scope);
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let mode = cfg
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    match mode {
+        0 | 1 => {
+            if let Some(doc) = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let m = if mode == 0 {
+                    "createTextNode"
+                } else {
+                    "createComment"
+                };
+                if let Some(res) = call_method(scope, doc, m, &[data_v]) {
+                    rv.set(res);
+                }
+            }
+        }
+        2 => {
+            if let (Some(ops), Some(ctor)) = (
+                ops_obj(scope, global),
+                cfg.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[data_v]) {
+                    if let Some(inst) = ctor.new_instance(scope, &[nid]) {
+                        rv.set(inst.into());
+                    }
+                }
+            }
+        }
+        _ => {
+            if let (Some(ops), Some(ctor)) = (
+                ops_obj(scope, global),
+                cfg.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                let tgt =
+                    get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[data_v]) {
+                    if let Some(inst) = ctor.new_instance(scope, &[nid, tgt]) {
+                        rv.set(inst.into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn cb_cdata_pi_val_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    if let Some(v) = get_prop(scope, args.this(), "data") {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_cdata_pi_val_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    set_prop(scope, args.this(), "data", args.get(0));
+}
+
+unsafe extern "C" fn cb_pi_target_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    if let Some(v) = get_prop(scope, args.this(), "_target") {
+        rv.set(v);
+    }
+}
+
+pub(crate) fn is_valid_pi_target_str(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let start_ok = |c: char| -> bool {
+        let u = c as u32;
+        c.is_ascii_alphabetic()
+            || c == '_'
+            || c == ':'
+            || (0x00C0..=0x00D6).contains(&u)
+            || (0x00D8..=0x00F6).contains(&u)
+            || (0x00F8..=0x02FF).contains(&u)
+            || (0x0370..=0x037D).contains(&u)
+            || (0x037F..=0x1FFF).contains(&u)
+            || (0x200C..=0x200D).contains(&u)
+            || (0x2070..=0x218F).contains(&u)
+            || (0x2C00..=0x2FEF).contains(&u)
+            || (0x3001..=0xD7FF).contains(&u)
+            || (0xF900..=0xFDCF).contains(&u)
+            || (0xFDF0..=0xFFFD).contains(&u)
+    };
+    if !start_ok(first) {
+        return false;
+    }
+    chars.all(|c| {
+        let u = c as u32;
+        start_ok(c)
+            || c.is_ascii_digit()
+            || c == '.'
+            || c == '-'
+            || u == 0x00B7
+            || (0x0300..=0x036F).contains(&u)
+            || (0x203F..=0x2040).contains(&u)
+    })
+}
+
+unsafe extern "C" fn cb_is_valid_pi_target(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let arg = args.get(0);
+    if !arg.is_string() {
+        rv.set_bool(false);
+        return;
+    }
+    let ok = arg
+        .to_string(scope)
+        .is_some_and(|s| is_valid_pi_target_str(&s.to_rust_string_lossy(scope)));
+    rv.set_bool(ok);
+}
+
+pub(crate) fn install_node_tail_and_chardata(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node_ctor: Local<'_, v8::Function>,
+    np: Local<'_, v8::Object>,
+) {
+    svg_dmth(scope, np, "getRootNode", 0, cb_node_get_root_node, None);
+    svg_dmth(scope, np, "normalize", 0, cb_node_normalize, None);
+    svg_dmth(scope, np, "isEqualNode", 1, cb_node_is_equal_node, None);
+    svg_dmth(scope, np, "isSameNode", 1, cb_node_is_same_node, None);
+    svg_dmth(
+        scope,
+        np,
+        "lookupNamespaceURI",
+        1,
+        cb_node_lookup_ns_uri,
+        None,
+    );
+    svg_dmth(scope, np, "lookupPrefix", 1, cb_node_lookup_prefix, None);
+    svg_dmth(
+        scope,
+        np,
+        "isDefaultNamespace",
+        1,
+        cb_node_is_default_ns,
+        None,
+    );
+
+    // CharacterData extends Node
+    let cd_ns = v8_str(scope, "CharacterData");
+    let cdslot = alloc_patch_slot(scope, global, cd_ns.into());
+    let (cd_ctor, cdp) = build_elem_sub_ctor(
+        scope,
+        global,
+        "CharacterData",
+        node_ctor,
+        cb_dom_nid_ctor,
+        Some(cdslot),
+    )
+    .unwrap();
+    svg_dacc(
+        scope,
+        cdp,
+        "data",
+        cb_cd_data_get,
+        Some(cb_cd_data_set),
+        None,
+    );
+    svg_dacc(scope, cdp, "length", cb_cd_length_get, None, None);
+    svg_dmth(scope, cdp, "substringData", 2, cb_cd_substring_data, None);
+    svg_dmth(scope, cdp, "appendData", 1, cb_cd_append_data, None);
+    svg_dmth(scope, cdp, "insertData", 2, cb_cd_insert_data, None);
+    svg_dmth(scope, cdp, "deleteData", 2, cb_cd_delete_data, None);
+    svg_dmth(scope, cdp, "replaceData", 3, cb_cd_replace_data, None);
+
+    // Text extends CharacterData
+    let tx_ns = v8_str(scope, "Text");
+    let txslot = alloc_patch_slot(scope, global, tx_ns.into());
+    let (tx_ctor, txp) = build_elem_sub_ctor(
+        scope,
+        global,
+        "Text",
+        cd_ctor,
+        cb_dom_nid_ctor,
+        Some(txslot),
+    )
+    .unwrap();
+    let tn_s = v8_str(scope, "#text");
+    let tn_slot = alloc_patch_slot(scope, global, tn_s.into());
+    svg_dacc(
+        scope,
+        txp,
+        "nodeName",
+        cb_const_str_get,
+        None,
+        Some(tn_slot),
+    );
+    let i3 = v8::Integer::new(scope, 3);
+    svg_dacc(
+        scope,
+        txp,
+        "nodeType",
+        cb_const_int_get,
+        None,
+        Some(i3.into()),
+    );
+    svg_dacc(scope, txp, "wholeText", cb_cdata_pi_val_get, None, None);
+    svg_dmth(scope, txp, "splitText", 1, cb_text_split_text, None);
+    {
+        let a = v8::Array::new(scope, 1);
+        let z = v8::Integer::new(scope, 0);
+        a.set_index(scope, 0, z.into());
+        let s = alloc_patch_slot(scope, global, a.into());
+        svg_dmth(scope, txp, "cloneNode", 0, cb_leaf_clone_node, Some(s));
+    }
+
+    // Comment extends CharacterData
+    let cm_ns = v8_str(scope, "Comment");
+    let cmslot = alloc_patch_slot(scope, global, cm_ns.into());
+    let (cm_ctor, cmp) = build_elem_sub_ctor(
+        scope,
+        global,
+        "Comment",
+        cd_ctor,
+        cb_dom_nid_ctor,
+        Some(cmslot),
+    )
+    .unwrap();
+    let cn_s = v8_str(scope, "#comment");
+    let cn_slot = alloc_patch_slot(scope, global, cn_s.into());
+    svg_dacc(
+        scope,
+        cmp,
+        "nodeName",
+        cb_const_str_get,
+        None,
+        Some(cn_slot),
+    );
+    let i8 = v8::Integer::new(scope, 8);
+    svg_dacc(
+        scope,
+        cmp,
+        "nodeType",
+        cb_const_int_get,
+        None,
+        Some(i8.into()),
+    );
+    {
+        let a = v8::Array::new(scope, 1);
+        let o = v8::Integer::new(scope, 1);
+        a.set_index(scope, 0, o.into());
+        let s = alloc_patch_slot(scope, global, a.into());
+        svg_dmth(scope, cmp, "cloneNode", 0, cb_leaf_clone_node, Some(s));
+    }
+
+    // CDATASection extends Text
+    let cd_s = v8_str(scope, "CDATASection");
+    let cds_slot = alloc_patch_slot(scope, global, cd_s.into());
+    let (cdata_ctor, cdatap) = build_elem_sub_ctor(
+        scope,
+        global,
+        "CDATASection",
+        tx_ctor,
+        cb_dom_nid_ctor,
+        Some(cds_slot),
+    )
+    .unwrap();
+    let cdn_s = v8_str(scope, "#cdata-section");
+    let cdn_slot = alloc_patch_slot(scope, global, cdn_s.into());
+    svg_dacc(
+        scope,
+        cdatap,
+        "nodeName",
+        cb_const_str_get,
+        None,
+        Some(cdn_slot),
+    );
+    let i4 = v8::Integer::new(scope, 4);
+    svg_dacc(
+        scope,
+        cdatap,
+        "nodeType",
+        cb_const_int_get,
+        None,
+        Some(i4.into()),
+    );
+    svg_dacc(
+        scope,
+        cdatap,
+        "nodeValue",
+        cb_cdata_pi_val_get,
+        Some(cb_cdata_pi_val_set),
+        None,
+    );
+    {
+        let a = v8::Array::new(scope, 2);
+        let m2 = v8::Integer::new(scope, 2);
+        a.set_index(scope, 0, m2.into());
+        a.set_index(scope, 1, cdata_ctor.into());
+        let s = alloc_patch_slot(scope, global, a.into());
+        svg_dmth(scope, cdatap, "cloneNode", 0, cb_leaf_clone_node, Some(s));
+    }
+
+    // ProcessingInstruction extends CharacterData
+    let (pi_ctor, pip) = build_elem_sub_ctor(
+        scope,
+        global,
+        "ProcessingInstruction",
+        cd_ctor,
+        cb_pi_ctor,
+        None,
+    )
+    .unwrap();
+    svg_dacc(scope, pip, "target", cb_pi_target_get, None, None);
+    svg_dacc(scope, pip, "nodeName", cb_pi_target_get, None, None);
+    let i7 = v8::Integer::new(scope, 7);
+    svg_dacc(
+        scope,
+        pip,
+        "nodeType",
+        cb_const_int_get,
+        None,
+        Some(i7.into()),
+    );
+    svg_dacc(
+        scope,
+        pip,
+        "nodeValue",
+        cb_cdata_pi_val_get,
+        Some(cb_cdata_pi_val_set),
+        None,
+    );
+    {
+        let a = v8::Array::new(scope, 2);
+        let m3 = v8::Integer::new(scope, 3);
+        a.set_index(scope, 0, m3.into());
+        a.set_index(scope, 1, pi_ctor.into());
+        let s = alloc_patch_slot(scope, global, a.into());
+        svg_dmth(scope, pip, "cloneNode", 0, cb_leaf_clone_node, Some(s));
+    }
+
+    set_prop(scope, global, "CharacterData", cd_ctor.into());
+    set_prop(scope, global, "Text", tx_ctor.into());
+    set_prop(scope, global, "Comment", cm_ctor.into());
+    set_prop(scope, global, "CDATASection", cdata_ctor.into());
+    set_prop(scope, global, "ProcessingInstruction", pi_ctor.into());
+
+    if let Some(vpi) = make_native_fn(scope, cb_is_valid_pi_target, "_isValidPITarget", 1, None) {
+        install_hidden_val(scope, global, "_isValidPITarget", vpi.into());
+        push_hide_list(scope, global, "_isValidPITarget");
+    }
+}
