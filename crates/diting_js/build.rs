@@ -42,15 +42,6 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
 ];
 
 fn main() {
-    // Only the file-backed scripts have a path to watch. `deno_shell` is
-    // inline: its watch pointed at a `js/deno_shell` that never existed, and
-    // a missing watched file reads as dirty forever — this crate and the
-    // four downstream of it recompiled on every cargo call.
-    for (name, _) in SNAPSHOT_SCRIPTS {
-        if name.ends_with(".js") {
-            println!("cargo:rerun-if-changed=js/{name}");
-        }
-    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/webapi/tables_gen.rs");
     println!("cargo:rerun-if-changed=src/webapi/finalize_gen.rs");
@@ -61,207 +52,20 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let snapshot_path = out_dir.join("DITING_SNAPSHOT.bin");
 
-    // 10d: our own snapshot creator (diting_runtime::vm::create_snapshot) —
-    // PRELUDE + raw faces + the script list above, in our [blob][sidecar]
-    // container. Scripts run origin-less: stack frames surface as
-    // "<anonymous>" (300015 brand-leak law; the name rides only panics).
-    // #276 shared-source campaign: scripts whose code region is pure ASCII
-    // compile from process-static OneByteConst bytes (external strings —
-    // the realm heap holds a handle, not the text). Non-ASCII maps to '?',
-    // which is only safe inside comments (inert text). The guarantee: strip
-    // NOTHING BUT comments from the original and the mapped source and the
-    // two must be identical — so every character the snapshot executes is
-    // ASCII on both sides; a script that fails the check rides the inline
-    // fallback (empty const).
-    fn strip_comments_js(src: &str) -> String {
-        // Mini-lexer: drops line/block comments; carries code, string and
-        // template bodies, and regex literals (char classes included), so a
-        // non-ASCII byte in any EXECUTED position breaks the equality and
-        // forces the fallback — a mangled string must never slip through
-        // (2026-11-05 audit: the old string-dropping stripper let
-        // 'Google 日本語' externalize as 'Google ??'; Chinese form-validation
-        // copy had already shipped mangled the same way).
-        // Regex-vs-division is decided from the previous significant char
-        // (a value-ending context means division; keywords exempted); a
-        // misparse only ever mislabels a span as code — and code is kept —
-        // so the failure mode is a lost optimization, never a wrong verdict.
-        let b: Vec<char> = src.chars().collect();
-        let mut out = String::new();
-        let mut i = 0;
-        let mut prev = '\0'; // last significant char; whitespace/comments skip it
-        let mut word = String::new(); // identifier ending at `prev`, for keyword checks
-        while i < b.len() {
-            let c = b[i];
-            if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
-                while i < b.len() && b[i] != '\n' {
-                    i += 1;
-                }
-                continue; // the newline itself stays code
-            } else if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(b.len());
-                continue;
-            } else if c == '"' || c == '\'' || c == '`' {
-                let q = c;
-                out.push(q);
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    if b[i] == '\\' && i + 1 < b.len() {
-                        out.push(b[i]);
-                        out.push(b[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    out.push(b[i]);
-                    i += 1;
-                }
-                if i < b.len() {
-                    out.push(b[i]); // closing quote
-                }
-                i += 1;
-                prev = q;
-                word.clear();
-            } else if c == '/' && is_regex_position(prev, &word) {
-                out.push(c);
-                i += 1;
-                let mut in_class = false;
-                while i < b.len() {
-                    let r = b[i];
-                    if r == '\\' && i + 1 < b.len() {
-                        out.push(r);
-                        out.push(b[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    if r == '\n' {
-                        break; // not a regex after all — bail, chars stay code
-                    }
-                    if r == '[' {
-                        in_class = true;
-                    } else if r == ']' {
-                        in_class = false;
-                    } else if r == '/' && !in_class {
-                        break;
-                    }
-                    out.push(r);
-                    i += 1;
-                }
-                if i < b.len() && b[i] != '\n' {
-                    out.push(b[i]); // closing '/'
-                    i += 1;
-                    while i < b.len() && b[i].is_ascii_alphabetic() {
-                        out.push(b[i]); // flags
-                        i += 1;
-                    }
-                }
-                prev = '0'; // a completed regex ends a value (division may follow)
-                word.clear();
-            } else {
-                out.push(c);
-                i += 1;
-                if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-                    if !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '$') {
-                        word.clear();
-                    }
-                    word.push(c);
-                } else if !c.is_whitespace() {
-                    word.clear();
-                }
-                if !c.is_whitespace() {
-                    prev = c;
-                }
-            }
-        }
-        out
-    }
-
-    // A '/' starts a regex literal except right after something that could
-    // end a value (identifier/number/)/]/quote-close) — there it is division.
-    // Keywords (return/typeof/case/…) end no value, so they still open one.
-    fn is_regex_position(prev: char, last_word: &str) -> bool {
-        const KEYWORDS: [&str; 12] = [
-            "return",
-            "typeof",
-            "instanceof",
-            "in",
-            "of",
-            "new",
-            "delete",
-            "void",
-            "case",
-            "do",
-            "else",
-            "yield",
-        ];
-        let value_ending = prev.is_ascii_alphanumeric()
-            || prev == '_'
-            || prev == '$'
-            || prev == ')'
-            || prev == ']'
-            || prev == '"'
-            || prev == '\''
-            || prev == '`';
-        !value_ending || KEYWORDS.contains(&last_word)
-    }
-
-    // The sources ride into the binary as ONE blob the assembler pulls in
-    // with `.incbin` (see `incbin_items`), sliced by offset below. Both a
-    // b"..." literal and include_bytes! made rustc/LLVM hold several copies
-    // of the bytes: these ~92MB (font_metrics.js alone ~90MB) cost ~7GB of
-    // the diting_js rustc peak, the 228MB snapshot another ~3.5GB, the
-    // crate's own code under 1GB.
     let mut generated = String::from(
-        "// GENERATED by build.rs — ASCII snapshot script sources.\n// #276 shared-source campaign: do not hand-edit.\n",
+        "// GENERATED by build.rs — ASCII snapshot script sources.\npub static SNAPSHOT_SRC_ASCII: &[&[u8]] = &[\n",
     );
-    let mut table = String::from("pub static SNAPSHOT_SRC_ASCII: &[&[u8]] = &[\n");
-    let mut blob: Vec<u8> = Vec::new();
-    let mut externalized = 0usize;
-    let mut ascii_sources: Vec<&'static [u8]> = Vec::new();
-    for (name, src) in SNAPSHOT_SCRIPTS {
-        let mapped: String = src
-            .chars()
-            .map(|c| if c.is_ascii() { c } else { '?' })
-            .collect();
-        let ok = mapped.is_ascii() && strip_comments_js(src) == strip_comments_js(&mapped);
-        if ok {
-            externalized += 1;
-        }
-        let bytes: &[u8] = if ok { mapped.as_bytes() } else { b"" };
-        let leaked: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
-        ascii_sources.push(leaked);
-        table.push_str(&format!(
-            "    // {name} — {}\n",
-            if ok {
-                format!("{} bytes externalized", leaked.len())
-            } else {
-                "inline fallback (non-ASCII code region)".to_string()
-            }
-        ));
-        table.push_str(&format!(
-            "    unsafe {{ core::slice::from_raw_parts((&raw const DITING_SNAPSHOT_SRC).cast::<u8>().add({}), {}) }},\n",
-            blob.len(),
-            leaked.len()
-        ));
-        blob.extend_from_slice(leaked);
+    for (_, src) in SNAPSHOT_SCRIPTS {
+        assert!(src.is_ascii(), "SNAPSHOT_SCRIPTS must be pure ASCII");
+        generated.push_str(&format!("    b{src:?},\n"));
     }
-    table.push_str("];\n");
-    let blob_path = out_dir.join("snapshot_src.bin");
-    std::fs::write(&blob_path, &blob).expect("Failed to write snapshot_src.bin");
-    generated.push_str(&incbin_items("DITING_SNAPSHOT_SRC", &blob_path, blob.len()));
-    generated.push_str(&table);
+    generated.push_str("];\n");
     std::fs::write(out_dir.join("snapshot_sources_ascii.rs"), generated)
         .expect("Failed to write snapshot_sources_ascii.rs");
-    println!(
-        "cargo:warning=#276 shared-source: {externalized}/{} scripts externalized",
-        SNAPSHOT_SCRIPTS.len()
-    );
 
-    let bake_consts: Vec<&'static diting_runtime::v8::OneByteConst> = ascii_sources
+    let bake_consts: Vec<&'static diting_runtime::v8::OneByteConst> = SNAPSHOT_SCRIPTS
         .iter()
-        .map(|b| diting_runtime::snapshot::ascii_const(b))
+        .map(|(_, s)| diting_runtime::snapshot::ascii_const(s.as_bytes()))
         .collect();
 
     diting_runtime::webidl::register_embedder_registry(&webapi_tables::REGISTRY);

@@ -20,15 +20,15 @@ Checks:
   R4   one owner for the document-start group — the product crate does not
        declare a `preload_scripts` or `user_preload_scripts` field. `Page`
        holds both; HTTP calls the setters.
-  G    god-file ratchet — production line count only. For .rs files, lines inside
+  G    god-file ratchet — production line count only. Lines inside
                         #[cfg(test)]-gated items (and whole files named tests.rs,
                         or reachable only via a #[cfg(test)] `mod name;` decl)
-                        do not count; .js sources count every line. Cap is
-                        GOD_FILE_CAP; files over the cap at ratchet time are
-                        grandfathered at their production count and may not grow.
-                        Splitting or shedding tests that drop a file under the cap
-                        retires its grandfather entry. Intent: catch real prod
-                        bloat, not incentivize split-for-cap of colocated tests.
+                        do not count. Cap is GOD_FILE_CAP; files over the cap at
+                        ratchet time are grandfathered at their production count
+                        and may not grow. Splitting or shedding tests that drop a
+                        file under the cap retires its grandfather entry. Intent:
+                        catch real prod bloat, not incentivize split-for-cap of
+                        colocated tests.
 """
 
 from __future__ import annotations
@@ -40,16 +40,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "crates" / "diting"
 # #58: the engine is the facade plus its body crates; every engine rule runs
-# over all of them. js/ (the snapshot sources) lives with diting_js. The
-# runtime/ops pair is engine substrate too: leaving it outside this list used
-# to exempt it from the same boundary and god-file tripwires.
+# over all of them. The runtime/ops pair is engine substrate too: leaving it
+# outside this list used to exempt it from the same boundary and god-file
+# tripwires.
 ENGINE_CRATES = [ENGINE] + [
     ROOT / "crates" / c
     for c in ("diting_env", "diting_dom", "diting_css", "diting_layout",
               "diting_net", "diting_js", "diting_page", "diting_ops",
               "diting_runtime")
 ]
-ENGINE_JS = ROOT / "crates" / "diting_js" / "js"
 PRODUCT = ROOT / "crates/diting-browser/src"
 AUTHORING = ROOT / "crates/diting_authoring/src"
 
@@ -122,11 +121,8 @@ GOD_FILE_GRANDFATHER = {
     # domcore.js retired to native Rust in Phase D2b (domcore_*_d2.rs).
 }
 
-# Generated concatenations. platform_bundle.js is bundle.py's output over the
-# platform/ modules, freshness-gated by tools/webplatform/check_fresh.sh (the
-# bytes must always reproduce from the checked-in sources+generators) and every
-# source module is individually under GOD_FILE_CAP. A cap on the bundle would
-# cap the module count, not any file's complexity.
+# Generated Chrome 157 WebIDL Rust truth tables, freshness-gated byte-for-byte
+# by tools/webplatform/check_fresh.sh against tools/webplatform/gen/gen_webidl_rust.py.
 GOD_FILE_GENERATED = {
     "crates/diting_js/src/webapi/tables_gen.rs",
     "crates/diting_js/src/webapi/finalize_gen.rs",
@@ -315,7 +311,6 @@ def count_production_lines(path: Path) -> int:
     .rs: drop #[cfg(test)]-gated items (attribute stack + item body). Colocated
     `tests.rs` files are skipped entirely by check_god_files — same exemption
     spirit as inline cfg(test) modules.
-    Non-.rs (engine js/): every line counts.
     """
     text = path.read_text()
     if path.suffix != ".rs":
@@ -407,10 +402,7 @@ def check_god_files() -> list[str]:
     """Ratchet: production-line cap for new files, no growth for grandfathered ones."""
     out = []
     seen = set()
-    # The engine's baked-in realm JS (js/, executed into the V8 snapshot by
-    # build.rs) is engine source that happens to be JS — same ratchet.
     files = rs_files(PRODUCT) + rs_files(AUTHORING) + engine_rs_files()
-    files += sorted(ENGINE_JS.glob("*.js"))
     test_only_mods = cfg_test_mod_files([PRODUCT, AUTHORING] + ENGINE_CRATES)
     for f in files:
         if f.name == "tests.rs":  # colocated contract suites are a feature, not debt

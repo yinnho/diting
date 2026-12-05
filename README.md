@@ -86,7 +86,7 @@ This slice is that path, plus `locator.click()`, `locator.fill()`, and `page.set
 
 Computer-use agents come in two layers: GUI-layer stacks drive a whole desktop; **engine-layer** browsers make the page itself the machine. Diting is the engine layer — DOM actions in, structured state out, one process per session instead of a VM. It is a real-time retrieval instrument, not a crawler: no link-following recursion, built-in per-domain budgets, robots.txt opt-in.
 
-Self-host under Apache-2.0, or use the hosted instance at [browser.aginx.net](https://browser.aginx.net).
+Self-host under Apache-2.0 — a single local binary, zero external runtime dependencies.
 
 ## Documentation
 

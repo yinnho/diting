@@ -97,7 +97,7 @@ await browser.close();
 
 Computer-use agent 有两层：GUI 层驱动整个桌面；**引擎层**让页面本身成为机器。Diting 是引擎层——DOM 动作进、结构化状态出，每会话一个进程而不是一台虚拟机。它是实时检索仪器，不是爬虫：没有跟随链接的递归、内置每域名预算、robots.txt 默认不拦（运营者可开）。
 
-Apache-2.0 自托管，或直接用 [browser.aginx.net](https://browser.aginx.net) 托管实例。
+Apache-2.0 自托管——单个本地二进制，零外部运行时依赖。
 
 ## 文档
 

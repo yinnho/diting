@@ -247,9 +247,11 @@ Generated and external-data boundaries:
 - Chrome font truth is external and pinned through the truth repository; the
   main repository carries the compressed runtime artifact and reproducibility
   metadata, not the raw measurement corpus.
-- `platform_bundle.js` is a generated concatenation. Its source modules are
-  subject to normal complexity review; the bundle itself is not treated as a
-  hand-written god file.
+- Checked-in WebIDL Rust truth tables (`crates/diting_js/src/webapi/*_gen.rs`)
+  are generated from Chrome truth JSONs by `tools/webplatform/gen/gen_webidl_rust.py`
+  and verified byte-for-byte by `tools/webplatform/check_fresh.sh`; they are
+  exempt from the hand-written 1,500-line cap because their generator and
+  inputs are governed directly.
 - Linguist classification in `.gitattributes` is descriptive, never a way to
   hide ownership problems.
 
@@ -258,8 +260,8 @@ Generated and external-data boundaries:
 ### P1 — Production-line cap
 
 The production-line cap for first-party files is 1,500 lines. Test-only items
-and whole `tests.rs` files do not count. Generated concatenations are exempt
-only when their sources are individually governed.
+and whole `tests.rs` files do not count. Generated WebIDL truth tables
+(`*_gen.rs`) are exempt only when freshness-gated by `tools/webplatform/check_fresh.sh`.
 
 ### P2 — Responsibility-preserving splits
 

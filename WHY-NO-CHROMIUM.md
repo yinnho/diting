@@ -95,5 +95,4 @@ and the runtime lives in CI or a container where "install Chrome" is the
 tax. Neither is free; now there are first-hand numbers for both sides of the
 ledger.
 
-*Reproduce: `bench/five_engine.py` in this repo drives the same comparison;
-the page set is the robots-clean subset in `bench/pages.txt`.*
+*Historical benchmark snapshot (2026-11-08, v0.10.0 on macOS arm64) measured across the six robots-clean pages above (example.com, react.dev, nextjs.org, bun.sh, blog.rust-lang.org, nodejs.org).*
