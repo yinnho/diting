@@ -1319,3 +1319,171 @@ async fn a_redirected_navigation_is_told_hop_by_hop() {
     let navigated = event_params(&seen, "Page.frameNavigated").expect("frameNavigated");
     assert_eq!(navigated["frame"]["url"], format!("{origin}/dest"));
 }
+
+#[tokio::test]
+async fn service_worker_intercepts_fetch_until_bypassed_by_cdp() {
+    let _net = crate::server::test_util::net_env_guard();
+    let router = axum::Router::new()
+        .route(
+            "/v2/t2a/swpage",
+            axum::routing::get(|| async {
+                axum::response::Html(
+                    r#"<!doctype html><html><body><script>
+                    window.__swReady = false;
+                    navigator.serviceWorker.register('/v2/t2a/sw.js', { scope: '/v2/t2a/' })
+                        .then(() => navigator.serviceWorker.ready)
+                        .then(() => {
+                            const poll = () => {
+                                if (navigator.serviceWorker.controller) {
+                                    window.__swReady = true;
+                                } else {
+                                    setTimeout(poll, 10);
+                                }
+                            };
+                            poll();
+                        });
+                    </script></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/v2/t2a/sw.js",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/javascript")],
+                    r#"
+                    self.addEventListener('install', (e) => { self.skipWaiting(); });
+                    self.addEventListener('activate', (e) => { e.waitUntil(self.clients.claim()); });
+                    self.addEventListener('fetch', (e) => {
+                        const u = new URL(e.request.url);
+                        if (u.pathname === '/v2/t2a/sw-probe') {
+                            e.respondWith(new Response('SW:hit-sw-probe', {
+                                headers: { 'Content-Type': 'text/plain' }
+                            }));
+                        }
+                    });
+                    "#,
+                )
+            }),
+        )
+        .route(
+            "/v2/t2a/sw-probe",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                    "SERVER:hit-sw-probe",
+                )
+            }),
+        )
+        .route(
+            "/v2/t2a/page2",
+            axum::routing::get(|| async {
+                axum::response::Html("<!doctype html><html><body>page2</body></html>")
+            }),
+        );
+
+    let (mut client, addr) = connect(router).await;
+    let origin = format!("http://{addr}");
+    let (_, session) = open_owned_page(&mut client, 1).await;
+    let on = Some(session.as_str());
+    client.run("Network.enable", json!({}), on).await;
+    client.run("Page.enable", json!({}), on).await;
+    client
+        .run(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/v2/t2a/swpage") }),
+            on,
+        )
+        .await;
+
+    let ready = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise((res) => { const t = () => window.__swReady ? res('ready') : setTimeout(t, 10); t(); })",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            on,
+        )
+        .await["result"]["value"]
+        .clone();
+    assert_eq!(ready, json!("ready"));
+
+    let sw_hit = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "fetch('/v2/t2a/sw-probe').then(r => r.text())",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            on,
+        )
+        .await["result"]["value"]
+        .clone();
+    assert_eq!(sw_hit, json!("SW:hit-sw-probe"));
+
+    client
+        .run(
+            "Network.setBypassServiceWorker",
+            json!({ "bypass": true }),
+            on,
+        )
+        .await;
+    let bypassed = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "fetch('/v2/t2a/sw-probe?nc=1').then(r => r.text())",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            on,
+        )
+        .await["result"]["value"]
+        .clone();
+    assert_eq!(bypassed, json!("SERVER:hit-sw-probe"));
+
+    client
+        .run(
+            "Network.setBypassServiceWorker",
+            json!({ "bypass": false }),
+            on,
+        )
+        .await;
+    let restored = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "fetch('/v2/t2a/sw-probe?nc=2').then(r => r.text())",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            on,
+        )
+        .await["result"]["value"]
+        .clone();
+    assert_eq!(restored, json!("SW:hit-sw-probe"));
+
+    client
+        .run(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/v2/t2a/page2") }),
+            on,
+        )
+        .await;
+    let across_nav = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "fetch('/v2/t2a/sw-probe?nc=3').then(r => r.text()).then(b => [Boolean(navigator.serviceWorker.controller), b])",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            on,
+        )
+        .await["result"]["value"]
+        .clone();
+    assert_eq!(across_nav, json!([true, "SW:hit-sw-probe"]));
+}

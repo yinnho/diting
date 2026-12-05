@@ -142,6 +142,8 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::navigator_persona_d1m::navigator_persona_d1m_external_refs());
     refs.extend(super::css_rules_d1m::css_rules_d1m_external_refs());
     refs.extend(super::worker_d1m::worker_d1m_external_refs());
+    refs.extend(super::service_worker_d2::service_worker_d2_external_refs());
+    refs.extend(super::service_worker_fetch_d2::service_worker_fetch_d2_external_refs());
     refs.extend(super::custom_elements_d1n::custom_elements_d1n_external_refs());
     refs.extend(super::webgl_ext_d1n::webgl_ext_d1n_external_refs());
     refs.extend(super::webgl_d1n::webgl_d1n_external_refs());

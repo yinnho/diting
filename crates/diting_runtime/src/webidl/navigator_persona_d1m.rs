@@ -13,8 +13,8 @@ use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::navigator_subs_d1m::{
-    cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, dir_scope, fp_rand,
-    make_sw_registration, new_dom_exception, promise_reject, promise_resolve,
+    cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, fp_rand, new_dom_exception,
+    promise_reject, promise_resolve,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -308,6 +308,9 @@ unsafe extern "C" fn cb_nav_proto_get(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    if *name == "serviceWorker" {
+        super::service_worker_d2::sync_sw_from_host(scope, global);
+    }
     if let Some(val) = get_prop(scope, store, name) {
         rv.set(val);
     }
@@ -467,13 +470,7 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
             }
         }
         11 => {
-            let href = get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|l| get_prop(scope, l, "href"))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let reg = make_sw_registration(scope, &dir_scope(&href));
-            if let Some(p) = promise_resolve(scope, global, reg.into()) {
+            if let Some(p) = super::service_worker_d2::sw_ready_promise(scope, global) {
                 rv.set(p);
             }
         }
@@ -830,8 +827,8 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         scope,
         &[
             ("register", 2, 15),
-            ("getRegistrations", 0, 8),
-            ("getRegistration", 0, 1),
+            ("getRegistrations", 0, 23),
+            ("getRegistration", 0, 22),
         ],
     );
     def_store_getter(scope, sw, "ready", slot, 11);

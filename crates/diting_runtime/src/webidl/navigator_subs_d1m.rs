@@ -334,7 +334,11 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             let hu_v = v8_str(scope, &su_href);
             ctx.set_index(scope, 0, sc_v.into());
             ctx.set_index(scope, 1, hu_v.into());
-            if let Some(fp) = call_global(scope, global, "fetch", &[hu_v.into()]) {
+            super::service_worker_d2::note_inflight_register(scope, global, &scope_str);
+            super::service_worker_d2::enter_internal_sw_fetch(scope, global);
+            let fp = call_global(scope, global, "fetch", &[hu_v.into()]);
+            super::service_worker_d2::exit_internal_sw_fetch(scope, global);
+            if let Some(fp) = fp {
                 if let Ok(po) = Local::<v8::Object>::try_from(fp) {
                     if let Some(then_f) = get_prop(scope, po, "then")
                         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -347,11 +351,13 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
                                 then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
                             {
                                 rv.set(res);
+                                return;
                             }
                         }
                     }
                 }
             }
+            super::service_worker_d2::clear_inflight_register(scope, global, &scope_str);
         }
         16 => {
             let a1 = args.get(1);
@@ -485,6 +491,18 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
                 rv.set(pr);
             }
         }
+        22 => {
+            if let Some(p) =
+                super::service_worker_d2::sw_get_registration(scope, global, args.get(0))
+            {
+                rv.set(p);
+            }
+        }
+        23 => {
+            if let Some(p) = super::service_worker_d2::sw_get_registrations(scope, global) {
+                rv.set(p);
+            }
+        }
         _ => {}
     }
 }
@@ -514,6 +532,7 @@ pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
     if !ok {
+        super::service_worker_d2::clear_inflight_register(scope, global, &scope_str);
         let status = get_prop(scope, r, "status")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
@@ -543,6 +562,7 @@ pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo
         .trim()
         .to_ascii_lowercase();
     if !is_js_mime(&ct_base) {
+        super::service_worker_d2::clear_inflight_register(scope, global, &scope_str);
         let err = new_dom_exception(
             scope,
             global,
@@ -554,7 +574,11 @@ pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo
         scope.throw_exception(err);
         return;
     }
-    rv.set(make_sw_registration(scope, &scope_str).into());
+    if let Some(reg_v) = super::service_worker_fetch_d2::complete_sw_register_from_response(
+        scope, global, ctx, &scope_str, &su_href, r,
+    ) {
+        rv.set(reg_v);
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_sw_reg_catch(info: *const FunctionCallbackInfo) {
@@ -562,6 +586,7 @@ pub(super) unsafe extern "C" fn cb_sw_reg_catch(info: *const FunctionCallbackInf
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -573,6 +598,7 @@ pub(super) unsafe extern "C" fn cb_sw_reg_catch(info: *const FunctionCallbackInf
         .get_index(scope, 1)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    super::service_worker_d2::clear_inflight_register(scope, global, &scope_str);
     throw_type_error(
         scope,
         &format!(

@@ -1071,3 +1071,185 @@ async fn test_terminated_payload_severed_chain_self_heals() {
         "a quiet page must self-heal a severed chain without pushes"
     );
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn service_worker_lifecycle_claim_fetch_reentrancy_and_bypass() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    struct PrivateNetReset;
+    impl Drop for PrivateNetReset {
+        fn drop(&mut self) {
+            std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        }
+    }
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    let _reset = PrivateNetReset;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let sw_js = r#"
+            self.addEventListener('install', (e) => {
+                e.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener('activate', (e) => {
+                e.waitUntil(self.clients.claim());
+            });
+            self.addEventListener('fetch', (e) => {
+                const u = new URL(e.request.url);
+                if (u.pathname === '/app/sw-probe') {
+                    e.respondWith(new Response('SW:hit', { headers: { 'content-type': 'text/plain' } }));
+                } else if (u.pathname === '/app/sub-fetch') {
+                    e.respondWith((async () => {
+                        await Promise.resolve();
+                        const r = await fetch('/app/origin-echo');
+                        return new Response('SW-via:' + await r.text(), { headers: { 'content-type': 'text/plain' } });
+                    })());
+                }
+            });
+        "#;
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let clean_path = path.split('?').next().unwrap_or(path);
+                    let (ct, body): (&str, &str) = match clean_path {
+                        "/app/sw.js" => ("application/javascript", sw_js),
+                        "/app/sw-probe" => ("text/plain", "ORIGIN:probe"),
+                        "/app/origin-echo" => ("text/plain", "ORIGIN:echo"),
+                        "/app/pass" => ("text/plain", "ORIGIN:pass"),
+                        _ => ("text/plain", "404"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/app/index.html"));
+    let first = rt
+        .call_function_on_remote(
+            r#"async () => {
+                let cc = 0;
+                navigator.serviceWorker.addEventListener('controllerchange', () => { cc += 1; });
+                await navigator.serviceWorker.register('/app/sw.js', { scope: '/app/' });
+                const readyReg = await navigator.serviceWorker.ready;
+                const gotReg = await navigator.serviceWorker.getRegistration();
+                const allRegs = await navigator.serviceWorker.getRegistrations();
+                const hit = await (await fetch('/app/sw-probe')).text();
+                const sub = await (await fetch('/app/sub-fetch')).text();
+                const pass = await (await fetch('/app/pass')).text();
+                return {
+                    cc,
+                    readyState: readyReg.active && readyReg.active.state,
+                    ctrlUrl: navigator.serviceWorker.controller && navigator.serviceWorker.controller.scriptURL,
+                    sameReg: gotReg === readyReg,
+                    regCount: allRegs.length,
+                    hit,
+                    sub,
+                    pass,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+
+    assert_eq!(first["cc"], serde_json::json!(1));
+    assert_eq!(first["readyState"], serde_json::json!("activated"));
+    assert_eq!(
+        first["ctrlUrl"],
+        serde_json::json!(format!("http://127.0.0.1:{port}/app/sw.js"))
+    );
+    assert_eq!(first["sameReg"], serde_json::json!(true));
+    assert_eq!(first["regCount"], serde_json::json!(1));
+    assert_eq!(first["hit"], serde_json::json!("SW:hit"));
+    assert_eq!(first["sub"], serde_json::json!("SW-via:ORIGIN:echo"));
+    assert_eq!(first["pass"], serde_json::json!("ORIGIN:pass"));
+
+    rt.set_bypass_service_worker(true);
+    let bypassed = rt
+        .call_function_on_remote(
+            "async () => await (await fetch('/app/sw-probe?nc=1')).text()",
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(bypassed, serde_json::json!("ORIGIN:probe"));
+
+    rt.set_bypass_service_worker(false);
+    let restored = rt
+        .call_function_on_remote(
+            "async () => await (await fetch('/app/sw-probe?nc=2')).text()",
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(restored, serde_json::json!("SW:hit"));
+
+    let saved = rt.sw_registrations();
+    assert_eq!(saved.len(), 1);
+    let mut rt2 = setup_runtime("<html><body></body></html>");
+    rt2.set_sw_registrations(saved);
+    rt2.set_url(&format!("http://127.0.0.1:{port}/app/page2.html"));
+    let hydrated = rt2
+        .call_function_on_remote(
+            r#"async () => ({
+                hasCtrl: navigator.serviceWorker.controller !== null,
+                hit: await (await fetch('/app/sw-probe?nc=3')).text(),
+            })"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        hydrated,
+        serde_json::json!({ "hasCtrl": true, "hit": "SW:hit" })
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
+}

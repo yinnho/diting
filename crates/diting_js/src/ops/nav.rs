@@ -51,3 +51,72 @@ pub(super) fn op_binding_called(state: &OpState, #[string] name: &str, #[string]
         gs.pending_binding_calls.drain(0..overflow);
     }
 }
+
+#[diting_op]
+pub(super) fn op_bypass_service_worker(state: &OpState) -> bool {
+    state
+        .borrow::<SharedState>()
+        .borrow()
+        .bypass_service_worker
+        .get()
+}
+
+#[diting_op]
+pub(super) fn op_sw_state_flags(state: &OpState) -> i32 {
+    let gs = state.borrow::<SharedState>();
+    let gs = gs.borrow();
+    let bypass = gs.bypass_service_worker.get() as i32;
+    let has_regs = (!gs.sw_registrations.borrow().is_empty() as i32) << 1;
+    bypass | has_regs
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_sw_list_regs(state: &OpState) -> String {
+    let gs = state.borrow::<SharedState>();
+    let gs = gs.borrow();
+    let regs = gs.sw_registrations.borrow();
+    let tuples: Vec<(&str, &str, &str)> = regs
+        .iter()
+        .map(|r| {
+            (
+                r.scope_url.as_str(),
+                r.script_url.as_str(),
+                r.script_code.as_str(),
+            )
+        })
+        .collect();
+    serde_json::to_string(&tuples).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[diting_op]
+pub(super) fn op_sw_store_reg(
+    state: &OpState,
+    #[string] scope_url: &str,
+    #[string] script_url: &str,
+    #[string] script_code: &str,
+) {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let mut regs = gs.sw_registrations.borrow_mut();
+    if let Some(existing) = regs.iter_mut().find(|r| r.scope_url == scope_url) {
+        existing.script_url = script_url.to_string();
+        existing.script_code = script_code.to_string();
+    } else if regs.len() < 64 {
+        regs.push(super::state::StoredSwRegistration {
+            scope_url: scope_url.to_string(),
+            script_url: script_url.to_string(),
+            script_code: script_code.to_string(),
+        });
+    }
+}
+
+#[diting_op]
+pub(super) fn op_sw_remove_reg(state: &OpState, #[string] scope_url: &str) -> bool {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let mut regs = gs.sw_registrations.borrow_mut();
+    let before = regs.len();
+    regs.retain(|r| r.scope_url != scope_url);
+    regs.len() < before
+}

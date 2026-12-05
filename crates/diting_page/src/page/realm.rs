@@ -81,8 +81,8 @@ impl Page {
             let calls = js.take_pending_console_calls();
             self.push_suspended_console(calls);
         }
-        if self.js.is_some() {
-            let _ = self.js.take();
+        if let Some(prev_js) = self.js.take() {
+            self.sw_registrations = prev_js.sw_registrations();
         }
         // The realm swap IS the navigation's commit point: from here on,
         // the live document is the new one (init_js runs once the response
@@ -186,6 +186,12 @@ impl Page {
             // does — the static loaders read the Page field directly, the
             // JS path (fetch()/XHR) needs it replayed into the fresh realm.
             rt.set_blocked_urls(self.blocked_urls.clone());
+        }
+        if self.bypass_service_worker {
+            rt.set_bypass_service_worker(true);
+        }
+        if !self.sw_registrations.is_empty() {
+            rt.set_sw_registrations(self.sw_registrations.clone());
         }
 
         // Script-initiated fetch()/XHR fire the page's passive observers too
@@ -317,6 +323,7 @@ impl Page {
     pub fn suspend_js(&mut self) {
         self.snapshot_session_storage();
         let pending_calls = if let Some(js) = &self.js {
+            self.sw_registrations = js.sw_registrations();
             if let Some(dom) = js.take_dom() {
                 self.dom = Some(dom);
             }

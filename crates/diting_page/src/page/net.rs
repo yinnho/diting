@@ -160,6 +160,13 @@ impl Page {
         }
     }
 
+    pub fn set_bypass_service_worker(&mut self, bypass: bool) {
+        self.bypass_service_worker = bypass;
+        if let Some(js) = &self.js {
+            js.set_bypass_service_worker(bypass);
+        }
+    }
+
     // 8 args mirrors the CDP event shape (url/method/type/status/response
     // set/#97 request set/size) — a params struct would split one record
     // across two types for every caller.

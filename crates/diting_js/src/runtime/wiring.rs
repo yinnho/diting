@@ -171,6 +171,18 @@ impl JsRuntime {
         self.state.borrow_mut().blocked_urls = patterns;
     }
 
+    pub fn set_bypass_service_worker(&self, bypass: bool) {
+        self.state.borrow().bypass_service_worker.set(bypass);
+    }
+
+    pub fn sw_registrations(&self) -> Vec<crate::ops::StoredSwRegistration> {
+        self.state.borrow().sw_registrations.borrow().clone()
+    }
+
+    pub fn set_sw_registrations(&self, regs: Vec<crate::ops::StoredSwRegistration>) {
+        self.state.borrow().sw_registrations.replace(regs);
+    }
+
     /// External stylesheet bodies (absolute URL → CSS text) fetched during
     /// navigation. The layout pipeline joins them into the cascade
     /// (getComputedStyle/gBCR see the authored styles) and

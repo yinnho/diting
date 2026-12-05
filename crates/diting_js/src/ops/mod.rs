@@ -12,7 +12,8 @@ pub use layout_run::text_ink_extent;
 pub(crate) use state::{fetch_body_byte_limit, BlobStoreMap};
 pub use state::{
     DialogPause, InterceptResolution, InterceptedRequest, JsNetworkEvent, JsState,
-    ResourceTimingRecord, SharedState, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    ResourceTimingRecord, SharedState, StoredNetworkResponseBody, StoredSwRegistration,
+    INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 pub use storage::clear_storage_partition;
 pub use storage::flush_local_storage_now;
@@ -185,6 +186,11 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         nav::op_navigate(),
         nav::op_history_jump_to(),
         nav::op_binding_called(),
+        nav::op_bypass_service_worker(),
+        nav::op_sw_state_flags(),
+        nav::op_sw_list_regs(),
+        nav::op_sw_store_reg(),
+        nav::op_sw_remove_reg(),
         op_subtle_digest(),
         op_subtle_hmac(),
         op_subtle_aes_gcm(),

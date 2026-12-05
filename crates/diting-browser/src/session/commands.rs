@@ -172,6 +172,10 @@ pub enum PageOp {
     CacheDisabled {
         disabled: bool,
     },
+    /// `Network.setBypassServiceWorker`: bypass active Service Worker fetch interception.
+    BypassServiceWorker {
+        bypass: bool,
+    },
     /// `Security.setIgnoreCertificateErrors`: toggle TLS certificate verification.
     IgnoreCertErrors {
         ignore: bool,

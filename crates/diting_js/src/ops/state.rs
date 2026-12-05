@@ -97,6 +97,13 @@ pub(crate) type ParsedSheets = std::sync::Arc<(
     Vec<diting_css::ContainerRule>,
 )>;
 
+#[derive(Debug, Clone)]
+pub struct StoredSwRegistration {
+    pub scope_url: String,
+    pub script_url: String,
+    pub script_code: String,
+}
+
 pub struct JsState {
     pub dom: Option<DomTree>,
     /// The document this realm is committed to. The page owns the `Rc` and
@@ -104,6 +111,8 @@ pub struct JsState {
     /// document the constructor's `__diting_init` can read.
     pub document: Rc<crate::Document>,
     pub blocked_urls: Vec<String>,
+    pub bypass_service_worker: std::cell::Cell<bool>,
+    pub sw_registrations: std::cell::RefCell<Vec<StoredSwRegistration>>,
     pub cookie_jar: Option<Arc<CookieJar>>,
     pub http_client: Option<Arc<HttpClient>>,
     pub pending_navigation: Option<(String, String, String)>,
@@ -647,6 +656,8 @@ impl JsState {
             dom: None,
             document: crate::Document::new(),
             blocked_urls: Vec::new(),
+            bypass_service_worker: std::cell::Cell::new(false),
+            sw_registrations: std::cell::RefCell::new(Vec::new()),
             cookie_jar: None,
             http_client: None,
             pending_navigation: None,

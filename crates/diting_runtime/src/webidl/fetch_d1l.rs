@@ -1068,6 +1068,13 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         return;
     }
 
+    if let Some(sw_p) = super::service_worker_fetch_d2::try_dispatch_sw_fetch(
+        scope, global, input, init, is_req, &url, &method, signal, rt_t0, &rt_init,
+    ) {
+        rv.set(sw_p);
+        return;
+    }
+
     // Inherit Request body asynchronously when init.body == null
     if is_req && get_prop(scope, init, "body").is_none_or(|v| v.is_null_or_undefined()) {
         if let Some(take_p) = call_global(scope, global, "__diting_reqTake", &[input]) {

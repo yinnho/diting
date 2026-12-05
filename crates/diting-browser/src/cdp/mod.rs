@@ -499,7 +499,9 @@ async fn page_method(
             set_network(&hub, session, false).await;
             Ok(ack(id, session))
         }
-        "Network.setCacheDisabled" | "Network.emulateNetworkConditions" => {
+        "Network.setCacheDisabled"
+        | "Network.emulateNetworkConditions"
+        | "Network.setBypassServiceWorker" => {
             let engine = {
                 let hub = hub.lock().await;
                 page_of(&hub, session)?.engine_session.clone()

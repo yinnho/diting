@@ -176,6 +176,10 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
             let disabled = boolean(params, "cacheDisabled")?;
             Ok(PageOp::CacheDisabled { disabled })
         }
+        "Network.setBypassServiceWorker" => {
+            let bypass = boolean(params, "bypass")?;
+            Ok(PageOp::BypassServiceWorker { bypass })
+        }
         "Network.emulateNetworkConditions" => {
             let offline = boolean(params, "offline")?;
             Ok(PageOp::Offline { offline })

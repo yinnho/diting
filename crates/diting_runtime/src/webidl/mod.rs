@@ -159,6 +159,8 @@ pub mod script_prep_d1l;
 pub mod selection_d1n;
 pub mod sensor_api;
 pub mod serializer_d1m;
+pub mod service_worker_d2;
+pub mod service_worker_fetch_d2;
 pub mod speech_api;
 pub mod speech_types;
 pub mod storage_api;

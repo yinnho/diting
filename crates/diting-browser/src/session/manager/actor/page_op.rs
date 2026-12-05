@@ -87,6 +87,10 @@ impl SessionActor {
                 self.page.inner.set_cache_disabled(disabled);
                 Ok(())
             }
+            PageOp::BypassServiceWorker { bypass } => {
+                self.page.inner.set_bypass_service_worker(bypass);
+                Ok(())
+            }
             PageOp::IgnoreCertErrors { ignore } => {
                 self.page.inner.set_ignore_cert_errors(ignore);
                 Ok(())
