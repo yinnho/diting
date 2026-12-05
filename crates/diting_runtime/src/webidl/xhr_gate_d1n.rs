@@ -1,0 +1,773 @@
+//! Phase D1n-3a: Native XHR signer-wait gate, local `data:`/`blob:` resolution, and
+//! synchronous XHR transport (`xhr.js` part 2).
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::finalize_window::{make_native_fn, RawCb};
+use super::xhr_d1n::{
+    date_now, decode_body_with_charset, fire_xhr_event, header_ci, lift_slot, perf_now, read_wm,
+    set_ready_state, set_xhr_response_value, throw_dom_exception, xhr_bag,
+};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+pub(crate) fn xhr_gate_external_refs() -> [RawCb; 4] {
+    [
+        cb_signer_gate_hold,
+        cb_signer_gate_settle,
+        cb_xhr_local_apply,
+        cb_xhr_promise_exec,
+    ]
+}
+
+pub(super) fn has_xs_header(scope: &mut v8::PinScope<'_, '_>, hdrs: Local<'_, v8::Object>) -> bool {
+    let Some(keys) = hdrs.get_property_names(scope, Default::default()) else {
+        return false;
+    };
+    for i in 0..keys.length() {
+        if let Some(k) = keys.get_index(scope, i) {
+            if k.to_rust_string_lossy(scope).eq_ignore_ascii_case("x-s") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_origin(url: &str) -> String {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if let Some(r) = url.strip_prefix("//") {
+        r
+    } else {
+        return url.to_string();
+    };
+    match rest.find('/') {
+        Some(idx) => rest[idx..].to_string(),
+        None => String::new(),
+    }
+}
+
+fn is_binary_or_form_body(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    body: Local<'_, v8::Value>,
+) -> bool {
+    if body.is_null_or_undefined() || body.is_array_buffer() || body.is_array_buffer_view() {
+        return true;
+    }
+    let Ok(obj) = Local::<v8::Object>::try_from(body) else {
+        return false;
+    };
+    for name in ["FormData", "Blob"] {
+        if let Some(ctor) =
+            get_prop(scope, global, name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if obj.instance_of(scope, ctor).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe extern "C" fn cb_signer_gate_settle(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let (Some(wm), Some(xhr), Some(gate), Some(resolve_fn)) = (
+        cfg.get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        cfg.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        cfg.get_index(scope, 2)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        cfg.get_index(scope, 3)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let url = cfg
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    let body = cfg
+        .get_index(scope, 5)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let snap_url = cfg
+        .get_index(scope, 6)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let Some(snap_headers) = cfg
+        .get_index(scope, 7)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let page_has_xs = cfg
+        .get_index(scope, 8)
+        .is_some_and(|v| v.boolean_value(scope));
+    let t0 = cfg
+        .get_index(scope, 9)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+
+    let Some(bag) = xhr_bag(scope, wm, xhr) else {
+        return;
+    };
+    let aborted = get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope));
+    let cur_url = get_prop(scope, bag, "url")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let cur_headers = get_prop(scope, bag, "headers");
+    if aborted
+        || cur_url != snap_url
+        || !cur_headers.is_some_and(|h| h.strict_equals(snap_headers.into()))
+    {
+        let dropped = get_prop(scope, gate, "dropped")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let dv = v8::Number::new(scope, dropped + 1.0);
+        set_prop(scope, gate, "dropped", dv.into());
+        return;
+    }
+
+    // ready()
+    let signer_fn = {
+        v8::tc_scope!(let tc, scope);
+        call_method(tc, gate, "signer", &[])
+            .filter(|v| v.is_function())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    };
+    let ready_fn = if let Some(sfn) = signer_fn {
+        let now = date_now(scope, global);
+        let seen_at = get_prop(scope, gate, "seenAt")
+            .and_then(|v| v.number_value(scope))
+            .filter(|&n| n != 0.0 && !n.is_nan());
+        let seen = match seen_at {
+            Some(s) => s,
+            None => {
+                let nv = v8::Number::new(scope, now);
+                set_prop(scope, gate, "seenAt", nv.into());
+                now
+            }
+        };
+        let settle_ms = get_prop(scope, gate, "settleMs")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        let signed = get_prop(scope, gate, "signed").is_some_and(|v| v.boolean_value(scope));
+        if now - seen < settle_ms || (!signed && now - seen < settle_ms * 1.5) {
+            None
+        } else {
+            Some(sfn)
+        }
+    } else {
+        None
+    };
+
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let Some(sfn) = ready_fn else {
+        let wait_ms = get_prop(scope, gate, "waitMs")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        if date_now(scope, global) - t0 < wait_ms {
+            let poll_ms = get_prop(scope, gate, "pollMs")
+                .and_then(|v| v.number_value(scope))
+                .filter(|&n| n > 0.0)
+                .unwrap_or(50.0);
+            if let Some(cb) = make_native_fn(scope, cb_signer_gate_settle, "", 0, Some(cfg.into()))
+            {
+                let pv = v8::Number::new(scope, poll_ms);
+                let _ = call_global(scope, global, "setTimeout", &[cb.into(), pv.into()]);
+            }
+            return;
+        }
+        let sf = get_prop(scope, gate, "softfail")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let sfv = v8::Number::new(scope, sf + 1.0);
+        set_prop(scope, gate, "softfail", sfv.into());
+        if let Some(resp_ctor) = get_prop(scope, global, "Response")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let body_s = v8_str(
+                scope,
+                "{\"code\":-1,\"success\":false,\"msg\":\"signer-not-ready\"}",
+            );
+            let init = v8::Object::new(scope);
+            let s200 = v8::Integer::new(scope, 200);
+            set_prop(scope, init, "status", s200.into());
+            let hdrs = v8::Object::new(scope);
+            let ct = v8_str(scope, "application/json");
+            set_prop(scope, hdrs, "content-type", ct.into());
+            set_prop(scope, init, "headers", hdrs.into());
+            if let Some(resp) = resp_ctor.new_instance(scope, &[body_s.into(), init.into()]) {
+                let _ = resolve_fn.call(scope, undef, &[resp.into()]);
+            }
+        }
+        return;
+    };
+
+    if !page_has_xs {
+        let sg = {
+            v8::tc_scope!(let tc, scope);
+            let path = strip_origin(&snap_url);
+            let pv = v8_str(tc, &path);
+            let data: Local<v8::Value> = if is_binary_or_form_body(tc, global, body) {
+                v8::undefined(tc).into()
+            } else if let Ok(bs) = Local::<v8::String>::try_from(body) {
+                let parsed = {
+                    v8::tc_scope!(let tc2, tc);
+                    v8::json::parse(tc2, bs)
+                };
+                parsed.unwrap_or_else(|| v8::undefined(tc).into())
+            } else {
+                v8::undefined(tc).into()
+            };
+            sfn.call(tc, undef, &[pv.into(), data])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        };
+        if let Some(sg_obj) =
+            sg.filter(|o| get_prop(scope, *o, "X-s").is_some_and(|v| v.boolean_value(scope)))
+        {
+            let new_hdrs = v8::Object::new(scope);
+            if let Some(keys) = snap_headers.get_own_property_names(scope, Default::default()) {
+                for i in 0..keys.length() {
+                    if let Some(k) = keys.get_index(scope, i) {
+                        let ks = k.to_rust_string_lossy(scope);
+                        let lk = ks.to_ascii_lowercase();
+                        if lk == "x-s" || lk == "x-t" || lk == "x-s-common" {
+                            continue;
+                        }
+                        if let Some(v) = snap_headers.get(scope, k) {
+                            let _ = new_hdrs.set(scope, k, v);
+                        }
+                    }
+                }
+            }
+            let xs = get_prop(scope, sg_obj, "X-s")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let xt = get_prop(scope, sg_obj, "X-t")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let xsv = v8_str(scope, &xs);
+            let xtv = v8_str(scope, &xt);
+            set_prop(scope, new_hdrs, "X-s", xsv.into());
+            set_prop(scope, new_hdrs, "X-t", xtv.into());
+            let cm = get_prop(scope, sg_obj, "X-s-common")
+                .filter(|v| v.boolean_value(scope))
+                .or_else(|| get_prop(scope, sg_obj, "x-s-common"));
+            if let Some(cmv) = cm.filter(|v| !v.is_null_or_undefined()) {
+                let cms = cmv.to_rust_string_lossy(scope);
+                if !cms.is_empty() {
+                    let s = v8_str(scope, &cms);
+                    set_prop(scope, new_hdrs, "X-s-common", s.into());
+                }
+            }
+            set_prop(scope, bag, "headers", new_hdrs.into());
+            let rs = get_prop(scope, gate, "resigned")
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let rsv = v8::Number::new(scope, rs + 1.0);
+            set_prop(scope, gate, "resigned", rsv.into());
+        } else {
+            let us = get_prop(scope, gate, "unsigned")
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let usv = v8::Number::new(scope, us + 1.0);
+            set_prop(scope, gate, "unsigned", usv.into());
+        }
+    } else {
+        let pt = get_prop(scope, gate, "passthrough")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let ptv = v8::Number::new(scope, pt + 1.0);
+        set_prop(scope, gate, "passthrough", ptv.into());
+    }
+
+    let hint = v8_str(scope, "xmlhttprequest");
+    set_prop(scope, global, "_initiatorHint", hint.into());
+    let opts = v8::Object::new(scope);
+    if let Some(m) = get_prop(scope, bag, "method") {
+        set_prop(scope, opts, "method", m);
+    }
+    if let Some(h) = get_prop(scope, bag, "headers") {
+        set_prop(scope, opts, "headers", h);
+    }
+    let body_opt: Local<v8::Value> = if body.boolean_value(scope) {
+        body
+    } else {
+        undef
+    };
+    set_prop(scope, opts, "body", body_opt);
+    let cors = v8_str(scope, "cors");
+    set_prop(scope, opts, "mode", cors.into());
+    let creds = if get_prop(scope, xhr, "withCredentials").is_some_and(|v| v.boolean_value(scope)) {
+        "include"
+    } else {
+        "same-origin"
+    };
+    let cv = v8_str(scope, creds);
+    set_prop(scope, opts, "credentials", cv.into());
+    let delegated = call_global(scope, global, "__ditingFetchShim", &[url, opts.into()]);
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    set_prop(scope, global, "_initiatorHint", null_v);
+    if let Some(d) = delegated {
+        let _ = resolve_fn.call(scope, undef, &[d]);
+    }
+}
+
+unsafe extern "C" fn cb_xhr_promise_exec(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    cfg.set_index(scope, 3, args.get(0));
+    if let Some(settle_fn) = make_native_fn(scope, cb_signer_gate_settle, "", 0, Some(cfg.into())) {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let _ = settle_fn.call(scope, undef, &[]);
+    }
+}
+
+pub(super) fn signer_gate_hold<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    wm: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    url: Local<'_, v8::Value>,
+    body: Local<'_, v8::Value>,
+    gate: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let bag = xhr_bag(scope, wm, xhr)?;
+    let snap_url = get_prop(scope, bag, "url").unwrap_or_else(|| v8_str(scope, "").into());
+    let snap_headers = get_prop(scope, bag, "headers")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or_else(|| v8::Object::new(scope));
+    let page_has_xs = has_xs_header(scope, snap_headers);
+    let t0 = date_now(scope, global);
+    let cfg = v8::Array::new(scope, 10);
+    cfg.set_index(scope, 0, wm.into());
+    cfg.set_index(scope, 1, xhr.into());
+    cfg.set_index(scope, 2, gate.into());
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    cfg.set_index(scope, 3, undef);
+    cfg.set_index(scope, 4, url);
+    cfg.set_index(scope, 5, body);
+    cfg.set_index(scope, 6, snap_url);
+    cfg.set_index(scope, 7, snap_headers.into());
+    let bx = v8::Boolean::new(scope, page_has_xs);
+    cfg.set_index(scope, 8, bx.into());
+    let t0v = v8::Number::new(scope, t0);
+    cfg.set_index(scope, 9, t0v.into());
+    let exec = make_native_fn(scope, cb_xhr_promise_exec, "", 2, Some(cfg.into()))?;
+    let p_ctor =
+        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    p_ctor.new_instance(scope, &[exec.into()]).map(Into::into)
+}
+
+pub(super) unsafe extern "C" fn cb_signer_gate_hold(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(wm) = read_wm(scope, global, args.data()) else {
+        return;
+    };
+    let (Ok(xhr), Ok(gate)) = (
+        Local::<v8::Object>::try_from(args.get(0)),
+        Local::<v8::Object>::try_from(args.get(3)),
+    ) else {
+        return;
+    };
+    if let Some(p) = signer_gate_hold(scope, global, wm, xhr, args.get(1), args.get(2), gate) {
+        rv.set(p);
+    }
+}
+
+pub(super) fn apply_local_xhr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+    url: &str,
+    rt_t0: f64,
+) {
+    let Some(xs) = lift_slot(scope, global, xhr) else {
+        return;
+    };
+    let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+    let mut bytes_opt: Option<Local<v8::Object>> = None;
+    let mut ctype = String::new();
+    {
+        v8::tc_scope!(let tc, scope);
+        if url.starts_with("blob:") {
+            if let Some(b) = get_prop(tc, global, "__blobObjs")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|m| get_prop(tc, m, url))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(bv) = get_prop(tc, b, "_bytes") {
+                    if bv.is_uint8_array() {
+                        if let Ok(bo) = Local::<v8::Object>::try_from(bv) {
+                            bytes_opt = Some(bo);
+                            ctype = get_prop(tc, b, "type")
+                                .filter(|v| v.boolean_value(tc))
+                                .map(|v| v.to_rust_string_lossy(tc))
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+            }
+        } else {
+            let uv = v8_str(tc, url);
+            if let Some(d) = call_global(tc, global, "_dataUrlBytes", &[uv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(bo) =
+                    get_prop(tc, d, "bytes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    bytes_opt = Some(bo);
+                    ctype = get_prop(tc, d, "mime")
+                        .filter(|v| !v.is_null_or_undefined())
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .unwrap_or_default();
+                }
+            }
+        }
+    }
+    let t0v = v8::Number::new(scope, rt_t0);
+    let url_v = v8_str(scope, url);
+    let init_v = v8_str(scope, "xmlhttprequest");
+    let Some(bytes) = bytes_opt else {
+        let null_v: Local<v8::Value> = v8::null(scope).into();
+        let _ = call_global(
+            scope,
+            global,
+            "__recordFetchTiming",
+            &[t0v.into(), url_v.into(), init_v.into(), null_v],
+        );
+        let z = v8::Integer::new(scope, 0);
+        let emp = v8_str(scope, "");
+        set_prop(scope, xs, "status", z.into());
+        set_prop(scope, xs, "statusText", emp.into());
+        let eh = v8::Object::new(scope);
+        set_prop(scope, bag, "responseHeaders", eh.into());
+        set_prop(scope, xs, "responseText", emp.into());
+        set_prop(scope, xs, "response", emp.into());
+        if is_async {
+            set_ready_state(scope, global, xhr, 4);
+            fire_xhr_event(scope, global, xhr, "error");
+            fire_xhr_event(scope, global, xhr, "loadend");
+        } else {
+            let s4 = v8::Integer::new(scope, 4);
+            set_prop(scope, xs, "readyState", s4.into());
+        }
+        return;
+    };
+
+    set_prop(scope, xs, "responseURL", url_v.into());
+    let s200 = v8::Integer::new(scope, 200);
+    set_prop(scope, xs, "status", s200.into());
+    let emp = v8_str(scope, "");
+    set_prop(scope, xs, "statusText", emp.into());
+    let rh = v8::Object::new(scope);
+    if !ctype.is_empty() {
+        let ctv = v8_str(scope, &ctype);
+        set_prop(scope, rh, "content-type", ctv.into());
+    }
+    set_prop(scope, bag, "responseHeaders", rh.into());
+
+    let blen = get_prop(scope, bytes, "length")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let resp_rec = v8::Object::new(scope);
+    set_prop(scope, resp_rec, "status", s200.into());
+    let extra = v8::Object::new(scope);
+    let lv = v8::Number::new(scope, blen);
+    let z = v8::Integer::new(scope, 0);
+    set_prop(scope, extra, "encodedBodySize", lv.into());
+    set_prop(scope, extra, "decodedBodySize", lv.into());
+    set_prop(scope, extra, "transferSize", z.into());
+    let _ = call_global(
+        scope,
+        global,
+        "__recordFetchTiming",
+        &[
+            t0v.into(),
+            url_v.into(),
+            init_v.into(),
+            resp_rec.into(),
+            extra.into(),
+        ],
+    );
+
+    let text = decode_body_with_charset(scope, global, bytes.into(), &ctype);
+    set_prop(scope, xs, "responseText", text.into());
+    let buf = call_method(scope, bytes, "slice", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|u| get_prop(scope, u, "buffer"))
+        .unwrap_or_else(|| bytes.into());
+    set_xhr_response_value(scope, global, xhr, xs, text, buf, bytes.into());
+    if is_async {
+        set_ready_state(scope, global, xhr, 4);
+        fire_xhr_event(scope, global, xhr, "load");
+        fire_xhr_event(scope, global, xhr, "loadend");
+    } else {
+        let s4 = v8::Integer::new(scope, 4);
+        set_prop(scope, xs, "readyState", s4.into());
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_xhr_local_apply(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let (Some(xhr), Some(bag)) = (
+        cfg.get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        cfg.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let url = cfg
+        .get_index(scope, 2)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let t0 = cfg
+        .get_index(scope, 3)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    apply_local_xhr(scope, global, xhr, bag, &url, t0);
+}
+
+pub(super) fn send_sync_xhr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+    xs: Local<'_, v8::Object>,
+    url: &str,
+    body: Local<'_, v8::Value>,
+) {
+    let timeout = get_prop(scope, xhr, "timeout")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    if timeout > 0.0 {
+        throw_dom_exception(
+            scope,
+            global,
+            "Failed to execute 'send' on 'XMLHttpRequest': Synchronous requests should not set a timeout.",
+            "InvalidAccessError",
+        );
+        return;
+    }
+    let failed = {
+        v8::tc_scope!(let tc, scope);
+        let hdrs = v8::Object::new(tc);
+        let mut body_str = String::new();
+        let mut blob_bail = false;
+        if !body.is_null_or_undefined() {
+            if body.is_string() {
+                body_str = body.to_rust_string_lossy(tc);
+            } else if body.is_array_buffer() {
+                if let Some(u8a) = get_prop(tc, global, "Uint8Array")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|ctor| ctor.new_instance(tc, &[body]))
+                {
+                    if let Some(b64) = call_global(tc, global, "_bytesToBase64", &[u8a.into()]) {
+                        body_str = b64.to_rust_string_lossy(tc);
+                        let one = v8_str(tc, "1");
+                        set_prop(tc, hdrs, "__diting_body_b64", one.into());
+                    }
+                }
+            } else if body.is_array_buffer_view() {
+                if let Ok(bo) = Local::<v8::Object>::try_from(body) {
+                    if let (Some(buf), Some(off), Some(blen), Some(u8c)) = (
+                        get_prop(tc, bo, "buffer"),
+                        get_prop(tc, bo, "byteOffset"),
+                        get_prop(tc, bo, "byteLength"),
+                        get_prop(tc, global, "Uint8Array")
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                    ) {
+                        if let Some(u8a) = u8c.new_instance(tc, &[buf, off, blen]) {
+                            if let Some(b64) =
+                                call_global(tc, global, "_bytesToBase64", &[u8a.into()])
+                            {
+                                body_str = b64.to_rust_string_lossy(tc);
+                                let one = v8_str(tc, "1");
+                                set_prop(tc, hdrs, "__diting_body_b64", one.into());
+                            }
+                        }
+                    }
+                }
+            } else if Local::<v8::Object>::try_from(body).ok().is_some_and(|bo| {
+                get_prop(tc, global, "Blob")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .is_some_and(|bc| bo.instance_of(tc, bc).unwrap_or(false))
+            }) {
+                if let Some(con) = get_prop(tc, global, "console")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let msg = v8_str(tc, "Synchronous XHR does not support Blob bodies");
+                    let _ = call_method(tc, con, "warn", &[msg.into()]);
+                }
+                let z = v8::Integer::new(tc, 0);
+                let emp = v8_str(tc, "");
+                let s4 = v8::Integer::new(tc, 4);
+                set_prop(tc, xs, "status", z.into());
+                set_prop(tc, xs, "responseText", emp.into());
+                set_prop(tc, xs, "response", emp.into());
+                set_prop(tc, xs, "readyState", s4.into());
+                blob_bail = true;
+            } else {
+                body_str = body.to_rust_string_lossy(tc);
+            }
+        }
+        if blob_bail {
+            return;
+        }
+        if let Some(req_hdrs) =
+            get_prop(tc, bag, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(keys) = req_hdrs.get_own_property_names(tc, Default::default()) {
+                for i in 0..keys.length() {
+                    if let Some(k) = keys.get_index(tc, i) {
+                        if let Some(v) = req_hdrs.get(tc, k) {
+                            let vs = v.to_rust_string_lossy(tc);
+                            let sv = v8_str(tc, &vs);
+                            let _ = hdrs.set(tc, k, sv.into());
+                        }
+                    }
+                }
+            }
+        }
+        let page_origin = {
+            v8::tc_scope!(let tc2, tc);
+            call_global(tc2, global, "_docBase", &[])
+                .and_then(|base| {
+                    get_prop(tc2, global, "URL")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        .and_then(|uc| uc.new_instance(tc2, &[base]))
+                })
+                .and_then(|u| get_prop(tc2, u, "origin"))
+                .map(|v| v.to_rust_string_lossy(tc2))
+                .unwrap_or_default()
+        };
+        let rt_t0 = perf_now(tc, global);
+        let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let hdrs_json = v8::json::stringify(tc, hdrs.into()).unwrap_or_else(|| v8_str(tc, "{}"));
+        let method = get_prop(tc, bag, "method").unwrap_or_else(|| v8_str(tc, "GET").into());
+        let creds = if get_prop(tc, xhr, "withCredentials").is_some_and(|v| v.boolean_value(tc)) {
+            "include"
+        } else {
+            "same-origin"
+        };
+        let uv = v8_str(tc, url);
+        let bv = v8_str(tc, &body_str);
+        let pov = v8_str(tc, &page_origin);
+        let cors = v8_str(tc, "cors");
+        let cv = v8_str(tc, creds);
+        let parsed = ops
+            .and_then(|o| {
+                call_method(
+                    tc,
+                    o,
+                    "op_fetch_url_sync",
+                    &[
+                        uv.into(),
+                        method,
+                        hdrs_json.into(),
+                        bv.into(),
+                        pov.into(),
+                        cors.into(),
+                        cv.into(),
+                    ],
+                )
+            })
+            .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            .and_then(|s| v8::json::parse(tc, s))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let Some(p) = parsed.filter(|_| !tc.has_caught()) {
+            let t0v = v8::Number::new(tc, rt_t0);
+            let init_v = v8_str(tc, "xmlhttprequest");
+            let _ = call_global(
+                tc,
+                global,
+                "__recordFetchTiming",
+                &[t0v.into(), uv.into(), init_v.into(), p.into()],
+            );
+            let rurl = get_prop(tc, p, "final_url")
+                .filter(|v| v.boolean_value(tc))
+                .or_else(|| get_prop(tc, p, "url").filter(|v| v.boolean_value(tc)))
+                .unwrap_or_else(|| uv.into());
+            set_prop(tc, xs, "responseURL", rurl);
+            let blocked = get_prop(tc, p, "blocked").is_some_and(|v| v.boolean_value(tc))
+                || get_prop(tc, p, "corsBlocked").is_some_and(|v| v.boolean_value(tc));
+            if blocked {
+                true
+            } else {
+                if let Some(st) = get_prop(tc, p, "status") {
+                    set_prop(tc, xs, "status", st);
+                }
+                let emp = v8_str(tc, "");
+                set_prop(tc, xs, "statusText", emp.into());
+                let rh = get_prop(tc, p, "headers")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or_else(|| v8::Object::new(tc));
+                set_prop(tc, bag, "responseHeaders", rh.into());
+                let b64 = get_prop(tc, p, "bodyBase64")
+                    .filter(|v| v.boolean_value(tc))
+                    .unwrap_or_else(|| emp.into());
+                let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if let Some(bo) = bytes.filter(|_| !tc.has_caught()) {
+                    let ct = header_ci(tc, rh, "content-type").unwrap_or_default();
+                    let text = decode_body_with_charset(tc, global, bo.into(), &ct);
+                    set_prop(tc, xs, "responseText", text.into());
+                    let buf = call_method(tc, bo, "slice", &[])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|u| get_prop(tc, u, "buffer"))
+                        .unwrap_or_else(|| bo.into());
+                    set_xhr_response_value(tc, global, xhr, xs, text, buf, bo.into());
+                    let s4 = v8::Integer::new(tc, 4);
+                    set_prop(tc, xs, "readyState", s4.into());
+                    tc.has_caught()
+                } else {
+                    true
+                }
+            }
+        } else {
+            true
+        }
+    };
+    if failed {
+        let z = v8::Integer::new(scope, 0);
+        let emp = v8_str(scope, "");
+        let eh = v8::Object::new(scope);
+        let s4 = v8::Integer::new(scope, 4);
+        set_prop(scope, xs, "status", z.into());
+        set_prop(scope, xs, "statusText", emp.into());
+        set_prop(scope, bag, "responseHeaders", eh.into());
+        set_prop(scope, xs, "responseText", emp.into());
+        set_prop(scope, xs, "response", emp.into());
+        set_prop(scope, xs, "readyState", s4.into());
+        throw_dom_exception(scope, global, "A network error occurred.", "NetworkError");
+    }
+}

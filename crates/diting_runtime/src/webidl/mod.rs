@@ -16,8 +16,10 @@
 pub mod abort_sse_d1f;
 pub mod anim_api;
 pub mod anim_effect;
+pub mod anim_lifecycle_d1n;
 pub mod anim_math;
 pub mod anim_state;
+pub mod anim_transition_d1n;
 pub mod async_shims_d1d;
 pub mod attributes_api;
 pub mod audio_ctx_d1n;
@@ -107,6 +109,9 @@ pub mod navigator_persona_d1m;
 pub mod navigator_subs_d1m;
 pub mod notification_api;
 pub mod path2d_d1j;
+pub mod perf_api_d1n;
+pub mod perf_entries_d1n;
+pub mod perf_observer_d1n;
 pub mod plugins_d1h;
 pub mod prelude_bridge;
 pub mod range_d1n;
@@ -155,6 +160,8 @@ pub mod window_console_d1f;
 pub mod window_shims_d1d;
 pub mod worker_d1m;
 pub mod worker_scope_d1m;
+pub mod xhr_d1n;
+pub mod xhr_gate_d1n;
 pub mod xpath_api;
 pub mod xpath_bridge;
 
@@ -164,6 +171,7 @@ use std::rc::Rc;
 
 pub use abort_sse_d1f::{install_abort_signals, install_eventsource};
 pub use anim_api::install_animation_api;
+pub use anim_lifecycle_d1n::install_animation_lifecycle;
 pub use async_shims_d1d::{
     install_broadcastchannel, install_fetch_probe, install_filereader, install_resize_observer,
 };
@@ -266,6 +274,7 @@ pub use nav_api_d1j::install_navigation;
 pub use navigator_persona_d1m::install_navigator_persona;
 pub use notification_api::install_notification_api;
 pub use path2d_d1j::install_path2d;
+pub use perf_api_d1n::install_performance;
 pub use plugins_d1h::install_plugins;
 pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
@@ -314,6 +323,7 @@ pub use window_shims_d1d::{
     install_css_static_face, install_location_nav, install_uadata, install_window_misc,
 };
 pub use worker_d1m::install_worker;
+pub use xhr_d1n::install_xhr;
 pub use xpath_api::install_xpath_api;
 
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].

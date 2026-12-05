@@ -1011,28 +1011,16 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
     let _ = call_global(scope, global, "__diting_installViewportAccessors", &[]);
     let _ = call_global(scope, global, "__diting_setPersona", &[]);
 
-    // 3. Per-realm performance._noise
+    // 3. Per-realm performance._noise (stored in __diting_liftSlot for zero own keys)
     if let Some(perf) =
         get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let r_noise = js_math_random(scope, global) * 0.1;
         let noise = v8::Number::new(scope, r_noise);
-        let desc = v8::Object::new(scope);
-        set_prop(scope, desc, "value", noise.into());
-        let t = v8::Boolean::new(scope, true);
-        set_prop(scope, desc, "writable", t.into());
-        set_prop(scope, desc, "configurable", t.into());
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let nk = v8_str(scope, "_noise");
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(
-                tc,
-                oc,
-                "defineProperty",
-                &[perf.into(), nk.into(), desc.into()],
-            );
+            set_prop(scope, ps, "_noise", noise.into());
         }
     }
 
@@ -1050,9 +1038,12 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
     if let Some(perf) =
         get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap_or(perf);
         let to_num = t0 + call_fp_rand(scope, global, 644) * 0.9;
         let to_v = v8::Number::new(scope, to_num);
-        set_prop(scope, perf, "_timeOrigin", to_v.into());
+        set_prop(scope, target, "_timeOrigin", to_v.into());
         let timing = v8::Object::new(scope);
         let entries = [
             ("navigationStart", t0),
@@ -1076,7 +1067,7 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
             let nv = v8::Number::new(scope, v);
             set_prop(scope, timing, k, nv.into());
         }
-        set_prop(scope, perf, "_timing", timing.into());
+        set_prop(scope, target, "_timing", timing.into());
         if get_prop(scope, perf, "_resetDerived").is_some_and(|v| v.is_function()) {
             let _ = call_method(scope, perf, "_resetDerived", &[]);
         }
@@ -1089,7 +1080,7 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
         set_prop(scope, mem, "jsHeapSizeLimit", lim.into());
         set_prop(scope, mem, "totalJSHeapSize", tot.into());
         set_prop(scope, mem, "usedJSHeapSize", used.into());
-        set_prop(scope, perf, "_memory", mem.into());
+        set_prop(scope, target, "_memory", mem.into());
     }
 
     // 6. Hide __diting_hide_list enumerable:false

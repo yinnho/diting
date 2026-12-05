@@ -158,6 +158,13 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::audio_speech_d1n::audio_speech_d1n_external_refs());
     refs.extend(super::timer_wheel_d1n::timer_wheel_d1n_external_refs());
     refs.extend(super::timer_belt_d1n::timer_belt_d1n_external_refs());
+    refs.extend(super::anim_lifecycle_d1n::anim_lifecycle_external_refs());
+    refs.extend(super::anim_transition_d1n::anim_transition_external_refs());
+    refs.extend(super::perf_entries_d1n::perf_entries_external_refs());
+    refs.extend(super::perf_observer_d1n::perf_observer_external_refs());
+    refs.extend(super::perf_api_d1n::perf_api_external_refs());
+    refs.extend(super::xhr_d1n::xhr_external_refs());
+    refs.extend(super::xhr_gate_d1n::xhr_gate_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

@@ -60,18 +60,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // the epoch let (the mutation choke point) and publishes _ditingEpochNow
     // so the snapshot staleness read stays live.
     ("computed_style.js", include_str!("js/computed_style.js")),
-    // Phase D1a–D1m-2: `install_image_bitmap` .. `install_structured_clone` +
-    // `install_intl_date_persona` + `install_css_names` + `install_dataset_style` run in
-    // native Rust right after `computed_style.js` (retired 15 JS files incl. `intl_date_persona.js`).
-    // god-file split (刀29, CSS animation/transition lifecycle): the
-    // timer-armed animation event engine + transition watcher family,
-    // state included. domcore.js / event_hooks.js call the schedulers at
-    // runtime from mutation hooks — order-free.
-    ("animation_lifecycle.js", include_str!("js/animation_lifecycle.js")),
-    // Phase D1a–D1n-2: `install_element_internals` + `install_custom_elements` + 32
-    // hooks + `install_timer_belt` + `install_text_codec`..`install_path2d` run in native
-    // Rust right after `animation_lifecycle.js` (retired `element_internals.js`,
-    // `custom_elements.js`, `timer_belt.js`, + 41 earlier JS files).
+    // Phase D1a–D1n-3a: `install_image_bitmap`..`install_dataset_style` +
+    // `install_animation_lifecycle` + `install_element_internals`..`install_path2d`
+    // run in native Rust right after `computed_style.js` (retired `animation_lifecycle.js`
+    // + 59 earlier JS files).
     // god-file split: the canvas 2D family — TextMetrics, the _Canvas2D class
     // (it IS CanvasRenderingContext2D), HTMLCanvasElement's canvas methods and
     // the bitmap flush hook the host evaluates before a render.
@@ -102,19 +94,10 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Touches _OPS and __diting_clone_hooks only at call time; basic
     // getRandomValues/randomUUID stay in bootstrap.
     ("crypto_subtle.js", include_str!("js/crypto_subtle.js")),
-    // Phase D1j: `install_ed25519` runs in native Rust right after `crypto_subtle.js`
-    // (retired `ed25519.js`).
-    // #236 absorption split: the XHR family moved out of bootstrap.js
-    // wholesale — consumes the fetch shim closure and the initiator-hint
-    // var fetch.js defined, both at class-definition and at send() time.
-    ("xhr.js", include_str!("js/xhr.js")),
-    // Phase D1k: `install_domparser` runs in native Rust right after `xhr.js`
-    // (retired `domparser.js`).
-    // #98 ratchet split: the Performance family wholesale.
-    ("performance.js", include_str!("js/performance.js")),
-    // Phase B3b–D1m-2: `apply_window_faces` .. `apply_interface_sweep` + `install_css_rules` +
-    // `install_adopted_sheets` run in native Rust right after `performance.js` (retired 9 JS
-    // files incl. `css_rules.js`, `adopted_sheets.js`).
+    // Phase B3b–D1n-3a: `install_ed25519` + `install_xhr` + `install_domparser` +
+    // `install_performance` + `apply_window_faces`..`install_adopted_sheets` run in native
+    // Rust right after `crypto_subtle.js` (retired `ed25519.js`, `xhr.js`, `domparser.js`,
+    // `performance.js` + 9 earlier JS files).
     ("web_api_gaps.js", include_str!("js/web_api_gaps.js")),
     // Phase D1m-1: `install_typedom_math` runs in native Rust right after
     // `web_api_gaps.js` (retired `typedom_math.js`).
@@ -417,8 +400,7 @@ fn main() {
             diting_runtime::webidl::install_intl_date_persona(cs, global);
             diting_runtime::webidl::install_css_names(cs, global);
             diting_runtime::webidl::install_dataset_style(cs, global);
-        }),
-        ("animation_lifecycle.js", |cs, global| {
+            diting_runtime::webidl::install_animation_lifecycle(cs, global);
             diting_runtime::webidl::install_element_internals(cs, global);
             diting_runtime::webidl::install_custom_elements(cs, global);
             diting_runtime::webidl::install_named_access(cs, global);
@@ -515,11 +497,9 @@ fn main() {
         }),
         ("crypto_subtle.js", |cs, global| {
             diting_runtime::webidl::install_ed25519(cs, global);
-        }),
-        ("xhr.js", |cs, global| {
+            diting_runtime::webidl::install_xhr(cs, global);
             diting_runtime::webidl::install_domparser(cs, global);
-        }),
-        ("performance.js", |cs, global| {
+            diting_runtime::webidl::install_performance(cs, global);
             diting_runtime::webidl::apply_window_faces(cs, global);
             diting_runtime::webidl::install_message_port(cs, global);
             diting_runtime::webidl::install_fetch_probe(cs, global);
