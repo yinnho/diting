@@ -186,12 +186,12 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
 
             if let Some(head_inner) = extract_head_inner(&html) {
                 let hs = v8_str(scope, &head_inner);
-                set_prop(scope, head, "innerHTML", hs.into());
+                super::domcore_elem_d2::set_element_inner_html_native(scope, global, head, hs);
             }
             let body_content = extract_body_content(&html);
             if !body_content.is_empty() {
                 let bs = v8_str(scope, &body_content);
-                set_prop(scope, body, "innerHTML", bs.into());
+                super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, bs);
             }
             let empty_s = v8_str(scope, "");
             set_prop(scope, this, "_title", empty_s.into());
@@ -457,11 +457,12 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
             if let Some(body) =
                 get_prop(scope, this, "_body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let prev = get_prop(scope, body, "innerHTML")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let prev =
+                    super::domcore_elem_d2::get_element_inner_html_native(scope, global, body)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
                 let next = v8_str(scope, &format!("{prev}{html}"));
-                set_prop(scope, body, "innerHTML", next.into());
+                super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, next);
             }
         }
         16 => {
@@ -474,7 +475,7 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                 get_prop(scope, this, "_body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let empty = v8_str(scope, "");
-                set_prop(scope, body, "innerHTML", empty.into());
+                super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, empty);
             }
         }
         18 => {}

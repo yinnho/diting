@@ -43,6 +43,7 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../diting_runtime/src");
     println!("cargo:rerun-if-changed=src/webapi/tables_gen.rs");
     println!("cargo:rerun-if-changed=src/webapi/finalize_gen.rs");
     println!("cargo:rerun-if-changed=src/webapi/reflect_gen.rs");

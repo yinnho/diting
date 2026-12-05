@@ -192,6 +192,25 @@ unsafe extern "C" fn cb_el_ns_uri_get(info: *const FunctionCallbackInfo) {
     rv.set(v8_str(scope, "http://www.w3.org/1999/xhtml").into());
 }
 
+pub(crate) fn get_element_inner_html_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let nid = nid_val(scope, this);
+    if !nid.is_number() {
+        super::convert::illegal_invocation(scope);
+        return None;
+    }
+    let cmd = v8_str(scope, "inner_html");
+    let res = call_global(scope, global, "_domParse", &[cmd.into(), nid])?;
+    if res.is_null_or_undefined() {
+        Some(v8_str(scope, "").into())
+    } else {
+        Some(res)
+    }
+}
+
 unsafe extern "C" fn cb_el_inner_html_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -199,40 +218,28 @@ unsafe extern "C" fn cb_el_inner_html_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let cmd = v8_str(scope, "inner_html");
-    let nid = nid_val(scope, args.this());
-    let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
-        return;
-    };
-    if res.is_null_or_undefined() {
-        rv.set(v8_str(scope, "").into());
-    } else {
+    if let Some(res) = get_element_inner_html_native(scope, global, args.this()) {
         rv.set(res);
     }
 }
 
-unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let val = args.get(0);
-    let html_s = if val.is_null_or_undefined() {
-        v8_str(scope, "")
-    } else {
-        let Some(s) = val.to_string(scope) else {
-            return;
-        };
-        s
-    };
-    let global = scope.get_current_context().global(scope);
-    let Some(ln_v) = get_prop(scope, this, "localName") else {
+pub(crate) fn set_element_inner_html_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    html_s: Local<'_, v8::String>,
+) {
+    let nid = nid_val(scope, this);
+    if !nid.is_number() {
+        super::convert::illegal_invocation(scope);
+        return;
+    }
+    let Some(ops) = ops_obj(scope, global) else {
         return;
     };
-    let is_tpl = ln_v
-        .to_string(scope)
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "template");
+    let is_tpl = call_method(scope, ops, "op_tag_name", &[nid])
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "TEMPLATE");
     if is_tpl {
         if let Some(cnt) =
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -243,10 +250,6 @@ unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let nid = nid_val(scope, this);
     let has_mo = get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope));
     let old_children = if has_mo {
         call_method(scope, ops, "op_child_nodes", &[nid])
@@ -382,6 +385,24 @@ unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
             &[cl.into(), nid, new_children.into(), old_children.into()],
         );
     }
+}
+
+unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let val = args.get(0);
+    let html_s = if val.is_null_or_undefined() {
+        v8_str(scope, "")
+    } else {
+        let Some(s) = val.to_string(scope) else {
+            return;
+        };
+        s
+    };
+    let global = scope.get_current_context().global(scope);
+    set_element_inner_html_native(scope, global, args.this(), html_s);
 }
 
 unsafe extern "C" fn cb_el_outer_html_get(info: *const FunctionCallbackInfo) {

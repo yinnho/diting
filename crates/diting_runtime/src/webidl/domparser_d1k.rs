@@ -110,7 +110,19 @@ unsafe extern "C" fn cb_dp_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    rv.set(args.this().into());
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'DOMParser': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
+    let this = args.this();
+    let pk_name = v8_str(scope, "diting::DOMParser");
+    let pk = v8::Private::for_api(scope, Some(pk_name));
+    let tv = v8::Boolean::new(scope, true);
+    let _ = this.set_private(scope, pk, tv.into());
+    rv.set(this.into());
 }
 
 unsafe extern "C" fn cb_dp_loc_get(info: *const FunctionCallbackInfo) {
@@ -636,6 +648,12 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let pk_name = v8_str(scope, "diting::DOMParser");
+    let pk = v8::Private::for_api(scope, Some(pk_name));
+    if !args.this().has_private(scope, pk).unwrap_or(false) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
 
     let Some(src_js) = args.get(0).to_string(scope) else {
         return;
@@ -672,14 +690,24 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         && !call_global(scope, global, "_xmlWellFormed", &[html_v.into()])
             .is_some_and(|v| v.boolean_value(scope));
 
-    let Some(live_doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
+    let xhtml_ns = v8_str(scope, "http://www.w3.org/1999/xhtml");
     let html_tag = v8_str(scope, "html");
-    let Some(mut root) = call_method(scope, live_doc, "createElement", &[html_tag.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(root_nid_v) = call_method(
+        scope,
+        ops,
+        "op_create_element",
+        &[html_tag.into(), xhtml_ns.into()],
+    ) else {
+        return;
+    };
+    let Some(mut root) =
+        Local::<v8::Object>::try_from(super::domcore_node_d2::wrap_elem(scope, global, root_nid_v))
+            .ok()
     else {
         return;
     };
@@ -694,62 +722,81 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         root = b;
     } else if xml_err_bad {
         let pe_tag = v8_str(scope, "parsererror");
-        if let Some(pe) = call_method(scope, live_doc, "createElement", &[pe_tag.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(pe_nid_v) = call_method(
+            scope,
+            ops,
+            "op_create_element",
+            &[pe_tag.into(), xhtml_ns.into()],
+        ) {
             if let Some(err_msg) = xml_err.and_then(|e| get_prop(scope, e, "error")) {
-                set_prop(scope, pe, "textContent", err_msg);
+                let es = err_msg.to_rust_string_lossy(scope);
+                let ev = v8_str(scope, &es);
+                let _ = call_method(scope, ops, "op_set_text_content", &[pe_nid_v, ev.into()]);
             }
-            let _ = call_method(scope, root, "appendChild", &[pe.into()]);
+            let bt = v8::Boolean::new(scope, true);
+            let _ = call_global(
+                scope,
+                global,
+                "_scanAppend",
+                &[root_nid_v, pe_nid_v, bt.into()],
+            );
         }
     } else if is_xml {
         let emp = v8_str(scope, "");
         let pe_tag = v8_str(scope, "parsererror");
         let xmlns_k = v8_str(scope, "xmlns");
-        let xmlns_v = v8_str(scope, "http://www.w3.org/1999/xhtml");
+        let emp_ns = v8_str(scope, "");
         let msg_v = v8_str(
             scope,
             "This page contains the following errors:<div>error while parsing XML</div>",
         );
+        let sih = v8_str(scope, "set_inner_html");
+        let bt = v8::Boolean::new(scope, true);
         v8::tc_scope!(let tc, scope);
-        set_prop(tc, root, "innerHTML", emp.into());
-        if let Some(pe) = call_method(tc, live_doc, "createElement", &[pe_tag.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let _ = call_method(tc, pe, "setAttribute", &[xmlns_k.into(), xmlns_v.into()]);
-            set_prop(tc, pe, "innerHTML", msg_v.into());
-            let _ = call_method(tc, root, "appendChild", &[pe.into()]);
+        let _ = call_global(tc, global, "_dom", &[sih.into(), root_nid_v, emp.into()]);
+        if let Some(pe_nid_v) = call_method(
+            tc,
+            ops,
+            "op_create_element",
+            &[pe_tag.into(), xhtml_ns.into()],
+        ) {
+            let _ = call_method(
+                tc,
+                ops,
+                "op_set_attribute",
+                &[pe_nid_v, xmlns_k.into(), xhtml_ns.into(), emp_ns.into()],
+            );
+            let _ = call_global(tc, global, "_dom", &[sih.into(), pe_nid_v, msg_v.into()]);
+            let _ = call_global(
+                tc,
+                global,
+                "_scanAppend",
+                &[root_nid_v, pe_nid_v, bt.into()],
+            );
+        }
+        if !tc.can_continue() {
+            return;
         }
     } else {
+        let sih = v8_str(scope, "set_inner_html");
         v8::tc_scope!(let tc, scope);
-        set_prop(tc, root, "innerHTML", html_v.into());
+        let _ = call_global(tc, global, "_dom", &[sih.into(), root_nid_v, html_v.into()]);
+        if !tc.can_continue() {
+            return;
+        }
     }
 
     let is_pe = built.is_none() && is_xml;
     let doc_node = v8::Object::new(scope);
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-
-    let fl = v8::Boolean::new(scope, false);
-    let tv = v8::Boolean::new(scope, true);
     let def_data =
         |sc: &mut v8::PinScope<'_, '_>, name: &str, val: Local<'_, v8::Value>, w: bool| {
-            let desc = v8::Object::new(sc);
-            let wb = v8::Boolean::new(sc, w);
-            set_prop(sc, desc, "value", val);
-            set_prop(sc, desc, "writable", wb.into());
-            set_prop(sc, desc, "enumerable", fl.into());
-            set_prop(sc, desc, "configurable", tv.into());
-            let ks = v8_str(sc, name);
-            let _ = call_method(
-                sc,
-                oc,
-                "defineProperty",
-                &[doc_node.into(), ks.into(), desc.into()],
-            );
+            let ks: Local<v8::Name> = v8_str(sc, name).into();
+            let attrs = if w {
+                v8::PropertyAttribute::DONT_ENUM
+            } else {
+                v8::PropertyAttribute::DONT_ENUM | v8::PropertyAttribute::READ_ONLY
+            };
+            let _ = doc_node.define_own_property(sc, ks, val, attrs);
         };
 
     let nn = v8_str(scope, "#document");
@@ -811,38 +858,26 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         ("currentScript", 12),
         ("doctype", 17),
     ];
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
     for (name, k) in getters {
         let gctx = mk_gctx(scope, k, root, pe_b, mime_v);
         let gf = mk_fn(scope, cb_dp_doc_getter, &format!("get {name}"), 0, gctx);
-        let desc = v8::Object::new(scope);
-        set_prop(scope, desc, "get", gf.into());
-        set_prop(scope, desc, "enumerable", fl.into());
-        set_prop(scope, desc, "configurable", tv.into());
-        let ks = v8_str(scope, name);
-        let _ = call_method(
-            scope,
-            oc,
-            "defineProperty",
-            &[doc_node.into(), ks.into(), desc.into()],
-        );
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef);
+        desc.set_enumerable(false);
+        desc.set_configurable(true);
+        let ks: Local<v8::Name> = v8_str(scope, name).into();
+        let _ = doc_node.define_property(scope, ks, &desc);
     }
     // title getter + setter
     {
         let gctx = mk_gctx(scope, 3, root, pe_b, mime_v);
         let gf = mk_fn(scope, cb_dp_doc_getter, "get title", 0, gctx);
         let sf = mk_fn(scope, cb_dp_title_set, "set title", 1, gctx);
-        let desc = v8::Object::new(scope);
-        set_prop(scope, desc, "get", gf.into());
-        set_prop(scope, desc, "set", sf.into());
-        set_prop(scope, desc, "enumerable", fl.into());
-        set_prop(scope, desc, "configurable", tv.into());
-        let ks = v8_str(scope, "title");
-        let _ = call_method(
-            scope,
-            oc,
-            "defineProperty",
-            &[doc_node.into(), ks.into(), desc.into()],
-        );
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        desc.set_enumerable(false);
+        desc.set_configurable(true);
+        let ks: Local<v8::Name> = v8_str(scope, "title").into();
+        let _ = doc_node.define_property(scope, ks, &desc);
     }
 
     let methods = [
@@ -921,18 +956,11 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     {
         let lg = make_native_fn(scope, cb_dp_loc_get, "get location", 0, None).unwrap();
         let ls = make_native_fn(scope, cb_dp_loc_set, "set location", 1, None).unwrap();
-        let desc = v8::Object::new(scope);
-        set_prop(scope, desc, "get", lg.into());
-        set_prop(scope, desc, "set", ls.into());
-        set_prop(scope, desc, "enumerable", tv.into());
-        set_prop(scope, desc, "configurable", fl.into());
-        let lk = v8_str(scope, "location");
-        let _ = call_method(
-            scope,
-            oc,
-            "defineProperty",
-            &[doc_node.into(), lk.into(), desc.into()],
-        );
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(lg.into(), ls.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(false);
+        let lk: Local<v8::Name> = v8_str(scope, "location").into();
+        let _ = doc_node.define_property(scope, lk, &desc);
     }
 
     rv.set(doc_node.into());

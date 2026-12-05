@@ -18,21 +18,35 @@ impl StabilityMode {
     const fn max_tail_ms(self) -> u64 {
         match self {
             Self::TextLen => 9_000,
-            Self::DomEpoch => 12_000,
+            Self::DomEpoch => 25_000,
         }
     }
 
-    const fn window_ms(self) -> u64 {
+    const fn base_window_ms(self) -> u64 {
         match self {
             Self::TextLen => 600,
-            Self::DomEpoch => 500,
+            Self::DomEpoch => 350,
+        }
+    }
+
+    const fn runtime_window_ms(self) -> u64 {
+        match self {
+            Self::TextLen => 600,
+            Self::DomEpoch => 1_200,
+        }
+    }
+
+    const fn poll_slice_ms(self) -> u64 {
+        match self {
+            Self::TextLen => 600,
+            Self::DomEpoch => 120,
         }
     }
 
     const fn active_fetch_max_age_ms(self) -> u64 {
         match self {
             Self::TextLen => 4_000,
-            Self::DomEpoch => 6_000,
+            Self::DomEpoch => 8_000,
         }
     }
 
@@ -187,7 +201,10 @@ impl Page {
                 .value
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
-            StabilityMode::DomEpoch => self.dom_epoch(),
+            StabilityMode::DomEpoch => {
+                let net_epoch = self.js.as_ref().map_or(0, |js| js.network_activity_epoch());
+                self.dom_epoch().wrapping_add(net_epoch.rotate_left(32))
+            }
         }
     }
 
@@ -200,27 +217,55 @@ impl Page {
             return;
         }
         let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
-        let window_ms = mode.window_ms();
-        let window = tokio::time::Duration::from_millis(window_ms);
+        let runtime_window_ms = mode.runtime_window_ms();
+        let slice_ms = mode.poll_slice_ms();
         let fetch_age = mode.active_fetch_max_age_ms();
+        let mut saw_runtime_work = self.is_settle_busy(fetch_age)
+            || self
+                .js
+                .as_mut()
+                .is_some_and(|js| !js.settle_quiet(runtime_window_ms));
         let mut last = self.stability_sample(mode).await;
         let mut quiet_since: Option<tokio::time::Instant> = None;
         loop {
-            if tokio::time::Instant::now() >= cap {
+            let now = tokio::time::Instant::now();
+            if now >= cap {
                 return;
             }
-            if !self.has_pending_navigation()
+            let target_window_ms = if saw_runtime_work {
+                runtime_window_ms
+            } else {
+                mode.base_window_ms()
+            };
+            let target_window = tokio::time::Duration::from_millis(target_window_ms);
+            let can_probe_quiet = match mode {
+                StabilityMode::TextLen => true,
+                // In DomEpoch (`domstable`), allow a 0ms fast-exit only when
+                // no post-load runtime/timer activity was ever observed.
+                StabilityMode::DomEpoch => !saw_runtime_work && quiet_since.is_none(),
+            };
+            if can_probe_quiet
+                && !self.has_pending_navigation()
                 && !self.is_settle_busy(fetch_age)
-                && self.js.as_mut().is_none_or(|js| js.settle_quiet(window_ms))
+                && self
+                    .js
+                    .as_mut()
+                    .is_none_or(|js| js.settle_quiet(runtime_window_ms))
             {
                 return;
             }
             let iter_start = tokio::time::Instant::now();
-            let idle = self.settle_until_idle(window_ms).await;
+            let step_ms =
+                slice_ms.min(cap.saturating_duration_since(iter_start).as_millis() as u64);
+            if step_ms == 0 {
+                return;
+            }
+            let idle = self.settle_until_idle(step_ms).await;
             if self.has_pending_navigation() {
                 if let Err(e) = self.process_pending_navigation().await {
                     tracing::warn!("{}: JS navigation failed: {}", mode.label(), e);
                 }
+                saw_runtime_work = true;
                 last = self.stability_sample(mode).await;
                 quiet_since = None;
                 continue;
@@ -229,11 +274,28 @@ impl Page {
             let sample = self.stability_sample(mode).await;
             let now = tokio::time::Instant::now();
             if sample != last || busy {
+                saw_runtime_work = true;
                 last = sample;
                 quiet_since = None;
                 continue;
             }
-            if idle || now.duration_since(*quiet_since.get_or_insert(iter_start)) >= window {
+            let since = *quiet_since.get_or_insert(iter_start);
+            let quiet_elapsed = now.saturating_duration_since(since);
+            if quiet_elapsed >= target_window {
+                return;
+            }
+            let idle_complete = match mode {
+                StabilityMode::TextLen => idle,
+                // In DomEpoch (`domstable`), `idle` alone only means the Tokio
+                // op driver had no active sleep at the slice boundary; confirm
+                // JS also has no timer/fetch/macrotask within the remaining
+                // stability window before finishing early.
+                StabilityMode::DomEpoch => {
+                    let rem_ms = target_window.saturating_sub(quiet_elapsed).as_millis() as u64;
+                    idle && self.js.as_mut().is_none_or(|js| js.settle_quiet(rem_ms))
+                }
+            };
+            if idle_complete {
                 return;
             }
         }

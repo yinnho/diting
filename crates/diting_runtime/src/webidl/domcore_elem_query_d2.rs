@@ -360,13 +360,43 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
 
 // ---------- insertAdjacentHTML / Element / Text -----------------------------
 
+fn insert_adj_node_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    dst_parent: Local<'_, v8::Value>,
+    ref_nid: Option<i32>,
+    cid: Local<'s, v8::Value>,
+) -> bool {
+    let bf: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    let wrapped = wrap_node(scope, global, cid);
+    let scan_v = if let Some(rn) = ref_nid.filter(|&r| r >= 0) {
+        let rv_nid: Local<v8::Value> = v8::Integer::new(scope, rn).into();
+        call_global(scope, global, "_scanInsertBefore", &[cid, rv_nid, bf])
+    } else {
+        call_global(scope, global, "_scanAppend", &[dst_parent, cid, bf])
+    };
+    let Some(sv) = scan_v else {
+        return false;
+    };
+    super::domcore_node_d2::post_insert_scan_reactions(scope, global, wrapped, sv);
+    true
+}
+
 unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    let this_nid = nid_val(scope, this);
+    if !this_nid.is_number() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
     let Some(pos_raw_js) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let Some(html_js) = args.get(1).to_string(scope) else {
         return;
     };
     let pos_raw = pos_raw_js.to_rust_string_lossy(scope);
@@ -384,78 +414,130 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let parent =
-        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let ctx_el = if pos == "beforebegin" || pos == "afterend" {
-        parent
-    } else {
-        Some(this)
-    };
-    let tag = ctx_el
-        .filter(|c| get_prop(scope, *c, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
-        .and_then(|c| get_prop(scope, c, "tagName"))
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-        .unwrap_or_else(|| "body".to_string());
     let global = scope.get_current_context().global(scope);
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = ops_obj(scope, global) else {
         return;
     };
-    let tv = v8_str(scope, &tag);
-    let Some(tmp) = call_method(scope, doc, "createElement", &[tv.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
+    let needs_parent = pos == "beforebegin" || pos == "afterend";
+    let parent_nid_i32 = call_method(scope, ops, "op_parent_node", &[this_nid])
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    if needs_parent {
+        if parent_nid_i32 < 0 {
+            return;
+        }
+        let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
+        let p_type = call_method(scope, ops, "op_node_type", &[p_nid_v])
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if p_type == 9 {
+            svg_throw_dom(
+                scope,
+                "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.",
+                "HierarchyRequestError",
+            );
+            return;
+        }
+    }
+    let ctx_nid_v: Local<v8::Value> = if needs_parent {
+        v8::Integer::new(scope, parent_nid_i32).into()
+    } else {
+        this_nid
     };
-    let ih_k: Local<Name> = v8_str(scope, "innerHTML").into();
-    if tmp.set(scope, ih_k.into(), args.get(1)).is_none() {
+    let ctx_type = call_method(scope, ops, "op_node_type", &[ctx_nid_v])
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let tag = if ctx_type == 1 {
+        call_method(scope, ops, "op_tag_name", &[ctx_nid_v])
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "body".to_string())
+    } else {
+        "body".to_string()
+    };
+    let holder_nid_v: Local<v8::Value> = if tag == "template" {
+        let cdf = v8_str(scope, "create_document_fragment");
+        let Some(fid) = call_global(scope, global, "_dom", &[cdf.into()])
+            .and_then(|v| v.int32_value(scope))
+            .filter(|&id| id >= 0)
+        else {
+            return;
+        };
+        v8::Integer::new(scope, fid).into()
+    } else {
+        let tv = v8_str(scope, &tag);
+        let xhtml_ns = v8_str(scope, "http://www.w3.org/1999/xhtml");
+        let Some(eid) = call_method(
+            scope,
+            ops,
+            "op_create_element",
+            &[tv.into(), xhtml_ns.into()],
+        )
+        .and_then(|v| v.int32_value(scope))
+        .filter(|&id| id >= 0) else {
+            return;
+        };
+        v8::Integer::new(scope, eid).into()
+    };
+    let sih = v8_str(scope, "set_inner_html");
+    if call_global(
+        scope,
+        global,
+        "_dom",
+        &[sih.into(), holder_nid_v, html_js.into()],
+    )
+    .is_none()
+    {
         return;
     }
-    let mut nodes = Vec::new();
-    while let Some(fc) = get_prop(scope, tmp, "firstChild").filter(|v| v.boolean_value(scope)) {
-        if let Some(rm) = call_method(scope, tmp, "removeChild", &[fc]) {
-            nodes.push(rm);
-        } else {
-            break;
+    let Some(child_ids_arr) = call_method(scope, ops, "op_child_nodes", &[holder_nid_v])
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let mut child_ids = Vec::with_capacity(child_ids_arr.length() as usize);
+    for i in 0..child_ids_arr.length() {
+        if let Some(cid) = child_ids_arr.get_index(scope, i) {
+            child_ids.push(cid);
         }
+    }
+    if child_ids.is_empty() {
+        return;
     }
     match pos.as_str() {
         "beforebegin" => {
-            if let Some(p) = parent {
-                for n in nodes {
-                    if call_method(scope, p, "insertBefore", &[n, this.into()]).is_none() {
-                        return;
-                    }
+            let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
+            let ref_id = this_nid.int32_value(scope);
+            for cid in child_ids {
+                if !insert_adj_node_native(scope, global, p_nid_v, ref_id, cid) {
+                    return;
                 }
             }
         }
         "afterbegin" => {
-            let first =
-                get_prop(scope, this, "firstChild").unwrap_or_else(|| v8::null(scope).into());
-            for n in nodes {
-                if call_method(scope, this, "insertBefore", &[n, first]).is_none() {
+            let first_id = call_method(scope, ops, "op_first_child", &[this_nid])
+                .and_then(|v| v.int32_value(scope));
+            for cid in child_ids {
+                if !insert_adj_node_native(scope, global, this_nid, first_id, cid) {
                     return;
                 }
             }
         }
         "beforeend" => {
-            for n in nodes {
-                if call_method(scope, this, "appendChild", &[n]).is_none() {
+            for cid in child_ids {
+                if !insert_adj_node_native(scope, global, this_nid, None, cid) {
                     return;
                 }
             }
         }
         _ => {
-            if let Some(p) = parent {
-                let next =
-                    get_prop(scope, this, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
-                for n in nodes {
-                    if call_method(scope, p, "insertBefore", &[n, next]).is_none() {
-                        return;
-                    }
+            let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
+            let next_id = call_method(scope, ops, "op_next_sibling", &[this_nid])
+                .and_then(|v| v.int32_value(scope));
+            for cid in child_ids {
+                if !insert_adj_node_native(scope, global, p_nid_v, next_id, cid) {
+                    return;
                 }
             }
         }

@@ -881,3 +881,194 @@ async fn streams_dom_mutators_range_select_css_and_history_specs() {
     assert_eq!(v["hcAfterPush"], 0, "{v}");
     assert_eq!(v["hcAfterLoc"], 1, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn domparser_and_insert_adjacent_html_bypass_user_inner_html_setter() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='host'></div></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"() => {
+                const origIh = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+                const origCe = Document.prototype.createElement;
+                const origRm = Node.prototype.removeChild;
+                const origAp = Node.prototype.appendChild;
+                const origIb = Node.prototype.insertBefore;
+                let ihHits = 0;
+                let protoCalls = 0;
+                Object.defineProperty(Element.prototype, 'innerHTML', {
+                    configurable: true,
+                    enumerable: origIh.enumerable,
+                    get: origIh.get,
+                    set(v) {
+                        ihHits++;
+                        const doc = new DOMParser().parseFromString(String(v), 'text/html');
+                        doc.querySelectorAll('script').forEach(s => s.remove());
+                        return origIh.set.call(this, doc.body.innerHTML);
+                    },
+                });
+                Document.prototype.createElement = function(...a) { protoCalls++; return origCe.apply(this, a); };
+                Node.prototype.removeChild = function(...a) { protoCalls++; return origRm.apply(this, a); };
+                Node.prototype.appendChild = function(...a) { protoCalls++; return origAp.apply(this, a); };
+                Node.prototype.insertBefore = function(...a) { protoCalls++; return origIb.apply(this, a); };
+
+                let dpNoNewErr = false;
+                try { DOMParser(); } catch (e) { dpNoNewErr = e instanceof TypeError; }
+                let dpIllegalRecv = false;
+                try { DOMParser.prototype.parseFromString.call({}, '<p>x</p>', 'text/html'); } catch (e) { dpIllegalRecv = e instanceof TypeError; }
+                let iaeDocParentErr = '';
+                try { document.documentElement.insertAdjacentHTML('beforebegin', '<p>bad</p>'); } catch (e) { iaeDocParentErr = e.name; }
+
+                const host = document.getElementById('host');
+                host.innerHTML = '<span class="ok">safe</span><script>evil()</script>';
+                const ihAfterSanitize = ihHits;
+                const protoBeforeNative = protoCalls;
+
+                host.insertAdjacentHTML('beforeend', '<em>tail</em>');
+                host.setHTMLUnsafe('<b>u</b>');
+                const gotHtml = host.getHTML();
+                host.insertAdjacentHTML('afterbegin', '<i>lead</i>');
+                const xmlDoc = new DOMParser().parseFromString('<unclosed>', 'text/xml');
+
+                Document.prototype.createElement = origCe;
+                Node.prototype.removeChild = origRm;
+                Node.prototype.appendChild = origAp;
+                Node.prototype.insertBefore = origIb;
+
+                return JSON.stringify({
+                    dpNoNewErr,
+                    dpIllegalRecv,
+                    iaeDocParentErr,
+                    ihAfterSanitize,
+                    ihFinal: ihHits,
+                    nativeProtoLeak: protoCalls - protoBeforeNative,
+                    gotHtml,
+                    hostHtml: origIh.get.call(host),
+                    hasParserError: !!xmlDoc.querySelector('parsererror'),
+                });
+            }"#,
+            None,
+            &[],
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["dpNoNewErr"], true, "{v}");
+    assert_eq!(v["dpIllegalRecv"], true, "{v}");
+    assert_eq!(v["iaeDocParentErr"], "HierarchyRequestError", "{v}");
+    assert_eq!(v["ihAfterSanitize"], 1, "{v}");
+    assert_eq!(v["ihFinal"], 1, "{v}");
+    assert_eq!(v["nativeProtoLeak"], 0, "{v}");
+    assert_eq!(v["gotHtml"], "<b>u</b>", "{v}");
+    assert_eq!(v["hostHtml"], "<i>lead</i><b>u</b>", "{v}");
+    assert_eq!(v["hasParserError"], true, "{v}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mt_arm_retires_previous_drain_generations_without_fanout() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                let ran = 0;
+                const ch = new MessageChannel();
+                ch.port1.onmessage = () => {
+                    ran++;
+                    if (ran < 12) {
+                        const t0 = Date.now();
+                        while (Date.now() - t0 < 5) {}
+                        ch.port2.postMessage(ran);
+                    }
+                };
+                // Trigger multiple concurrent postMessages + explicit recovery re-arms
+                // to verify older drain generations retire instead of fanning out.
+                ch.port2.postMessage(0);
+                globalThis.__diting_mt_recover_termination();
+                globalThis.__diting_mt_recover_termination();
+                globalThis.__diting_mt_recover_termination();
+                await new Promise(r => setTimeout(r, 120));
+                const st = globalThis.__MT_STATE();
+                return JSON.stringify({
+                    ran,
+                    qlen: st.qlen,
+                    defers: st.defers,
+                    beatsEqItems: st.beats === st.items,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["ran"], 12, "{v}");
+    assert_eq!(v["qlen"], 0, "{v}");
+    assert_eq!(v["beatsEqItems"], true, "{v}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webidl_arity_stub_constructors_enforce_args_and_brand_prototype() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                let zeroArgMsg = "";
+                try {
+                    new PresentationRequest();
+                } catch (e) {
+                    zeroArgMsg = e.message;
+                }
+                let noNewThrew = false;
+                try {
+                    PresentationRequest(["https://example.com"]);
+                } catch (e) {
+                    noNewThrew = e instanceof TypeError;
+                }
+                let illegalZeroArityThrew = false;
+                try {
+                    new Presentation();
+                } catch (e) {
+                    illegalZeroArityThrew = e instanceof TypeError && e.message.includes("Illegal constructor");
+                }
+                const req = new PresentationRequest(["https://example.com"]);
+                const isInst = req instanceof PresentationRequest && req instanceof EventTarget;
+                let availErrName = "";
+                try {
+                    await req.getAvailability();
+                } catch (e) {
+                    availErrName = e && e.name || String(e);
+                }
+                return JSON.stringify({
+                    zeroArgMsg,
+                    noNewThrew,
+                    illegalZeroArityThrew,
+                    isInst,
+                    availErrName,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert!(
+        v["zeroArgMsg"]
+            .as_str()
+            .unwrap()
+            .contains("1 argument required, but only 0 present."),
+        "{v}"
+    );
+    assert_eq!(v["noNewThrew"], true, "{v}");
+    assert_eq!(v["illegalZeroArityThrew"], true, "{v}");
+    assert_eq!(v["isInst"], true, "{v}");
+    assert_eq!(v["availErrName"], "NotSupportedError", "{v}");
+}

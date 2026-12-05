@@ -21,10 +21,22 @@ use std::collections::HashSet;
 pub const DEFAULT_MAX_FRAME_DEPTH: u8 = 4;
 pub const DEFAULT_MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameInlineMode {
+    /// Wrap inlined `<iframe>` subtrees in `<div data-diting-frame-url="...">`
+    /// so Markdown converters walk child elements directly.
+    Div,
+    /// Serialize inlined `<iframe>` subtrees as valid HTML5
+    /// `<iframe ... srcdoc="..." data-frame-url="..."></iframe>`, preserving
+    /// frame dimensions, visibility attributes, and per-frame base URLs.
+    Srcdoc,
+}
+
 #[derive(Debug, Clone)]
 pub struct DomExportOptions {
     pub flatten_shadow: bool,
     pub with_frames: bool,
+    pub frame_inline_mode: FrameInlineMode,
     pub drop_hidden_json_blobs: bool,
     pub max_frame_depth: u8,
     pub max_bytes: usize,
@@ -35,9 +47,22 @@ impl Default for DomExportOptions {
         Self {
             flatten_shadow: true,
             with_frames: true,
+            frame_inline_mode: FrameInlineMode::Div,
             drop_hidden_json_blobs: true,
             max_frame_depth: DEFAULT_MAX_FRAME_DEPTH,
             max_bytes: DEFAULT_MAX_EXPORT_BYTES,
+        }
+    }
+}
+
+impl DomExportOptions {
+    /// Options for full HTML document export (`format: "html"`), using
+    /// `FrameInlineMode::Srcdoc` so embedded `<iframe>` documents retain their
+    /// own base URLs and host visibility attributes.
+    pub fn html_document() -> Self {
+        Self {
+            frame_inline_mode: FrameInlineMode::Srcdoc,
+            ..Self::default()
         }
     }
 }
@@ -150,8 +175,8 @@ impl DomTree {
                         continue;
                     }
 
-                    // Inline loaded <iframe> child documents inside a <div data-diting-frame-url>
-                    // wrapper so downstream HTML parsers walk them as live elements.
+                    // Inline loaded <iframe> child documents either as `<div data-diting-frame-url>`
+                    // (Markdown mode) or `<iframe ... srcdoc="..." data-frame-url="...">` (HTML mode).
                     if opts.with_frames
                         && html_ns
                         && tag == "iframe"
@@ -160,19 +185,67 @@ impl DomTree {
                         if let Some(emb) = frames.and_then(|p| p.iframe_document(node_id)) {
                             if visited_docs.insert(emb.doc_node) {
                                 inlined_frames += 1;
-                                buf.push_str("<div data-diting-frame-url=\"");
-                                escape_attr(&emb.base_url, &mut buf);
-                                buf.push_str("\">");
-                                stack.push(ExportWork::LeaveFrame(emb.doc_node));
-                                stack.push(ExportWork::CloseTag("div".to_string()));
-                                // Export the child document's children at frame_depth + 1.
-                                for c in self.children(emb.doc_node).into_iter().rev() {
-                                    stack.push(ExportWork::Node {
-                                        id: c,
-                                        frame_depth: frame_depth + 1,
-                                    });
+                                match opts.frame_inline_mode {
+                                    FrameInlineMode::Div => {
+                                        buf.push_str("<div data-diting-frame-url=\"");
+                                        escape_attr(&emb.base_url, &mut buf);
+                                        buf.push_str("\">");
+                                        stack.push(ExportWork::LeaveFrame(emb.doc_node));
+                                        stack.push(ExportWork::CloseTag("div".to_string()));
+                                        for c in self.children(emb.doc_node).into_iter().rev() {
+                                            stack.push(ExportWork::Node {
+                                                id: c,
+                                                frame_depth: frame_depth + 1,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    FrameInlineMode::Srcdoc => {
+                                        let rem_bytes = opts.max_bytes.saturating_sub(buf.len());
+                                        let mut child_opts = opts.clone();
+                                        child_opts.max_bytes = rem_bytes;
+                                        let child_res = self.export_subdocument(
+                                            emb.doc_node,
+                                            &child_opts,
+                                            frames,
+                                            frame_depth + 1,
+                                            &mut visited_docs,
+                                        );
+                                        visited_docs.remove(&emb.doc_node);
+                                        inlined_frames += child_res.inlined_frames;
+                                        buf.push_str("<iframe");
+                                        for attr in attrs {
+                                            let local = attr.name.local.as_str();
+                                            if attr.name.prefix.is_none()
+                                                && (local.eq_ignore_ascii_case("srcdoc")
+                                                    || local.eq_ignore_ascii_case("data-frame-url"))
+                                            {
+                                                continue;
+                                            }
+                                            buf.push(' ');
+                                            if let Some(prefix) = &attr.name.prefix {
+                                                if !prefix.is_empty() {
+                                                    buf.push_str(prefix);
+                                                    buf.push(':');
+                                                }
+                                            }
+                                            buf.push_str(local);
+                                            buf.push_str("=\"");
+                                            escape_attr(&attr.value, &mut buf);
+                                            buf.push('"');
+                                        }
+                                        buf.push_str(" srcdoc=\"");
+                                        escape_attr(&child_res.html, &mut buf);
+                                        buf.push_str("\" data-frame-url=\"");
+                                        escape_attr(&emb.base_url, &mut buf);
+                                        buf.push_str("\"></iframe>");
+                                        if child_res.truncated || buf.len() >= opts.max_bytes {
+                                            truncated = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                 }
-                                continue;
                             }
                         }
                     }
@@ -236,6 +309,34 @@ impl DomTree {
             truncated,
             inlined_frames,
         }
+    }
+
+    fn export_subdocument(
+        &self,
+        root: NodeId,
+        opts: &DomExportOptions,
+        frames: Option<&dyn EmbeddedDocProvider>,
+        initial_depth: u8,
+        visited_docs: &mut HashSet<NodeId>,
+    ) -> ExportResult {
+        struct ExclusionProvider<'a> {
+            inner: Option<&'a dyn EmbeddedDocProvider>,
+            blocked: HashSet<NodeId>,
+        }
+        impl EmbeddedDocProvider for ExclusionProvider<'_> {
+            fn iframe_document(&self, iframe_node: NodeId) -> Option<EmbeddedDoc> {
+                self.inner
+                    .and_then(|p| p.iframe_document(iframe_node))
+                    .filter(|emb| !self.blocked.contains(&emb.doc_node))
+            }
+        }
+        let mut sub_opts = opts.clone();
+        sub_opts.max_frame_depth = opts.max_frame_depth.saturating_sub(initial_depth);
+        let guard = ExclusionProvider {
+            inner: frames,
+            blocked: visited_docs.clone(),
+        };
+        self.export_html(root, &sub_opts, Some(&guard))
     }
 
     /// Mirrors moli-html2md's visibility rule: keep collapsed tabs, `<details>`,
@@ -438,6 +539,20 @@ mod tests {
                 .contains(r#"<div data-diting-frame-url="https://example.com/frame/index.html"><p>Inside Iframe</p></div>"#),
             "got: {}",
             res.html
+        );
+
+        let html_res = tree.export_html(
+            tree.document(),
+            &DomExportOptions::html_document(),
+            Some(&provider),
+        );
+        assert_eq!(html_res.inlined_frames, 1);
+        assert!(
+            html_res
+                .html
+                .contains(r#"<iframe id="f" srcdoc="<p>Inside Iframe</p>" data-frame-url="https://example.com/frame/index.html"></iframe>"#),
+            "got: {}",
+            html_res.html
         );
     }
 

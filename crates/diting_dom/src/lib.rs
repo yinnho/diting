@@ -4,7 +4,9 @@ pub mod serialize;
 pub mod tree;
 pub mod tree_sink;
 
-pub use export::{DomExportOptions, EmbeddedDoc, EmbeddedDocProvider, ExportResult};
+pub use export::{
+    DomExportOptions, EmbeddedDoc, EmbeddedDocProvider, ExportResult, FrameInlineMode,
+};
 pub use tree::{AttachShadowError, DomReadView, DomTree, NodeData, NodeId, ShadowRootMode};
 pub use tree_sink::{
     parse_fragment, parse_fragment_with_context, parse_html, parse_template_fragment,

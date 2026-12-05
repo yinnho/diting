@@ -493,16 +493,20 @@ unsafe extern "C" fn cb_html_unsafe(info: *const FunctionCallbackInfo) {
             // Element.prototype.setHTMLUnsafe(html)
             let a0 = args.get(0);
             let s = if a0.is_null_or_undefined() {
-                String::new()
+                v8_str(scope, "")
             } else {
-                a0.to_rust_string_lossy(scope)
+                let Some(js_s) = a0.to_string(scope) else {
+                    return;
+                };
+                js_s
             };
-            let sv = v8_str(scope, &s);
-            set_prop(scope, args.this(), "innerHTML", sv.into());
+            super::domcore_elem_d2::set_element_inner_html_native(scope, global, args.this(), s);
         }
         1 => {
             // Element.prototype.getHTML()
-            if let Some(v) = get_prop(scope, args.this(), "innerHTML") {
+            if let Some(v) =
+                super::domcore_elem_d2::get_element_inner_html_native(scope, global, args.this())
+            {
                 rv.set(v);
             }
         }

@@ -412,6 +412,37 @@ async fn domstable_waits_out_deep_macrotask_backlog() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn domstable_bridges_lazy_observer_waterfall_without_waiting_on_distant_noop_timers() {
+    let mut p = test_page();
+    p.navigate("about:blank").await.unwrap();
+    p.evaluate(concat!(
+        "document.body.innerHTML = '<div id=\"stage\">1</div>';",
+        "setTimeout(() => {",
+        "  document.getElementById('stage').textContent = '2';",
+        "  setTimeout(() => {",
+        "    document.getElementById('stage').textContent = '3';",
+        "  }, 800);",
+        "}, 250);",
+        // Distant 7s no-op observer-style timer: must not force wait_dom_stable
+        // to sit out the full 7s once the 1.2s runtime stability window closes.
+        "setTimeout(() => {}, 7000);"
+    ));
+    let t0 = std::time::Instant::now();
+    p.wait_dom_stable(0, 8_000).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        p.evaluate("document.getElementById('stage').textContent")
+            .as_str(),
+        Some("3"),
+        "domstable exited before the 800ms second-stage mutation landed"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(4_500),
+        "domstable should finish after ~1.2s quiet window, not wait on 7s no-op timer (took {elapsed:?})"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn evaluate_with_timeout_result_carries_termination() {
     let mut p = test_page();
     p.navigate("about:blank").await.unwrap();

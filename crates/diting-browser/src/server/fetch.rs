@@ -597,33 +597,36 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // Content extraction, with the injection stripper on the
             // text/markdown path (raw HTML is never sanitized — the caller
             // asked for the bytes as they are).
-            let (content, sanitize_report) = match req.format {
-                OutputFormat::Html => (
-                    page.export_rendered_dom(&diting::diting_dom::DomExportOptions::default())
+            let (content, sanitize_report) =
+                match req.format {
+                    OutputFormat::Html => (
+                        page.export_rendered_dom(
+                            &diting::diting_dom::DomExportOptions::html_document(),
+                        )
                         .html,
-                    None,
-                ),
-                OutputFormat::Text | OutputFormat::Markdown => {
-                    let raw = rendered;
-                    if !req.sanitize {
-                        (raw, None)
-                    } else {
-                        // Probe while the page is still alive: text that a
-                        // human can't see (opacity 0 / sub-4px font) but
-                        // innerText happily carries.
-                        let hidden = crate::sanitize::parse_hidden_spans(
-                            &page.evaluate(crate::sanitize::HIDDEN_SPAN_PROBE),
-                        );
-                        let (clean, report) = crate::sanitize::sanitize_text(&raw, &hidden);
-                        let report = if report.is_clean() {
-                            None
+                        None,
+                    ),
+                    OutputFormat::Text | OutputFormat::Markdown => {
+                        let raw = rendered;
+                        if !req.sanitize {
+                            (raw, None)
                         } else {
-                            Some(report)
-                        };
-                        (clean, report)
+                            // Probe while the page is still alive: text that a
+                            // human can't see (opacity 0 / sub-4px font) but
+                            // innerText happily carries.
+                            let hidden = crate::sanitize::parse_hidden_spans(
+                                &page.evaluate(crate::sanitize::HIDDEN_SPAN_PROBE),
+                            );
+                            let (clean, report) = crate::sanitize::sanitize_text(&raw, &hidden);
+                            let report = if report.is_clean() {
+                                None
+                            } else {
+                                Some(report)
+                            };
+                            (clean, report)
+                        }
                     }
-                }
-            };
+                };
 
             // Embedded-document rescue (pdf.js viewers, PDFObject-style
             // embeds): the PDF bytes never ride the navigation response and

@@ -379,13 +379,16 @@ fn parse_html_nodes<'s>(
     else {
         return Vec::new();
     };
-    let hv = v8_str(scope, html);
-    set_prop(scope, tpl, "innerHTML", hv.into());
     let Some(content) =
         get_prop(scope, tpl, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return Vec::new();
     };
+    if let Some(cnid) = get_prop(scope, content, "_nid") {
+        let sih = v8_str(scope, "set_inner_html");
+        let hv = v8_str(scope, html);
+        let _ = call_global(scope, global, "_dom", &[sih.into(), cnid, hv.into()]);
+    }
     if safe {
         let c = cfg.or_else(|| default_cfg(scope, global, None));
         if let Some(c) = c {

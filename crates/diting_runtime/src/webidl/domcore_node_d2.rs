@@ -528,7 +528,7 @@ fn in_iframe_doc_root(scope: &mut v8::PinScope<'_, '_>, node_w: Local<'_, v8::Va
     false
 }
 
-fn post_insert_scan_reactions(
+pub(crate) fn post_insert_scan_reactions(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     node_w: Local<'_, v8::Value>,

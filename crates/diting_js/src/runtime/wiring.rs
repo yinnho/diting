@@ -233,6 +233,14 @@ impl JsRuntime {
         self.has_pending_dynamic_scripts() || self.has_pending_dynamic_imports()
     }
 
+    /// Monotonic counter of completed or failed script-initiated network
+    /// requests (`fetch()` / `XMLHttpRequest`) on this realm. Used by
+    /// `Page::wait_dom_stable` to reset the DOM quiet window when a background
+    /// response lands right before its state commit mutates the DOM.
+    pub fn network_activity_epoch(&self) -> u64 {
+        self.state.borrow().network_response_body_counter
+    }
+
     /// Drain queued console calls (level, message, page URL at log time)
     /// captured by `op_console_msg`. The CDP layer turns each into a
     /// `Runtime.consoleAPICalled` event.

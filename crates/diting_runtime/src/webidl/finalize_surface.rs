@@ -108,12 +108,66 @@ unsafe extern "C" fn cb_throw_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let msg = read_patch_slot(scope, args.data())
+    let Some(data) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        throw_type_error(scope, "Illegal constructor");
+        return;
+    };
+    let name = data
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let min_args = data
+        .get_index(scope, 1)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let msg = data
+        .get_index(scope, 2)
         .and_then(|v| Local::<v8::String>::try_from(v).ok())
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "Illegal constructor".to_string());
-    throw_type_error(scope, &msg);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+            ),
+        );
+        return;
+    }
+    if min_args <= 0 {
+        throw_type_error(scope, &msg);
+        return;
+    }
+    let argc = args.length();
+    if argc < min_args {
+        if argc == 0 {
+            throw_type_error(scope, &msg);
+        } else {
+            let plural = if min_args > 1 { "s" } else { "" };
+            throw_type_error(
+                scope,
+                &format!(
+                    "Failed to construct '{name}': {min_args} argument{plural} required, but only {argc} present."
+                ),
+            );
+        }
+        return;
+    }
+    if let Some(ctor_obj) = data
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let pk = v8::String::new(scope, "prototype").unwrap();
+        if let Some(proto) = ctor_obj.get(scope, pk.into()) {
+            let obj = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
+            rv.set(obj.into());
+        }
+    }
 }
 
 unsafe extern "C" fn cb_ok_ctor(info: *const FunctionCallbackInfo) {
@@ -374,21 +428,26 @@ pub fn apply_global_surface(
         define_global_non_enum(scope, global, "__diting_stubs", ws.into());
     }
 
-    // 1. Throw-only interface constructors.
+    // 1. Non-constructible (arity 0) and arity-checked constructible stub constructors.
     for row in spec.throw_ctors {
         if has_in_global(scope, global, row.name) {
             continue;
         }
+        let name_s = v8::String::new(scope, row.name).unwrap();
         let msg_s: Local<v8::Value> = v8::String::new(scope, row.msg).unwrap().into();
-        let slot_idx = alloc_patch_slot(scope, global, msg_s);
+        let data = v8::Array::new(scope, 4);
+        data.set_index(scope, 0, name_s.into());
+        data.set_index(scope, 1, v8::Integer::new(scope, i32::from(row.len)).into());
+        data.set_index(scope, 2, msg_s);
+        let slot_idx = alloc_patch_slot(scope, global, data.into());
         let tmpl = v8::FunctionTemplate::builder_raw(cb_throw_ctor)
             .data(slot_idx)
             .length(i32::from(row.len))
             .build(scope);
-        let name_s = v8::String::new(scope, row.name).unwrap();
         tmpl.set_class_name(name_s);
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
+            data.set_index(scope, 3, c.into());
             if let Some(ws) = stubs_ws {
                 ws_add(scope, ws, c.into());
             }

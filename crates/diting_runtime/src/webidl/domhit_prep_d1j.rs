@@ -713,6 +713,9 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
     let is_sheet = ctx
         .get_index(scope, 3)
         .is_some_and(|v| v.boolean_value(scope));
+    let cache_as_sheet = ctx
+        .get_index(scope, 4)
+        .is_some_and(|v| v.boolean_value(scope));
 
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -762,13 +765,15 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    if let Some(body) = get_prop(scope, parsed, "body").filter(|v| !v.is_null_or_undefined()) {
-        let cmd = v8_str(scope, "ext_sheet_put");
-        let _ = call_global(scope, global, "_domRaw", &[cmd.into(), abs_v.into(), body]);
-        if let Some(map) = get_prop(scope, global, "_extSheetsMap")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            map.set(scope, abs_v.into(), body);
+    if cache_as_sheet {
+        if let Some(body) = get_prop(scope, parsed, "body").filter(|v| !v.is_null_or_undefined()) {
+            let cmd = v8_str(scope, "ext_sheet_put");
+            let _ = call_global(scope, global, "_domRaw", &[cmd.into(), abs_v.into(), body]);
+            if let Some(map) = get_prop(scope, global, "_extSheetsMap")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                map.set(scope, abs_v.into(), body);
+            }
         }
     }
     fire_link_event(scope, global, link, "load");
@@ -840,6 +845,11 @@ fn prepare_stylesheet_link(
         return;
     }
     let is_sheet = kind == "sheet";
+    let as_dest = get_prop(scope, prep, "as")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let cache_as_sheet = is_sheet || as_dest == "style";
     let raw = get_prop(scope, prep, "href")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -961,12 +971,14 @@ fn prepare_stylesheet_link(
             report_sheet_error(scope, global, link, &abs, &msg);
         }
         Ok(Some(prom_val)) => {
-            let ctx = v8::Array::new(scope, 4);
+            let ctx = v8::Array::new(scope, 5);
             ctx.set_index(scope, 0, link.into());
             ctx.set_index(scope, 1, abs_v.into());
             ctx.set_index(scope, 2, t0);
             let bv = v8::Boolean::new(scope, is_sheet);
             ctx.set_index(scope, 3, bv.into());
+            let cs = v8::Boolean::new(scope, cache_as_sheet);
+            ctx.set_index(scope, 4, cs.into());
             let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
             let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
             if let Ok(po) = Local::<v8::Object>::try_from(prom_val) {
