@@ -48,31 +48,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // selection mirror, Image/Audio/Option factories and the body-window
     // on* cluster. After domcore.js: its mints extend the core classes.
     ("htmlelem.js", include_str!("js/htmlelem.js")),
-    // Phase D1a–D1n-2: `install_html_table` + `install_html_controls` + `install_serializer` +
-    // `install_streams` + `install_broadcastchannel` + `install_swc_stub` + `install_websocket`
-    // run in native Rust right after `htmlelem.js` (retired `html_table.js`, `html_controls.js`,
-    // `serializer.js`, `streams.js`, `broadcastchannel.js`, `selection_range.js`,
-    // `swc_urlpattern.js`, `websocket.js`).
-    // god-file split (刀8, getComputedStyle family): the Chrome-145 longhand
-    // table, camelCase cache, snapshot caches (element + pseudo), the gCS
-    // install with its Proxy-backed declaration. All cross-file traffic is
-    // call-time; the mark-list entry moved with the install. Bootstrap keeps
-    // the epoch let (the mutation choke point) and publishes _ditingEpochNow
-    // so the snapshot staleness read stays live.
-    ("computed_style.js", include_str!("js/computed_style.js")),
-    // Phase B–D1p: 112+ native Rust installers (`install_image_bitmap`..`install_indexeddb` +
-    // Phase C WebIDL APIs + `install_crypto_subtle` + `install_ed25519`..`install_typedom_math`)
-    // run in exact load order right after `computed_style.js` (retired `indexeddb.js`,
-    // `crypto_subtle.js`, `canvas2d.js`, `font_metrics.js`, `webrtc.js`, `platform/` + 93 JS files).
-    // 刀59: the SVG root face — SVGSVGElement's 34 missing members + 3 zoom
-    // statics, and the real storage the face reaches through (the legacy SVG
-    // value types were stub shells). After web_api_gaps so the minted shells
-    // exist; before stub_members so the fill-if-missing pass stays out.
-    ("svg_root.js", include_str!("js/svg_root.js")),
-    // Phase B + D1a–D1l: `install_document_gaps`, `install_range_lift`,
-    // `install_navigation`, `install_client_rects`, `install_native_clone_hooks`,
-    // `install_event_hooks`, `install_html_insert`, `install_pi_attrs`, and ALL
-    // final native Rust sweep passes run right after `svg_root.js` (retired 34 JS files).
+    // Phase B–D1q: ALL remaining Web API, CSSOM, ComputedStyle, SVG, IndexedDB,
+    // SubtleCrypto, Canvas2D, WebRTC, Streams, Fetch, and finalization sweeps run
+    // in native Rust right after `htmlelem.js` (233/236 JS files retired).
 ];
 
 fn main() {
@@ -346,8 +324,7 @@ fn main() {
             diting_runtime::webidl::install_broadcastchannel(cs, global);
             diting_runtime::webidl::install_swc_stub(cs, global);
             diting_runtime::webidl::install_websocket(cs, global);
-        }),
-        ("computed_style.js", |cs, global| {
+            diting_runtime::webidl::install_computed_style(cs, global);
             diting_runtime::webidl::install_image_bitmap(cs, global);
             diting_runtime::webidl::install_filereader(cs, global);
             diting_runtime::webidl::install_eventsource(cs, global);
@@ -468,8 +445,7 @@ fn main() {
             diting_runtime::webidl::install_adopted_sheets(cs, global);
             diting_runtime::webidl::install_web_api_gaps(cs, global);
             diting_runtime::webidl::install_typedom_math(cs, global);
-        }),
-        ("svg_root.js", |cs, global| {
+            diting_runtime::webidl::install_svg_root(cs, global);
             diting_runtime::webidl::install_document_gaps(cs, global);
             diting_runtime::webidl::install_range_lift(cs, global);
             diting_runtime::webidl::install_navigation(cs, global);

@@ -144,7 +144,7 @@ pub(super) fn define_accessor(
         .call(tc, h.object.into(), &[obj.into(), key.into(), desc.into()]);
 }
 
-fn mark_native(
+pub(crate) fn mark_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     f: Local<'_, v8::Function>,

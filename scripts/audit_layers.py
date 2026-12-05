@@ -118,7 +118,7 @@ GOD_FILE_GRANDFATHER = {
     # left the file under the cap. The ordinary 1,500-line gate holds it now.
     # diting_dom/src/tree.rs retired 2026-11-13: shadow-root walks left
     # the file under the cap. The ordinary 1,500-line gate holds it now.
-    "crates/diting_js/js/svg_root.js": 1562,  # one family (SVG DOM root+attrs); 62 over — a split for the cap alone buys nothing
+    # svg_root.js retired to native Rust in Phase D1q (svg_*_d1q.rs).
     "crates/diting_js/js/domcore.js": 2700,  # DOM inheritance spine (Node/Element/Document); shrunk from 4,836 via dead-code + kitchen-sink cleanup (no forwarding shells)
 }
 

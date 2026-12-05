@@ -186,6 +186,13 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::crypto_cipher_kdf_d1p::crypto_cipher_kdf_external_refs());
     refs.extend(super::crypto_sign_gen_d1p::crypto_sign_gen_external_refs());
     refs.extend(super::crypto_subtle_d1p::crypto_subtle_external_refs());
+    refs.extend(super::computed_style_d1q::computed_style_external_refs());
+    refs.extend(super::svg_values_d1q::svg_values_external_refs());
+    refs.extend(super::svg_geom_d1q::svg_geom_external_refs());
+    refs.extend(super::svg_point_list_d1q::svg_point_list_external_refs());
+    refs.extend(super::svg_lists_d1q::svg_lists_external_refs());
+    refs.extend(super::svg_animated_d1q::svg_animated_external_refs());
+    refs.extend(super::svg_elements_d1q::svg_elements_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
