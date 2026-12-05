@@ -193,6 +193,10 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::svg_lists_d1q::svg_lists_external_refs());
     refs.extend(super::svg_animated_d1q::svg_animated_external_refs());
     refs.extend(super::svg_elements_d1q::svg_elements_external_refs());
+    refs.extend(super::htmlelem_core_d2::htmlelem_core_external_refs());
+    refs.extend(super::htmlelem_form_iframe_d2::htmlelem_form_iframe_external_refs());
+    refs.extend(super::htmlelem_svg_canvas_d2::htmlelem_svg_canvas_external_refs());
+    refs.extend(super::htmlelem_media_img_d2::htmlelem_media_img_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

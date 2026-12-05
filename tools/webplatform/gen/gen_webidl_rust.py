@@ -862,12 +862,21 @@ def generate_finalize():
     ]
     for _, vs in hide_priv_data:
         inames.update(vs)
-    # Native Rust own-property slots set by migrated WebIDL modules (`bchk_apis_d1m.rs`,
-    # `value_families.rs`) whose JS source (`web_api_gaps.js`) has been retired.
+    # Native Rust own-property slots set by migrated WebIDL/DOM modules whose JS
+    # sources (`web_api_gaps.js`, `htmlelem.js`, `domcore.js`, `bootstrap.js`) are retired.
     inames.update([
         "_id", "_name", "_password", "_type", "_lim", "_u", "_v",
         "_onchange", "_timestamp", "_ctx", "_ctxType", "_glCtx", "_subs",
         "_buf", "_parseColor", "_resize",
+        "__diting_impl", "__inlineHandlerCache", "_classList", "_contentType",
+        "_currentTime", "_dialogCancelFiring", "_dialogModal", "_ditingClickInProgress",
+        "_docType", "_doctype", "_domainOverride", "_iframeDoc", "_iframeLoadSeq",
+        "_iframeLoadUrl", "_iframeWin", "_iframeXWin", "_internalsAttached",
+        "_mediaCurrentSrc", "_mediaDuration", "_mediaMetaToken", "_mediaNetworkState",
+        "_mediaReadyState", "_mediaSource", "_ns", "_onloadend", "_playbackRate",
+        "_playing", "_popoverState", "_ps", "_relList", "_returnValue",
+        "_scrollSuppress", "_selected", "_shadowRoot", "_videoH", "_videoW",
+        "_writeAnchorNid", "_writeAnchorScript", "_writeStreamOpen", "_x",
     ])
     internal_names = sorted(n for n in inames if len(n) > 1)
     internal_lines = [f"    {rust_str(n)}," for n in internal_names]

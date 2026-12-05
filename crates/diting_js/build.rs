@@ -41,16 +41,9 @@ const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
     // Phase B3b + D1a + D1c + D1d + D1f + D1g + D1i + D1j + D1k: 22 native Rust
     // hooks run right after `bootstrap.js` (retired 22 JS files incl. `event_classes.js`).
     ("domcore.js", include_str!("js/domcore.js")),
-    // Phase D1c + D1d + D1g + D1h: `install_domwrap`, `install_domtokenlist`,
-    // `install_domdocurl`, `install_html_input_conv`, `install_domattr` run in
-    // native Rust right after `domcore.js` (retired 5 JS files incl. `domwrap.js`).
-    // god-file split (刀3, HTML elements): the interface mints, SVG family,
-    // selection mirror, Image/Audio/Option factories and the body-window
-    // on* cluster. After domcore.js: its mints extend the core classes.
-    ("htmlelem.js", include_str!("js/htmlelem.js")),
-    // Phase B–D1q: ALL remaining Web API, CSSOM, ComputedStyle, SVG, IndexedDB,
+    // Phase B–D2a: ALL HTML elements, SVG, CSSOM, ComputedStyle, IndexedDB,
     // SubtleCrypto, Canvas2D, WebRTC, Streams, Fetch, and finalization sweeps run
-    // in native Rust right after `htmlelem.js` (233/236 JS files retired).
+    // in native Rust right after `domcore.js` (234/236 JS files retired).
 ];
 
 fn main() {
@@ -315,8 +308,7 @@ fn main() {
             diting_runtime::webidl::install_domdocurl(cs, global);
             diting_runtime::webidl::install_html_input_conv(cs, global);
             diting_runtime::webidl::install_domattr(cs, global);
-        }),
-        ("htmlelem.js", |cs, global| {
+            diting_runtime::webidl::install_htmlelem(cs, global);
             diting_runtime::webidl::install_html_table(cs, global);
             diting_runtime::webidl::install_html_controls(cs, global);
             diting_runtime::webidl::install_serializer(cs, global);
