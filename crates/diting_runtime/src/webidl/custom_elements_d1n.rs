@@ -846,6 +846,22 @@ unsafe extern "C" fn cb_ce_reg_getter(info: *const FunctionCallbackInfo) {
     rv.set(v);
 }
 
+#[inline]
+fn maybe_has_hyphen(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
+    if let Ok(s) = Local::<v8::String>::try_from(val) {
+        let len = s.length();
+        if len < 3 {
+            return false;
+        }
+        if len <= 32 && s.contains_only_onebyte() {
+            let mut buf = [0u8; 32];
+            s.write_one_byte_v2(scope, 0, &mut buf[..len], v8::WriteFlags::empty());
+            return buf[..len].contains(&b'-');
+        }
+    }
+    true
+}
+
 // Document / Element scoped-registry wrappers:
 // 0: Document.prototype.createElement(t, options)
 // 1: Document.prototype.createElementNS(ns, t, options)
@@ -869,15 +885,20 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
         0 => {
             let t = args.get(0);
             let options = args.get(1);
-            let Some(chosen) = ce_option(
-                scope,
-                global,
-                options,
-                "createElement",
-                "Document",
-                "ElementCreationOptions",
-            ) else {
-                return;
+            let chosen = if options.is_undefined() {
+                None
+            } else {
+                let Some(c) = ce_option(
+                    scope,
+                    global,
+                    options,
+                    "createElement",
+                    "Document",
+                    "ElementCreationOptions",
+                ) else {
+                    return;
+                };
+                c
             };
             let Some(orig) = st
                 .get_index(scope, ST_ORIG_CREATE)
@@ -888,6 +909,13 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
             let Some(el_v) = orig.call(scope, this.into(), &[t]) else {
                 return;
             };
+            let binds_ever = st
+                .get_index(scope, ST_BINDS_EVER)
+                .is_some_and(|v| v.boolean_value(scope));
+            if options.is_undefined() && !binds_ever && !maybe_has_hyphen(scope, t) {
+                rv.set(el_v);
+                return;
+            }
             let inherited =
                 chosen.unwrap_or_else(|| ce_get_binding(scope, global, slot, this.into()));
             let win_ce = get_prop(scope, global, "customElements")
@@ -907,15 +935,20 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
             let ns = args.get(0);
             let t = args.get(1);
             let options = args.get(2);
-            let Some(chosen) = ce_option(
-                scope,
-                global,
-                options,
-                "createElementNS",
-                "Document",
-                "ElementCreationOptions",
-            ) else {
-                return;
+            let chosen = if options.is_undefined() {
+                None
+            } else {
+                let Some(c) = ce_option(
+                    scope,
+                    global,
+                    options,
+                    "createElementNS",
+                    "Document",
+                    "ElementCreationOptions",
+                ) else {
+                    return;
+                };
+                c
             };
             let Some(orig) = st
                 .get_index(scope, ST_ORIG_NS)
@@ -926,6 +959,13 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
             let Some(el_v) = orig.call(scope, this.into(), &[ns, t]) else {
                 return;
             };
+            let binds_ever = st
+                .get_index(scope, ST_BINDS_EVER)
+                .is_some_and(|v| v.boolean_value(scope));
+            if options.is_undefined() && !binds_ever && !maybe_has_hyphen(scope, t) {
+                rv.set(el_v);
+                return;
+            }
             let inherited =
                 chosen.unwrap_or_else(|| ce_get_binding(scope, global, slot, this.into()));
             let win_ce = get_prop(scope, global, "customElements")

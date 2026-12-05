@@ -87,17 +87,13 @@ fn mo_emit_insertion(
 // Shape matches the legacy JSON contract exactly — consumers untouched:
 //   { c, mc, mo, s, l, y, f, e, ce: [[nid, tag]], dce: [[nid, 'd']], nd }
 
-fn set_field<'a, 'i>(
+fn ikey<'a, 'i>(
     scope: &mut v8::PinScope<'a, 'i>,
-    obj: v8::Local<v8::Object>,
     name: &[u8],
-    value: v8::Local<v8::Value>,
-) -> Result<(), EncodeError> {
-    let key = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized)
-        .ok_or(EncodeError("key alloc"))?;
-    obj.set(scope, key.into(), value)
-        .ok_or(EncodeError("field set"))?;
-    Ok(())
+) -> Result<v8::Local<'a, v8::Name>, EncodeError> {
+    v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized)
+        .map(Into::into)
+        .ok_or(EncodeError("key alloc"))
 }
 
 fn nid_array<'a, 'i>(
@@ -122,7 +118,6 @@ impl ToV8Object for ScanPayload {
         self,
         scope: &mut v8::PinScope<'a, 'i>,
     ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
-        let obj = v8::Object::new(scope);
         let empty: v8::Local<v8::Value> = v8::Array::new(scope, 0).into();
         let bits: i32 = (self.conn as i32)
             | ((self.moved_conn as i32) << 1)
@@ -136,99 +131,106 @@ impl ToV8Object for ScanPayload {
             | ((!self.nd.is_empty() as i32) << 9)
             | (((self.e.len() > 1) as i32) << 10);
         let kv: v8::Local<v8::Value> = v8::Integer::new(scope, bits).into();
-        set_field(scope, obj, b"k", kv)?;
-        // Construct each value before the set — nested scope borrows in one
-        // expression collide (the set takes scope mutably too).
-        let (cv, mcv, mov) = (
-            v8::Boolean::new(scope, self.conn).into(),
-            v8::Boolean::new(scope, self.moved_conn).into(),
-            v8::Boolean::new(scope, self.mo).into(),
-        );
-        set_field(scope, obj, b"c", cv)?;
-        set_field(scope, obj, b"mc", mcv)?;
-        set_field(scope, obj, b"mo", mov)?;
-        let (sv, lv, yv, fv, ev, av) = (
-            nid_array(scope, &self.s, empty)?,
-            nid_array(scope, &self.l, empty)?,
-            nid_array(scope, &self.y, empty)?,
-            nid_array(scope, &self.f, empty)?,
-            nid_array(scope, &self.e, empty)?,
-            nid_array(scope, &self.a, empty)?,
-        );
-        set_field(scope, obj, b"s", sv)?;
-        set_field(scope, obj, b"l", lv)?;
-        set_field(scope, obj, b"y", yv)?;
-        set_field(scope, obj, b"f", fv)?;
-        set_field(scope, obj, b"e", ev)?;
-        set_field(scope, obj, b"a", av)?;
-        let (ce_v, dce_v) = if self.ce.is_empty() && self.dce.is_empty() {
-            (empty, empty)
-        } else {
-            // Reaction pairs [nid, tag] — the three tag strings allocate once
-            // per crossing and share across every pair.
-            let tag_u = v8::String::new_from_one_byte(scope, b"u", v8::NewStringType::Internalized)
-                .ok_or(EncodeError("tag alloc"))?;
-            let tag_c = v8::String::new_from_one_byte(scope, b"c", v8::NewStringType::Internalized)
-                .ok_or(EncodeError("tag alloc"))?;
-            let tag_d = v8::String::new_from_one_byte(scope, b"d", v8::NewStringType::Internalized)
-                .ok_or(EncodeError("tag alloc"))?;
-            let ce_v = if self.ce.is_empty() {
-                empty
+        let cv: v8::Local<v8::Value> = v8::Boolean::new(scope, self.conn).into();
+        let mcv: v8::Local<v8::Value> = v8::Boolean::new(scope, self.moved_conn).into();
+        let mov: v8::Local<v8::Value> = v8::Boolean::new(scope, self.mo).into();
+        let (sv, lv, yv, fv, ev, av, ce_v, dce_v, nd_v) =
+            if bits == 0 && self.e.is_empty() && self.a.is_empty() {
+                (
+                    empty, empty, empty, empty, empty, empty, empty, empty, empty,
+                )
             } else {
-                let ce_arr = v8::Array::new(scope, self.ce.len() as i32);
-                for (i, (nid, tag)) in self.ce.iter().enumerate() {
-                    let pair = v8::Array::new(scope, 2);
-                    let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
-                    pair.set_index(scope, 0, nv)
-                        .ok_or(EncodeError("pair set"))?;
-                    let ts = match tag {
-                        2 => tag_c,
-                        3 => tag_d,
-                        _ => tag_u,
+                let sv = nid_array(scope, &self.s, empty)?;
+                let lv = nid_array(scope, &self.l, empty)?;
+                let yv = nid_array(scope, &self.y, empty)?;
+                let fv = nid_array(scope, &self.f, empty)?;
+                let ev = nid_array(scope, &self.e, empty)?;
+                let av = nid_array(scope, &self.a, empty)?;
+                let (ce_v, dce_v) = if self.ce.is_empty() && self.dce.is_empty() {
+                    (empty, empty)
+                } else {
+                    let tag_u =
+                        v8::String::new_from_one_byte(scope, b"u", v8::NewStringType::Internalized)
+                            .ok_or(EncodeError("tag alloc"))?;
+                    let tag_c =
+                        v8::String::new_from_one_byte(scope, b"c", v8::NewStringType::Internalized)
+                            .ok_or(EncodeError("tag alloc"))?;
+                    let tag_d =
+                        v8::String::new_from_one_byte(scope, b"d", v8::NewStringType::Internalized)
+                            .ok_or(EncodeError("tag alloc"))?;
+                    let ce_v = if self.ce.is_empty() {
+                        empty
+                    } else {
+                        let ce_arr = v8::Array::new(scope, self.ce.len() as i32);
+                        for (i, (nid, tag)) in self.ce.iter().enumerate() {
+                            let pair = v8::Array::new(scope, 2);
+                            let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
+                            pair.set_index(scope, 0, nv)
+                                .ok_or(EncodeError("pair set"))?;
+                            let ts = match tag {
+                                2 => tag_c,
+                                3 => tag_d,
+                                _ => tag_u,
+                            };
+                            pair.set_index(scope, 1, ts.into())
+                                .ok_or(EncodeError("pair set"))?;
+                            ce_arr
+                                .set_index(scope, i as u32, pair.into())
+                                .ok_or(EncodeError("array set"))?;
+                        }
+                        ce_arr.into()
                     };
-                    pair.set_index(scope, 1, ts.into())
-                        .ok_or(EncodeError("pair set"))?;
-                    ce_arr
-                        .set_index(scope, i as u32, pair.into())
-                        .ok_or(EncodeError("array set"))?;
-                }
-                ce_arr.into()
+                    let dce_v = if self.dce.is_empty() {
+                        empty
+                    } else {
+                        let dce_arr = v8::Array::new(scope, self.dce.len() as i32);
+                        for (i, nid) in self.dce.iter().enumerate() {
+                            let pair = v8::Array::new(scope, 2);
+                            let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
+                            pair.set_index(scope, 0, nv)
+                                .ok_or(EncodeError("pair set"))?;
+                            pair.set_index(scope, 1, tag_d.into())
+                                .ok_or(EncodeError("pair set"))?;
+                            dce_arr
+                                .set_index(scope, i as u32, pair.into())
+                                .ok_or(EncodeError("array set"))?;
+                        }
+                        dce_arr.into()
+                    };
+                    (ce_v, dce_v)
+                };
+                let nd_v = if self.nd.is_empty() {
+                    empty
+                } else {
+                    let nd_arr = v8::Array::new(scope, self.nd.len() as i32);
+                    for (i, name) in self.nd.iter().enumerate() {
+                        let s = v8::String::new(scope, name).ok_or(EncodeError("str alloc"))?;
+                        nd_arr
+                            .set_index(scope, i as u32, s.into())
+                            .ok_or(EncodeError("array set"))?;
+                    }
+                    nd_arr.into()
+                };
+                (sv, lv, yv, fv, ev, av, ce_v, dce_v, nd_v)
             };
-            let dce_v = if self.dce.is_empty() {
-                empty
-            } else {
-                let dce_arr = v8::Array::new(scope, self.dce.len() as i32);
-                for (i, nid) in self.dce.iter().enumerate() {
-                    let pair = v8::Array::new(scope, 2);
-                    let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *nid).into();
-                    pair.set_index(scope, 0, nv)
-                        .ok_or(EncodeError("pair set"))?;
-                    pair.set_index(scope, 1, tag_d.into())
-                        .ok_or(EncodeError("pair set"))?;
-                    dce_arr
-                        .set_index(scope, i as u32, pair.into())
-                        .ok_or(EncodeError("array set"))?;
-                }
-                dce_arr.into()
-            };
-            (ce_v, dce_v)
-        };
-        set_field(scope, obj, b"ce", ce_v)?;
-        set_field(scope, obj, b"dce", dce_v)?;
-        let nd_v = if self.nd.is_empty() {
-            empty
-        } else {
-            let nd_arr = v8::Array::new(scope, self.nd.len() as i32);
-            for (i, name) in self.nd.iter().enumerate() {
-                let sv = v8::String::new(scope, name).ok_or(EncodeError("str alloc"))?;
-                nd_arr
-                    .set_index(scope, i as u32, sv.into())
-                    .ok_or(EncodeError("array set"))?;
-            }
-            nd_arr.into()
-        };
-        set_field(scope, obj, b"nd", nd_v)?;
-        Ok(obj.into())
+        let names = [
+            ikey(scope, b"k")?,
+            ikey(scope, b"c")?,
+            ikey(scope, b"mc")?,
+            ikey(scope, b"mo")?,
+            ikey(scope, b"s")?,
+            ikey(scope, b"l")?,
+            ikey(scope, b"y")?,
+            ikey(scope, b"f")?,
+            ikey(scope, b"e")?,
+            ikey(scope, b"a")?,
+            ikey(scope, b"ce")?,
+            ikey(scope, b"dce")?,
+            ikey(scope, b"nd")?,
+        ];
+        let vals = [kv, cv, mcv, mov, sv, lv, yv, fv, ev, av, ce_v, dce_v, nd_v];
+        let null_p: v8::Local<v8::Value> = v8::null(scope).into();
+        Ok(v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into())
     }
 }
 

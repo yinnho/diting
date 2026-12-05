@@ -1,0 +1,26 @@
+[scanner]
+# Diting's AI agent skill surface is distributed via SKILL.md, skill.sh,
+# install.sh, SECURITY.md, LICENSE, and README.md. Exclude the Rust browser
+# engine, WebIDL generators, test harnesses, and benchmark fixtures from
+# plugin static checks (which otherwise flag V8's eval/Function engine
+# implementation and test-suite auth vectors).
+ignore_paths = [
+  "crates/*",
+  "*/crates/*",
+  "tools/*",
+  "*/tools/*",
+  "tests/*",
+  "*/tests/*",
+  "bench/*",
+  "*/bench/*",
+  "web/*",
+  "*/web/*",
+  "scripts/*",
+  "*/scripts/*",
+  "workflow/*",
+  "*/workflow/*",
+  "templates/*",
+  "*/templates/*",
+  "config/*",
+  "*/config/*",
+]
