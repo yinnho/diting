@@ -164,7 +164,15 @@ fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> Readines
             return (rEmpty?1:0)|(mEmpty?2:0)|(!quiet?4:0)|(dly?8:0);\
         }})()"
     );
-    let mask = page.evaluate(&expr).as_u64().unwrap_or(0);
+    let v = page.evaluate(&expr);
+    let mask = v
+        .as_u64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
+        .unwrap_or(0);
     ReadinessSignals {
         text_bytes: text.len(),
         text_short: rendered_text_is_short(text),

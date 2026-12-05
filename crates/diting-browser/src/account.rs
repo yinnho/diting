@@ -733,7 +733,16 @@ fn classify_gates(probe: &serde_json::Value) -> Vec<&'static str> {
         ("qr", "qr"),
         ("slider", "slider"),
     ] {
-        if probe[key].as_u64().unwrap_or(0) > 0 {
+        let cnt = probe[key]
+            .as_u64()
+            .or_else(|| {
+                probe[key]
+                    .as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+            .unwrap_or(0);
+        if cnt > 0 {
             needs.push(label);
         }
     }

@@ -199,7 +199,13 @@ impl Page {
                 )
                 .await
                 .value
-                .and_then(|v| v.as_u64())
+                .and_then(|v| {
+                    v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+                })
                 .unwrap_or(0),
             StabilityMode::DomEpoch => {
                 let net_epoch = self.js.as_ref().map_or(0, |js| js.network_activity_epoch());
