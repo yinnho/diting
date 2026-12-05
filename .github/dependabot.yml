@@ -29,15 +29,6 @@ updates:
       - dependency-name: "cssparser"
         update-types: ["version-update:semver-major"]
 
-  - package-ecosystem: npm
-    directory: /dsh-diting
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 3
-    groups:
-      npm-all:
-        update-types: [major, minor, patch]
-
   - package-ecosystem: github-actions
     directory: /
     schedule:
