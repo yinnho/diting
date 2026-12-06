@@ -185,9 +185,17 @@ unsafe extern "C" fn cb_ss_disabled_set(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = ss_state(scope, global, slot, args.this(), true) {
-        let b = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
+    let this = args.this();
+    let next = args.get(0).boolean_value(scope);
+    if let Some(st) = ss_state(scope, global, slot, this, true) {
+        let prev = get_prop(scope, st, "disabled")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let b = v8::Boolean::new(scope, next);
         set_prop(scope, st, "disabled", b.into());
+        if prev != next {
+            let _ = call_method(scope, this, "_cssomChanged", &[]);
+        }
     }
 }
 
@@ -408,17 +416,40 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
         let key = format!("\0style\0{css}");
+        let mut preserve_disabled = false;
         if let Some(existing) =
             get_prop(scope, el, "_sheetObj").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let ex_key = ss_state(scope, global, wm_slot, existing, false)
-                .and_then(|st| get_prop(scope, st, "key"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope));
-            if ex_key.as_deref() == Some(key.as_str()) {
-                ReturnValue::from_function_callback_info(info).set(existing.into());
-                return;
+            let is_edited =
+                get_prop(scope, existing, "_cssomEdited").is_some_and(|v| v.boolean_value(scope));
+            if is_edited {
+                let active = get_prop(scope, el, "_nid")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .is_some_and(|nid_v| {
+                        let nid_s = nid_v.to_rust_string_lossy(scope);
+                        v8::tc_scope!(let tc, scope);
+                        let c = v8_str(tc, "has_ext_sheet");
+                        let k = v8_str(tc, &format!("\0style:{nid_s}"));
+                        let e = v8_str(tc, "");
+                        call_global(tc, global, "_domRaw", &[c.into(), k.into(), e.into()])
+                            .is_some_and(|v| v.to_rust_string_lossy(tc) == "true")
+                    });
+                if active {
+                    ReturnValue::from_function_callback_info(info).set(existing.into());
+                    return;
+                }
+            } else {
+                let ex_key = ss_state(scope, global, wm_slot, existing, false)
+                    .and_then(|st| get_prop(scope, st, "key"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope));
+                if ex_key.as_deref() == Some(key.as_str()) {
+                    ReturnValue::from_function_callback_info(info).set(existing.into());
+                    return;
+                }
             }
+            preserve_disabled =
+                get_prop(scope, existing, "disabled").is_some_and(|v| v.boolean_value(scope));
         }
         let null_v = v8::null(scope);
         let css_v = v8_str(scope, &css);
@@ -433,6 +464,10 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
             if let Some(st) = ss_state(scope, global, wm_slot, sheet, true) {
                 let kv = v8_str(scope, &key);
                 set_prop(scope, st, "key", kv.into());
+                if preserve_disabled {
+                    let tr = v8::Boolean::new(scope, true);
+                    set_prop(scope, st, "disabled", tr.into());
+                }
             }
             set_prop(scope, el, "_sheetObj", sheet.into());
             ReturnValue::from_function_callback_info(info).set(sheet.into());
@@ -502,6 +537,25 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
         if let Some(existing) =
             get_prop(scope, el, "_sheetObj").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
+            let is_edited =
+                get_prop(scope, existing, "_cssomEdited").is_some_and(|v| v.boolean_value(scope));
+            if is_edited {
+                let active = get_prop(scope, el, "_nid")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .is_some_and(|nid_v| {
+                        let nid_s = nid_v.to_rust_string_lossy(scope);
+                        v8::tc_scope!(let tc, scope);
+                        let c = v8_str(tc, "has_ext_sheet");
+                        let k = v8_str(tc, &format!("\0link:{nid_s}"));
+                        let e = v8_str(tc, "");
+                        call_global(tc, global, "_domRaw", &[c.into(), k.into(), e.into()])
+                            .is_some_and(|v| v.to_rust_string_lossy(tc) == "true")
+                    });
+                if active {
+                    ReturnValue::from_function_callback_info(info).set(existing.into());
+                    return;
+                }
+            }
             let ex_key = ss_state(scope, global, wm_slot, existing, false)
                 .and_then(|st| get_prop(scope, st, "key"))
                 .filter(|v| v.is_string())
@@ -517,6 +571,13 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
             if let Some(st) = ss_state(scope, global, wm_slot, sheet, true) {
                 let kv = v8_str(scope, &key);
                 set_prop(scope, st, "key", kv.into());
+                let dk = v8_str(scope, "disabled");
+                let has_dis = call_method(scope, el, "hasAttribute", &[dk.into()])
+                    .is_some_and(|v| v.boolean_value(scope));
+                if has_dis {
+                    let tr = v8::Boolean::new(scope, true);
+                    set_prop(scope, st, "disabled", tr.into());
+                }
             }
             set_prop(scope, el, "_sheetObj", sheet.into());
             ReturnValue::from_function_callback_info(info).set(sheet.into());
@@ -1131,6 +1192,17 @@ unsafe extern "C" fn cb_adopted_resync(info: *const FunctionCallbackInfo) {
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
     };
+    if args.length() >= 1 {
+        if let Ok(sh) = Local::<v8::Object>::try_from(args.get(0)) {
+            if let Some(cache) = get_prop(scope, state, "sheetCache")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, cache, "delete", &[sh.into()]);
+            }
+        }
+    } else if let Some(fresh) = new_wm(scope, global) {
+        set_prop(scope, state, "sheetCache", fresh.into());
+    }
     let has_owners = get_prop(scope, state, "owners")
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
         .map(|s| s.size() > 0)

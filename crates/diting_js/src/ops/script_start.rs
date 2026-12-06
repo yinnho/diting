@@ -366,9 +366,11 @@ pub(super) fn op_sheet_link_reset(state: &OpState, #[string] nids: String) {
     let shared = state.borrow::<SharedState>().clone();
     let state = shared.borrow();
     let mut claims = state.sheet_link_claims.borrow_mut();
+    let mut ext = state.ext_sheets.borrow_mut();
     for part in nids.split(',') {
         if let Ok(nid) = part.trim().parse::<u32>() {
             claims.remove(&NodeId::new(nid));
+            ext.remove(&format!("\u{0}link:{nid}"));
         }
     }
 }

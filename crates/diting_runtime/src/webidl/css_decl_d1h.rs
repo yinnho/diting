@@ -244,6 +244,19 @@ fn css_decl_push<'s>(scope: &mut v8::PinScope<'s, '_>, this: Local<'s, v8::Objec
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
+        if let Some(rule) = get_prop(scope, raw, "_parentRule")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(sheet) = get_prop(scope, rule, "parentStyleSheet")
+                .filter(|v| !v.is_null_or_undefined())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let tr = v8::Boolean::new(scope, true);
+                install_hidden_val(scope, sheet, "_cssomEdited", tr.into());
+                let _ = call_method(scope, sheet, "_cssomChanged", &[]);
+            }
+        }
         return;
     };
     let Some(props) =

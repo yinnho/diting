@@ -63,18 +63,60 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 );
                 return;
             }
-            if before.is_number() {
-                let idx = before.uint32_value(scope).unwrap_or(u32::MAX);
-                let ref_el = get_prop(scope, this, "options")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|opts| opts.get_index(scope, idx))
-                    .filter(|v| v.boolean_value(scope))
-                    .unwrap_or_else(|| v8::null(scope).into());
-                let _ = call_method(scope, this, "insertBefore", &[item, ref_el]);
-            } else if before.is_null() || before.is_undefined() {
+            if before.is_null() || before.is_undefined() {
                 let _ = call_method(scope, this, "appendChild", &[item]);
+                return;
+            }
+            if let Ok(before_obj) = Local::<v8::Object>::try_from(before) {
+                let is_elem = get_prop(scope, before_obj, "nodeType")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0)
+                    == 1;
+                if is_elem {
+                    let is_desc = !before.strict_equals(this.into())
+                        && call_method(scope, this, "contains", &[before])
+                            .is_some_and(|v| v.boolean_value(scope));
+                    if !is_desc {
+                        throw_dom_exception(
+                            scope,
+                            "Failed to execute 'add' on 'HTMLSelectElement': The node before which the new node is to be inserted is not a descendant of this node.",
+                            "NotFoundError",
+                        );
+                        return;
+                    }
+                    if before.strict_equals(item) {
+                        return;
+                    }
+                    let parent = get_prop(scope, before_obj, "parentNode")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .unwrap_or(this);
+                    let _ = call_method(scope, parent, "insertBefore", &[item, before]);
+                    return;
+                }
+            }
+            let Some(idx) = before.int32_value(scope) else {
+                return;
+            };
+            if idx < 0 {
+                let _ = call_method(scope, this, "appendChild", &[item]);
+                return;
+            }
+            let ref_el = get_prop(scope, this, "options")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|opts| opts.get_index(scope, idx as u32))
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope));
+            if let Some(ref_v) = ref_el {
+                if ref_v.strict_equals(item) {
+                    return;
+                }
+                let parent = Local::<v8::Object>::try_from(ref_v)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "parentNode"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or(this);
+                let _ = call_method(scope, parent, "insertBefore", &[item, ref_v]);
             } else {
-                let _ = call_method(scope, this, "insertBefore", &[item, before]);
+                let _ = call_method(scope, this, "appendChild", &[item]);
             }
         }
         2 => {
@@ -783,14 +825,26 @@ pub(super) unsafe extern "C" fn cb_option_factory(info: *const FunctionCallbackI
         let vk = v8_str(scope, "value");
         let _ = call_method(scope, opt, "setAttribute", &[vk.into(), vs.into()]);
     }
-    if args.get(2).boolean_value(scope) {
+    let def_sel = args.get(2).boolean_value(scope);
+    let sel = args.get(3).boolean_value(scope);
+    if def_sel {
         let sk = v8_str(scope, "selected");
         let emp = v8_str(scope, "");
         let _ = call_method(scope, opt, "setAttribute", &[sk.into(), emp.into()]);
     }
-    if args.get(3).boolean_value(scope) {
+    if sel {
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, opt, "selected", tr.into());
+    } else if def_sel {
+        // HTML §4.10.10: `new Option(text, val, true)` sets `defaultSelected`
+        // (`selected=""` attribute) and then sets selectedness to `selected`
+        // (default `false`), leaving `opt.selected === false`.
+        let sk = v8_str(scope, "_selected");
+        let fl = v8::Boolean::new(scope, false);
+        let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), fl.into()]);
+        if let (Some(o), Some(nid)) = (ops_obj(scope, global), get_prop(scope, opt, "_nid")) {
+            let _ = call_method(scope, o, "op_set_live_checked", &[nid, fl.into()]);
+        }
     }
     rv.set(opt.into());
 }

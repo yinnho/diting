@@ -276,6 +276,7 @@ fn append_scan_impl(
         }
     };
     dom.append_child(parent, child);
+    super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
     }
@@ -314,6 +315,7 @@ fn insert_before_scan_impl(
         }
     };
     dom.insert_before(ref_node, new_node);
+    super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
     }
@@ -348,7 +350,11 @@ fn remove_scan_impl(gs: &JsState, dom: &DomTree, child: NodeId, batch: bool) -> 
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
     }
+    let parent_before = dom.with_node(child, |n| n.parent).flatten();
     dom.remove_child(child);
+    if let Some(p) = parent_before {
+        super::dom_cmds::invalidate_style_elem_cssom(gs, dom, p);
+    }
     let mo = watching
         && !batch
         && rm_parent

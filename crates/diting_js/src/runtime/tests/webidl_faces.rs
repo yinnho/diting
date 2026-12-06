@@ -3556,3 +3556,64 @@ fn round6_matchmedia_cssom_svg_exception_and_arity_guards() {
         })
     );
 }
+
+#[test]
+fn select_add_into_optgroup_and_option_constructor_selectedness() {
+    let mut rt = setup_runtime(
+        "<html><body><select id='sel'><optgroup id='grp' label='G'><option id='o1' value='1'>One</option><option id='o2' value='2'>Two</option></optgroup></select><option id='orphan' value='x'>X</option></body></html>",
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const sel = document.getElementById('sel');
+                const grp = document.getElementById('grp');
+                const o1 = document.getElementById('o1');
+                const o2 = document.getElementById('o2');
+                const orphan = document.getElementById('orphan');
+
+                const optByElem = new Option('Mid', '1.5');
+                sel.add(optByElem, o2);
+                const optByIdx = new Option('Zero', '0');
+                sel.options.add(optByIdx, 0);
+                const optNeg = new Option('Tail', '9');
+                sel.add(optNeg, -1);
+                sel.add(o1, o1); // self-insert is a spec no-op
+
+                let notFound = false;
+                try { sel.add(new Option('Bad', 'bad'), orphan); }
+                catch (e) { notFound = e && e.name === 'NotFoundError'; }
+
+                let symThrew = false;
+                try { sel.add(new Option('Sym', 'sym'), Symbol('idx')); }
+                catch (e) { symThrew = e instanceof TypeError; }
+
+                const defOnly = new Option('D', 'd', true);
+                const defAndSel = new Option('DS', 'ds', true, true);
+
+                return {
+                    grpChildren: Array.from(grp.children).map(e => e.value),
+                    allValues: Array.from(sel.options).map(e => e.value),
+                    notFound,
+                    symThrew,
+                    defOnlyAttr: defOnly.defaultSelected,
+                    defOnlySel: defOnly.selected,
+                    defAndSelAttr: defAndSel.defaultSelected,
+                    defAndSelSel: defAndSel.selected,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "grpChildren": ["0", "1", "1.5", "2"],
+            "allValues": ["0", "1", "1.5", "2", "9"],
+            "notFound": true,
+            "symThrew": true,
+            "defOnlyAttr": true,
+            "defOnlySel": false,
+            "defAndSelAttr": true,
+            "defAndSelSel": true,
+        })
+    );
+}

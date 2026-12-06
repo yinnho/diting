@@ -58,7 +58,19 @@ impl DomTree {
     ) -> RuleMatchSets {
         let mut probe_ids: Vec<NodeId> = Vec::new();
         for root in roots {
-            probe_ids.extend(self.descendants(*root));
+            if self.with_node(*root, |n| n.is_element()).unwrap_or(false) {
+                probe_ids.push(*root);
+                if let Some(sr) = self.shadow_root(*root) {
+                    probe_ids.extend(self.descendants(sr));
+                }
+            }
+            let desc = self.descendants(*root);
+            for &nid in &desc {
+                if let Some(sr) = self.shadow_root(nid) {
+                    probe_ids.extend(self.descendants(sr));
+                }
+            }
+            probe_ids.extend(desc);
         }
         self.rule_match_sets_probing(rule_selectors, probe_ids)
     }

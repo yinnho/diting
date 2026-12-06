@@ -162,13 +162,16 @@ fn make_decl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     text: &str,
+    parent_rule: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let null_v = v8::null(scope);
     let raw = call_global(scope, global, "__diting_newCssDecl", &[null_v.into()])?;
+    let raw_obj = Local::<v8::Object>::try_from(raw).ok()?;
     let proxied = call_global(scope, global, "_styleProxy", &[raw])?;
     let obj = Local::<v8::Object>::try_from(proxied).ok()?;
     let tv = v8_str(scope, text);
     set_prop(scope, obj, "cssText", tv.into());
+    super::dom_shims_d1c::install_hidden_val(scope, raw_obj, "_parentRule", parent_rule.into());
     Some(obj)
 }
 
@@ -286,7 +289,7 @@ pub(super) fn build_rule<'s>(
             .map(|x| x.head.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        if let Some(st) = make_decl(scope, global, &own_str) {
+        if let Some(st) = make_decl(scope, global, &own_str, r) {
             set_prop(scope, data, "style", st.into());
         }
         let mut idx = 0u32;
@@ -430,10 +433,11 @@ pub(super) fn build_rule<'s>(
         set_prop(scope, data, "prelude", pv.into());
         set_prop(scope, data, "parent", parent);
         set_prop(scope, data, "sheet", sheet);
-        if let Some(st) = make_decl(scope, global, &decl_str) {
+        let r = mk_rule(scope, global, slot, cls, data)?;
+        if let Some(st) = make_decl(scope, global, &decl_str, r) {
             set_prop(scope, data, "style", st.into());
         }
-        return mk_rule(scope, global, slot, cls, data);
+        return Some(r);
     }
 
     if name == "keyframes" {
@@ -484,10 +488,11 @@ fn build_keyframe<'s>(
     set_prop(scope, data, "keyText", kt.into());
     set_prop(scope, data, "parent", parent);
     set_prop(scope, data, "sheet", sheet);
-    if let Some(st) = make_decl(scope, global, &decl_str) {
+    let r = mk_rule(scope, global, slot, "CSSKeyframeRule", data)?;
+    if let Some(st) = make_decl(scope, global, &decl_str, r) {
         set_prop(scope, data, "style", st.into());
     }
-    mk_rule(scope, global, slot, "CSSKeyframeRule", data)
+    Some(r)
 }
 
 fn indent_lines(s: &str) -> String {
@@ -678,6 +683,8 @@ pub(super) fn notify_sheet_changed(scope: &mut v8::PinScope<'_, '_>, d: Local<v8
     if let Some(sh) =
         get_prop(scope, d, "sheet").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let tr = v8::Boolean::new(scope, true);
+        super::dom_shims_d1c::install_hidden_val(scope, sh, "_cssomEdited", tr.into());
         let _ = call_method(scope, sh, "_cssomChanged", &[]);
     }
 }

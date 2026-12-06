@@ -151,6 +151,15 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                     if !is_sheet {
                         continue;
                     }
+                    if let Some(edited) = gs
+                        .ext_sheets
+                        .borrow()
+                        .get(&format!("\u{0}link:{}", el.raw()))
+                        .and_then(|v| v.strip_prefix('\u{2}'))
+                    {
+                        push_sheet(&mut css, edited, media.as_deref());
+                        continue;
+                    }
                     let Some(href) = href.filter(|h| !h.is_empty()) else {
                         continue;
                     };
@@ -1198,9 +1207,104 @@ pub fn text_ink_extent(gs: &JsState) -> Option<(f32, f32)> {
 }
 
 #[cfg(feature = "screenshot")]
+fn collect_subdoc_css(gs: &JsState, dom: &DomTree, root: NodeId, base_url: &str) -> String {
+    let mut css = String::new();
+    let mut nodes = Vec::new();
+    if dom.with_node(root, |n| n.is_element()).unwrap_or(false) {
+        nodes.push(root);
+    }
+    nodes.extend(dom.descendants(root));
+    let fallback_base = if base_url.is_empty() {
+        gs.document.url()
+    } else {
+        base_url.to_string()
+    };
+    let parsed_base = url::Url::parse(&fallback_base).ok();
+    for el in nodes {
+        let meta = dom.with_node(el, |n| {
+            let tag = n.as_element()?.local.to_ascii_lowercase();
+            if &*tag != "style" && &*tag != "link" {
+                return None;
+            }
+            if &*tag == "link" && n.get_attribute("disabled").is_some() {
+                return None;
+            }
+            Some((
+                tag,
+                n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
+                n.get_attribute("href").map(|v| v.to_string()),
+                n.get_attribute("media")
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
+                    .map(|m| m.to_string()),
+            ))
+        });
+        let Some((tag, rel, href, media)) = meta.flatten() else {
+            continue;
+        };
+        let push_sheet = |out: &mut String, body: &str, media: Option<&str>| {
+            if let Some(mq) = media {
+                out.push_str("@media ");
+                out.push_str(mq);
+                out.push_str(" {\n");
+                out.push_str(body);
+                out.push_str("\n}\n");
+            } else {
+                out.push_str(body);
+                out.push('\n');
+            }
+        };
+        match &*tag {
+            "style" => match gs
+                .ext_sheets
+                .borrow()
+                .get(&format!("\u{0}style:{}", el.raw()))
+                .and_then(|v| v.strip_prefix('\u{2}'))
+            {
+                Some(edited) => push_sheet(&mut css, edited, media.as_deref()),
+                None => push_sheet(&mut css, &dom.text_content(el), media.as_deref()),
+            },
+            "link" => {
+                let is_sheet = rel.as_deref().is_some_and(|r| {
+                    let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
+                    let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
+                    has_sheet && !is_alt
+                });
+                if !is_sheet {
+                    continue;
+                }
+                if let Some(edited) = gs
+                    .ext_sheets
+                    .borrow()
+                    .get(&format!("\u{0}link:{}", el.raw()))
+                    .and_then(|v| v.strip_prefix('\u{2}'))
+                {
+                    push_sheet(&mut css, edited, media.as_deref());
+                    continue;
+                }
+                let Some(href) = href.filter(|h| !h.is_empty()) else {
+                    continue;
+                };
+                let abs = parsed_base
+                    .as_ref()
+                    .and_then(|b| b.join(&href).ok())
+                    .map(|u| u.to_string());
+                let Some(abs) = abs else { continue };
+                if let Some(body) = gs.ext_sheets.borrow().get(&abs) {
+                    push_sheet(&mut css, body, media.as_deref());
+                }
+            }
+            _ => {}
+        }
+    }
+    css
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn export_computed_styles_map<R>(
     gs: &JsState,
     dom: &DomTree,
+    frame_roots: &[(NodeId, String)],
     f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>) -> R,
 ) -> Option<R> {
     // Markdown visibility projection only reads `ComputedStyle` (never Taffy
@@ -1210,8 +1314,33 @@ pub(crate) fn export_computed_styles_map<R>(
     // freezes (`LAYOUT_BURST_FREEZE` / `MOCK_CASCADE_FREEZE`), which would
     // hide containers revealed during SPA hydration.
     let epoch = dom.layout_epoch();
-    let run = layout_run_all(gs, dom, false);
+    let mut run = layout_run_all(gs, dom, false);
+    if frame_roots.is_empty() {
+        let out = f(&run.2);
+        *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+        return Some(out);
+    }
+    let main_styles = run.2.clone();
+    for (frame_root, frame_base) in frame_roots {
+        let frame_css = collect_subdoc_css(gs, dom, *frame_root, frame_base);
+        let (rules, keyframes) = diting_css::parse_stylesheet_timed_with(
+            &frame_css,
+            gs.viewport,
+            gs.media_type,
+            &gs.media_overrides,
+        );
+        let sub_styles = diting_layout::compute_styles_timed_within(
+            dom,
+            &rules,
+            &keyframes,
+            gs.css_time,
+            *frame_root,
+            &[],
+            gs.viewport,
+        );
+        run.2.extend(sub_styles);
+    }
     let out = f(&run.2);
-    *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+    *gs.style_cache.borrow_mut() = Some((epoch, main_styles));
     Some(out)
 }

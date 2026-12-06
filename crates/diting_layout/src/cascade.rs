@@ -779,26 +779,53 @@ fn compute_styles_impl(
     let mut out = HashMap::new();
     let mut counters = CounterState::default();
     match within_root {
-        Some(root) => visit(
-            tree,
-            rules,
-            &node_rules,
-            &node_pseudo,
-            has_pseudo,
-            keyframes,
-            css_time,
-            root,
-            None,
-            diting_css::DEFAULT_ROOT_FONT_SIZE,
-            &mut out,
-            &mut counters,
-            0,
-            gated,
-            viewport,
-            1.0,
-            &mut memo,
-            Some(style_memo::ROOT_PARENT),
-        ),
+        Some(root) => {
+            if tree.with_node(root, |n| n.is_element()).unwrap_or(false) {
+                visit(
+                    tree,
+                    rules,
+                    &node_rules,
+                    &node_pseudo,
+                    has_pseudo,
+                    keyframes,
+                    css_time,
+                    root,
+                    None,
+                    diting_css::DEFAULT_ROOT_FONT_SIZE,
+                    &mut out,
+                    &mut counters,
+                    0,
+                    gated,
+                    viewport,
+                    1.0,
+                    &mut memo,
+                    Some(style_memo::ROOT_PARENT),
+                );
+            } else {
+                for child in tree.children(root) {
+                    visit(
+                        tree,
+                        rules,
+                        &node_rules,
+                        &node_pseudo,
+                        has_pseudo,
+                        keyframes,
+                        css_time,
+                        child,
+                        None,
+                        diting_css::DEFAULT_ROOT_FONT_SIZE,
+                        &mut out,
+                        &mut counters,
+                        0,
+                        gated,
+                        viewport,
+                        1.0,
+                        &mut memo,
+                        Some(style_memo::ROOT_PARENT),
+                    );
+                }
+            }
+        }
         None => {
             for child in tree.children(tree.document()) {
                 visit(

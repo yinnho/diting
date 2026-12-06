@@ -7,3 +7,4 @@ pub(crate) mod outputs;
 #[cfg(feature = "authoring")]
 pub(crate) mod render;
 pub(crate) mod sessions;
+pub(crate) mod sessions_accounts_qr;

@@ -38,7 +38,14 @@ impl Page {
             }
         }
         let (base_url_str, frame_map) = self.collect_frame_map_and_base(true);
-        let styles = self.js.as_ref().and_then(|js| js.export_markdown_styles());
+        let frame_roots: Vec<(diting_dom::NodeId, String)> = frame_map
+            .values()
+            .map(|f| (f.doc_node, f.base_url.clone()))
+            .collect();
+        let styles = self
+            .js
+            .as_ref()
+            .and_then(|js| js.export_markdown_styles_with_frames(&frame_roots));
         self.with_dom(|dom| {
             let sel_roots = selector
                 .map(str::trim)
@@ -771,6 +778,33 @@ mod tests {
         assert!(
             md.contains("[Search](https://example.test/search)"),
             "icon-only link must preserve visually-clipped accessible name: {md}"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn iframe_subdocument_css_cascade_and_visibility_propagation() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><body>\
+            <h1>Outer Heading</h1>\
+            <iframe id='f1' srcdoc=\"<!doctype html><html><head><style>.secret { display: none; } .ghost { visibility: hidden; }</style></head><body><p>Visible Frame Paragraph</p><p class='secret'>Frame Stylesheet Secret</p><p style='display:none'>Frame Inline None</p><p class='ghost'>Frame Ghost Text</p></body></html>\"></iframe>\
+            <iframe id='f2' style='visibility:hidden' srcdoc=\"<!doctype html><html><body><p>Hidden Outer Frame Child</p></body></html>\"></iframe>\
+            <iframe id='f3' style='display:none' srcdoc=\"<!doctype html><html><body><p>Display None Frame Child</p></body></html>\"></iframe>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("Outer Heading") && md.contains("Visible Frame Paragraph"),
+            "visible outer and iframe content must render: {md}"
+        );
+        assert!(
+            !md.contains("Frame Stylesheet Secret")
+                && !md.contains("Frame Inline None")
+                && !md.contains("Frame Ghost Text")
+                && !md.contains("Hidden Outer Frame Child")
+                && !md.contains("Display None Frame Child"),
+            "iframe stylesheet/inline display:none, visibility:hidden, and outer hidden iframes must not leak: {md}"
         );
     }
 }

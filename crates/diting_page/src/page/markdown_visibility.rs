@@ -49,7 +49,7 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             if !visited.insert(id) {
                 continue;
             }
-            if matches!(dom.node_kind(id), NodeKind::Element(_)) {
+            if matches!(dom.node_kind(id), NodeKind::Element(_)) || styles.contains_key(&id) {
                 order.push(id);
             }
             let kids: Vec<NodeId> = dom.children(id).collect();
@@ -198,7 +198,17 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let style_entry = styles.get(&node).copied();
             let has_style = style_entry.is_some();
             let values = style_entry.unwrap_or_default();
-            let parent = parent_map.get(&node).copied();
+            let is_frame_host = !matches!(dom.node_kind(node), NodeKind::Element(_)) && has_style;
+            let parent = {
+                let mut cur = parent_map.get(&node).copied();
+                while let Some(p) = cur {
+                    if matches!(dom.node_kind(p), NodeKind::Element(_)) || styles.contains_key(&p) {
+                        break;
+                    }
+                    cur = parent_map.get(&p).copied();
+                }
+                cur
+            };
             let in_source = parent.is_some_and(|p| source_regions.contains(&p));
             let disclosure_root = disclosure_roots.contains(&node);
             let disclosure_path = disclosure_paths.contains(&node);
@@ -277,7 +287,9 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     })))
                 || (values.opacity_zero && is_aria_hidden);
             if collapsed_table_part
-                || ((values.display_none || aria_and_visually_hidden)
+                || ((values.display_none
+                    || aria_and_visually_hidden
+                    || (is_frame_host && visibility_mode == VisibilityMode::Hidden))
                     && !in_source
                     && !disclosure_root
                     && !disclosure_path)

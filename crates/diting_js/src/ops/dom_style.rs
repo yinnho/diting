@@ -161,7 +161,11 @@ pub(crate) fn dom_cmd_sheets(
         // epoch cannot express (same reasoning as the attribute-write
         // commands at the top of this dispatcher).
         "ext_sheet_put" => {
-            if arg2.is_empty() && arg1.starts_with("\u{0}adopted_shadow:") {
+            if arg2.is_empty()
+                && (arg1.starts_with("\u{0}adopted_shadow:")
+                    || arg1.starts_with("\u{0}style:")
+                    || arg1.starts_with("\u{0}link:"))
+            {
                 gs.ext_sheets.borrow_mut().remove(&arg1);
             } else {
                 gs.ext_sheets.borrow_mut().insert(arg1, arg2);
@@ -171,6 +175,13 @@ pub(crate) fn dom_cmd_sheets(
                 gs.drop_layout();
             }
             "null".to_string()
+        }
+        "has_ext_sheet" => {
+            if gs.ext_sheets.borrow().contains_key(&arg1) {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
         }
         _ => return Err((arg1, arg2)),
     })

@@ -383,13 +383,22 @@ impl JsRuntime {
     /// Snapshot cascaded style flags per DOM element for `MarkdownDom`
     /// visibility and layout-boundary projection. On `Mock`-policy pages this
     /// runs only the CSS cascade (no taffy/swash box solve).
-    #[cfg(feature = "screenshot")]
     pub fn export_markdown_styles(
         &self,
     ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
+        self.export_markdown_styles_with_frames(&[])
+    }
+
+    /// Snapshot cascaded style flags for both the main document and any loaded
+    /// `<iframe>` subdocument roots `(doc_node, base_url)`.
+    #[cfg(feature = "screenshot")]
+    pub fn export_markdown_styles_with_frames(
+        &self,
+        frame_roots: &[(diting_dom::NodeId, String)],
+    ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
         let state = self.state.borrow();
         let dom = state.dom.as_ref()?;
-        crate::ops::export_computed_styles_map(&state, dom, |styles| {
+        crate::ops::export_computed_styles_map(&state, dom, frame_roots, |styles| {
             styles
                 .iter()
                 .map(|(&id, s)| (id, MarkdownStyle::from_computed(s)))
@@ -398,8 +407,9 @@ impl JsRuntime {
     }
 
     #[cfg(not(feature = "screenshot"))]
-    pub fn export_markdown_styles(
+    pub fn export_markdown_styles_with_frames(
         &self,
+        _frame_roots: &[(diting_dom::NodeId, String)],
     ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
         None
     }

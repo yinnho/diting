@@ -572,6 +572,7 @@ pub(crate) fn dom_cmd_mutate(
             for child in children {
                 dom.detach(child);
             }
+            invalidate_style_elem_cssom(gs, dom, target);
             if !arg2.is_empty() {
                 let target_context = dom.with_node(target, |node| match &node.data {
                     NodeData::Element { name, .. } => Some(Ok(name.clone())),
@@ -719,6 +720,26 @@ pub(crate) fn remove_attribute_impl(
 /// typed op: capture the pre-write contents only when an observer watches
 /// (the capture is the record's oldValue), mutate, note the :empty-relevant
 /// text change, emit. Returns the MO arm flag — the whole payload.
+/// Drop any CSSOM `\0style:{nid}` override and layout cache when a `<style>`
+/// element's DOM children or characterData mutate after `sheet.insertRule`.
+pub(super) fn invalidate_style_elem_cssom(gs: &JsState, dom: &DomTree, elem_nid: NodeId) {
+    let is_style = dom
+        .with_node(elem_nid, |n| {
+            n.as_element()
+                .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "style"))
+        })
+        .unwrap_or(false);
+    if is_style {
+        gs.ext_sheets
+            .borrow_mut()
+            .remove(&format!("\u{0}style:{}", elem_nid.raw()));
+        #[cfg(feature = "screenshot")]
+        {
+            gs.drop_layout();
+        }
+    }
+}
+
 pub(crate) fn set_text_content_impl(gs: &JsState, dom: &DomTree, nid: NodeId, text: &str) -> bool {
     let watching = super::dom_cmds_scan::mo_watching(gs);
     let old_text = if watching {
@@ -743,8 +764,12 @@ pub(crate) fn set_text_content_impl(gs: &JsState, dom: &DomTree, nid: NodeId, te
         }
         _ => {}
     });
-    // Text data feeds :empty on the parent.
+    // Text data feeds :empty on the parent; mutating text inside <style>
+    // invalidates any stale CSSOM rule override and cached layout.
     dom.note_text_change(nid);
+    if let Some(parent) = dom.with_node(nid, |n| n.parent).flatten() {
+        invalidate_style_elem_cssom(gs, dom, parent);
+    }
     watching
         && old_text.is_some()
         && super::mo::mo_emit(

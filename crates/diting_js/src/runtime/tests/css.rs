@@ -1746,3 +1746,132 @@ async fn test_computed_display_blockification_for_oof_float_and_flex_grid_items(
         "CSS 2.2 §9.7 / Display 3 §2.7 / Flexbox §4 / Grid §6.1 blockification"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_adopted_sheets_and_rule_style_decl_live_sync() {
+    let mut rt = setup_runtime(
+        "<html><body><section id='left'></section><section id='right'></section><div id='doc-t' class='doc-target'></div></body></html>",
+    );
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              const roots = ['left', 'right'].map(id =>
+                document.getElementById(id).attachShadow({ mode: 'open' }));
+              const targets = roots.map(root => {
+                const t = root.appendChild(document.createElement('div'));
+                t.className = 'shared-target';
+                return t;
+              });
+              const sheet = new CSSStyleSheet();
+              sheet.replaceSync('.shared-target { display: block; width: 100px; color: rgb(1, 2, 3); }');
+              roots.forEach(root => { root.adoptedStyleSheets = [sheet]; });
+              const initial = targets.map(t => [getComputedStyle(t).color, getComputedStyle(t).width]);
+
+              sheet.replaceSync('.shared-target { display: block; width: 200px; color: rgb(4, 5, 6); }');
+              const afterReplace = targets.map(t => [getComputedStyle(t).color, getComputedStyle(t).width]);
+
+              const decl = sheet.cssRules[0].style;
+              const parentMatches = decl.parentRule === sheet.cssRules[0];
+              decl.width = '300px';
+              decl.color = 'rgb(7, 8, 9)';
+              const afterDeclEdit = targets.map(t => [getComputedStyle(t).color, getComputedStyle(t).width]);
+
+              sheet.disabled = true;
+              const afterDisable = targets.map(t => getComputedStyle(t).width);
+              sheet.disabled = false;
+              const afterReenable = targets.map(t => getComputedStyle(t).width);
+
+              const docSheet = new CSSStyleSheet();
+              document.adoptedStyleSheets = [docSheet];
+              docSheet.insertRule('.doc-target { color: rgb(11, 22, 33); }', 0);
+              const docAfterInsert = getComputedStyle(document.getElementById('doc-t')).color;
+              docSheet.cssRules[0].style.setProperty('color', 'rgb(44, 55, 66)');
+              const docAfterSetProp = getComputedStyle(document.getElementById('doc-t')).color;
+
+              return {
+                parentMatches,
+                initial,
+                afterReplace,
+                afterDeclEdit,
+                afterDisable,
+                afterReenable,
+                docAfterInsert,
+                docAfterSetProp,
+              };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(got["parentMatches"], serde_json::json!(true));
+    assert_eq!(
+        got["initial"],
+        serde_json::json!([["rgb(1, 2, 3)", "100px"], ["rgb(1, 2, 3)", "100px"]])
+    );
+    assert_eq!(
+        got["afterReplace"],
+        serde_json::json!([["rgb(4, 5, 6)", "200px"], ["rgb(4, 5, 6)", "200px"]])
+    );
+    assert_eq!(
+        got["afterDeclEdit"],
+        serde_json::json!([["rgb(7, 8, 9)", "300px"], ["rgb(7, 8, 9)", "300px"]])
+    );
+    assert_ne!(got["afterDisable"], serde_json::json!(["300px", "300px"]));
+    assert_eq!(got["afterReenable"], serde_json::json!(["300px", "300px"]));
+    assert_eq!(got["docAfterInsert"], serde_json::json!("rgb(11, 22, 33)"));
+    assert_eq!(got["docAfterSetProp"], serde_json::json!("rgb(44, 55, 66)"));
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_style_element_disabled_and_dom_text_override_after_cssom() {
+    let mut rt = setup_runtime(
+        "<html><head><style id='s'>#p { color: rgb(10, 20, 30); }</style></head><body><div id='p'>Hi</div></body></html>",
+    );
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              const s = document.getElementById('s');
+              const p = document.getElementById('p');
+              const c0 = getComputedStyle(p).color;
+
+              s.sheet.insertRule('#p { color: rgb(40, 50, 60); }', 1);
+              const cAfterInsert = getComputedStyle(p).color;
+              const lenAfterInsert = s.sheet.cssRules.length;
+
+              s.disabled = true;
+              const cDisabled = getComputedStyle(p).color;
+              s.disabled = false;
+              const cReenabled = getComputedStyle(p).color;
+
+              s.textContent = '#p { color: rgb(70, 80, 90); }';
+              const cAfterTextContent = getComputedStyle(p).color;
+              const lenAfterTextContent = s.sheet.cssRules.length;
+
+              s.firstChild.data = '#p { color: rgb(10, 20, 30); }';
+              const cAfterCharData = getComputedStyle(p).color;
+
+              return {
+                c0,
+                cAfterInsert,
+                lenAfterInsert,
+                cDisabled,
+                cReenabled,
+                cAfterTextContent,
+                lenAfterTextContent,
+                cAfterCharData,
+              };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(got["c0"], serde_json::json!("rgb(10, 20, 30)"));
+    assert_eq!(got["cAfterInsert"], serde_json::json!("rgb(40, 50, 60)"));
+    assert_eq!(got["lenAfterInsert"], serde_json::json!(2));
+    assert_ne!(got["cDisabled"], serde_json::json!("rgb(40, 50, 60)"));
+    assert_eq!(got["cReenabled"], serde_json::json!("rgb(40, 50, 60)"));
+    assert_eq!(
+        got["cAfterTextContent"],
+        serde_json::json!("rgb(70, 80, 90)")
+    );
+    assert_eq!(got["lenAfterTextContent"], serde_json::json!(1));
+    assert_eq!(got["cAfterCharData"], serde_json::json!("rgb(10, 20, 30)"));
+}

@@ -155,7 +155,7 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 .map(|v| v.is_function())
                 .unwrap_or(false)
             {
-                let _ = call_global(scope, global, "__adoptedResync", &[]);
+                let _ = call_global(scope, global, "__adoptedResync", &[this.into()]);
             }
             if get_prop(scope, global, "__diting_cssomBump")
                 .map(|v| v.is_function())
@@ -173,29 +173,44 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                     .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
                     .unwrap_or_default();
                 let nid = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined());
-                if nt == 1 && tag == "style" {
+                if nt == 1 && (tag == "style" || tag == "link") {
                     if let Some(nid_v) = nid {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
-                        let mut parts = Vec::new();
-                        if let Some(rules) = get_prop(scope, this, "_rules")
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        {
-                            for i in 0..rules.length() {
-                                if let Some(r) = rules
-                                    .get_index(scope, i)
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                {
-                                    if let Some(ct) = get_prop(scope, r, "cssText") {
-                                        parts.push(ct.to_rust_string_lossy(scope));
+                        let is_disabled = get_prop(scope, this, "disabled")
+                            .is_some_and(|v| v.boolean_value(scope));
+                        let is_edited = get_prop(scope, this, "_cssomEdited")
+                            .is_some_and(|v| v.boolean_value(scope));
+                        let payload = if is_disabled {
+                            "\u{0002}".to_string()
+                        } else if is_edited {
+                            let mut parts = Vec::new();
+                            if let Some(rules) = get_prop(scope, this, "_rules")
+                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                            {
+                                for i in 0..rules.length() {
+                                    if let Some(r) = rules
+                                        .get_index(scope, i)
+                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                    {
+                                        if let Some(ct) = get_prop(scope, r, "cssText") {
+                                            parts.push(ct.to_rust_string_lossy(scope));
+                                        }
                                     }
                                 }
                             }
-                        }
-                        let text = parts.join("\n");
+                            format!("\u{0002}{}", parts.join("\n"))
+                        } else {
+                            String::new()
+                        };
                         v8::tc_scope!(let tc, scope);
                         let a0 = v8_str(tc, "ext_sheet_put");
-                        let a1 = v8_str(tc, &format!("\u{0000}style:{nid_s}"));
-                        let a2 = v8_str(tc, &format!("\u{0002}{text}"));
+                        let key = if tag == "style" {
+                            format!("\u{0000}style:{nid_s}")
+                        } else {
+                            format!("\u{0000}link:{nid_s}")
+                        };
+                        let a1 = v8_str(tc, &key);
+                        let a2 = v8_str(tc, &payload);
                         let _ =
                             call_global(tc, global, "_domRaw", &[a0.into(), a1.into(), a2.into()]);
                     }
@@ -294,6 +309,8 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 "splice",
                 &[iv.into(), zv.into(), rule.into()],
             );
+            let tr = v8::Boolean::new(scope, true);
+            super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
             rv.set(iv.into());
         }
@@ -329,6 +346,8 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             let iv = v8::Integer::new_from_unsigned(scope, idx);
             let one = v8::Integer::new(scope, 1);
             let _ = call_method(scope, rules.into(), "splice", &[iv.into(), one.into()]);
+            let tr = v8::Boolean::new(scope, true);
+            super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
         }
         3 => {
@@ -385,6 +404,8 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 }
             }
             set_sheet_rules(scope, global, slot, this, filtered);
+            let tr = v8::Boolean::new(scope, true);
+            super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
         }
         6 => {
