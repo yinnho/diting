@@ -1191,4 +1191,44 @@ mod tests {
             "uncascaded iframe subdocuments must keep inline spans inline: {md}"
         );
     }
+
+    #[tokio::test]
+    async fn ancestor_inline_display_none_and_hidden_suppress_tabpanel_disclosures() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html style='visibility:hidden'><head><style>\
+            body { visibility: visible; }\
+            .inactive-tab { display: none; }\
+            </style></head><body>\
+            <main>\
+                <div class='demo-box'>\
+                    <table><colgroup><col><col></colgroup><thead><tr><th>Name</th><th>Salary</th></tr></thead></table>\
+                    <table><colgroup><col><col></colgroup><tbody><tr><td>Jane</td><td>23000</td></tr></tbody></table>\
+                    <div class='code-drawer' style='display: none'>\
+                        <div class='tabs'><div role='tabpanel'><pre><code>const leakedDemoSource = 1;</code></pre></div></div>\
+                    </div>\
+                </div>\
+                <div role='tabpanel' hidden>Hidden Attribute Tab</div>\
+                <button aria-expanded='false' aria-controls='suppressed-panel'>Toggle</button>\
+                <section id='suppressed-panel' style='display:none'>Inline Suppressed Controlled</section>\
+                <div class='inactive-tab' role='tabpanel'>Stylesheet Tab Prose</div>\
+            </main>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("| Name | Salary |\n| --- | --- |\n| Jane | 23000 |"),
+            "split header/body tables with colgroup under root visibility veil must join into GFM pipe table: {md}"
+        );
+        assert!(
+            !md.contains("leakedDemoSource")
+                && !md.contains("Hidden Attribute Tab")
+                && !md.contains("Inline Suppressed Controlled"),
+            "inline display:none on ancestor or [hidden] must suppress disclosure unveiling: {md}"
+        );
+        assert!(
+            md.contains("Stylesheet Tab Prose"),
+            "CSS-class-only tabpanel without author suppression remains unveiled: {md}"
+        );
+    }
 }

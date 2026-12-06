@@ -266,8 +266,12 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         if depth >= self.options.max_depth {
             return;
         }
-        let owns_boundaries =
-            matches!(self.dom.node_kind(node), NodeKind::Element(tag) if owns_boundaries(tag));
+        let owns_boundaries = matches!(
+            self.dom.node_kind(node),
+            NodeKind::Element(tag)
+                if owns_boundaries(tag)
+                    && (tag != "select" || !crate::form::is_dropdown_select(self.dom, node))
+        );
         if !owns_boundaries && self.dom.has_block_layout(node) {
             self.writer().layout_boundary();
             self.tasks.push(Task::LayoutBoundary);
@@ -343,6 +347,21 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
             "hr" => {
                 self.writer().block("---".into(), 2, 2);
+                return;
+            }
+            "select" if crate::form::is_dropdown_select(self.dom, node) => {
+                let remaining = self.options.max_depth - depth;
+                if let Some(value) =
+                    crate::form::select_text(self.dom, node, remaining).or_else(|| {
+                        (self.aria_hidden_depth == 0)
+                            .then(|| crate::content::fallback_text(self.dom, node, remaining))
+                            .flatten()
+                    })
+                {
+                    self.writer().text(" ");
+                    self.writer().text(&value);
+                    self.writer().text(" ");
+                }
                 return;
             }
             "select" | "optgroup" | "option" => {
@@ -639,7 +658,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             self.children(cell.node, cell.depth + 1);
         } else {
             let table = self.tables.pop().expect("table conversion is active");
-            self.writer().append_block(table.finish(), 2, 2);
+            self.writer().append_table(table);
             for node in targets {
                 self.emit_own_targets(node);
             }
@@ -758,10 +777,12 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             .to_string()
             .repeat(3.max(longest_run(&text, marker) + 1));
         let mut block = fence.clone();
-        for ch in language.chars() {
+        for (idx, ch) in language.char_indices() {
             match ch {
                 '\\' => block.push_str("\\\\"),
-                '&' => block.push_str("&amp;"),
+                '&' if crate::writer::starts_html_entity_ref(&language[idx + 1..]) => {
+                    block.push_str("&amp;");
+                }
                 _ => block.push(ch),
             }
         }

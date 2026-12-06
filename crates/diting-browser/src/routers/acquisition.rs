@@ -182,6 +182,9 @@ pub struct FetchResponse {
     pub url: String,
     pub title: Option<String>,
     pub content: String,
+    /// Upstream HTTP status code of the fetched document (`200`, `404`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
     /// True when `content` was truncated to `max_chars`.
     #[serde(default)]
     pub truncated: bool,
@@ -584,6 +587,7 @@ mod tests {
             url: url.into(),
             title: Some("t".into()),
             content: "c".into(),
+            status: None,
             truncated: false,
             captcha_event: None,
             js_extract_result: None,

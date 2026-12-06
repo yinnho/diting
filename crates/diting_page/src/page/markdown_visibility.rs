@@ -136,7 +136,10 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let searchable = dom
                 .attribute(node, "hidden")
                 .is_some_and(|value| value.eq_ignore_ascii_case("until-found"));
-            if (panel || searchable) && content_context(dom, &parent_map, node) {
+            if (panel || searchable)
+                && content_context(dom, &parent_map, node)
+                && eligible_css_disclosure(dom, &parent_map, node)
+            {
                 return true;
             }
             // Native HTML `<details>` disclosure content in document context
@@ -448,6 +451,7 @@ fn target_is_disclosure<D: Dom<NodeId = NodeId>>(
 ) -> bool {
     targets.get(id).is_some_and(|&target| {
         content_context(dom, parent_map, target)
+            && eligible_css_disclosure(dom, parent_map, target)
             && (matches!(
                 dom.node_kind(target),
                 NodeKind::Element("section" | "article" | "details")
@@ -502,12 +506,6 @@ fn eligible_css_disclosure<D: Dom<NodeId = NodeId>>(
     parent_map: &HashMap<NodeId, NodeId>,
     node: NodeId,
 ) -> bool {
-    if dom
-        .attribute(node, "style")
-        .is_some_and(has_inline_display_none)
-    {
-        return false;
-    }
     if matches!(
         dom.node_kind(node),
         NodeKind::Element("script" | "style" | "template" | "noscript" | "svg")
@@ -517,8 +515,11 @@ fn eligible_css_disclosure<D: Dom<NodeId = NodeId>>(
     let mut cur = node;
     loop {
         if dom
-            .attribute(cur, "hidden")
-            .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
+            .attribute(cur, "style")
+            .is_some_and(has_inline_display_none)
+            || dom
+                .attribute(cur, "hidden")
+                .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
             || dom
                 .attribute(cur, "aria-hidden")
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -575,6 +576,8 @@ impl<D: Dom<NodeId = NodeId>> Dom for MarkdownDom<'_, D> {
                         | "td"
                         | "th"
                         | "caption"
+                        | "colgroup"
+                        | "col"
                         | "ul"
                         | "ol"
                         | "li"

@@ -4966,3 +4966,69 @@ async fn intercept_fulfill_strips_marker_and_records_network_event() {
         "Chrome face: {face}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn link_stylesheet_media_filtering_and_document_status() {
+    let _g = net_test_guard();
+    let html = "<!doctype html><html><head>\
+        <link rel='stylesheet' media='not all' href='/never-all.css'>\
+        <link rel='stylesheet' media='print' href='/print-only.css'>\
+        <link rel='alternate stylesheet' href='/alt.css'>\
+        <link rel='stylesheet' media='(prefers-color-scheme: dark)' href='/dark.css'>\
+        <link rel='stylesheet' media='screen' href='/screen.css'>\
+        </head><body><p id='probe'>Visible</p></body></html>";
+    let port = local_http_server_typed(vec![
+        ("/doc", 201, "text/html", html.to_string()),
+        (
+            "/never-all.css",
+            200,
+            "text/css",
+            "#probe { display: none !important; }".to_string(),
+        ),
+        (
+            "/print-only.css",
+            200,
+            "text/css",
+            "#probe { display: none !important; }".to_string(),
+        ),
+        (
+            "/alt.css",
+            200,
+            "text/css",
+            "#probe { display: none !important; }".to_string(),
+        ),
+        (
+            "/dark.css",
+            200,
+            "text/css",
+            "#probe { display: none !important; }".to_string(),
+        ),
+        (
+            "/screen.css",
+            200,
+            "text/css",
+            "#probe { font-weight: 700; }".to_string(),
+        ),
+    ]);
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/doc"))
+        .await
+        .unwrap();
+    assert_eq!(p.document_status(), Some(201));
+    let md = p.export_rendered_markdown(None);
+    assert!(
+        md.contains("Visible"),
+        "non-matching media stylesheets must not hide screen content: {md}"
+    );
+    let fetched_urls: Vec<&str> = p.network_events.iter().map(|e| e.url.as_str()).collect();
+    assert!(
+        fetched_urls.iter().any(|u| u.ends_with("/screen.css")),
+        "matching screen stylesheet must be fetched: {fetched_urls:?}"
+    );
+    for skipped in ["/never-all.css", "/print-only.css", "/alt.css", "/dark.css"] {
+        assert!(
+            !fetched_urls.iter().any(|u| u.ends_with(skipped)),
+            "non-matching stylesheet {skipped} must not block or fetch during light screen load: {fetched_urls:?}"
+        );
+    }
+}

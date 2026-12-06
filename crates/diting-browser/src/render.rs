@@ -70,18 +70,30 @@ fn is_content_sufficient(html: &str) -> bool {
     true
 }
 
-/// Extract `<title>` from raw HTML (no V8 needed).
+/// Extract `<title>` from raw HTML per HTML5 §4.2.2 (preferring `<head><title>`,
+/// decoding character references, and avoiding `<svg><title>` collisions).
 fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let after_open = lower[start..].find('>')? + start + 1;
-    let end = lower[after_open..].find("</title>")? + after_open;
-    let title = html[after_open..end].trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.to_string())
+    use crate::htmlq::{Html, Selector};
+    let doc = Html::parse_document(html);
+    for pat in ["head > title", "title"] {
+        if let Ok(sel) = Selector::parse(pat) {
+            for el in doc.select(&sel) {
+                let in_svg = el
+                    .ancestors()
+                    .filter_map(|a| a.value().as_element())
+                    .any(|a| str::eq_ignore_ascii_case(&a.name.local, "svg"));
+                if in_svg {
+                    continue;
+                }
+                let text = el.text().collect::<String>();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
     }
+    None
 }
 
 /// Remove `<style>`, `<script>`, `<noscript>`, and `<head>` blocks from HTML so
@@ -529,6 +541,7 @@ pub async fn http_fetch(
         url: resp.url.to_string(),
         title,
         content,
+        status: Some(resp.status),
         truncated,
         captcha_event,
         js_extract_result: None,

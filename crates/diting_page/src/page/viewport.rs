@@ -183,6 +183,39 @@ impl Page {
         }
     }
 
+    /// Effective viewport for CSS `@media` / `<link media>` evaluation in all
+    /// feature configurations (including builds without `screenshot`).
+    pub(super) fn media_eval_environment(
+        &self,
+    ) -> (
+        (f32, f32),
+        diting_js::CssMediaType,
+        diting_js::MediaOverrides,
+    ) {
+        #[cfg(feature = "screenshot")]
+        let vp = self.effective_viewport();
+        #[cfg(not(feature = "screenshot"))]
+        let vp = self
+            .viewport_override
+            .filter(|&(w, h, _)| w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0)
+            .map(|(w, h, _)| (w, h))
+            .unwrap_or((1280.0, 720.0));
+
+        let (media_type, features) = match &self.emulated_media {
+            Some(env) => {
+                let mt = match &env.media {
+                    Some(Some(m)) if m.eq_ignore_ascii_case("print") => {
+                        diting_js::CssMediaType::Print
+                    }
+                    _ => diting_js::CssMediaType::Screen,
+                };
+                (mt, env.features.clone())
+            }
+            None => (diting_js::CssMediaType::Screen, Vec::new()),
+        };
+        (vp, media_type, diting_js::MediaOverrides { features })
+    }
+
     /// The pinned device-pixel ratio, if any — read back so scoped viewport
     /// changes (Page.printToPDF pins paper size for the render) restore the
     /// session's emulation exactly, dpr included.

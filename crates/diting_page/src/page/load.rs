@@ -284,19 +284,21 @@ impl Drop for PreloadedScript {
 }
 
 /// Spawn background prefetches for external `<script src>` bodies in parallel
-/// with stylesheet fetches, without blocking document commit. Skipped when CDP
-/// Fetch interception is armed so intercept pauses still happen inside
+/// with stylesheet fetches, without blocking document commit. Shares `sem` with
+/// render-blocking stylesheet fetches (which pre-claim permits first) so cold
+/// origins coalesce onto HTTP/2 without starving render-blocking CSS. Skipped
+/// when CDP Fetch interception is armed so intercept pauses still happen inside
 /// `execute_scripts` with their row ids.
 pub(super) fn spawn_script_prefetches(
     urls: Vec<String>,
     transport: SubresourceTransport,
     doc_referrer: Option<String>,
     budget_ms: u64,
+    sem: Arc<tokio::sync::Semaphore>,
 ) -> HashMap<String, PreloadedScript> {
     if urls.is_empty() || transport.callbacks.intercept_tx().is_some() {
         return HashMap::new();
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(32));
     let mut out = HashMap::with_capacity(urls.len());
     for url_str in urls {
         let transport = transport.clone();

@@ -8,6 +8,7 @@ pub mod webapi;
 pub mod ws;
 pub mod xpath_eval;
 
+pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use document::Document;
 pub use layout_policy::LayoutPolicy;

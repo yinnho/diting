@@ -855,6 +855,7 @@ impl Page {
             .unwrap_or_default();
         draft.set_title(&title);
 
+        let (media_vp, media_type, media_overrides) = self.media_eval_environment();
         let stylesheet_urls: Vec<String> = dom
             .query_selector_all("link")
             .unwrap_or_default()
@@ -862,13 +863,30 @@ impl Page {
             .filter_map(|&nid| {
                 let node = dom.get_node(nid)?;
                 let rel = node.get_attribute("rel")?;
-                if rel.to_lowercase() != "stylesheet"
-                    || node.get_attribute("disabled").is_some()
-                    || node
-                        .get_attribute("media")
-                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
-                {
+                let mut has_stylesheet = false;
+                let mut has_alternate = false;
+                for tok in rel.split_ascii_whitespace() {
+                    if tok.eq_ignore_ascii_case("stylesheet") {
+                        has_stylesheet = true;
+                    } else if tok.eq_ignore_ascii_case("alternate") {
+                        has_alternate = true;
+                    }
+                }
+                if !has_stylesheet || has_alternate || node.get_attribute("disabled").is_some() {
                     return None;
+                }
+                if let Some(media) = node.get_attribute("media") {
+                    let trimmed = media.trim();
+                    if !trimmed.is_empty()
+                        && !diting_js::media_query_applies_with(
+                            trimmed,
+                            media_vp,
+                            media_type,
+                            &media_overrides,
+                        )
+                    {
+                        return None;
+                    }
                 }
                 node.get_attribute("href").map(|s| s.to_string())
             })
@@ -876,6 +894,7 @@ impl Page {
 
         let sheet_base = self.url.as_ref().map(|doc| stylesheet_base(doc, &dom));
         let mut css_fetch_urls: Vec<String> = Vec::new();
+        let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         for href in &stylesheet_urls {
             let full_url = if href.starts_with("http://") || href.starts_with("https://") {
                 href.clone()
@@ -898,7 +917,9 @@ impl Page {
                 tracing::info!("Blocked stylesheet by Network.setBlockedURLs: {}", full_url);
                 continue;
             }
-            css_fetch_urls.push(full_url);
+            if seen_css_urls.insert(full_url.clone()) {
+                css_fetch_urls.push(full_url);
+            }
         }
 
         let transport = self.subresource_transport();
@@ -914,55 +935,64 @@ impl Page {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&ms| ms > 0)
             .unwrap_or(10_000);
-        let css_futures: Vec<_> = css_fetch_urls
-            .iter()
-            .map(|full_url| {
-                let transport = transport.clone();
-                let url_str = full_url.clone();
-                let doc_referrer = doc_referrer.clone();
-                async move {
-                    let parsed =
-                        Url::parse(&url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                    let rt_start_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64() * 1000.0)
-                        .unwrap_or(0.0);
-                    let rt_t0 = std::time::Instant::now();
-                    let fetched = tokio::time::timeout(
-                        tokio::time::Duration::from_millis(sheet_budget_ms),
-                        transport.fetch(
-                            &parsed,
-                            diting_net::ResourceType::Stylesheet,
-                            doc_referrer.as_deref(),
-                            true,
-                        ),
-                    )
-                    .await;
-                    match fetched {
-                        Ok(Ok(resp)) => {
-                            let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
-                            Some((url_str, resp, rt_start_ms, dur_ms))
-                        }
-                        Ok(Err(e)) => {
-                            tracing::debug!("Failed to fetch stylesheet {}: {}", url_str, e);
-                            None
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "stylesheet {} exceeded {}ms budget — committing without it",
-                                url_str,
-                                sheet_budget_ms
-                            );
-                            None
-                        }
+        // Shared navigation subresource scheduler (16 concurrent streams):
+        // render-blocking stylesheets pre-claim available permits synchronously
+        // so speculative `<script src>` / `modulepreload` prefetches never
+        // flood cold proxy/TLS sockets ahead of CSS.
+        let subresource_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
+        for full_url in &css_fetch_urls {
+            let transport = transport.clone();
+            let url_str = full_url.clone();
+            let doc_referrer = doc_referrer.clone();
+            let pre_permit = subresource_sem.clone().try_acquire_owned().ok();
+            let sem = subresource_sem.clone();
+            css_handles.push(tokio::spawn(async move {
+                let _permit = match pre_permit {
+                    Some(p) => Some(p),
+                    None => sem.acquire_owned().await.ok(),
+                };
+                let parsed =
+                    Url::parse(&url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                let rt_start_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let rt_t0 = std::time::Instant::now();
+                let fetched = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(sheet_budget_ms),
+                    transport.fetch(
+                        &parsed,
+                        diting_net::ResourceType::Stylesheet,
+                        doc_referrer.as_deref(),
+                        true,
+                    ),
+                )
+                .await;
+                match fetched {
+                    Ok(Ok(resp)) => {
+                        let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
+                        Some((url_str, resp, rt_start_ms, dur_ms))
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!("Failed to fetch stylesheet {}: {}", url_str, e);
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "stylesheet {} exceeded {}ms budget — committing without it",
+                            url_str,
+                            sheet_budget_ms
+                        );
+                        None
                     }
                 }
-            })
-            .collect();
+            }));
+        }
 
         // Preload external `<script src>` and `<link rel="modulepreload">` in
         // the background while stylesheets download (Chrome HTML preload
-        // scanner), without blocking document commit if a script is slow.
+        // scanner), sharing `subresource_sem` behind pre-claimed CSS permits.
         let preload_script_urls = super::load::collect_preload_script_urls(
             &dom,
             self.url.as_ref(),
@@ -974,12 +1004,12 @@ impl Page {
             transport,
             doc_referrer.clone(),
             30_000,
+            subresource_sem,
         );
-        use futures::StreamExt as _;
-        let css_results: Vec<_> = futures::stream::iter(css_futures)
-            .buffer_unordered(16)
-            .collect()
-            .await;
+        let mut css_results = Vec::with_capacity(css_handles.len());
+        for handle in css_handles {
+            css_results.push(handle.await.ok().flatten());
+        }
         let mut css_sources: Vec<(String, String)> = Vec::new();
         let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
         for (url_str, resp, rt_start_ms, dur_ms) in css_results.into_iter().flatten() {

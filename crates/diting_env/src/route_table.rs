@@ -275,7 +275,14 @@ fn table_path() -> Option<PathBuf> {
             return Some(PathBuf::from(dir).join("route-table.json"));
         }
     }
-    crate::env_knobs::app_data_dir().map(|d| d.join("route-table.json"))
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        crate::env_knobs::app_data_dir().map(|d| d.join("route-table.json"))
+    }
 }
 
 fn load_table() -> HashMap<String, DirectFailState> {

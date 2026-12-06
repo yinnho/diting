@@ -221,3 +221,44 @@ fn decimals_empty_heading_anchors_and_picture_sources_follow_standards() {
         "source URL inventory must include srcset: {source_attrs:?}"
     );
 }
+
+#[test]
+fn closed_select_single_choice_commonmark_ampersands_and_table_joins() {
+    assert_eq!(
+        md("<p>Sort by: <select><option value='name'>Alphabetical</option><option value='age'>Newest</option></select></p>"),
+        "Sort by: Alphabetical"
+    );
+    assert_eq!(
+        md("<p>Pick: <select><optgroup disabled><option>Blocked</option></optgroup><option disabled>Skip</option><option>First Enabled</option><option selected>Chosen</option><option selected label='Last Wins'>Ignored</option></select></p>"),
+        "Pick: Last Wins"
+    );
+    let multi = md("<select multiple><option>One</option><option>Two</option></select>");
+    assert!(
+        multi.contains("One") && multi.contains("Two"),
+        "multiple select list-box must retain all options: {multi}"
+    );
+
+    let dom = parse_html(
+        "<!doctype html><html><body><div id='r'>Sort: <select id='s'><option>Alpha</option><option>Beta</option></select></div></body></html>",
+    );
+    let sel = dom.query_selector("#s").unwrap().unwrap();
+    dom.with_node_mut(sel, |n| n.set_live_value("Beta".into()));
+    let r = dom.query_selector("#r").unwrap().unwrap();
+    let view = dom.read_view();
+    assert_eq!(convert(&ViewDom { view: &view }, r), "Sort: Beta");
+
+    assert_eq!(
+        md("<p>News &amp; Events &amp;copy; &amp;#123; &amp;#x1F;</p><p><a href='https://ex.com/s?a=1&amp;b=2&amp;copy=3' title='R&amp;D'>R &amp; D</a></p>"),
+        "News & Events &amp;copy; &amp;#123; &amp;#x1F;\n\n[R & D](https://ex.com/s?a=1&b=2&copy=3 \"R&D\")"
+    );
+
+    assert_eq!(
+        md("<table><thead><tr><th>Dessert</th><th>Calories</th></tr><tr class='progress'><th colspan='2'><div role='progressbar' aria-hidden='true'></div></th></tr></thead><tbody><tr><td>Frozen Yogurt</td><td>159</td></tr></tbody></table>"),
+        "| Dessert | Calories |\n| --- | --- |\n| Frozen Yogurt | 159 |"
+    );
+
+    assert_eq!(
+        md("<div class='hdr'><table><thead><tr><th>Name</th><th>Salary</th></tr></thead></table></div><div class='body'><table><tbody><tr><td>Jane</td><td>23000</td></tr><tr><td>Alisa</td><td>25000</td></tr></tbody></table></div>"),
+        "| Name | Salary |\n| --- | --- |\n| Jane | 23000 |\n| Alisa | 25000 |"
+    );
+}

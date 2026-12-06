@@ -521,9 +521,9 @@ async fn scrape_with_session(
             let final_url = page.url();
             let title = page
                 .evaluate(
-                    "((document.querySelector('#activity-name,h1,.article-title')||{}).textContent||'').trim()\
-                     || document.title\
-                     || (document.querySelector('meta[property=\"og:title\"]')||{}).content\
+                    "(document.title||'').trim()\
+                     || ((document.querySelector('meta[property=\"og:title\"],meta[name=\"twitter:title\"]')||{}).content||'').trim()\
+                     || ((document.querySelector('h1,#activity-name,.article-title')||{}).textContent||'').trim()\
                      || ''",
                 )
                 .as_str()

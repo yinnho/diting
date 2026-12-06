@@ -393,11 +393,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                             url: page.url(),
                             title: None,
                             content: text,
+                            status: page.inner.document_status(),
                             truncated: false,
                             captcha_event: None,
                             js_extract_result: None,
                             tier: Some("browser"),
-                            redirected_from: Vec::new(),
+                            redirected_from: page.inner.navigation_record().redirect_chain,
                             content_hash: None,
                             changed_since_prev: None,
                             sanitize_report: None,
@@ -537,13 +538,14 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 None
             };
 
-            // Title: prefer a visible article-title element (WeChat's
-            // #activity-name), then document.title, then og:title meta.
+            // HTML5 §3.1.2: `document.title` is the authoritative document
+            // title; fall back to OpenGraph/Twitter meta or top-level heading
+            // only when `document.title` is empty.
             let title = page
                 .evaluate(
-                    "((document.querySelector('#activity-name,h1,.article-title')||{}).textContent||'').trim()\
-                     || document.title\
-                     || (document.querySelector('meta[property=\"og:title\"]')||{}).content\
+                    "(document.title||'').trim()\
+                     || ((document.querySelector('meta[property=\"og:title\"],meta[name=\"twitter:title\"]')||{}).content||'').trim()\
+                     || ((document.querySelector('h1,#activity-name,.article-title')||{}).textContent||'').trim()\
                      || ''",
                 )
                 .as_str()
@@ -665,13 +667,14 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // magnitude cheaper to read than the rendered DOM. Per-body cap
             // rides `max_chars` (the LLM-context knob), bounded so 20 bodies
             // can't each claim the full default.
+            let nav_record = page.inner.navigation_record();
+            let doc_status = page.inner.document_status();
             let xhr = if let Some(filters) = req.capture_xhr.as_ref() {
-                let record = page.inner.navigation_record();
                 let body_cap = req.max_chars.min(8_000);
                 // #97: the capture_xhr surface exists to read what the page's
                 // JS put on its API calls — the signed/custom outbound headers
                 // (x-s class) are half of that story, so rows carry them.
-                crate::har::xhr_bodies(&record.events, filters, body_cap, true, &|rid| {
+                crate::har::xhr_bodies(&nav_record.events, filters, body_cap, true, &|rid| {
                     page.inner.get_response_body(rid)
                 })
             } else {
@@ -682,11 +685,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 url: page.url(),
                 title,
                 content,
+                status: doc_status,
                 truncated,
                 captcha_event,
                 js_extract_result,
                 tier: Some("browser"),
-                redirected_from: Vec::new(),
+                redirected_from: nav_record.redirect_chain,
                 content_hash: None,
                 changed_since_prev: None,
                 sanitize_report,

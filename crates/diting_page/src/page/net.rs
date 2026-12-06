@@ -105,6 +105,18 @@ pub struct NavigationRecord {
 }
 
 impl Page {
+    /// Upstream HTTP status code of the current committed document navigation,
+    /// if one has landed (`200`, `404`, `403`, etc.).
+    pub fn document_status(&self) -> Option<u16> {
+        self.network_events
+            .iter()
+            .rev()
+            .find(|e| {
+                e.nav == self.navigation_epoch && e.resource_type == "Document" && e.status > 0
+            })
+            .map(|e| e.status)
+    }
+
     /// Script-initiated fetch()/XHR hops currently flying (#116): url,
     /// method, dispatch epoch-ms. The answer to "my eval timed out — is
     /// the save still executing?" — a hung request stays listed until its

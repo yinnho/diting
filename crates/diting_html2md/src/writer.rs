@@ -66,6 +66,7 @@ pub(crate) struct Writer<'a> {
     line_digits: Option<usize>,
     heading: bool,
     last_link: usize,
+    pending_table_header: Option<crate::table::PendingTableHeader>,
     // Block events in this output buffer, used when finalizing a list item.
     pub(crate) has_blocks: bool,
 }
@@ -241,8 +242,8 @@ impl<'a> Writer<'a> {
     }
 
     fn plain_text(&mut self, text: &str) {
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let mut chars = text.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
             if is_space(ch) {
                 self.space = true;
                 continue;
@@ -285,12 +286,14 @@ impl<'a> Writer<'a> {
                     if self
                         .line_digits
                         .is_some_and(|digits| (1..=9).contains(&digits))
-                        && chars.peek().is_none_or(|&next| is_space(next)) =>
+                        && chars.peek().is_none_or(|&(_, next)| is_space(next)) =>
                 {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '&' => self.output.push_str("&amp;"),
+                '&' if starts_html_entity_ref(&text[idx + 1..]) => {
+                    self.output.push_str("&amp;");
+                }
                 _ => self.output.push(ch),
             }
             self.line_digits = if ch.is_ascii_digit() {
@@ -368,13 +371,16 @@ impl<'a> Writer<'a> {
         self.prepare_inline('!');
         self.output.push_str("![");
         // Image labels are literal text, not a second Markdown input.
-        for ch in clean_attribute(alt) {
+        let alt_clean: String = clean_attribute(alt).collect();
+        for (idx, ch) in alt_clean.char_indices() {
             match ch {
                 '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '&' => self.output.push_str("&amp;"),
+                '&' if starts_html_entity_ref(&alt_clean[idx + 1..]) => {
+                    self.output.push_str("&amp;");
+                }
                 _ => self.output.push(ch),
             }
         }
@@ -406,12 +412,38 @@ impl<'a> Writer<'a> {
         self.content.object();
         self.flush_pending_text();
         self.flush_code();
+        self.flush_pending_table_header();
         self.close_to(0, None);
         self.flush_spaces(false);
         self.flush_breaks();
         self.output.push_str("  \n");
         self.space = false;
         self.line_digits = Some(0);
+    }
+
+    pub(crate) fn append_table<Id: Copy>(&mut self, table: crate::table::Table<Id>) {
+        self.flush_pending_text();
+        self.flush_code();
+        let allow_defer = self.desired.is_empty();
+        let (flushed_prev, emitted) =
+            table.finish_or_defer(&mut self.pending_table_header, allow_defer);
+        if let Some(prev) = flushed_prev {
+            self.block(prev, 2, 2);
+        }
+        if let Some(out) = emitted {
+            self.block(out, 2, 2);
+        } else if self.pending_table_header.is_some() {
+            self.content.object();
+            self.boundary(2);
+        } else {
+            self.boundary(2);
+        }
+    }
+
+    fn flush_pending_table_header(&mut self) {
+        if let Some(header) = self.pending_table_header.take() {
+            self.append_block(header.into_output(), 2, 2);
+        }
     }
 
     pub(crate) fn block(&mut self, output: Output, before: usize, after: usize) {
@@ -427,6 +459,7 @@ impl<'a> Writer<'a> {
             self.boundary(before.max(after));
             return;
         }
+        self.flush_pending_table_header();
         // Closing styles before detaching the tail keeps all inline edit
         // offsets local to the current String, never inside a finished block.
         self.boundary(before);
@@ -443,6 +476,7 @@ impl<'a> Writer<'a> {
     pub(crate) fn finish(mut self) -> Output {
         self.flush_pending_text();
         self.flush_code();
+        self.flush_pending_table_header();
         self.close_to(0, None);
         self.flush_spaces(false);
         let end = self.output.trim_end_matches(is_space).len();
@@ -458,6 +492,7 @@ impl<'a> Writer<'a> {
     pub(crate) fn materialize_pending(&mut self) {
         self.flush_pending_text();
         self.flush_code();
+        self.flush_pending_table_header();
     }
 
     fn is_empty(&self) -> bool {
@@ -469,6 +504,7 @@ impl<'a> Writer<'a> {
     }
 
     fn prepare_inline(&mut self, next: char) {
+        self.flush_pending_table_header();
         self.flush_breaks();
         let common = self
             .emitted
@@ -725,8 +761,38 @@ pub(crate) fn longest_run(text: &str, marker: char) -> usize {
     longest
 }
 
+/// CommonMark §2.5: `&` starts an HTML entity or numeric character reference
+/// iff followed by `#[0-9]{1,7};`, `#[xX][0-9a-fA-F]{1,6};`, or
+/// `[A-Za-z][A-Za-z0-9]{0,31};`.
+pub(crate) fn starts_html_entity_ref(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    match bytes.first().copied() {
+        Some(b'#') => match bytes.get(1).copied() {
+            Some(b'x' | b'X') => {
+                let digits = bytes[2..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_hexdigit())
+                    .count();
+                (1..=6).contains(&digits) && bytes.get(2 + digits) == Some(&b';')
+            }
+            _ => {
+                let digits = bytes[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+                (1..=7).contains(&digits) && bytes.get(1 + digits) == Some(&b';')
+            }
+        },
+        Some(b) if b.is_ascii_alphabetic() => {
+            let alnum = bytes[1..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            alnum <= 31 && bytes.get(1 + alnum) == Some(&b';')
+        }
+        _ => false,
+    }
+}
+
 fn destination(output: &mut String, href: &str, title: Option<&str>) {
-    for ch in href.chars() {
+    for (idx, ch) in href.char_indices() {
         match ch {
             '\\' | '(' | ')' => {
                 output.push('\\');
@@ -738,19 +804,22 @@ fn destination(output: &mut String, href: &str, title: Option<&str>) {
             '\n' => output.push_str("%0A"),
             '<' => output.push_str("%3C"),
             '>' => output.push_str("%3E"),
-            '&' => output.push_str("&amp;"),
+            '&' if starts_html_entity_ref(&href[idx + 1..]) => output.push_str("&amp;"),
             _ => output.push(ch),
         }
     }
     if let Some(title) = title.filter(|title| !title.is_empty()) {
         output.push_str(" \"");
-        for ch in clean_attribute(title) {
+        let title_clean: String = clean_attribute(title).collect();
+        for (idx, ch) in title_clean.char_indices() {
             match ch {
                 '\\' | '"' => {
                     output.push('\\');
                     output.push(ch);
                 }
-                '&' => output.push_str("&amp;"),
+                '&' if starts_html_entity_ref(&title_clean[idx + 1..]) => {
+                    output.push_str("&amp;");
+                }
                 _ => output.push(ch),
             }
         }

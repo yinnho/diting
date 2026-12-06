@@ -34,6 +34,11 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             continue;
         }
         if let NodeKind::Element(tag) = kind {
+            if tag == "tr"
+                && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, depth, limit, false)
+            {
+                continue;
+            }
             if matches!(
                 tag,
                 "table"
