@@ -3377,3 +3377,97 @@ fn pi_illegal_ctor_sanitizer_brand_chardata_arity_and_intrinsic_dom_ctors() {
         "cleared <textarea> must submit empty string rather than resurrected textContent"
     );
 }
+
+#[test]
+fn table_rows_attr_ns_webkit_computed_and_form_submit_zero_arg_invariants() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><body>
+            <div id="wk" style="-webkit-user-select: none">text</div>
+            <form id="f" action="https://example.test/send" method="get">
+                <input name="q" value="ok">
+                <button id="extra" type="submit" name="btn" value="clicked">Go</button>
+            </form>
+        </body></html>"#,
+    );
+
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                // 1. HTMLTableElement.rows: thead trs, then direct trs & tbody trs in
+                // tree order, then tfoot trs; ignores non-tr children like <template>.
+                const tbl = document.createElement('table');
+                const tfoot = document.createElement('tfoot');
+                const rFoot = document.createElement('tr'); rFoot.id = 'foot';
+                tfoot.appendChild(rFoot);
+                tbl.appendChild(tfoot);
+                const rDirect1 = document.createElement('tr'); rDirect1.id = 'd1';
+                tbl.appendChild(rDirect1);
+                const tbody = document.createElement('tbody');
+                tbody.appendChild(document.createElement('template'));
+                const rBody = document.createElement('tr'); rBody.id = 'b1';
+                tbody.appendChild(rBody);
+                tbl.appendChild(tbody);
+                const rDirect2 = document.createElement('tr'); rDirect2.id = 'd2';
+                tbl.appendChild(rDirect2);
+                const thead = document.createElement('thead');
+                const rHead = document.createElement('tr'); rHead.id = 'head';
+                thead.appendChild(rHead);
+                tbl.appendChild(thead);
+                const rowIds = Array.from(tbl.rows).map(r => r.id);
+
+                // 2. deleteRow() / deleteCell() require 1 argument -> TypeError.
+                let delRowThrew = false;
+                try { tbl.deleteRow(); } catch (e) { delRowThrew = e instanceof TypeError; }
+                let delCellThrew = false;
+                try { rBody.deleteCell(); } catch (e) { delCellThrew = e instanceof TypeError; }
+
+                // 3. Attribute Symbol TypeError & undefined namespace === null.
+                const el = document.createElement('div');
+                let symThrew = false;
+                try { el.toggleAttribute(Symbol('s')); } catch (e) { symThrew = e instanceof TypeError; }
+                el.setAttributeNS(null, 'data-k', 'v1');
+                const gotNodeUndef = el.getAttributeNodeNS(undefined, 'data-k') !== null;
+                const gotMapUndef = el.attributes.getNamedItemNS(undefined, 'data-k') !== null;
+                el.removeAttributeNS(undefined, 'data-k');
+                const removedUndef = !el.hasAttribute('data-k');
+
+                // 4. getComputedStyle camelCase webkit* reads -webkit-* inline style.
+                const wk = getComputedStyle(document.getElementById('wk')).webkitUserSelect;
+
+                // 5. form.submit(extraArg) ignores extraArg as submitter (0-arg WebIDL).
+                const f = document.getElementById('f');
+                f.submit(document.getElementById('extra'));
+
+                return {
+                    rowIds,
+                    delRowThrew,
+                    delCellThrew,
+                    symThrew,
+                    gotNodeUndef,
+                    gotMapUndef,
+                    removedUndef,
+                    wk,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "rowIds": ["head", "d1", "b1", "d2", "foot"],
+            "delRowThrew": true,
+            "delCellThrew": true,
+            "symThrew": true,
+            "gotNodeUndef": true,
+            "gotMapUndef": true,
+            "removedUndef": true,
+            "wk": "none",
+        })
+    );
+    let nav = rt.take_pending_navigation().expect("form submitted");
+    assert!(
+        nav.0.ends_with("/send?q=ok"),
+        "form.submit(arg) must ignore extra arguments and not serialize a submitter button, got: {}",
+        nav.0
+    );
+}

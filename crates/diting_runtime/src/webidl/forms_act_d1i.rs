@@ -771,7 +771,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                 .is_some()
             {
-                let _ = call_method(scope, form, "submit", &[el.into()]);
+                let _ = call_method(scope, form, "submit", &[]);
             }
             let s = v8_str(scope, "submit");
             ReturnValue::from_function_callback_info(info).set(s.into());

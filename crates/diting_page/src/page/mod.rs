@@ -21,6 +21,7 @@ mod export;
 mod history;
 mod load;
 mod markdown;
+mod markdown_live_dom;
 mod markdown_visibility;
 mod navigate;
 mod net;

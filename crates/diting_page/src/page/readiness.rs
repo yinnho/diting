@@ -28,6 +28,12 @@ const IN_FLIGHT_NET_MAX_AGE_MS: u64 = 5_000;
 const MAIN_OUTLET_MIN_CHARS: usize = 40;
 const META_REFRESH_STUB_MAX_CHARS: usize = 400;
 const META_REFRESH_MAX_DELAY_SECS: f64 = 10.0;
+const NON_SUCCESS_REPLACEMENT_WAIT_MS: u64 = 1_500;
+const MAX_READINESS_REDIRECT_HOPS: usize = 4;
+
+fn uses_non_success_replacement_wait(status: u16) -> bool {
+    (300..=599).contains(&status)
+}
 
 /// Parse an HTML `<meta http-equiv="refresh" content="...">` value per
 /// HTML Living Standard §4.2.5.3 ("Pragma directives").
@@ -113,6 +119,7 @@ fn rendered_text_is_short(text: &str) -> bool {
 pub(crate) struct ReadinessSignals {
     pub(crate) text_bytes: usize,
     pub(crate) text_short: bool,
+    pub(crate) non_success_status: bool,
     pub(crate) router_outlet_empty: bool,
     pub(crate) main_outlet_empty: bool,
     pub(crate) pending_module: bool,
@@ -161,6 +168,12 @@ pub(crate) fn decide_readiness(signals: ReadinessSignals, elapsed: Duration) -> 
     }
     if signals.in_flight_network && elapsed < Duration::from_millis(IN_FLIGHT_NET_GRACE_MS) {
         return ReadinessDecision::Wait("in_flight_network");
+    }
+    if signals.non_success_status
+        && (signals.soon_work || signals.delayed_oneshot)
+        && elapsed < Duration::from_millis(NON_SUCCESS_REPLACEMENT_WAIT_MS)
+    {
+        return ReadinessDecision::Wait("non_success_replacement");
     }
     if !signals.text_short {
         return ReadinessDecision::Ready;
@@ -480,6 +493,8 @@ impl Page {
             WaitUntil::DomContentLoaded => {}
             WaitUntil::Load => {
                 self.settle(200).await;
+                let mut hops = 0usize;
+                self.drain_pending_readiness_navigations(&mut hops).await;
             }
             WaitUntil::DomStable | WaitUntil::NetworkIdle0 | WaitUntil::NetworkIdle2 => {
                 let floor_ms = explicit_wait_ms.unwrap_or(0);
@@ -488,9 +503,30 @@ impl Page {
             WaitUntil::Done => {
                 if let Some(floor_ms) = explicit_wait_ms {
                     self.settle_content_stable(floor_ms, tail_budget_ms).await;
+                } else {
+                    let mut hops = 0usize;
+                    self.drain_pending_readiness_navigations(&mut hops).await;
                 }
             }
         }
+    }
+
+    async fn drain_pending_readiness_navigations(&mut self, hops: &mut usize) -> bool {
+        let mut navigated = false;
+        while *hops < MAX_READINESS_REDIRECT_HOPS && self.has_pending_navigation() {
+            *hops += 1;
+            match self.process_pending_navigation().await {
+                Ok(true) => {
+                    navigated = true;
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!("page readiness: replacement navigation failed: {e}");
+                    break;
+                }
+            }
+        }
+        navigated
     }
 
     fn probe_readiness_signals(&mut self, text: &str) -> ReadinessSignals {
@@ -511,6 +547,9 @@ impl Page {
         ReadinessSignals {
             text_bytes: text.len(),
             text_short: rendered_text_is_short(text),
+            non_success_status: self
+                .document_status()
+                .is_some_and(uses_non_success_replacement_wait),
             router_outlet_empty,
             main_outlet_empty,
             pending_module: rt_signals.pending_module,
@@ -528,7 +567,12 @@ impl Page {
         mut extract: impl FnMut(&mut Self) -> String,
     ) -> String {
         let started = Instant::now();
+        let mut redirect_hops = 0usize;
         loop {
+            if started.elapsed() < max_budget {
+                self.drain_pending_readiness_navigations(&mut redirect_hops)
+                    .await;
+            }
             let output = extract(self);
             let elapsed = started.elapsed();
             if elapsed >= max_budget {
@@ -654,6 +698,7 @@ mod tests {
         let base = ReadinessSignals {
             text_bytes: 2_000,
             text_short: false,
+            non_success_status: false,
             router_outlet_empty: false,
             main_outlet_empty: false,
             pending_module: false,
@@ -756,6 +801,23 @@ mod tests {
         assert_eq!(
             decide_readiness(delayed_short, Duration::from_millis(8_000)),
             ReadinessDecision::Wait("soon_work")
+        );
+
+        let non_success_replacement = ReadinessSignals {
+            non_success_status: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(non_success_replacement, Duration::from_millis(400)),
+            ReadinessDecision::Wait("non_success_replacement")
+        );
+        assert_eq!(
+            decide_readiness(
+                non_success_replacement,
+                Duration::from_millis(NON_SUCCESS_REPLACEMENT_WAIT_MS)
+            ),
+            ReadinessDecision::Ready
         );
         assert_eq!(
             decide_readiness(delayed_short, Duration::from_millis(DELAYED_SHELL_GRACE_MS)),
@@ -969,6 +1031,99 @@ mod tests {
             assert!(
                 md.contains(&format!("http://127.0.0.1:{port}/child/bundle.js")),
                 "expected iframe external script currentScript.src resolved against iframe URL, got: {md}"
+            );
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn non_success_js_replacement_and_relative_iframe_query_scheme_settle_cleanly() {
+        let _env_guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let filler = "Routing fallback intermediate prose ".repeat(40);
+                        let (status, ctype, body) = match path {
+                            "/spa-404" => (
+                                "404 Not Found",
+                                "text/html; charset=utf-8",
+                                format!(
+                                    "<!doctype html><html><body><p>{filler}</p>\
+                                     <script>setTimeout(function(){{ window.location.replace('/landed'); }}, 80);</script>\
+                                     </body></html>"
+                                ),
+                            ),
+                            "/landed" => (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><body>\
+                                 <h1>Destination Reached</h1>\
+                                 <iframe src=\"/embed?target=https://example.test/doc\"></iframe>\
+                                 </body></html>"
+                                    .to_string(),
+                            ),
+                            "/embed?target=https://example.test/doc" => (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><body><p>Relative Query Scheme Frame</p></body></html>"
+                                    .to_string(),
+                            ),
+                            _ => ("404 Not Found", "text/plain", "not found".to_string()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let ctx = Arc::new(BrowserContext::with_options(
+                "replacement-nav-test".into(),
+                None,
+                false,
+            ));
+            let mut page = Page::new("replacement-nav-page".into(), ctx);
+            page.navigate(&format!("http://127.0.0.1:{port}/spa-404"))
+                .await
+                .expect("initial 404 navigation should succeed");
+
+            let md = page
+                .wait_for_rendered_markdown(None, Duration::from_secs(4))
+                .await;
+            assert_eq!(page.document_status(), Some(200));
+            assert!(
+                md.contains("# Destination Reached"),
+                "expected 404 JS replacement navigation to commit /landed, got: {md}"
+            );
+            assert!(
+                md.contains("Relative Query Scheme Frame"),
+                "expected relative iframe URL containing '://' in query to resolve against base, got: {md}"
             );
 
             server.abort();

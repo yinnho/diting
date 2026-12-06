@@ -87,10 +87,6 @@ fn call_global_fn<'s>(
 }
 
 fn js_string_coerce(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) -> Option<String> {
-    if v.is_symbol() {
-        let res = call_global_fn(scope, "String", &[v])?;
-        return Some(res.to_rust_string_lossy(scope));
-    }
     Some(v.to_string(scope)?.to_rust_string_lossy(scope))
 }
 
@@ -769,7 +765,7 @@ unsafe extern "C" fn cb_attr_by_ns(info: *const FunctionCallbackInfo) {
         return;
     }
     let ns_arg = args.get(0);
-    let ns = if (tag == 1 && ns_arg.is_null_or_undefined()) || ns_arg.is_null() {
+    let ns = if ns_arg.is_null_or_undefined() {
         None
     } else if tag == 2 {
         match js_string_coerce(scope, ns_arg) {
@@ -983,7 +979,7 @@ unsafe extern "C" fn cb_el_remove_attr_ns(info: *const FunctionCallbackInfo) {
         return;
     }
     let ns_arg = args.get(0);
-    let ns = if ns_arg.is_null() {
+    let ns = if ns_arg.is_null_or_undefined() {
         None
     } else {
         match js_string_coerce(scope, ns_arg) {

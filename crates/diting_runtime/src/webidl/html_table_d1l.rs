@@ -155,11 +155,27 @@ fn delete_table_row(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     is_table: bool,
+    argc: i32,
     idx_val: Local<'_, v8::Value>,
 ) {
-    let Some(index) = parse_table_index(scope, idx_val) else {
+    let owner = if is_table {
+        "HTMLTableElement"
+    } else {
+        "HTMLTableSectionElement"
+    };
+    if argc < 1 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute 'deleteRow' on '{owner}': 1 argument required, but only 0 present."
+            ),
+        );
+        return;
+    }
+    let Some(i32_idx) = idx_val.int32_value(scope) else {
         return;
     };
+    let index = i32_idx as i64;
     let rows_obj = get_prop(scope, el, "rows").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let rows = rows_obj
         .map(|o| collect_array_like(scope, o))
@@ -170,11 +186,6 @@ fn delete_table_row(
         Some(rows[index as usize])
     } else {
         None
-    };
-    let owner = if is_table {
-        "HTMLTableElement"
-    } else {
-        "HTMLTableSectionElement"
     };
     let Some(r) = row else {
         let msg = format!(
@@ -221,15 +232,39 @@ unsafe extern "C" fn cb_table_get(info: *const FunctionCallbackInfo) {
                 rv.set(col);
             }
         }
-        // 4: HTMLTableElement.rows
+        // 4: HTMLTableElement.rows (HTML §4.9.1.1: thead trs, then direct trs &
+        // tbody trs in tree order, then tfoot trs — strictly filtering `tr`).
         4 => {
             let children = collect_children(scope, this);
             let mut out = Vec::new();
-            for sec in ["thead", "tbody", "tfoot"] {
-                for &s in &children {
-                    if local_name(scope, s) == sec {
-                        out.extend(collect_children(scope, s));
-                    }
+            for &s in &children {
+                if local_name(scope, s) == "thead" {
+                    out.extend(
+                        collect_children(scope, s)
+                            .into_iter()
+                            .filter(|&c| local_name(scope, c) == "tr"),
+                    );
+                }
+            }
+            for &s in &children {
+                let ln = local_name(scope, s);
+                if ln == "tr" {
+                    out.push(s);
+                } else if ln == "tbody" {
+                    out.extend(
+                        collect_children(scope, s)
+                            .into_iter()
+                            .filter(|&c| local_name(scope, c) == "tr"),
+                    );
+                }
+            }
+            for &s in &children {
+                if local_name(scope, s) == "tfoot" {
+                    out.extend(
+                        collect_children(scope, s)
+                            .into_iter()
+                            .filter(|&c| local_name(scope, c) == "tr"),
+                    );
                 }
             }
             if let Some(col) = mk_collection(scope, global, &out) {
@@ -441,7 +476,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
             }
         }
         // 8: HTMLTableElement.deleteRow
-        8 => delete_table_row(scope, this, true, args.get(0)),
+        8 => delete_table_row(scope, this, true, args.length(), args.get(0)),
         // 9: HTMLTableSectionElement.insertRow
         9 => {
             if let Some(tr) = insert_table_row(scope, global, this, false, args.get(0)) {
@@ -449,7 +484,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
             }
         }
         // 10: HTMLTableSectionElement.deleteRow
-        10 => delete_table_row(scope, this, false, args.get(0)),
+        10 => delete_table_row(scope, this, false, args.length(), args.get(0)),
         _ => {}
     }
 }
@@ -555,8 +590,23 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let Some(index) = parse_table_index(scope, args.get(0)) else {
+    if kind == 1 && args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'deleteCell' on 'HTMLTableRowElement': 1 argument required, but only 0 present.",
+        );
         return;
+    }
+    let index = if kind == 1 {
+        let Some(i32_idx) = args.get(0).int32_value(scope) else {
+            return;
+        };
+        i32_idx as i64
+    } else {
+        let Some(idx) = parse_table_index(scope, args.get(0)) else {
+            return;
+        };
+        idx
     };
     let cells = get_prop(scope, this, "cells")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
