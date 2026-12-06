@@ -23,6 +23,8 @@ pub(super) struct MarkdownDom<'a, D: Dom<NodeId = NodeId>> {
     invisible: HashSet<NodeId>,
     blocks: HashSet<NodeId>,
     inline_boundaries: HashSet<NodeId>,
+    leading_boundaries: HashSet<NodeId>,
+    trailing_boundaries: HashSet<NodeId>,
     superscripts: HashSet<NodeId>,
     subscripts: HashSet<NodeId>,
     fragment_links: bool,
@@ -179,6 +181,8 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
         let mut invisible = HashSet::new();
         let mut blocks = HashSet::new();
         let mut inline_boundaries = HashSet::new();
+        let mut leading_boundaries = HashSet::new();
+        let mut trailing_boundaries = HashSet::new();
         let mut superscripts = HashSet::new();
         let mut subscripts = HashSet::new();
         let mut visibility_modes = HashMap::new();
@@ -188,7 +192,9 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
         let mut in_table_cell = HashSet::new();
 
         for &node in &order {
-            let values = styles.get(&node).copied().unwrap_or_default();
+            let style_entry = styles.get(&node).copied();
+            let has_style = style_entry.is_some();
+            let values = style_entry.unwrap_or_default();
             let parent = parent_map.get(&node).copied();
             let in_source = parent.is_some_and(|p| source_regions.contains(&p));
             let disclosure_root = disclosure_roots.contains(&node);
@@ -254,8 +260,9 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     dom.node_kind(node),
                     NodeKind::Element("tr" | "thead" | "tbody" | "tfoot")
                 );
-            let aria_and_visually_hidden =
-                values.visually_clipped && (is_aria_hidden || inside_cell);
+            let aria_and_visually_hidden = (values.visually_clipped
+                && (is_aria_hidden || inside_cell))
+                || (values.opacity_zero && is_aria_hidden);
             if collapsed_table_part
                 || ((values.display_none || aria_and_visually_hidden)
                     && !in_source
@@ -300,17 +307,35 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 } else {
                     inline_boundaries.insert(node);
                 }
-            } else if !out_of_flow && !values.display_none && !values.display_inline {
-                if values.display_inline_list_item {
+            } else if has_style && !out_of_flow && !values.display_none {
+                if values.display_inline {
+                    // Plain `display: inline` runs stay contiguous in text flow
+                    // (e.g. `<small>$</small><b style="margin-left:5px">10</b><span>.90</span>`).
+                } else if values.display_inline_container {
+                    if values.margin_inline_start {
+                        leading_boundaries.insert(node);
+                    }
+                    if values.margin_inline_end {
+                        trailing_boundaries.insert(node);
+                    }
+                } else if values.display_inline_list_item {
                     inline_boundaries.insert(node);
                 } else if values.display_inline_block {
-                    if values.inline_block_has_box_spacing
-                        || matches!(
-                            dom.node_kind(node),
-                            NodeKind::Element("input" | "textarea" | "select" | "button")
-                        )
+                    if matches!(
+                        dom.node_kind(node),
+                        NodeKind::Element("input" | "textarea" | "select" | "button")
+                    ) || (values.inline_block_has_box_spacing
+                        && !values.margin_inline_start
+                        && !values.margin_inline_end)
                     {
                         inline_boundaries.insert(node);
+                    } else {
+                        if values.margin_inline_start {
+                            leading_boundaries.insert(node);
+                        }
+                        if values.margin_inline_end {
+                            trailing_boundaries.insert(node);
+                        }
                     }
                 } else {
                     blocks.insert(node);
@@ -364,6 +389,8 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             invisible,
             blocks,
             inline_boundaries,
+            leading_boundaries,
+            trailing_boundaries,
             superscripts,
             subscripts,
             fragment_links,
@@ -604,6 +631,14 @@ impl<D: Dom<NodeId = NodeId>> Dom for MarkdownDom<'_, D> {
 
     fn has_text_boundary(&self, node: Self::NodeId) -> bool {
         self.inline_boundaries.contains(&node)
+    }
+
+    fn has_leading_text_boundary(&self, node: Self::NodeId) -> bool {
+        self.inline_boundaries.contains(&node) || self.leading_boundaries.contains(&node)
+    }
+
+    fn has_trailing_text_boundary(&self, node: Self::NodeId) -> bool {
+        self.inline_boundaries.contains(&node) || self.trailing_boundaries.contains(&node)
     }
 
     fn may_have_fragment_links(&self) -> bool {

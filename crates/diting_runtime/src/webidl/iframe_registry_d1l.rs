@@ -314,7 +314,7 @@ fn register_iframe_impl<'s>(
         return;
     }
     let tv = v8::Boolean::new(scope, true);
-    set_prop(scope, el, "_iframeRegistered", tv.into());
+    super::htmlelem_core_d2::def_own_hidden(scope, el, "_iframeRegistered", tv.into());
     let Some(st) = ir_state(scope, global, slot) else {
         return;
     };
@@ -356,7 +356,7 @@ fn register_iframe_impl<'s>(
     let Some(reg) = reg else {
         return;
     };
-    set_prop(scope, el, "_parentWin", host.into());
+    super::htmlelem_core_d2::def_own_hidden(scope, el, "_parentWin", host.into());
     let idx = reg.length();
     reg.set_index(scope, idx, el.into());
     let fid = frame_id_of(scope, el);
@@ -573,66 +573,16 @@ fn eval_in_frame(
     if !is_seq_live(scope, el, seq) {
         return;
     }
-    let Some(fn_ctor) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let body = format!(
-        "var addEventListener = window.addEventListener.bind(window);\nvar removeEventListener = window.removeEventListener.bind(window);\nvar dispatchEvent = window.dispatchEvent.bind(window);\n{code}"
-    );
-    let args_v: [Local<v8::Value>; 11] = [
-        v8_str(scope, "window").into(),
-        v8_str(scope, "document").into(),
-        v8_str(scope, "self").into(),
-        v8_str(scope, "parent").into(),
-        v8_str(scope, "top").into(),
-        v8_str(scope, "frameElement").into(),
-        v8_str(scope, "globalThis").into(),
-        v8_str(scope, "location").into(),
-        v8_str(scope, "frames").into(),
-        v8_str(scope, "history").into(),
-        v8_str(scope, &body).into(),
-    ];
+    let code_s = v8_str(scope, code);
+    let prev = get_prop(scope, global, "__diting_incumbentWindow")
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
+    set_prop(scope, global, "__diting_incumbentWindow", win.into());
+    set_prop(scope, doc, "_currentScript", current_script);
+    set_prop(scope, win, "frameElement", el.into());
     let caught = {
         v8::tc_scope!(let tc, scope);
-        if let Some(fn_obj) = fn_ctor
-            .new_instance(tc, &args_v)
-            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-        {
-            let prev = get_prop(tc, global, "__diting_incumbentWindow")
-                .unwrap_or_else(|| v8::undefined(tc).into());
-            let prev_cs =
-                get_prop(tc, doc, "_currentScript").unwrap_or_else(|| v8::null(tc).into());
-            set_prop(tc, global, "__diting_incumbentWindow", win.into());
-            set_prop(tc, doc, "_currentScript", current_script);
-            let parent = get_prop(tc, win, "parent")
-                .filter(|v| v.boolean_value(tc))
-                .unwrap_or_else(|| global.into());
-            let loc = get_prop(tc, win, "location").unwrap_or_else(|| v8::undefined(tc).into());
-            let hist = get_prop(tc, win, "history")
-                .filter(|v| v.boolean_value(tc))
-                .or_else(|| get_prop(tc, global, "history"))
-                .unwrap_or_else(|| v8::undefined(tc).into());
-            let _ = fn_obj.call(
-                tc,
-                win.into(),
-                &[
-                    win.into(),
-                    doc.into(),
-                    win.into(),
-                    parent,
-                    global.into(),
-                    el.into(),
-                    win.into(),
-                    loc,
-                    win.into(),
-                    hist,
-                ],
-            );
-            set_prop(tc, doc, "_currentScript", prev_cs);
-            set_prop(tc, global, "__diting_incumbentWindow", prev);
-        }
+        let _ = super::iframe_win_d1n::eval_code_in_iframe_window(tc, global, win, code_s.into());
         if tc.has_caught() {
             let ex = tc.exception();
             tc.reset();
@@ -641,6 +591,8 @@ fn eval_in_frame(
             None
         }
     };
+    set_prop(scope, doc, "_currentScript", prev_cs);
+    set_prop(scope, global, "__diting_incumbentWindow", prev);
     if let Some(e) = caught {
         if get_prop(scope, global, "__diting_reportUncaughtError").is_some_and(|v| v.is_function())
         {
@@ -1271,15 +1223,15 @@ unsafe extern "C" fn cb_prune_removed_frames(info: *const FunctionCallbackInfo) 
                 let _ = by_id.delete(scope, fv.into());
             }
             let fl = v8::Boolean::new(scope, false);
-            set_prop(scope, f, "_iframeRegistered", fl.into());
+            super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeRegistered", fl.into());
             let next_seq = get_prop(scope, f, "_iframeLoadSeq")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0)
                 + 1;
             let sv = v8::Integer::new(scope, next_seq);
-            set_prop(scope, f, "_iframeLoadSeq", sv.into());
+            super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeLoadSeq", sv.into());
             let nv = v8::null(scope);
-            set_prop(scope, f, "_iframeLoadUrl", nv.into());
+            super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeLoadUrl", nv.into());
             changed = true;
             if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
                 let dk = v8_str(scope, "detached");

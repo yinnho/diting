@@ -128,9 +128,16 @@ impl<'a> Writer<'a> {
         self.flush_pending_text();
         self.flush_code();
         if self.last_link < serial {
-            // Empty anchors still carry a destination. Materialize the link
-            // after its leading whitespace, even without a text event.
-            self.prepare_inline('[');
+            let suppress_empty = self.heading
+                || matches!(
+                    self.desired.last(),
+                    Some(Style::Link { href, .. }) if href.trim().starts_with('#')
+                );
+            if !suppress_empty {
+                // Empty non-fragment anchors outside headings still carry a
+                // destination. Materialize the link after its leading whitespace.
+                self.prepare_inline('[');
+            }
         }
         self.pop_style();
     }
@@ -234,7 +241,8 @@ impl<'a> Writer<'a> {
     }
 
     fn plain_text(&mut self, text: &str) {
-        for ch in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
             if is_space(ch) {
                 self.space = true;
                 continue;
@@ -270,7 +278,15 @@ impl<'a> Writer<'a> {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '.' | ')' if self.line_digits.is_some_and(|digits| digits > 0) => {
+                // CommonMark §8.1: ordered list markers are 1..=9 digits
+                // followed by '.' or ')' and then whitespace or end-of-line.
+                // Decimal points (`3.9`, `79.99`) must remain unescaped.
+                '.' | ')'
+                    if self
+                        .line_digits
+                        .is_some_and(|digits| (1..=9).contains(&digits))
+                        && chars.peek().is_none_or(|&next| is_space(next)) =>
+                {
                     self.output.push('\\');
                     self.output.push(ch);
                 }

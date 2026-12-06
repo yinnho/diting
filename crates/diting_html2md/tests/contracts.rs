@@ -200,3 +200,24 @@ fn referenced_fragment_anchors_and_percent_decoded_targets() {
         "only referenced targets emit anchors: {out}"
     );
 }
+
+#[test]
+fn decimals_empty_heading_anchors_and_picture_sources_follow_standards() {
+    assert_eq!(
+        md("<p>79.99</p><p>9) item</p><table><tr><th>Protein</th></tr><tr><td>3.9</td></tr></table>"),
+        "79.99\n\n9\\) item\n\n| Protein |\n| --- |\n| 3.9 |"
+    );
+    assert_eq!(
+        md("<h2><a href='#basic'><svg></svg></a>基本用法</h2><p><a href='#frag'></a>Body</p>"),
+        "## 基本用法\n\nBody"
+    );
+    assert_eq!(
+        md("<picture><source type='video/mp4' srcset='/bad.mp4 2x'><source type='image/webp' srcset='/hero-1x.webp 1x, /hero-2x.webp 2x'><img src='/fallback.jpg' alt='Hero'></picture>"),
+        "![Hero](/hero-2x.webp)"
+    );
+    let source_attrs: Vec<&str> = diting_html2md::resource_url_attributes("source").collect();
+    assert!(
+        source_attrs.contains(&"srcset") && source_attrs.contains(&"data-srcset"),
+        "source URL inventory must include srcset: {source_attrs:?}"
+    );
+}

@@ -175,17 +175,99 @@ pub(crate) fn finalize_media(urls: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn is_schema_media_type(ty: &serde_json::Value) -> bool {
+    match ty {
+        serde_json::Value::String(s) => {
+            let trimmed = s
+                .trim()
+                .strip_prefix("https://schema.org/")
+                .or_else(|| s.trim().strip_prefix("http://schema.org/"))
+                .or_else(|| s.trim().strip_prefix("schema:"))
+                .unwrap_or(s.trim());
+            matches!(
+                trimmed,
+                "ImageObject" | "VideoObject" | "AudioObject" | "MediaObject"
+            )
+        }
+        serde_json::Value::Array(items) => items.iter().any(is_schema_media_type),
+        _ => false,
+    }
+}
+
+fn collect_ld_json_media(
+    node: &serde_json::Value,
+    in_img_prop: bool,
+    depth: usize,
+    push: &mut impl FnMut(&str),
+) {
+    if depth > 16 {
+        return;
+    }
+    match node {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_ld_json_media(item, in_img_prop, depth + 1, push);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let push_val = |v: &serde_json::Value, push: &mut dyn FnMut(&str)| match v {
+                serde_json::Value::String(s) => push(s),
+                serde_json::Value::Array(arr) => {
+                    for elem in arr {
+                        if let serde_json::Value::String(s) = elem {
+                            push(s);
+                        }
+                    }
+                }
+                _ => {}
+            };
+            if map.get("@type").is_some_and(is_schema_media_type) {
+                for key in ["contentUrl", "embedUrl", "thumbnailUrl"] {
+                    if let Some(v) = map.get(key) {
+                        push_val(v, push);
+                    }
+                }
+                if in_img_prop && !map.contains_key("contentUrl") {
+                    if let Some(v) = map.get("url") {
+                        push_val(v, push);
+                    }
+                }
+            }
+            if map.contains_key("@type") || map.contains_key("@context") {
+                for key in ["image", "thumbnailUrl"] {
+                    if let Some(v) = map.get(key) {
+                        push_val(v, push);
+                    }
+                }
+            }
+            for (k, v) in map {
+                if v.is_object() || v.is_array() {
+                    let img_ctx = matches!(k.as_str(), "image" | "thumbnail" | "logo");
+                    collect_ld_json_media(v, img_ctx, depth + 1, push);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Tier 1 media collection (#232): static scan of the downloaded HTML for
 /// the same attribute set the browser-tier probe reads — img src + lazyload
-/// attrs + srcset largest candidate, og:image, video/audio sources + poster —
-/// resolved against `<base href>` and `base_url` (HTML5 §4.2.3).
+/// attrs + srcset largest candidate, picture sources, OpenGraph/Twitter media
+/// meta, preload/image_src links, Schema.org JSON-LD MediaObjects, and
+/// video/audio sources + poster — resolved against `<base href>` and `base_url`
+/// (HTML5 §4.2.3).
 fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
     use crate::htmlq::{ElementRef, Html, Selector};
     let doc = Html::parse_document(html);
     let eff_base = crate::html_md::effective_document_base(&doc, base_url);
     let push_resolved = |raw: &str, out: &mut Vec<String>| {
-        let resolved = crate::html_md::resolve_url_against(raw, eff_base.as_ref())
-            .unwrap_or_else(|| raw.to_string());
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with("blob:") {
+            return;
+        }
+        let resolved = crate::html_md::resolve_url_against(trimmed, eff_base.as_ref())
+            .unwrap_or_else(|| trimmed.to_string());
         out.push(resolved);
     };
     let mut urls: Vec<String> = Vec::new();
@@ -216,6 +298,54 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
             }
         }
     };
+    if let Ok(sel) = Selector::parse(
+        "meta[property='og:image'], meta[property='og:image:url'], meta[property='og:image:secure_url'], \
+         meta[name='og:image'], meta[name='twitter:image'], meta[name='twitter:image:src'], \
+         meta[property='twitter:image'], meta[property='og:video'], meta[property='og:video:url'], \
+         meta[property='og:video:secure_url'], meta[property='og:audio'], meta[property='og:audio:url'], \
+         meta[property='og:audio:secure_url']",
+    ) {
+        for el in doc.select(&sel) {
+            if let Some(c) = el.value().attr("content") {
+                push_resolved(c, &mut urls);
+            }
+        }
+    }
+    if let Ok(sel) = Selector::parse("link[rel]") {
+        for el in doc.select(&sel) {
+            let rel = el.value().attr("rel").unwrap_or_default();
+            let tokens: Vec<String> = rel
+                .split_ascii_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            if tokens.iter().any(|t| t == "image_src") {
+                take(&el, &["href"], &mut urls);
+            } else if tokens.iter().any(|t| t == "preload") {
+                let as_attr = el
+                    .value()
+                    .attr("as")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(as_attr.as_str(), "image" | "video" | "audio") {
+                    take_largest_candidate(&el, &["imagesrcset"], &mut urls);
+                    take(&el, &["href"], &mut urls);
+                }
+            }
+        }
+    }
+    if let Ok(sel) = Selector::parse("script[type='application/ld+json']") {
+        for el in doc.select(&sel) {
+            let raw_json: String = el.text().collect();
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                collect_ld_json_media(&parsed, false, 0, &mut |u| push_resolved(u, &mut urls));
+            }
+        }
+    }
+    if let Ok(sel) = Selector::parse("video, audio, video source, audio source") {
+        for el in doc.select(&sel) {
+            take(&el, &["src", "data-src", "poster"], &mut urls);
+        }
+    }
     if let Ok(sel) = Selector::parse("img") {
         for el in doc.select(&sel) {
             take(
@@ -226,16 +356,10 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
             take_largest_candidate(&el, &["srcset", "data-srcset"], &mut urls);
         }
     }
-    if let Ok(sel) = Selector::parse("meta[property='og:image'], meta[name='og:image']") {
+    if let Ok(sel) = Selector::parse("picture source") {
         for el in doc.select(&sel) {
-            if let Some(c) = el.value().attr("content") {
-                push_resolved(c, &mut urls);
-            }
-        }
-    }
-    if let Ok(sel) = Selector::parse("video, audio, video source, audio source") {
-        for el in doc.select(&sel) {
-            take(&el, &["src", "data-src", "poster"], &mut urls);
+            take_largest_candidate(&el, &["srcset", "data-srcset"], &mut urls);
+            take(&el, &["src"], &mut urls);
         }
     }
     finalize_media(urls)
@@ -622,6 +746,58 @@ mod tests {
         // og:image appeared twice in the head — must come out once.
         let set: std::collections::HashSet<&String> = m.iter().collect();
         assert_eq!(set.len(), m.len());
+    }
+
+    #[test]
+    fn collect_media_discovers_ld_json_preload_links_and_picture_sources() {
+        let html = r#"<html><head>
+            <link rel="preload" as="image" href="/hero.webp" imagesrcset="https://cdn.example.com/c_fill,w_800/hero.webp 800w, https://cdn.example.com/c_fill,w_1600/hero.webp 1600w">
+            <link rel="preload" as="script" href="/app.js">
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@type": "ImageObject",
+              "url": "https://site.example.com/photos/42",
+              "contentUrl": "https://cdn.example.com/photos/42-original.jpeg",
+              "thumbnailUrl": "https://cdn.example.com/photos/42-thumb.jpeg"
+            }
+            </script>
+          </head><body>
+            <picture>
+              <source type="image/avif" srcset="https://cdn.example.com/pic-small.avif 1x, https://cdn.example.com/pic-hd.avif 2x">
+              <img src="https://cdn.example.com/pic-fallback.jpg">
+            </picture>
+          </body></html>"#;
+        let base = url::Url::parse("https://site.example.com/photos/42").unwrap();
+        let m = collect_media(html, Some(&base));
+        assert!(
+            m.contains(&"https://cdn.example.com/c_fill,w_1600/hero.webp".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.contains(&"https://site.example.com/hero.webp".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.contains(&"https://cdn.example.com/photos/42-original.jpeg".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.contains(&"https://cdn.example.com/photos/42-thumb.jpeg".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.contains(&"https://cdn.example.com/pic-hd.avif".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            !m.contains(&"https://site.example.com/app.js".to_string()),
+            "non-media preload must not enter media: {m:?}"
+        );
+        assert!(
+            !m.contains(&"https://site.example.com/photos/42".to_string()),
+            "ImageObject page url must not pollute media when contentUrl exists: {m:?}"
+        );
     }
 
     // ---- is_content_sufficient ----

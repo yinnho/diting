@@ -393,6 +393,7 @@ impl DomTree {
                 // different node — its scroll offset must not follow it.
                 inner.scroll_offsets.remove(&id);
                 inner.open_popovers.remove(&id);
+                inner.defined_custom_elements.remove(&id);
             }
         }
     }

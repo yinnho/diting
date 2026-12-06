@@ -745,10 +745,20 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let target_v = args.get(0);
-    let target_nid = Local::<v8::Object>::try_from(target_v)
-        .ok()
-        .and_then(|o| get_prop(scope, o, "_nid"))
-        .filter(|v| v.is_number());
+    let target_nid = Local::<v8::Object>::try_from(target_v).ok().and_then(|o| {
+        get_prop(scope, o, "_nid")
+            .filter(|v| v.is_number())
+            .or_else(|| {
+                let root = get_prop(scope, o, "_root")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                if get_prop(scope, root, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
+                {
+                    get_prop(scope, root, "_nid").filter(|v| v.is_number())
+                } else {
+                    None
+                }
+            })
+    });
     let Some(nid) = target_nid else {
         throw_type_error(
             scope,

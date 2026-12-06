@@ -428,7 +428,7 @@ pub(crate) fn mk_svg_anim_enum<'s>(
     attr: &str,
     kw: Option<Local<'_, v8::Object>>,
     def: i32,
-    custom: Option<Local<'_, v8::Function>>,
+    custom: Option<Local<'_, v8::Value>>,
     max: i32,
 ) -> Local<'s, v8::Object> {
     let o = new_with_proto(scope, global, "SVGAnimatedEnumeration");
@@ -442,7 +442,7 @@ pub(crate) fn mk_svg_anim_enum<'s>(
     }
     set_num(scope, bag, "def", f64::from(def));
     if let Some(c) = custom {
-        set_prop(scope, bag, "custom", c.into());
+        set_prop(scope, bag, "custom", c);
     }
     set_num(scope, bag, "max", f64::from(max));
     o
@@ -464,11 +464,19 @@ fn anim_enum_read<'s>(
         let ov = get_num(scope, bag, "ov").unwrap_or(f64::from(def));
         return v8::Number::new(scope, ov).into();
     };
-    if let Some(custom_fn) =
-        get_prop(scope, bag, "custom").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(res) = custom_fn.call(scope, global.into(), &[el.into()]) {
-            return res;
+    if let Some(custom_v) = get_prop(scope, bag, "custom").filter(|v| !v.is_null_or_undefined()) {
+        if custom_v.int32_value(scope) == Some(1) {
+            let code = match el_get_attr(scope, el, "orient").as_deref() {
+                Some("auto") => 1,
+                Some("auto-start-reverse") => 0,
+                _ => 2,
+            };
+            return v8::Integer::new(scope, code).into();
+        }
+        if let Ok(custom_fn) = Local::<v8::Function>::try_from(custom_v) {
+            if let Some(res) = custom_fn.call(scope, global.into(), &[el.into()]) {
+                return res;
+            }
         }
     }
     let attr = get_prop(scope, bag, "attr")
@@ -589,7 +597,7 @@ unsafe extern "C" fn cb_mk_anim_enum(info: *const FunctionCallbackInfo) {
         .ok()
         .filter(|v| !v.is_function());
     let def = args.get(3).int32_value(scope).unwrap_or(0);
-    let custom = Local::<v8::Function>::try_from(args.get(4)).ok();
+    let custom = Some(args.get(4)).filter(|v| !v.is_null_or_undefined());
     let max = args.get(5).int32_value(scope).unwrap_or(0);
     rv.set(mk_svg_anim_enum(scope, global, el, &attr, kw, def, custom, max).into());
 }

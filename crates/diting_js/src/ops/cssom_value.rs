@@ -266,12 +266,23 @@ fn computed_box(
                     return Some(Some(ua.to_string()));
                 }
             }
+            let blockified = matches!(
+                s.position,
+                Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
+            ) || s.float_side.is_some();
             Some(
                 match s.display {
+                    Some(Display::Inline) if s.display_contents => "contents",
+                    Some(Display::Inline) if !blockified && s.display_inline_list_item => {
+                        "inline list-item"
+                    }
                     Some(Display::Inline) => "inline",
                     Some(Display::InlineBlock) => "inline-block",
+                    Some(Display::Flex) if !blockified && s.display_inline_flex => "inline-flex",
                     Some(Display::Flex) => "flex",
+                    Some(Display::Grid) if !blockified && s.display_inline_grid => "inline-grid",
                     Some(Display::Grid) => "grid",
+                    Some(Display::Table) if !blockified && s.display_inline_table => "inline-table",
                     Some(Display::Table) => "table",
                     Some(Display::TableRow) => "table-row",
                     Some(Display::TableCell) => "table-cell",

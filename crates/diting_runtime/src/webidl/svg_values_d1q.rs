@@ -260,7 +260,12 @@ pub(crate) fn el_get_attr(
     attr: &str,
 ) -> Option<String> {
     let ak = v8_str(scope, attr);
-    let v = call_method(scope, el, "getAttribute", &[ak.into()])?;
+    let v = if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::get_element_attr_native(scope, global, el, ak.into())?
+    } else {
+        call_method(scope, el, "getAttribute", &[ak.into()])?
+    };
     if v.is_null_or_undefined() {
         return None;
     }
@@ -290,12 +295,22 @@ pub(crate) fn el_set_attr(
 ) {
     let ak = v8_str(scope, attr);
     let vv = v8_str(scope, val);
-    let _ = call_method(scope, el, "setAttribute", &[ak.into(), vv.into()]);
+    if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::set_element_attr_native(scope, global, el, ak.into(), vv.into());
+    } else {
+        let _ = call_method(scope, el, "setAttribute", &[ak.into(), vv.into()]);
+    }
 }
 
 pub(crate) fn el_rm_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, attr: &str) {
     let ak = v8_str(scope, attr);
-    let _ = call_method(scope, el, "removeAttribute", &[ak.into()]);
+    if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::remove_element_attr_native(scope, global, el, ak.into());
+    } else {
+        let _ = call_method(scope, el, "removeAttribute", &[ak.into()]);
+    }
 }
 
 pub(crate) fn el_has_attr(
@@ -304,9 +319,14 @@ pub(crate) fn el_has_attr(
     attr: &str,
 ) -> bool {
     let ak = v8_str(scope, attr);
-    call_method(scope, el, "hasAttribute", &[ak.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
+    if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::has_element_attr_native(scope, global, el, ak.into())
+    } else {
+        call_method(scope, el, "hasAttribute", &[ak.into()])
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
+    }
 }
 
 // ---------- SVG Number / Length / Angle grammar -----------------------------

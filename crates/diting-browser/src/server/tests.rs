@@ -686,6 +686,77 @@ mod media_manifest {
         // Probe returned a non-string (page died mid-eval): empty, not panic.
         assert!(crate::server::media_from_eval(Value::Bool(true)).is_empty());
     }
+
+    #[test]
+    fn browser_media_probe_handles_comma_srcset_preload_and_ld_json() {
+        use crate::server::do_fetch;
+        use crate::server::test_util::{net_env_guard, recording_server};
+        use crate::{FetchRequest, OutputFormat, RenderTier};
+
+        let _net = net_env_guard();
+        let html = r#"<html><head>
+            <link rel="preload" as="image" href="/preload-banner.webp">
+            <link rel="preload" as="script" href="/ignore-me.js">
+            <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"ImageObject","url":"http://127.0.0.1/photo/99","contentUrl":"https://images.example.org/photos/99/original.jpeg"}
+            </script>
+          </head><body>
+            <img srcset="https://images.example.org/photo?crop=faces,focalpoint&w=640 640w, https://images.example.org/photo?crop=faces,focalpoint&w=1920 1920w" src="/fallback.jpg">
+            <p>Gallery item body</p>
+          </body></html>"#;
+        let (port, _hits) = recording_server(&[("GET /gallery", html)]);
+        let resp = do_fetch(FetchRequest {
+            url: format!("http://127.0.0.1:{port}/gallery"),
+            format: OutputFormat::Markdown,
+            selector: None,
+            wait_secs: None,
+            wait_until: None,
+            timeout_ms: None,
+            use_proxy: false,
+            cookies: vec![],
+            max_chars: 50_000,
+            auto_bypass_challenge: false,
+            render_tier: RenderTier::Browser,
+            tls_fingerprint: None,
+            js_extract: None,
+            sanitize: true,
+            capture_xhr: None,
+            layout: false,
+            resources: false,
+        })
+        .unwrap();
+
+        assert!(
+            resp.media
+                .contains(&"https://images.example.org/photos/99/original.jpeg".to_string()),
+            "JSON-LD ImageObject.contentUrl missing: {:?}",
+            resp.media
+        );
+        assert!(
+            resp.media.contains(
+                &"https://images.example.org/photo?crop=faces,focalpoint&w=1920".to_string()
+            ),
+            "comma-bearing srcset URL corrupted or missing: {:?}",
+            resp.media
+        );
+        assert!(
+            resp.media
+                .contains(&format!("http://127.0.0.1:{port}/preload-banner.webp")),
+            "preload image missing: {:?}",
+            resp.media
+        );
+        assert!(
+            !resp.media.iter().any(|u| u.ends_with("focalpoint&w=640")
+                && !u.starts_with("https://images.example.org/")),
+            "comma inside srcset URL must never split into bogus relative path: {:?}",
+            resp.media
+        );
+        assert!(
+            !resp.media.iter().any(|u| u.ends_with("/ignore-me.js")),
+            "preload as=script must not enter media: {:?}",
+            resp.media
+        );
+    }
 }
 
 /// #279 cost knobs: `layout` / `resources` on /fetch. Default posture must

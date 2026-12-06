@@ -9,8 +9,8 @@ const LAZY_SOURCE_ATTRIBUTES: [&str; 3] = ["data-src", "data-lazy-src", "data-or
 pub fn resource_url_attributes(tag: &str) -> impl Iterator<Item = &'static str> {
     let (standard, lazy): (&[&str], bool) = match tag {
         "a" => (&["href"], false),
-        "img" => (&["src", "srcset", "data-srcset"], true),
-        "source" | "audio" | "iframe" => (&["src"], true),
+        "img" | "source" => (&["src", "srcset", "data-srcset"], true),
+        "audio" | "iframe" => (&["src"], true),
         "video" => (&["src", "poster"], true),
         _ => (&[], false),
     };
@@ -25,11 +25,16 @@ pub fn resource_url_attributes(tag: &str) -> impl Iterator<Item = &'static str> 
         .chain(LAZY_SOURCE_ATTRIBUTES.into_iter().take(lazy_count))
 }
 
-/// Resolve the primary image resource, preferring responsive `srcset` over
-/// fallback `src` and private lazy-loading attributes.
-pub(crate) fn source<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<&str> {
+/// Resolve the primary image resource, preferring responsive `<picture><source
+/// srcset>` / `<img srcset>` over fallback `src` and lazy-loading attributes.
+pub(crate) fn source<'a, D: Dom + ?Sized>(
+    dom: &'a D,
+    node: D::NodeId,
+    picture_source: Option<&'a str>,
+) -> Option<&'a str> {
     dom.attribute(node, "srcset")
         .and_then(largest_srcset_candidate)
+        .or(picture_source)
         .or_else(|| direct_attribute(dom, node, "src", true))
         .or_else(|| {
             dom.attribute(node, "data-srcset")
@@ -40,6 +45,41 @@ pub(crate) fn source<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<&str> 
                 .into_iter()
                 .find_map(|name| direct_attribute(dom, node, name, true))
         })
+}
+
+/// Inspect direct `<source>` children of a `<picture>` element in document
+/// order per HTML5 §4.8.1 and return the highest-resolution candidate from the
+/// first `<source>` with a valid image `srcset`.
+pub(crate) fn picture_source<D: Dom + ?Sized>(
+    dom: &D,
+    picture: D::NodeId,
+    depth: usize,
+    limit: usize,
+) -> Option<&str> {
+    if depth + 1 >= limit {
+        return None;
+    }
+    for child in dom.children(picture) {
+        if dom.node_kind(child) != NodeKind::Element("source") {
+            continue;
+        }
+        if let Some(mime) = dom.attribute(child, "type").map(str::trim) {
+            if !mime.is_empty() && !mime.to_ascii_lowercase().starts_with("image/") {
+                continue;
+            }
+        }
+        if let Some(best) = dom
+            .attribute(child, "srcset")
+            .and_then(largest_srcset_candidate)
+            .or_else(|| {
+                dom.attribute(child, "data-srcset")
+                    .and_then(largest_srcset_candidate)
+            })
+        {
+            return Some(best);
+        }
+    }
+    None
 }
 
 fn direct_source<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<&str> {

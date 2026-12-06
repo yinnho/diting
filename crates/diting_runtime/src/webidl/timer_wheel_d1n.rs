@@ -350,6 +350,23 @@ pub(super) fn op_sleep<'s>(
     Local::<v8::Object>::try_from(pr).ok()
 }
 
+pub(super) fn promise_then_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    pr_obj: Local<'_, v8::Object>,
+    on_fulfilled: Local<'_, v8::Value>,
+    on_rejected: Local<'_, v8::Value>,
+) {
+    if let (Ok(pr), Ok(f1), Ok(f2)) = (
+        Local::<v8::Promise>::try_from(Local::<v8::Value>::from(pr_obj)),
+        Local::<v8::Function>::try_from(on_fulfilled),
+        Local::<v8::Function>::try_from(on_rejected),
+    ) {
+        let _ = pr.then2(scope, f1, f2);
+    } else {
+        let _ = call_method(scope, pr_obj, "then", &[on_fulfilled, on_rejected]);
+    }
+}
+
 pub(super) fn timer_arm_patrol(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -372,7 +389,7 @@ pub(super) fn timer_arm_patrol(
         op_sleep(scope, global, 1500.0),
         make_native_fn(scope, cb_tb_wake_or_patrol, "", 0, Some(cfg.into())),
     ) {
-        let _ = call_method(scope, pr, "then", &[next.into(), next.into()]);
+        promise_then_native(scope, pr, next.into(), next.into());
     }
 }
 
@@ -604,7 +621,7 @@ pub(super) fn timer_arm_next(
                 make_native_fn(tc, cb_tb_wake_or_patrol, "", 0, Some(wcfg.into())),
                 make_native_fn(tc, cb_tb_wake_or_patrol, "", 0, Some(rcfg.into())),
             ) {
-                let _ = call_method(tc, pr, "then", &[wcb.into(), rcb.into()]);
+                promise_then_native(tc, pr, wcb.into(), rcb.into());
             }
         }
         if tc.has_caught() {
@@ -754,7 +771,7 @@ pub(super) fn mt_arm(
         .get_index(scope, ST_NOOP)
         .unwrap_or_else(|| v8::undefined(scope).into());
     if let (Some(pr), Some(d0)) = (op_sleep(scope, global, 0.0), chain.get_index(scope, 4)) {
-        let _ = call_method(scope, pr, "then", &[d0, noop]);
+        promise_then_native(scope, pr, d0, noop);
     }
     let pcfg = v8::Array::new(scope, 2);
     pcfg.set_index(scope, 0, slot_v);
@@ -763,7 +780,7 @@ pub(super) fn mt_arm(
         op_sleep(scope, global, 1500.0),
         make_native_fn(scope, cb_tb_mt_patrol, "", 0, Some(pcfg.into())),
     ) {
-        let _ = call_method(scope, pr, "then", &[pcb.into(), noop]);
+        promise_then_native(scope, pr, pcb.into(), noop);
     }
 }
 
@@ -1011,7 +1028,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         sc_set_idx_i32(scope, sc, SC_MT_DEFERS, def);
         let wait = if def > 8 { 4.0 } else { 0.0 };
         if let (Some(pr), Some(d0)) = (op_sleep(scope, global, wait), chain.get_index(scope, 4)) {
-            let _ = call_method(scope, pr, "then", &[d0, noop]);
+            promise_then_native(scope, pr, d0, noop);
         }
         return;
     }

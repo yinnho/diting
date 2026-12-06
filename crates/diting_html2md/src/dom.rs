@@ -49,6 +49,16 @@ pub trait Dom {
         false
     }
 
+    /// Directional leading inline gap (e.g. CSS `margin-inline-start > 0`).
+    fn has_leading_text_boundary(&self, node: Self::NodeId) -> bool {
+        self.has_text_boundary(node)
+    }
+
+    /// Directional trailing inline gap (e.g. CSS `margin-inline-end > 0`).
+    fn has_trailing_text_boundary(&self, node: Self::NodeId) -> bool {
+        self.has_text_boundary(node)
+    }
+
     /// Adapters that already inventory elements can skip fragment-link
     /// collection when none exist.
     fn may_have_fragment_links(&self) -> bool {

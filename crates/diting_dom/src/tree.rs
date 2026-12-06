@@ -310,6 +310,9 @@ pub(crate) struct DomTreeInner {
     /// Elements currently in the popover `showing` state (`showPopover()`),
     /// matching `:popover-open` and exempt from the `[popover]` UA `display: none`.
     pub(crate) open_popovers: HashSet<NodeId>,
+    /// Autonomous custom elements upgraded or constructed via `CustomElementRegistry`
+    /// (`custom` state in HTML §4.13.6), matching `:defined`.
+    pub(crate) defined_custom_elements: HashSet<NodeId>,
     /// Per-node element-scroller offsets (scrollTop/scrollLeft mirrors,
     /// sticky v2). Truth lives HERE, not in a JsState map: NodeId slots are
     /// recycled through `free_list`, so a side table that outlives its node
@@ -400,6 +403,7 @@ impl DomTree {
                 css_target: String::new(),
                 selection: None,
                 open_popovers: HashSet::new(),
+                defined_custom_elements: HashSet::new(),
                 scroll_offsets: HashMap::new(),
                 scroll_gen: 0,
                 epoch_gen: 0,

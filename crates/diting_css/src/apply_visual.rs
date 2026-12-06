@@ -101,7 +101,9 @@ pub(crate) fn apply_display(
             };
             style.webkit_box = webkit_box;
             style.display_from_ua = false;
+            style.display_inline_flex = matches!(v_norm, "inline-flex" | "inline flex");
             style.display_inline_grid = matches!(v_norm, "inline-grid" | "inline grid");
+            style.display_inline_table = matches!(v_norm, "inline-table" | "inline table");
             style.display_contents = v_norm == "contents";
             style.display_inline_list_item = matches!(
                 v_norm,

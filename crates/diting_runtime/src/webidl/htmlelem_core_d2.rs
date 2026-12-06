@@ -735,7 +735,9 @@ unsafe extern "C" fn cb_simple_attr_set(info: *const FunctionCallbackInfo) {
     let Some(ak) = read_patch_slot(scope, args.data()) else {
         return;
     };
-    let _ = call_method(scope, args.this(), "setAttribute", &[ak, args.get(0)]);
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_d2::set_element_attr_native(scope, global, this, ak, args.get(0));
 }
 
 const ANCHOR_PARTS: [&str; 10] = [
@@ -788,9 +790,9 @@ unsafe extern "C" fn cb_img_src_set(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
-    let _ = call_method(scope, this, "setAttribute", &[sk.into(), v]);
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
     if v.boolean_value(scope) {
-        let global = scope.get_current_context().global(scope);
         if let Some(wm) = get_prop(scope, global, "__diting_imgState")
             .and_then(|x| Local::<v8::Object>::try_from(x).ok())
         {
@@ -812,11 +814,11 @@ unsafe extern "C" fn cb_media_src_set(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
-    let _ = call_method(scope, this, "setAttribute", &[sk.into(), v]);
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
     if v.is_string() {
         let s = v.to_rust_string_lossy(scope);
         if s.starts_with("blob:") {
-            let global = scope.get_current_context().global(scope);
             if let Some(ms) = get_prop(scope, global, "__mediaSources")
                 .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                 .and_then(|m| get_prop(scope, m, &s))
@@ -836,11 +838,11 @@ unsafe extern "C" fn cb_script_src_set(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
-    let _ = call_method(scope, this, "setAttribute", &[sk.into(), v]);
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
     if v.boolean_value(scope)
         && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
     {
-        let global = scope.get_current_context().global(scope);
         v8::tc_scope!(let tc, scope);
         let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
     }

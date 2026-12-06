@@ -28,10 +28,14 @@ pub struct ComputedStyle {
     /// UA display for those tags (table→table, li→list-item, ...) without
     /// the layout engine needing table/list box types (obscura #771).
     pub display_from_ua: bool,
+    /// True when authored `display: inline-flex` mapped onto `Display::Flex`.
+    pub display_inline_flex: bool,
     /// True when authored `display: inline-grid` mapped onto `Display::Grid`
     /// so Markdown export can distinguish inline-grid (inline boundaries) from
     /// block-level grid (block children) without changing taffy layout.
     pub display_inline_grid: bool,
+    /// True when authored `display: inline-table` mapped onto `Display::Table`.
+    pub display_inline_table: bool,
     /// True when authored `display: contents` mapped onto `Display::Inline`
     /// so callers can distinguish boxless contents wrappers from inline boxes.
     pub display_contents: bool,

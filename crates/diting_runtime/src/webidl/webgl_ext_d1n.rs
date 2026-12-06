@@ -24,6 +24,7 @@ pub(super) const ST_SH_SRC: u32 = 8;
 pub(super) const ST_SH_COMPILED: u32 = 9;
 pub(super) const ST_OBJ_PROTOS: u32 = 10;
 pub(super) const ST_CE_SM: u32 = 11;
+pub(super) const ST_SH_TYPE: u32 = 12;
 
 pub(crate) fn webgl_ext_d1n_external_refs() -> [RawCb; 5] {
     [
@@ -960,7 +961,7 @@ pub(super) fn alloc_webgl_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Array>, Local<'s, v8::Value>)> {
-    let st = v8::Array::new(scope, 12);
+    let st = v8::Array::new(scope, 13);
     for idx in [
         ST_CANVAS_MAP,
         ST_BASE_OF,
@@ -970,6 +971,7 @@ pub(super) fn alloc_webgl_state<'s>(
         ST_XST,
         ST_SH_SRC,
         ST_CE_SM,
+        ST_SH_TYPE,
     ] {
         let wm = new_weak_map(scope, global)?;
         st.set_index(scope, idx, wm.into());

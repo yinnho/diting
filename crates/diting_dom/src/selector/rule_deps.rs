@@ -185,7 +185,8 @@ impl RuleDeps {
                 | PseudoClass::FocusVisible
                 | PseudoClass::FocusWithin
                 | PseudoClass::Target
-                | PseudoClass::PopoverOpen => self.state = true,
+                | PseudoClass::PopoverOpen
+                | PseudoClass::Defined => self.state = true,
                 PseudoClass::Enabled
                 | PseudoClass::Disabled
                 | PseudoClass::Checked

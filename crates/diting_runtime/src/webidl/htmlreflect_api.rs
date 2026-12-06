@@ -223,7 +223,13 @@ unsafe extern "C" fn cb_tok_set(info: *const FunctionCallbackInfo) {
         return;
     };
     let sv = v8::String::new(scope, &s).unwrap();
-    let _ = call_m(scope, args.this(), "setAttribute", &[attr_v, sv.into()]);
+    let this = args.this();
+    if super::blob_form_d1e::get_prop(scope, this, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::set_element_attr_native(scope, global, this, attr_v, sv.into());
+    } else {
+        let _ = call_m(scope, this, "setAttribute", &[attr_v, sv.into()]);
+    }
 }
 
 // 0=null, 1="fieldset", 2="output", 3="textarea"

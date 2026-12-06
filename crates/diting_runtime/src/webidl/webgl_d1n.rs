@@ -11,7 +11,7 @@ use super::value_families::{call_method, is_instance_of_global, object_create};
 use super::webgl_ext_d1n::{
     alloc_webgl_state, get_state, gl_base, gl_x_state, install_webgl_ext_and_event, st_obj, wm_has,
     ws_add, ST_ATTRS, ST_BASE_OF, ST_CANVAS_MAP, ST_COLOR_SPACE, ST_SH_COMPILED, ST_SH_SRC,
-    ST_XR_PROMISE,
+    ST_SH_TYPE, ST_XR_PROMISE,
 };
 use super::webgl_tables_d1n::{
     GL_CONSTS1, GL_CONSTS2, GL_EXTS1, GL_EXTS2, GL_METHODS1, GL_METHODS2,
@@ -554,6 +554,47 @@ unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
             set_prop(scope, out, "xrCompatible", v_xr.into());
             rv.set(out.into());
         }
+        10 => {
+            // createShader(type)
+            let o = gl_handle(scope, global, "WebGLShader");
+            if let Some(st) = get_state(scope, slot_v) {
+                if let Some(type_map) = st_obj(scope, st, ST_SH_TYPE) {
+                    let ty = args.get(0).uint32_value(scope).unwrap_or(0x8B31);
+                    let tv = v8::Integer::new_from_unsigned(scope, ty);
+                    wm_set(scope, type_map, o.into(), tv.into());
+                }
+            }
+            rv.set(o.into());
+        }
+        11 => {
+            // getProgramParameter(program, pname)
+            let pname = args.get(1).uint32_value(scope).unwrap_or(0);
+            let out: Local<v8::Value> = match pname {
+                0x8B80 => v8::Boolean::new(scope, false).into(),
+                0x8B82 | 0x8B83 | 0x91B1 => v8::Boolean::new(scope, true).into(),
+                0x8B85 | 0x8B86 | 0x8B89 | 0x8A36 | 0x8C83 => v8::Integer::new(scope, 0).into(),
+                0x8C7F => v8::Integer::new(scope, 0x8C8D).into(),
+                _ => v8::null(scope).into(),
+            };
+            rv.set(out);
+        }
+        12 => {
+            // getShaderParameter(shader, pname)
+            let pname = args.get(1).uint32_value(scope).unwrap_or(0);
+            let out: Local<v8::Value> = match pname {
+                0x8B80 => v8::Boolean::new(scope, false).into(),
+                0x8B81 | 0x91B1 => v8::Boolean::new(scope, true).into(),
+                0x8B4F => {
+                    let recorded = get_state(scope, slot_v)
+                        .and_then(|st| st_obj(scope, st, ST_SH_TYPE))
+                        .and_then(|tm| wm_get(scope, tm, args.get(0)))
+                        .filter(|v| v.is_number());
+                    recorded.unwrap_or_else(|| v8::Integer::new(scope, 0x8B31).into())
+                }
+                _ => v8::null(scope).into(),
+            };
+            rv.set(out);
+        }
         _ => {}
     }
 }
@@ -950,7 +991,6 @@ fn make_gl_ret_fn<'s>(
 ) -> Option<Local<'s, v8::Function>> {
     let creator_cls = match m {
         "createBuffer" => Some("WebGLBuffer"),
-        "createShader" => Some("WebGLShader"),
         "createProgram" => Some("WebGLProgram"),
         "createTexture" => Some("WebGLTexture"),
         "createFramebuffer" => Some("WebGLFramebuffer"),
@@ -968,7 +1008,9 @@ fn make_gl_ret_fn<'s>(
         return make_native_fn(scope, cb_gl_handle_creator, m, 0, Some(cs.into()));
     }
     let kind = match m {
-        "getProgramParameter" | "getShaderParameter" => Some(0),
+        "createShader" => Some(10),
+        "getProgramParameter" => Some(11),
+        "getShaderParameter" => Some(12),
         "getAttribLocation"
         | "getFramebufferAttachmentParameter"
         | "getRenderbufferParameter"

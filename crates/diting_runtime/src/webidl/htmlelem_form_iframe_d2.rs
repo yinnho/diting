@@ -791,14 +791,11 @@ fn build_iframe_doc_win(
     let Some(iwin) = win_ctor.new_instance(scope, &[idoc.into(), uv.into(), el.into()]) else {
         return;
     };
-    if use_def_hidden {
-        def_own_hidden(scope, el, "_iframeDoc", idoc.into());
-        def_own_hidden(scope, el, "_iframeWin", iwin.into());
-    } else {
-        set_prop(scope, el, "_iframeDoc", idoc.into());
-        set_prop(scope, el, "_iframeWin", iwin.into());
+    def_own_hidden(scope, el, "_iframeDoc", idoc.into());
+    def_own_hidden(scope, el, "_iframeWin", iwin.into());
+    if !use_def_hidden {
         let nl = v8::null(scope);
-        set_prop(scope, el, "_iframeXWin", nl.into());
+        def_own_hidden(scope, el, "_iframeXWin", nl.into());
     }
 }
 
@@ -883,8 +880,10 @@ pub(crate) fn load_iframe_src_impl(
             return;
         }
         let seq = cur_seq + 1.0;
-        set_num(scope, el, "_iframeLoadSeq", seq);
-        set_str(scope, el, "_iframeLoadUrl", "about:srcdoc");
+        let seq_num = v8::Number::new(scope, seq);
+        let sd_url = v8_str(scope, "about:srcdoc");
+        def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
+        def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
         v8::tc_scope!(let tc, scope);
         build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
         let pwin = get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
@@ -935,8 +934,10 @@ pub(crate) fn load_iframe_src_impl(
         return;
     }
     let seq = cur_seq + 1.0;
-    set_num(scope, el, "_iframeLoadSeq", seq);
-    set_str(scope, el, "_iframeLoadUrl", &full_url);
+    let seq_num = v8::Number::new(scope, seq);
+    let fu_s = v8_str(scope, &full_url);
+    def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
+    def_own_hidden(scope, el, "_iframeLoadUrl", fu_s.into());
     let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
     let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
     let page_origin = page_origin_str(scope, global);
@@ -1213,7 +1214,8 @@ unsafe extern "C" fn cb_iframe_src_set(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
-    let _ = call_method(scope, this, "setAttribute", &[sk.into(), v]);
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
     if v.boolean_value(scope) {
         let Some(vs_js) = v.to_string(scope) else {
             return;
@@ -1223,7 +1225,6 @@ unsafe extern "C" fn cb_iframe_src_set(info: *const FunctionCallbackInfo) {
             && (get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
                 || in_iframe_doc(scope, this))
         {
-            let global = scope.get_current_context().global(scope);
             load_iframe_src_impl(scope, global, this, &vs, true);
         }
     }
@@ -1251,12 +1252,12 @@ unsafe extern "C" fn cb_iframe_srcdoc_set(info: *const FunctionCallbackInfo) {
         return;
     }
     let sk = v8_str(scope, "srcdoc");
-    let _ = call_method(scope, this, "setAttribute", &[sk.into(), v]);
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
     let is_conn = get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope));
     if !is_conn && in_iframe_doc(scope, this) {
         let nl = v8::null(scope);
-        set_prop(scope, this, "_iframeLoadUrl", nl.into());
-        let global = scope.get_current_context().global(scope);
+        def_own_hidden(scope, this, "_iframeLoadUrl", nl.into());
         load_iframe_src_impl(scope, global, this, "about:srcdoc", false);
     }
 }

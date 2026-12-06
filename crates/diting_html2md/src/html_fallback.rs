@@ -162,6 +162,7 @@ enum Task<Id, Children> {
     MathSiblings(Children, usize, TextMode),
     Close(String),
     EndTable,
+    EndPicture,
     Fallback(String, usize),
     Literal(&'static str),
 }
@@ -195,12 +196,16 @@ pub(crate) fn render<D: Dom + ?Sized>(
     let mut output = String::new();
     let mut content = crate::content::Content::default();
     let mut table_modes = Vec::new();
+    let mut picture_sources = Vec::new();
     let mut tasks = vec![Task::Node(root, depth, TextMode::Normal)];
     while let Some(task) = tasks.pop() {
         match task {
             Task::Literal(value) => output.push_str(value),
             Task::EndTable => {
                 table_modes.pop();
+            }
+            Task::EndPicture => {
+                picture_sources.pop();
             }
             Task::Fallback(label, before) => {
                 if content.mark() == before {
@@ -321,6 +326,11 @@ pub(crate) fn render<D: Dom + ?Sized>(
                             table_modes.push(crate::table::is_presentational(dom, node));
                             tasks.push(Task::EndTable);
                         }
+                        if tag == "picture" {
+                            picture_sources
+                                .push(crate::media::picture_source(dom, node, depth, limit));
+                            tasks.push(Task::EndPicture);
+                        }
                         if tag == "img" {
                             let label = crate::content::image_label(dom, node);
                             let targets: Vec<_> = anchor_targets
@@ -328,7 +338,8 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                 .into_iter()
                                 .filter(|id| emitted_anchors.insert((*id).to_owned()))
                                 .collect();
-                            if let Some(src) = crate::media::source(dom, node) {
+                            let pic_src = picture_sources.last().copied().flatten();
+                            if let Some(src) = crate::media::source(dom, node, pic_src) {
                                 content.object();
                                 for id in targets.iter().skip(1) {
                                     output.push_str(&crate::anchors::markup(id));
@@ -480,7 +491,8 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                     continue;
                                 }
                                 let image_source = if name == "src" && tag == "img" {
-                                    crate::media::source(dom, node)
+                                    let pic_src = picture_sources.last().copied().flatten();
+                                    crate::media::source(dom, node, pic_src)
                                 } else {
                                     None
                                 };

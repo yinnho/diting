@@ -26,6 +26,7 @@ enum Task<'a, Id, Children> {
     EndCode,
     EndPre(Option<&'a str>),
     EndAriaHidden,
+    EndPicture,
     TableCell,
     EndTableCell,
 }
@@ -50,6 +51,7 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     anchor_targets: crate::anchors::Targets,
     emitted_anchors: HashSet<String>,
     aria_hidden_depth: usize,
+    picture_sources: Vec<Option<&'a str>>,
 }
 
 pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Options) -> String {
@@ -63,9 +65,14 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
         tables: Vec::new(),
         raw: String::new(),
         serial: 0,
-        anchor_targets: crate::anchors::referenced(dom, root, options.max_depth),
+        anchor_targets: if options.emit_anchors {
+            crate::anchors::referenced(dom, root, options.max_depth)
+        } else {
+            crate::anchors::Targets::default()
+        },
         emitted_anchors: HashSet::new(),
         aria_hidden_depth: 0,
+        picture_sources: Vec::new(),
     };
     machine.run();
     machine.take_writer().into_string()
@@ -197,6 +204,9 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 Task::EndAriaHidden => {
                     self.aria_hidden_depth = self.aria_hidden_depth.saturating_sub(1);
                 }
+                Task::EndPicture => {
+                    self.picture_sources.pop();
+                }
                 Task::TableCell => self.table_cell(),
                 Task::EndTableCell => {
                     let content = self.take_writer();
@@ -261,9 +271,13 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         if !owns_boundaries && self.dom.has_block_layout(node) {
             self.writer().layout_boundary();
             self.tasks.push(Task::LayoutBoundary);
-        } else if !owns_boundaries && self.dom.has_text_boundary(node) {
-            self.writer().text(" ");
-            self.tasks.push(Task::InlineSpace);
+        } else if !owns_boundaries {
+            if self.dom.has_leading_text_boundary(node) {
+                self.writer().text(" ");
+            }
+            if self.dom.has_trailing_text_boundary(node) {
+                self.tasks.push(Task::InlineSpace);
+            }
         }
         let tag = match self.dom.node_kind(node) {
             NodeKind::Document => {
@@ -367,10 +381,17 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     }
                 }
             }
+            "picture" => {
+                let src =
+                    crate::media::picture_source(self.dom, node, depth, self.options.max_depth);
+                self.picture_sources.push(src);
+                self.tasks.push(Task::EndPicture);
+            }
             "img" => {
                 let alt = crate::content::image_label(self.dom, node);
                 let title = self.dom.attribute(node, "title");
-                if let Some(src) = crate::media::source(self.dom, node) {
+                let pic_src = self.picture_sources.last().copied().flatten();
+                if let Some(src) = crate::media::source(self.dom, node, pic_src) {
                     self.writer().image(alt, src, title);
                 } else {
                     // A failed or absent resource must not erase its textual

@@ -22,10 +22,9 @@ use super::svg_values_d1q::{
     svg_dconst, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type,
 };
 
-pub(crate) fn svg_elements_external_refs() -> [RawCb; 27] {
+pub(crate) fn svg_elements_external_refs() -> [RawCb; 26] {
     [
         cb_el_anim_get,
-        cb_marker_orient_type,
         cb_marker_set_orient_angle,
         cb_marker_set_orient_auto,
         cb_anim_el_target_get,
@@ -189,8 +188,7 @@ unsafe extern "C" fn cb_el_anim_get(info: *const FunctionCallbackInfo) {
                     .filter(|v| !v.is_null_or_undefined())
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                 let def = get_num(scope, cfg, "def").unwrap_or(0.0) as i32;
-                let custom = get_prop(scope, cfg, "custom")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                let custom = get_prop(scope, cfg, "custom").filter(|v| !v.is_null_or_undefined());
                 let max = get_num(scope, cfg, "max").unwrap_or(0.0) as i32;
                 mk_svg_anim_enum(scope, global, Some(this_el), &attr, kw, def, custom, max).into()
             }
@@ -271,7 +269,7 @@ fn def_anim_enum(
     attr: &str,
     kw: Option<Local<'_, v8::Object>>,
     def: i32,
-    custom: Option<Local<'_, v8::Function>>,
+    custom_tag: Option<i32>,
     max: i32,
     brand: Option<&str>,
 ) {
@@ -281,8 +279,8 @@ fn def_anim_enum(
         set_prop(scope, c, "kw", k.into());
     }
     set_num(scope, c, "def", f64::from(def));
-    if let Some(cf) = custom {
-        set_prop(scope, c, "custom", cf.into());
+    if let Some(ct) = custom_tag {
+        set_num(scope, c, "custom", f64::from(ct));
     }
     set_num(scope, c, "max", f64::from(max));
     svg_dacc(scope, proto, prop, cb_el_anim_get, None, Some(c.into()));
@@ -302,24 +300,6 @@ fn def_anim_kind(
 }
 
 // ---------- SVGMarkerElement ------------------------------------------------
-
-unsafe extern "C" fn cb_marker_orient_type(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        rv.set(v8::Integer::new(scope, 2).into());
-        return;
-    };
-    let code = match el_get_attr(scope, el, "orient").as_deref() {
-        Some("auto") => 1,
-        Some("auto-start-reverse") => 0,
-        _ => 2,
-    };
-    rv.set(v8::Integer::new(scope, code).into());
-}
 
 unsafe extern "C" fn cb_marker_set_orient_angle(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -897,18 +877,7 @@ fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         );
         def_anim_len(scope, p, "markerWidth", 3.0, 1, false);
         def_anim_len(scope, p, "markerHeight", 3.0, 1, false);
-        let orient_fn = make_native_fn(scope, cb_marker_orient_type, "", 0, None);
-        def_anim_enum(
-            scope,
-            p,
-            "orientType",
-            "orient",
-            None,
-            2,
-            orient_fn,
-            0,
-            None,
-        );
+        def_anim_enum(scope, p, "orientType", "orient", None, 2, Some(1), 0, None);
         def_anim_kind(scope, p, "orientAngle", "orient", 2, None);
         restore_saved(scope, global, p, &saved, "viewBox");
         def_anim_kind(

@@ -503,7 +503,9 @@ pub fn cascade_element(
         style.display = Some(Display::None);
         style.display_from_ua = false;
         style.display_contents = false;
+        style.display_inline_flex = false;
         style.display_inline_grid = false;
+        style.display_inline_table = false;
         style.display_inline_list_item = false;
     }
 

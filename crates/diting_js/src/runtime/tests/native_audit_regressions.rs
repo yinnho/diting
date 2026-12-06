@@ -1072,3 +1072,131 @@ async fn webidl_arity_stub_constructors_enforce_args_and_brand_prototype() {
     assert_eq!(v["isInst"], true, "{v}");
     assert_eq!(v["availErrName"], "NotSupportedError", "{v}");
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn webgl_program_params_native_scheduler_then_and_fetch_null_body_204() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = concat!(
+                "HTTP/1.1 204 No Content\r\n",
+                "access-control-allow-origin: *\r\n",
+                "connection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body><canvas id='c'></canvas></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/index.html"));
+    let script = format!(
+        r#"async () => {{
+            // 1. WebGL program & shader parameter types (Three.js / Mapbox GL pattern)
+            const gl = document.getElementById('c').getContext('webgl2');
+            const vs = gl.createShader(gl.VERTEX_SHADER);
+            const fs = gl.createShader(gl.FRAGMENT_SHADER);
+            const prog = gl.createProgram();
+            const nUniforms = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+            const nAttribs = gl.getProgramParameter(prog, gl.ACTIVE_ATTRIBUTES);
+            const nBlocks = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORM_BLOCKS);
+            let loopIterations = 0;
+            for (let i = 0; i < nUniforms; i++) {{
+                loopIterations += gl.getActiveUniform(prog, i).name.length;
+            }}
+            const glCheck = {{
+                nUniforms,
+                nAttribs,
+                nBlocks,
+                loopIterations,
+                linkOk: gl.getProgramParameter(prog, gl.LINK_STATUS),
+                delProg: gl.getProgramParameter(prog, gl.DELETE_STATUS),
+                tfMode: gl.getProgramParameter(prog, gl.TRANSFORM_FEEDBACK_BUFFER_MODE),
+                vsType: gl.getShaderParameter(vs, gl.SHADER_TYPE) === gl.VERTEX_SHADER,
+                fsType: gl.getShaderParameter(fs, gl.SHADER_TYPE) === gl.FRAGMENT_SHADER,
+                shCompile: gl.getShaderParameter(vs, gl.COMPILE_STATUS),
+                shInvalid: gl.getShaderParameter(vs, 0xDEAD),
+            }};
+
+            // 2. Zone.js / RUM monkey-patched Promise.prototype.then calling queueMicrotask + setTimeout
+            const origThen = Promise.prototype.then;
+            let hookCalls = 0;
+            let qmRetType = typeof queueMicrotask(() => {{}});
+            let qmBadThrew = false;
+            try {{ queueMicrotask(123); }} catch (e) {{ qmBadThrew = e instanceof TypeError; }}
+            Promise.prototype.then = function(onF, onR) {{
+                hookCalls++;
+                queueMicrotask(() => {{}});
+                setTimeout(() => {{}}, 0);
+                return origThen.call(this, onF, onR);
+            }};
+            let timerFired = false;
+            let mcFired = false;
+            try {{
+                const chained = await Promise.resolve(1).then(x => x + 1);
+                if (chained !== 2) throw new Error('bad promise chain');
+                await new Promise(resolve => setTimeout(() => {{ timerFired = true; resolve(); }}, 5));
+                await new Promise(resolve => {{
+                    const mc = new MessageChannel();
+                    mc.port1.onmessage = () => {{ mcFired = true; resolve(); }};
+                    mc.port2.postMessage('ok');
+                }});
+            }} finally {{
+                Promise.prototype.then = origThen;
+            }}
+
+            // 3. Fetch 204 No Content null-body semantics + Response wrapper cloning
+            const res = await fetch('http://127.0.0.1:{port}/api/register');
+            const bodyIsNull = res.body === null;
+            const cloned = new Response(res.body, {{ status: res.status, headers: res.headers }});
+            const text = await cloned.text();
+
+            return JSON.stringify({{
+                glCheck,
+                qmRetType,
+                qmBadThrew,
+                hookCallsPositive: hookCalls > 0,
+                timerFired,
+                mcFired,
+                status204: res.status === 204 && cloned.status === 204,
+                bodyIsNull,
+                textEmpty: text === '',
+            }});
+        }}"#
+    );
+    let result = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap();
+    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["glCheck"]["nUniforms"], 0, "{v}");
+    assert_eq!(v["glCheck"]["nAttribs"], 0, "{v}");
+    assert_eq!(v["glCheck"]["nBlocks"], 0, "{v}");
+    assert_eq!(v["glCheck"]["loopIterations"], 0, "{v}");
+    assert_eq!(v["glCheck"]["linkOk"], true, "{v}");
+    assert_eq!(v["glCheck"]["delProg"], false, "{v}");
+    assert_eq!(v["glCheck"]["tfMode"], 0x8C8D, "{v}");
+    assert_eq!(v["glCheck"]["vsType"], true, "{v}");
+    assert_eq!(v["glCheck"]["fsType"], true, "{v}");
+    assert_eq!(v["glCheck"]["shCompile"], true, "{v}");
+    assert!(v["glCheck"]["shInvalid"].is_null(), "{v}");
+    assert_eq!(v["qmRetType"], "undefined", "{v}");
+    assert_eq!(v["qmBadThrew"], true, "{v}");
+    assert_eq!(v["hookCallsPositive"], true, "{v}");
+    assert_eq!(v["timerFired"], true, "{v}");
+    assert_eq!(v["mcFired"], true, "{v}");
+    assert_eq!(v["status204"], true, "{v}");
+    assert_eq!(v["bodyIsNull"], true, "{v}");
+    assert_eq!(v["textEmpty"], true, "{v}");
+}

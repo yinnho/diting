@@ -412,6 +412,7 @@ pub struct MarkdownStyle {
     pub display_none: bool,
     pub display_inline: bool,
     pub display_inline_block: bool,
+    pub display_inline_container: bool,
     pub display_inline_list_item: bool,
     pub display_flex_col: bool,
     pub display_flex_row: bool,
@@ -423,6 +424,7 @@ pub struct MarkdownStyle {
     pub visibility_collapse: bool,
     pub own_visibility: bool,
     pub hides_contents: bool,
+    pub opacity_zero: bool,
     /// True when the element is visually clipped to zero/1px area (the WCAG
     /// `.sr-only` / `.visually-hidden` pattern, `clip-path: inset(50%)`, or
     /// zero-dimension `height: 0; overflow: hidden` measure rows).
@@ -430,6 +432,8 @@ pub struct MarkdownStyle {
     /// True when an `inline-block` element has explicit width or non-zero
     /// horizontal margin, visually separating it from adjacent inline text.
     pub inline_block_has_box_spacing: bool,
+    pub margin_inline_start: bool,
+    pub margin_inline_end: bool,
     pub is_sup: bool,
     pub is_sub: bool,
 }
@@ -543,13 +547,20 @@ impl MarkdownStyle {
         let overflow_clips = overflow_x_clips && overflow_y_clips;
         let zero_box_clipped =
             (is_zero(s.width) && overflow_x_clips) || (is_zero(s.height) && overflow_y_clips);
-        let pos_len = |len: Option<Length>| {
-            matches!(len, Some(Length::Px(px)) if px > 0.0)
-                || matches!(len, Some(Length::Percent(pct)) if pct > 0.0)
+        let pos_len = |len: Option<Length>| match len {
+            Some(Length::Px(px)) => px >= 1.0,
+            Some(Length::Percent(pct)) => pct > 0.0,
+            Some(Length::Calc { percent, px }) => percent > 0.0 || px >= 1.0,
+            _ => false,
         };
-        let has_horiz_margin = pos_len(s.margin.left) || pos_len(s.margin.right);
+        let margin_inline_start = pos_len(s.margin.left);
+        let margin_inline_end = pos_len(s.margin.right);
+        let has_horiz_margin = margin_inline_start || margin_inline_end;
         let inline_block_has_box_spacing =
             display == Display::InlineBlock && (s.width.is_some() || has_horiz_margin);
+        let display_inline_container = (display == Display::Flex && s.display_inline_flex)
+            || (display == Display::Grid && s.display_inline_grid)
+            || (display == Display::Table && s.display_inline_table);
         // CSS Containment 2 §4: `content-visibility` does not apply to inline
         // flow boxes, `display: contents`, `display: none`, or table-outer/row
         // boxes (where size containment does not apply).
@@ -567,6 +578,7 @@ impl MarkdownStyle {
             display_inline: (display == Display::Inline && !s.display_inline_list_item)
                 || s.display_contents,
             display_inline_block: display == Display::InlineBlock,
+            display_inline_container,
             display_inline_list_item: s.display_inline_list_item,
             display_flex_col: is_flex_col,
             display_flex_row: display == Display::Flex && !is_flex_col,
@@ -579,6 +591,7 @@ impl MarkdownStyle {
             own_visibility: s.visibility_declared,
             hides_contents: content_visibility_applies
                 && s.content_visibility == Some(ContentVisibility::Hidden),
+            opacity_zero: s.opacity.is_some_and(|o| o <= 0.0),
             visually_clipped: (out_of_flow_positioned
                 && is_tiny(s.width)
                 && is_tiny(s.height)
@@ -587,6 +600,8 @@ impl MarkdownStyle {
                 || clip_path_collapses(s.clip_path.as_deref())
                 || (out_of_flow_positioned && clip_rect_collapses(s.clip.as_deref(), true)),
             inline_block_has_box_spacing,
+            margin_inline_start,
+            margin_inline_end,
             is_sup: s.vertical_align == Some(VerticalAlign::Super),
             is_sub: s.vertical_align == Some(VerticalAlign::Sub),
         }

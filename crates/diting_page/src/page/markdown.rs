@@ -57,20 +57,24 @@ impl Page {
             let roots = sel_roots.unwrap_or_else(|| vec![view.document()]);
             let live = LiveDom::new(&view, &frame_map, base_url.as_ref(), &roots);
 
+            let md_opts = Options {
+                emit_anchors: false,
+                ..Options::default()
+            };
             let mut parts = Vec::new();
             if let Some(style_map) = styles.as_ref() {
                 let md_dom = super::markdown_visibility::MarkdownDom::new(
                     &live, style_map, &roots, doc_el, body_el,
                 );
                 for root in roots {
-                    let md = Converter::new(Options::default()).convert(&md_dom, root);
+                    let md = Converter::new(md_opts.clone()).convert(&md_dom, root);
                     if !md.is_empty() {
                         parts.push(md);
                     }
                 }
             } else {
                 for root in roots {
-                    let md = Converter::new(Options::default()).convert(&live, root);
+                    let md = Converter::new(md_opts.clone()).convert(&live, root);
                     if !md.is_empty() {
                         parts.push(md);
                     }
@@ -1139,6 +1143,52 @@ mod tests {
                 && md.contains("IACVT veil text")
                 && !md.contains("Explicitly hidden duplicate"),
             "visibility revert/revert-layer/IACVT must inherit root veil cleanly: {md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_elements_defined_inline_flex_margins_and_opacity_zero_aria_hidden() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            x-panel { display: none; }\
+            x-panel:defined { display: block; }\
+            x-unreg:not(:defined) { display: none; }\
+            .permalink { opacity: 0; }\
+            .chip { display: inline-flex; }\
+            .gap-left { display: inline-block; margin-left: 6px; }\
+            </style></head><body>\
+            <h3><a class='permalink' href='#sec' aria-hidden='true'>#</a>Server-side search</h3>\
+            <p id='sec'><span>or 9 x</span><b class='gap-left'>$1.21</b>.</p>\
+            <p>Badge: <span class='chip'><span>Alpha</span><span>Beta</span></span> end</p>\
+            <x-panel>Upgraded Content</x-panel>\
+            <x-unreg>Unupgraded Skeleton</x-unreg>\
+            <iframe srcdoc='<p><span>Frame</span> <b>Inline</b></p>'></iframe>\
+            <script>\
+                customElements.define('x-panel', class extends HTMLElement {});\
+            </script>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("### Server-side search") && !md.contains("[\\#]"),
+            "opacity:0 + aria-hidden permalink must not pollute heading: {md}"
+        );
+        assert!(
+            md.contains("or 9 x **\\$1.21**."),
+            "margin-left on inline <b> must separate words without trailing gap before '.': {md}"
+        );
+        assert!(
+            md.contains("Badge: Alpha Beta end"),
+            "inline-flex stays inline-level while spacing its flex-row children: {md}"
+        );
+        assert!(
+            md.contains("Upgraded Content") && !md.contains("Unupgraded Skeleton"),
+            ":defined / :not(:defined) must reflect customElements.define: {md}"
+        );
+        assert!(
+            md.contains("Frame **Inline**"),
+            "uncascaded iframe subdocuments must keep inline spans inline: {md}"
         );
     }
 }

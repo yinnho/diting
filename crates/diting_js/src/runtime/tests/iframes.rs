@@ -909,6 +909,8 @@ async fn test_iframe_window_eval_survives_snapshot_restore() {
 async fn test_nested_iframe_dynamic_append_without_mutation_observer() {
     let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
     let script = r##"async () => {
+        const errs = [];
+        window.addEventListener('error', e => errs.push(e.message || String(e)));
         const f = document.createElement('iframe');
         f.setAttribute(
             'srcdoc',
@@ -984,4 +986,120 @@ async fn test_iframe_script_current_script_base_uri_and_inflight_balance() {
     assert_eq!(v["modCsIsNull"], serde_json::json!(true));
     assert_eq!(v["afterCsIsNull"], serde_json::json!(true));
     assert_eq!(v["inflightAfter"], serde_json::json!(0));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_cross_script_bare_globals_strict_mode_and_mutation_observer() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    let script = r##"async () => {
+        const errs = [];
+        window.addEventListener('error', e => errs.push(e.message || String(e)));
+        const f = document.createElement('iframe');
+        f.setAttribute(
+            'srcdoc',
+            '<body>' +
+            '<script>' +
+            '  window.ytcfg = { base: 42 };' +
+            '  (function() { this.writeEmbed = function(n) { return ytcfg.base + n; }; }).call(this);' +
+            '  addEventListener("frame-ping", function() { window.__pinged = (window.__pinged || 0) + 1; });' +
+            '</script>' +
+            '<script>' +
+            '  "use strict";' +
+            '  window.__strictActive = (function() { return this === undefined; })();' +
+            '  window.__sum = writeEmbed(8);' +
+            '  dispatchEvent(new Event("frame-ping"));' +
+            '</script>' +
+            '</body>'
+        );
+        document.getElementById('slot').appendChild(f);
+        await new Promise(r => setTimeout(r, 50));
+
+        const doc = f.contentDocument;
+        const win = f.contentWindow;
+        let moCount = 0;
+        const mo = new MutationObserver(records => { moCount += records.length; });
+        mo.observe(doc, { childList: true, subtree: true });
+        const span = doc.createElement('span');
+        span.textContent = 'mutated';
+        doc.body.appendChild(span);
+        await new Promise(r => queueMicrotask(r));
+
+        let refErr = false;
+        try {
+            win.eval('undeclaredFrameSymbol_xyz');
+        } catch (e) {
+            refErr = e && e.name === 'ReferenceError';
+        }
+
+        return {
+            errs,
+            scriptCount: doc.querySelectorAll('script').length,
+            strictActive: win.__strictActive,
+            sum: win.__sum,
+            pinged: win.__pinged,
+            evalStrictSum: win.eval('"use strict"; writeEmbed(10)'),
+            nonCfgGlobals: win.eval('undefined === void 0 && Number.isNaN(NaN) && Infinity > 0'),
+            hostClean: typeof window.ytcfg === 'undefined' && typeof window.writeEmbed === 'undefined',
+            moCount,
+            refErr,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["errs"], serde_json::json!([]), "{v}");
+    assert_eq!(v["scriptCount"], serde_json::json!(2), "{v}");
+    assert_eq!(v["strictActive"], serde_json::json!(true), "{v}");
+    assert_eq!(v["sum"], serde_json::json!(50), "{v}");
+    assert_eq!(v["pinged"], serde_json::json!(1), "{v}");
+    assert_eq!(v["evalStrictSum"], serde_json::json!(52), "{v}");
+    assert_eq!(v["nonCfgGlobals"], serde_json::json!(true), "{v}");
+    assert_eq!(v["hostClean"], serde_json::json!(true), "{v}");
+    assert_eq!(v["moCount"], serde_json::json!(1), "{v}");
+    assert_eq!(v["refErr"], serde_json::json!(true), "{v}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_reflect_bypasses_set_attribute_patch_and_hides_internal_slots() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    let script = r##"async () => {
+        const origSetAttr = Element.prototype.setAttribute;
+        let patchCalls = 0;
+        Object.defineProperty(HTMLIFrameElement.prototype, 'setAttribute', {
+            configurable: true,
+            writable: true,
+            value: function(k, v) {
+                patchCalls++;
+                if (String(k).toLowerCase() === 'src') {
+                    this.src = v;
+                    return;
+                }
+                return origSetAttr.call(this, k, v);
+            }
+        });
+        try {
+            const f = document.createElement('iframe');
+            document.getElementById('slot').appendChild(f);
+            f.setAttribute('src', 'about:blank');
+            f.srcdoc = '<p>clean-slots</p>';
+            await new Promise(r => setTimeout(r, 30));
+            return {
+                patchCalls,
+                ownEnumKeys: Object.keys(f),
+                bodyText: f.contentDocument.body.textContent.trim(),
+            };
+        } finally {
+            delete HTMLIFrameElement.prototype.setAttribute;
+        }
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["patchCalls"], serde_json::json!(1), "{v}");
+    assert_eq!(v["ownEnumKeys"], serde_json::json!([]), "{v}");
+    assert_eq!(v["bodyText"], serde_json::json!("clean-slots"), "{v}");
 }

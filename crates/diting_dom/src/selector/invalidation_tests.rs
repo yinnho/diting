@@ -773,3 +773,53 @@ fn large_scale_dom_match_and_scoped_batch_perf() {
         "scoped incremental sync of 400 inserts regressed to {inc_ms}ms"
     );
 }
+
+#[test]
+fn defined_pseudo_class_tracks_custom_element_upgrade_and_invalidation() {
+    let tree = parse_html(
+        r#"<!DOCTYPE html><html><body>
+            <div id="std"></div>
+            <my-card id="ce"></my-card>
+            <font-face id="reserved"></font-face>
+        </body></html>"#,
+    );
+    let std_el = tree.get_element_by_id("std").unwrap();
+    let ce_el = tree.get_element_by_id("ce").unwrap();
+    let res_el = tree.get_element_by_id("reserved").unwrap();
+
+    assert_eq!(
+        tree.query_selector_all(":not(:defined)").unwrap(),
+        vec![ce_el]
+    );
+    assert!(tree
+        .query_selector_all(":defined")
+        .unwrap()
+        .contains(&std_el));
+    assert!(tree
+        .query_selector_all(":defined")
+        .unwrap()
+        .contains(&res_el));
+
+    let sels = vec![":defined", ":not(:defined)", "my-card:defined"];
+    let initial = tree.rule_match_sets_incremental(&sels, 1);
+    assert!(initial
+        .hits
+        .get(&1)
+        .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index())));
+    assert!(!initial
+        .hits
+        .get(&0)
+        .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index())));
+
+    tree.set_custom_element_defined(ce_el, true);
+    let after = tree.rule_match_sets_incremental(&sels, 1);
+    assert_eq!(*after, tree.rule_match_sets(&sels));
+    assert!(tree
+        .query_selector_all(":not(:defined)")
+        .unwrap()
+        .is_empty());
+    assert!(after
+        .hits
+        .get(&2)
+        .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index())));
+}

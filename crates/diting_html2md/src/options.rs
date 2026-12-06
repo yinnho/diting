@@ -8,6 +8,8 @@ pub struct Options {
     pub default_code_language: Option<String>,
     /// Preserve whitespace inside inline code, replacing line endings with spaces.
     pub preformatted_code: bool,
+    /// Emit `<span id="..."></span>` HTML anchors for referenced `#fragment` targets.
+    pub emit_anchors: bool,
 }
 
 impl Default for Options {
@@ -16,6 +18,7 @@ impl Default for Options {
             max_depth: 1000,
             default_code_language: None,
             preformatted_code: false,
+            emit_anchors: true,
         }
     }
 }

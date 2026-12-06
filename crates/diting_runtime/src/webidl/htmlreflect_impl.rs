@@ -47,7 +47,12 @@ pub(super) fn call_m<'s>(
 
 fn get_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) -> Option<String> {
     let ak = v8::String::new(scope, attr).unwrap();
-    let v = call_m(scope, el, "getAttribute", &[ak.into()])?;
+    let v = if super::blob_form_d1e::get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::get_element_attr_native(scope, global, el, ak.into())?
+    } else {
+        call_m(scope, el, "getAttribute", &[ak.into()])?
+    };
     if v.is_null_or_undefined() {
         None
     } else {
@@ -57,20 +62,35 @@ fn get_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str)
 
 fn has_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) -> bool {
     let ak = v8::String::new(scope, attr).unwrap();
-    call_m(scope, el, "hasAttribute", &[ak.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
+    if super::blob_form_d1e::get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::has_element_attr_native(scope, global, el, ak.into())
+    } else {
+        call_m(scope, el, "hasAttribute", &[ak.into()])
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
+    }
 }
 
 fn set_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str, val: &str) {
     let ak = v8::String::new(scope, attr).unwrap();
     let vv = v8::String::new(scope, val).unwrap();
-    let _ = call_m(scope, el, "setAttribute", &[ak.into(), vv.into()]);
+    if super::blob_form_d1e::get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::set_element_attr_native(scope, global, el, ak.into(), vv.into());
+    } else {
+        let _ = call_m(scope, el, "setAttribute", &[ak.into(), vv.into()]);
+    }
 }
 
 fn remove_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) {
     let ak = v8::String::new(scope, attr).unwrap();
-    let _ = call_m(scope, el, "removeAttribute", &[ak.into()]);
+    if super::blob_form_d1e::get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::remove_element_attr_native(scope, global, el, ak.into());
+    } else {
+        let _ = call_m(scope, el, "removeAttribute", &[ak.into()]);
+    }
 }
 
 pub(super) fn ctx_obj<'s>(

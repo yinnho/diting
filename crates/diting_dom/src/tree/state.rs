@@ -234,4 +234,27 @@ impl DomTree {
             self.note_state_change();
         }
     }
+
+    pub fn is_custom_element_defined(&self, id: NodeId) -> bool {
+        self.inner.borrow().defined_custom_elements.contains(&id)
+    }
+
+    pub fn set_custom_element_defined(&self, id: NodeId, defined: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = if defined {
+                inner.defined_custom_elements.insert(id)
+            } else {
+                inner.defined_custom_elements.remove(&id)
+            };
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
 }

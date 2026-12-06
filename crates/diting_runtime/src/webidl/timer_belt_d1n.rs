@@ -2,6 +2,7 @@
 //! Replaces `crates/diting_js/js/timer_belt.js` (together with `timer_wheel_d1n.rs`).
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::timer_wheel_d1n::{
@@ -13,13 +14,14 @@ use super::timer_wheel_d1n::{
 use super::value_families::call_method;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-pub(crate) fn timer_belt_d1n_external_refs() -> [RawCb; 6] {
+pub(crate) fn timer_belt_d1n_external_refs() -> [RawCb; 7] {
     [
         cb_tb_global_fn,
         cb_tb_timer_api,
         cb_tb_str_eval,
         cb_tb_raf_caf,
         cb_tb_queue_mt,
+        cb_tb_run_mt,
         cb_tb_live_acc,
     ]
 }
@@ -719,23 +721,53 @@ unsafe extern "C" fn cb_tb_raf_caf(info: *const FunctionCallbackInfo) {
     }
 }
 
+unsafe extern "C" fn cb_tb_run_mt(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(cb) = Local::<v8::Function>::try_from(args.data()) else {
+        return;
+    };
+    let caught = {
+        v8::tc_scope!(let tc, scope);
+        let undef = v8::undefined(tc);
+        let _ = cb.call(tc, undef.into(), &[]);
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            ex
+        } else {
+            None
+        }
+    };
+    if let Some(err) = caught {
+        let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+    }
+}
+
 unsafe extern "C" fn cb_tb_queue_mt(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Some(pc) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(p) = call_method(scope, pc, "resolve", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(r) = call_method(scope, p, "then", &[args.get(0)]) {
-                rv.set(r);
-            }
-        }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'queueMicrotask' on 'Window': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.",
+        );
+        return;
+    };
+    if let Some(runner) = make_native_fn(scope, cb_tb_run_mt, "", 0, Some(cb.into())) {
+        scope.enqueue_microtask(runner);
     }
 }
 

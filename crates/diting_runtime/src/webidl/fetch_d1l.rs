@@ -502,7 +502,15 @@ fn continue_network_fetch<'s>(
     er_ctx.set_index(scope, 1, fk_v.into());
     er_ctx.set_index(scope, 2, rej_outer);
     let op_er = mk_fn(scope, cb_fetch_step, "", 1, er_ctx.into());
-    let _ = call_method(scope, op_call, "then", &[op_ok.into(), op_er.into()]);
+    if let (Ok(pr), Ok(f1), Ok(f2)) = (
+        Local::<v8::Promise>::try_from(Local::<v8::Value>::from(op_call)),
+        Local::<v8::Function>::try_from(Local::<v8::Value>::from(op_ok)),
+        Local::<v8::Function>::try_from(Local::<v8::Value>::from(op_er)),
+    ) {
+        let _ = pr.then2(scope, f1, f2);
+    } else {
+        let _ = call_method(scope, op_call, "then", &[op_ok.into(), op_er.into()]);
+    }
 
     let raced: Local<v8::Object> = if let Some(sig) = signal.filter(|v| v.boolean_value(scope)) {
         call_global(scope, global, "_raceAbortSignal", &[sig, outer.into()])
@@ -533,7 +541,15 @@ fn continue_network_fetch<'s>(
     thr_ctx.set_index(scope, 4, init_v.into());
     let on_thr = mk_fn(scope, cb_fetch_step, "", 1, thr_ctx.into());
 
-    call_method(scope, raced, "then", &[on_res.into(), on_thr.into()])
+    if let (Ok(pr), Ok(f1), Ok(f2)) = (
+        Local::<v8::Promise>::try_from(Local::<v8::Value>::from(raced)),
+        Local::<v8::Function>::try_from(Local::<v8::Value>::from(on_res)),
+        Local::<v8::Function>::try_from(Local::<v8::Value>::from(on_thr)),
+    ) {
+        pr.then2(scope, f1, f2).map(Into::into)
+    } else {
+        call_method(scope, raced, "then", &[on_res.into(), on_thr.into()])
+    }
 }
 
 unsafe extern "C" fn cb_fetch_promise_exec(info: *const FunctionCallbackInfo) {
@@ -791,7 +807,9 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
             } else {
                 "basic"
             };
-            let resp_body = if let Some(b64) =
+            let resp_body = if matches!(status, 101 | 204 | 205 | 304) || resp_type == "opaque" {
+                v8::null(scope).into()
+            } else if let Some(b64) =
                 get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
             {
                 call_global(scope, global, "_base64ToUint8Array", &[b64])

@@ -111,6 +111,8 @@ pub enum PseudoClass {
     Open,
     /// HTML Popover API `:popover-open` state pseudo-class.
     PopoverOpen,
+    /// HTML Living Standard §4.13.6 `:defined` custom-element state pseudo-class.
+    Defined,
     /// #333: `:dir(rtl)` / `:dir(ltr)` — resolved directionality, not the
     /// raw attribute (an `ltr` child inside an `rtl` ancestor is `:dir(rtl)`
     /// until its own `dir` overrides).
@@ -157,6 +159,7 @@ impl ToCss for PseudoClass {
             PseudoClass::ReadWrite => dest.write_str(":read-write"),
             PseudoClass::Open => dest.write_str(":open"),
             PseudoClass::PopoverOpen => dest.write_str(":popover-open"),
+            PseudoClass::Defined => dest.write_str(":defined"),
             PseudoClass::Dir { rtl: true } => dest.write_str(":dir(rtl)"),
             PseudoClass::Dir { rtl: false } => dest.write_str(":dir(ltr)"),
             PseudoClass::Target => dest.write_str(":target"),
@@ -232,6 +235,7 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             // #333: :open is a bare Selectors-4 state pseudo-class.
             "open" => Ok(PseudoClass::Open),
             "popover-open" => Ok(PseudoClass::PopoverOpen),
+            "defined" => Ok(PseudoClass::Defined),
             "target" => Ok(PseudoClass::Target),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
@@ -267,6 +271,56 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
         ))
     }
+}
+
+/// HTML Living Standard §4.13.3 valid custom element name check (`PCENChar`).
+pub fn is_valid_custom_element_name(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "annotation-xml",
+        "color-profile",
+        "font-face",
+        "font-face-src",
+        "font-face-uri",
+        "font-face-format",
+        "font-face-name",
+        "missing-glyph",
+    ];
+    if RESERVED.contains(&name) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let mut saw_hyphen = false;
+    for c in chars {
+        if c == '-' {
+            saw_hyphen = true;
+            continue;
+        }
+        let ok = c.is_ascii_lowercase()
+            || c.is_ascii_digit()
+            || matches!(c, '.' | '_' | '\u{00B7}')
+            || ('\u{00C0}'..='\u{00D6}').contains(&c)
+            || ('\u{00D8}'..='\u{00F6}').contains(&c)
+            || ('\u{00F8}'..='\u{037D}').contains(&c)
+            || ('\u{037F}'..='\u{1FFF}').contains(&c)
+            || ('\u{200C}'..='\u{200D}').contains(&c)
+            || ('\u{203F}'..='\u{2040}').contains(&c)
+            || ('\u{2070}'..='\u{218F}').contains(&c)
+            || ('\u{2C00}'..='\u{2FEF}').contains(&c)
+            || ('\u{3001}'..='\u{D7FF}').contains(&c)
+            || ('\u{F900}'..='\u{FDCF}').contains(&c)
+            || ('\u{FDF0}'..='\u{FFFD}').contains(&c)
+            || ('\u{10000}'..='\u{EFFFF}').contains(&c);
+        if !ok {
+            return false;
+        }
+    }
+    saw_hyphen
 }
 
 #[derive(Clone, Copy)]
@@ -835,6 +889,21 @@ impl<'a> Element for DomElement<'a> {
                     n.as_element().is_some()
                         && n.get_attribute("popover").is_some()
                         && self.tree.is_popover_open(self.node_id)
+                })
+                .unwrap_or(false),
+            PseudoClass::Defined => self
+                .tree
+                .with_node(self.node_id, |n| {
+                    let Some(el) = n.as_element() else {
+                        return false;
+                    };
+                    if el.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                        && is_valid_custom_element_name(el.local.as_str())
+                    {
+                        self.tree.is_custom_element_defined(self.node_id)
+                    } else {
+                        true
+                    }
                 })
                 .unwrap_or(false),
             // #333: :dir() matches RESOLVED directionality — the nearest dir

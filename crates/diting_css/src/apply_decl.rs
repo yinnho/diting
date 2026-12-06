@@ -186,7 +186,9 @@ macro_rules! css_wide_longhands {
                     }
                     "display" => {
                         style.display_from_ua = src.display_from_ua;
+                        style.display_inline_flex = src.display_inline_flex;
                         style.display_inline_grid = src.display_inline_grid;
+                        style.display_inline_table = src.display_inline_table;
                         style.display_contents = src.display_contents;
                         style.display_inline_list_item = src.display_inline_list_item;
                         style.webkit_box = src.webkit_box;

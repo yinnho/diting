@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::{Dom, NodeKind};
 
+#[derive(Default)]
 pub(crate) struct Targets {
     referenced: HashSet<String>,
     header_ids: HashSet<String>,

@@ -213,12 +213,22 @@ fn call_method<'s>(
 fn set_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str, value: &str) {
     let k = v8::String::new(scope, attr).unwrap();
     let val = v8::String::new(scope, value).unwrap();
-    call_method(scope, this, "setAttribute", &[k.into(), val.into()]);
+    if read_nid(scope, this).is_some() {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::set_element_attr_native(scope, global, this, k.into(), val.into());
+    } else {
+        call_method(scope, this, "setAttribute", &[k.into(), val.into()]);
+    }
 }
 
 fn remove_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str) {
     let k = v8::String::new(scope, attr).unwrap();
-    call_method(scope, this, "removeAttribute", &[k.into()]);
+    if read_nid(scope, this).is_some() {
+        let global = scope.get_current_context().global(scope);
+        super::domcore_elem_d2::remove_element_attr_native(scope, global, this, k.into());
+    } else {
+        call_method(scope, this, "removeAttribute", &[k.into()]);
+    }
 }
 
 pub(crate) fn doc_prop(

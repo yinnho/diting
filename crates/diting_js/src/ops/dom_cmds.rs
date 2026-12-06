@@ -929,6 +929,9 @@ pub(crate) fn dom_cmd_create(
                 let up = parts.next() == Some("1");
                 let conn = parts.next() == Some("1");
                 let rid = parts.next().and_then(|v| v.parse::<u32>().ok());
+                if up {
+                    dom.set_custom_element_defined(nid, true);
+                }
                 let mut states = gs.ce_state.borrow_mut();
                 if !up && !conn {
                     states.remove(&nid);
