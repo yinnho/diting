@@ -108,12 +108,20 @@ impl Page {
     /// Upstream HTTP status code of the current committed document navigation,
     /// if one has landed (`200`, `404`, `403`, etc.).
     pub fn document_status(&self) -> Option<u16> {
+        if self.realm_epoch == 0
+            || self
+                .url
+                .as_ref()
+                .is_none_or(|u| u.scheme().eq_ignore_ascii_case("about"))
+        {
+            return None;
+        }
+        let target_epoch = self.realm_epoch;
         self.network_events
             .iter()
             .rev()
-            .find(|e| {
-                e.nav == self.navigation_epoch && e.resource_type == "Document" && e.status > 0
-            })
+            .chain(self.carried_network_events.iter().rev())
+            .find(|e| e.nav == target_epoch && e.resource_type == "Document" && e.status > 0)
             .map(|e| e.status)
     }
 

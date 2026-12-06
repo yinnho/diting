@@ -811,23 +811,35 @@ fn adopted_analyze_sheet<'s>(
         String::new()
     };
     let doc_lines = v8::Array::new(scope, rule_texts.len() as i32);
-    let shadow_lines = v8::Array::new(scope, rule_texts.len() as i32);
+    let mut host_only_lines: Vec<String> = Vec::new();
+    let mut shadow_scoped_lines: Vec<String> = Vec::new();
     for (i, t) in rule_texts.iter().enumerate() {
         let dl = v8_str(scope, t);
         doc_lines.set_index(scope, i as u32, dl.into());
-        let sl_str = if !scope_sel.is_empty() && contains_bare_host(t) {
-            replace_bare_host(t, &scope_sel)
+        if contains_bare_host(t) {
+            if !scope_sel.is_empty() {
+                host_only_lines.push(replace_bare_host(t, &scope_sel));
+            }
         } else {
-            t.clone()
-        };
-        let sl = v8_str(scope, &sl_str);
-        shadow_lines.set_index(scope, i as u32, sl.into());
+            shadow_scoped_lines.push(t.clone());
+        }
+    }
+    let shadow_host_arr = v8::Array::new(scope, host_only_lines.len() as i32);
+    for (i, s) in host_only_lines.iter().enumerate() {
+        let sv = v8_str(scope, s);
+        shadow_host_arr.set_index(scope, i as u32, sv.into());
+    }
+    let shadow_scoped_arr = v8::Array::new(scope, shadow_scoped_lines.len() as i32);
+    for (i, s) in shadow_scoped_lines.iter().enumerate() {
+        let sv = v8_str(scope, s);
+        shadow_scoped_arr.set_index(scope, i as u32, sv.into());
     }
     let info = v8::Object::new(scope);
     let tv = v8_str(scope, &token);
     set_prop(scope, info, "token", tv.into());
     set_prop(scope, info, "docLines", doc_lines.into());
-    set_prop(scope, info, "shadowLines", shadow_lines.into());
+    set_prop(scope, info, "shadowHostLines", shadow_host_arr.into());
+    set_prop(scope, info, "shadowScopedLines", shadow_scoped_arr.into());
     if let Some(c) = cache {
         wm_set(scope, c, sheet.into(), info.into());
     }
@@ -919,6 +931,50 @@ fn adopted_update_owner_host_attr<'s>(
     adopted_set_host_attr(scope, host, &tokens);
 }
 
+fn adopted_put_shadow_host_scoped(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    last_shadow_map: Local<'_, v8::Map>,
+    hnid: u32,
+    lines: Vec<String>,
+) {
+    let mut s_seen: HashSet<String> = HashSet::new();
+    let mut s_dedup: Vec<String> = Vec::new();
+    for line in lines.into_iter().rev() {
+        if s_seen.insert(line.clone()) {
+            s_dedup.push(line);
+        }
+    }
+    s_dedup.reverse();
+    let s_text = if s_dedup.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", s_dedup.join("\n"))
+    };
+    let hk = v8::Integer::new_from_unsigned(scope, hnid);
+    let prev = last_shadow_map
+        .get(scope, hk.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if s_text != prev {
+        if s_text.is_empty() {
+            let _ = last_shadow_map.delete(scope, hk.into());
+        } else {
+            let tv = v8_str(scope, &s_text);
+            let _ = last_shadow_map.set(scope, hk.into(), tv.into());
+        }
+        v8::tc_scope!(let tc, scope);
+        let c = v8_str(tc, "ext_sheet_put");
+        let k = v8_str(tc, &format!("\0adopted_shadow:{hnid}"));
+        let tv_tc = v8_str(tc, &s_text);
+        let _ = call_global(tc, global, "_domRaw", &[c.into(), k.into(), tv_tc.into()]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+}
+
 fn adopted_sync(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -933,6 +989,7 @@ fn adopted_sync(
     let next_doc = v8::Set::new(scope);
     let next_shadow = v8::Set::new(scope);
     let mut emitted: Vec<String> = Vec::new();
+    let mut shadow_by_host: Vec<(u32, Vec<String>)> = Vec::new();
 
     for oi in 0..owners_arr.length() {
         let Some(owner) = owners_arr
@@ -941,7 +998,11 @@ fn adopted_sync(
         else {
             continue;
         };
-        let is_shadow = adopted_is_shadow(scope, owner).is_some();
+        let shadow_host = adopted_is_shadow(scope, owner);
+        let is_shadow = shadow_host.is_some();
+        let host_nid = shadow_host
+            .and_then(|h| get_prop(scope, h, "_nid"))
+            .and_then(|v| v.uint32_value(scope));
         let mut sheets: Vec<Local<v8::Value>> = Vec::new();
         if let Some(arr) = get_prop(scope, owner, "_adoptedStyleSheets")
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -956,6 +1017,7 @@ fn adopted_sync(
             adopted_update_owner_host_attr(scope, state, owner, &sheets);
         }
         let active_set = if is_shadow { next_shadow } else { next_doc };
+        let mut scoped_lines_for_owner: Vec<String> = Vec::new();
         for sv in &sheets {
             let Ok(sheet) = Local::<v8::Object>::try_from(*sv) else {
                 continue;
@@ -968,9 +1030,13 @@ fn adopted_sync(
             }
             let _ = active_set.add(scope, sheet.into());
             let info = adopted_analyze_sheet(scope, state, sheet);
-            let field = if is_shadow { "shadowLines" } else { "docLines" };
-            if let Some(lines) =
-                get_prop(scope, info, field).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let doc_or_host_field = if is_shadow {
+                "shadowHostLines"
+            } else {
+                "docLines"
+            };
+            if let Some(lines) = get_prop(scope, info, doc_or_host_field)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
                 for li in 0..lines.length() {
                     if let Some(lv) = lines.get_index(scope, li) {
@@ -978,10 +1044,51 @@ fn adopted_sync(
                     }
                 }
             }
+            if is_shadow {
+                if let Some(lines) = get_prop(scope, info, "shadowScopedLines")
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for li in 0..lines.length() {
+                        if let Some(lv) = lines.get_index(scope, li) {
+                            scoped_lines_for_owner.push(lv.to_rust_string_lossy(scope));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hnid) = host_nid {
+            shadow_by_host.push((hnid, scoped_lines_for_owner));
         }
     }
     set_prop(scope, state, "activeDocSheets", next_doc.into());
     set_prop(scope, state, "activeShadowSheets", next_shadow.into());
+
+    if let Some(last_shadow_map) =
+        get_prop(scope, state, "lastShadowByHost").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        let mut active_hosts: HashSet<u32> = HashSet::with_capacity(shadow_by_host.len());
+        for (hnid, lines) in shadow_by_host {
+            active_hosts.insert(hnid);
+            adopted_put_shadow_host_scoped(scope, global, last_shadow_map, hnid, lines);
+        }
+        let entries = last_shadow_map.as_array(scope);
+        let mut stale_hosts: Vec<u32> = Vec::new();
+        let mut idx = 0u32;
+        while idx + 1 < entries.length() {
+            if let Some(hnid) = entries
+                .get_index(scope, idx)
+                .and_then(|k| k.uint32_value(scope))
+            {
+                if !active_hosts.contains(&hnid) {
+                    stale_hosts.push(hnid);
+                }
+            }
+            idx += 2;
+        }
+        for hnid in stale_hosts {
+            adopted_put_shadow_host_scoped(scope, global, last_shadow_map, hnid, Vec::new());
+        }
+    }
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut dedup: Vec<String> = Vec::new();
@@ -1124,8 +1231,43 @@ unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo) {
                 }
             }
             if all_known {
-                if is_shadow {
+                if let Some(host) = host_opt {
                     adopted_update_owner_host_attr(scope, state, owner, &items);
+                    if let (Some(hnid), Some(last_shadow_map)) = (
+                        get_prop(scope, host, "_nid").and_then(|v| v.uint32_value(scope)),
+                        get_prop(scope, state, "lastShadowByHost")
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+                    ) {
+                        let mut scoped_lines = Vec::new();
+                        for item in &items {
+                            let Ok(sh) = Local::<v8::Object>::try_from(*item) else {
+                                continue;
+                            };
+                            if get_prop(scope, sh, "disabled")
+                                .map(|v| v.boolean_value(scope))
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            let sheet_info = adopted_analyze_sheet(scope, state, sh);
+                            if let Some(lines) = get_prop(scope, sheet_info, "shadowScopedLines")
+                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                            {
+                                for li in 0..lines.length() {
+                                    if let Some(lv) = lines.get_index(scope, li) {
+                                        scoped_lines.push(lv.to_rust_string_lossy(scope));
+                                    }
+                                }
+                            }
+                        }
+                        adopted_put_shadow_host_scoped(
+                            scope,
+                            global,
+                            last_shadow_map,
+                            hnid,
+                            scoped_lines,
+                        );
+                    }
                 }
                 ReturnValue::from_function_callback_info(info).set(list.into());
                 return;
@@ -1188,6 +1330,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let host_tokens = v8::Map::new(scope);
     let active_doc = v8::Set::new(scope);
     let active_shadow = v8::Set::new(scope);
+    let last_shadow_by_host = v8::Map::new(scope);
     let zero = v8::Integer::new(scope, 0);
     let empty = v8_str(scope, "");
     set_prop(scope, state, "owners", owners.into());
@@ -1196,6 +1339,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     set_prop(scope, state, "sheetCache", sheet_cache.into());
     set_prop(scope, state, "activeDocSheets", active_doc.into());
     set_prop(scope, state, "activeShadowSheets", active_shadow.into());
+    set_prop(scope, state, "lastShadowByHost", last_shadow_by_host.into());
     set_prop(scope, state, "lastText", empty.into());
 
     let state_slot = alloc_patch_slot(scope, global, state.into());

@@ -1424,6 +1424,44 @@ async fn test_shadow_adopted_shared_sheet_dedups_host_tokens() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_shadow_stylesheets_do_not_bleed_into_light_dom_or_sibling_shadows() {
+    let mut rt = setup_runtime(
+        "<html><body>\
+         <div id='light-h' class='c-heading-4'>What's new</div>\
+         <div id='host-a'></div>\
+         <div id='host-b'></div>\
+         </body></html>",
+    );
+    let v = rt
+        .evaluate(
+            r#"(() => {
+              const sa = document.getElementById('host-a').attachShadow({ mode: 'open' });
+              sa.innerHTML = '<style>.c-heading-4 { display: none; } .only-a { color: rgb(12, 34, 56); }</style>'
+                + '<div id="in-a" class="c-heading-4">Hidden inside A</div><span id="sp-a" class="only-a">A</span>';
+              const sb = document.getElementById('host-b').attachShadow({ mode: 'open' });
+              sb.innerHTML = '<div id="in-b" class="c-heading-4">Visible inside B</div><span id="sp-b" class="only-a">B</span>';
+              const sheetB = new CSSStyleSheet();
+              sheetB.replaceSync('div { display: none; }');
+              sb.adoptedStyleSheets = [sheetB];
+              const lightDisp = getComputedStyle(document.getElementById('light-h')).display;
+              const inADisp = getComputedStyle(sa.getElementById('in-a')).display;
+              const inBDisp = getComputedStyle(sb.getElementById('in-b')).display;
+              const spAColor = getComputedStyle(sa.getElementById('sp-a')).color;
+              const spBColor = getComputedStyle(sb.getElementById('sp-b')).color;
+              sb.adoptedStyleSheets = [];
+              const inBAfterClear = getComputedStyle(sb.getElementById('in-b')).display;
+              return [lightDisp, inADisp, inBDisp, spAColor, spBColor, inBAfterClear].join('|');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        "block|none|none|rgb(12, 34, 56)|rgb(0, 0, 0)|block",
+        "W3C CSS Scoping §3.1: shadow <style> and shadowRoot.adoptedStyleSheets must stay tree-scoped"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
     let mut rt = setup_runtime("<html><body><div id='root'></div></body></html>");
     let v = rt
@@ -1438,6 +1476,7 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
               for (let i = 0; i < 100; i++) {
                 const el = document.createElement('div');
                 const sr = el.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<span class="p">item</span>';
                 sr.adoptedStyleSheets = [s1];
                 root.appendChild(el);
                 g1.push(el);
@@ -1445,6 +1484,7 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
               for (let i = 0; i < 20; i++) {
                 const el = document.createElement('div');
                 const sr = el.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<span class="p">item</span>';
                 sr.adoptedStyleSheets = [s2];
                 root.appendChild(el);
                 g2.push(el);
@@ -1453,14 +1493,19 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
               const tok2 = new Set(g2.map((e) => e.getAttribute('data-diting-css-host')));
               const c1 = getComputedStyle(g1[0]).color + '|' + getComputedStyle(g1[99]).color;
               const c2 = getComputedStyle(g2[0]).color + '|' + getComputedStyle(g2[19]).color;
+              const innerColors = getComputedStyle(g1[99].shadowRoot.querySelector('.p')).color
+                + '|' + getComputedStyle(g2[19].shadowRoot.querySelector('.p')).color;
               g1[0].shadowRoot.adoptedStyleSheets = [];
-              const afterClear = getComputedStyle(g1[0]).color + '|' + getComputedStyle(g1[99]).color;
+              const afterClear = getComputedStyle(g1[0]).color + '|' + getComputedStyle(g1[99]).color
+                + '|' + getComputedStyle(g1[0].shadowRoot.querySelector('.p')).color
+                + '|' + getComputedStyle(g1[99].shadowRoot.querySelector('.p')).color;
               return JSON.stringify({
                 tok1Size: tok1.size,
                 tok2Size: tok2.size,
                 distinct: [...tok1][0] !== [...tok2][0],
                 c1,
                 c2,
+                innerColors,
                 afterClear,
               });
             })()"#,
@@ -1472,7 +1517,11 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
     assert_eq!(o["distinct"], true);
     assert_eq!(o["c1"], "rgb(11, 22, 33)|rgb(11, 22, 33)");
     assert_eq!(o["c2"], "rgb(44, 55, 66)|rgb(44, 55, 66)");
-    assert_eq!(o["afterClear"], "rgb(0, 0, 0)|rgb(11, 22, 33)");
+    assert_eq!(o["innerColors"], "rgb(1, 2, 3)|rgb(44, 55, 66)");
+    assert_eq!(
+        o["afterClear"],
+        "rgb(0, 0, 0)|rgb(11, 22, 33)|rgb(0, 0, 0)|rgb(1, 2, 3)"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1615,5 +1664,46 @@ fn cssom_sheets_identity_list_and_adoption() {
         v["leak"],
         serde_json::json!([]),
         "helpers must stay lexical consts"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_export_markdown_styles_ignores_burst_freeze_and_sees_late_unhide() {
+    let mut rt = setup_runtime(
+        "<html><head><style>.veil { display: none; }</style></head>\
+         <body><div id='shell' class='veil'><p id='msg'>Hydrated</p></div>\
+         <div id='filler'></div></body></html>",
+    );
+    rt.evaluate(
+        r#"(() => {
+          const filler = document.getElementById('filler');
+          for (let i = 0; i < 650; i++) {
+            filler.appendChild(document.createElement('span'));
+          }
+          // Warm Mock/OnDemand style cache while #shell is still display:none.
+          void getComputedStyle(document.getElementById('shell')).display;
+          // Simulate SPA hydration revealing #shell after >600 nodes exist.
+          const shell = document.getElementById('shell');
+          shell.classList.remove('veil');
+          filler.appendChild(document.createElement('span'));
+          void getComputedStyle(filler).display;
+        })()"#,
+    )
+    .unwrap();
+    let styles = rt.export_markdown_styles().expect("styles exported");
+    let shell_nid = rt
+        .state
+        .borrow()
+        .dom
+        .as_ref()
+        .unwrap()
+        .query_selector("#shell")
+        .unwrap()
+        .expect("#shell exists");
+    let shell_style = styles.get(&shell_nid).expect("#shell style present");
+    assert!(
+        !shell_style.display_none,
+        "export_markdown_styles must run a fresh cascade and not read frozen pre-hydration caches"
     );
 }

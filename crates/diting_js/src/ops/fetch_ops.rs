@@ -1091,17 +1091,21 @@ pub(super) fn op_fetch_url_sync(
                 .enable_all()
                 .build()
             {
-                Ok(rt) => rt.block_on(async {
-                    tokio::select! {
-                        r = fetch_url_walk(&mut deps) => r,
-                        _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
-                            "sync XHR abandoned by the page thread",
-                        )),
-                        _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
-                            "sync XHR walk timed out",
-                        )),
-                    }
-                }),
+                Ok(rt) => {
+                    let res = rt.block_on(async {
+                        tokio::select! {
+                            r = fetch_url_walk(&mut deps) => r,
+                            _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
+                                "sync XHR abandoned by the page thread",
+                            )),
+                            _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
+                                "sync XHR walk timed out",
+                            )),
+                        }
+                    });
+                    rt.shutdown_background();
+                    res
+                }
                 Err(e) => Err(deno_error::JsErrorBox::generic(format!(
                     "sync XHR transport runtime: {}",
                     e

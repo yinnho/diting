@@ -61,6 +61,14 @@ fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
     }
 }
 
+#[cfg(feature = "screenshot")]
+struct ScopedCascadeRules {
+    rules: Vec<diting_css::ParsedRule>,
+    keyframes: diting_css::KeyframesMap,
+    gate_base: usize,
+    gates: HashMap<usize, Vec<usize>>,
+}
+
 /// Run the full diting style + layout pipeline over the live DOM tree and
 /// return every element's border-box rect, the paint order (see
 /// `layout_dom_with_paint_order_and_images`) and the cascaded ComputedStyle
@@ -159,17 +167,23 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             }
         }
     }
-    // Shadow trees are invisible to the document-rooted query above, but
-    // their <style> blocks style shadow content (composed rendering, phase
-    // 2). They join the pool after the light sheets — same global-pool
-    // approximation the rule matcher uses.
-    for text in diting_layout::shadow_style_texts(dom) {
-        css.push_str(&text);
-        css.push('\n');
+    let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
+    {
+        let ext = gs.ext_sheets.borrow();
+        if let Some(adopted) = ext.get("\u{0}adopted") {
+            css.push_str(adopted);
+        }
+        for (k, v) in ext.iter() {
+            if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
+                if let Ok(hnid) = rest.parse::<u32>() {
+                    if !v.is_empty() {
+                        adopted_shadow_by_host.insert(hnid, v.clone());
+                    }
+                }
+            }
+        }
     }
-    if let Some(adopted) = gs.ext_sheets.borrow().get("\u{0}adopted") {
-        css.push_str(adopted);
-    }
+    let shadow_groups = diting_layout::shadow_scoped_style_groups(dom, &adopted_shadow_by_host);
     let t_css = t0.elapsed();
     // Identity of the collected css bytes PLUS everything else that shapes
     // the parsed rules (media emulation re-filters @media arms with the
@@ -178,6 +192,18 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     // re-matching the whole sheet (#111 — kissy's mount loop re-ran the
     // 17k-rule match six times in one React commit).
     let css_key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        css.hash(&mut hasher);
+        shadow_groups.hash(&mut hasher);
+        format!(
+            "{:?}|{:?}|{:?}",
+            gs.viewport, gs.media_type, gs.media_overrides
+        )
+        .hash(&mut hasher);
+        hasher.finish()
+    };
+    let light_css_key = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         css.hash(&mut hasher);
@@ -192,7 +218,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         .sheet_parse_cache
         .borrow()
         .as_ref()
-        .filter(|(k, _)| *k == css_key)
+        .filter(|(k, _)| *k == light_css_key)
         .map(|(_, parsed)| parsed.clone());
     let cache_hit = cached.is_some();
     let parsed = match cached {
@@ -204,7 +230,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                 gs.media_type,
                 &gs.media_overrides,
             ));
-            *gs.sheet_parse_cache.borrow_mut() = Some((css_key, parsed.clone()));
+            *gs.sheet_parse_cache.borrow_mut() = Some((light_css_key, parsed.clone()));
             parsed
         }
     };
@@ -212,15 +238,55 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     let keyframes = &parsed.1;
     let containers = &parsed.2;
     let t_parse = t0.elapsed();
-    let mut styles_map = diting_layout::compute_styles_timed(
-        dom,
-        base_rules,
-        keyframes,
-        gs.css_time,
-        &gs.css_transitions.borrow(),
-        (viewport_width, viewport_height),
-        Some(css_key),
-    );
+
+    let mut scoped_rules: Option<ScopedCascadeRules> = None;
+    let mut styles_map = if shadow_groups.is_empty() {
+        diting_layout::compute_styles_timed(
+            dom,
+            base_rules,
+            keyframes,
+            gs.css_time,
+            &gs.css_transitions.borrow(),
+            (viewport_width, viewport_height),
+            Some(css_key),
+        )
+    } else {
+        let gate_base = base_rules.len();
+        let mut all_rules = base_rules.clone();
+        let mut all_kf = keyframes.clone();
+        let mut shadow_gates: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (sheet_text, allowed_slots) in &shadow_groups {
+            let (s_rules, s_kf, _) = diting_css::parse_stylesheet_full(
+                sheet_text,
+                (viewport_width, viewport_height),
+                gs.media_type,
+                &gs.media_overrides,
+            );
+            for r in s_rules {
+                let ri = all_rules.len();
+                all_rules.push(r);
+                shadow_gates.insert(ri, allowed_slots.clone());
+            }
+            all_kf.extend(s_kf);
+        }
+        let out = diting_layout::compute_styles_gated(
+            dom,
+            &all_rules,
+            &all_kf,
+            gs.css_time,
+            &gs.css_transitions.borrow(),
+            gate_base,
+            &shadow_gates,
+            (viewport_width, viewport_height),
+        );
+        scoped_rules = Some(ScopedCascadeRules {
+            rules: all_rules,
+            keyframes: all_kf,
+            gate_base,
+            gates: shadow_gates,
+        });
+        out
+    };
     let mut cached_ident = None;
     if solve {
         let pass1 = layout_identity(&styles_map);
@@ -246,7 +312,6 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             .any(|cs| cs.container_type != diting_css::ContainerType::Normal)
         && diting_layout::container_rules_have_candidates(dom, &styles_map, containers)
     {
-        let base_len = base_rules.len();
         let probe_boxes = match gs.geometry_cache.borrow().as_ref() {
             Some((e, solved, _)) if *e == dom.layout_epoch() => solved.dom_boxes(),
             _ => {
@@ -273,32 +338,49 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                 boxes
             }
         };
-        let plan =
-            diting_layout::container_plan(dom, &styles_map, &probe_boxes, containers, base_len);
+        let pre_container_len = scoped_rules
+            .as_ref()
+            .map_or(base_rules.len(), |s| s.rules.len());
+        let plan = diting_layout::container_plan(
+            dom,
+            &styles_map,
+            &probe_boxes,
+            containers,
+            pre_container_len,
+        );
         if !plan.extra_rules.is_empty() {
-            let mut rules = base_rules.clone();
-            rules.extend(plan.extra_rules);
+            let mut scoped = scoped_rules.take().unwrap_or_else(|| ScopedCascadeRules {
+                rules: base_rules.clone(),
+                keyframes: keyframes.clone(),
+                gate_base: base_rules.len(),
+                gates: HashMap::new(),
+            });
+            scoped.rules.extend(plan.extra_rules);
+            scoped.gates.extend(plan.gates);
             styles_map = diting_layout::compute_styles_gated(
                 dom,
-                &rules,
-                keyframes,
+                &scoped.rules,
+                &scoped.keyframes,
                 gs.css_time,
                 &gs.css_transitions.borrow(),
-                base_len,
-                &plan.gates,
+                scoped.gate_base,
+                &scoped.gates,
                 (viewport_width, viewport_height),
             );
             *gs.attr_selector_names.borrow_mut() =
-                Some(diting_css::collect_selector_attr_names(&rules));
+                Some(diting_css::collect_selector_attr_names(&scoped.rules));
             cached_ident = None;
             container_extended = true;
         }
     }
-    // Refresh the attribute-selector name pool only when the parsed sheet
-    // changed or has not been indexed yet (obscura#983).
-    if !container_extended && (!cache_hit || gs.attr_selector_names.borrow().is_none()) {
-        *gs.attr_selector_names.borrow_mut() =
-            Some(diting_css::collect_selector_attr_names(base_rules));
+    if !container_extended {
+        if let Some(ref scoped) = scoped_rules {
+            *gs.attr_selector_names.borrow_mut() =
+                Some(diting_css::collect_selector_attr_names(&scoped.rules));
+        } else if !cache_hit || gs.attr_selector_names.borrow().is_none() {
+            *gs.attr_selector_names.borrow_mut() =
+                Some(diting_css::collect_selector_attr_names(base_rules));
+        }
     }
     let t_styles = t0.elapsed();
     // Finite animations span delay + duration * iterations. An endless one
@@ -1113,24 +1195,15 @@ pub(crate) fn export_computed_styles_map<R>(
     dom: &DomTree,
     f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>) -> R,
 ) -> Option<R> {
+    // Markdown visibility projection only reads `ComputedStyle` (never Taffy
+    // rects, Swash glyph shaping, or paint display lists), and MUST run a
+    // fresh CSS cascade (`solve = false`) rather than reading `layout_cache`
+    // or `style_cache`: both caches re-stamp stale maps under burst/mock
+    // freezes (`LAYOUT_BURST_FREEZE` / `MOCK_CASCADE_FREEZE`), which would
+    // hide containers revealed during SPA hydration.
     let epoch = dom.layout_epoch();
-    // Always bypass both the OnDemand burst window and the Mock 600-node
-    // cascade freeze at final Markdown export so every DOM mutation and
-    // stylesheet settled right before extraction gets fresh computed styles.
-    gs.last_layout_solve_at.set(None);
-    gs.mock_cascade_done.set(false);
-    ensure_layout_run_needed(gs, dom, epoch, None);
-    if gs.layout_policy.uses_real_layout() {
-        gs.layout_cache
-            .borrow()
-            .as_ref()
-            .filter(|(e, _)| *e == epoch)
-            .map(|(_, run)| f(&run.2))
-    } else {
-        gs.style_cache
-            .borrow()
-            .as_ref()
-            .filter(|(e, _)| *e == epoch)
-            .map(|(_, styles)| f(styles))
-    }
+    let run = layout_run_all(gs, dom, false);
+    let out = f(&run.2);
+    *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+    Some(out)
 }

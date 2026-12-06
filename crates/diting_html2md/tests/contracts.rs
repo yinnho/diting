@@ -261,4 +261,13 @@ fn closed_select_single_choice_commonmark_ampersands_and_table_joins() {
         md("<div class='hdr'><table><thead><tr><th>Name</th><th>Salary</th></tr></thead></table></div><div class='body'><table><tbody><tr><td>Jane</td><td>23000</td></tr><tr><td>Alisa</td><td>25000</td></tr></tbody></table></div>"),
         "| Name | Salary |\n| --- | --- |\n| Jane | 23000 |\n| Alisa | 25000 |"
     );
+
+    assert_eq!(
+        md("<p>User <bdi>إيان</bdi>: 90 points; <bdo dir='rtl'>ABC</bdo></p>"),
+        "User \u{2068}إيان\u{2069}: 90 points; \u{2068}\u{202e}ABC\u{202c}\u{2069}"
+    );
+    assert_eq!(
+        md("<select><option label=''>Fallback Text</option></select>"),
+        "Fallback Text"
+    );
 }

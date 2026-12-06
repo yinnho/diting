@@ -29,8 +29,8 @@ use crate::snapshot::{self, SnapshotError};
 
 mod entry;
 use entry::{
-    deliver_batch, eval_string_impl, execute_script_impl, module_error_to_eval,
-    read_rejection_handler,
+    deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
+    module_error_to_eval, read_rejection_handler,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -915,9 +915,9 @@ impl Vm {
                             v8::scope_with_context!(cs, isolate, context);
                             load.register(cs, &url, &code)
                         };
+                        let err = r.err().map(|e| module_error_to_eval(isolate, context, e));
                         unsafe { isolate.exit() };
-                        if let Err(e) = r {
-                            let e = module_error_to_eval(isolate, context, e);
+                        if let Some(e) = err {
                             return Poll::Ready(Err(e));
                         }
                     }
@@ -928,19 +928,37 @@ impl Vm {
                             v8::scope_with_context!(cs, isolate, context);
                             map.instantiate_module(cs, root)
                         };
-                        unsafe { isolate.exit() };
-                        return match r {
-                            Ok(()) => Poll::Ready(Ok(root)),
-                            Err(e) => {
-                                let e = module_error_to_eval(isolate, context, e);
-                                Poll::Ready(Err(e))
-                            }
+                        let outcome = match r {
+                            Ok(()) => Ok(root),
+                            Err(e) => Err(module_error_to_eval(isolate, context, e)),
                         };
+                        unsafe { isolate.exit() };
+                        return Poll::Ready(outcome);
                     }
                 }
             }
         })
         .await
+    }
+
+    /// Load and instantiate a batch of side ESM module graphs concurrently
+    /// over the shared [`ModuleMap`], preserving any already-instantiated
+    /// roots if `deadline` resolves before stragglers finish.
+    pub async fn load_side_es_modules_batch(
+        &mut self,
+        roots: Vec<(String, Option<String>)>,
+        deadline: std::pin::Pin<&mut dyn Future<Output = ()>>,
+    ) -> Vec<Result<ModuleId, ModuleEvalError>> {
+        let map = self
+            .isolate
+            .get_slot::<ModuleSlot>()
+            .cloned()
+            .expect("Vm::install_modules runs before module loads");
+        let Vm {
+            isolate, context, ..
+        } = self;
+        let context: &v8::Global<v8::Context> = context;
+        drive_side_es_modules_batch(isolate, context, map, roots, deadline).await
     }
 
     /// Evaluate an instantiated module. The returned future borrows

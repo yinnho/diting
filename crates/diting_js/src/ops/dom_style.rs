@@ -161,7 +161,11 @@ pub(crate) fn dom_cmd_sheets(
         // epoch cannot express (same reasoning as the attribute-write
         // commands at the top of this dispatcher).
         "ext_sheet_put" => {
-            gs.ext_sheets.borrow_mut().insert(arg1, arg2);
+            if arg2.is_empty() && arg1.starts_with("\u{0}adopted_shadow:") {
+                gs.ext_sheets.borrow_mut().remove(&arg1);
+            } else {
+                gs.ext_sheets.borrow_mut().insert(arg1, arg2);
+            }
             #[cfg(feature = "screenshot")]
             {
                 gs.drop_layout();

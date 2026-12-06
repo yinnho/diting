@@ -314,13 +314,6 @@ pub fn collapse_rendered_whitespace(s: &str) -> String {
 }
 
 fn normalize_rendered_line(line: &str) -> String {
-    let owned;
-    let line = if let Some(fixed) = installment_space(line) {
-        owned = fixed;
-        owned.as_str()
-    } else {
-        line
-    };
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -336,21 +329,6 @@ fn normalize_rendered_line(line: &str) -> String {
         }
     }
     out
-}
-
-fn installment_space(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("or ")?;
-    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 {
-        return None;
-    }
-    let tail = &rest[digits..];
-    let after = tail.strip_prefix(" x$")?;
-    if !after.as_bytes().first()?.is_ascii_digit() {
-        return None;
-    }
-    let cut = 3 + digits + 2;
-    Some(format!("{} {}", &line[..cut], &line[cut..]))
 }
 
 const RENDERED_BODY_AND_FRAMES_TEXT_JS: &str = r#"(function(){
@@ -661,10 +639,6 @@ mod tests {
         );
         assert!(nbsp.contains("(CSS 2.1) Specification"));
         assert!(!nbsp.contains('\u{00a0}'));
-
-        let inst =
-            collapse_rendered_whitespace("Cropped Stay Groovy off white\n$10.90\nor 9 x$1.21\n");
-        assert!(inst.contains("or 9 x $1.21"));
 
         let table = collapse_rendered_whitespace(
             "Company\t Contact\t Country\nAlfreds Futterkiste\t Maria Anders\t Germany\n",

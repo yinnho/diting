@@ -191,22 +191,19 @@ impl Page {
 
     async fn stability_sample(&mut self, mode: StabilityMode) -> u64 {
         match mode {
-            StabilityMode::TextLen => self
-                .evaluate_remote(
-                    "(document.body && document.body.innerText || '').length",
-                    true,
-                    false,
-                )
-                .await
-                .value
-                .and_then(|v| {
-                    v.as_u64().or_else(|| {
-                        v.as_f64()
-                            .filter(|f| f.is_finite() && *f >= 0.0)
-                            .map(|f| f as u64)
+            StabilityMode::TextLen => {
+                let text_len = self
+                    .with_dom(|dom| {
+                        let root = dom
+                            .query_selector("body")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| dom.document());
+                        dom.text_content(root).len() as u64
                     })
-                })
-                .unwrap_or(0),
+                    .unwrap_or(0);
+                text_len ^ self.dom_epoch().rotate_left(24)
+            }
             StabilityMode::DomEpoch => {
                 let net_epoch = self.js.as_ref().map_or(0, |js| js.network_activity_epoch());
                 self.dom_epoch().wrapping_add(net_epoch.rotate_left(32))
@@ -215,10 +212,13 @@ impl Page {
     }
 
     async fn settle_until_stable(&mut self, mode: StabilityMode, min_ms: u64, tail_budget_ms: u64) {
-        if min_ms > 0 {
-            self.settle(min_ms).await;
+        let started = tokio::time::Instant::now();
+        let initial_wait_ms = min_ms.min(tail_budget_ms);
+        if initial_wait_ms > 0 {
+            self.settle(initial_wait_ms).await;
         }
-        let tail = mode.max_tail_ms().min(tail_budget_ms);
+        let rem_budget_ms = tail_budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        let tail = mode.max_tail_ms().min(rem_budget_ms);
         if tail == 0 {
             return;
         }

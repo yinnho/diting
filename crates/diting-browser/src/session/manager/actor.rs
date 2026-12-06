@@ -485,6 +485,7 @@ pub(super) fn session_thread(
             })
             .await;
     });
+    rt.shutdown_background();
     // The page and its isolate are gone: return their pages to the OS.
     if std::env::var("DITING_REALM_HEAP_STATS")
         .map(|v| v != "0" && !v.is_empty())

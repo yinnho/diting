@@ -324,7 +324,7 @@ fn squeeze(s: &str) -> String {
 pub const HIDDEN_SPAN_PROBE: &str = r#"(function(){
     var out = [];
     var els = document.querySelectorAll('body *');
-    for (var i = 0; i < els.length && out.length < 64; i++) {
+    for (var i = 0; i < els.length && i < 1500 && out.length < 64; i++) {
         var el = els[i];
         var hasText = false;
         for (var j = 0; j < el.childNodes.length; j++) {

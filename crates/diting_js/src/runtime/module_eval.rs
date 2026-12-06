@@ -196,6 +196,48 @@ impl JsRuntime {
         outcome
     }
 
+    pub fn next_inline_module_specifier(&mut self, base_url: &str) -> String {
+        let specifier = url::Url::parse(&format!(
+            "{}#inline-module-{}",
+            base_url, self.object_counter
+        ))
+        .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap());
+        self.object_counter += 1;
+        specifier.to_string()
+    }
+
+    /// Preload and instantiate multiple ES module dependency graphs in
+    /// parallel over the shared document module map and singleflight loader
+    /// cache. Already-instantiated roots survive if `budget_ms` expires while
+    /// stragglers are still fetching.
+    pub async fn preload_module_graphs(
+        &mut self,
+        roots: Vec<(String, Option<String>)>,
+        budget_ms: u64,
+    ) -> Vec<Result<ModuleId, String>> {
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let sleep = tokio::time::sleep(tokio::time::Duration::from_millis(budget_ms));
+        tokio::pin!(sleep);
+        self.runtime
+            .load_side_es_modules_batch(roots, sleep.as_mut())
+            .await
+            .into_iter()
+            .map(|r| r.map_err(|e| format!("Module load error: {}", e)))
+            .collect()
+    }
+
+    /// Evaluate a previously loaded and instantiated [`ModuleId`].
+    pub async fn evaluate_loaded_module(
+        &mut self,
+        module_id: ModuleId,
+        budget_ms: u64,
+        what: &str,
+    ) -> Result<(), String> {
+        self.drive_module_eval(module_id, budget_ms, what).await
+    }
+
     pub async fn load_inline_module(
         &mut self,
         code: &str,
@@ -203,18 +245,12 @@ impl JsRuntime {
         budget_ms: u64,
     ) -> Result<(), String> {
         let budget = tokio::time::Duration::from_millis(budget_ms);
-        let specifier = url::Url::parse(&format!(
-            "{}#inline-module-{}",
-            base_url, self.object_counter
-        ))
-        .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap());
-
-        self.object_counter += 1;
+        let specifier = self.next_inline_module_specifier(base_url);
 
         let module_id = match tokio::time::timeout(
             budget,
             self.runtime
-                .load_side_es_module_from_code(specifier.as_str(), code.to_string()),
+                .load_side_es_module_from_code(&specifier, code.to_string()),
         )
         .await
         {

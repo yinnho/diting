@@ -54,10 +54,29 @@ impl FetchWaitUntil {
 /// path detects the stub by phrase and re-navigates through the tunnel
 /// once. Phrase-matched (not just "short") so legitimately tiny pages
 /// (example.com) and still-empty SPA shells never pay the retry.
-const GEO_STUB_PROBE_JS: &str = r#"(function(){var t=(document.body?document.body.innerText:'').trim();
-if(t.length>300)return false;t=t.toLowerCase();
+const GEO_STUB_PROBE_JS: &str = r#"(function(){
+var root=document.body;if(!root)return false;
+var acc='',stack=[root];
+while(stack.length>0){
+  var n=stack.pop();if(!n)continue;
+  if(n.nodeType===3){
+    var d=n.data||'';
+    if(d){acc+=d;if(acc.trim().length>300)return false;}
+    continue;
+  }
+  if(n.nodeType!==1)continue;
+  var tag=(n.tagName||'').toLowerCase();
+  if(tag==='script'||tag==='style'||tag==='noscript'||tag==='template'||tag==='svg')continue;
+  if(n.hasAttribute('hidden')&&(n.getAttribute('hidden')||'').toLowerCase()!=='until-found')continue;
+  var cs=window.getComputedStyle?window.getComputedStyle(n):null;
+  if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'))continue;
+  var ch=n.childNodes;
+  for(var i=ch.length-1;i>=0;i--)stack.push(ch[i]);
+}
+var t=acc.trim().toLowerCase();
+if(!t||t.length>300)return false;
 var m=['not available','unavailable in your','unavailable in your country','blocked in your country','geo-restricted','geo restricted','access denied','403 forbidden','currently unavailable'];
-for(var i=0;i<m.length;i++){if(t.indexOf(m[i])>=0)return true;}
+for(var j=0;j<m.length;j++){if(t.indexOf(m[j])>=0)return true;}
 return false;})()"#;
 
 /// True when the live page reads as a geo-block stub (see
@@ -394,6 +413,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                             title: None,
                             content: text,
                             status: page.inner.document_status(),
+                            document_language: None,
                             truncated: false,
                             captcha_event: None,
                             js_extract_result: None,
@@ -415,19 +435,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 ));
             }
 
-            // Auto-bypass Cloudflare Turnstile challenge if detected.
+            // Auto-bypass interactive / PoW challenges only when explicitly enabled.
             if req.auto_bypass_challenge {
                 maybe_bypass_challenge(&mut page).await?;
+                maybe_bypass_byte_waf(&mut page).await?;
+                maybe_bypass_anubis(&mut page).await?;
             }
-
-            // Ride out bytedance WAF JS challenges (juejin.cn class) —
-            // unconditional, like the Cloudflare path in search fetches.
-            maybe_bypass_byte_waf(&mut page).await?;
-
-            // Ride out Anubis PoW interstitials (winehq class) — pump the
-            // workers, drain the pass-challenge navigation. Same
-            // acquisition-path stance as the two above.
-            maybe_bypass_anubis(&mut page).await?;
 
             // Geo-block stub (netflix class): the direct route landed a
             // bare phrase-matched shell, the proxy route carries the real
@@ -659,7 +672,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 } else {
                     page.content()
                 };
-                crate::captcha::detect_and_maybe_solve(&final_url, &html_snapshot).await
+                crate::captcha::detect_and_maybe_solve(
+                    &final_url,
+                    &html_snapshot,
+                    req.auto_bypass_challenge,
+                )
+                .await
             };
 
             // Background API capture (capture_xhr): the page's own XHR/fetch
@@ -669,6 +687,19 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // can't each claim the full default.
             let nav_record = page.inner.navigation_record();
             let doc_status = page.inner.document_status();
+            let document_language = page
+                .inner
+                .with_dom(|dom| {
+                    let html = dom.query_selector("html").ok().flatten()?;
+                    dom.with_node(html, |n| {
+                        n.get_attribute("lang")
+                            .or_else(|| n.get_attribute("xml:lang"))
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    })
+                })
+                .flatten();
             let xhr = if let Some(filters) = req.capture_xhr.as_ref() {
                 let body_cap = req.max_chars.min(8_000);
                 // #97: the capture_xhr surface exists to read what the page's
@@ -686,6 +717,7 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 title,
                 content,
                 status: doc_status,
+                document_language,
                 truncated,
                 captcha_event,
                 js_extract_result,

@@ -50,6 +50,7 @@ pub(crate) struct RecursiveLoad {
     loader: std::rc::Rc<dyn super::ModuleLoader>,
     map: std::rc::Rc<ModuleMap>,
     pending: Vec<ModuleLoadFuture>,
+    ready: VecDeque<Result<ModuleSourceItem, ModuleLoaderError>>,
     visited: HashSet<ModuleSpecifier>,
 }
 
@@ -98,6 +99,7 @@ impl RecursiveLoad {
             loader,
             map,
             pending: Vec::new(),
+            ready: VecDeque::new(),
             visited: HashSet::new(),
         }
     }
@@ -136,7 +138,7 @@ impl RecursiveLoad {
             self.state = LoadState::LoadingImports;
         }
         self.recurse_imports(module_id);
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.ready.is_empty() {
             self.state = LoadState::Done;
         }
         Ok(module_id)
@@ -227,19 +229,21 @@ impl RecursiveLoad {
                 self.poll_next(cx)
             }
             LoadState::LoadingRoot | LoadState::LoadingImports => {
+                // Poll EVERY pending future on each pass before yielding a ready
+                // item: newly discovered sibling `import` futures only kick off
+                // their async HTTP requests on first poll, so returning early on
+                // index 0 would serialize sibling imports behind Sync/faster ones.
                 let mut i = 0;
                 while i < self.pending.len() {
                     if let Poll::Ready(item) = self.pending[i].as_mut().poll(cx) {
-                        // The future is spent (it yielded Ready) — remove
-                        // and drop it before yielding.
                         drop(self.pending.remove(i));
-                        match item {
-                            Ok(source) => return Poll::Ready(Some(Ok(source))),
-                            Err(e) => return Poll::Ready(Some(Err(e))),
-                        }
+                        self.ready.push_back(item);
                     } else {
                         i += 1;
                     }
+                }
+                if let Some(item) = self.ready.pop_front() {
+                    return Poll::Ready(Some(item));
                 }
                 // Upstream's FuturesUnordered law, easy to fumble in a
                 // hand-rolled loop: futures still in flight (all Pending)

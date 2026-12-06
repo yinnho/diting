@@ -264,9 +264,12 @@ where
     let local = tokio::task::LocalSet::new();
     let result = local.block_on(&runtime, f(&runtime));
     // Drop the page/browser inside the LocalSet + runtime context so V8 cleanup
-    // happens on the owning thread.
+    // happens on the owning thread, then shut down the Tokio runtime in the
+    // background so orphaned OS `spawn_blocking` tasks (e.g. `getaddrinfo` DNS
+    // lookups from cancelled ad/tracker subresources) never block the response
+    // or hold a `V8_PAGE_GATE` slot for up to 30 seconds.
     drop(local);
-    drop(runtime);
+    runtime.shutdown_background();
     result
 }
 
@@ -386,4 +389,31 @@ where
             Ok(full)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_on_local_runtime_does_not_block_on_orphaned_blocking_tasks() {
+        let started = std::time::Instant::now();
+        let out = run_on_local_runtime(|rt| {
+            let handle = rt.handle().clone();
+            Box::pin(async move {
+                let _orphan = handle.spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                Ok(42usize)
+            })
+        })
+        .expect("runtime call should succeed");
+        assert_eq!(out, 42);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "orphaned spawn_blocking (e.g. cancelled subresource DNS) must not block runtime teardown, took {:?}",
+            started.elapsed()
+        );
+    }
 }

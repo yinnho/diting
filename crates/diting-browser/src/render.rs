@@ -70,6 +70,21 @@ fn is_content_sufficient(html: &str) -> bool {
     true
 }
 
+/// Extract root `<html lang>` / `xml:lang` attribute per HTML5 §3.2.6.2.
+fn extract_document_language(html: &str) -> Option<String> {
+    use crate::htmlq::{Html, Selector};
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse("html").ok()?;
+    let el = doc.select(&sel).next()?;
+    let lang = el
+        .value()
+        .attr("lang")
+        .or_else(|| el.value().attr("xml:lang"))
+        .unwrap_or("")
+        .trim();
+    Some(lang.to_string())
+}
+
 /// Extract `<title>` from raw HTML per HTML5 §4.2.2 (preferring `<head><title>`,
 /// decoding character references, and avoiding `<svg><title>` collisions).
 fn extract_title(html: &str) -> Option<String> {
@@ -474,6 +489,7 @@ pub async fn http_fetch(
     }
 
     let title = extract_title(&html);
+    let document_language = extract_document_language(&html);
     // Drop <style>/<script>/<head> so they don't leak into markdown/text.
     let body_html = strip_non_content(&html);
     let content = match format {
@@ -519,7 +535,8 @@ pub async fn http_fetch(
         (content, false)
     };
 
-    let captcha_event = crate::captcha::detect_and_maybe_solve(resp.url.as_ref(), &html).await;
+    let captcha_event =
+        crate::captcha::detect_and_maybe_solve(resp.url.as_ref(), &html, false).await;
 
     // Injection stripper, same contract as the browser tier. No DOM probe
     // here (no live page) — zero-width characters and instruction-shaped
@@ -542,6 +559,7 @@ pub async fn http_fetch(
         title,
         content,
         status: Some(resp.status),
+        document_language,
         truncated,
         captcha_event,
         js_extract_result: None,

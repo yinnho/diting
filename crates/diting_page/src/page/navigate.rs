@@ -376,6 +376,8 @@ impl Page {
         // the automation request already has an explicit timeout.
         let nav_timeout = self.navigation_timeout();
         let nav_timeout_ms = nav_timeout.as_millis() as u64;
+        let nav_deadline = tokio::time::Instant::now() + nav_timeout;
+        let epoch_before_call = self.navigation_epoch;
         // Fresh progress cell contents for this attempt: the observer (the
         // /fetch starvation checkpoint) may have cloned the Arc before
         // calling in, and must not see the previous attempt's commit or
@@ -384,7 +386,7 @@ impl Page {
 
         let result = match tokio::time::timeout(
             nav_timeout,
-            self.navigate_with_wait_post_inner(url_str, wait_until, method, body),
+            self.navigate_with_wait_post_inner(url_str, wait_until, method, body, nav_deadline),
         )
         .await
         {
@@ -395,24 +397,17 @@ impl Page {
                 // BEFORE `Failed` overwrites the lifecycle evidence.
                 let epoch = self.navigation_epoch;
                 let committed = self.realm_epoch == epoch;
+                let committed_earlier_hop = !committed && self.realm_epoch > epoch_before_call;
                 let doc_received = self
                     .network_events
                     .iter()
                     .any(|e| e.nav == epoch && e.resource_type == "Document");
-                let active = if committed {
+                let active = if committed || committed_earlier_hop {
                     self.url_string()
+                } else if self.carried_network_url.is_empty() {
+                    "about:blank".to_string()
                 } else {
-                    // The attempt never committed: the outgoing document is
-                    // still the live page. Roll the optimistic `url` back
-                    // with it, so /network's url, /state's location.href
-                    // and eval's realm all describe the same document
-                    // (#101's three-faces complaint).
-                    self.url = Url::parse(&self.carried_network_url).ok();
-                    if self.carried_network_url.is_empty() {
-                        "about:blank".to_string()
-                    } else {
-                        self.carried_network_url.clone()
-                    }
+                    self.carried_network_url.clone()
                 };
                 let phase = if committed {
                     match self.lifecycle {
@@ -421,12 +416,18 @@ impl Page {
                         }
                         _ => "loaded after the deadline raced",
                     }
+                } else if committed_earlier_hop {
+                    "document committed, client redirect still in flight"
                 } else if doc_received {
                     "document received, not yet committed"
                 } else {
                     "document fetch in flight"
                 };
-                self.lifecycle = crate::lifecycle::LifecycleState::Failed;
+                if committed_earlier_hop {
+                    self.lifecycle = crate::lifecycle::LifecycleState::Loaded;
+                } else {
+                    self.lifecycle = crate::lifecycle::LifecycleState::Failed;
+                }
                 Err(PageError::NetworkError(format!(
                     "navigation exceeded {nav_timeout_ms}ms deadline ({phase}; \
                      active document: {active}; requested: {url_str}; navigation #{epoch} — \
@@ -452,6 +453,7 @@ impl Page {
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
         body: &str,
+        nav_deadline: tokio::time::Instant,
     ) -> Result<(), PageError> {
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
@@ -471,8 +473,14 @@ impl Page {
             .filter(|&n| n > 0)
             .unwrap_or(10);
         for chain in 0..chain_limit {
-            self.navigate_single(&current_url, wait_until, &current_method, &current_body)
-                .await?;
+            self.navigate_single(
+                &current_url,
+                wait_until,
+                &current_method,
+                &current_body,
+                nav_deadline,
+            )
+            .await?;
             visited_client_urls.insert(self.url_string());
             let mut next_hop = self.take_pending_navigation();
             if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
@@ -547,6 +555,7 @@ impl Page {
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
         body: &str,
+        nav_deadline: tokio::time::Instant,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
         // Navigation phase clocks (DITING_NAV_TIMING): permanent forensics
@@ -576,15 +585,10 @@ impl Page {
         // which stamps the outgoing document's drained rows with the old
         // epoch.
         self.navigation_epoch += 1;
-
         self.lifecycle = LifecycleState::Loading;
-        self.url = Some(url.clone());
-        // A new attempt invalidates the previous document's redirect trail
-        // (#102): the field describes the CURRENT document's fetch, and a
-        // failed attempt must not leave its trail behind.
-        self.redirect_chain.clear();
 
         if url.scheme() == "about" {
+            self.redirect_chain.clear();
             self.navigate_blank();
             // Lazy blank realm: about:blank has no scripts of its own, so
             // its realm is pure cost until something touches JS — and the
@@ -626,7 +630,16 @@ impl Page {
                 from_cache: false,
             })
         } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
-            let doc_referrer = self.url.as_ref().map(|u| u.to_string());
+            let staged_referrer = self.facts().referrer();
+            let doc_referrer = if !staged_referrer.is_empty() {
+                Some(staged_referrer)
+            } else {
+                self.url
+                    .as_ref()
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|u| u.to_string())
+                    .or_else(|| Some(url.to_string()))
+            };
             let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
                 .unwrap_or_else(|_| body.as_bytes().to_vec());
             let content_type = format!("multipart/form-data; boundary={boundary}");
@@ -643,7 +656,16 @@ impl Page {
         } else if method == "POST" {
             // The submitting document initiates the POST: it is both the
             // Referer (policy-trimmed per hop) and the Origin source.
-            let doc_referrer = self.url.as_ref().map(|u| u.to_string());
+            let staged_referrer = self.facts().referrer();
+            let doc_referrer = if !staged_referrer.is_empty() {
+                Some(staged_referrer)
+            } else {
+                self.url
+                    .as_ref()
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|u| u.to_string())
+                    .or_else(|| Some(url.to_string()))
+            };
             self.http_client
                 .post_form_with_callbacks(
                     &url,
@@ -752,19 +774,6 @@ impl Page {
             }
             self.lifecycle = LifecycleState::Loaded;
             return Ok(());
-        }
-
-        // #102: keep the hop trail for the session face — a login bounce,
-        // a rewritten parameter error and a plain landing are
-        // distinguishable only by how the request wandered before the
-        // document arrived.
-        self.redirect_chain = response
-            .redirected_from
-            .iter()
-            .map(|u| u.to_string())
-            .collect();
-        if !response.redirected_from.is_empty() {
-            self.url = Some(response.url.clone());
         }
 
         // Honor the response charset: HTTP Content-Type → <meta charset> sniff
@@ -892,23 +901,22 @@ impl Page {
             })
             .collect();
 
-        let sheet_base = self.url.as_ref().map(|doc| stylesheet_base(doc, &dom));
+        let sheet_base = stylesheet_base(&response.url, &dom);
         let mut css_fetch_urls: Vec<String> = Vec::new();
         let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         for href in &stylesheet_urls {
             let full_url = if href.starts_with("http://") || href.starts_with("https://") {
                 href.clone()
-            } else if let Some(base) = &sheet_base {
-                base.join(href)
+            } else {
+                sheet_base
+                    .join(href)
                     .map(|u| u.to_string())
                     .unwrap_or_else(|_| href.clone())
-            } else {
-                href.clone()
             };
-            if !subresource_allowed(self.url.as_ref(), &full_url) {
+            if !subresource_allowed(Some(&response.url), &full_url) {
                 tracing::warn!(
                     "blocking cross-scheme <link rel=stylesheet href>: page={} href={}",
-                    self.url_string(),
+                    response.url,
                     full_url,
                 );
                 continue;
@@ -922,19 +930,33 @@ impl Page {
             }
         }
 
+        // Preload external `<script src>` and `<link rel="modulepreload">` in
+        // the background while stylesheets download (Chrome HTML preload
+        // scanner), sharing `subresource_sem` behind pre-claimed CSS permits.
+        let preload_script_urls = super::load::collect_preload_script_urls(
+            &dom,
+            Some(&response.url),
+            Some(&sheet_base),
+            |u| self.url_blocked(u),
+        );
+
         let transport = self.subresource_transport();
-        let doc_referrer = self.url.as_ref().map(|u| u.to_string());
-        // A stylesheet whose connection silently dies must not hold the
-        // commit hostage: the collect() below waits for every sheet, and a
-        // black-holed fetch parks the whole navigation in "document
-        // received, not yet committed" until the 30s nav deadline — or, on
-        // a page-initiated hop, longer (#203 retest shape). Real browsers
-        // commit the DOM regardless and let a dead sheet fail quietly.
+        let doc_referrer = Some(response.url.to_string());
+        // Stylesheets block script execution, never document commit (WHATWG
+        // HTML §7.4.2). Cap the default per-sheet wait to half the remaining
+        // navigation budget so a stalled sheet after a slow document download
+        // still leaves headroom for scripts and DCL/load; an explicit
+        // DITING_STYLESHEET_TIMEOUT_MS override keeps operator/test pins exact.
         let sheet_budget_ms = std::env::var("DITING_STYLESHEET_TIMEOUT_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&ms| ms > 0)
-            .unwrap_or(10_000);
+            .unwrap_or_else(|| {
+                let rem_ms = nav_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                (rem_ms / 2).clamp(1_000, 10_000)
+            });
         // Shared navigation subresource scheduler (16 concurrent streams):
         // render-blocking stylesheets pre-claim available permits synchronously
         // so speculative `<script src>` / `modulepreload` prefetches never
@@ -980,7 +1002,7 @@ impl Page {
                     }
                     Err(_) => {
                         tracing::warn!(
-                            "stylesheet {} exceeded {}ms budget — committing without it",
+                            "stylesheet {} exceeded {}ms budget — continuing without it",
                             url_str,
                             sheet_budget_ms
                         );
@@ -990,22 +1012,30 @@ impl Page {
             }));
         }
 
-        // Preload external `<script src>` and `<link rel="modulepreload">` in
-        // the background while stylesheets download (Chrome HTML preload
-        // scanner), sharing `subresource_sem` behind pre-claimed CSS permits.
-        let preload_script_urls = super::load::collect_preload_script_urls(
-            &dom,
-            self.url.as_ref(),
-            sheet_base.as_ref(),
-            |u| self.url_blocked(u),
-        );
         self.preloaded_scripts = super::load::spawn_script_prefetches(
             preload_script_urls,
             transport,
-            doc_referrer.clone(),
+            doc_referrer,
             30_000,
             subresource_sem,
         );
+
+        // Commit the parsed document and swap the JS realm immediately (while
+        // CSS and script prefetches are already in flight), matching WHATWG
+        // HTML §7.4.2 and moli's document replacement invariant: the outgoing
+        // document stays untouched until here, and once parsed, a navigation
+        // deadline during stylesheet download keeps the committed DOM alive.
+        let t_realm = std::time::Instant::now();
+        self.redirect_chain = response
+            .redirected_from
+            .iter()
+            .map(|u| u.to_string())
+            .collect();
+        self.url = Some(response.url.clone());
+        self.dom = Some(dom);
+        self.init_js();
+        let realm_ms = t_realm.elapsed().as_micros();
+
         let mut css_results = Vec::with_capacity(css_handles.len());
         for handle in css_handles {
             css_results.push(handle.await.ok().flatten());
@@ -1039,10 +1069,6 @@ impl Page {
         }
 
         let css_ms = t_css.elapsed().as_micros();
-        let t_realm = std::time::Instant::now();
-        self.dom = Some(dom);
-        self.init_js();
-        let realm_ms = t_realm.elapsed().as_micros();
         let t_scripts = std::time::Instant::now();
 
         // Hand the fetched sheet bodies to the JS state natively: the

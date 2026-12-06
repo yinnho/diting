@@ -25,6 +25,7 @@ enum Task<'a, Id, Children> {
     EndRawBlock,
     EndCode,
     EndPre(Option<&'a str>),
+    EndBidi(&'static str),
     EndAriaHidden,
     EndPicture,
     TableCell,
@@ -201,6 +202,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.writer().code_with_edges(&text, preformatted);
                 }
                 Task::EndPre(language) => self.end_pre(language),
+                Task::EndBidi(controls) => self.writer().bidi_controls(controls),
                 Task::EndAriaHidden => {
                     self.aria_hidden_depth = self.aria_hidden_depth.saturating_sub(1);
                 }
@@ -386,6 +388,12 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             "del" | "s" | "strike" => self.style(Style::Strike),
             "sup" => self.style(Style::Superscript),
             "sub" => self.style(Style::Subscript),
+            "bdi" | "bdo" => {
+                if let Some((start, end)) = bidi_controls(tag, self.dom.attribute(node, "dir")) {
+                    self.writer().bidi_controls(start);
+                    self.tasks.push(Task::EndBidi(end));
+                }
+            }
             "a" => {
                 if let Some(href) = crate::media::link_href(self.dom, node) {
                     self.serial += 1;
@@ -793,6 +801,30 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         }
         block.push_str(&fence);
         self.writer().block(block.into(), 2, 2);
+    }
+}
+
+fn bidi_controls(tag: &str, dir: Option<&str>) -> Option<(&'static str, &'static str)> {
+    match tag {
+        "bdi" => Some((
+            match dir {
+                Some(dir) if dir.eq_ignore_ascii_case("ltr") => "\u{2066}",
+                Some(dir) if dir.eq_ignore_ascii_case("rtl") => "\u{2067}",
+                _ => "\u{2068}",
+            },
+            "\u{2069}",
+        )),
+        // PDF ends BDO's override before PDI ends the isolate.
+        "bdo" => match dir {
+            Some(dir) if dir.eq_ignore_ascii_case("ltr") => {
+                Some(("\u{2068}\u{202d}", "\u{202c}\u{2069}"))
+            }
+            Some(dir) if dir.eq_ignore_ascii_case("rtl") => {
+                Some(("\u{2068}\u{202e}", "\u{202c}\u{2069}"))
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 

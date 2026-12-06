@@ -30,6 +30,96 @@ pub(crate) fn render_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
     out
 }
 
+/// Tree-scoped shadow stylesheets (W3C CSS Scoping Module Level 1 §3.1):
+/// collects `<style>` elements inside each shadow root plus per-host
+/// `shadowRoot.adoptedStyleSheets` (`adopted_by_host` keyed by `host_id.raw()`),
+/// deduplicates identical sheet texts across component instances (keeping last-
+/// occurrence cascade order), and pairs each distinct sheet with the sorted
+/// `NodeId::index()` slice of elements in its owning shadow tree(s).
+pub fn shadow_scoped_style_groups(
+    tree: &diting_dom::DomTree,
+    adopted_by_host: &std::collections::HashMap<u32, String>,
+) -> Vec<(String, Vec<usize>)> {
+    fn collect_into(
+        tree: &diting_dom::DomTree,
+        id: diting_dom::NodeId,
+        adopted_by_host: &std::collections::HashMap<u32, String>,
+        raw_pairs: &mut Vec<(String, diting_dom::NodeId)>,
+    ) {
+        if let Some(root) = tree.shadow_root(id) {
+            for desc in tree.descendants(root) {
+                let is_style = tree
+                    .with_node(desc, |n| {
+                        n.as_element().is_some_and(|e| e.local.as_str() == "style")
+                    })
+                    .unwrap_or(false);
+                if is_style {
+                    let css = tree.text_content(desc);
+                    if !css.trim().is_empty() {
+                        raw_pairs.push((css, root));
+                    }
+                }
+                if tree.shadow_root(desc).is_some() {
+                    collect_into(tree, desc, adopted_by_host, raw_pairs);
+                }
+            }
+            if let Some(adopted) = adopted_by_host.get(&id.raw()) {
+                if !adopted.trim().is_empty() {
+                    raw_pairs.push((adopted.clone(), root));
+                }
+            }
+        }
+        for child in tree.children(id) {
+            collect_into(tree, child, adopted_by_host, raw_pairs);
+        }
+    }
+
+    let mut raw_pairs: Vec<(String, diting_dom::NodeId)> = Vec::new();
+    collect_into(tree, tree.document(), adopted_by_host, &mut raw_pairs);
+    if raw_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut roots_by_sheet: std::collections::HashMap<String, Vec<diting_dom::NodeId>> =
+        std::collections::HashMap::new();
+    let mut ordered_sheets: Vec<String> = Vec::new();
+    let mut seen_last = std::collections::HashSet::new();
+    for (sheet, _) in raw_pairs.iter().rev() {
+        if seen_last.insert(sheet.as_str()) {
+            ordered_sheets.push(sheet.clone());
+        }
+    }
+    ordered_sheets.reverse();
+    for (sheet, root) in raw_pairs {
+        roots_by_sheet.entry(sheet).or_default().push(root);
+    }
+
+    let mut desc_cache: std::collections::HashMap<diting_dom::NodeId, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut groups = Vec::with_capacity(ordered_sheets.len());
+    for sheet in ordered_sheets {
+        let Some(roots) = roots_by_sheet.remove(&sheet) else {
+            continue;
+        };
+        let mut slots = Vec::new();
+        for root in roots {
+            let root_slots = desc_cache.entry(root).or_insert_with(|| {
+                tree.descendants(root)
+                    .into_iter()
+                    .map(|nid| nid.index())
+                    .collect()
+            });
+            slots.extend_from_slice(root_slots);
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        if !slots.is_empty() {
+            groups.push((sheet, slots));
+        }
+    }
+    groups
+}
+
 /// Text of every `<style>` element inside a shadow tree. Serialized HTML
 /// never contains shadow trees, so only the live-tree CSS collection
 /// (ops.rs) calls this. Hosts are visited in document order so

@@ -127,7 +127,11 @@ pub fn detect_captcha_type(url: &str, html: Option<&str>) -> Option<CaptchaType>
 /// Shared by the Tier 1 (HTTP) and Tier 2 (browser) fetch paths so both
 /// surface the same `captcha_event` instead of serving a challenge as if
 /// it were content.
-pub async fn detect_and_maybe_solve(url: &str, body: &str) -> Option<CaptchaEvent> {
+pub async fn detect_and_maybe_solve(
+    url: &str,
+    body: &str,
+    allow_auto_solve: bool,
+) -> Option<CaptchaEvent> {
     let ct = detect_captcha_type(url, Some(body))?;
     let mut event = CaptchaEvent {
         engine: String::new(),
@@ -138,10 +142,12 @@ pub async fn detect_and_maybe_solve(url: &str, body: &str) -> Option<CaptchaEven
         auto_solve_attempted: false,
         auto_solve_succeeded: false,
     };
-    if let Some(config) = load_solver_config_from_env() {
-        event.auto_solve_attempted = true;
-        let result = auto_solve_captcha(url, body, &ct, &config).await;
-        event.auto_solve_succeeded = matches!(result, CaptchaSolveResult::Solved { .. });
+    if allow_auto_solve {
+        if let Some(config) = load_solver_config_from_env() {
+            event.auto_solve_attempted = true;
+            let result = auto_solve_captcha(url, body, &ct, &config).await;
+            event.auto_solve_succeeded = matches!(result, CaptchaSolveResult::Solved { .. });
+        }
     }
     Some(event)
 }

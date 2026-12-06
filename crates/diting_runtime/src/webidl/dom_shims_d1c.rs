@@ -305,6 +305,11 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
         .and_then(|f| f.call(scope, sel.into(), &[opt_s.into()]))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let mut chosen: Option<Local<v8::Object>> = None;
+    let emp_k = v8::String::new(scope, "_selEmpty").unwrap();
+    let sel_empty = sel
+        .get(scope, emp_k.into())
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(false);
     if let Some(list) = opts {
         let lk = v8::String::new(scope, "length").unwrap();
         let len = list
@@ -326,10 +331,23 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
                 }
             }
         }
-        if chosen.is_none() && len > 0 {
-            chosen = list
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if chosen.is_none() && !sel_empty && len > 0 {
+            let disk = v8::String::new(scope, "disabled").unwrap();
+            for i in 0..len {
+                if let Some(o) = list
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if !o
+                        .get(scope, disk.into())
+                        .map(|v| v.boolean_value(scope))
+                        .unwrap_or(false)
+                    {
+                        chosen = Some(o);
+                        break;
+                    }
+                }
+            }
         }
     }
     let label = if let Some(o) = chosen {
@@ -339,22 +357,19 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
             .get(scope, gak.into())
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             .and_then(|f| f.call(scope, o.into(), &[lk.into()]));
-        let raw = match attr {
-            Some(v) if !v.is_null() => {
-                if v.boolean_value(scope) {
-                    v.to_rust_string_lossy(scope)
-                } else {
-                    String::new()
-                }
-            }
-            _ => {
-                let tck = v8::String::new(scope, "textContent").unwrap();
-                o.get(scope, tck.into())
-                    .filter(|v| v.boolean_value(scope))
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default()
-            }
-        };
+        // HTML5 §4.10.10: `option.label` uses the `label` content attribute
+        // ONLY when present AND non-empty; an empty `label=""` falls back to
+        // the element's child text.
+        let non_empty_attr = attr
+            .filter(|v| !v.is_null() && v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope));
+        let raw = non_empty_attr.unwrap_or_else(|| {
+            let tck = v8::String::new(scope, "textContent").unwrap();
+            o.get(scope, tck.into())
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default()
+        });
         raw.trim().to_string()
     } else {
         String::new()

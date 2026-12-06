@@ -378,14 +378,13 @@ impl ModuleLoader for DitingModuleLoader {
         let proxy_url = self.proxy_url.clone();
         let http_client = self.http_client.borrow().clone();
         let referrer = self.base_url.clone();
-        let cache = self.cache.clone();
+        let guard = InflightGuard {
+            cache: self.cache.clone(),
+            url: url.clone(),
+            finished: false,
+        };
 
         ModuleLoadResponse::Async(Pin::from(Box::new(async move {
-            let guard = InflightGuard {
-                cache,
-                url: url.clone(),
-                finished: false,
-            };
             let result =
                 fetch_module_code(&url, &referrer, proxy_url.as_deref(), http_client).await;
             guard.finish(&result);
@@ -432,7 +431,7 @@ async fn fetch_module_code(
                 crate::ops::fetch_body_byte_limit()
             ));
         }
-        return Ok(String::from_utf8_lossy(&resp.body).into_owned());
+        return Ok(diting_net::decode_non_html(&resp.body, resp.content_type()));
     }
 
     // Reuse the process-wide cached client (same one op_fetch_url uses).

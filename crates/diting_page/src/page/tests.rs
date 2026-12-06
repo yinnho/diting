@@ -5032,3 +5032,199 @@ async fn link_stylesheet_media_filtering_and_document_status() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn nav_timeout_during_stylesheet_fetch_keeps_committed_document() {
+    let _g = net_test_guard();
+    let _budget = sheet_budget_guard("5000");
+    let stall = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_port = stall.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held: Vec<std::net::TcpStream> = Vec::new();
+        while let Ok((stream, _)) = stall.accept() {
+            held.push(stream);
+        }
+    });
+    let doc = format!(
+        "<html><head><link rel=\"stylesheet\" href=\"http://127.0.0.1:{stall_port}/hang.css\"></head><body><h1>Headline</h1></body></html>"
+    );
+    let port = local_http_server(vec![("/doc", 200, doc)]);
+    let mut p = test_page();
+    p.set_navigation_timeout(Some(450));
+    let err = p
+        .navigate(&format!("http://127.0.0.1:{port}/doc"))
+        .await
+        .expect_err("hanging stylesheet past nav_timeout must surface deadline error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("document committed"),
+        "parsed HTML must commit before stylesheet await: {msg}"
+    );
+    assert_eq!(p.url_string(), format!("http://127.0.0.1:{port}/doc"));
+    assert_eq!(p.document_status(), Some(200));
+    assert_eq!(
+        p.evaluate("document.querySelector('h1').textContent"),
+        serde_json::json!("Headline")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn client_redirect_timeout_keeps_first_hop_committed_document() {
+    let _g = net_test_guard();
+    let stall = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_port = stall.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held: Vec<std::net::TcpStream> = Vec::new();
+        while let Ok((stream, _)) = stall.accept() {
+            held.push(stream);
+        }
+    });
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let path = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            if path == "/entry" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let body = format!(
+                    "<html><body><main>Primary Content</main><script>location.href='http://127.0.0.1:{stall_port}/sync';</script></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let mut p = test_page();
+    p.set_navigation_timeout(Some(700));
+    let err = p
+        .navigate(&format!("http://127.0.0.1:{port}/entry"))
+        .await
+        .expect_err("hung client redirect hop must hit deadline");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("document committed"),
+        "committed first hop must be reported as committed: {msg}"
+    );
+    assert_eq!(p.url_string(), format!("http://127.0.0.1:{port}/landing"));
+    assert_eq!(
+        p.redirect_chain,
+        vec![format!("http://127.0.0.1:{port}/entry")],
+        "first hop HTTP redirect trail must survive aborted client redirect"
+    );
+    assert_eq!(p.document_status(), Some(200));
+    assert_eq!(
+        p.evaluate("document.querySelector('main').textContent"),
+        serde_json::json!("Primary Content")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn module_script_transitive_graphs_preload_concurrently_and_dedup_shared_deps() {
+    let _net = net_test_guard();
+    let shared_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shared_hits_srv = shared_hits.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let shared_hits_conn = shared_hits_srv.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                if path.starts_with("/dep-") || path == "/shared.js" {
+                    if path == "/shared.js" {
+                        shared_hits_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+                let (ctype, body) = match path.as_str() {
+                    "/m1.js" => (
+                        "application/javascript",
+                        "import { v } from './dep-1.js'; import { s } from './shared.js'; globalThis.__order.push(v + ':' + s);".to_string(),
+                    ),
+                    "/m2.js" => (
+                        "application/javascript",
+                        "import { v } from './dep-2.js'; import { s } from './shared.js'; globalThis.__order.push(v + ':' + s);".to_string(),
+                    ),
+                    "/m3.js" => (
+                        "application/javascript",
+                        "import { v } from './dep-3.js'; import { s } from './shared.js'; globalThis.__order.push(v + ':' + s);".to_string(),
+                    ),
+                    "/dep-1.js" => ("application/javascript", "export const v = 'one';".to_string()),
+                    "/dep-2.js" => ("application/javascript", "export const v = 'two';".to_string()),
+                    "/dep-3.js" => ("application/javascript", "export const v = 'three';".to_string()),
+                    "/shared.js" => ("application/javascript", "export const s = 'S';".to_string()),
+                    _ => (
+                        "text/html",
+                        "<html><body><script>globalThis.__order = [];</script>\
+                         <script type=\"module\" src=\"/m1.js\"></script>\
+                         <script type=\"module\" src=\"/m2.js\"></script>\
+                         <script type=\"module\" src=\"/m3.js\"></script>\
+                         <script type=\"module\">import { s } from './shared.js'; globalThis.__order.push('inline:' + s);</script>\
+                         </body></html>"
+                            .to_string(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    let t0 = std::time::Instant::now();
+    p.navigate(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        p.evaluate("globalThis.__order"),
+        serde_json::json!(["one:S", "two:S", "three:S", "inline:S"]),
+        "module roots must evaluate in exact document order after concurrent graph preload"
+    );
+    assert_eq!(
+        shared_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "shared transitive dependency must be fetched once across concurrent module graphs"
+    );
+    // Serial graph loading would take >= 4 * 350ms = 1400ms on deps alone;
+    // concurrent batch preloading finishes all 4 graphs in ~1x 350ms RTT.
+    assert!(
+        elapsed < std::time::Duration::from_millis(1200),
+        "concurrent module graph preload took {elapsed:?} (expected < 1200ms)"
+    );
+}

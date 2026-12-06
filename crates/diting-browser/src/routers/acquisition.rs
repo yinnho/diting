@@ -50,9 +50,9 @@ pub struct FetchRequest {
     /// the `cf_clearance` cookie and re-navigates. Default: true.
     #[serde(default = "default_true")]
     pub auto_bypass_challenge: bool,
-    /// Rendering strategy. `auto` (default): try fast HTTP-direct first, fall
+    ///Rendering strategy. `auto` (default): try fast HTTP-direct first, fall
     /// back to the JS browser only if the page needs rendering. `http`: pure
-    /// HTTP (fastest, no JS; errors instead of upgrading). `obscura`: always
+    /// HTTP (fastest, no JS; errors instead of upgrading). `browser`: always
     /// use the full browser.
     #[serde(default)]
     pub render_tier: RenderTier,
@@ -185,6 +185,10 @@ pub struct FetchResponse {
     /// Upstream HTTP status code of the fetched document (`200`, `404`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// Root `<html lang>` / `xml:lang` attribute per HTML5 §3.2.6.2 (`Some("")`
+    /// when `<html>` declares no language, `None` for non-HTML responses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_language: Option<String>,
     /// True when `content` was truncated to `max_chars`.
     #[serde(default)]
     pub truncated: bool,
@@ -588,6 +592,7 @@ mod tests {
             title: Some("t".into()),
             content: "c".into(),
             status: None,
+            document_language: None,
             truncated: false,
             captcha_event: None,
             js_extract_result: None,

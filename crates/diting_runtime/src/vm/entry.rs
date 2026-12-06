@@ -5,10 +5,122 @@
 //! keeps each file below the production-line ratchet without cutting a live
 //! algorithm into artificial pieces.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::Poll;
+
 use crate::modules::eval::ModuleEvalError;
-use crate::modules::ModuleError;
+use crate::modules::load::RecursiveLoad;
+use crate::modules::map::ModuleMap;
+use crate::modules::{ModuleError, ModuleId};
 
 use super::{LoopError, Triplet};
+
+/// Drive multiple side ESM dependency graphs concurrently over one shared
+/// [`ModuleMap`], instantiating each root as soon as its transitive static
+/// imports settle. If `deadline` resolves before all graphs finish, roots
+/// that already instantiated keep `Ok(ModuleId)` and only still-pending
+/// graphs receive a timeout error.
+pub(super) async fn drive_side_es_modules_batch(
+    isolate: &mut v8::OwnedIsolate,
+    context: &v8::Global<v8::Context>,
+    map: Rc<ModuleMap>,
+    roots: Vec<(String, Option<String>)>,
+    mut deadline: Pin<&mut dyn Future<Output = ()>>,
+) -> Vec<Result<ModuleId, ModuleEvalError>> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let mut loads: Vec<Option<RecursiveLoad>> = roots
+        .into_iter()
+        .map(|(spec, code)| Some(RecursiveLoad::new_side(map.clone(), &spec, code)))
+        .collect();
+    let mut outcomes: Vec<Option<Result<ModuleId, ModuleEvalError>>> =
+        (0..loads.len()).map(|_| None).collect();
+
+    std::future::poll_fn(move |cx| {
+        loop {
+            let mut progressed = false;
+            for idx in 0..loads.len() {
+                let Some(load) = loads[idx].as_mut() else {
+                    continue;
+                };
+                match load.poll_next(cx) {
+                    Poll::Pending => {}
+                    Poll::Ready(Some(Err(e))) => {
+                        outcomes[idx] = Some(Err(ModuleEvalError::Threw(e.message().to_string())));
+                        loads[idx] = None;
+                        progressed = true;
+                    }
+                    Poll::Ready(Some(Ok((url, code)))) => {
+                        unsafe { isolate.enter() };
+                        let r = {
+                            v8::scope_with_context!(cs, isolate, context);
+                            load.register(cs, &url, &code)
+                        };
+                        let err = r.err().map(|e| module_error_to_eval(isolate, context, e));
+                        unsafe { isolate.exit() };
+                        if let Some(e) = err {
+                            outcomes[idx] = Some(Err(e));
+                            loads[idx] = None;
+                        }
+                        progressed = true;
+                    }
+                    Poll::Ready(None) => {
+                        let root = load.root_module_id().expect("root registered before Done");
+                        unsafe { isolate.enter() };
+                        let r = {
+                            v8::scope_with_context!(cs, isolate, context);
+                            map.instantiate_module(cs, root)
+                        };
+                        let outcome = match r {
+                            Ok(()) => Ok(root),
+                            Err(e) => Err(module_error_to_eval(isolate, context, e)),
+                        };
+                        unsafe { isolate.exit() };
+                        outcomes[idx] = Some(outcome);
+                        loads[idx] = None;
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        if outcomes.iter().all(Option::is_some) {
+            return Poll::Ready(
+                outcomes
+                    .iter_mut()
+                    .map(|o| o.take().expect("all outcomes populated"))
+                    .collect(),
+            );
+        }
+
+        if deadline.as_mut().poll(cx).is_ready() {
+            for slot in &mut loads {
+                *slot = None;
+            }
+            return Poll::Ready(
+                outcomes
+                    .iter_mut()
+                    .map(|o| {
+                        o.take().unwrap_or_else(|| {
+                            Err(ModuleEvalError::Threw(
+                                "Module graph load timed out".to_string(),
+                            ))
+                        })
+                    })
+                    .collect(),
+            );
+        }
+
+        Poll::Pending
+    })
+    .await
+}
 
 /// A module-machinery failure → the host's message-shaped error face.
 /// Live exceptions string-ify (`String(v)` law, same as eval_string);

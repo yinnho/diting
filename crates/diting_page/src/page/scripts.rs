@@ -1118,15 +1118,19 @@ impl Page {
                 }
             }
         }
-        let module_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+        // Preload and instantiate ALL parser `<script type="module">` dependency
+        // graphs concurrently before ordered evaluation (WHATWG HTML §4.12.1.1:
+        // parser module trees fetch their transitive static `import` graphs in
+        // parallel during parsing, then execute in document order). Without
+        // batch graph preloading, a page with 15 Web Component module roots
+        // paid 15 serial import waterfalls and exhausted the navigation budget.
+        enum PlannedModuleScript {
+            External { full_url: String },
+            Inline,
+        }
+        let mut batch_roots: Vec<(String, Option<String>)> = Vec::new();
+        let mut planned_modules: Vec<(usize, PlannedModuleScript)> = Vec::new();
         for module_script in &module_scripts {
-            if tokio::time::Instant::now() >= module_deadline {
-                tracing::warn!(
-                    "execute_scripts: module-phase deadline reached, skipping remaining module scripts"
-                );
-                break;
-            }
             if let Some(ref src) = module_script.src {
                 let full_url = resolve_module_specifier(src, &module_script.base_url);
                 tracing::info!("Loading ES module: {}", full_url);
@@ -1137,18 +1141,60 @@ impl Page {
                     );
                     continue;
                 };
-                let source = match source {
-                    Ok(code) => code.clone(),
+                match source {
+                    Ok(code) => {
+                        let idx = batch_roots.len();
+                        batch_roots.push((full_url.clone(), Some(code.clone())));
+                        planned_modules.push((idx, PlannedModuleScript::External { full_url }));
+                    }
                     Err(e) => {
                         tracing::warn!("ES module error ({}): {}", full_url, e);
-                        continue;
                     }
-                };
-                if let Some(js) = &mut self.js {
-                    match js
-                        .load_module_from_source(&full_url, source, module_eval_budget_ms())
-                        .await
-                    {
+                }
+            } else if !module_script.inline.is_empty() {
+                if let Some(js) = self.js.as_mut() {
+                    let specifier = js.next_inline_module_specifier(&module_script.base_url);
+                    let idx = batch_roots.len();
+                    batch_roots.push((specifier, Some(module_script.inline.clone())));
+                    planned_modules.push((idx, PlannedModuleScript::Inline));
+                }
+            }
+        }
+
+        let graph_budget_ms = script_deadline_ms.max(module_eval_budget_ms());
+        let loaded_graphs = match self.js.as_mut() {
+            Some(js) if !batch_roots.is_empty() => {
+                js.preload_module_graphs(batch_roots, graph_budget_ms).await
+            }
+            _ => Vec::new(),
+        };
+
+        let module_deadline =
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+        for (batch_idx, plan) in planned_modules {
+            if tokio::time::Instant::now() >= module_deadline {
+                tracing::warn!(
+                    "execute_scripts: module-phase deadline reached, skipping remaining module scripts"
+                );
+                break;
+            }
+            let Some(graph_res) = loaded_graphs.get(batch_idx) else {
+                continue;
+            };
+            match (plan, graph_res) {
+                (PlannedModuleScript::External { full_url }, Ok(module_id)) => {
+                    let eval_res = match self.js.as_mut() {
+                        Some(js) => {
+                            js.evaluate_loaded_module(
+                                *module_id,
+                                module_eval_budget_ms(),
+                                &format!("Module {}", full_url),
+                            )
+                            .await
+                        }
+                        None => continue,
+                    };
+                    match eval_res {
                         Ok(()) => {
                             tracing::info!("ES module loaded: {}", full_url);
                             // The prefetch already did the wire fetch. This
@@ -1168,15 +1214,25 @@ impl Page {
                         }
                     }
                 }
-            } else if !module_script.inline.is_empty() {
-                let base = module_script.base_url.clone();
-                if let Some(js) = &mut self.js {
-                    if let Err(e) = js
-                        .load_inline_module(&module_script.inline, &base, module_eval_budget_ms())
-                        .await
-                    {
-                        tracing::warn!("Inline ES module error: {}", e);
+                (PlannedModuleScript::External { full_url }, Err(e)) => {
+                    tracing::warn!("ES module error ({}): {}", full_url, e);
+                }
+                (PlannedModuleScript::Inline, Ok(module_id)) => {
+                    if let Some(js) = self.js.as_mut() {
+                        if let Err(e) = js
+                            .evaluate_loaded_module(
+                                *module_id,
+                                module_eval_budget_ms(),
+                                "Inline module",
+                            )
+                            .await
+                        {
+                            tracing::warn!("Inline ES module error: {}", e);
+                        }
                     }
+                }
+                (PlannedModuleScript::Inline, Err(e)) => {
+                    tracing::warn!("Inline ES module error: {}", e);
                 }
             }
         }
