@@ -207,10 +207,8 @@ fn storage_notify(
         let _ = init.set(tc, ks.into(), v);
     }
 
-    let inc_k = v8::String::new(tc, "__diting_incumbentWindow").unwrap();
-    let source: Local<v8::Value> = global
-        .get(tc, inc_k.into())
-        .filter(|v| v.boolean_value(tc))
+    let source: Local<v8::Value> = super::iframe_nav_d1n::active_incumbent_window(tc, global)
+        .map(Into::into)
         .unwrap_or_else(|| global.into());
 
     let sek = v8::String::new(tc, "StorageEvent").unwrap();

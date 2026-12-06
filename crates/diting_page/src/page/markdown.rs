@@ -807,4 +807,36 @@ mod tests {
             "iframe stylesheet/inline display:none, visibility:hidden, and outer hidden iframes must not leak: {md}"
         );
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn select_and_option_live_selection_mutations_export_cleanly() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><body>\
+            <p>Sort: <select id='s1'><option>Relevance</option><option>Newest</option></select></p>\
+            <p>Empty: <select id='s2'><option selected>Alpha</option><option>Beta</option></select></p>\
+            <p>Added: <select id='s3'><option>Initial</option></select></p>\
+            <script>\
+                document.getElementById('s1').options[1].selected = true;\
+                document.getElementById('s2').selectedIndex = -1;\
+                const opt = new Option('Dynamic Winner', 'dw', false, true);\
+                document.getElementById('s3').add(opt);\
+            </script>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("Newest") && !md.contains("Relevance"),
+            "option.selected = true must export new option label: {md}"
+        );
+        assert!(
+            !md.contains("Alpha") && !md.contains("Beta"),
+            "selectedIndex = -1 must export empty dropdown instead of dumping fallback option text: {md}"
+        );
+        assert!(
+            md.contains("Dynamic Winner") && !md.contains("Initial"),
+            "select.add(new Option(..., true)) must select and mirror added option: {md}"
+        );
+    }
 }

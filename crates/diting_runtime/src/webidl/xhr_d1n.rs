@@ -400,9 +400,15 @@ unsafe extern "C" fn cb_xhr_timeout_timer(info: *const FunctionCallbackInfo) {
     set_prop(scope, bag, "responseHeaders", eh.into());
     set_prop(scope, xs, "responseText", emp.into());
     set_prop(scope, xs, "response", emp.into());
+    let saved_inc = get_prop(scope, bag, "incumbentWin")
+        .filter(|v| v.is_object() && !v.is_null())
+        .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
     set_ready_state(scope, global, xhr, 4);
     fire_xhr_event(scope, global, xhr, "timeout");
     fire_xhr_event(scope, global, xhr, "loadend");
+    if let Some(s) = saved_inc {
+        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+    }
 }
 
 unsafe extern "C" fn cb_xhr_hdr_foreach(info: *const FunctionCallbackInfo) {
@@ -481,7 +487,15 @@ unsafe extern "C" fn cb_xhr_resp_then(info: *const FunctionCallbackInfo) {
             ctype = ctv.to_rust_string_lossy(scope);
         }
     }
-    set_ready_state(scope, global, xhr, 2);
+    {
+        let saved_inc = get_prop(scope, bag, "incumbentWin")
+            .filter(|v| v.is_object() && !v.is_null())
+            .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
+        set_ready_state(scope, global, xhr, 2);
+        if let Some(s) = saved_inc {
+            super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+        }
+    }
 
     let Some(ab_p) = call_method(scope, resp, "arrayBuffer", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -534,6 +548,9 @@ unsafe extern "C" fn cb_xhr_body_then(info: *const FunctionCallbackInfo) {
     let Some(xs) = lift_slot(scope, global, xhr) else {
         return;
     };
+    let saved_inc = get_prop(scope, bag, "incumbentWin")
+        .filter(|v| v.is_object() && !v.is_null())
+        .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
     set_prop(scope, xs, "responseText", text.into());
     set_ready_state(scope, global, xhr, 3);
     set_xhr_response_value(scope, global, xhr, xs, text, body_buf, body_buf);
@@ -541,6 +558,9 @@ unsafe extern "C" fn cb_xhr_body_then(info: *const FunctionCallbackInfo) {
     clear_timeout_timer(scope, global, bag);
     fire_xhr_event(scope, global, xhr, "load");
     fire_xhr_event(scope, global, xhr, "loadend");
+    if let Some(s) = saved_inc {
+        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+    }
 }
 
 unsafe extern "C" fn cb_xhr_resp_catch(info: *const FunctionCallbackInfo) {
@@ -568,9 +588,15 @@ unsafe extern "C" fn cb_xhr_resp_catch(info: *const FunctionCallbackInfo) {
         let z = v8::Integer::new(scope, 0);
         set_prop(scope, xs, "status", z.into());
     }
+    let saved_inc = get_prop(scope, bag, "incumbentWin")
+        .filter(|v| v.is_object() && !v.is_null())
+        .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
     set_ready_state(scope, global, xhr, 4);
     fire_xhr_event(scope, global, xhr, "error");
     fire_xhr_event(scope, global, xhr, "loadend");
+    if let Some(s) = saved_inc {
+        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+    }
 }
 
 unsafe extern "C" fn cb_xhret_ctor(info: *const FunctionCallbackInfo) {
@@ -633,6 +659,10 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, bag, "timeoutTimer", null_v);
     set_prop(scope, bag, "timedOut", f.into());
     set_prop(scope, bag, "aborted", f.into());
+    let inc_v: Local<v8::Value> = super::iframe_nav_d1n::active_incumbent_window(scope, global)
+        .map(Into::into)
+        .unwrap_or(null_v);
+    set_prop(scope, bag, "incumbentWin", inc_v);
     wm_set(scope, wm, this.into(), bag.into());
 
     for on_k in [
@@ -695,6 +725,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, bag, "headers", h1.into());
             set_prop(scope, bag, "responseHeaders", h2.into());
             set_prop(scope, bag, "aborted", f.into());
+            if let Some(inc) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
+                set_prop(scope, bag, "incumbentWin", inc.into());
+            }
             if let Some(xs) = lift_slot(scope, global, this) {
                 let z = v8::Integer::new(scope, 0);
                 let emp = v8_str(scope, "");
@@ -779,16 +812,20 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
+            let bag_inc = get_prop(scope, bag, "incumbentWin")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .or_else(|| super::iframe_nav_d1n::active_incumbent_window(scope, global));
             let mut url = url_v.to_rust_string_lossy(scope);
             if !url.starts_with("data:") && !url.starts_with("blob:") {
+                let base_s = super::iframe_nav_d1n::window_base_url(scope, global, bag_inc);
                 v8::tc_scope!(let tc, scope);
-                if let (Some(base), Some(uc)) = (
-                    call_global(tc, global, "_docBase", &[]),
-                    get_prop(tc, global, "URL")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                ) {
+                if let Some(uc) = get_prop(tc, global, "URL")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
                     let uv = v8_str(tc, &url);
-                    if let Some(u) = uc.new_instance(tc, &[uv.into(), base]) {
+                    let bv = v8_str(tc, &base_s);
+                    if let Some(u) = uc.new_instance(tc, &[uv.into(), bv.into()]) {
                         if let Some(href) = get_prop(tc, u, "href") {
                             url = href.to_rust_string_lossy(tc);
                         }
@@ -907,12 +944,19 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 };
                 let cv = v8_str(scope, creds);
                 set_prop(scope, opts, "credentials", cv.into());
-                call_global(
+                let saved_inc = bag_inc.map(|inc| {
+                    super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc.into())
+                });
+                let res = call_global(
                     scope,
                     global,
                     "__ditingFetchShim",
                     &[uv.into(), opts.into()],
-                )
+                );
+                if let Some(s) = saved_inc {
+                    super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+                }
+                res
             };
             let null_v: Local<v8::Value> = v8::null(scope).into();
             set_prop(scope, global, "_initiatorHint", null_v);

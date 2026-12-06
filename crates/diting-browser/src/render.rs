@@ -40,7 +40,8 @@ fn is_content_sufficient(html: &str) -> bool {
     // JS-only SPA shell (17KB inline bundle, zero text nodes) pass the bar on
     // its script text, and Tier 1 then served the empty conversion result
     // (gongkaoleida class) instead of deferring to Tier 2.
-    let text_only: String = strip_html_tags(&strip_non_content(html));
+    let stripped = strip_non_content(html);
+    let text_only: String = strip_html_tags(&stripped);
 
     // <noscript> with a JS-required hint → defer ONLY when the static page
     // itself is short (SPA shell). Full SSR articles frequently embed a
@@ -60,6 +61,13 @@ fn is_content_sufficient(html: &str) -> bool {
         return false;
     }
 
+    // Unhydrated in-DOM client templates (Vue / Angular / Mustache / Handlebars
+    // placeholders or cloak directives outside <code>/<pre>/<template>) need V8
+    // hydration so Tier 1 never leaks raw `{{item.title}}` template syntax.
+    if has_unhydrated_client_template(&stripped) {
+        return false;
+    }
+
     // Too little visible text to be a real page (challenge stubs, redirects).
     // Many legit small pages exist, so the bar is low here — we only defer
     // when there's essentially nothing readable.
@@ -68,6 +76,151 @@ fn is_content_sufficient(html: &str) -> bool {
     }
 
     true
+}
+
+/// Detect unhydrated client-side template markup in body HTML (after
+/// `strip_non_content` has already removed `<script>`, `<style>`, `<noscript>`,
+/// and `<head>`). Ignores `<code>`, `<pre>`, `<textarea>`, and `<template>`
+/// subtrees so technical documentation discussing template syntax stays on Tier 1.
+fn has_unhydrated_client_template(stripped_html: &str) -> bool {
+    let non_code = strip_tags_with_body(
+        stripped_html,
+        &[b"<code", b"<pre", b"<textarea", b"<template"],
+    );
+    let lower = non_code.to_ascii_lowercase();
+    if has_tag_directive(
+        &lower,
+        &[
+            "v-cloak",
+            "ng-cloak",
+            "data-ng-cloak",
+            "x-cloak",
+            "v-for=",
+            "ng-repeat=",
+            "data-ng-repeat=",
+        ],
+    ) {
+        return true;
+    }
+    let visible = strip_html_tags(&non_code);
+    let mustache_hits = count_mustache_placeholders(&visible);
+    if mustache_hits >= 3 {
+        return true;
+    }
+    mustache_hits >= 1
+        && has_tag_directive(
+            &lower,
+            &["v-if=", "v-bind:", "ng-if=", "ng-bind=", "data-bind="],
+        )
+}
+
+fn has_tag_directive(lower_html: &str, needles: &[&str]) -> bool {
+    let mut rest = lower_html;
+    while let Some(lt) = rest.find('<') {
+        let after = &rest[lt + 1..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let tag_body = &after[..gt];
+        if !tag_body.starts_with('/') && !tag_body.starts_with('!') {
+            for needle in needles {
+                if let Some(pos) = tag_body.find(needle) {
+                    let prev_ok = pos == 0
+                        || matches!(
+                            tag_body.as_bytes()[pos - 1],
+                            b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\''
+                        );
+                    let end = pos + needle.len();
+                    let next_ok = needle.ends_with('=')
+                        || needle.ends_with(':')
+                        || end >= tag_body.len()
+                        || matches!(
+                            tag_body.as_bytes()[end],
+                            b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'/' | b'>'
+                        );
+                    if prev_ok && next_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = &after[gt + 1..];
+    }
+    false
+}
+
+fn count_mustache_placeholders(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut rest = text;
+    while let Some(open) = rest.find("{{") {
+        let after_open = &rest[open + 2..];
+        if let Some(stripped) = after_open.strip_prefix('{') {
+            rest = stripped;
+            continue;
+        }
+        let Some(close) = after_open.find("}}") else {
+            break;
+        };
+        let expr = after_open[..close].trim();
+        let valid_start = expr
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$' | b'!'));
+        let valid_body = !expr.is_empty()
+            && expr.len() <= 80
+            && !expr.contains('{')
+            && expr.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'_' | b'$'
+                            | b'.'
+                            | b' '
+                            | b'?'
+                            | b':'
+                            | b'!'
+                            | b'\''
+                            | b'"'
+                            | b'['
+                            | b']'
+                            | b'|'
+                    )
+            });
+        if valid_start && valid_body {
+            count += 1;
+        }
+        rest = &after_open[close + 2..];
+    }
+    count
+}
+
+fn strip_tags_with_body(html: &str, drop_tags: &[&[u8]]) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let b = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if b[i] == b'<' {
+            let matched = drop_tags.iter().any(|tag| {
+                b[i..].starts_with(tag)
+                    && matches!(
+                        b.get(i + tag.len()),
+                        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                    )
+            });
+            if matched {
+                if let Some(pos) = find_close_tag(&lower, i) {
+                    i = pos;
+                    continue;
+                }
+            }
+        }
+        let ch = html[i..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Extract root `<html lang>` / `xml:lang` attribute per HTML5 §3.2.6.2.
@@ -1342,6 +1495,37 @@ mod tests {
             got.title.as_deref(),
             Some("gz ok"),
             "body must be gunzipped before parsing"
+        );
+    }
+
+    #[test]
+    fn content_sufficiency_defers_unhydrated_templates_but_keeps_code_docs() {
+        let unhydrated_vue = r#"<html><head><title>Search</title></head><body>
+            <nav>Plenty of navigation links and boilerplate text so the character count easily exceeds two hundred characters on the shell.</nav>
+            <ul class="results">
+                <li v-for="item in results">
+                    <p>{{ item.title }}</p>
+                    <span>{{ item.system }}</span>
+                    <span>{{ item.price }}</span>
+                </li>
+            </ul>
+        </body></html>"#;
+        assert!(
+            !is_content_sufficient(unhydrated_vue),
+            "unhydrated Vue/Mustache body template must upgrade to Tier 2"
+        );
+
+        let docs_with_code = r#"<html><head><title>Template Docs</title></head><body>
+            <article>
+                <h1>Interpolation Guide</h1>
+                <p>Static documentation prose explaining how template interpolation works in detail across web frameworks.</p>
+                <pre><code>&lt;li v-for="item in items"&gt;{{ item.title }} - {{ item.price }} - {{ item.id }}&lt;/li&gt;</code></pre>
+                <p>Inline examples like <code>{{ user.name }}</code> and <code>{{ user.email }}</code> stay inside code elements.</p>
+            </article>
+        </body></html>"#;
+        assert!(
+            is_content_sufficient(docs_with_code),
+            "documentation articles with template syntax inside <code>/<pre> must stay on Tier 1"
         );
     }
 }

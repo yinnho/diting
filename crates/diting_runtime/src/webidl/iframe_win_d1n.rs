@@ -326,6 +326,9 @@ unsafe extern "C" fn cb_iframe_win_on_set(info: *const FunctionCallbackInfo) {
     };
     let v = args.get(0);
     let stored: Local<v8::Value> = if v.is_function() || (!v.is_null() && v.is_object()) {
+        if v.is_function() {
+            crate::native::event_target::stamp_incumbent_on_handler(scope, v);
+        }
         v
     } else {
         v8::null(scope).into()
@@ -473,21 +476,11 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
 
         // Forced own properties
         let own_forced = [
-            "setTimeout",
-            "clearTimeout",
-            "setInterval",
-            "clearInterval",
-            "requestAnimationFrame",
             "isSecureContext",
             "scrollX",
             "scrollY",
             "pageXOffset",
             "pageYOffset",
-            "matchMedia",
-            "getComputedStyle",
-            "getSelection",
-            "focus",
-            "blur",
         ];
         for k in own_forced {
             let ks = v8_str(scope, k);
@@ -658,21 +651,103 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     rv.set(this.into());
 }
 
+fn is_iframe_win_live(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> bool {
+    if get_prop(scope, win, "closed").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    let Some(fe) = get_prop(scope, win, "frameElement")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    if get_prop(scope, fe, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return true;
+    }
+    let mut cur = get_prop(scope, fe, "parentNode");
+    for _ in 0..512 {
+        let Some(cv) = cur.filter(|v| v.is_object() && !v.is_null()) else {
+            break;
+        };
+        let Ok(co) = Local::<v8::Object>::try_from(cv) else {
+            break;
+        };
+        if get_prop(scope, co, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            return true;
+        }
+        cur = get_prop(scope, co, "parentNode");
+    }
+    false
+}
+
 unsafe extern "C" fn cb_post_msg_microtask(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(ev) = read_patch_slot(scope, args.data()) else {
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
         return;
     };
-    if get_prop(scope, global, "dispatchEvent")
-        .map(|v| v.is_function())
-        .unwrap_or(false)
-    {
-        let _ = call_global(scope, global, "dispatchEvent", &[ev]);
+    let tag = cfg
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let Some(target_win) = cfg
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    if !is_iframe_win_live(scope, target_win) {
+        return;
     }
+    let saved = super::iframe_nav_d1n::swap_incumbent_window(scope, global, target_win.into());
+    match tag {
+        0 => {
+            if let Some(ev) = cfg.get_index(scope, 2) {
+                let _ = call_method(scope, target_win, "dispatchEvent", &[ev]);
+            }
+        }
+        1 => {
+            if let Some(cb) = cfg
+                .get_index(scope, 2)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let argc = args.length().max(0) as usize;
+                let mut call_args = Vec::with_capacity(argc);
+                for i in 0..argc {
+                    call_args.push(args.get(i as i32));
+                }
+                if let Some(res) = cb.call(scope, target_win.into(), &call_args) {
+                    rv.set(res);
+                }
+            }
+        }
+        _ => {}
+    }
+    super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
+}
+
+fn wrap_iframe_timer_cb<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'_, v8::Object>,
+    cb: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if !cb.is_function() {
+        return cb;
+    }
+    let cfg = v8::Array::new(scope, 3);
+    let k1 = v8::Integer::new(scope, 1);
+    cfg.set_index(scope, 0, k1.into());
+    cfg.set_index(scope, 1, win.into());
+    cfg.set_index(scope, 2, cb);
+    make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
+        .map(Into::into)
+        .unwrap_or(cb)
 }
 
 // _IframeWindow prototype methods:
@@ -693,63 +768,35 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
         0 => {
             // postMessage(data, targetOrigin)
             let data = args.get(0);
-            let to = args.get(1);
-            let t_str = if to.is_undefined() || to.is_null() {
-                "*".to_string()
-            } else if to.is_string() {
-                to.to_rust_string_lossy(scope)
-            } else {
+            let Some(t_str) = super::iframe_nav_d1n::parse_target_origin_arg(scope, args.get(1))
+            else {
                 return;
             };
-            if t_str.is_empty() {
+            if !is_iframe_win_live(scope, this) {
                 return;
             }
-            let self_origin = get_prop(scope, this, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|l| get_prop(scope, l, "origin"))
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let sender_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+            let sender_origin =
+                super::iframe_nav_d1n::window_origin(scope, global, sender_win, "null");
+            let target_origin = super::iframe_nav_d1n::window_origin(scope, global, Some(this), "");
             if t_str != "*" {
-                let url_ctor = get_prop(scope, global, "URL")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
                 if t_str == "/" {
-                    let dk = v8_str(scope, "document_url");
-                    let du = call_global(scope, global, "_domParse", &[dk.into()])
-                        .filter(|v| v.boolean_value(scope))
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_else(|| "about:blank".to_string());
-                    let page_o = {
-                        v8::tc_scope!(let tc, scope);
-                        let dus = v8_str(tc, &du);
-                        let res = url_ctor
-                            .and_then(|c| c.new_instance(tc, &[dus.into()]))
-                            .and_then(|u| get_prop(tc, u, "origin"))
-                            .map(|v| v.to_rust_string_lossy(tc))
-                            .unwrap_or_default();
-                        if tc.has_caught() {
-                            tc.reset();
-                        }
-                        res
-                    };
-                    if page_o.is_empty() || page_o != self_origin {
+                    if target_origin.is_empty() || target_origin != sender_origin {
                         return;
                     }
                 } else {
-                    let target_o = {
-                        v8::tc_scope!(let tc, scope);
-                        let ts = v8_str(tc, &t_str);
-                        let res = url_ctor
-                            .and_then(|c| c.new_instance(tc, &[ts.into()]))
-                            .and_then(|u| get_prop(tc, u, "origin"))
-                            .map(|v| v.to_rust_string_lossy(tc))
-                            .unwrap_or_default();
-                        if tc.has_caught() {
-                            tc.reset();
+                    let req_origin = match url::Url::parse(&t_str) {
+                        Ok(u) => u.origin().ascii_serialization(),
+                        Err(_) => {
+                            let msg = format!(
+                                "Failed to execute 'postMessage' on 'DOMWindow': Invalid target origin '{t_str}' in a call to 'postMessage'."
+                            );
+                            let exc = super::convert::new_dom_exception(scope, &msg, "SyntaxError");
+                            scope.throw_exception(exc);
+                            return;
                         }
-                        res
                     };
-                    if target_o.is_empty() || target_o != self_origin {
+                    if req_origin.is_empty() || req_origin != target_origin {
                         return;
                     }
                 }
@@ -758,47 +805,62 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 let init = v8::Object::new(scope);
-                let os = v8_str(scope, &self_origin);
+                let os = v8_str(scope, &sender_origin);
+                let src_proxy = super::iframe_nav_d1n::window_proxy_for_receiver(
+                    scope,
+                    global,
+                    sender_win,
+                    Some(this),
+                );
                 set_prop(scope, init, "data", data);
                 set_prop(scope, init, "origin", os.into());
-                set_prop(scope, init, "source", this.into());
+                set_prop(scope, init, "source", src_proxy);
                 let mt = v8_str(scope, "message");
                 if let Some(ev) = me_ctor.new_instance(scope, &[mt.into(), init.into()]) {
+                    let task_cfg = v8::Array::new(scope, 3);
+                    let z = v8::Integer::new(scope, 0);
+                    task_cfg.set_index(scope, 0, z.into());
+                    task_cfg.set_index(scope, 1, this.into());
+                    task_cfg.set_index(scope, 2, ev.into());
                     if let Some(cb) =
-                        make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(ev.into()))
+                        make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(task_cfg.into()))
                     {
-                        if let Some(pr_ctor) = get_prop(scope, global, "Promise")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            if let Some(res_p) = call_method(scope, pr_ctor, "resolve", &[])
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                let _ = call_method(scope, res_p, "then", &[cb.into()]);
-                            }
+                        if let Some(res_p) = v8::PromiseResolver::new(scope) {
+                            let p = res_p.get_promise(scope);
+                            let u = v8::undefined(scope);
+                            let _ = res_p.resolve(scope, u.into());
+                            let _ = p.then(scope, cb);
                         }
                     }
                 }
             }
         }
-        1 => {
-            if let Some(r) = call_global(scope, global, "setTimeout", &[args.get(0), args.get(1)]) {
+        1 | 3 => {
+            let fn_name = if op == 1 { "setTimeout" } else { "setInterval" };
+            let wrapped = wrap_iframe_timer_cb(scope, this, args.get(0));
+            let argc = args.length().max(1) as usize;
+            let mut fargs = Vec::with_capacity(argc.max(2));
+            fargs.push(wrapped);
+            if argc >= 2 {
+                for i in 1..argc {
+                    fargs.push(args.get(i as i32));
+                }
+            } else {
+                fargs.push(args.get(1));
+            }
+            if let Some(r) = call_global(scope, global, fn_name, &fargs) {
                 rv.set(r);
             }
         }
         2 => {
             let _ = call_global(scope, global, "clearTimeout", &[args.get(0)]);
         }
-        3 => {
-            if let Some(r) = call_global(scope, global, "setInterval", &[args.get(0), args.get(1)])
-            {
-                rv.set(r);
-            }
-        }
         4 => {
             let _ = call_global(scope, global, "clearInterval", &[args.get(0)]);
         }
         5 => {
-            if let Some(r) = call_global(scope, global, "requestAnimationFrame", &[args.get(0)]) {
+            let wrapped = wrap_iframe_timer_cb(scope, this, args.get(0));
+            if let Some(r) = call_global(scope, global, "requestAnimationFrame", &[wrapped]) {
                 rv.set(r);
             }
         }
@@ -818,7 +880,10 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             }
         }
         9 => {
-            if let Some(r) = call_global(scope, global, "fetch", &[args.get(0), args.get(1)]) {
+            let saved = super::iframe_nav_d1n::swap_incumbent_window(scope, global, this.into());
+            let r = call_global(scope, global, "fetch", &[args.get(0), args.get(1)]);
+            super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
+            if let Some(r) = r {
                 rv.set(r);
             }
         }

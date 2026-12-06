@@ -1103,3 +1103,138 @@ async fn test_iframe_reflect_bypasses_set_attribute_patch_and_hides_internal_slo
     assert_eq!(v["ownEnumKeys"], serde_json::json!([]), "{v}");
     assert_eq!(v["bodyText"], serde_json::json!("clean-slots"), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_cross_origin_iframe_post_message_handle_event_and_same_origin_xhr() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let parent_port = proxy_port.wrapping_add(1);
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let (ct, body) = if first_line.contains("/proxy.html") {
+                (
+                    "text/html; charset=utf-8",
+                    r#"<!doctype html><html><body><script>
+                        const chan = {
+                            handleEvent(ev) {
+                                if (!ev.data || ev.data.topic !== 'get_price') return;
+                                const senderOrigin = ev.origin;
+                                const senderWin = ev.source;
+                                const xhr = new XMLHttpRequest();
+                                xhr.open('GET', '/api/price?nsuid=' + ev.data.nsuid, true);
+                                xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+                                xhr.onload = function() {
+                                    const mc = new MessageChannel();
+                                    mc.port1.onmessage = function() {
+                                        Promise.resolve(JSON.parse(xhr.responseText)).then(function(parsed) {
+                                            senderWin.postMessage({
+                                                topic: 'price_result',
+                                                price: parsed.price,
+                                                seenOrigin: senderOrigin,
+                                                sameParent: senderWin === window.parent,
+                                            }, senderOrigin);
+                                        });
+                                    };
+                                    mc.port2.postMessage('tick');
+                                };
+                                xhr.onerror = function() {
+                                    senderWin.postMessage({ topic: 'xhr_err', status: xhr.status }, '*');
+                                };
+                                xhr.send();
+                            }
+                        };
+                        window.addEventListener('message', chan);
+                        window.parent.postMessage({ topic: 'proxy_ready' }, '*');
+                    </script></body></html>"#
+                        .to_string(),
+                )
+            } else if first_line.contains("/api/price") {
+                // Intentionally omit Access-Control-Allow-Origin so this XHR ONLY
+                // succeeds if treated as same-origin (`http://127.0.0.1:{proxy_port}`).
+                let has_xrw = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("x-requested-with:"));
+                (
+                    "application/json",
+                    format!(r#"{{"price":"59,99 €","xrw":{has_xrw}}}"#),
+                )
+            } else {
+                ("text/plain", "not found".to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body><div id=\"mount\"></div></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{parent_port}/search"));
+    let script = format!(
+        r##"async () => {{
+            const proxyOrigin = 'http://127.0.0.1:{proxy_port}';
+            const parentOrigin = 'http://127.0.0.1:{parent_port}';
+            const log = [];
+            return await new Promise((resolve, reject) => {{
+                const timer = setTimeout(() => reject(new Error('handshake timeout: ' + JSON.stringify(log) + ' frame=' + typeof window.frames['eshop-frame'])), 2000);
+                const ifr = document.createElement('iframe');
+                ifr.name = 'eshop-frame';
+                const parentListener = {{
+                    handleEvent(e) {{
+                        log.push({{ origin: e.origin, data: e.data }});
+                        if (e.origin !== proxyOrigin) return;
+                        if (e.data && e.data.topic === 'proxy_ready') {{
+                            window.frames['eshop-frame'].postMessage(
+                                {{ topic: 'get_price', nsuid: '7001000001' }},
+                                proxyOrigin
+                            );
+                        }} else if (e.data && e.data.topic === 'price_result') {{
+                            clearTimeout(timer);
+                            resolve({{
+                                price: e.data.price,
+                                seenOrigin: e.data.seenOrigin,
+                                sameParent: e.data.sameParent,
+                                replyOrigin: e.origin,
+                                sourceMatchesContentWin: e.source === ifr.contentWindow,
+                                parentOrigin,
+                            }});
+                        }}
+                    }}
+                }};
+                window.addEventListener('message', parentListener);
+                ifr.src = proxyOrigin + '/proxy.html';
+                document.getElementById('mount').appendChild(ifr);
+            }});
+        }}"##
+    );
+    let result = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["price"], serde_json::json!("59,99 €"), "{v}");
+    assert_eq!(
+        v["seenOrigin"],
+        serde_json::json!(format!("http://127.0.0.1:{parent_port}")),
+        "{v}"
+    );
+    assert_eq!(v["sameParent"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["replyOrigin"],
+        serde_json::json!(format!("http://127.0.0.1:{proxy_port}")),
+        "{v}"
+    );
+    assert_eq!(v["sourceMatchesContentWin"], serde_json::json!(true), "{v}");
+}

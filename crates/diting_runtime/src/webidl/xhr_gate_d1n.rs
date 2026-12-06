@@ -658,18 +658,11 @@ pub(super) fn send_sync_xhr(
                 }
             }
         }
-        let page_origin = {
-            v8::tc_scope!(let tc2, tc);
-            call_global(tc2, global, "_docBase", &[])
-                .and_then(|base| {
-                    get_prop(tc2, global, "URL")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        .and_then(|uc| uc.new_instance(tc2, &[base]))
-                })
-                .and_then(|u| get_prop(tc2, u, "origin"))
-                .map(|v| v.to_rust_string_lossy(tc2))
-                .unwrap_or_default()
-        };
+        let bag_inc = get_prop(tc, bag, "incumbentWin")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| super::iframe_nav_d1n::active_incumbent_window(tc, global));
+        let page_origin = super::iframe_nav_d1n::window_origin(tc, global, bag_inc, "");
         let rt_t0 = perf_now(tc, global);
         let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let hdrs_json = v8::json::stringify(tc, hdrs.into()).unwrap_or_else(|| v8_str(tc, "{}"));

@@ -353,13 +353,17 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
             "select" if crate::form::is_dropdown_select(self.dom, node) => {
                 let remaining = self.options.max_depth - depth;
-                if let Some(value) =
+                let value = if let Some(live) = self.dom.control_value(node) {
+                    let collapsed = crate::form::collapse_ascii_ws(live);
+                    (!collapsed.is_empty()).then_some(collapsed)
+                } else {
                     crate::form::select_text(self.dom, node, remaining).or_else(|| {
                         (self.aria_hidden_depth == 0)
                             .then(|| crate::content::fallback_text(self.dom, node, remaining))
                             .flatten()
                     })
-                {
+                };
+                if let Some(value) = value {
                     self.writer().text(" ");
                     self.writer().text(&value);
                     self.writer().text(" ");

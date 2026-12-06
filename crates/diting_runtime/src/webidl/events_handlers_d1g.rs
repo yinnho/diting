@@ -345,6 +345,7 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     };
     let fn_arg = args.get(0);
     let stored: Local<'_, v8::Value> = if fn_arg.is_function() {
+        crate::native::event_target::stamp_incumbent_on_handler(scope, fn_arg);
         fn_arg
     } else {
         v8::null(scope).into()

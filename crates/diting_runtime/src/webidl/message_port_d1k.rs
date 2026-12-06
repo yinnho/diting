@@ -129,6 +129,11 @@ fn mp_fire(
     rec.set_index(scope, 8, tv.into());
     rec.set_index(scope, 9, t0v.into());
 
+    let inc_win = rec
+        .get_index(scope, 10)
+        .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()));
+    let saved_inc =
+        inc_win.map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
     let caught = {
         v8::tc_scope!(let tc, scope);
         if let Some(me_ctor) = get_prop(tc, global, "MessageEvent")
@@ -149,6 +154,9 @@ fn mp_fire(
             None
         }
     };
+    if let Some(saved) = saved_inc {
+        super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
+    }
 
     let dur = date_now(scope, global) - now;
     let fv = v8::Boolean::new(scope, false);
@@ -533,12 +541,15 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
             .unwrap()
             .into()
     };
-    let rec = v8::Array::new(scope, 10);
+    let rec = v8::Array::new(scope, 11);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let q = v8::Array::new(scope, 0);
     let p = v8::Array::new(scope, 0);
     let z = v8::Number::new(scope, 0.0);
+    let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global)
+        .map(Into::into)
+        .unwrap_or_else(|| v8::undefined(scope).into());
     rec.set_index(scope, 0, deliver);
     rec.set_index(scope, 1, nv.into());
     rec.set_index(scope, 2, nv.into());
@@ -549,6 +560,7 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 7, p.into());
     rec.set_index(scope, 8, fv.into());
     rec.set_index(scope, 9, z.into());
+    rec.set_index(scope, 10, inc);
     if let Some(wm) = mp_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 0))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -590,6 +602,12 @@ unsafe extern "C" fn cb_mp_on_set(info: *const FunctionCallbackInfo) {
         return;
     };
     let val = args.get(0);
+    if val.is_function() {
+        crate::native::event_target::stamp_incumbent_on_handler(scope, val);
+        if let Some(inc) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
+            rec.set_index(scope, 10, inc.into());
+        }
+    }
     if is_err {
         rec.set_index(scope, 2, val);
     } else {

@@ -1013,6 +1013,8 @@ unsafe extern "C" fn cb_win_post_message_fire(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let undef = v8::undefined(scope);
+    let saved = super::iframe_nav_d1n::swap_incumbent_window(scope, global, undef.into());
     let dk = v8::String::new(scope, "dispatchEvent").unwrap();
     if let Some(df) = global
         .get(scope, dk.into())
@@ -1020,6 +1022,7 @@ unsafe extern "C" fn cb_win_post_message_fire(info: *const FunctionCallbackInfo)
     {
         let _ = df.call(scope, global.into(), &[args.data()]);
     }
+    super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
 }
 
 fn origin_of(url_str: &str) -> String {
@@ -1041,18 +1044,12 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let t_arg = args.get(1);
-    let t = if t_arg.is_null_or_undefined() {
-        "*".to_string()
-    } else if t_arg.is_string() {
-        t_arg.to_rust_string_lossy(scope)
-    } else {
+    let Some(t) = super::iframe_nav_d1n::parse_target_origin_arg(scope, args.get(1)) else {
         return;
     };
-    if t.is_empty() {
-        return;
-    }
     let global = scope.get_current_context().global(scope);
+    let sender_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+    let sender_origin = super::iframe_nav_d1n::window_origin(scope, global, sender_win, "null");
     let lk = v8::String::new(scope, "location").unwrap();
     let hk = v8::String::new(scope, "href").unwrap();
     let self_href = global
@@ -1062,11 +1059,25 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "about:blank".to_string());
-    let self_origin = origin_of(&self_href);
-    if t != "*" && t != "/" {
-        let t_origin = origin_of(&t);
-        if t_origin.is_empty() || t_origin != self_origin {
-            return;
+    let target_origin = origin_of(&self_href);
+    if t != "*" {
+        if t == "/" {
+            if target_origin.is_empty() || target_origin != sender_origin {
+                return;
+            }
+        } else {
+            let t_origin = origin_of(&t);
+            if t_origin.is_empty() {
+                let msg = format!(
+                    "Failed to execute 'postMessage' on 'DOMWindow': Invalid target origin '{t}' in a call to 'postMessage'."
+                );
+                let exc = super::convert::new_dom_exception(scope, &msg, "SyntaxError");
+                scope.throw_exception(exc);
+                return;
+            }
+            if t_origin != target_origin {
+                return;
+            }
         }
     }
     let mk = v8::String::new(scope, "MessageEvent").unwrap();
@@ -1080,10 +1091,12 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let dk = v8::String::new(scope, "data").unwrap();
     let ok = v8::String::new(scope, "origin").unwrap();
     let sk = v8::String::new(scope, "source").unwrap();
-    let os = v8::String::new(scope, &self_origin).unwrap();
+    let os = v8::String::new(scope, &sender_origin).unwrap();
+    let src_proxy =
+        super::iframe_nav_d1n::window_proxy_for_receiver(scope, global, sender_win, None);
     init.set(scope, dk.into(), args.get(0));
     init.set(scope, ok.into(), os.into());
-    init.set(scope, sk.into(), global.into());
+    init.set(scope, sk.into(), src_proxy);
     let mt = v8::String::new(scope, "message").unwrap();
     let Some(ev) = mc.new_instance(scope, &[mt.into(), init.into()]) else {
         return;

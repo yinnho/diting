@@ -667,17 +667,24 @@ async fn test_post_message_target_origin_gates_delivery() {
     let mut rt = setup_runtime(
         "<html><body><iframe src=\"https://frame.example/widget\"></iframe></body></html>",
     );
+    rt.set_url("https://sender.example/app");
 
-    // One async eval drives all three gates: mismatched targetOrigin
-    // drops silently (iframe origin is frame.example; the caller
-    // restricted delivery to trusted.example), matching origin delivers,
-    // '*' wildcard delivers.
+    // One async eval drives all three gates on the target iframe window while
+    // also verifying parent `window` never receives child-targeted messages:
+    // mismatched targetOrigin drops silently, matching origin delivers with
+    // sender origin + WindowProxy source, and '*' wildcard delivers.
     let result = rt
         .evaluate_remote(
             "(async function(){ \
+                window.__parentLeak = []; \
+                window.addEventListener('message', function(e){ window.__parentLeak.push(e.data) }); \
+                const ifr = document.querySelector('iframe'); \
+                const w = ifr.contentWindow; \
+                ifr._iframeWin.addEventListener('message', function(e){ \
+                    window.__leak = window.__leak || []; \
+                    window.__leak.push(e.data + '@' + e.origin + ':' + (e.source === window)); \
+                }); \
                 window.__leak = []; \
-                window.addEventListener('message', function(e){ window.__leak.push(e.data) }); \
-                const w = document.querySelector('iframe').contentWindow; \
                 w.postMessage('secret', 'https://trusted.example'); \
                 await new Promise(r => setTimeout(r, 20)); \
                 const afterMismatch = window.__leak.slice(); \
@@ -686,7 +693,7 @@ async fn test_post_message_target_origin_gates_delivery() {
                 const afterMatch = window.__leak.slice(); \
                 w.postMessage('wild', '*'); \
                 await new Promise(r => setTimeout(r, 20)); \
-                return [afterMismatch, afterMatch, window.__leak.slice()]; \
+                return [afterMismatch, afterMatch, window.__leak.slice(), window.__parentLeak]; \
             })()",
             true,
             true,
@@ -695,7 +702,15 @@ async fn test_post_message_target_origin_gates_delivery() {
         .unwrap();
     assert_eq!(
         result.value.unwrap(),
-        serde_json::json!([[], ["hello"], ["hello", "wild"],])
+        serde_json::json!([
+            [],
+            ["hello@https://sender.example:true"],
+            [
+                "hello@https://sender.example:true",
+                "wild@https://sender.example:true"
+            ],
+            []
+        ])
     );
 }
 
@@ -708,17 +723,26 @@ async fn test_post_message_same_origin_slash_and_self_gate() {
     );
     rt.set_url("http://example.com/test");
 
-    // '/': iframe origin equals page origin → deliver. Self-targeted
-    // with mismatched explicit origin → drop. Self-targeted matching
-    // origin → deliver.
+    // '/': iframe origin equals page origin → deliver to iframe window.
+    // Self-targeted with mismatched explicit origin → drop.
+    // Self-targeted matching origin → deliver to main window.
     rt.evaluate(
-            "(function(){ window.__got = []; window.addEventListener('message', function(e){ window.__got.push(e.data) }); document.querySelector('iframe').contentWindow.postMessage('same-origin', '/'); postMessage('self-mismatch', 'https://other.example'); postMessage('self-ok', 'http://example.com'); })()",
+            "(function(){ \
+                window.__got = []; \
+                window.__frameGot = []; \
+                window.addEventListener('message', function(e){ window.__got.push(e.data) }); \
+                const fw = document.querySelector('iframe').contentWindow; \
+                fw.addEventListener('message', function(e){ window.__frameGot.push(e.data + '@' + e.origin) }); \
+                fw.postMessage('same-origin', '/'); \
+                postMessage('self-mismatch', 'https://other.example'); \
+                postMessage('self-ok', 'http://example.com'); \
+            })()",
         )
         .unwrap();
 
     let got = rt
         .evaluate_remote(
-            "new Promise(r => setTimeout(() => r(window.__got), 50))",
+            "new Promise(r => setTimeout(() => r([window.__frameGot, window.__got]), 50))",
             true,
             true,
         )
@@ -726,7 +750,7 @@ async fn test_post_message_same_origin_slash_and_self_gate() {
         .unwrap();
     assert_eq!(
         got.value.unwrap(),
-        serde_json::json!(["same-origin", "self-ok"])
+        serde_json::json!([["same-origin@http://example.com"], ["self-ok"]])
     );
 }
 

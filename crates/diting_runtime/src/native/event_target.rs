@@ -180,6 +180,59 @@ const E_CAPTURE: u32 = 1;
 const E_PASSIVE: u32 = 2;
 const E_ONCE: u32 = 3;
 const E_REMOVED: u32 = 4;
+const E_INCUMBENT: u32 = 5;
+
+fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Value> {
+    let global = scope.get_current_context().global(scope);
+    let cont = scope.get_continuation_preserved_embedder_data();
+    if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
+        return cont;
+    }
+    let ik = s(scope, "__diting_incumbentWindow");
+    global
+        .get(scope, ik.into())
+        .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
+        .unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+pub(crate) fn stamp_incumbent_on_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    handler: Local<'_, v8::Value>,
+) {
+    let Ok(ho) = Local::<v8::Object>::try_from(handler) else {
+        return;
+    };
+    let inc = current_incumbent(scope);
+    if !inc.is_undefined() {
+        let key = private(scope, "diting#incumbent");
+        ho.set_private(scope, key, inc);
+    }
+}
+
+fn handler_incumbent<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    handler: Local<'a, v8::Object>,
+    target: Local<'a, v8::Object>,
+) -> Option<Local<'a, v8::Value>> {
+    let key = private(scope, "diting#incumbent");
+    if let Some(inc) = handler
+        .get_private(scope, key)
+        .filter(|v| v.is_object() && !v.is_null())
+    {
+        return Some(inc);
+    }
+    let global = scope.get_current_context().global(scope);
+    if !target.strict_equals(global.into()) {
+        let fe_k = s(scope, "frameElement");
+        let u_k = s(scope, "_url");
+        if target.has_own_property(scope, fe_k.into()) == Some(true)
+            && target.has_own_property(scope, u_k.into()) == Some(true)
+        {
+            return Some(target.into());
+        }
+    }
+    None
+}
 
 fn store<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -309,13 +362,14 @@ fn add_entry<'a>(
     let b = |scope: &mut v8::PinScope<'a, '_>, x: bool| -> Local<'a, v8::Value> {
         v8::Boolean::new(scope, x).into()
     };
-    let (cap, pas, onc, rem) = (
+    let (cap, pas, onc, rem, inc) = (
         b(scope, o.capture),
         b(scope, o.passive),
         b(scope, o.once),
         b(scope, false),
+        current_incumbent(scope),
     );
-    let entry = v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem]);
+    let entry = v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem, inc]);
     let n = l.length();
     l.set_index(scope, n, entry.into());
     Some(entry)
@@ -662,25 +716,43 @@ fn invoke<'a>(
                 .call(scope, h.unwrap().into(), &[target.into(), evv])
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
-                v8::tc_scope!(let tc, scope);
-                let ret = handler.call(tc, target.into(), &[evv]);
-                // Legacy event-handler semantics: `return false` from an
-                // on*/inline handler cancels a cancelable event (the inline
-                // `onclick="...; return false"` contract).
-                if let Some(r) = ret {
-                    if r.is_boolean()
-                        && !r.is_true()
-                        && ev.truthy(tc, S_CANCELABLE)
-                        && !ev.truthy(tc, S_PASSIVE)
-                    {
-                        ev.set_bool(tc, S_PREVENTED, true);
+                let inc_override = handler_incumbent(scope, handler.into(), target);
+                let global = scope.get_current_context().global(scope);
+                let ik = s(scope, "__diting_incumbentWindow");
+                let prev_inc = inc_override.map(|inc| {
+                    let prev_prop = global
+                        .get(scope, ik.into())
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let prev_cont = scope.get_continuation_preserved_embedder_data();
+                    global.set(scope, ik.into(), inc);
+                    scope.set_continuation_preserved_embedder_data(inc);
+                    (prev_prop, prev_cont)
+                });
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let ret = handler.call(tc, target.into(), &[evv]);
+                    // Legacy event-handler semantics: `return false` from an
+                    // on*/inline handler cancels a cancelable event (the inline
+                    // `onclick="...; return false"` contract).
+                    if let Some(r) = ret {
+                        if r.is_boolean()
+                            && !r.is_true()
+                            && ev.truthy(tc, S_CANCELABLE)
+                            && !ev.truthy(tc, S_PASSIVE)
+                        {
+                            ev.set_bool(tc, S_PREVENTED, true);
+                        }
+                    }
+                    if tc.has_caught() && !tc.has_terminated() {
+                        if let Some(exc) = tc.exception() {
+                            report(tc, h, exc);
+                        }
+                        tc.reset();
                     }
                 }
-                if tc.has_caught() && !tc.has_terminated() {
-                    if let Some(exc) = tc.exception() {
-                        report(tc, h, exc);
-                    }
-                    tc.reset();
+                if let Some((prev_prop, prev_cont)) = prev_inc {
+                    global.set(scope, ik.into(), prev_prop);
+                    scope.set_continuation_preserved_embedder_data(prev_cont);
                 }
             }
         }
@@ -705,41 +777,66 @@ fn invoke<'a>(
         let Some(cb) = e.get_index(scope, E_CB) else {
             continue;
         };
-        v8::tc_scope!(let tc, scope);
-        let recv: Local<v8::Value> = target.into();
-        // listeners receive the EVENT OBJECT itself — the state array is
-        // engine-internal storage and must never leak into page hands.
-        let evv: Local<v8::Value> = ev.obj.into();
-        if let Ok(f) = Local::<v8::Function>::try_from(cb) {
-            f.call(tc, recv, &[evv]);
-        } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
-            let k = s(tc, "handleEvent");
-            match o
-                .get(tc, k.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                Some(hf) => {
-                    hf.call(tc, o.into(), &[evv]);
-                }
-                None => {
-                    if !tc.has_caught() {
-                        let m = s(tc, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
-                        let ex = v8::Exception::type_error(tc, m);
-                        tc.throw_exception(ex);
+        let inc_override = e
+            .get_index(scope, E_INCUMBENT)
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| {
+                Local::<v8::Object>::try_from(cb)
+                    .ok()
+                    .and_then(|co| handler_incumbent(scope, co, target))
+            });
+        let global = scope.get_current_context().global(scope);
+        let ik = s(scope, "__diting_incumbentWindow");
+        let prev_inc = inc_override.map(|inc| {
+            let prev_prop = global
+                .get(scope, ik.into())
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let prev_cont = scope.get_continuation_preserved_embedder_data();
+            global.set(scope, ik.into(), inc);
+            scope.set_continuation_preserved_embedder_data(inc);
+            (prev_prop, prev_cont)
+        });
+        {
+            v8::tc_scope!(let tc, scope);
+            let recv: Local<v8::Value> = target.into();
+            // listeners receive the EVENT OBJECT itself — the state array is
+            // engine-internal storage and must never leak into page hands.
+            let evv: Local<v8::Value> = ev.obj.into();
+            if let Ok(f) = Local::<v8::Function>::try_from(cb) {
+                f.call(tc, recv, &[evv]);
+            } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
+                let k = s(tc, "handleEvent");
+                match o
+                    .get(tc, k.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    Some(hf) => {
+                        hf.call(tc, o.into(), &[evv]);
+                    }
+                    None => {
+                        if !tc.has_caught() {
+                            let m = s(tc, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
+                            let ex = v8::Exception::type_error(tc, m);
+                            tc.throw_exception(ex);
+                        }
                     }
                 }
             }
-        }
-        if tc.has_caught() && !tc.has_terminated() {
-            if let Some(exc) = tc.exception() {
-                report(tc, h, exc);
+            if tc.has_caught() && !tc.has_terminated() {
+                if let Some(exc) = tc.exception() {
+                    report(tc, h, exc);
+                }
+                tc.reset();
             }
-            tc.reset();
+        }
+        if let Some((prev_prop, prev_cont)) = prev_inc {
+            global.set(scope, ik.into(), prev_prop);
+            scope.set_continuation_preserved_embedder_data(prev_cont);
         }
         if passive {
-            ev.set_bool(tc, S_PASSIVE, false);
+            ev.set_bool(scope, S_PASSIVE, false);
         }
-        if ev.truthy(tc, S_IMMEDIATE) {
+        if ev.truthy(scope, S_IMMEDIATE) {
             break;
         }
     }

@@ -144,7 +144,7 @@ fn option_label<D: Dom + ?Sized>(
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
-fn collapse_ascii_ws(input: &str) -> String {
+pub(crate) fn collapse_ascii_ws(input: &str) -> String {
     let mut out = String::new();
     for word in input
         .split(crate::writer::is_space)

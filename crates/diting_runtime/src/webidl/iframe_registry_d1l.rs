@@ -372,6 +372,31 @@ fn register_iframe_impl<'s>(
     let len_v = v8::Integer::new_from_unsigned(scope, reg.length());
     set_prop(scope, host, "length", len_v.into());
     define_frame_index(scope, global, host, idx, el);
+    if !host.strict_equals(global.into()) {
+        let (_, nm) = iframe_url_and_name(scope, el);
+        if !nm.is_empty() {
+            let nk = v8_str(scope, &nm);
+            if !host.has_own_property(scope, nk.into()).unwrap_or(true) {
+                if let Some(oc) = get_prop(scope, global, "Object")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let gf = mk_fn(scope, cb_frame_idx_get, "get", 0, el.into());
+                    let desc = v8::Object::new(scope);
+                    let tv = v8::Boolean::new(scope, true);
+                    let fl = v8::Boolean::new(scope, false);
+                    set_prop(scope, desc, "get", gf.into());
+                    set_prop(scope, desc, "configurable", tv.into());
+                    set_prop(scope, desc, "enumerable", fl.into());
+                    let _ = call_method(
+                        scope,
+                        oc,
+                        "defineProperty",
+                        &[host.into(), nk.into(), desc.into()],
+                    );
+                }
+            }
+        }
+    }
     if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
         let ak = v8_str(scope, "attached");
         v8::tc_scope!(let tc, scope);
@@ -574,10 +599,8 @@ fn eval_in_frame(
         return;
     }
     let code_s = v8_str(scope, code);
-    let prev = get_prop(scope, global, "__diting_incumbentWindow")
-        .unwrap_or_else(|| v8::undefined(scope).into());
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
-    set_prop(scope, global, "__diting_incumbentWindow", win.into());
+    let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());
     set_prop(scope, doc, "_currentScript", current_script);
     set_prop(scope, win, "frameElement", el.into());
     let caught = {
@@ -592,7 +615,7 @@ fn eval_in_frame(
         }
     };
     set_prop(scope, doc, "_currentScript", prev_cs);
-    set_prop(scope, global, "__diting_incumbentWindow", prev);
+    super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved_inc);
     if let Some(e) = caught {
         if get_prop(scope, global, "__diting_reportUncaughtError").is_some_and(|v| v.is_function())
         {

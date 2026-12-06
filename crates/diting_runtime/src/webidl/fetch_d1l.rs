@@ -101,13 +101,15 @@ fn fetch_input_url(
         }
     };
     if !url.starts_with("data:") && !url.starts_with("blob:") {
+        let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+        let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
         v8::tc_scope!(let tc, scope);
-        if let (Some(uct), Some(base)) = (
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            call_global(tc, global, "_docBase", &[]),
-        ) {
+        if let Some(uct) =
+            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
             let uv = v8_str(tc, &url);
-            if let Some(u) = uct.new_instance(tc, &[uv.into(), base]) {
+            let bv = v8_str(tc, &base_s);
+            if let Some(u) = uct.new_instance(tc, &[uv.into(), bv.into()]) {
                 if let Some(h) = get_prop(tc, u, "href") {
                     url = h.to_rust_string_lossy(tc);
                 }
@@ -411,23 +413,11 @@ fn continue_network_fetch<'s>(
         })
         .unwrap_or_else(|| "about:client".to_string());
 
-    let page_origin = {
-        v8::tc_scope!(let tc, scope);
-        let du_op = v8_str(tc, "document_url");
-        let du = call_global(tc, global, "_domParse", &[du_op.into()])
-            .filter(|v| v.boolean_value(tc))
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_else(|| "about:blank".to_string());
-        get_prop(tc, global, "URL")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|u| {
-                let uv = v8_str(tc, &du);
-                u.new_instance(tc, &[uv.into()])
-            })
-            .and_then(|u| get_prop(tc, u, "origin"))
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_default()
-    };
+    let inc_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+    let page_origin = super::iframe_nav_d1n::window_origin(scope, global, inc_win, "");
+    let inc_val: Local<v8::Value> = inc_win
+        .map(Into::into)
+        .unwrap_or_else(|| v8::undefined(scope).into());
 
     let seq = get_prop(scope, global, "__fetchKeySeq")
         .and_then(|v| v.int32_value(scope))
@@ -489,18 +479,20 @@ fn continue_network_fetch<'s>(
     );
     let _ = call_global(scope, global, "__armFetchProbeHeartbeat", &[]);
 
-    let ok_ctx = v8::Array::new(scope, 3);
+    let ok_ctx = v8::Array::new(scope, 4);
     let k2 = v8::Integer::new(scope, 2);
     ok_ctx.set_index(scope, 0, k2.into());
     ok_ctx.set_index(scope, 1, fk_v.into());
     ok_ctx.set_index(scope, 2, res_outer);
+    ok_ctx.set_index(scope, 3, inc_val);
     let op_ok = mk_fn(scope, cb_fetch_step, "", 1, ok_ctx.into());
 
-    let er_ctx = v8::Array::new(scope, 3);
+    let er_ctx = v8::Array::new(scope, 4);
     let k3 = v8::Integer::new(scope, 3);
     er_ctx.set_index(scope, 0, k3.into());
     er_ctx.set_index(scope, 1, fk_v.into());
     er_ctx.set_index(scope, 2, rej_outer);
+    er_ctx.set_index(scope, 3, inc_val);
     let op_er = mk_fn(scope, cb_fetch_step, "", 1, er_ctx.into());
     if let (Ok(pr), Ok(f1), Ok(f2)) = (
         Local::<v8::Promise>::try_from(Local::<v8::Value>::from(op_call)),
@@ -740,8 +732,15 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 {
                     let _ = m.delete(scope, fk);
                 }
+                let saved = ctx
+                    .get_index(scope, 3)
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = res_f.call(scope, undef, &[args.get(0)]);
+                if let Some(s) = saved {
+                    super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+                }
             }
         }
         // 3: opCall rejected(e)
@@ -758,10 +757,17 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 {
                     let _ = m.delete(scope, fk);
                 }
+                let saved = ctx
+                    .get_index(scope, 3)
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
                 let msg = v8_str(scope, "Failed to fetch");
                 let err = v8::Exception::type_error(scope, msg);
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = rej_f.call(scope, undef, &[err]);
+                if let Some(s) = saved {
+                    super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+                }
             }
         }
         // 4: outer resolved(raw) -> build Response

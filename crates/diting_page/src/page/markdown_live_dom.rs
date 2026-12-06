@@ -481,12 +481,14 @@ impl Dom for LiveDom<'_> {
 
     fn attribute(&self, node: Self::NodeId, name: &str) -> Option<&str> {
         let n = self.view.get(node)?;
-        if name.eq_ignore_ascii_case("checked")
-            && n.as_element()
-                .is_some_and(|el| el.local.as_str().eq_ignore_ascii_case("input"))
-        {
-            if let Some(checked) = n.live_checked() {
-                return checked.then_some("");
+        if let Some(el) = n.as_element() {
+            let local = el.local.as_str();
+            if (name.eq_ignore_ascii_case("checked") && local.eq_ignore_ascii_case("input"))
+                || (name.eq_ignore_ascii_case("selected") && local.eq_ignore_ascii_case("option"))
+            {
+                if let Some(checked) = n.live_checked() {
+                    return checked.then_some("");
+                }
             }
         }
         if let Some(key) = static_url_attr_key(name) {
