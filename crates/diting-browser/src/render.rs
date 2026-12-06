@@ -177,16 +177,22 @@ pub(crate) fn finalize_media(urls: Vec<String>) -> Vec<String> {
 
 /// Tier 1 media collection (#232): static scan of the downloaded HTML for
 /// the same attribute set the browser-tier probe reads — img src + lazyload
-/// attrs + srcset first candidate, og:image, video/audio sources + poster.
-/// No JS ran, so lazyload never landed; the data-* attributes are the lead.
-fn collect_media(html: &str) -> Vec<String> {
+/// attrs + srcset largest candidate, og:image, video/audio sources + poster —
+/// resolved against `<base href>` and `base_url` (HTML5 §4.2.3).
+fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
     use crate::htmlq::{ElementRef, Html, Selector};
     let doc = Html::parse_document(html);
+    let eff_base = crate::html_md::effective_document_base(&doc, base_url);
+    let push_resolved = |raw: &str, out: &mut Vec<String>| {
+        let resolved = crate::html_md::resolve_url_against(raw, eff_base.as_ref())
+            .unwrap_or_else(|| raw.to_string());
+        out.push(resolved);
+    };
     let mut urls: Vec<String> = Vec::new();
     let take = |el: &ElementRef, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
             if let Some(v) = el.value().attr(a) {
-                out.push(v.to_string());
+                push_resolved(v, out);
             }
         }
     };
@@ -205,7 +211,7 @@ fn collect_media(html: &str) -> Vec<String> {
                         score(l).total_cmp(&score(r))
                     })
                 {
-                    out.push(best.url.to_string());
+                    push_resolved(best.url, out);
                 }
             }
         }
@@ -223,7 +229,7 @@ fn collect_media(html: &str) -> Vec<String> {
     if let Ok(sel) = Selector::parse("meta[property='og:image'], meta[name='og:image']") {
         for el in doc.select(&sel) {
             if let Some(c) = el.value().attr("content") {
-                urls.push(c.to_string());
+                push_resolved(c, &mut urls);
             }
         }
     }
@@ -345,14 +351,16 @@ pub async fn http_fetch(
         OutputFormat::Text => strip_html_tags(&body_html),
         OutputFormat::Markdown => {
             if let Some(sel) = selector {
+                let doc = crate::htmlq::Html::parse_document(&html);
+                let eff_base = crate::html_md::effective_document_base(&doc, Some(&resp.url));
                 let h = extract_selector_html(&body_html, sel);
                 if h.is_empty() {
                     String::new()
                 } else {
-                    crate::html_md::parse_html(&h)
+                    crate::html_md::parse_html_with_base(&h, eff_base.as_ref())
                 }
             } else {
-                crate::html_md::parse_main_html(&body_html)
+                crate::html_md::parse_main_html_with_base(&html, Some(&resp.url))
             }
         }
     };
@@ -406,7 +414,7 @@ pub async fn http_fetch(
         changed_since_prev: None,
         sanitize_report,
         xhr: Vec::new(),
-        media: collect_media(&html),
+        media: collect_media(&html, Some(&resp.url)),
         // Tier 1 has no engine: the cost knobs forced it ineligible, so
         // their response fields never exist on this path.
         layout: None,
@@ -465,7 +473,7 @@ fn tier1_eligible(req: &crate::FetchRequest) -> bool {
 /// HTTP with no V8, so it needs no `run_on_local_runtime`. Only if Tier 1
 /// declines (returns `None`) do we fall back to Tier 2, which spins up the
 /// current-thread runtime for V8.
-pub async fn smart_fetch(req: crate::FetchRequest) -> Result<FetchResponse, anyhow::Error> {
+pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, anyhow::Error> {
     // Per-domain page budget — see rate.rs for the stance. Runs before the
     // tiers (and before the caller's response cache, whose hits never count:
     // a repeat the target never sees costs it nothing).
@@ -473,18 +481,48 @@ pub async fn smart_fetch(req: crate::FetchRequest) -> Result<FetchResponse, anyh
     // Tier 1: HTTP direct (only when not forced to the browser).
     if tier1_eligible(&req) {
         let proxy_url = crate::config::proxy_from_env();
-        match http_fetch(
-            &req.url,
-            req.use_proxy,
-            proxy_url.as_deref(),
-            req.format.clone(),
-            req.selector.as_deref(),
-            &req.cookies,
-            req.max_chars,
-            req.sanitize,
+        let was_direct =
+            !(req.use_proxy || crate::config::should_auto_proxy(&req.url)) || proxy_url.is_none();
+        let tier1_budget_ms = match req.render_tier {
+            RenderTier::Auto => req.timeout_ms.unwrap_or(6_000).clamp(500, 6_000),
+            RenderTier::Http => req.timeout_ms.unwrap_or(30_000).max(500),
+            RenderTier::Browser => 6_000,
+        };
+        let t0 = std::time::Instant::now();
+        let tier1_res = match tokio::time::timeout(
+            std::time::Duration::from_millis(tier1_budget_ms),
+            http_fetch(
+                &req.url,
+                req.use_proxy,
+                proxy_url.as_deref(),
+                req.format.clone(),
+                req.selector.as_deref(),
+                &req.cookies,
+                req.max_chars,
+                req.sanitize,
+            ),
         )
         .await
         {
+            Ok(res) => res,
+            Err(_) => Err(format!(
+                "Tier 1 HTTP probe timed out after {tier1_budget_ms}ms"
+            )),
+        };
+        let tier1_elapsed_ms = t0.elapsed().as_millis() as u64;
+
+        if proxy_url.is_some() && was_direct {
+            if let Some(host) = diting::route_table::host_of(&req.url) {
+                if tier1_res.is_ok() {
+                    diting::route_table::note_direct(&host, true);
+                } else {
+                    diting::route_table::note_direct(&host, false);
+                    diting::route_table::note_proxy_pending(&host);
+                }
+            }
+        }
+
+        match tier1_res {
             Ok(Some(resp)) => {
                 tracing::info!("smart_fetch: Tier 1 (HTTP) succeeded for {}", req.url);
                 // Redirect hops (#175): robots is decided per fetched URL, so
@@ -501,14 +539,21 @@ pub async fn smart_fetch(req: crate::FetchRequest) -> Result<FetchResponse, anyh
                 tracing::info!("smart_fetch: Tier 1 deferred {} to Tier 2", req.url);
             }
             Err(e) => {
+                if req.render_tier == RenderTier::Http {
+                    return Err(anyhow::Error::msg(e));
+                }
                 // Tier 1 network error — fall through to Tier 2, which may
-                // succeed with different fetch settings (stealth, etc.).
+                // succeed with different fetch settings (stealth, proxy, etc.).
                 tracing::warn!(
                     "smart_fetch: Tier 1 error for {}: {}, trying Tier 2",
                     req.url,
                     e
                 );
             }
+        }
+
+        if let Some(rem) = req.timeout_ms {
+            req.timeout_ms = Some(rem.saturating_sub(tier1_elapsed_ms).max(5_000));
         }
     }
 
@@ -559,9 +604,11 @@ mod tests {
               <source src="https://cdn.example.com/v.mp4">
             </video>
             </body></html>"#;
-        let m = collect_media(html);
+        let base = url::Url::parse("https://site.example.com/dir/page.html").unwrap();
+        let m = collect_media(html, Some(&base));
         for want in [
             "https://cdn.example.com/a.jpg",
+            "https://site.example.com/dir/placeholder.gif",
             "https://cdn.example.com/b.jpg", // lazyload attr is the lead on Tier 1
             "https://cdn.example.com/c2.jpg", // srcset: largest candidate (3x > 2x)
             "https://cdn.example.com/og.jpg",

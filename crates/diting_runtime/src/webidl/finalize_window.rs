@@ -13,11 +13,12 @@ use v8::{
 
 pub(super) type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
-pub(crate) fn window_external_refs() -> [RawCb; 6] {
+pub(crate) fn window_external_refs() -> [RawCb; 7] {
     [
         cb_const_getter,
         cb_window_origin_get,
         cb_console_memory_get,
+        cb_console_memory_set,
         cb_window_accessors,
         cb_win_acc_forward,
         cb_win_replaceable_set,
@@ -508,12 +509,15 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                 keep.insert(k_str, d);
             }
         }
-        if let Some(mf) = make_native_fn(scope, cb_console_memory_get, "get memory", 0, None) {
+        if let (Some(mf), Some(ms)) = (
+            make_native_fn(scope, cb_console_memory_get, "get memory", 0, None),
+            make_native_fn(scope, cb_console_memory_set, "set memory", 1, None),
+        ) {
             let d = v8::Object::new(scope);
             let kg = v8::String::new(scope, "get").unwrap();
             let ks = v8::String::new(scope, "set").unwrap();
             d.set(scope, kg.into(), mf.into());
-            d.set(scope, ks.into(), v_undef);
+            d.set(scope, ks.into(), ms.into());
             d.set(scope, k_enum.into(), v_true);
             d.set(scope, k_conf.into(), v_true);
             keep.insert("memory", d);
@@ -549,6 +553,8 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             .call(tc, h.object.into(), &[cons.into(), tk.into(), td.into()]);
     }
 }
+
+unsafe extern "C" fn cb_console_memory_set(_info: *const FunctionCallbackInfo) {}
 
 unsafe extern "C" fn cb_console_memory_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };

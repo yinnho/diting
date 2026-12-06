@@ -5936,3 +5936,176 @@ fn light_dark_branches_by_own_and_inherited_scheme() {
     assert_eq!(c.0, 0, "dark branch (blue) mixed, not red");
     assert!(c.1 > 0 && c.2 > 0, "blue + lime mix");
 }
+
+#[test]
+fn ua_hidden_attrs_logical_sizing_visibility_revert_and_cached_layers() {
+    let tree = diting_dom::tree_sink::parse_html(
+        r#"<body>
+            <div id="h" hidden>secret</div>
+            <div id="uf" hidden="until-found">searchable</div>
+            <input id="ih" type="hidden" style="display:block">
+            <audio id="au" style="display:inline"></audio>
+            <audio id="auc" controls></audio>
+            <div id="p"></div>
+        </body>"#,
+    );
+    let vp = (1280.0, 720.0);
+    let h = tree.query_selector("#h").unwrap().unwrap();
+    let uf = tree.query_selector("#uf").unwrap().unwrap();
+    let ih = tree.query_selector("#ih").unwrap().unwrap();
+    let au = tree.query_selector("#au").unwrap().unwrap();
+    let auc = tree.query_selector("#auc").unwrap().unwrap();
+    let p = tree.query_selector("#p").unwrap().unwrap();
+
+    let hs = cascade_element("div", &tree, h, &[], None, None, DEFAULT_ROOT_FONT_SIZE, vp);
+    assert_eq!(hs.display, Some(Display::None));
+    let hs_override = cascade_element(
+        "div",
+        &tree,
+        h,
+        &[],
+        None,
+        Some("display: flow-root"),
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(hs_override.display, Some(Display::Block));
+
+    let ufs = cascade_element(
+        "div",
+        &tree,
+        uf,
+        &[],
+        None,
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(
+        ufs.content_visibility,
+        Some(crate::style_kw::ContentVisibility::Hidden)
+    );
+
+    let ihs = cascade_element(
+        "input",
+        &tree,
+        ih,
+        &[],
+        None,
+        Some("display: block"),
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(ihs.display, Some(Display::None));
+
+    let aus = cascade_element(
+        "audio",
+        &tree,
+        au,
+        &[],
+        None,
+        Some("display: inline"),
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(aus.display, Some(Display::None));
+    let aucs = cascade_element(
+        "audio",
+        &tree,
+        auc,
+        &[],
+        None,
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(aucs.display, Some(Display::Inline));
+
+    // Logical sizing, logical insets, clip, clip-path rect(), display: contents / inline list-item.
+    let mut s = ComputedStyle::default();
+    assert!(apply_declarations(
+        &mut s,
+        "inline-size: 1px; block-size: 2px; min-inline-size: 3px; max-block-size: 4px; \
+         inset-block: 5px 6px; inset-inline: 7px; clip: rect(0 0 0 0); \
+         clip-path: rect(0 0 0 0); display: contents;"
+    ));
+    assert_eq!(s.width, Some(Length::Px(1.0)));
+    assert_eq!(s.height, Some(Length::Px(2.0)));
+    assert_eq!(s.min_width, Some(Length::Px(3.0)));
+    assert_eq!(s.max_height, Some(Length::Px(4.0)));
+    assert_eq!(s.top, Some(Length::Px(5.0)));
+    assert_eq!(s.bottom, Some(Length::Px(6.0)));
+    assert_eq!(s.left, Some(Length::Px(7.0)));
+    assert_eq!(s.right, Some(Length::Px(7.0)));
+    assert_eq!(s.clip.as_deref(), Some("rect(0 0 0 0)"));
+    assert_eq!(s.clip_path.as_deref(), Some("rect(0 0 0 0)"));
+    assert!(s.display_contents);
+
+    // Guaranteed-invalid custom property falls back to outer var() fallback,
+    // and IACVT / revert / revert-layer clears visibility_declared.
+    let parent = cascade_element(
+        "body",
+        &tree,
+        p,
+        &[],
+        None,
+        Some("visibility: hidden"),
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    let child_iacvt = cascade_element(
+        "div",
+        &tree,
+        p,
+        &[],
+        Some(&parent),
+        Some("visibility: visible; visibility: var(--missing)"),
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(
+        child_iacvt.visibility,
+        Some(crate::style_kw::Visibility::Hidden)
+    );
+    assert!(!child_iacvt.visibility_declared);
+
+    let child_fallback = cascade_element(
+        "div",
+        &tree,
+        p,
+        &[],
+        Some(&parent),
+        Some("--bad: var(--missing); visibility: var(--bad, visible)"),
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(
+        child_fallback.visibility,
+        Some(crate::style_kw::Visibility::Visible)
+    );
+    assert!(child_fallback.visibility_declared);
+
+    // Cached @layer ranks survive a later stylesheet parse on the same thread.
+    let sheet_a = parse_stylesheet_for(
+        "@layer a, b; @layer b { #p { width: 20px } } @layer a { #p { width: 10px } }",
+        vp,
+        CssMediaType::Screen,
+    );
+    let _sheet_b = parse_stylesheet_for("#p { width: 99px }", vp, CssMediaType::Screen);
+    let matched: Vec<(&ParsedRule, u32)> = sheet_a.iter().map(|r| (r, 100)).collect();
+    let layered = cascade_element(
+        "div",
+        &tree,
+        p,
+        &matched,
+        None,
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        vp,
+    );
+    assert_eq!(
+        layered.width,
+        Some(Length::Px(20.0)),
+        "later @layer b must still beat earlier @layer a after interleaved parse"
+    );
+}

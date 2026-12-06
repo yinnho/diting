@@ -412,6 +412,7 @@ pub struct MarkdownStyle {
     pub display_none: bool,
     pub display_inline: bool,
     pub display_inline_block: bool,
+    pub display_inline_list_item: bool,
     pub display_flex_col: bool,
     pub display_flex_row: bool,
     pub display_grid: bool,
@@ -464,7 +465,58 @@ fn clip_path_collapses(clip_path: Option<&str>) -> bool {
         let first = inner.split_whitespace().next().unwrap_or("");
         return matches!(first, "0" | "0px" | "0%");
     }
+    if s.starts_with("rect(") {
+        return clip_rect_collapses(Some(raw), false);
+    }
     false
+}
+
+#[cfg(feature = "screenshot")]
+fn parse_clip_coord_px(tok: &str) -> Option<Option<f32>> {
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    if t == "0" {
+        return Some(Some(0.0));
+    }
+    t.strip_suffix("px")
+        .and_then(|n| n.trim().parse::<f32>().ok())
+        .map(Some)
+}
+
+#[cfg(feature = "screenshot")]
+fn clip_rect_collapses(clip: Option<&str>, allow_1px_box: bool) -> bool {
+    let Some(raw) = clip else {
+        return false;
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    let Some(inner) = s.strip_prefix("rect(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    let toks: Vec<&str> = inner
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks.len() != 4 {
+        return false;
+    }
+    let (Some(top), Some(right), Some(bottom), Some(left)) = (
+        parse_clip_coord_px(toks[0]),
+        parse_clip_coord_px(toks[1]),
+        parse_clip_coord_px(toks[2]),
+        parse_clip_coord_px(toks[3]),
+    ) else {
+        return false;
+    };
+    let v_zero = matches!((top, bottom), (Some(t), Some(b)) if t >= b);
+    let h_zero = matches!((left, right), (Some(l), Some(r)) if l >= r);
+    if v_zero || h_zero {
+        return true;
+    }
+    allow_1px_box
+        && matches!((top, bottom), (Some(t), Some(b)) if (b - t) <= 1.0)
+        && matches!((left, right), (Some(l), Some(r)) if (r - l) <= 1.0)
 }
 
 #[cfg(feature = "screenshot")]
@@ -498,10 +550,24 @@ impl MarkdownStyle {
         let has_horiz_margin = pos_len(s.margin.left) || pos_len(s.margin.right);
         let inline_block_has_box_spacing =
             display == Display::InlineBlock && (s.width.is_some() || has_horiz_margin);
+        // CSS Containment 2 §4: `content-visibility` does not apply to inline
+        // flow boxes, `display: contents`, `display: none`, or table-outer/row
+        // boxes (where size containment does not apply).
+        let content_visibility_applies = !s.display_contents
+            && !matches!(
+                display,
+                Display::None
+                    | Display::Inline
+                    | Display::Table
+                    | Display::TableRow
+                    | Display::TableCaption
+            );
         Self {
             display_none: display == Display::None,
-            display_inline: display == Display::Inline,
+            display_inline: (display == Display::Inline && !s.display_inline_list_item)
+                || s.display_contents,
             display_inline_block: display == Display::InlineBlock,
+            display_inline_list_item: s.display_inline_list_item,
             display_flex_col: is_flex_col,
             display_flex_row: display == Display::Flex && !is_flex_col,
             display_grid: display == Display::Grid && !s.display_inline_grid,
@@ -511,13 +577,15 @@ impl MarkdownStyle {
             visibility_hidden: s.visibility == Some(Visibility::Hidden),
             visibility_collapse: s.visibility == Some(Visibility::Collapse),
             own_visibility: s.visibility_declared,
-            hides_contents: s.content_visibility == Some(ContentVisibility::Hidden),
+            hides_contents: content_visibility_applies
+                && s.content_visibility == Some(ContentVisibility::Hidden),
             visually_clipped: (out_of_flow_positioned
                 && is_tiny(s.width)
                 && is_tiny(s.height)
                 && overflow_clips)
                 || zero_box_clipped
-                || clip_path_collapses(s.clip_path.as_deref()),
+                || clip_path_collapses(s.clip_path.as_deref())
+                || (out_of_flow_positioned && clip_rect_collapses(s.clip.as_deref(), true)),
             inline_block_has_box_spacing,
             is_sup: s.vertical_align == Some(VerticalAlign::Super),
             is_sub: s.vertical_align == Some(VerticalAlign::Sub),

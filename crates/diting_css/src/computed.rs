@@ -32,6 +32,11 @@ pub struct ComputedStyle {
     /// so Markdown export can distinguish inline-grid (inline boundaries) from
     /// block-level grid (block children) without changing taffy layout.
     pub display_inline_grid: bool,
+    /// True when authored `display: contents` mapped onto `Display::Inline`
+    /// so callers can distinguish boxless contents wrappers from inline boxes.
+    pub display_contents: bool,
+    /// True when authored `display: inline list-item` mapped onto `Display::Inline`.
+    pub display_inline_list_item: bool,
     pub color: Option<Color>,
     /// Authored-space twins of the three colour slots (#17): Chrome's
     /// computed value keeps modern colour functions in their own space
@@ -363,6 +368,9 @@ pub struct ComputedStyle {
     /// behind it, the field exists so the CSSOM reports the declared shape
     /// and answers the `none` initial instead of the echo's empty string.
     pub clip_path: Option<String>,
+    /// Legacy `clip: rect(...)` (CSS 2.1 §11.1.2 / CSS Masking 1), non-inherited;
+    /// `None` = `auto`.
+    pub clip: Option<String>,
     /// `font-family`, raw author token stream (same posture as
     /// `background_image`): this slice resolves fonts at raster time from
     /// the default stack, so there is no parsed form — the field exists so
@@ -663,6 +671,7 @@ impl ComputedStyle {
         self.background_image = None;
         self.mask_image = None;
         self.clip_path = None;
+        self.clip = None;
         self.text_decoration_line = None;
         self.text_decoration_style = None;
         self.text_decoration_color = None;

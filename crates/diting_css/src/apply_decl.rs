@@ -184,6 +184,13 @@ macro_rules! css_wide_longhands {
                     "grid-template-areas" => {
                         style.grid_areas_specified = src.grid_areas_specified.clone()
                     }
+                    "display" => {
+                        style.display_from_ua = src.display_from_ua;
+                        style.display_inline_grid = src.display_inline_grid;
+                        style.display_contents = src.display_contents;
+                        style.display_inline_list_item = src.display_inline_list_item;
+                        style.webkit_box = src.webkit_box;
+                    }
                     _ => {}
                 }
             }
@@ -228,6 +235,7 @@ css_wide_longhands! {
     "background-image" => background_image, false;
     "mask-image" => mask_image, false;
     "clip-path" => clip_path, false;
+    "clip" => clip, false;
     "background-clip" => background_clip_text, false;
     "box-decoration-break" => box_decoration_clone, false;
     "box-shadow" => box_shadow, false;
@@ -278,10 +286,20 @@ css_wide_longhands! {
     "box-sizing" => box_sizing, false;
     "width" => width, false;
     "height" => height, false;
+    "inline-size" => width, false;
+    "block-size" => height, false;
     "min-width" => min_width, false;
     "max-width" => max_width, false;
     "min-height" => min_height, false;
     "max-height" => max_height, false;
+    "min-inline-size" => min_width, false;
+    "max-inline-size" => max_width, false;
+    "min-block-size" => min_height, false;
+    "max-block-size" => max_height, false;
+    "inset-block-start" => top, false;
+    "inset-block-end" => bottom, false;
+    "inset-inline-start" => left, false;
+    "inset-inline-end" => right, false;
     "aspect-ratio" => aspect_ratio, false;
     "object-fit" => object_fit, false;
     "object-position" => object_position, false;
@@ -384,6 +402,9 @@ fn css_wide_expand(name: &str) -> Option<&'static [&'static str]> {
         "margin-inline" => &["margin-inline-start", "margin-inline-end"],
         "padding-block" => &["padding-block-start", "padding-block-end"],
         "padding-inline" => &["padding-inline-start", "padding-inline-end"],
+        "inset" => &["top", "right", "bottom", "left"],
+        "inset-block" => &["inset-block-start", "inset-block-end"],
+        "inset-inline" => &["inset-inline-start", "inset-inline-end"],
         _ => return None,
     })
 }
@@ -405,13 +426,25 @@ fn apply_css_wide_keyword(
     let single = [name];
     let expanded: &[&str] = css_wide_expand(name).unwrap_or(&single);
     for long in expanded {
-        let inherits = keyword == "inherit" || (keyword == "unset" && css_wide_is_inherited(long));
+        let inherits = keyword == "inherit"
+            || (matches!(keyword, "unset" | "revert" | "revert-layer")
+                && css_wide_is_inherited(long));
         let src = if inherits {
             parent.unwrap_or(&initial_src)
         } else {
             &initial_src
         };
-        applied |= css_wide_copy_field(style, src, long);
+        if css_wide_copy_field(style, src, long) {
+            if *long == "visibility" {
+                if keyword == "initial" {
+                    style.visibility = Some(crate::style_kw::Visibility::Visible);
+                    style.visibility_declared = true;
+                } else {
+                    style.visibility_declared = false;
+                }
+            }
+            applied = true;
+        }
     }
     applied
 }
@@ -453,7 +486,7 @@ pub(crate) fn apply_declarations_importance(
             let kw = v.to_ascii_lowercase();
             if kw == "initial" {
                 std::sync::Arc::make_mut(&mut style.custom).remove(&name);
-            } else if kw == "inherit" || kw == "unset" {
+            } else if matches!(kw.as_str(), "inherit" | "unset" | "revert" | "revert-layer") {
                 let inherited = parent.and_then(|p| p.custom.get(&name)).cloned();
                 match inherited {
                     Some(pv) => {
@@ -473,27 +506,30 @@ pub(crate) fn apply_declarations_importance(
         }
         // Normal property: substitute var() references against the custom
         // map (inherited + already-applied declarations). Unresolved without
-        // fallback ⇒ treat the declaration as invalid-at-computed-value-time
-        // and drop it — inherited/earlier values survive, which matches the
-        // common case of IACVT on non-inherited properties closely enough.
+        // fallback ⇒ invalid-at-computed-value-time (CSS Variables 1 §3.1),
+        // which behaves as `unset` on the winning declaration rather than
+        // parse-time drop (so an inherited property resets to inherited,
+        // clobbering an earlier rule on the same element).
         let value = if value.to_ascii_lowercase().contains("var(") {
             match substitute_vars(&value, &style.custom, 0) {
                 Some(v) => v,
-                None => continue,
+                None => {
+                    if apply_css_wide_keyword(style, &name, "unset", parent) {
+                        applied = true;
+                    }
+                    continue;
+                }
             }
         } else {
             value.to_string()
         };
-        // CSS-wide keywords (#218): initial/inherit/unset resolve by field
-        // copy before apply_one ever sees the value — the per-property
-        // parsers below would otherwise drop the declaration and the
-        // inherited/default value would survive (the accidental-correctness
-        // hole: dropped declarations match keyword semantics only where the
-        // property is naturally inherited). Checked after var()
-        // substitution so a fallback can substitute a keyword token too.
+        // CSS-wide keywords (#218): initial/inherit/unset/revert/revert-layer
+        // resolve by field copy before apply_one ever sees the value.
         let kw = value.trim().to_ascii_lowercase();
-        if matches!(kw.as_str(), "initial" | "inherit" | "unset")
-            && apply_css_wide_keyword(style, &name, &kw, parent)
+        if matches!(
+            kw.as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        ) && apply_css_wide_keyword(style, &name, &kw, parent)
         {
             applied = true;
             continue;

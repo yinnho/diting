@@ -890,6 +890,8 @@ unsafe extern "C" fn cb_el_set_attr(info: *const FunctionCallbackInfo) {
                     );
                 }
             } else {
+                let nl = v8::null(scope);
+                set_prop(scope, this, "_iframeLoadUrl", nl.into());
                 let sd = v8_str(scope, "about:srcdoc");
                 let _ = call_global(
                     scope,

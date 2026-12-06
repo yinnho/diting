@@ -14,8 +14,8 @@ use crate::geom::{
     LineHeightRaw, LineHeightSpec, Sides, SvgPaint,
 };
 use crate::len_parse::{
-    css_len, css_len_sizing, expand_sides, parse_font_size_len, set_side, sides_no_auto,
-    split_sides, CssF32,
+    css_box_offset, css_len, css_len_sizing, expand_sides, parse_font_size_len, set_side,
+    sides_no_auto, split_sides, CssF32,
 };
 use crate::style_kw::{
     border_style_kw, parse_outline_offset_kw, parse_outline_shorthand, parse_outline_style_kw,
@@ -62,29 +62,51 @@ pub(crate) fn apply_display(
             // mapping to Block/InlineBlock changes nothing about layout,
             // it only arms the clamp gate (see clamp_lines). The flag
             // resets on any later valid display declaration.
-            let webkit_box = match v {
+            let norm = v.split_whitespace().collect::<Vec<_>>().join(" ");
+            let v_norm = norm.as_str();
+            let webkit_box = match v_norm {
                 "-webkit-box" => Some(WebkitBoxKind::Box),
                 "-webkit-inline-box" => Some(WebkitBoxKind::InlineBox),
                 _ => None,
             };
-            style.display = match v {
-                "block" => Some(Display::Block),
-                "inline" => Some(Display::Inline),
-                "inline-block" => Some(Display::InlineBlock),
-                "flex" | "inline-flex" => Some(Display::Flex),
-                "grid" | "inline-grid" => Some(Display::Grid),
-                "table" | "inline-table" => Some(Display::Table),
-                "table-row" => Some(Display::TableRow),
+            style.display = match v_norm {
+                "block"
+                | "flow-root"
+                | "block flow"
+                | "block flow-root"
+                | "list-item"
+                | "block list-item"
+                | "list-item block"
+                | "list-item block flow" => Some(Display::Block),
+                "inline"
+                | "inline flow"
+                | "contents"
+                | "inline list-item"
+                | "inline flow list-item"
+                | "list-item inline"
+                | "ruby" => Some(Display::Inline),
+                "inline-block" | "inline flow-root" => Some(Display::InlineBlock),
+                "flex" | "inline-flex" | "block flex" | "inline flex" => Some(Display::Flex),
+                "grid" | "inline-grid" | "block grid" | "inline grid" => Some(Display::Grid),
+                "table" | "inline-table" | "block table" | "inline table" => Some(Display::Table),
+                "table-row" | "table-header-group" | "table-row-group" | "table-footer-group" => {
+                    Some(Display::TableRow)
+                }
                 "table-cell" => Some(Display::TableCell),
                 "table-caption" => Some(Display::TableCaption),
-                "none" => Some(Display::None),
+                "none" | "table-column" | "table-column-group" => Some(Display::None),
                 "-webkit-box" => Some(Display::Block),
                 "-webkit-inline-box" => Some(Display::InlineBlock),
                 _ => return Some(false),
             };
             style.webkit_box = webkit_box;
             style.display_from_ua = false;
-            style.display_inline_grid = v == "inline-grid";
+            style.display_inline_grid = matches!(v_norm, "inline-grid" | "inline grid");
+            style.display_contents = v_norm == "contents";
+            style.display_inline_list_item = matches!(
+                v_norm,
+                "inline list-item" | "inline flow list-item" | "list-item inline"
+            );
             true
         }
         "content-visibility" => {
@@ -448,10 +470,24 @@ pub(crate) fn apply_font_image(
                 || lower.contains("circle(")
                 || lower.contains("ellipse(")
                 || lower.contains("inset(")
+                || lower.contains("rect(")
+                || lower.contains("xywh(")
                 || lower.contains("polygon(")
                 || lower.contains("path(")
             {
                 style.clip_path = Some(v.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        "clip" => {
+            let lower = v.to_ascii_lowercase();
+            if lower == "auto" || lower == "none" {
+                style.clip = None;
+                true
+            } else if lower.starts_with("rect(") && lower.ends_with(')') {
+                style.clip = Some(v.to_string());
                 true
             } else {
                 false
@@ -771,7 +807,7 @@ pub(crate) fn apply_text_sizing(
                 })
                 .is_some()
         }
-        "width" => {
+        "width" | "inline-size" => {
             // `auto` is a LEGAL value (None IS the auto slot) — dropping it
             // would strand an earlier `width: 200px` past an intended reset,
             // the #65 height trap in miniature. Everything else that fails
@@ -802,13 +838,76 @@ pub(crate) fn apply_text_sizing(
         // then never clears the screen value, so the §10.5 fold (#65) has
         // nothing to fold (the computed height stays a viewport percent and
         // the deck stays pinned at one screen tall).
-        "height" => {
+        "height" | "block-size" => {
             let l = if v.eq_ignore_ascii_case("auto") {
                 Some(Length::Auto)
             } else {
                 len(v)
             };
             l.map(|l| style.height = Some(l)).is_some()
+        }
+        "min-inline-size" => {
+            style.min_width = len(v);
+            style.min_width_expr = None;
+            if let (None, Some((l, e))) = (style.min_width, calc::pct_math(v, fonts)) {
+                (style.min_width, style.min_width_expr) = (Some(l), Some(e));
+            }
+            style.min_width.is_some()
+        }
+        "max-inline-size" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.max_width = None;
+                style.max_width_expr = None;
+                return Some(true);
+            }
+            style.max_width = len(v);
+            style.max_width_expr = None;
+            if let (None, Some((l, e))) = (style.max_width, calc::pct_math(v, fonts)) {
+                (style.max_width, style.max_width_expr) = (Some(l), Some(e));
+            }
+            style.max_width.is_some()
+        }
+        "min-block-size" => {
+            style.min_height = len(v);
+            style.min_height.is_some()
+        }
+        "max-block-size" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.max_height = None;
+                return Some(true);
+            }
+            style.max_height = len(v);
+            style.max_height.is_some()
+        }
+        "inset-block-start" => css_box_offset(&mut style.top, v, fonts),
+        "inset-block-end" => css_box_offset(&mut style.bottom, v, fonts),
+        "inset-inline-start" => css_box_offset(&mut style.left, v, fonts),
+        "inset-inline-end" => css_box_offset(&mut style.right, v, fonts),
+        "inset-block" | "inset-inline" => {
+            let parts = split_sides(v);
+            let (first, second) = match parts.as_slice() {
+                [one] => (*one, *one),
+                [a, b] => (*a, *b),
+                _ => return Some(false),
+            };
+            let parse_part = |tok: &str| -> Result<Option<Length>, ()> {
+                if tok.eq_ignore_ascii_case("auto") {
+                    Ok(None)
+                } else {
+                    len(tok).map(Some).ok_or(())
+                }
+            };
+            let (Ok(a), Ok(b)) = (parse_part(first), parse_part(second)) else {
+                return Some(false);
+            };
+            if name == "inset-block" {
+                style.top = a;
+                style.bottom = b;
+            } else {
+                style.left = a;
+                style.right = b;
+            }
+            true
         }
         "font-weight" => {
             let weight = parse_font_weight(v);

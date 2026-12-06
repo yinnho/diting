@@ -1,0 +1,202 @@
+use diting_dom::{parse_html, DomReadView, NodeData, NodeId};
+use diting_html2md::{convert, parse_srcset, Converter, Dom, NodeKind, Options};
+
+struct ViewDom<'a> {
+    view: &'a DomReadView<'a>,
+}
+
+impl Dom for ViewDom<'_> {
+    type NodeId = NodeId;
+
+    fn node_kind(&self, node: Self::NodeId) -> NodeKind<'_> {
+        let Some(n) = self.view.get(node) else {
+            return NodeKind::Other;
+        };
+        match &n.data {
+            NodeData::Document | NodeData::DocumentFragment => NodeKind::Document,
+            NodeData::Element { name, .. } => NodeKind::Element(name.local.as_str()),
+            NodeData::Text { contents } => NodeKind::Text(contents.as_str()),
+            _ => NodeKind::Other,
+        }
+    }
+
+    fn first_child(&self, node: Self::NodeId) -> Option<Self::NodeId> {
+        self.view.get(node)?.first_child
+    }
+
+    fn next_sibling(&self, node: Self::NodeId) -> Option<Self::NodeId> {
+        self.view.get(node)?.next_sibling
+    }
+
+    fn attribute(&self, node: Self::NodeId, name: &str) -> Option<&str> {
+        self.view.get(node)?.get_attribute(name)
+    }
+
+    fn control_value(&self, node: Self::NodeId) -> Option<&str> {
+        self.view.get(node)?.live_value()
+    }
+}
+
+fn md(fragment: &str) -> String {
+    md_with(fragment, Options::default())
+}
+
+fn md_with(fragment: &str, options: Options) -> String {
+    let html = format!("<!doctype html><html><body><div id='root'>{fragment}</div></body></html>");
+    let dom = parse_html(&html);
+    let root = dom.query_selector("#root").unwrap().unwrap();
+    let view = dom.read_view();
+    Converter::new(options).convert(&ViewDom { view: &view }, root)
+}
+
+#[test]
+fn headings_lists_quotes_and_commonmark_escapes() {
+    assert_eq!(
+        md("<h1>Title</h1><p>First<br>Second</p><hr><blockquote><p>Quoted</p></blockquote>"),
+        "# Title\n\nFirst  \nSecond\n\n---\n\n> Quoted"
+    );
+    assert_eq!(
+        md("<ul><li>One</li><li>Two<ul><li>Nested</li></ul></li></ul>"),
+        "- One\n- Two\n  - Nested"
+    );
+    assert_eq!(
+        md("<ol start='3'><li><p>Loose A</p><p>More</p></li><li>Loose B</li></ol>"),
+        "3. Loose A\n\n   More\n\n4. Loose B"
+    );
+    assert_eq!(
+        md("<p>12. [x] *y* _z_ `a` &lt;tag&gt; &amp;copy;</p><p># heading</p><p>- item</p><p>!<a href='/'>link</a></p>"),
+        "12\\. \\[x\\] \\*y\\* \\_z\\_ \\`a\\` \\<tag\\> &amp;copy;\n\n\\# heading\n\n\\- item\n\n\\![link](/)"
+    );
+}
+
+#[test]
+fn inline_boundaries_intraword_delimiters_and_adjacent_code_spans() {
+    assert_eq!(
+        md("<p>or 9 x<b>$1.21</b></p>"),
+        "or 9 x<strong>\\$1.21</strong>"
+    );
+    assert_eq!(
+        md("<p><strong><em>a</em><sup><em>b</em></sup>c</strong>after</p>"),
+        "<strong>*a*<sup>*b*</sup>c</strong>after"
+    );
+    assert_eq!(
+        md("<p><code>first</code><code>second</code> and <code>`ticks`</code></p>"),
+        "`first`<code>second</code> and `` `ticks` ``"
+    );
+    assert_eq!(
+        md("<pre><code class='language-rust'>fn main() {\n    println!(\"hi\");\n}\n</code></pre>"),
+        "```rust\nfn main() {\n    println!(\"hi\");\n}\n```"
+    );
+    let dom = parse_html("<!doctype html><html><body><div id='r'>a</div></body></html>");
+    let root = dom.query_selector("#r").unwrap().unwrap();
+    let view = dom.read_view();
+    assert_eq!(convert(&ViewDom { view: &view }, root), "a");
+}
+
+#[test]
+fn links_empty_anchors_nested_media_and_destination_escaping() {
+    assert_eq!(
+        md("<p><a href='/a(1)' title='Say \"hi\"'>go</a> <a href='/empty'></a> <a href='javascript:alert(1)'>safe</a></p>"),
+        "[go](/a\\(1\\) \"Say \\\"hi\\\"\") [](/empty) safe"
+    );
+    assert_eq!(
+        md("<p><a href='/outer'>Watch <video src='/clip.mp4'></video></a></p>"),
+        "[Watch Video (/clip.mp4)](/outer)"
+    );
+}
+
+#[test]
+fn gfm_tables_presentational_tables_and_structural_html_fallback() {
+    assert_eq!(
+        md("<table><thead><tr><th align='left'>Name</th><th align='right'>Score</th></tr></thead><tbody><tr><td>a|b</td><td><code>c|d</code></td></tr></tbody></table>"),
+        "| Name | Score |\n| :--- | ---: |\n| a\\|b | `c\\|d` |"
+    );
+    assert_eq!(
+        md("<table><tr><td>one</td><td>two</td></tr><tr><td>three</td><td>four</td></tr></table>"),
+        "|  |  |\n| --- | --- |\n| one | two |\n| three | four |"
+    );
+    assert_eq!(
+        md("<table role='presentation'><tr><td>before</td><td><table><tr><th>K</th><th>V</th></tr><tr><td>1</td><td>2</td></tr></table></td><td>after</td></tr></table>"),
+        "before\n\n| K | V |\n| --- | --- |\n| 1 | 2 |\n\nafter"
+    );
+    let spanned = md(
+        "<table><colgroup span='2'></colgroup><thead><tr><th scope='colgroup' colspan='2'>Pair</th></tr></thead><tbody><tr><td>A</td><td>B</td></tr></tbody></table>",
+    );
+    assert!(
+        spanned.contains("<table>")
+            && spanned.contains("colspan=\"2\"")
+            && !spanned.contains("</col>"),
+        "spanned table must preserve structure via HTML fallback: {spanned}"
+    );
+    let with_list =
+        md("<table><tr><th>Col</th></tr><tr><td><ul><li>Item</li></ul></td></tr></table>");
+    assert!(
+        with_list.contains("<table>") && with_list.contains("<ul><li>Item</li></ul>"),
+        "block content inside cell must fall back to HTML table: {with_list}"
+    );
+    assert_eq!(
+        md_with(
+            "<table><tr><th>Heading</th></tr><tr><td>visible<em>deep</em></td></tr></table>",
+            Options {
+                max_depth: 6,
+                ..Options::default()
+            }
+        ),
+        "| Heading |\n| --- |\n| visible |"
+    );
+}
+
+#[test]
+fn accessible_fallback_labels_aria_hidden_inheritance_and_controls() {
+    assert_eq!(
+        md("<div title='Tools'><button aria-label='Save'></button><button aria-hidden='true' aria-label='Hidden'></button><span role='button' aria-label='Act'></span></div>"),
+        "Save Act"
+    );
+    assert_eq!(
+        md("<p><svg><title>Chart title</title></svg> <span aria-hidden='true'><span role='img' aria-label='Ignored'></span>/</span></p>"),
+        "Chart title /"
+    );
+    let html = "<!doctype html><html><body><div id='r'><input id='t' value='stale'><input type='checkbox' checked><textarea id='ta'>old</textarea></div></body></html>";
+    let dom = parse_html(html);
+    let t = dom.query_selector("#t").unwrap().unwrap();
+    let ta = dom.query_selector("#ta").unwrap().unwrap();
+    dom.with_node_mut(t, |n| n.set_live_value("fresh".into()));
+    dom.with_node_mut(ta, |n| n.set_live_value("edited notes".into()));
+    let r = dom.query_selector("#r").unwrap().unwrap();
+    let view = dom.read_view();
+    let out = convert(&ViewDom { view: &view }, r);
+    assert!(
+        out.contains("fresh")
+            && out.contains("☑")
+            && out.contains("edited notes")
+            && !out.contains("stale")
+            && !out.contains("old"),
+        "live form values must win: {out}"
+    );
+}
+
+#[test]
+fn responsive_srcset_math_verbatim_and_semantic_mathml_dedup() {
+    let parsed =
+        parse_srcset("https://cdn.example/c_fill,w_640/p.jpg 1x, invalid.jpg +2x, /hi.jpg 2x");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].url, "https://cdn.example/c_fill,w_640/p.jpg");
+    assert_eq!(parsed[1].url, "/hi.jpg");
+    assert_eq!(
+        md("<img alt='Chart' data-srcset='javascript:bad() 1x' srcset='/small.png 1x, /large.png 2x'>"),
+        "![Chart](/large.png)"
+    );
+    let dedup = md("<p>Point is <span class='any-renderer'><span><math><mn>1</mn><mo>/</mo><mn>72</mn></math></span><span aria-hidden='true'>1/72</span></span> inch.</p>");
+    assert_eq!(dedup.matches("72").count(), 1, "{dedup}");
+    let tex = md(r"<p>\(\verb|$|\) and \(x_1 + y_1\)</p>");
+    assert!(tex.contains("$x_1 + y_1$"), "{tex}");
+}
+
+#[test]
+fn referenced_fragment_anchors_and_percent_decoded_targets() {
+    let out = md("<p><a href='#%C3%A9t%C3%A9'>Jump</a></p><h2 id='été'>Summer</h2><h2 id='unused'>Unused</h2>");
+    assert!(
+        out.contains("## <span id=\"été\"></span>Summer") && !out.contains("id=\"unused\""),
+        "only referenced targets emit anchors: {out}"
+    );
+}

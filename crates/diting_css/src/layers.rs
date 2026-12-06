@@ -112,9 +112,29 @@ pub(crate) fn current() -> u32 {
     TABLE.with(|t| t.borrow().top() as u32)
 }
 
-/// Cascade rank of a layer id: unlayered is the top (`u32::MAX`); otherwise
-/// the node's position in a post-order walk (children before the parent's own
-/// rules, siblings in declaration order).
+/// Bake a parse-time layer id into a self-contained cascade token: `0` stays
+/// `0` (unlayered), and layered rules store `rank(id) + 1` so cached
+/// `ParsedRule` slices never depend on thread-local `TABLE` after parse ends.
+pub(crate) fn finalize_rank(raw_id: u32) -> u32 {
+    if raw_id == 0 {
+        0
+    } else {
+        rank(raw_id).saturating_add(1)
+    }
+}
+
+/// Read a finalized `ParsedRule::layer` token (`0` = unlayered = `u32::MAX`).
+pub(crate) fn baked_rank(baked: u32) -> u32 {
+    if baked == 0 {
+        u32::MAX
+    } else {
+        baked - 1
+    }
+}
+
+/// Cascade rank of a raw parse-time layer id: unlayered is the top (`u32::MAX`);
+/// otherwise the node's position in a post-order walk (children before the
+/// parent's own rules, siblings in declaration order).
 pub(crate) fn rank(id: u32) -> u32 {
     if id == 0 {
         return u32::MAX;

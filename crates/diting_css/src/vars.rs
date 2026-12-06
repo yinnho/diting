@@ -53,8 +53,10 @@ pub(crate) fn substitute_vars(
             Some((n, f)) => (n.trim(), Some(f)),
             None => (inner.trim(), None),
         };
-        let replacement = match super::props::lookup(custom, name) {
-            Some(v) => substitute_vars(&v, custom, depth + 1)?,
+        let replacement = match super::props::lookup(custom, name)
+            .and_then(|v| substitute_vars(&v, custom, depth + 1))
+        {
+            Some(resolved) => resolved,
             None => {
                 let f = fallback?;
                 substitute_vars(f.trim(), custom, depth + 1)?

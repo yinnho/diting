@@ -34,9 +34,6 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             continue;
         }
         if let NodeKind::Element(tag) = kind {
-            if tag == "tr" && crate::table::is_empty_spacer_row(dom, node) {
-                continue;
-            }
             if matches!(
                 tag,
                 "table"
@@ -58,7 +55,7 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             if matches!(tag, "td" | "th")
                 && ["rowspan", "colspan"].iter().any(|attr| {
                     dom.attribute(node, attr)
-                        .is_some_and(|value| crate::table::needs_span_fallback(attr, value))
+                        .is_some_and(|value| crate::table::has_cell_span(attr, value))
                 })
             {
                 return true;
@@ -100,9 +97,6 @@ pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
         }
         if let NodeKind::Element(tag) = kind {
             if tag == "table" {
-                continue;
-            }
-            if tag == "tr" && crate::table::is_empty_spacer_row(dom, node) {
                 continue;
             }
             if matches!(tag, "th" | "thead" | "caption") {

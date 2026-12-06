@@ -52,6 +52,7 @@ const SURFACE_COPIES: &[&str] = &[
     "Object",
     "Array",
     "Function",
+    "eval",
     "Promise",
     "Map",
     "Set",
@@ -426,6 +427,24 @@ pub(super) fn build_worker_surface<'s>(
     surf
 }
 
+pub(super) fn worker_self_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    let handler = v8::Object::new(scope);
+    let f_has = mk_fn(scope, cb_scope_proxy, "has", 2, 4);
+    let f_get = mk_fn(scope, cb_scope_proxy, "get", 2, 1);
+    let f_set = mk_fn(scope, cb_scope_proxy, "set", 3, 2);
+    let f_del = mk_fn(scope, cb_scope_proxy, "deleteProperty", 2, 3);
+    set_prop(scope, handler, "has", f_has.into());
+    set_prop(scope, handler, "get", f_get.into());
+    set_prop(scope, handler, "set", f_set.into());
+    set_prop(scope, handler, "deleteProperty", f_del.into());
+    v8::Proxy::new(scope, target, handler)
+        .map(Local::<v8::Object>::from)
+        .unwrap_or(target)
+}
+
 pub(super) fn worker_scope_chain<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target: Local<'s, v8::Object>,
@@ -434,9 +453,11 @@ pub(super) fn worker_scope_chain<'s>(
     let f_has = mk_fn(scope, cb_scope_proxy, "has", 2, 0);
     let f_get = mk_fn(scope, cb_scope_proxy, "get", 2, 1);
     let f_set = mk_fn(scope, cb_scope_proxy, "set", 3, 2);
+    let f_del = mk_fn(scope, cb_scope_proxy, "deleteProperty", 2, 3);
     set_prop(scope, handler, "has", f_has.into());
     set_prop(scope, handler, "get", f_get.into());
     set_prop(scope, handler, "set", f_set.into());
+    set_prop(scope, handler, "deleteProperty", f_del.into());
     v8::Proxy::new(scope, target, handler)
         .map(|p| p.into())
         .unwrap_or_else(|| target.into())
@@ -472,26 +493,75 @@ pub(super) unsafe extern "C" fn cb_scope_proxy(info: *const FunctionCallbackInfo
     let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
+    let global = scope.get_current_context().global(scope);
     let prop = args.get(1);
-    let prop_is_main = prop.is_string() && is_main_only(&prop.to_rust_string_lossy(scope));
+    let prop_str = prop.is_string().then(|| prop.to_rust_string_lossy(scope));
+    let prop_is_main = prop_str.as_deref().is_some_and(is_main_only);
+    let prop_is_internal = prop_str
+        .as_deref()
+        .is_some_and(|s| s.starts_with("__diting") || s.starts_with("__MT"));
     match op {
+        // 0: `with (__diting_wscope)` has trap — claims WORKER_MAIN_ONLY so bare
+        // `typeof window` / `typeof document` resolve to `undefined` instead of
+        // falling out to the main-thread `window` global.
         0 => {
-            let has = if prop_is_main {
+            let has = if prop_is_main || target.has(scope, prop).unwrap_or(false) {
                 true
+            } else if !prop_is_internal && prop.is_string() {
+                global.has(scope, prop).unwrap_or(false)
             } else {
-                target.has(scope, prop).unwrap_or(false)
+                false
+            };
+            rv.set(v8::Boolean::new(scope, has).into());
+        }
+        // 4: `self` / `globalThis` Proxy has trap — `"window" in self === false`.
+        4 => {
+            let has = if prop_is_main {
+                false
+            } else if target.has(scope, prop).unwrap_or(false) {
+                true
+            } else if !prop_is_internal && prop.is_string() {
+                global.has(scope, prop).unwrap_or(false)
+            } else {
+                false
             };
             rv.set(v8::Boolean::new(scope, has).into());
         }
         1 => {
-            if prop_is_main {
+            if prop_is_main || prop_is_internal {
                 rv.set(v8::undefined(scope).into());
-            } else if let Some(v) = target.get(scope, prop) {
-                rv.set(v);
+            } else if target.has(scope, prop).unwrap_or(false) {
+                if let Some(v) = target.get(scope, prop) {
+                    rv.set(v);
+                }
+            } else if prop.is_string() && global.has(scope, prop).unwrap_or(false) {
+                if let Some(v) = global.get(scope, prop) {
+                    rv.set(v);
+                }
+            } else {
+                rv.set(v8::undefined(scope).into());
             }
         }
         2 => {
             let _ = target.set(scope, prop, args.get(2));
+            rv.set(v8::Boolean::new(scope, true).into());
+        }
+        3 => {
+            let had_own = Local::<v8::Name>::try_from(prop)
+                .ok()
+                .and_then(|n| target.has_own_property(scope, n))
+                .unwrap_or(false);
+            let _ = target.delete(scope, prop);
+            if !had_own
+                && !prop_is_main
+                && !prop_is_internal
+                && prop_str
+                    .as_deref()
+                    .is_some_and(|s| !SURFACE_COPIES.contains(&s))
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = global.delete(tc, prop);
+            }
             rv.set(v8::Boolean::new(scope, true).into());
         }
         _ => {}
@@ -622,11 +692,25 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
             return;
         };
         let restore = mask_main_thread_globals(scope, global, slot);
+        let prev_slot_self = if let (Some(ws), Some(wself)) = (
+            get_prop(scope, global, "__ditingWinSlot")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            get_prop(scope, shim, "_workerSelf"),
+        ) {
+            let prev = get_prop(scope, ws, "self");
+            set_prop(scope, ws, "self", wself);
+            prev.map(|p| (ws, p))
+        } else {
+            None
+        };
         let ok = if let Some(ev) = eval_fn {
             ev.call(scope, global.into(), &[text_v]).is_some()
         } else {
             false
         };
+        if let Some((ws, prev)) = prev_slot_self {
+            set_prop(scope, ws, "self", prev);
+        }
         let _ = restore.call(scope, global.into(), &[]);
         if !ok {
             return;

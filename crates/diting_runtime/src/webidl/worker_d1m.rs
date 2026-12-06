@@ -13,7 +13,7 @@ use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, 
 use super::worker_scope_d1m::{
     build_worker_surface, cb_import_scripts_call, cb_mask_toggle, cb_scope_proxy, cb_surface_fn,
     make_import_scripts_fn, mask_main_thread_globals, unmask_main_thread_globals,
-    worker_scope_chain,
+    worker_scope_chain, worker_self_proxy,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -457,6 +457,18 @@ fn fire_worker_error(
     }
 }
 
+fn swap_win_slot_self<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    new_self: Local<'_, v8::Value>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
+    let ws = get_prop(scope, global, "__ditingWinSlot")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let prev = get_prop(scope, ws, "self")?;
+    set_prop(scope, ws, "self", new_self);
+    Some((ws, prev))
+}
+
 fn boot_worker<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -469,16 +481,22 @@ fn boot_worker<'s>(
     {
         return true;
     }
+    let Some(code_v) = get_prop(scope, worker, "_code").filter(|v| v.is_string()) else {
+        return false;
+    };
+    let code = code_v.to_rust_string_lossy(scope);
+
     let imp_fn = make_import_scripts_fn(scope, global, slot, worker.into());
-    let wself = build_worker_surface(scope, global, imp_fn.into());
+    let wself_raw = build_worker_surface(scope, global, imp_fn.into());
     let null_v = v8::null(scope);
-    set_prop(scope, wself, "onmessage", null_v.into());
+    set_prop(scope, wself_raw, "onmessage", null_v.into());
+    let wself = worker_self_proxy(scope, wself_raw);
 
     let ctx = v8::Array::new(scope, 3);
     let sv = v8::Integer::new(scope, slot);
     ctx.set_index(scope, 0, sv.into());
     ctx.set_index(scope, 1, worker.into());
-    ctx.set_index(scope, 2, wself.into());
+    ctx.set_index(scope, 2, wself_raw.into());
 
     let f_pm = mk_step_fn(scope, cb_worker_self_fn, "postMessage", 1, 0, ctx.into());
     let f_add = mk_step_fn(
@@ -498,24 +516,26 @@ fn boot_worker<'s>(
         ctx.into(),
     );
     let f_cls = mk_step_fn(scope, cb_worker_self_fn, "close", 0, 3, ctx.into());
-    set_prop(scope, wself, "postMessage", f_pm.into());
-    set_prop(scope, wself, "addEventListener", f_add.into());
-    set_prop(scope, wself, "removeEventListener", f_rem.into());
-    set_prop(scope, wself, "close", f_cls.into());
-    set_prop(scope, wself, "self", wself.into());
+    set_prop(scope, wself_raw, "postMessage", f_pm.into());
+    set_prop(scope, wself_raw, "addEventListener", f_add.into());
+    set_prop(scope, wself_raw, "removeEventListener", f_rem.into());
+    set_prop(scope, wself_raw, "close", f_cls.into());
+    set_prop(scope, wself_raw, "self", wself.into());
+    set_prop(scope, wself_raw, "globalThis", wself.into());
+    let scope_chain = worker_scope_chain(scope, wself_raw);
     set_prop(scope, worker, "_workerSelf", wself.into());
+    set_prop(scope, worker, "_workerScopeChain", scope_chain);
 
-    let code = get_prop(scope, worker, "_code")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let body = format!("with (self) {{\n{code}\n}}");
+    let body = format!("with (__diting_wscope) {{\n{code}\n}}");
     let Some(fn_ctor) =
         get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
         return false;
     };
     let params = [
+        "__diting_wscope",
         "self",
+        "globalThis",
         "postMessage",
         "addEventListener",
         "removeEventListener",
@@ -537,12 +557,14 @@ fn boot_worker<'s>(
     };
 
     let restore = mask_main_thread_globals(scope, global, slot);
-    let scope_chain = worker_scope_chain(scope, wself);
+    let prev_self = swap_win_slot_self(scope, global, wself.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let wnav = get_prop(scope, wself, "navigator").unwrap_or(undef);
-    let wloc = get_prop(scope, wself, "location").unwrap_or(undef);
+    let wnav = get_prop(scope, wself_raw, "navigator").unwrap_or(undef);
+    let wloc = get_prop(scope, wself_raw, "location").unwrap_or(undef);
     let call_args = [
         scope_chain,
+        wself.into(),
+        wself.into(),
         f_pm.into(),
         f_add.into(),
         f_rem.into(),
@@ -553,7 +575,10 @@ fn boot_worker<'s>(
         wloc,
         imp_fn.into(),
     ];
-    let res = func.call(scope, undef, &call_args);
+    let res = func.call(scope, wself.into(), &call_args);
+    if let Some((ws, prev)) = prev_self {
+        set_prop(scope, ws, "self", prev);
+    }
     let _ = restore.call(scope, global.into(), &[]);
     res.is_some()
 }
@@ -593,9 +618,13 @@ fn run_worker_message<'s>(
                 if let Some(onm) = get_prop(tc, wself, "onmessage")
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                 {
+                    let prev_self = swap_win_slot_self(tc, global, wself.into());
                     let ev = v8::Object::new(tc);
                     set_prop(tc, ev, "data", data);
                     let _ = onm.call(tc, wself.into(), &[ev.into()]);
+                    if let Some((ws, prev)) = prev_self {
+                        set_prop(tc, ws, "self", prev);
+                    }
                 }
             }
         }
@@ -1170,6 +1199,7 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
     match op {
         0 => {
             let re_mask = unmask_main_thread_globals(scope, global, slot);
+            let prev_self = swap_win_slot_self(scope, global, global.into());
             if let Some(me_ctor) = get_prop(scope, global, "MessageEvent")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
@@ -1179,6 +1209,9 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
                 if let Some(ev) = me_ctor.new_instance(scope, &[ty.into(), init.into()]) {
                     let _ = call_method(scope, worker, "dispatchEvent", &[ev.into()]);
                 }
+            }
+            if let Some((ws, prev)) = prev_self {
+                set_prop(scope, ws, "self", prev);
             }
             let _ = re_mask.call(scope, global.into(), &[]);
         }

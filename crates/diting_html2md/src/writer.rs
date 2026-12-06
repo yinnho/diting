@@ -4,6 +4,8 @@ use icu_properties::{
     CodePointMapData,
 };
 
+// Formatting is delayed until visible content arrives. This keeps whitespace
+// outside newly opened/closed marks and coalesces adjacent identical styles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Style<'a> {
     Strong,
@@ -12,6 +14,7 @@ pub(crate) enum Style<'a> {
     Superscript,
     Subscript,
     Link {
+        // Distinguish adjacent links even when their destinations match.
         serial: usize,
         href: &'a str,
         title: Option<&'a str>,
@@ -41,6 +44,7 @@ struct OpenStyle<'a> {
 
 #[derive(Default)]
 pub(crate) struct Writer<'a> {
+    // Blocks are immutable fragments; inline edits only touch the local tail.
     prefix: Output,
     content: crate::content::Content,
     output: String,
@@ -49,13 +53,20 @@ pub(crate) struct Writer<'a> {
     space: bool,
     preserved_spaces: String,
     breaks: usize,
+    // Text nodes separated only by transparent inline DOM wrappers still form
+    // one author text stream. Delay escaping until a real formatting boundary
+    // so TeX delimiters can span those wrappers without changing semantics.
     pending_text: String,
     code: Option<String>,
+    // End of the last emitted Markdown code span in the local output. Only
+    // actual output after this position separates it from another code span.
     markdown_code_end: Option<usize>,
+    // Output position, so empty wrappers and coalesced styles do not join math.
     math_end: Option<usize>,
     line_digits: Option<usize>,
     heading: bool,
     last_link: usize,
+    // Block events in this output buffer, used when finalizing a list item.
     pub(crate) has_blocks: bool,
 }
 
@@ -94,6 +105,8 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn push_style(&mut self, style: Style<'a>) -> bool {
+        // Repeated emphasis has the same visible meaning. Nested links cannot
+        // be represented in Markdown, so retain the outer destination.
         if self.desired.contains(&style) && !matches!(style, Style::Superscript | Style::Subscript)
             || matches!(style, Style::Link { .. }) && self.in_link()
         {
@@ -115,13 +128,9 @@ impl<'a> Writer<'a> {
         self.flush_pending_text();
         self.flush_code();
         if self.last_link < serial {
-            let is_fragment_only = matches!(
-                self.desired.last(),
-                Some(Style::Link { href, .. }) if href.starts_with('#')
-            );
-            if !is_fragment_only {
-                self.prepare_inline('[');
-            }
+            // Empty anchors still carry a destination. Materialize the link
+            // after its leading whitespace, even without a text event.
+            self.prepare_inline('[');
         }
         self.pop_style();
     }
@@ -129,10 +138,6 @@ impl<'a> Writer<'a> {
     pub(crate) fn text(&mut self, text: &str) {
         self.content.text(text);
         self.pending_text.push_str(text);
-    }
-
-    pub(crate) fn bidi_controls(&mut self, controls: &str) {
-        self.pending_text.push_str(controls);
     }
 
     fn flush_pending_text(&mut self) {
@@ -145,6 +150,8 @@ impl<'a> Writer<'a> {
         for (start, end, normalized) in crate::math::spans(&text) {
             self.plain_text(&text[consumed..start]);
             self.prepare_inline('$');
+            // TeX commands, indices and alignment characters carry meaning;
+            // CommonMark escaping changes that meaning in math-aware readers.
             if self.math_end == Some(self.output.len()) {
                 self.output.push_str("<!-- -->");
             }
@@ -163,27 +170,6 @@ impl<'a> Writer<'a> {
         self.markup(markup);
     }
 
-    pub(crate) fn raw_math_script(&mut self, tex: &str, display: bool) {
-        self.content.object();
-        self.flush_pending_text();
-        self.flush_code();
-        if display {
-            self.boundary(2);
-            self.flush_breaks();
-            self.output.push_str("$$");
-            self.output.push_str(tex);
-            self.output.push_str("$$");
-            self.boundary(2);
-        } else {
-            self.prepare_inline('$');
-            self.output.push('$');
-            self.output.push_str(tex);
-            self.output.push('$');
-            self.math_end = Some(self.output.len());
-            self.line_digits = None;
-        }
-    }
-
     pub(crate) fn anchor(&mut self, id: &str) {
         self.markup(&crate::anchors::markup(id));
     }
@@ -196,6 +182,8 @@ impl<'a> Writer<'a> {
             let output = if self.desired.is_empty() {
                 html.markup.into()
             } else {
+                // Block HTML cannot inherit Markdown delimiters. Recreate the
+                // enclosing styles in order, inside a CommonMark HTML block.
                 let mut opening = String::from("<div>");
                 for &style in &self.desired {
                     opening.push('<');
@@ -246,13 +234,14 @@ impl<'a> Writer<'a> {
     }
 
     fn plain_text(&mut self, text: &str) {
-        let mut iter = text.char_indices().peekable();
-        while let Some((idx, ch)) = iter.next() {
+        for ch in text.chars() {
             if is_space(ch) {
                 self.space = true;
                 continue;
             }
             if ch.is_whitespace() {
+                // NBSP and other Unicode spaces remain visible characters,
+                // but Markdown emphasis delimiters cannot touch whitespace.
                 if self.space {
                     self.preserved_spaces.push(' ');
                     self.space = false;
@@ -268,35 +257,20 @@ impl<'a> Writer<'a> {
             if line_start {
                 self.line_digits = Some(0);
             }
-            let next_ch = iter.peek().map(|&(_, c)| c);
             match ch {
-                '`' => self.output.push_str("&#96;"),
-                '\\' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
+                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '#' if self.heading || (line_start && is_atx_heading_prefix(&text[idx..])) => {
+                '#' if line_start || self.heading => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '+' if line_start && next_ch.is_none_or(is_space) => {
+                '+' | '-' | '=' if line_start => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
-                '-' if line_start && next_ch.is_none_or(|c| is_space(c) || c == '-') => {
-                    self.output.push('\\');
-                    self.output.push(ch);
-                }
-                '=' if line_start && next_ch.is_none_or(|c| is_space(c) || c == '=') => {
-                    self.output.push('\\');
-                    self.output.push(ch);
-                }
-                '.' | ')'
-                    if self
-                        .line_digits
-                        .is_some_and(|digits| digits > 0 && digits <= 9)
-                        && next_ch.is_none_or(is_space) =>
-                {
+                '.' | ')' if self.line_digits.is_some_and(|digits| digits > 0) => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -342,6 +316,8 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn code_with_edges(&mut self, text: &str, preformatted: bool) {
         self.flush_pending_text();
+        // An empty element has no visible edge. Keep the pending code until
+        // the next visible text or element decides whether it needs a gap.
         if text.is_empty() {
             return;
         }
@@ -375,10 +351,10 @@ impl<'a> Writer<'a> {
         self.flush_code();
         self.prepare_inline('!');
         self.output.push_str("![");
+        // Image labels are literal text, not a second Markdown input.
         for ch in clean_attribute(alt) {
             match ch {
-                '`' => self.output.push_str("&#96;"),
-                '\\' | '[' | ']' | '*' | '_' | '<' | '>' | '$' => {
+                '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -429,11 +405,14 @@ impl<'a> Writer<'a> {
         self.append_block(output, before, after);
     }
 
+    // Captured child writers already transferred their readable content mark.
     pub(crate) fn append_block(&mut self, output: Output, before: usize, after: usize) {
         if output.is_empty() {
             self.boundary(before.max(after));
             return;
         }
+        // Closing styles before detaching the tail keeps all inline edit
+        // offsets local to the current String, never inside a finished block.
         self.boundary(before);
         self.flush_breaks();
         self.prefix
@@ -481,6 +460,9 @@ impl<'a> Writer<'a> {
             .zip(&self.desired)
             .take_while(|(a, b)| a.style == **b)
             .count();
+        // A new link emits '[' before its label. Include that character when
+        // checking the boundaries of surrounding emphasis, even though style
+        // emission is delayed until the first character of the label arrives.
         let link = self.desired[common..]
             .iter()
             .position(|style| matches!(style, Style::Link { .. }))
@@ -496,6 +478,8 @@ impl<'a> Writer<'a> {
         self.flush_spaces(true);
         for (index, &style) in self.desired.iter().enumerate().skip(common) {
             let start = self.output.len();
+            // An opening emphasis delimiter between a word and punctuation
+            // cannot open a CommonMark span. Inline HTML preserves its meaning.
             let first = if link.is_some_and(|link| index < link) {
                 '['
             } else {
@@ -534,6 +518,7 @@ impl<'a> Writer<'a> {
 
     fn flush_spaces(&mut self, trailing_ascii: bool) {
         if !self.preserved_spaces.is_empty() {
+            // Materialize any block boundary before preserving Unicode space.
             self.flush_breaks();
             let text = if self.is_empty() || self.last_char() == Some('\n') {
                 self.preserved_spaces.trim_start_matches(' ')
@@ -580,6 +565,10 @@ impl<'a> Writer<'a> {
                 }
             };
             if let Some((marker, open, close)) = delimiters {
+                // Nested strong/emphasis closes with a single run of '*'. Its
+                // left edge is the character before the run, not a delimiter
+                // just emitted for the inner style. Links, HTML and a different
+                // marker end that run and retain their own punctuation edge.
                 let marker_byte = marker.as_bytes()[0];
                 let preceding = match closing_run {
                     Some((previous, preceding))
@@ -596,6 +585,8 @@ impl<'a> Writer<'a> {
                     || (next.is_some_and(is_wordlike) && preceding.is_some_and(is_punctuation));
                 if opened.html || closing_needs_html {
                     if !opened.html {
+                        // Only the converter's output changes. Remaining open
+                        // ancestors precede this offset, so their offsets stay valid.
                         self.output
                             .replace_range(opened.start..opened.start + marker.len(), open);
                     }
@@ -608,8 +599,14 @@ impl<'a> Writer<'a> {
             }
         }
         if closed_child {
+            // Earlier child delimiters can pair with a later sibling before
+            // the parent's closer is reached: ***a**b**c***d loses emphasis.
+            // A child rewritten as HTML can also change the opening edge.
+            // Keep the conservative edge check for those interrupted spans.
             for opened in &mut self.emitted {
                 opened.has_closed_child = true;
+                // Sup/sub tags interrupt closing runs without isolating their
+                // Markdown markers. Remember them across subsequent text.
                 opened.has_closed_script |= closed_script;
             }
         }
@@ -633,6 +630,9 @@ impl<'a> Writer<'a> {
     }
 
     fn flush_code(&mut self) {
+        // Empty text/style events can flush code without adding a separator.
+        // Check the emitted tail after spaces and style markers have been
+        // materialized, so adjacent backtick runs cannot merge code values.
         if self.markdown_code_end == Some(self.output.len()) {
             self.flush_code_html();
             return;
@@ -664,7 +664,9 @@ impl<'a> Writer<'a> {
                     '&' => self.output.push_str("&amp;"),
                     '<' => self.output.push_str("&lt;"),
                     '>' => self.output.push_str("&gt;"),
-                    '`' => self.output.push_str("&#96;"),
+                    // CommonMark permits escaping every ASCII punctuation
+                    // character. Inline HTML content still parses Markdown,
+                    // so protect the whole syntax class rather than a subset.
                     ch if ch.is_ascii_punctuation() => {
                         self.output.push('\\');
                         self.output.push(ch);
@@ -679,22 +681,12 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// CommonMark §4.2: ATX headings start with 1–6 `#` characters followed by
-/// whitespace or end-of-line. Strings like `#0 - Option 1`, `#123`, or `#tag`
-/// are never ATX headings and do not need escaping.
-fn is_atx_heading_prefix(rest: &str) -> bool {
-    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 6 {
-        return false;
-    }
-    rest[hashes..].chars().next().is_none_or(is_space)
-}
-
 fn is_wordlike(ch: char) -> bool {
     !ch.is_whitespace() && !is_punctuation(ch)
 }
 
 fn is_punctuation(ch: char) -> bool {
+    // CommonMark punctuation includes both Unicode punctuation and symbols.
     if ch.is_ascii() {
         return ch.is_ascii_punctuation();
     }
@@ -743,9 +735,6 @@ fn destination(output: &mut String, href: &str, title: Option<&str>) {
                     output.push(ch);
                 }
                 '&' => output.push_str("&amp;"),
-                '<' => output.push_str("&lt;"),
-                '>' => output.push_str("&gt;"),
-                '`' => output.push_str("&#96;"),
                 _ => output.push(ch),
             }
         }
@@ -753,100 +742,11 @@ fn destination(output: &mut String, href: &str, title: Option<&str>) {
     }
 }
 
+// Normalize textual attributes for single-line dumps while retaining Unicode spaces.
 fn clean_attribute(value: &str) -> impl Iterator<Item = char> + '_ {
     value
         .split(is_space)
         .filter(|word| !word.is_empty())
         .enumerate()
         .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{convert, Dom, NodeKind};
-
-    struct TestNode {
-        kind: NodeKind<'static>,
-        kids: Vec<usize>,
-        attrs: Vec<(&'static str, &'static str)>,
-    }
-
-    struct MiniDom {
-        nodes: Vec<TestNode>,
-    }
-
-    impl Dom for MiniDom {
-        type NodeId = usize;
-        fn node_kind(&self, n: usize) -> NodeKind<'_> {
-            self.nodes[n].kind
-        }
-        fn first_child(&self, n: usize) -> Option<usize> {
-            self.nodes[n].kids.first().copied()
-        }
-        fn next_sibling(&self, n: usize) -> Option<usize> {
-            self.nodes.iter().find_map(|nd| {
-                let pos = nd.kids.iter().position(|&c| c == n)?;
-                nd.kids.get(pos + 1).copied()
-            })
-        }
-        fn children(&self, n: usize) -> impl Iterator<Item = usize> {
-            self.nodes[n].kids.clone().into_iter()
-        }
-        fn attribute(&self, n: usize, name: &str) -> Option<&str> {
-            self.nodes[n]
-                .attrs
-                .iter()
-                .find_map(|&(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
-        }
-    }
-
-    #[test]
-    fn literal_backticks_and_link_title_delimiters_use_character_references() {
-        let node = |kind, kids, attrs| TestNode { kind, kids, attrs };
-        let dom = MiniDom {
-            nodes: vec![
-                node(NodeKind::Document, vec![1], vec![]),
-                node(NodeKind::Element("p"), vec![2, 3, 5, 6], vec![]),
-                node(NodeKind::Text("quote `tick` and "), vec![], vec![]),
-                node(
-                    NodeKind::Element("a"),
-                    vec![4],
-                    vec![
-                        ("href", "https://example.test/commit"),
-                        ("title", "fix `parse` by <dev@example.test>"),
-                    ],
-                ),
-                node(NodeKind::Text("commit"), vec![], vec![]),
-                node(
-                    NodeKind::Element("img"),
-                    vec![],
-                    vec![("src", "https://example.test/a.png"), ("alt", "alt `x`")],
-                ),
-                node(NodeKind::Element("code"), vec![7], vec![]),
-                node(NodeKind::Text("<script>"), vec![], vec![]),
-            ],
-        };
-        let md = convert(&dom, 0);
-        assert!(
-            md.contains("quote &#96;tick&#96; and "),
-            "prose literal backticks must use &#96;: {md}"
-        );
-        assert!(
-            md.contains("\"fix &#96;parse&#96; by &lt;dev@example.test&gt;\""),
-            "link title must escape backticks and angle brackets: {md}"
-        );
-        assert!(
-            md.contains("![alt &#96;x&#96;]"),
-            "image alt backticks must use &#96;: {md}"
-        );
-        assert!(
-            md.contains("`<script>`"),
-            "genuine code spans keep backtick delimiters: {md}"
-        );
-        assert_eq!(
-            md.matches('`').count(),
-            2,
-            "only real code-span delimiters may emit raw backticks: {md}"
-        );
-    }
 }

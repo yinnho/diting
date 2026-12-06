@@ -82,11 +82,18 @@ impl Page {
     }
 }
 
+#[derive(Default)]
+struct ProjectionCache {
+    parents: HashMap<NodeId, Option<NodeId>>,
+    slot_children: HashMap<NodeId, Option<Rc<[NodeId]>>>,
+}
+
 struct LiveDom<'a> {
     view: &'a DomReadView<'a>,
     frame_map: &'a HashMap<NodeId, EmbeddedDoc>,
+    frame_reverse: HashMap<NodeId, NodeId>,
     has_shadow_roots: bool,
-    projection: RefCell<HashMap<NodeId, Option<Rc<[NodeId]>>>>,
+    projection: RefCell<ProjectionCache>,
     resolved_urls: HashMap<(NodeId, &'static str), String>,
 }
 
@@ -97,14 +104,24 @@ impl<'a> LiveDom<'a> {
         root_base: Option<&Url>,
         roots: &[NodeId],
     ) -> Self {
+        let frame_reverse: HashMap<NodeId, NodeId> = frame_map
+            .iter()
+            .map(|(&iframe_id, embedded)| (embedded.doc_node, iframe_id))
+            .collect();
+        let mut live = Self {
+            view,
+            frame_map,
+            frame_reverse,
+            has_shadow_roots: view.has_shadow_roots(),
+            projection: RefCell::new(ProjectionCache::default()),
+            resolved_urls: HashMap::new(),
+        };
         let mut resolved_urls = HashMap::new();
         let mut visited_docs = HashSet::new();
         let mut visited_nodes = HashSet::new();
         let limit = view.node_slot_count().saturating_mul(2).max(64);
         for &root in roots {
-            collect_resolved_urls(
-                view,
-                frame_map,
+            live.collect_resolved_urls(
                 root,
                 root_base,
                 &mut visited_docs,
@@ -113,37 +130,103 @@ impl<'a> LiveDom<'a> {
                 limit,
             );
         }
-        Self {
-            view,
-            frame_map,
-            has_shadow_roots: view.has_shadow_roots(),
-            projection: RefCell::new(HashMap::new()),
-            resolved_urls,
-        }
+        live.resolved_urls = resolved_urls;
+        live
     }
 
     fn assigned_children(&self, slot: NodeId) -> Option<Rc<[NodeId]>> {
-        if let Some(cached) = self.projection.borrow().get(&slot) {
+        if let Some(cached) = self.projection.borrow().slot_children.get(&slot) {
             return cached.clone();
         }
-        let assigned = self.view.assigned_nodes(slot)?;
+        let assigned = self.view.assigned_nodes(slot).unwrap_or_default();
         let result: Option<Rc<[NodeId]>> = (!assigned.is_empty()).then(|| assigned.into());
-        self.projection.borrow_mut().insert(slot, result.clone());
+        let mut cache = self.projection.borrow_mut();
+        if let Some(children) = &result {
+            for &child in children.iter() {
+                cache.parents.insert(child, Some(slot));
+            }
+        }
+        cache.slot_children.insert(slot, result.clone());
         result
+    }
+
+    fn populate_shadow_slots(&self, shadow_root: NodeId) {
+        let limit = self.view.node_slot_count() + 1;
+        let mut stack = vec![shadow_root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > limit {
+                break;
+            }
+            let Some(n) = self.view.get(cur) else {
+                continue;
+            };
+            if n.as_element().is_some_and(|el| {
+                el.ns.as_str() == "http://www.w3.org/1999/xhtml" && el.local.as_str() == "slot"
+            }) {
+                let _ = self.assigned_children(cur);
+            }
+            let mut c = n.first_child;
+            while let Some(cid) = c {
+                stack.push(cid);
+                c = self.view.get(cid).and_then(|cn| cn.next_sibling);
+            }
+        }
+    }
+
+    fn parent_node(&self, node: NodeId) -> Option<NodeId> {
+        if let Some(&iframe_id) = self.frame_reverse.get(&node) {
+            return Some(iframe_id);
+        }
+        let native_parent = self.view.get(node)?.parent?;
+        if !self.has_shadow_roots {
+            return Some(native_parent);
+        }
+        let parent = self.view.get(native_parent)?;
+        let Some(el) = parent.as_element() else {
+            if matches!(parent.data, NodeData::DocumentFragment) {
+                return self.view.shadow_host(native_parent).or(Some(native_parent));
+            }
+            return Some(native_parent);
+        };
+        if el.ns.as_str() == "http://www.w3.org/1999/xhtml" && el.local.as_str() == "slot" {
+            return self
+                .assigned_children(native_parent)
+                .is_none()
+                .then_some(native_parent);
+        }
+        let Some(shadow_root) = self.view.shadow_root(native_parent) else {
+            return Some(native_parent);
+        };
+        if let Some(&cached) = self.projection.borrow().parents.get(&node) {
+            return cached;
+        }
+        self.populate_shadow_slots(shadow_root);
+        let resolved = self
+            .projection
+            .borrow()
+            .parents
+            .get(&node)
+            .copied()
+            .flatten();
+        self.projection.borrow_mut().parents.insert(node, resolved);
+        resolved
     }
 
     fn is_hidden_in_cell(&self, node: NodeId) -> bool {
         let Some(n) = self.view.get(node) else {
             return false;
         };
-        let has_hidden_marker = n.get_attribute("hidden").is_some()
+        let has_hidden_marker = n
+            .get_attribute("hidden")
+            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("until-found"))
             || n.get_attribute("style")
-                .is_some_and(has_display_none_inline)
-            || n.get_attribute("class").is_some_and(has_sr_only_class);
+                .is_some_and(has_display_none_inline);
         if !has_hidden_marker {
             return false;
         }
-        let mut cur = n.parent;
+        let mut cur = self.parent_node(node);
         for _ in 0..=self.view.node_slot_count() {
             let Some(pid) = cur else {
                 break;
@@ -165,7 +248,7 @@ impl<'a> LiveDom<'a> {
                     break;
                 }
             }
-            cur = pn.parent;
+            cur = self.parent_node(pid);
         }
         false
     }
@@ -177,25 +260,6 @@ fn has_display_none_inline(style: &str) -> bool {
         d.split_once(':').is_some_and(|(k, v)| {
             k.trim() == "display" && v.trim().trim_end_matches("!important").trim() == "none"
         })
-    })
-}
-
-fn has_sr_only_class(cls: &str) -> bool {
-    cls.split_whitespace().any(|tok| {
-        let low = tok.to_ascii_lowercase();
-        matches!(
-            low.as_str(),
-            "sr-only"
-                | "visually-hidden"
-                | "visuallyhidden"
-                | "cdk-visually-hidden"
-                | "a11y-hidden"
-                | "screen-reader-only"
-                | "screenreaderonly"
-        ) || low.ends_with("-visuallyhidden")
-            || low.ends_with("_visuallyhidden")
-            || low.ends_with("screenreaderonly")
-            || low.ends_with("screen-reader-only")
     })
 }
 
@@ -264,85 +328,76 @@ fn resolve_srcset_against(raw: &str, base: Option<&Url>) -> Option<String> {
     any_changed.then(|| parts.join(", "))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_resolved_urls(
-    view: &DomReadView<'_>,
-    frame_map: &HashMap<NodeId, EmbeddedDoc>,
-    root: NodeId,
-    base: Option<&Url>,
-    visited_docs: &mut HashSet<NodeId>,
-    visited_nodes: &mut HashSet<NodeId>,
-    out: &mut HashMap<(NodeId, &'static str), String>,
-    limit: usize,
-) {
-    enum Step {
-        Visit(NodeId),
-        PopBase,
-    }
+impl LiveDom<'_> {
+    fn collect_resolved_urls(
+        &self,
+        root: NodeId,
+        base: Option<&Url>,
+        visited_docs: &mut HashSet<NodeId>,
+        visited_nodes: &mut HashSet<NodeId>,
+        out: &mut HashMap<(NodeId, &'static str), String>,
+        limit: usize,
+    ) {
+        enum Step {
+            Visit(NodeId),
+            PopBase,
+        }
 
-    let mut base_stack: Vec<Option<Url>> = vec![base.cloned()];
-    let mut stack = vec![Step::Visit(root)];
-    let mut steps = 0usize;
+        let mut base_stack: Vec<Option<Url>> = vec![base.cloned()];
+        let mut stack = vec![Step::Visit(root)];
+        let mut steps = 0usize;
 
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::PopBase => {
-                base_stack.pop();
-            }
-            Step::Visit(id) => {
-                steps += 1;
-                if steps > limit || !visited_nodes.insert(id) {
-                    continue;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::PopBase => {
+                    base_stack.pop();
                 }
-                let Some(node) = view.get(id) else {
-                    continue;
-                };
-                let cur_base = base_stack.last().and_then(|b| b.as_ref());
-
-                if let NodeData::Element { name, .. } = &node.data {
-                    let tag = name.local.as_str();
-                    for attr_name in resource_url_attributes(tag) {
-                        if let Some(raw) = node.get_attribute(attr_name) {
-                            let resolved = if attr_name == "srcset" || attr_name == "data-srcset" {
-                                resolve_srcset_against(raw, cur_base)
-                            } else {
-                                resolve_url_against(raw, cur_base)
-                            };
-                            if let Some(abs) = resolved {
-                                out.insert((id, attr_name), abs);
-                            }
-                        }
-                    }
-
-                    if let Some(embedded) = frame_map.get(&id) {
-                        if visited_docs.insert(embedded.doc_node) {
-                            let child_base = Url::parse(&embedded.base_url)
-                                .ok()
-                                .or_else(|| cur_base.and_then(|b| b.join(&embedded.base_url).ok()))
-                                .or_else(|| cur_base.cloned());
-                            base_stack.push(child_base);
-                            stack.push(Step::PopBase);
-                            stack.push(Step::Visit(embedded.doc_node));
-                        }
+                Step::Visit(id) => {
+                    steps += 1;
+                    if steps > limit || !visited_nodes.insert(id) {
                         continue;
                     }
+                    let Some(node) = self.view.get(id) else {
+                        continue;
+                    };
+                    let cur_base = base_stack.last().and_then(|b| b.as_ref());
 
-                    if let Some(shadow_root) = view.shadow_root(id) {
-                        stack.push(Step::Visit(shadow_root));
-                    }
-                }
+                    if let NodeData::Element { name, .. } = &node.data {
+                        let tag = name.local.as_str();
+                        for attr_name in resource_url_attributes(tag) {
+                            if let Some(raw) = node.get_attribute(attr_name) {
+                                let resolved =
+                                    if attr_name == "srcset" || attr_name == "data-srcset" {
+                                        resolve_srcset_against(raw, cur_base)
+                                    } else {
+                                        resolve_url_against(raw, cur_base)
+                                    };
+                                if let Some(abs) = resolved {
+                                    out.insert((id, attr_name), abs);
+                                }
+                            }
+                        }
 
-                let mut kids = Vec::new();
-                let mut c = node.first_child;
-                while let Some(cid) = c {
-                    if kids.len() > limit {
-                        break;
+                        if let Some(embedded) = self.frame_map.get(&id) {
+                            if visited_docs.insert(embedded.doc_node) {
+                                let child_base = Url::parse(&embedded.base_url)
+                                    .ok()
+                                    .or_else(|| {
+                                        cur_base.and_then(|b| b.join(&embedded.base_url).ok())
+                                    })
+                                    .or_else(|| cur_base.cloned());
+                                base_stack.push(child_base);
+                                stack.push(Step::PopBase);
+                                stack.push(Step::Visit(embedded.doc_node));
+                            }
+                            continue;
+                        }
                     }
-                    kids.push(cid);
-                    c = view.get(cid).and_then(|n| n.next_sibling);
-                }
-                for cid in kids.into_iter().rev() {
-                    stack.push(Step::Visit(cid));
+
+                    let kids: Vec<NodeId> = self.children(id).take(limit).collect();
+                    for cid in kids.into_iter().rev() {
+                        stack.push(Step::Visit(cid));
+                    }
                 }
             }
         }
@@ -443,7 +498,32 @@ impl Dom for LiveDom<'_> {
     }
 
     fn next_sibling(&self, node: Self::NodeId) -> Option<Self::NodeId> {
-        self.view.get(node)?.next_sibling
+        if self.frame_reverse.contains_key(&node) {
+            return None;
+        }
+        let n = self.view.get(node)?;
+        if !self.has_shadow_roots {
+            return n.next_sibling;
+        }
+        let native_parent = n.parent?;
+        if self.view.shadow_root(native_parent).is_some() {
+            let parent = self.parent_node(node)?;
+            let mut kids = self.children(parent);
+            kids.find(|&c| c == node)?;
+            return kids.next();
+        }
+        if self
+            .view
+            .get(native_parent)
+            .and_then(|pn| pn.as_element())
+            .is_some_and(|el| {
+                el.ns.as_str() == "http://www.w3.org/1999/xhtml" && el.local.as_str() == "slot"
+            })
+            && self.assigned_children(native_parent).is_some()
+        {
+            return None;
+        }
+        n.next_sibling
     }
 
     fn children(&self, node: Self::NodeId) -> impl Iterator<Item = Self::NodeId> {
@@ -733,30 +813,14 @@ mod tests {
     }
 
     #[test]
-    fn aria_split_dom_presentation_table_renders_as_markdown_pipe_table() {
+    fn presentational_tables_flatten_while_spanned_tables_preserve_html_structure() {
         let html = r#"<!doctype html><html><body>
-            <div role="grid">
-                <table role="presentation">
-                    <thead>
-                        <tr role="row">
-                            <th role="columnheader">Order ID</th>
-                            <th role="columnheader">Customer</th>
-                            <th role="columnheader">Country</th>
-                        </tr>
-                    </thead>
-                </table>
-                <table role="presentation">
-                    <tbody>
-                        <tr role="row">
-                            <td role="gridcell">10248</td>
-                            <td role="gridcell">Paul Henriot</td>
-                            <td role="gridcell">France</td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
             <table role="presentation">
                 <tbody><tr><td>Layout A</td><td>Layout B</td></tr></tbody>
+            </table>
+            <table>
+                <thead><tr><th colspan="2">Group</th></tr></thead>
+                <tbody><tr><td>A</td><td>B</td></tr></tbody>
             </table>
         </body></html>"#;
         let dom = parse_html(html);
@@ -767,30 +831,24 @@ mod tests {
         let live = LiveDom::new(&view, &frame_map, None, &roots);
         let md = Converter::new(Options::default()).convert(&live, doc);
         assert!(
-            md.contains(
-                "| Order ID | Customer | Country |\n| --- | --- | --- |\n| 10248 | Paul Henriot | France |"
-            ),
-            "ARIA split-DOM header+body grid must merge into one GFM pipe table: {md}"
+            !md.contains("| Layout A | Layout B |") && md.contains("Layout A\n\nLayout B"),
+            "presentational table must expand into blocks: {md}"
         );
         assert!(
-            !md.contains("| Layout A | Layout B |"),
-            "plain layout table with role=presentation must stay flattened: {md}"
+            md.contains("<table>") && md.contains("colspan=\"2\""),
+            "table with colspan > 1 must preserve structure via HTML fallback: {md}"
         );
     }
 
     #[test]
-    fn commonmark_escaping_preserves_decimals_hashes_and_signed_numbers() {
+    fn commonmark_escaping_protects_block_and_inline_triggers() {
         let html = r#"<!doctype html><html><body>
-            <p>#0 - Option 1</p>
             <p># Real hash heading text</p>
-            <p>3.9</p>
-            <p>2.22.0</p>
             <p>1. Ordered lookalike</p>
-            <p>-5</p>
-            <p>+1</p>
+            <p>quote `tick` text</p>
             <table>
-                <thead><tr><th>Version</th><th>Protein</th></tr></thead>
-                <tbody><tr><td>2.22.0</td><td>3.9</td></tr></tbody>
+                <thead><tr><th>Version</th><th>Cmd</th></tr></thead>
+                <tbody><tr><td>v2.22.0</td><td><code>a|b</code></td></tr></tbody>
             </table>
         </body></html>"#;
         let dom = parse_html(html);
@@ -800,37 +858,32 @@ mod tests {
         let roots = vec![doc];
         let live = LiveDom::new(&view, &frame_map, None, &roots);
         let md = Converter::new(Options::default()).convert(&live, doc);
-        assert!(md.contains("#0 - Option 1"), "must not escape #0: {md}");
         assert!(
             md.contains("\\# Real hash heading text"),
             "must escape ATX heading lookalike: {md}"
-        );
-        assert!(md.contains("3.9") && !md.contains("3\\.9"), "decimal: {md}");
-        assert!(
-            md.contains("2.22.0") && !md.contains("2\\.22.0"),
-            "semver: {md}"
         );
         assert!(
             md.contains("1\\. Ordered lookalike"),
             "must escape ordered list lookalike: {md}"
         );
         assert!(
-            md.contains("-5") && md.contains("+1"),
-            "signed numbers: {md}"
+            md.contains("\\`tick\\`"),
+            "must backslash-escape literal backticks: {md}"
         );
         assert!(
-            md.contains("| 2.22.0 | 3.9 |"),
-            "table cells must keep unescaped decimals: {md}"
+            md.contains("| v2.22.0 | `a\\|b` |"),
+            "table cells must escape pipe inside code spans: {md}"
         );
     }
 
     #[test]
-    fn aria_hidden_subtree_icon_buttons_and_heading_anchors() {
+    fn aria_hidden_subtree_accessible_buttons_and_heading_anchors() {
         let html = r##"<!doctype html><html><body>
             <a href="#basic">Jump to Basic</a>
             <h3 id="basic">Basic</h3>
             <div>
-                <button aria-label="authorization button unlocked"><svg aria-hidden="true"></svg></button>
+                <button aria-label="Save"><svg aria-hidden="true"></svg></button>
+                <button aria-hidden="true" aria-label="Hidden Action"></button>
                 <button>Visible Button</button>
             </div>
             <table>
@@ -838,8 +891,6 @@ mod tests {
                     <tr>
                         <th>
                             <span>Name</span>
-                            <span role="button" aria-label="Resize column: Name"></span>
-                            <svg role="button" aria-label="Info"></svg>
                             <span aria-hidden="true">
                                 <span role="img" aria-label="caret-up"><svg aria-hidden="true"></svg></span>
                             </span>
@@ -860,20 +911,20 @@ mod tests {
         let live = LiveDom::new(&view, &frame_map, None, &roots);
         let md = Converter::new(Options::default()).convert(&live, doc);
         assert!(
-            md.contains("<span id=\"basic\"></span>\n\n### Basic"),
-            "heading anchor span must be hoisted before ATX heading: {md}"
+            md.contains("### <span id=\"basic\"></span>Basic"),
+            "referenced heading target must stay inside ATX heading: {md}"
         );
         assert!(
-            !md.contains("authorization button unlocked"),
-            "icon-only button aria-label must not pollute markdown: {md}"
+            md.contains("Save") && !md.contains("Hidden Action"),
+            "accessible icon button keeps aria-label while aria-hidden button omits it: {md}"
         );
         assert!(
             md.contains("Visible Button"),
             "visible button text must be preserved: {md}"
         );
         assert!(
-            !md.contains("Resize column") && !md.contains("caret-up") && !md.contains("Info"),
-            "th icon buttons and aria-hidden subtree icons must not pollute header: {md}"
+            !md.contains("caret-up"),
+            "aria-hidden subtree must not synthesize accessible fallback labels: {md}"
         );
         assert!(
             md.contains("| Name |\n| --- |\n| Alice |"),
@@ -998,18 +1049,24 @@ mod tests {
         let mut page = crate::page::tests::test_page();
         let html = "<!doctype html><html><head><style>\
             details:not([open]) > *:not(summary) { display: none !important; }\
-            .vector-dropdown-content, .dropdown-menu { display: none; }\
+            .dropdown-menu { display: none; }\
             .spaced { margin-left: 5px; }\
             </style></head><body>\
+            <header>\
+                <details><summary>Products</summary><div><a href='/nav-sub'>Header Menu Item</a></div></details>\
+            </header>\
             <nav>\
-                <div class='vector-dropdown-content'>\
-                    <ul><li><a href='/special'>What links here</a></li></ul>\
+                <div class='dropdown-menu'>\
+                    <ul><li><a href='/special'>Collapsed Nav Dropdown</a></li></ul>\
                 </div>\
                 <div style='display:none'>Inline Hidden Nav</div>\
             </nav>\
             <main>\
                 <p><small>$</small><b class='spaced'>10</b><span>.90</span></p>\
-                <details><summary>Expand README</summary><p>Closed details prose</p><div hidden>Hidden Attr</div></details>\
+                <details><summary>Expand README</summary><p>Closed details prose</p><div hidden>Secret Hidden Block</div></details>\
+                <details><summary aria-haspopup='menu'>Code</summary><div>Clone HTTPS Popup</div></details>\
+                <div hidden style='display:block'>Revealed Hidden Attr</div>\
+                <p><span style='content-visibility:hidden'>Inline CV Text</span></p>\
             </main>\
             </body></html>";
         let url = format!("data:text/html,{html}");
@@ -1021,15 +1078,67 @@ mod tests {
         );
         assert!(
             md.contains("Closed details prose"),
-            "closed <details> children hidden by stylesheet must remain in Markdown: {md}"
+            "closed <details> children in content context must remain in Markdown: {md}"
         );
         assert!(
-            md.contains("[What links here](/special)") || md.contains("What links here"),
-            "stylesheet-collapsed nav dropdown links must remain in Markdown: {md}"
+            md.contains("Revealed Hidden Attr"),
+            "author display:block must override [hidden] presentational hint: {md}"
         );
         assert!(
-            !md.contains("Inline Hidden Nav") && !md.contains("Hidden Attr"),
-            "inline display:none and [hidden] must stay suppressed: {md}"
+            md.contains("Inline CV Text"),
+            "content-visibility:hidden does not apply to inline flow boxes: {md}"
+        );
+        assert!(
+            !md.contains("Header Menu Item")
+                && !md.contains("Collapsed Nav Dropdown")
+                && !md.contains("Clone HTTPS Popup")
+                && !md.contains("Inline Hidden Nav")
+                && !md.contains("Secret Hidden Block"),
+            "navigation dropdowns, popup menus, inline display:none, and [hidden] must stay suppressed: {md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shadow_slot_siblings_root_veil_revert_and_aria_hidden_svg_use() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html style='visibility:hidden'><head><style>\
+            .reverted { visibility: hidden; }\
+            .reverted { visibility: revert; }\
+            @layer base { .layered { visibility: hidden; } .layered { visibility: revert-layer; } }\
+            </style></head><body>\
+            <svg aria-hidden='true' viewBox='0 0 20 20'><path id='q' d='M0 0'/><use href='#q'/></svg>\
+            <div id='host'><span slot='b'>Second</span><span>Unslotted</span><span slot='a'>First</span><span slot='a'>Uno</span></div>\
+            <p class='reverted'>Origin revert text</p>\
+            <p class='layered'>Layer revert text</p>\
+            <p style='visibility:var(--missing)'>IACVT veil text</p>\
+            <p style='visibility:hidden'>Explicitly hidden duplicate</p>\
+            <script>\
+                const h = document.getElementById('host');\
+                const sr = h.attachShadow({ mode: 'open' });\
+                sr.innerHTML = '<slot name=\"a\">Fallback</slot> | <slot name=\"b\"></slot>';\
+            </script>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            !md.contains("<span id=\"q\">"),
+            "aria-hidden SVG <use href='#q'> must not emit HTML fragment anchor: {md}"
+        );
+        assert!(
+            md.contains("First") && md.contains("Uno") && md.contains("Second"),
+            "multiple slotted siblings must traverse via flat-tree next_sibling: {md}"
+        );
+        assert!(
+            !md.contains("Unslotted") && !md.contains("Fallback"),
+            "unslotted light DOM and replaced slot fallback must not leak: {md}"
+        );
+        assert!(
+            md.contains("Origin revert text")
+                && md.contains("Layer revert text")
+                && md.contains("IACVT veil text")
+                && !md.contains("Explicitly hidden duplicate"),
+            "visibility revert/revert-layer/IACVT must inherit root veil cleanly: {md}"
         );
     }
 }

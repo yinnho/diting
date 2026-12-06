@@ -1,8 +1,7 @@
 //! Stateless page acquire: fetch / click / eval. The helpers live one module
 //! over, by job: [`super::challenge`] (challenge ride-out),
-//! [`super::fetch_text`] (rendered-text read), [`super::fetch_documents`]
-//! (PDF/DOCX bytes → text), [`super::fetch_facts`] (media / layout / resources
-//! facts), [`super::fetch_splice`], [`super::route_fallback`] (route seams).
+//! [`super::fetch_documents`] (PDF/DOCX bytes → text), [`super::fetch_facts`]
+//! (media / layout / resources facts), [`super::route_fallback`] (route seams).
 
 use super::browser::{build_browser, inject_cookies, run_on_local_runtime};
 use super::challenge::{maybe_bypass_anubis, maybe_bypass_byte_waf, maybe_bypass_challenge};
@@ -10,7 +9,6 @@ use super::fetch_documents::{binary_document_text, embedded_documents_text};
 use super::fetch_facts::{
     media_from_eval, parse_layout_facts, prefetch_resource_facts, MEDIA_PROBE,
 };
-use super::fetch_text::{rendered_text, wait_for_rendered_markdown, wait_for_rendered_text};
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
     note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair, starve_bail_ms,
@@ -36,6 +34,19 @@ pub enum FetchWaitUntil {
     Done,
 }
 
+impl FetchWaitUntil {
+    fn into_engine_wait_until(self) -> diting::diting_browser::lifecycle::WaitUntil {
+        use diting::diting_browser::lifecycle::WaitUntil;
+        match self {
+            Self::DomContentLoaded => WaitUntil::DomContentLoaded,
+            Self::Load => WaitUntil::Load,
+            Self::NetworkIdle => WaitUntil::NetworkIdle0,
+            Self::DomStable => WaitUntil::DomStable,
+            Self::Done => WaitUntil::Done,
+        }
+    }
+}
+
 /// Geo-block stub probe. netflix-class sites answer a direct (CN-exit)
 /// request with a bare server-rendered shell — netflix's is literally
 /// "Not Available" at 13 chars — while the same URL through the proxy
@@ -55,25 +66,6 @@ return false;})()"#;
 fn geo_block_stub(page: &mut crate::page::Page) -> bool {
     page.evaluate(GEO_STUB_PROBE_JS).as_bool().unwrap_or(false)
 }
-
-/// Meta-refresh stub probe (hao123 class): the bare domain 301s to a page
-/// whose only payload is `<meta http-equiv="refresh" content="0.5;url=…">`,
-/// and nothing in the page lifetime acts on it. Returns the resolved target
-/// only for a true stub — collapsed body text under 400 chars and delay at
-/// most 10s — so a real page carrying a stray refresh meta is never
-/// hijacked. Empty string means "not a stub, stay".
-const META_REFRESH_PROBE_JS: &str = r#"(function(){
-var metas=document.querySelectorAll('meta');
-for(var i=0;i<metas.length;i++){
-  var eq=(metas[i].getAttribute('http-equiv')||'').toLowerCase();
-  if(eq!=='refresh')continue;
-  var m=/^\s*(\d+(?:\.\d+)?)\s*;\s*url\s*=\s*(.+?)\s*$/i.exec(metas[i].getAttribute('content')||'');
-  if(!m||parseFloat(m[1])>10)continue;
-  var t=(document.body?document.body.innerText:'').replace(/\s+/g,'');
-  if(t.length>400)continue;
-  try{return new URL(m[2].replace(/^['"]+|['"]+$/g,''),location.href).href;}catch(e){return '';}
-}
-return '';})()"#;
 
 /// Same as fetch_url_text but injects search-session cookies before navigation.
 /// Needed for sogou WeChat /link redirect URLs which require the sogou session
@@ -112,7 +104,7 @@ pub(crate) fn fetch_url_text_with_cookies(
                 || final_url.contains("wappass.baidu.com")
                 || final_url.contains("sorry.google.com")
                 || final_url.contains("challenge-platform");
-            let mut content = rendered_text(&mut page, None);
+            let mut content = page.export_rendered_text(None);
             // Search bodies always get the stripper — there is no per-item
             // knob to turn it off, and a result list is exactly where a
             // poisoned page meets a model with no human in the loop.
@@ -462,26 +454,6 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 page = page2;
             }
 
-            // Meta-refresh stub (hao123 class): a bare redirect page whose
-            // only payload is the refresh directive. Follow it explicitly —
-            // same route, at most two hops, self-loop guarded. A failed hop
-            // keeps the stub: it scores nothing either way, and an error
-            // would only hide what actually happened.
-            for _ in 0..2 {
-                let target = page.evaluate(META_REFRESH_PROBE_JS);
-                let target = target.as_str().unwrap_or("").trim().to_string();
-                if target.is_empty() || target == req.url {
-                    break;
-                }
-                tracing::info!(url = %req.url, %target, "fetch: following meta-refresh stub");
-                if let Err(e) = page.goto(&target).await {
-                    if !e.to_string().contains("document committed") {
-                        tracing::warn!(%target, "fetch: meta-refresh hop failed: {e}");
-                        break;
-                    }
-                }
-            }
-
             // When `layout: true` is requested, warm geometry BEFORE the
             // readiness/stability loop so `IntersectionObserver`-gated lazy
             // demos, tables, and code blocks observe real viewport boxes and
@@ -498,34 +470,23 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                 .unwrap_or(23_000);
             let spent = started.elapsed().as_millis() as u64;
             let tail_budget = deadline_ms.saturating_sub(spent);
-            match req.wait_until {
-                Some(FetchWaitUntil::DomContentLoaded) => {}
-                Some(FetchWaitUntil::Load) => {
-                    page.settle(200).await;
-                }
-                Some(FetchWaitUntil::DomStable) | Some(FetchWaitUntil::NetworkIdle) => {
-                    let floor_ms = user_wait_ms(req.wait_secs.unwrap_or(0));
-                    page.wait_dom_stable(floor_ms, tail_budget).await;
-                }
-                Some(FetchWaitUntil::Done) | None => {
-                    if let Some(wait) = req.wait_secs {
-                        page.settle_content_stable(user_wait_ms(wait), tail_budget)
-                            .await;
-                    }
-                }
-            }
+            let wait_until = req
+                .wait_until
+                .unwrap_or(FetchWaitUntil::Done)
+                .into_engine_wait_until();
+            let explicit_wait_ms = req.wait_secs.map(user_wait_ms);
+            page.settle_for_wait_until(wait_until, explicit_wait_ms, tail_budget)
+                .await;
+
             let content_budget = std::time::Duration::from_millis(
                 deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
             );
             let rendered = match req.format {
                 OutputFormat::Html => String::new(),
                 OutputFormat::Markdown => {
-                    let md = wait_for_rendered_markdown(
-                        &mut page,
-                        req.selector.as_deref(),
-                        content_budget,
-                    )
-                    .await;
+                    let md = page
+                        .wait_for_rendered_markdown(req.selector.as_deref(), content_budget)
+                        .await;
                     if md.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,
@@ -536,9 +497,9 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     md
                 }
                 OutputFormat::Text => {
-                    let text =
-                        wait_for_rendered_text(&mut page, req.selector.as_deref(), content_budget)
-                            .await;
+                    let text = page
+                        .wait_for_rendered_text(req.selector.as_deref(), content_budget)
+                        .await;
                     if text.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,

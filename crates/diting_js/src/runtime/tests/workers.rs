@@ -1253,3 +1253,107 @@ async fn service_worker_lifecycle_claim_fetch_reentrancy_and_bypass() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server.join();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_self_proxy_hides_window_in_operator_exposes_eval_and_umd_globals() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let result = rt
+        .evaluate_remote(
+            r#"new Promise((resolve, reject) => {
+                const umdBundle = "(function(){ globalThis.__FlexSearchProbe = { Index: function(n){ this.n = n; } }; return globalThis.__FlexSearchProbe; })";
+                const workerSrc = [
+                    "const bootChecks = {",
+                    "  selfEqGlobal: self === globalThis && self.self === self,",
+                    "  winInSelf: ('window' in self),",
+                    "  docInSelf: ('document' in self),",
+                    "  winInGlobal: ('window' in globalThis),",
+                    "  typeofWin: typeof window,",
+                    "  typeofDoc: typeof document,",
+                    "  evalRes: typeof self.eval === 'function' ? self.eval('20 + 22') : -1,",
+                    "};",
+                    "onmessage = function(e) {",
+                    "  Function('return ' + e.data)()(self);",
+                    "  const idx = new self.__FlexSearchProbe.Index(99);",
+                    "  postMessage(Object.assign({}, bootChecks, {",
+                    "    umdViaSelf: idx.n,",
+                    "    umdViaBare: typeof __FlexSearchProbe === 'object',",
+                    "    msgThisEqSelf: this === self && !('window' in this),",
+                    "  }));",
+                    "};",
+                ].join('\n');
+                const w = new Worker(URL.createObjectURL(new Blob([workerSrc])));
+                w.onerror = e => reject(new Error('worker error: ' + e.message));
+                w.onmessage = e => resolve({
+                    worker: e.data,
+                    mainWinSelf: window.self === window,
+                    mainWinInSelf: 'window' in window,
+                });
+                w.postMessage(umdBundle);
+                setTimeout(() => reject(new Error('worker timeout')), 2000);
+            })"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.value.unwrap(),
+        serde_json::json!({
+            "worker": {
+                "selfEqGlobal": true,
+                "winInSelf": false,
+                "docInSelf": false,
+                "winInGlobal": false,
+                "typeofWin": "undefined",
+                "typeofDoc": "undefined",
+                "evalRes": 42,
+                "umdViaSelf": 99,
+                "umdViaBare": true,
+                "msgThisEqSelf": true,
+            },
+            "mainWinSelf": true,
+            "mainWinInSelf": true,
+        })
+    );
+}
+
+#[test]
+fn strict_mode_console_memory_setter_is_noop_and_does_not_throw() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let v = rt
+        .evaluate(
+            r#"(function() {
+                "use strict";
+                const before = console.memory;
+                let strictAssignOk = false;
+                try {
+                    console.memory = { custom: 1 };
+                    strictAssignOk = true;
+                } catch (e) {
+                    strictAssignOk = false;
+                }
+                let perfThrows = false;
+                try {
+                    performance.memory = { custom: 1 };
+                } catch (e) {
+                    perfThrows = e instanceof TypeError;
+                }
+                return {
+                    strictAssignOk,
+                    consoleMemStillObj: typeof console.memory === "object" && console.memory !== null,
+                    unchanged: console.memory.jsHeapSizeLimit === before.jsHeapSizeLimit,
+                    perfThrows,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "strictAssignOk": true,
+            "consoleMemStillObj": true,
+            "unchanged": true,
+            "perfThrows": true,
+        })
+    );
+}

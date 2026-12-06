@@ -4,6 +4,17 @@
 //! bounds that with the V8 watchdog. `v8_to_json` is the shared conversion
 //! the remote-object path also uses.
 
+/// Snapshot of JS runtime readiness signals owned by `diting_js`, keeping
+/// internal realm globals (`__diting_settle_quiet`, `__MT_STATE`,
+/// `__diting_inflightIframes`) encapsulated inside the engine runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeReadiness {
+    pub pending_module: bool,
+    pub quiet_within_window: bool,
+    pub delayed_oneshot: bool,
+    pub pending_iframe_loads: bool,
+}
+
 impl super::JsRuntime {
     /// Whether the page has nothing that could fire inside the next
     /// `window_ms` (see `__diting_settle_quiet`). Any failure reads as "not
@@ -12,6 +23,46 @@ impl super::JsRuntime {
         self.evaluate(&format!("globalThis.__diting_settle_quiet({window_ms})"))
             .map(|v| v == serde_json::Value::Bool(true))
             .unwrap_or(false)
+    }
+
+    /// Collect all JS-realm readiness signals in a single evaluation:
+    /// pending dynamic `<script>` / `import()` loads, timer/macrotask
+    /// quiescence within `soon_window_ms`, small delayed one-shot `setTimeout`
+    /// wheels (`1..=4` timers within `delayed_max_ms`, no intervals), and
+    /// in-flight `<iframe>` subdocument loads.
+    pub fn probe_runtime_readiness(
+        &mut self,
+        soon_window_ms: u64,
+        delayed_max_ms: u64,
+    ) -> RuntimeReadiness {
+        let pending_module = self.has_pending_module_load();
+        let expr = format!(
+            "(function(){{\
+                var quiet=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet({soon_window_ms}):true;\
+                var st=globalThis.__MT_STATE?globalThis.__MT_STATE():null;\
+                var w=st&&st.wheel;\
+                var dly=!!(w&&w.heap>0&&w.heap<=4&&!w.intervals&&w.armedIn!==null&&w.armedIn!==undefined&&w.armedIn<={delayed_max_ms});\
+                var ifr=(globalThis.__diting_inflightIframes||0)>0;\
+                return (quiet?1:0)|(dly?2:0)|(ifr?4:0);\
+            }})()"
+        );
+        let mask = self
+            .evaluate(&expr)
+            .ok()
+            .and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
+            })
+            .unwrap_or(1);
+        RuntimeReadiness {
+            pending_module,
+            quiet_within_window: (mask & 1) != 0,
+            delayed_oneshot: (mask & 2) != 0,
+            pending_iframe_loads: (mask & 4) != 0,
+        }
     }
 
     pub fn evaluate(&mut self, expression: &str) -> Result<serde_json::Value, String> {

@@ -476,6 +476,65 @@ fn is_seq_live(
     get_prop(scope, el, "_iframeLoadSeq").is_some_and(|v| v.strict_equals(seq))
 }
 
+fn adj_inflight_iframes(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    delta: i32,
+) {
+    let cur = get_prop(scope, global, "__diting_inflightIframes")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let next = (cur + delta).max(0);
+    let nv = v8::Integer::new(scope, next);
+    set_prop(scope, global, "__diting_inflightIframes", nv.into());
+}
+
+fn begin_srcdoc_inflight<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Array> {
+    adj_inflight_iframes(scope, global, 1);
+    let g = v8::Array::new(scope, 1);
+    let t = v8::Boolean::new(scope, true);
+    g.set_index(scope, 0, t.into());
+    g
+}
+
+fn end_srcdoc_inflight(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    guard: Option<Local<'_, v8::Array>>,
+) {
+    let Some(guard) = guard else {
+        return;
+    };
+    if guard
+        .get_index(scope, 0)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        let f = v8::Boolean::new(scope, false);
+        guard.set_index(scope, 0, f.into());
+        adj_inflight_iframes(scope, global, -1);
+    }
+}
+
+fn dispatch_script_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script_el: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    if let Some(ev_ctor) =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let ty = v8_str(scope, ev_type);
+        v8::tc_scope!(let tc, scope);
+        if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into()]) {
+            let _ = call_method(tc, script_el, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
 fn finish_srcdoc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -500,6 +559,7 @@ fn finish_srcdoc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_in_frame(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -507,6 +567,7 @@ fn eval_in_frame(
     doc: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
     seq: Local<'_, v8::Value>,
+    current_script: Local<'_, v8::Value>,
     code: &str,
 ) {
     if !is_seq_live(scope, el, seq) {
@@ -541,7 +602,10 @@ fn eval_in_frame(
         {
             let prev = get_prop(tc, global, "__diting_incumbentWindow")
                 .unwrap_or_else(|| v8::undefined(tc).into());
+            let prev_cs =
+                get_prop(tc, doc, "_currentScript").unwrap_or_else(|| v8::null(tc).into());
             set_prop(tc, global, "__diting_incumbentWindow", win.into());
+            set_prop(tc, doc, "_currentScript", current_script);
             let parent = get_prop(tc, win, "parent")
                 .filter(|v| v.boolean_value(tc))
                 .unwrap_or_else(|| global.into());
@@ -566,6 +630,7 @@ fn eval_in_frame(
                     hist,
                 ],
             );
+            set_prop(tc, doc, "_currentScript", prev_cs);
             set_prop(tc, global, "__diting_incumbentWindow", prev);
         }
         if tc.has_caught() {
@@ -589,7 +654,10 @@ fn run_srcdoc_step(
     global: Local<'_, v8::Object>,
     rctx: Local<'_, v8::Array>,
 ) {
-    // rctx: [0: kind, 1: slot, 2: el, 3: seq, 4: doc, 5: win, 6: base_str, 7: scripts_arr, 8: idx]
+    // rctx: [0: kind, 1: slot, 2: el, 3: seq, 4: doc, 5: win, 6: base_str, 7: scripts_arr, 8: idx, 9: guard]
+    let guard = rctx
+        .get_index(scope, 9)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
     let (Some(el), Some(seq), Some(doc), Some(win), Some(scripts)) = (
         rctx.get_index(scope, 2)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
@@ -601,9 +669,11 @@ fn run_srcdoc_step(
         rctx.get_index(scope, 7)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
     ) else {
+        end_srcdoc_inflight(scope, global, guard);
         return;
     };
     if !is_seq_live(scope, el, seq) {
+        end_srcdoc_inflight(scope, global, guard);
         return;
     }
     let slot = rctx
@@ -653,6 +723,7 @@ fn run_srcdoc_step(
         {
             continue;
         }
+        let is_mod = ty == "module";
         let src_attr = call_method(scope, s, "getAttribute", &[k_src.into()])
             .filter(|v| v.boolean_value(scope))
             .map(|v| v8_str(scope, &v.to_rust_string_lossy(scope)));
@@ -661,7 +732,12 @@ fn run_srcdoc_step(
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            eval_in_frame(scope, global, el, doc, win, seq, &tc_str);
+            let cs: Local<v8::Value> = if is_mod {
+                v8::null(scope).into()
+            } else {
+                s.into()
+            };
+            eval_in_frame(scope, global, el, doc, win, seq, cs, &tc_str);
             continue;
         };
         let abs = {
@@ -676,6 +752,7 @@ fn run_srcdoc_step(
                 .map(|v| v.to_rust_string_lossy(tc))
         };
         let Some(abs_s) = abs else {
+            dispatch_script_event(scope, global, s, "error");
             continue;
         };
         let p_origin = {
@@ -707,15 +784,20 @@ fn run_srcdoc_step(
                 fctx.set_index(scope, 3, ov.into());
                 let fetch_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
 
-                let ectx = v8::Array::new(scope, 2);
+                let ectx = v8::Array::new(scope, 4);
                 let k3 = v8::Integer::new(scope, 3);
+                let mv = v8::Boolean::new(scope, is_mod);
                 ectx.set_index(scope, 0, k3.into());
                 ectx.set_index(scope, 1, rctx.into());
+                ectx.set_index(scope, 2, s.into());
+                ectx.set_index(scope, 3, mv.into());
                 let eval_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 1, ectx.into());
 
-                let nctx = v8::Array::new(scope, 1);
+                let nctx = v8::Array::new(scope, 3);
                 let k4 = v8::Integer::new(scope, 4);
                 nctx.set_index(scope, 0, k4.into());
+                nctx.set_index(scope, 1, rctx.into());
+                nctx.set_index(scope, 2, s.into());
                 let noop_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, nctx.into());
 
                 let sctx = v8::Array::new(scope, 2);
@@ -738,6 +820,7 @@ fn run_srcdoc_step(
         }
         return;
     }
+    end_srcdoc_inflight(scope, global, guard);
     finish_srcdoc(scope, global, el, seq);
 }
 
@@ -756,40 +839,52 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
             return;
         };
         let seq = args.get(1);
+        let guard = begin_srcdoc_inflight(scope, global);
         let doc =
             get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let win =
             get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let (Some(doc), Some(win)) = (doc, win) else {
+            let mut scheduled = false;
             if let Some(pctor) = get_prop(scope, global, "Promise")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 if let Some(p) = call_method(scope, pctor, "resolve", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    let fctx = v8::Array::new(scope, 3);
+                    let fctx = v8::Array::new(scope, 4);
                     let k0 = v8::Integer::new(scope, 0);
                     fctx.set_index(scope, 0, k0.into());
                     fctx.set_index(scope, 1, el.into());
                     fctx.set_index(scope, 2, seq);
+                    fctx.set_index(scope, 3, guard.into());
                     let f = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
-                    let _ = call_method(scope, p, "then", &[f.into()]);
+                    scheduled = call_method(scope, p, "then", &[f.into()]).is_some();
                 }
+            }
+            if !scheduled {
+                end_srcdoc_inflight(scope, global, Some(guard));
             }
             return;
         };
-        let doc_url = get_prop(scope, doc, "_url")
-            .filter(|v| v.boolean_value(scope))
+        let base = get_prop(scope, doc, "baseURI")
+            .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let base =
-            if doc_url == "about:srcdoc" || doc_url == "about:blank" || !doc_url.contains("://") {
-                call_global(scope, global, "_docBase", &[])
+            .filter(|s| !s.is_empty() && s.contains("://"))
+            .unwrap_or_else(|| {
+                let doc_url = get_prop(scope, doc, "_url")
+                    .filter(|v| v.boolean_value(scope))
                     .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default()
-            } else {
-                doc_url
-            };
+                    .unwrap_or_default();
+                if doc_url == "about:srcdoc" || doc_url == "about:blank" || !doc_url.contains("://")
+                {
+                    call_global(scope, global, "_docBase", &[])
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default()
+                } else {
+                    doc_url
+                }
+            });
         if let Some(root) =
             get_prop(scope, doc, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -819,7 +914,7 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
             })
             .unwrap_or_else(|| v8::Array::new(scope, 0).into());
 
-        let rctx = v8::Array::new(scope, 9);
+        let rctx = v8::Array::new(scope, 10);
         let k1 = v8::Integer::new(scope, 1);
         let sv = v8::Integer::new(scope, slot);
         let bv = v8_str(scope, &base);
@@ -833,19 +928,24 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
         rctx.set_index(scope, 6, bv.into());
         rctx.set_index(scope, 7, scripts);
         rctx.set_index(scope, 8, z.into());
+        rctx.set_index(scope, 9, guard.into());
 
         let sctx = v8::Array::new(scope, 2);
         sctx.set_index(scope, 0, k1.into());
         sctx.set_index(scope, 1, rctx.into());
         let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
+        let mut scheduled = false;
         if let Some(pctor) =
             get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             if let Some(p) = call_method(scope, pctor, "resolve", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let _ = call_method(scope, p, "then", &[step_fn.into()]);
+                scheduled = call_method(scope, p, "then", &[step_fn.into()]).is_some();
             }
+        }
+        if !scheduled {
+            end_srcdoc_inflight(scope, global, Some(guard));
         }
         return;
     }
@@ -860,6 +960,10 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
     match kind {
         // 0: finish()
         0 => {
+            let guard = ctx
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            end_srcdoc_inflight(scope, global, guard);
             if let (Some(el), Some(seq)) = (
                 ctx.get_index(scope, 1)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
@@ -923,6 +1027,12 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
             else {
                 return;
             };
+            let s_el = ctx
+                .get_index(scope, 2)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let is_mod = ctx
+                .get_index(scope, 3)
+                .is_some_and(|v| v.boolean_value(scope));
             let (Some(el), Some(seq), Some(doc), Some(win)) = (
                 rctx.get_index(scope, 2)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
@@ -934,6 +1044,9 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
+            if !is_seq_live(scope, el, seq) {
+                return;
+            }
             let body_s = {
                 v8::tc_scope!(let tc, scope);
                 args.get(0)
@@ -954,10 +1067,42 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
                     })
             };
             if let Some(body) = body_s {
-                eval_in_frame(scope, global, el, doc, win, seq, &body);
+                let cs: Local<v8::Value> = match (is_mod, s_el) {
+                    (false, Some(s)) => s.into(),
+                    _ => v8::null(scope).into(),
+                };
+                eval_in_frame(scope, global, el, doc, win, seq, cs, &body);
+                if let Some(s) = s_el {
+                    dispatch_script_event(scope, global, s, "load");
+                }
+            } else if let Some(s) = s_el {
+                dispatch_script_event(scope, global, s, "error");
             }
         }
-        // 4: noop rejection handler
+        // 4: fetch rejection -> dispatch 'error' on script element
+        4 => {
+            let Some(rctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let Some(s_el) = ctx
+                .get_index(scope, 2)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            if let (Some(el), Some(seq)) = (
+                rctx.get_index(scope, 2)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                rctx.get_index(scope, 3),
+            ) {
+                if is_seq_live(scope, el, seq) {
+                    dispatch_script_event(scope, global, s_el, "error");
+                }
+            }
+        }
         _ => {}
     }
 }

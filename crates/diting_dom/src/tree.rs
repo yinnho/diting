@@ -607,6 +607,10 @@ impl DomReadView<'_> {
         self.0.shadow_roots_by_host.get(&host).copied()
     }
 
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        self.0.shadow_roots.get(&root).map(|sr| sr.host)
+    }
+
     pub fn has_shadow_roots(&self) -> bool {
         !self.0.shadow_roots_by_host.is_empty()
     }

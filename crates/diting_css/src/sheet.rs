@@ -163,7 +163,7 @@ pub fn parse_stylesheet_timed_with(
 ) -> (Vec<ParsedRule>, KeyframesMap) {
     props::reset_for_parse();
     layers::reset();
-    parse_stylesheet_with_containers(
+    let (mut rules, keyframes) = parse_stylesheet_with_containers(
         css,
         viewport,
         media_type,
@@ -171,7 +171,11 @@ pub fn parse_stylesheet_timed_with(
         &mut Vec::new(),
         true,
         0,
-    )
+    );
+    for r in &mut rules {
+        r.layer = layers::finalize_rank(r.layer);
+    }
+    (rules, keyframes)
 }
 
 /// [`parse_stylesheet_timed_with`] plus the `@container` table. Container
@@ -187,7 +191,7 @@ pub fn parse_stylesheet_full(
     let mut containers = Vec::new();
     props::reset_for_parse();
     layers::reset();
-    let (rules, keyframes) = parse_stylesheet_with_containers(
+    let (mut rules, keyframes) = parse_stylesheet_with_containers(
         css,
         viewport,
         media_type,
@@ -196,6 +200,14 @@ pub fn parse_stylesheet_full(
         true,
         0,
     );
+    for r in &mut rules {
+        r.layer = layers::finalize_rank(r.layer);
+    }
+    for c in &mut containers {
+        for r in &mut c.rules {
+            r.layer = layers::finalize_rank(r.layer);
+        }
+    }
     (rules, keyframes, containers)
 }
 

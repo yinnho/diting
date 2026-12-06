@@ -931,3 +931,57 @@ async fn test_nested_iframe_dynamic_append_without_mutation_observer() {
     assert_eq!(v["childLen"], serde_json::json!(1));
     assert_eq!(v["leafText"], serde_json::json!("child-leaf-42"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_script_current_script_base_uri_and_inflight_balance() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://parent.example.com/root/index.html");
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        f.setAttribute('srcdoc', '<p>superseded</p><script>window.__old = 1;</script>');
+        document.getElementById('slot').appendChild(f);
+        // Immediately supersede srcdoc to verify inflight guard never leaks.
+        f.setAttribute(
+            'srcdoc',
+            '<head><base href="https://cdn.example.com/v2/"></head>' +
+            '<body>' +
+            '<script data-tag="classic-1" src=""></script>' +
+            '<script data-tag="inline-1">' +
+            '  window.__csTag = document.currentScript && document.currentScript.getAttribute("data-tag");' +
+            '  window.__baseUri = document.baseURI;' +
+            '  var a = document.createElement("a"); a.setAttribute("href", "chunk.js");' +
+            '  window.__resolvedHref = a.href;' +
+            '</script>' +
+            '<script type="module">' +
+            '  window.__modCs = document.currentScript;' +
+            '</script>' +
+            '</body>'
+        );
+        await new Promise(r => setTimeout(r, 60));
+        return {
+            csTag: f.contentWindow.__csTag,
+            baseUri: f.contentWindow.__baseUri,
+            resolvedHref: f.contentWindow.__resolvedHref,
+            modCsIsNull: f.contentWindow.__modCs === null,
+            afterCsIsNull: f.contentDocument.currentScript === null,
+            inflightAfter: window.__diting_inflightIframes || 0,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["csTag"], serde_json::json!("inline-1"));
+    assert_eq!(
+        v["baseUri"],
+        serde_json::json!("https://cdn.example.com/v2/")
+    );
+    assert_eq!(
+        v["resolvedHref"],
+        serde_json::json!("https://cdn.example.com/v2/chunk.js")
+    );
+    assert_eq!(v["modCsIsNull"], serde_json::json!(true));
+    assert_eq!(v["afterCsIsNull"], serde_json::json!(true));
+    assert_eq!(v["inflightAfter"], serde_json::json!(0));
+}

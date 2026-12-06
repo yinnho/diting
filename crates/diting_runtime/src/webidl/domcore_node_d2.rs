@@ -421,6 +421,36 @@ unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
     rv.set(v);
 }
 
+fn resolve_foreign_owner_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    start: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let od_map = get_prop(scope, global, "__diting_ownerDocs")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = Some(start);
+    for _ in 0..256 {
+        let node = cur?;
+        if let Some(d) =
+            get_prop(scope, node, "_ownerDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return Some(d);
+        }
+        if let Some(m) = od_map {
+            if let Some(d) = call_method(scope, m, "get", &[node.into()])
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                return Some(d);
+            }
+        }
+        cur = get_prop(scope, node, "parentNode")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    None
+}
+
 unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -428,10 +458,7 @@ unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let hit = get_prop(scope, global, "__diting_ownerDocs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|m| call_method(scope, m, "get", &[args.this().into()]))
-        .filter(|v| v.boolean_value(scope));
+    let hit = resolve_foreign_owner_doc(scope, global, args.this()).map(Local::<v8::Value>::from);
     if let Some(d) = hit.or_else(|| get_prop(scope, global, "document")) {
         rv.set(d);
     }
@@ -457,10 +484,20 @@ unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo)
 
 unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
+    if let Some(od) = resolve_foreign_owner_doc(tc, global, args.this()) {
+        if get_prop(tc, od, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
+            if let Some(bu) = get_prop(tc, od, "baseURI").filter(|v| v.is_string()) {
+                rv.set(bu);
+                return;
+            }
+        }
+    }
     let cmd = v8_str(tc, "document_base_url");
     let v = call_global(tc, global, "_domParse", &[cmd.into()])
         .filter(|x| x.boolean_value(tc))

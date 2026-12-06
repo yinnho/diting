@@ -57,11 +57,13 @@ pub(super) fn st_vec<'s>(
 pub(super) fn now_ms(_scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
+        .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or(0.0)
 }
 
 pub(super) const SC_TIMER_NESTING: u32 = 1;
+const SC_TIMER_SEQ: u32 = 2;
+const SC_TIMER_BG: u32 = 8;
 const SC_MT_DEPTH: u32 = 9;
 const SC_MT_HEAD: u32 = 10;
 const SC_MT_DEFERS: u32 = 11;
@@ -75,6 +77,7 @@ const SC_MT_STALE: u32 = 19;
 const SC_MT_LAST_BEAT: u32 = 20;
 const SC_MT_HOST_WAIT: u32 = 21;
 const SC_TIMER_ARMED: u32 = 27;
+const SC_MT_ARMED: u32 = 29;
 
 #[inline]
 pub(super) fn sc_idx_i32(
@@ -438,6 +441,74 @@ pub(super) fn timer_wake(
         return;
     };
     let k_d = intern_key(scope, b"d");
+    let hlen0 = heap.length();
+    if hlen0 > 64 {
+        let mut due = Vec::new();
+        let mut rem = Vec::new();
+        for i in 0..hlen0 {
+            if let Some(obj) = heap
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let (ed, es) = entry_ds(scope, obj, k_d);
+                if ed <= now {
+                    due.push((ed, es, obj));
+                } else {
+                    rem.push((ed, es, obj));
+                }
+            }
+        }
+        if !due.is_empty() {
+            rem.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (i, (_, _, obj)) in rem.iter().enumerate() {
+                heap.set_index(scope, i as u32, (*obj).into());
+            }
+            let k_len = intern_key(scope, b"length");
+            let new_len = v8::Integer::new_from_unsigned(scope, rem.len() as u32);
+            let _ = heap.set(scope, k_len, new_len.into());
+
+            due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for idx in 0..due.len() {
+                if scope.is_execution_terminating() {
+                    for &(rd, rs, robj) in &due[idx..] {
+                        timer_push(scope, heap, robj, rd, rs);
+                    }
+                    return;
+                }
+                let e = due[idx].2;
+                let (caught, can_cont) = {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(fv) = e.get_index(tc, 3) {
+                        if let Ok(f) = Local::<v8::Function>::try_from(fv) {
+                            let _ = f.call(tc, global.into(), &[]);
+                        } else if let Ok(fcfg) = Local::<v8::Array>::try_from(fv) {
+                            super::timer_belt_d1n::fire_tb_timer(tc, global, fcfg);
+                        }
+                    }
+                    let cc = tc.can_continue();
+                    let ex = if tc.has_caught() {
+                        let ex = tc.exception();
+                        tc.reset();
+                        ex
+                    } else {
+                        None
+                    };
+                    (ex, cc)
+                };
+                if !can_cont || scope.is_execution_terminating() {
+                    for &(rd, rs, robj) in &due[(idx + 1)..] {
+                        timer_push(scope, heap, robj, rd, rs);
+                    }
+                    return;
+                }
+                if let Some(err) = caught {
+                    let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
+                    sc_set_f64(scope, sc, "wheelThrows", t);
+                    let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+                }
+            }
+        }
+    }
     while let Some(top) = heap
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -578,10 +649,10 @@ pub(super) fn schedule_after(
         d0
     };
     let orig = now_ms(scope, global) + d;
-    let bg = sc_f64(scope, sc, "timerBackground") as i32;
+    let bg = sc_idx_i32(scope, sc, SC_TIMER_BG);
     let aligned = timer_align(bg, orig, level);
-    let seq = sc_f64(scope, sc, "timerSeq");
-    sc_set_f64(scope, sc, "timerSeq", seq + 1.0);
+    let seq = sc_idx_f64(scope, sc, SC_TIMER_SEQ);
+    sc_set_idx_f64(scope, sc, SC_TIMER_SEQ, seq + 1.0);
     let entry = v8::Object::new(scope);
     let dv = v8::Number::new(scope, aligned);
     let ov = v8::Number::new(scope, orig);
@@ -711,12 +782,18 @@ pub(super) fn run_as_macrotask(
     };
     let idx = q.length();
     q.set_index(scope, idx, fn_val);
-    let st_cnt = sc_f64(scope, sc, "mtStale") + 1.0;
-    sc_set_f64(scope, sc, "mtStale", st_cnt);
-    if sc_bool(scope, sc, "mtArmed")
-        && (now_ms(scope, global) - sc_f64(scope, sc, "mtLastBeat")) < 250.0
-    {
-        return;
+    let st_cnt = sc_idx_i32(scope, sc, SC_MT_STALE).saturating_add(1);
+    sc_set_idx_i32(scope, sc, SC_MT_STALE, st_cnt);
+    let armed = sc
+        .get_index(scope, SC_MT_ARMED)
+        .is_some_and(|v| v.boolean_value(scope));
+    if armed {
+        if (st_cnt & 63) != 1 {
+            return;
+        }
+        if (now_ms(scope, global) - sc_idx_f64(scope, sc, SC_MT_LAST_BEAT)) < 250.0 {
+            return;
+        }
     }
     mt_arm(scope, global, slot_v, st);
 }
@@ -875,15 +952,15 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     let Some(q) = st_vec(scope, st, ST_MT_QUEUE) else {
         return;
     };
-    let now = now_ms(scope, global);
 
     if phase == 2 {
+        let now = now_ms(scope, global);
         let yt0 = chain
             .get_index(scope, 3)
             .and_then(|v| v.number_value(scope))
             .unwrap_or(0.0);
         let dy = now - yt0;
-        if dy > 0.0 {
+        if dy >= 1.0 {
             let yms = sc_idx_f64(scope, sc, SC_MT_YIELD_MS) + dy;
             sc_set_idx_f64(scope, sc, SC_MT_YIELD_MS, yms);
         }
@@ -892,6 +969,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         let qlen = q.length().saturating_sub(head0);
         let host_wait = sc_idx_i32(scope, sc, SC_MT_HOST_WAIT);
         if host_wait > 0 && qlen > 0 {
+            let now = now_ms(scope, global);
             let z_i = v8::Integer::new(scope, 0);
             let yt_v = v8::Number::new(scope, now);
             chain.set_index(scope, 2, z_i.into());
@@ -906,8 +984,9 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         let next_tick = cur_tick.wrapping_add(1);
         let tv = v8::Integer::new_from_unsigned(scope, next_tick);
         chain.set_index(scope, 2, tv.into());
-        let mask = if qlen > 64 { 7 } else { 63 };
+        let mask = if qlen > 256 { 255 } else { 63 };
         if (next_tick & mask) == 0 {
+            let now = now_ms(scope, global);
             let yt_v = v8::Number::new(scope, now);
             chain.set_index(scope, 3, yt_v.into());
             schedule_chain_sleep(scope, global, chain, 0.0, 6, noop);
@@ -916,7 +995,16 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     }
 
     // Phase 0 (also fallthrough after phase 1 non-yield and phase 2)
-    sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
+    let sample_clock = phase != 1
+        || chain
+            .get_index(scope, 2)
+            .and_then(|v| v.uint32_value(scope))
+            .is_none_or(|t| (t & 15) == 0);
+    let t0_inst = std::time::Instant::now();
+    if sample_clock {
+        let now = now_ms(scope, global);
+        sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
+    }
     let depth0 = sc_idx_i32(scope, sc, SC_MT_DEPTH);
     if depth0 > 0 {
         let def = sc_idx_i32(scope, sc, SC_MT_DEFERS) + 1;
@@ -970,8 +1058,8 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     if !can_cont || scope.is_execution_terminating() {
         return;
     }
-    let dt = now_ms(scope, global) - now;
-    if dt > 0.0 {
+    let dt = t0_inst.elapsed().as_secs_f64() * 1000.0;
+    if dt >= 1.0 {
         let tms = sc_idx_f64(scope, sc, SC_MT_TASK_MS) + dt;
         sc_set_idx_f64(scope, sc, SC_MT_TASK_MS, tms);
         if dt > sc_idx_f64(scope, sc, SC_MT_TASK_MAX) {

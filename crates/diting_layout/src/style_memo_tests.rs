@@ -413,12 +413,30 @@ fn memo_tracks_whole_run_inputs() {
     rig.css_key += 1;
     rig.check("first rule edited");
 
-    // Layer ranks are per-thread parse state: another document's parse
-    // (`a.b` post-orders before `a`) flips ids 1/2 under identical rules.
-    // The probe re-declares SHEET's @property so the registry key stays
-    // equal and only the ranks move.
+    // Baked `ParsedRule::layer` tokens isolate cached rule slices from
+    // another document's parse on the same thread (`probe` cannot corrupt
+    // `rig.rules`), while re-ordering `@layer base, theme;` -> `@layer theme, base;`
+    // changes the baked layer ranks on identical rules and forces recomputation.
     let probe = r#"@property --gap { syntax: "<length>"; inherits: true; initial-value: 2px; } @layer a.b, c;"#;
     let _ = parse_stylesheet_full(probe, VP, CssMediaType::Screen, &Default::default());
+    let (iso_hits, _) = rig.check("cross-doc layer isolation");
+    assert!(
+        iso_hits > 0,
+        "another document parse must not corrupt baked layer ranks"
+    );
+
+    let (rules, kf, _) = parse_stylesheet_full(
+        &format!("{SHEET} span {{ color: rgb(3, 3, 3); }}")
+            .replace("font-size: 1.5em", "font-size: 3em")
+            .replace("color: rgb(10, 10, 10)", "color: rgb(11, 10, 10)")
+            .replace("@layer base, theme;", "@layer theme, base;"),
+        rig.vp,
+        CssMediaType::Screen,
+        &Default::default(),
+    );
+    rig.rules = rules;
+    rig.keyframes = kf;
+    rig.css_key += 1;
     let (_, misses) = rig.check("layer ranks");
     assert!(misses > 3, "re-ranked layered rules must recompute");
 

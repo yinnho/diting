@@ -251,6 +251,15 @@ unsafe extern "C" fn cb_settle_quiet(info: *const FunctionCallbackInfo) {
             return;
         }
     }
+    let ifk = v8::String::new(scope, "__diting_inflightIframes").unwrap();
+    if global
+        .get(scope, ifk.into())
+        .and_then(|v| v.number_value(scope))
+        .is_some_and(|n| n.is_finite() && n > 0.0)
+    {
+        rv.set(v8::Boolean::new(scope, false).into());
+        return;
+    }
     let mtk = v8::String::new(scope, "__MT_STATE").unwrap();
     let Some(s) = global
         .get(scope, mtk.into())
@@ -291,11 +300,17 @@ unsafe extern "C" fn cb_settle_quiet(info: *const FunctionCallbackInfo) {
     let ak = v8::String::new(scope, "armedIn").unwrap();
     let quiet = match w.get(scope, ak.into()) {
         None => true,
-        Some(v) if v.is_null() => true,
+        Some(v) if v.is_null_or_undefined() => true,
         Some(v) => {
-            let win = args.get(0).number_value(scope).unwrap_or(0.0);
-            let armed_in = v.number_value(scope).unwrap_or(0.0);
-            armed_in > win
+            let win = args
+                .get(0)
+                .number_value(scope)
+                .filter(|n| !n.is_nan())
+                .unwrap_or(0.0);
+            match v.number_value(scope).filter(|n| !n.is_nan()) {
+                Some(armed_in) => armed_in > win,
+                None => true,
+            }
         }
     };
     rv.set(v8::Boolean::new(scope, quiet).into());

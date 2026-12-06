@@ -40,7 +40,8 @@ pub(crate) fn fallback_text<D: Dom + ?Sized>(
     let named_tag = matches!(
         dom.node_kind(node),
         NodeKind::Element(
-            "a" | "svg"
+            "a" | "button"
+                | "svg"
                 | "select"
                 | "option"
                 | "optgroup"
@@ -66,6 +67,7 @@ pub(crate) fn fallback_text<D: Dom + ?Sized>(
             return Some(value.to_owned());
         }
     }
+    // Title text is two levels below SVG and obeys the same depth limit as body text.
     if matches!(dom.node_kind(node), NodeKind::Element("svg")) && remaining_depth > 2 {
         for id in dom.children(node) {
             if dom.node_kind(id) == NodeKind::Element("title") {
@@ -86,9 +88,11 @@ pub(crate) fn fallback_text<D: Dom + ?Sized>(
 
 const PRESENTATIONAL_ROLES: &[&str] = &["none", "presentation"];
 const NAMED_WIDGET_ROLES: &[&str] = &[
-    "link", "img", "heading", "checkbox", "radio", "textbox", "combobox", "switch", "tab",
+    "button", "link", "img", "heading", "checkbox", "radio", "textbox", "combobox", "switch", "tab",
 ];
 
+// This structural converter uses the first authored token as a conservative
+// naming hint; it does not implement an accessibility-tree role resolver.
 fn primary_role<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<&str> {
     dom.attribute(node, "role")?.split_ascii_whitespace().next()
 }
@@ -103,9 +107,7 @@ fn excluded_from_naming<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
     dom.attribute(node, "aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
         || dom.attribute(node, "hidden").is_some()
-        || primary_role(dom, node).is_some_and(|role| {
-            role_matches(role, PRESENTATIONAL_ROLES) || role.eq_ignore_ascii_case("button")
-        })
+        || primary_role(dom, node).is_some_and(|role| role_matches(role, PRESENTATIONAL_ROLES))
 }
 
 pub(crate) fn image_label<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> &str {
@@ -137,6 +139,7 @@ pub(crate) fn is_code_control<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool
         .is_some_and(|role| role.eq_ignore_ascii_case("button"))
 }
 
+/// The same authored/default language policy serves fenced and HTML code blocks.
 pub(crate) fn code_language<'a, D: Dom + ?Sized>(
     dom: &'a D,
     node: D::NodeId,
@@ -155,9 +158,5 @@ pub(crate) fn code_language<'a, D: Dom + ?Sized>(
 pub(crate) fn class_language(class: Option<&str>) -> Option<&str> {
     class?
         .split_ascii_whitespace()
-        .find_map(|part| {
-            part.strip_prefix("language-")
-                .or_else(|| part.strip_prefix("lang-"))
-        })
-        .filter(|s| !s.is_empty())
+        .find_map(|part| part.strip_prefix("language-").filter(|s| !s.is_empty()))
 }

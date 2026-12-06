@@ -25,11 +25,13 @@ mod markdown_visibility;
 mod navigate;
 mod net;
 mod pump;
+mod readiness;
 mod realm;
 mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
+pub use readiness::collapse_rendered_whitespace;
 
 /// A document navigation response captured as a download (`Content-Disposition:
 /// attachment` or `<a download>`).

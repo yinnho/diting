@@ -68,7 +68,11 @@ impl Output {
         pending.reverse();
         while let Some(part) = pending.pop() {
             match part {
-                Part::Text(fragment) => text.push_str(&fragment),
+                Part::Text(fragment) => {
+                    #[cfg(test)]
+                    record_copy(fragment.len());
+                    text.push_str(&fragment);
+                }
                 Part::Group(mut output) => pending.extend(output.parts.drain(..).rev()),
             }
         }
@@ -101,4 +105,21 @@ impl Drop for Output {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_copy(bytes: usize) {
+    COPIED_BYTES.with(|count| count.set(count.get() + bytes));
+}
+
+#[cfg(test)]
+pub(crate) fn measure_copies<T>(convert: impl FnOnce() -> T) -> (T, usize) {
+    COPIED_BYTES.with(|count| count.set(0));
+    let output = convert();
+    (output, COPIED_BYTES.with(std::cell::Cell::get))
 }

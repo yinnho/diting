@@ -274,12 +274,12 @@ fn collect(
             .and_then(|m| m.get(name))
             .map(|v| norm_decl(v))
     };
-    let mut display = inline_prop("display");
+    let mut display = css_prop(styles, nid, &tag, "display");
+    if display.is_none() {
+        display = inline_prop("display");
+    }
     if display.is_none() && hidden_attr {
         display = Some("none".into());
-    }
-    if display.is_none() {
-        display = css_prop(styles, nid, &tag, "display");
     }
     if display.as_deref() == Some("none") {
         return;
@@ -297,8 +297,18 @@ fn collect(
             .unwrap_or_else(|| block_tag(&tag));
     let sep = if cell { '\t' } else { '\n' };
 
-    let visibility = inline_prop("visibility").unwrap_or_else(|| "visible".into());
-    let vis_declared = inline_prop("visibility").is_some();
+    let (visibility, vis_declared) = if let Some(style) = styles.and_then(|map| map.get(&nid)) {
+        let vis = match style.visibility {
+            Some(diting_css::Visibility::Hidden) => "hidden",
+            Some(diting_css::Visibility::Collapse) => "collapse",
+            _ => "visible",
+        };
+        (vis.to_string(), style.visibility_declared)
+    } else if let Some(vis) = inline_prop("visibility") {
+        (vis, true)
+    } else {
+        ("visible".into(), false)
+    };
     let mut ws = css_prop(styles, nid, &tag, "white-space").unwrap_or_default();
     if ws.is_empty() {
         ws = inline_prop("white-space").unwrap_or_default();
@@ -396,21 +406,34 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
         })
         .flatten()?;
     let inline = style_attr.as_deref().map(style_property_map);
-    let mut root_display = inline
-        .as_ref()
-        .and_then(|m| m.get("display"))
-        .map(|v| norm_decl(v));
+    let mut root_display = css_prop(styles, nid, &tag, "display");
+    if root_display.is_none() {
+        root_display = inline
+            .as_ref()
+            .and_then(|m| m.get("display"))
+            .map(|v| norm_decl(v));
+    }
     if root_display.is_none() && hidden_attr {
         root_display = Some("none".into());
-    }
-    if root_display.is_none() {
-        root_display = css_prop(styles, nid, &tag, "display");
     }
     if root_display.as_deref() == Some("none") {
         return Some(dom.text_content(nid));
     }
 
     let mut st = ItState::default();
+    if let Some(style) = styles.and_then(|map| map.get(&nid)) {
+        st.hidden = matches!(
+            style.visibility,
+            Some(diting_css::Visibility::Hidden | diting_css::Visibility::Collapse)
+        );
+    } else if inline
+        .as_ref()
+        .and_then(|m| m.get("visibility"))
+        .map(|v| norm_decl(v))
+        .is_some_and(|v| matches!(v.as_str(), "hidden" | "collapse"))
+    {
+        st.hidden = true;
+    }
     let mut tt = css_prop(styles, nid, &tag, "text-transform");
     if tt.is_none() {
         tt = inline
@@ -435,7 +458,19 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
     }
 
     let mut out = Vec::new();
-    for child in dom.children(nid) {
+    let root_kids = if tag == "slot" {
+        let assigned = dom.assigned_nodes(nid).unwrap_or_default();
+        if assigned.is_empty() {
+            dom.children(nid)
+        } else {
+            assigned
+        }
+    } else if let Some(root) = dom.shadow_root(nid) {
+        dom.children(root)
+    } else {
+        dom.children(nid)
+    };
+    for child in root_kids {
         collect(dom, styles, child, &mut out, &mut st);
     }
     if out.is_empty() {

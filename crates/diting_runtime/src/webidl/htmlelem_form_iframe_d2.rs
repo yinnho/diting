@@ -973,7 +973,13 @@ pub(crate) fn load_iframe_src_impl(
         return;
     };
     if let Some(p1) = p0.then(scope, f_start) {
-        let _ = p1.then2(scope, f_ok, f_err);
+        if p1.then2(scope, f_ok, f_err).is_some() {
+            let cnt = get_prop(scope, global, "__diting_inflightIframes")
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .unwrap_or(0.0);
+            set_num(scope, global, "__diting_inflightIframes", cnt + 1.0);
+        }
     }
 }
 
@@ -1028,6 +1034,17 @@ unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let inflight = get_prop(scope, global, "__diting_inflightIframes")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    set_num(
+        scope,
+        global,
+        "__diting_inflightIframes",
+        (inflight - 1.0).max(0.0),
+    );
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -1052,7 +1069,6 @@ unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let global = scope.get_current_context().global(scope);
 
     let parsed = args
         .get(0)
@@ -1133,6 +1149,17 @@ unsafe extern "C" fn cb_iframe_fetch_err(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let inflight = get_prop(scope, global, "__diting_inflightIframes")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    set_num(
+        scope,
+        global,
+        "__diting_inflightIframes",
+        (inflight - 1.0).max(0.0),
+    );
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -1157,7 +1184,6 @@ unsafe extern "C" fn cb_iframe_fetch_err(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let global = scope.get_current_context().global(scope);
     finish_empty_iframe_load(scope, global, el, &full_url);
 }
 
@@ -1226,9 +1252,8 @@ unsafe extern "C" fn cb_iframe_srcdoc_set(info: *const FunctionCallbackInfo) {
     }
     let sk = v8_str(scope, "srcdoc");
     let _ = call_method(scope, this, "setAttribute", &[sk.into(), v]);
-    if get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-        || in_iframe_doc(scope, this)
-    {
+    let is_conn = get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope));
+    if !is_conn && in_iframe_doc(scope, this) {
         let nl = v8::null(scope);
         set_prop(scope, this, "_iframeLoadUrl", nl.into());
         let global = scope.get_current_context().global(scope);
@@ -1399,6 +1424,13 @@ pub(crate) fn install_form_and_iframe(
     install_hidden_val(scope, global, "_formNamedProxy", form_px.into());
     push_hide_list(scope, global, "_formNamedProxy");
 
+    install_hidden_val(
+        scope,
+        global,
+        "__diting_inflightIframes",
+        v8::Integer::new(scope, 0).into(),
+    );
+    push_hide_list(scope, global, "__diting_inflightIframes");
     if let Some(lf) = make_native_fn(scope, cb_load_iframe_src_fn, "_loadIframeSrc", 3, None) {
         install_hidden_val(scope, global, "__diting_loadIframeSrc", lf.into());
         push_hide_list(scope, global, "__diting_loadIframeSrc");

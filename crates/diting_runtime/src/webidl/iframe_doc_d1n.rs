@@ -147,6 +147,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     let ctype = v8_str(scope, "text/html");
     let vis = v8_str(scope, "visible");
     let fls = v8::Boolean::new(scope, false);
+    let null_v = v8::null(scope);
     def_own_val(scope, global, this, "nodeType", v9.into());
     def_own_val(scope, global, this, "nodeName", doc_name.into());
     def_own_val(scope, global, this, "readyState", complete.into());
@@ -154,6 +155,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     def_own_val(scope, global, this, "contentType", ctype.into());
     def_own_val(scope, global, this, "visibilityState", vis.into());
     def_own_val(scope, global, this, "hidden", fls.into());
+    set_prop(scope, this, "_currentScript", null_v.into());
 
     if let Some(doc) =
         get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -214,7 +216,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
 // 0: documentElement, 1: parentNode, 2: head, 3: body, 4: get title, 5: set title,
 // 6: URL, 7: documentURI, 8: location, 9: defaultView, 10: ownerDocument,
 // 11: compatMode, 12: activeElement, 13: get cookie, 14: set cookie,
-// 15: implementation, 16: styleSheets
+// 15: implementation, 16: styleSheets, 17: baseURI, 18: currentScript
 unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -311,6 +313,52 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
             }
         }
         16 => rv.set(v8::Array::new(scope, 0).into()),
+        17 => {
+            let doc_url = get_prop(scope, this, "_url")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let fallback = if !doc_url.is_empty()
+                && doc_url != "about:srcdoc"
+                && doc_url != "about:blank"
+                && doc_url.contains("://")
+            {
+                doc_url
+            } else {
+                get_prop(scope, global, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|d| get_prop(scope, d, "baseURI"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or(doc_url)
+            };
+            let mut out = fallback.clone();
+            if let Some(head) =
+                get_prop(scope, this, "_head").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let sel = v8_str(scope, "base[href]");
+                let href_k = v8_str(scope, "href");
+                if let Some(raw_href) = call_method(scope, head, "querySelector", &[sel.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|b| call_method(scope, b, "getAttribute", &[href_k.into()]))
+                    .filter(|v| !v.is_null_or_undefined())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                {
+                    if let Ok(resolved) = url::Url::parse(&fallback)
+                        .and_then(|b| b.join(raw_href.trim()))
+                        .or_else(|_| url::Url::parse(raw_href.trim()))
+                    {
+                        out = resolved.to_string();
+                    }
+                }
+            }
+            rv.set(v8_str(scope, &out).into());
+        }
+        18 => {
+            let cs =
+                get_prop(scope, this, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
+            rv.set(cs);
+        }
         _ => {}
     }
 }
@@ -438,6 +486,28 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                     _ => call_method(scope, doc, mname, &[args.get(0)]),
                 };
                 if let Some(r) = res {
+                    if (7..=11).contains(&op) {
+                        if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                            let od_map = get_prop(scope, global, "__diting_ownerDocs")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .or_else(|| {
+                                    let wm = get_prop(scope, global, "WeakMap")
+                                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+                                    let m = wm.new_instance(scope, &[])?;
+                                    let k = v8_str(scope, "__diting_ownerDocs");
+                                    let _ = global.define_own_property(
+                                        scope,
+                                        k.into(),
+                                        m.into(),
+                                        PropertyAttribute::DONT_ENUM,
+                                    );
+                                    Some(m)
+                                });
+                            if let Some(m) = od_map {
+                                let _ = call_method(scope, m, "set", &[ro.into(), this.into()]);
+                            }
+                        }
+                    }
                     rv.set(r);
                 }
             }
@@ -502,7 +572,7 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
     let obj_ctor =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if let Some(oc) = obj_ctor {
-        let accs: [(&str, i32, Option<i32>); 15] = [
+        let accs: [(&str, i32, Option<i32>); 17] = [
             ("documentElement", 0, None),
             ("parentNode", 1, None),
             ("head", 2, None),
@@ -510,6 +580,8 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
             ("title", 4, Some(5)),
             ("URL", 6, None),
             ("documentURI", 7, None),
+            ("baseURI", 17, None),
+            ("currentScript", 18, None),
             ("location", 8, None),
             ("defaultView", 9, None),
             ("ownerDocument", 10, None),

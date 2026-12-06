@@ -812,6 +812,23 @@ impl Page {
                     if let Some(pre) = intercept_ids.get(&i) {
                         self.rekey_network_row(&row_id, pre);
                     }
+                    if !(200..=299).contains(&resp.status) {
+                        tracing::warn!(
+                            "Skipping external script {} with HTTP status {}",
+                            url,
+                            resp.status
+                        );
+                        if let Some(js) = &mut self.js {
+                            let _ = js.execute_script(
+                                "<script-error-event>",
+                                &format!(
+                                    "globalThis.__fireParserScriptEvent&&__fireParserScriptEvent({nid},'error');",
+                                    nid = script.nid
+                                ),
+                            );
+                        }
+                        continue;
+                    }
                     if let Some(js) = &mut self.js {
                         // #120: classic sync scripts run at their parser
                         // position — later parser scripts are invisible.

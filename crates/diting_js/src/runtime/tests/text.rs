@@ -604,3 +604,33 @@ async fn fontface_width_and_fontfaceset_iface_match_chrome_truth() {
         bad.join("\n")
     );
 }
+
+#[test]
+#[cfg(feature = "screenshot")]
+fn inner_text_respects_stylesheet_visibility_hidden_override_and_shadow_root() {
+    let mut rt = setup_runtime(
+        "<html><head><style>\
+            .veil { visibility: hidden; }\
+            .reveal { visibility: visible; }\
+            .open { display: block; }\
+         </style></head><body>\
+            <div class=\"veil\">hidden<span class=\"reveal\">visible-child</span><i>still-hidden</i></div>\
+            <div hidden class=\"open\">unhidden-by-css</div>\
+            <div id=\"host\">light-fallback</div>\
+         </body></html>",
+    );
+    let _ = rt.evaluate(
+        "var h = document.getElementById('host');\
+         var sr = h.attachShadow({mode:'open'});\
+         sr.innerHTML = '<p>shadow-projected</p>';",
+    );
+    let body_text = rt.evaluate("document.body.innerText").unwrap();
+    assert_eq!(
+        body_text,
+        serde_json::json!("visible-child\nunhidden-by-css\nshadow-projected")
+    );
+    let host_text = rt
+        .evaluate("document.getElementById('host').innerText")
+        .unwrap();
+    assert_eq!(host_text, serde_json::json!("shadow-projected"));
+}

@@ -477,31 +477,18 @@ pub(super) fn run_tb_payload(
         .and_then(|v| Local::<v8::Array>::try_from(v).ok());
     let prev = sc_idx_i32(scope, sc, SC_TIMER_NESTING);
     sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, level);
-    let caught = {
-        v8::tc_scope!(let tc, scope);
-        if let Some(ea) = extra_opt {
-            let mut call_args = Vec::with_capacity(ea.length() as usize);
-            for i in 0..ea.length() {
-                if let Some(v) = ea.get_index(tc, i) {
-                    call_args.push(v);
-                }
+    if let Some(ea) = extra_opt {
+        let mut call_args = Vec::with_capacity(ea.length() as usize);
+        for i in 0..ea.length() {
+            if let Some(v) = ea.get_index(scope, i) {
+                call_args.push(v);
             }
-            let _ = handler.call(tc, global.into(), &call_args);
-        } else {
-            let _ = handler.call(tc, global.into(), &[]);
         }
-        if tc.has_caught() {
-            let ex = tc.exception();
-            tc.reset();
-            ex
-        } else {
-            None
-        }
-    };
-    sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, prev);
-    if let Some(err) = caught {
-        let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+        let _ = handler.call(scope, global.into(), &call_args);
+    } else {
+        let _ = handler.call(scope, global.into(), &[]);
     }
+    sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, prev);
 }
 
 // Timer wheel fire tuple:

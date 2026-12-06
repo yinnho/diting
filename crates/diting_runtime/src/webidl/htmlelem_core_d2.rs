@@ -648,6 +648,23 @@ unsafe extern "C" fn cb_html_interface_fn(info: *const FunctionCallbackInfo) {
 
 // ---------- URL / src / sheet / template / slot / dialog callbacks ----------
 
+fn elem_base_url<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> Local<'s, v8::Value> {
+    if let Some(od) =
+        get_prop(scope, this, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if get_prop(scope, od, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
+            if let Some(bu) = get_prop(scope, od, "baseURI").filter(|v| v.is_string()) {
+                return bu;
+            }
+        }
+    }
+    call_global(scope, global, "_anchorBase", &[]).unwrap_or_else(|| v8_str(scope, "").into())
+}
+
 pub(crate) unsafe extern "C" fn cb_resolved_href_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -676,8 +693,7 @@ pub(crate) unsafe extern "C" fn cb_resolved_href_get(info: *const FunctionCallba
         rv.set(v8_str(scope, &raw).into());
         return;
     }
-    let base =
-        call_global(scope, global, "_anchorBase", &[]).unwrap_or_else(|| v8_str(scope, "").into());
+    let base = elem_base_url(scope, global, this);
     let raw_v = v8_str(scope, &raw);
     if let Some(res) = call_global(scope, global, "_urlResolveOp", &[raw_v.into(), base])
         .filter(|v| !v.is_null_or_undefined())
@@ -700,8 +716,7 @@ pub(crate) unsafe extern "C" fn cb_resolved_src_get(info: *const FunctionCallbac
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let base =
-        call_global(scope, global, "_anchorBase", &[]).unwrap_or_else(|| v8_str(scope, "").into());
+    let base = elem_base_url(scope, global, this);
     let raw_v = v8_str(scope, &raw);
     if let Some(res) = call_global(scope, global, "_urlResolveOp", &[raw_v.into(), base])
         .filter(|v| !v.is_null_or_undefined())

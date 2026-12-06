@@ -1,6 +1,12 @@
+//! Convert an existing DOM to Markdown without parsing HTML or modifying nodes.
+//!
+//! Implement [`Dom`] for your tree, then pass a borrowed tree and a root node to
+//! [`convert`]. Traversal and formatting use explicit stacks, including code,
+//! lists, quotes, and tables; DOM depth never becomes Rust call-stack depth.
+
 use crate::{machine, Dom, Options};
 
-/// Configurable HTML/DOM-to-Markdown converter.
+/// A reusable converter. All per-document state lives inside [`Self::convert`].
 #[derive(Clone, Debug, Default)]
 pub struct Converter {
     options: Options,
@@ -11,12 +17,13 @@ impl Converter {
         Self { options }
     }
 
+    /// Convert a subtree, borrowing the DOM for this call only.
     pub fn convert<D: Dom + ?Sized>(&self, dom: &D, root: D::NodeId) -> String {
-        crate::table::merge_split_header_tables(machine::convert(dom, root, &self.options))
+        machine::convert(dom, root, &self.options)
     }
 }
 
-/// Convert `root` and its descendants to Markdown using default [`Options`].
+/// Convert a subtree using the default options.
 pub fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId) -> String {
     Converter::default().convert(dom, root)
 }

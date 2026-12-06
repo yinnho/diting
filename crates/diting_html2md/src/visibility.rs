@@ -30,19 +30,6 @@ pub(crate) fn nonrendered_serialized_state<D: Dom + ?Sized>(dom: &D, node: D::No
             || (trimmed.starts_with('[') && trimmed.ends_with(']')))
 }
 
-/// Visual rendering duplicates emitted alongside `<math>` by KaTeX / MathJax.
-pub(crate) fn is_math_visual_duplicate<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
-    let Some(cls) = dom.attribute(node, "class") else {
-        return false;
-    };
-    cls.split_ascii_whitespace().any(|tok| {
-        matches!(
-            tok,
-            "katex-html" | "MathJax_Preview" | "mjx-chtml" | "MJX_LiveRegion"
-        )
-    })
-}
-
 fn inline_display_none(style: &str) -> bool {
     let mut display = None;
     for declaration in style.split(';') {

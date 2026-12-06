@@ -192,10 +192,44 @@ impl Page {
         self.inner.export_rendered_dom(opts)
     }
 
-    /// Convert the live rendered DOM directly to Markdown (Shadow DOM +
-    /// `<slot>` projection + loaded `<iframe>` subdocuments).
-    pub fn export_rendered_markdown(&mut self, selector: Option<&str>) -> String {
-        self.inner.export_rendered_markdown(selector)
+    /// Convert the live rendered DOM to plain text (Shadow DOM + `<slot>`
+    /// projection + loaded `<iframe>` subdocuments).
+    pub fn export_rendered_text(&mut self, selector: Option<&str>) -> String {
+        self.inner.export_rendered_text(selector)
+    }
+
+    /// Post-commit lifecycle settle governed by [`diting::diting_browser::lifecycle::WaitUntil`].
+    pub async fn settle_for_wait_until(
+        &mut self,
+        wait_until: diting::diting_browser::lifecycle::WaitUntil,
+        explicit_wait_ms: Option<u64>,
+        tail_budget_ms: u64,
+    ) {
+        self.inner
+            .settle_for_wait_until(wait_until, explicit_wait_ms, tail_budget_ms)
+            .await
+    }
+
+    /// Export rendered Markdown once the engine readiness state machine settles.
+    pub async fn wait_for_rendered_markdown(
+        &mut self,
+        selector: Option<&str>,
+        max_budget: Duration,
+    ) -> String {
+        self.inner
+            .wait_for_rendered_markdown(selector, max_budget)
+            .await
+    }
+
+    /// Export rendered plain text once the engine readiness state machine settles.
+    pub async fn wait_for_rendered_text(
+        &mut self,
+        selector: Option<&str>,
+        max_budget: Duration,
+    ) -> String {
+        self.inner
+            .wait_for_rendered_text(selector, max_budget)
+            .await
     }
 
     /// Query a single element by CSS selector.
@@ -286,20 +320,6 @@ impl Page {
     /// [`diting::diting_browser::Page::settle_until_idle`].
     pub async fn settle_until_idle(&mut self, max_ms: u64) -> bool {
         self.inner.settle_until_idle(max_ms).await
-    }
-
-    /// Wait until the page stops producing content (nothing in flight and
-    /// body text stable). `min_ms` is the never-cut floor; the tail beyond
-    /// it is clamped to `tail_budget_ms`. See
-    /// [`diting::diting_browser::Page::settle_content_stable`].
-    pub async fn settle_content_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
-        self.inner
-            .settle_content_stable(min_ms, tail_budget_ms)
-            .await
-    }
-
-    pub async fn wait_dom_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
-        self.inner.wait_dom_stable(min_ms, tail_budget_ms).await
     }
 
     /// One background event-loop slice (pump, then park when quiescent).

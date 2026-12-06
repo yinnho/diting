@@ -65,11 +65,39 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     .get(&node)
                     .is_some_and(|s| s.visibility_hidden || s.visibility_collapse)
         });
-        let fragment_links = order.iter().any(|&node| {
-            dom.attribute(node, "href").is_some_and(|href| {
-                href.strip_prefix('#')
-                    .is_some_and(|fragment| !fragment.is_empty())
-            })
+        let has_unveiled_body_element = order.iter().any(|&node| {
+            if Some(node) == document_element || Some(node) == body {
+                return false;
+            }
+            if matches!(
+                dom.node_kind(node),
+                NodeKind::Element(
+                    "head"
+                        | "title"
+                        | "meta"
+                        | "link"
+                        | "script"
+                        | "style"
+                        | "noscript"
+                        | "template"
+                )
+            ) {
+                return false;
+            }
+            let st = styles.get(&node).copied().unwrap_or_default();
+            if st.display_none || st.visibility_hidden || st.visibility_collapse {
+                return false;
+            }
+            let mut cur = parent_map.get(&node).copied();
+            while let Some(anc) = cur {
+                let ast = styles.get(&anc).copied().unwrap_or_default();
+                if ast.display_none || ast.visibility_hidden || ast.visibility_collapse {
+                    return false;
+                }
+                cur = parent_map.get(&anc).copied();
+            }
+            dom.children(node)
+                .any(|c| matches!(dom.node_kind(c), NodeKind::Text(t) if !t.trim().is_empty()))
         });
 
         let mut targets = HashMap::new();
@@ -79,55 +107,25 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             }
         }
         let mut disclosures = HashSet::new();
-        let mut disclosure_triggers = HashSet::new();
         for &node in &order {
-            let is_collapse_toggle = dom
-                .attribute(node, "data-bs-toggle")
-                .or_else(|| dom.attribute(node, "data-toggle"))
-                .is_some_and(|v| v.eq_ignore_ascii_case("collapse"));
             if (dom.attribute(node, "aria-expanded").is_some()
                 || dom
                     .attribute(node, "role")
-                    .is_some_and(|role| has_role(role, "tab"))
-                || is_collapse_toggle)
+                    .is_some_and(|role| has_role(role, "tab")))
                 && !dom.attribute(node, "aria-haspopup").is_some_and(has_popup)
             {
                 if let Some(controlled) = dom.attribute(node, "aria-controls") {
-                    let mut matched_any = false;
-                    for id in controlled.split_ascii_whitespace() {
-                        if target_is_disclosure(dom, &parent_map, &targets, id) {
-                            disclosures.insert(id);
-                            matched_any = true;
-                        }
-                    }
-                    if matched_any && eligible_css_disclosure(dom, &parent_map, node) {
-                        disclosure_triggers.insert(node);
-                    }
-                }
-                if is_collapse_toggle {
-                    if let Some(sel) = dom
-                        .attribute(node, "data-bs-target")
-                        .or_else(|| dom.attribute(node, "data-target"))
-                        .and_then(|s| s.trim().strip_prefix('#'))
-                        .filter(|s| !s.is_empty())
-                    {
-                        if targets
-                            .get(sel)
-                            .is_some_and(|&t| eligible_css_disclosure(dom, &parent_map, t))
-                        {
-                            disclosures.insert(sel);
-                            if eligible_css_disclosure(dom, &parent_map, node) {
-                                disclosure_triggers.insert(node);
-                            }
-                        }
-                    }
+                    disclosures.extend(
+                        controlled
+                            .split_ascii_whitespace()
+                            .filter(|id| target_is_disclosure(dom, &parent_map, &targets, id)),
+                    );
                 }
             }
         }
         let mut disclosure_roots: HashSet<NodeId> = disclosures
             .iter()
             .filter_map(|id| targets.get(id).copied())
-            .chain(disclosure_triggers)
             .collect();
         disclosure_roots.extend(order.iter().copied().filter(|&node| {
             let panel = dom
@@ -139,20 +137,19 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             if (panel || searchable) && content_context(dom, &parent_map, node) {
                 return true;
             }
-            if !eligible_css_disclosure(dom, &parent_map, node) {
-                return false;
+            // Native HTML `<details>` disclosure content in document context
+            // (excluding navigation/header landmarks and ARIA popup menus).
+            if let Some(&parent) = parent_map.get(&node) {
+                if dom.node_kind(parent) == NodeKind::Element("details")
+                    && dom.node_kind(node) != NodeKind::Element("summary")
+                    && content_context(dom, &parent_map, parent)
+                    && eligible_css_disclosure(dom, &parent_map, node)
+                    && !details_is_popup_menu(dom, parent)
+                {
+                    return true;
+                }
             }
-            // Native `<details>` disclosure children hidden by author stylesheets
-            // (`details:not([open]) > *:not(summary) { display: none }`).
-            if parent_map
-                .get(&node)
-                .is_some_and(|&p| dom.node_kind(p) == NodeKind::Element("details"))
-                && dom.node_kind(node) != NodeKind::Element("summary")
-            {
-                return true;
-            }
-            // Stylesheet-collapsed site navigation dropdowns / description bars.
-            is_nav_dropdown_disclosure(dom, &parent_map, node)
+            false
         }));
 
         let hidden_nodes: HashSet<NodeId> = order
@@ -225,13 +222,21 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             }
 
             let document_root = Some(node) == document_element || Some(node) == body;
+            let ssr_content_veil = !has_unveiled_body_element
+                && matches!(
+                    dom.node_kind(node),
+                    NodeKind::Element("div" | "main" | "article" | "section")
+                )
+                && content_context(dom, &parent_map, node);
             let parent_visibility = parent
                 .and_then(|p| visibility_modes.get(&p).copied())
                 .unwrap_or(VisibilityMode::Normal);
             let is_vis_hidden = values.visibility_hidden || values.visibility_collapse;
             let visibility_mode = if in_source {
                 VisibilityMode::Normal
-            } else if document_root && document_visibility_is_hidden && is_vis_hidden {
+            } else if ((document_root && document_visibility_is_hidden) || ssr_content_veil)
+                && is_vis_hidden
+            {
                 VisibilityMode::RootVeil
             } else if disclosure_root && is_vis_hidden {
                 VisibilityMode::DisclosureVeil
@@ -296,7 +301,9 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     inline_boundaries.insert(node);
                 }
             } else if !out_of_flow && !values.display_none && !values.display_inline {
-                if values.display_inline_block {
+                if values.display_inline_list_item {
+                    inline_boundaries.insert(node);
+                } else if values.display_inline_block {
                     if values.inline_block_has_box_spacing
                         || matches!(
                             dom.node_kind(node),
@@ -339,6 +346,16 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 suppressed.insert(node);
             }
         }
+
+        let fragment_links = order.iter().any(|&node| {
+            !suppressed.contains(&node)
+                && !aria_hidden_nodes.contains(&node)
+                && matches!(dom.node_kind(node), NodeKind::Element("a" | "area"))
+                && dom.attribute(node, "href").is_some_and(|href| {
+                    href.strip_prefix('#')
+                        .is_some_and(|fragment| !fragment.is_empty())
+                })
+        });
 
         Self {
             dom,
@@ -405,22 +422,29 @@ fn target_is_disclosure<D: Dom<NodeId = NodeId>>(
     targets.get(id).is_some_and(|&target| {
         content_context(dom, parent_map, target)
             && (matches!(
-                dom.node_kind(dom_node(target)),
+                dom.node_kind(target),
                 NodeKind::Element("section" | "article" | "details")
             ) || dom.attribute(target, "role").is_some_and(|role| {
                 ["tabpanel", "region"]
                     .iter()
                     .any(|value| has_role(role, value))
-            }) || (dom.node_kind(dom_node(target)) == NodeKind::Element("div")
-                && eligible_css_disclosure(dom, parent_map, target)
-                && dom.attribute(target, "class").is_some_and(|cls| {
-                    cls.split_ascii_whitespace().any(|t| {
-                        t.eq_ignore_ascii_case("collapse")
-                            || t.contains("description")
-                            || t.contains("accordion")
-                            || t.contains("disclosure")
-                    })
-                })))
+            }))
+    })
+}
+
+fn details_is_popup_menu<D: Dom<NodeId = NodeId>>(dom: &D, details: NodeId) -> bool {
+    if dom
+        .attribute(details, "aria-haspopup")
+        .is_some_and(has_popup)
+    {
+        return true;
+    }
+    dom.children(details).any(|child| {
+        dom.node_kind(child) == NodeKind::Element("summary")
+            && (dom.attribute(child, "aria-haspopup").is_some_and(has_popup)
+                || dom.attribute(child, "role").is_some_and(|r| {
+                    has_role(r, "button") && dom.attribute(child, "aria-expanded").is_none()
+                }))
     })
 }
 
@@ -479,9 +503,9 @@ fn eligible_css_disclosure<D: Dom<NodeId = NodeId>>(
                 dom.node_kind(cur),
                 NodeKind::Element("dialog" | "table" | "td" | "th" | "template" | "noscript")
             )
-            || dom
-                .attribute(cur, "role")
-                .is_some_and(|r| has_role(r, "dialog") || has_role(r, "alertdialog"))
+            || dom.attribute(cur, "role").is_some_and(|r| {
+                has_role(r, "dialog") || has_role(r, "alertdialog") || has_role(r, "menu")
+            })
         {
             return false;
         }
@@ -490,67 +514,6 @@ fn eligible_css_disclosure<D: Dom<NodeId = NodeId>>(
         };
         cur = p;
     }
-}
-
-fn in_navigation_landmark<D: Dom<NodeId = NodeId>>(
-    dom: &D,
-    parent_map: &HashMap<NodeId, NodeId>,
-    mut node: NodeId,
-) -> bool {
-    loop {
-        if matches!(dom.node_kind(node), NodeKind::Element("nav" | "header"))
-            || dom.attribute(node, "role").is_some_and(|r| {
-                has_role(r, "navigation") || has_role(r, "banner") || has_role(r, "menubar")
-            })
-        {
-            return true;
-        }
-        let Some(&p) = parent_map.get(&node) else {
-            return false;
-        };
-        node = p;
-    }
-}
-
-fn is_nav_dropdown_disclosure<D: Dom<NodeId = NodeId>>(
-    dom: &D,
-    parent_map: &HashMap<NodeId, NodeId>,
-    node: NodeId,
-) -> bool {
-    if dom
-        .attribute(node, "id")
-        .is_some_and(|id| id.eq_ignore_ascii_case("site-description"))
-    {
-        return true;
-    }
-    let cls = dom.attribute(node, "class").unwrap_or_default();
-    if cls.split_ascii_whitespace().any(|t| {
-        matches!(
-            t,
-            "vector-dropdown-content"
-                | "vector-menu-content"
-                | "dropdown-menu"
-                | "dropdown-contents"
-                | "editbar"
-        )
-    }) {
-        return true;
-    }
-    if !in_navigation_landmark(dom, parent_map, node) {
-        return false;
-    }
-    dom.attribute(node, "role")
-        .is_some_and(|r| has_role(r, "menu"))
-        || cls.split_ascii_whitespace().any(|t| {
-            matches!(
-                t,
-                "dropdown-content" | "sub-menu" | "submenu" | "nav-menu" | "menu-list"
-            )
-        })
-}
-
-fn dom_node(id: NodeId) -> NodeId {
-    id
 }
 
 fn has_popup(value: &str) -> bool {

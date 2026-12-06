@@ -1,7 +1,7 @@
 use crate::output::Output;
 use crate::structure::{is_block, is_structural_block, owns_boundaries};
 use crate::table::Table;
-use crate::visibility::{is_math_visual_duplicate, nonrendered_serialized_state};
+use crate::visibility::nonrendered_serialized_state;
 use crate::writer::{longest_run, Style, Writer};
 use crate::{Dom, NodeKind, Options};
 use std::collections::HashSet;
@@ -25,7 +25,6 @@ enum Task<'a, Id, Children> {
     EndRawBlock,
     EndCode,
     EndPre(Option<&'a str>),
-    EndBidi(&'static str),
     EndAriaHidden,
     TableCell,
     EndTableCell,
@@ -50,7 +49,6 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     serial: usize,
     anchor_targets: crate::anchors::Targets,
     emitted_anchors: HashSet<String>,
-    heading_depth: usize,
     aria_hidden_depth: usize,
 }
 
@@ -67,7 +65,6 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
         serial: 0,
         anchor_targets: crate::anchors::referenced(dom, root, options.max_depth),
         emitted_anchors: HashSet::new(),
-        heading_depth: 0,
         aria_hidden_depth: 0,
     };
     machine.run();
@@ -80,6 +77,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             match task {
                 Task::Visit(node, depth) => self.visit(node, depth),
                 Task::Children(mut children, depth) => {
+                    // Keep one iterator continuation per parent. Ordinary DOM
+                    // adapters stream siblings without allocating a child list.
                     if let Some(node) = children.next() {
                         self.tasks.push(Task::Children(children, depth));
                         self.tasks.push(Task::Visit(node, depth));
@@ -88,6 +87,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 Task::MathChildren(mut children, depth) => {
                     if let Some(node) = children.next() {
                         self.tasks.push(Task::MathChildren(children, depth));
+                        // Keep the semantic branch and its surrounding text.
                         if !crate::mathml::is_hidden_alternative(self.dom, node) {
                             self.tasks.push(Task::Visit(node, depth));
                         }
@@ -122,23 +122,20 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.writer().append_block(quote.into(), 2, 2);
                 }
                 Task::EndHeading(level) => {
-                    self.heading_depth = self.heading_depth.saturating_sub(1);
                     let content = self.take_writer().into_string();
-                    let collapsed = content
-                        .lines()
-                        .map(|line| line.trim_matches(crate::writer::is_space))
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let (leading_anchors, title) = split_leading_anchor_spans(&collapsed);
-                    if !leading_anchors.is_empty() {
-                        self.writer()
-                            .append_block(leading_anchors.to_owned().into(), 2, 2);
-                    }
-                    if !title.is_empty() {
-                        let heading = format!("{} {}", "#".repeat(level), title);
+                    if !content.is_empty() {
+                        let heading = format!(
+                            "{} {}",
+                            "#".repeat(level),
+                            content
+                                .lines()
+                                .map(|line| line.trim_matches(crate::writer::is_space))
+                                .filter(|line| !line.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
                         self.writer().append_block(heading.into(), 2, 2);
-                    } else if leading_anchors.is_empty() {
+                    } else {
                         self.writer().boundary(2);
                     }
                 }
@@ -148,6 +145,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     let has_blocks = self.writer().has_blocks;
                     self.writer().append_block(content, before, 2);
                     if before == 1 {
+                        // A nested list at the end keeps its parent item tight;
+                        // following content can still realize a blank-line boundary.
                         self.writer().has_blocks = has_blocks;
                     }
                 }
@@ -195,7 +194,6 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.writer().code_with_edges(&text, preformatted);
                 }
                 Task::EndPre(language) => self.end_pre(language),
-                Task::EndBidi(controls) => self.writer().bidi_controls(controls),
                 Task::EndAriaHidden => {
                     self.aria_hidden_depth = self.aria_hidden_depth.saturating_sub(1);
                 }
@@ -279,8 +277,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             NodeKind::Other => return,
             NodeKind::Element(tag) => tag,
         };
-        if nonrendered_serialized_state(self.dom, node) || is_math_visual_duplicate(self.dom, node)
-        {
+        if nonrendered_serialized_state(self.dom, node) {
             return;
         }
         if self
@@ -319,32 +316,13 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
         }
         match tag {
-            "script" => {
-                if let Some(ty) = self.dom.attribute(node, "type") {
-                    let lower = ty.to_ascii_lowercase();
-                    if lower.starts_with("math/tex") {
-                        let mut tex = String::new();
-                        for child in (self.child_nodes)(self.dom, node) {
-                            if let NodeKind::Text(t) = self.dom.node_kind(child) {
-                                tex.push_str(t);
-                            }
-                        }
-                        let tex = tex.trim();
-                        if !tex.is_empty() {
-                            self.writer()
-                                .raw_math_script(tex, lower.contains("mode=display"));
-                        }
-                    }
-                }
-                return;
-            }
             "math" => {
                 self.emit_anchors_within(node, self.options.max_depth - depth);
                 let markup = crate::mathml::render(self.dom, node, self.options.max_depth - depth);
                 self.writer().inline_html(&markup);
                 return;
             }
-            "head" | "style" | "noscript" | "template" | "title" => return,
+            "head" | "script" | "style" | "noscript" | "template" | "title" => return,
             "br" => {
                 self.writer().hard_break();
                 return;
@@ -375,34 +353,17 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             "del" | "s" | "strike" => self.style(Style::Strike),
             "sup" => self.style(Style::Superscript),
             "sub" => self.style(Style::Subscript),
-            "bdi" | "bdo" => {
-                if let Some((start, end)) = bidi_controls(tag, self.dom.attribute(node, "dir")) {
-                    self.writer().bidi_controls(start);
-                    self.tasks.push(Task::EndBidi(end));
-                }
-            }
             "a" => {
-                let skip_bare_hash_table_toggle = !self.tables.is_empty()
-                    && self
-                        .dom
-                        .attribute(node, "href")
-                        .is_some_and(|h| h.trim() == "#")
-                    && self.dom.children(node).all(|c| {
-                        matches!(self.dom.node_kind(c), NodeKind::Text(t) if t.trim().is_empty())
-                            || matches!(self.dom.node_kind(c), NodeKind::Other)
-                    });
-                if !skip_bare_hash_table_toggle {
-                    if let Some(href) = crate::media::link_href(self.dom, node) {
-                        self.serial += 1;
-                        let serial = self.serial;
-                        let style = Style::Link {
-                            serial,
-                            href,
-                            title: self.dom.attribute(node, "title"),
-                        };
-                        if self.writer().push_style(style) {
-                            self.tasks.push(Task::EndLink(serial));
-                        }
+                if let Some(href) = crate::media::link_href(self.dom, node) {
+                    self.serial += 1;
+                    let serial = self.serial;
+                    let style = Style::Link {
+                        serial,
+                        href,
+                        title: self.dom.attribute(node, "title"),
+                    };
+                    if self.writer().push_style(style) {
+                        self.tasks.push(Task::EndLink(serial));
                     }
                 }
             }
@@ -412,6 +373,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 if let Some(src) = crate::media::source(self.dom, node) {
                     self.writer().image(alt, src, title);
                 } else {
+                    // A failed or absent resource must not erase its textual
+                    // alternative, especially when it is a link's only label.
                     self.writer().text(alt);
                 }
                 return;
@@ -476,10 +439,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.html(node, depth, true);
                     return;
                 }
-                self.writer().boundary(2);
-                self.emit_own_targets(node);
                 self.capture();
-                self.heading_depth += 1;
                 self.writer().heading();
                 self.tasks
                     .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
@@ -503,8 +463,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     crate::html_fallback::needed(self.dom, node, depth, self.options.max_depth);
                 if structural_table
                     && (complex_table
-                        || (self.anchor_targets.has_header_ids()
-                            && crate::anchors::contains_header_id(
+                        || (!self.anchor_targets.is_empty()
+                            && crate::anchors::contains(
                                 self.dom,
                                 node,
                                 self.options.max_depth - depth,
@@ -548,7 +508,10 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
             _ => {}
         }
-        if matches!(tag, "li" | "blockquote") {
+        if matches!(
+            tag,
+            "li" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        ) {
             self.emit_own_targets(node);
         }
         if crate::mathml::primary_alternative(self.dom, node, self.options.max_depth - depth)
@@ -561,20 +524,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             ));
             return;
         }
-        let skip_heading_permalink_fallback = (self.heading_depth > 0
-            && (tag == "button"
-                || (tag == "a"
-                    && self
-                        .dom
-                        .attribute(node, "href")
-                        .is_some_and(|h| h.trim().starts_with('#')))))
-            || (!self.tables.is_empty()
-                && tag == "a"
-                && self
-                    .dom
-                    .attribute(node, "href")
-                    .is_some_and(|h| h.trim() == "#"));
-        if self.aria_hidden_depth == 0 && !skip_heading_permalink_fallback {
+        if self.aria_hidden_depth == 0 {
             if let Some(label) =
                 crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
             {
@@ -632,6 +582,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             if opened {
                 self.writer().end_link(serial);
             } else {
+                // Markdown cannot nest a media link inside a surrounding link.
+                // Retain its destination as text rather than silently losing it.
                 self.writer().text(" (");
                 self.writer().text(href);
                 self.writer().text(")");
@@ -731,6 +683,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         if depth >= self.options.max_depth {
             return;
         }
+        // Hidden line wrappers inside a preformatted block still carry source
+        // text, even when that source happens to look like serialized state.
         if inline && nonrendered_serialized_state(self.dom, node) {
             return;
         }
@@ -740,6 +694,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         match self.dom.node_kind(node) {
             NodeKind::Text(text) => self.raw.push_str(text),
             NodeKind::Element("script" | "style" | "template" | "noscript") => {}
+            // Inline code normalizes line endings to spaces. Keep explicit
+            // breaks without converting descendant formatting into Markdown.
             NodeKind::Element("br") => self.raw.push('\n'),
             NodeKind::Document | NodeKind::Element(_) if depth + 1 < self.options.max_depth => {
                 if !inline
@@ -766,7 +722,11 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             self.writer().boundary(2);
             return;
         }
+        // CommonMark code blocks normalize CRLF/CR and require a closing fence
+        // on its own line. Preserve all other spaces and blank lines verbatim.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // The info string occupies one line. Tilde fences also allow language
+        // names containing backticks without changing the name itself.
         let language = language
             .unwrap_or_default()
             .split(['\r', '\n'])
@@ -791,46 +751,6 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         }
         block.push_str(&fence);
         self.writer().block(block.into(), 2, 2);
-    }
-}
-
-fn split_leading_anchor_spans(text: &str) -> (&str, &str) {
-    let mut rest = text;
-    let mut anchor_end = 0;
-    while let Some(after_open) = rest.strip_prefix("<span id=\"") {
-        let Some(close) = after_open.find("\"></span>") else {
-            break;
-        };
-        let span_len = "<span id=\"".len() + close + "\"></span>".len();
-        anchor_end += span_len;
-        rest = &text[anchor_end..];
-    }
-    (
-        &text[..anchor_end],
-        rest.trim_start_matches(crate::writer::is_space),
-    )
-}
-
-fn bidi_controls(tag: &str, dir: Option<&str>) -> Option<(&'static str, &'static str)> {
-    match tag {
-        "bdi" => Some((
-            match dir {
-                Some(dir) if dir.eq_ignore_ascii_case("ltr") => "\u{2066}",
-                Some(dir) if dir.eq_ignore_ascii_case("rtl") => "\u{2067}",
-                _ => "\u{2068}",
-            },
-            "\u{2069}",
-        )),
-        "bdo" => match dir {
-            Some(dir) if dir.eq_ignore_ascii_case("ltr") => {
-                Some(("\u{2068}\u{202d}", "\u{202c}\u{2069}"))
-            }
-            Some(dir) if dir.eq_ignore_ascii_case("rtl") => {
-                Some(("\u{2068}\u{202e}", "\u{202c}\u{2069}"))
-            }
-            _ => None,
-        },
-        _ => None,
     }
 }
 

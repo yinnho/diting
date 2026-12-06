@@ -456,6 +456,8 @@ impl Page {
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
         let mut current_body = body.to_string();
+        let mut visited_client_urls = std::collections::HashSet::new();
+        visited_client_urls.insert(current_url.clone());
         // This cap counts documents in a JS-initiated navigation chain
         // (location/form hops), not HTTP 3xx redirects — those are budgeted
         // separately (20) by the net client. The low default is right: it is
@@ -471,7 +473,25 @@ impl Page {
         for chain in 0..chain_limit {
             self.navigate_single(&current_url, wait_until, &current_method, &current_body)
                 .await?;
-            if let Some((next_url, next_method, next_body)) = self.take_pending_navigation() {
+            visited_client_urls.insert(self.url_string());
+            let mut next_hop = self.take_pending_navigation();
+            if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
+                if let Some((delay_secs, meta_target)) = self.pending_meta_refresh_redirect() {
+                    if !visited_client_urls.contains(&meta_target) {
+                        if delay_secs > 0.0 {
+                            let wait_ms = ((delay_secs * 1000.0) as u64).min(1_000);
+                            if wait_ms > 0 {
+                                self.settle(wait_ms).await;
+                            }
+                            next_hop = self.take_pending_navigation();
+                        }
+                        if next_hop.is_none() {
+                            next_hop = Some((meta_target, "GET".to_string(), String::new()));
+                        }
+                    }
+                }
+            }
+            if let Some((next_url, next_method, next_body)) = next_hop {
                 if cross_scheme_to_file(&current_url, &next_url) {
                     // SOP gate. A web page must not be able to drive
                     // a navigation to file:// and then read the loaded
@@ -487,14 +507,14 @@ impl Page {
                     break;
                 }
                 tracing::info!(
-                    "JS-triggered navigation chain: {} {} -> {}",
+                    "client-triggered navigation chain: {} {} -> {}",
                     current_method,
                     current_url,
                     next_url
                 );
                 // The chain step is document-initiated: the new document sees
                 // the strict-origin-when-cross-origin referrer of this one.
-                let referrer = Url::parse(&current_url)
+                let referrer = Url::parse(&self.url_string())
                     .ok()
                     .and_then(|src| {
                         Url::parse(&next_url).ok().map(|dst| {
@@ -503,6 +523,7 @@ impl Page {
                     })
                     .unwrap_or_default();
                 self.draft().set_referrer(&referrer);
+                visited_client_urls.insert(next_url.clone());
                 current_url = next_url;
                 current_method = next_method;
                 current_body = next_body;

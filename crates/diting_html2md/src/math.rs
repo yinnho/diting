@@ -303,3 +303,101 @@ fn html_start(ch: char, next: Option<char>) -> bool {
     ch == '<'
         && next.is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::spans_counted;
+
+    #[test]
+    fn math_scan_work_is_linear_for_backslashes_and_unclosed_delimiters() {
+        for text in ["\\\\".repeat(8_192), "\\(x ".repeat(4_096)] {
+            let mut steps = 0;
+            let _ = spans_counted(&text, &mut steps);
+            assert!(
+                steps <= text.len(),
+                "{steps} steps for {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_unclosed_and_valid_math_is_scanned_once() {
+        for size in [256, 512, 1024, 2048] {
+            let text = r"\( $x_i$ ".repeat(size);
+            let mut steps = 0;
+            let spans = spans_counted(&text, &mut steps);
+            assert_eq!(spans.len(), size);
+            assert!(
+                steps <= text.len(),
+                "{steps} steps for {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn copy_measurement_and_iterative_drop_stay_linear() {
+        let before = "x".repeat(128);
+        let after = "y".repeat(128);
+        let dom = diting_dom::parse_html(&format!(
+            "{}leaf{}",
+            format!("<table><tr><th>H</th></tr><tr><td>{before}").repeat(64),
+            format!("{after}</td></tr></table>").repeat(64)
+        ));
+        let view = dom.read_view();
+        struct V<'a>(&'a diting_dom::DomReadView<'a>);
+        impl crate::Dom for V<'_> {
+            type NodeId = diting_dom::NodeId;
+            fn node_kind(&self, id: Self::NodeId) -> crate::NodeKind<'_> {
+                match &self.0.get(id).unwrap().data {
+                    diting_dom::NodeData::Document | diting_dom::NodeData::DocumentFragment => {
+                        crate::NodeKind::Document
+                    }
+                    diting_dom::NodeData::Element { name, .. } => {
+                        crate::NodeKind::Element(name.local.as_str())
+                    }
+                    diting_dom::NodeData::Text { contents } => {
+                        crate::NodeKind::Text(contents.as_str())
+                    }
+                    _ => crate::NodeKind::Other,
+                }
+            }
+            fn first_child(&self, id: Self::NodeId) -> Option<Self::NodeId> {
+                self.0.get(id)?.first_child
+            }
+            fn next_sibling(&self, id: Self::NodeId) -> Option<Self::NodeId> {
+                self.0.get(id)?.next_sibling
+            }
+            fn attribute(&self, id: Self::NodeId, name: &str) -> Option<&str> {
+                self.0.get(id)?.get_attribute(name)
+            }
+        }
+        let conv = crate::Converter::new(crate::Options {
+            max_depth: usize::MAX,
+            ..crate::Options::default()
+        });
+        let (actual, copied) =
+            crate::output::measure_copies(|| conv.convert(&V(&view), view.document()));
+        assert!(
+            copied <= 2 * actual.len(),
+            "copied={copied} len={}",
+            actual.len()
+        );
+
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let mut output = crate::output::Output::from("leaf".to_owned());
+                for _ in 0..20_000 {
+                    let mut parent = crate::output::Output::default();
+                    parent.append(output);
+                    output = parent;
+                }
+                drop(output);
+            })
+            .expect("spawn small-stack test")
+            .join()
+            .expect("dropping fragments should be iterative");
+    }
+}

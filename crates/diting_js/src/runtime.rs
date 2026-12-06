@@ -37,6 +37,7 @@ pub use watchdog::{is_zombie_thread, set_zombie_thread_for_test, spawn_watchdog,
 mod eval_code;
 // Expression evaluation and the V8-value-to-JSON conversion.
 mod eval;
+pub use eval::RuntimeReadiness;
 
 // The Chrome RemoteObject wire shapes (number spelling, info_from_json/meta
 // constructors) — split from the module root (god-file ratchet).

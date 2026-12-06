@@ -261,7 +261,7 @@ fn computed_box(
             .into(),
         ),
         "display" => {
-            if s.display_from_ua {
+            if s.display_from_ua && s.display != Some(Display::None) {
                 if let Some(ua) = ua_display_cssom(cssom_tag) {
                     return Some(Some(ua.to_string()));
                 }

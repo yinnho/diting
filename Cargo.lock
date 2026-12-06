@@ -824,6 +824,7 @@ dependencies = [
 name = "diting_html2md"
 version = "0.12.1"
 dependencies = [
+ "diting_dom",
  "icu_properties",
 ]
 

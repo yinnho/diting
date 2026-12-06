@@ -93,7 +93,7 @@ fn strong_dir_of_char(c: char) -> Option<TextDirection> {
 /// rank table is per-thread parse state, so a memo of cascade output keys
 /// on these alongside the rules themselves.
 pub fn rule_layer_ranks(rules: &[ParsedRule]) -> Vec<u32> {
-    rules.iter().map(|r| layers::rank(r.layer)).collect()
+    rules.iter().map(|r| layers::baked_rank(r.layer)).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,23 +115,46 @@ pub fn cascade_element(
         list_style_type: ua_list_style(tag),
         ..Default::default()
     };
-    // HTML UA: `dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }`.
-    // The seed is still a UA value, so a later author `display` replaces it and clears
-    // `display_from_ua`. An open dialog or showing popover keeps the block default.
+    // HTML UA & presentational hints:
+    // - `dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }`
+    // - `[hidden]:not([hidden="until-found" i]) { display: none }`
+    // - `[hidden="until-found" i] { content-visibility: hidden }`
+    // Seeded before author rules so author `display` / `content-visibility` can override.
     let is_dialog = tag.eq_ignore_ascii_case("dialog");
-    let (has_open_attr, has_popover_attr) = tree
+    let is_input = tag.eq_ignore_ascii_case("input");
+    let is_audio = tag.eq_ignore_ascii_case("audio");
+    let (
+        has_open_attr,
+        has_popover_attr,
+        hidden_presentational,
+        hidden_until_found,
+        is_input_hidden,
+        has_controls_attr,
+    ) = tree
         .with_node(node_id, |n| {
+            let hidden = n.get_attribute("hidden");
+            let until_found = hidden.is_some_and(|v| v.trim().eq_ignore_ascii_case("until-found"));
+            let input_hidden = is_input
+                && n.get_attribute("type")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"));
             (
                 n.get_attribute("open").is_some(),
                 n.get_attribute("popover").is_some(),
+                hidden.is_some() && !until_found,
+                until_found,
+                input_hidden,
+                is_audio && n.get_attribute("controls").is_some(),
             )
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false, false, false, false));
     let closed_dialog = is_dialog && !has_open_attr;
     let closed_popover =
         has_popover_attr && !(is_dialog && has_open_attr) && !tree.is_popover_open(node_id);
-    if closed_dialog || closed_popover {
+    if closed_dialog || closed_popover || hidden_presentational {
         style.display = Some(Display::None);
+    }
+    if hidden_until_found {
+        style.content_visibility = Some(crate::style_kw::ContentVisibility::Hidden);
     }
     if let Some((px, line)) = ua_border(tag) {
         style.border_width.top = Some(Length::Px(px));
@@ -277,7 +300,7 @@ pub fn cascade_element(
             declarations: &rule.declarations,
             specificity: *spec,
             source_order: order,
-            layer_rank: layers::rank(rule.layer),
+            layer_rank: layers::baked_rank(rule.layer),
         })
         .collect();
     candidates.sort_by_key(|c| (c.layer_rank, c.specificity, c.source_order));
@@ -473,6 +496,15 @@ pub fn cascade_element(
     }
     if let Some(inline) = inline_css {
         apply_declarations_importance(&mut style, inline, &fonts, Importance::Important, parent);
+    }
+    // HTML UA `!important`: `input[type="hidden" i]` and `audio:not([controls])`
+    // always compute `display: none` regardless of author `display` rules.
+    if is_input_hidden || (is_audio && !has_controls_attr) {
+        style.display = Some(Display::None);
+        style.display_from_ua = false;
+        style.display_contents = false;
+        style.display_inline_grid = false;
+        style.display_inline_list_item = false;
     }
 
     style

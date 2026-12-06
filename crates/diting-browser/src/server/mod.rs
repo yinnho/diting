@@ -3,9 +3,8 @@
 //! Split by **job** (not line count):
 //! - [`browser`] — jar / factory / cookie normalize / V8 host thread
 //! - [`fetch`] — do_fetch / do_click / do_eval, plus its helpers by job:
-//!   [`challenge`] ride-out, [`fetch_text`] rendered-text read,
-//!   [`fetch_documents`] PDF/DOCX bytes → text, [`fetch_facts`] response
-//!   facts, [`fetch_splice`] markdown splice, [`route_fallback`] route seams
+//!   [`challenge`] ride-out, [`fetch_documents`] PDF/DOCX bytes → text,
+//!   [`fetch_facts`] response facts, [`route_fallback`] route seams
 //! - [`outputs`] — do_screenshot / do_video / do_pdf (`screenshot` feature)
 //! - [`search`] — do_search + cache + engine health
 //!
@@ -25,10 +24,6 @@ mod fetch_documents;
 /// Response facts for [`fetch`]: media manifest, layout geometry,
 /// resource rows.
 mod fetch_facts;
-mod fetch_splice;
-/// Rendered-text read for [`fetch`]: empty-text grace, SPA-shell probes, the
-/// innerText read.
-mod fetch_text;
 #[cfg(feature = "screenshot")]
 mod outputs;
 /// Salvage PDF → text (benchmark document column): linear object scan +
