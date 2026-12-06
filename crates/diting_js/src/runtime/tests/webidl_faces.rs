@@ -3617,3 +3617,87 @@ fn select_add_into_optgroup_and_option_constructor_selectedness() {
         })
     );
 }
+
+#[test]
+fn platform_proxies_preserve_brand_while_author_proxies_reject_without_traps() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><form id='f' class='a'><input name='x'></form></body></html>",
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const form = document.getElementById('f');
+                // 1. Platform Proxy wrappers (<form>, classList, attributes, style, localStorage)
+                //    must pass WebIDL brand/receiver checks seamlessly.
+                const io = new IntersectionObserver(() => {});
+                io.observe(form);
+                io.unobserve(form);
+                const ro = new ResizeObserver(() => {});
+                ro.observe(form);
+                ro.unobserve(form);
+                const hasClassA = DOMTokenList.prototype.contains.call(form.classList, 'a');
+                const idAttr = NamedNodeMap.prototype.getNamedItem.call(form.attributes, 'id').value;
+                CSSStyleDeclaration.prototype.setProperty.call(form.style, 'color', 'rgb(1, 2, 3)');
+                const formColor = CSSStyleDeclaration.prototype.getPropertyValue.call(form.style, 'color');
+                Storage.prototype.setItem.call(localStorage, 'px_k', 'px_v');
+                const lsVal = Storage.prototype.getItem.call(localStorage, 'px_k');
+                Storage.prototype.removeItem.call(localStorage, 'px_k');
+
+                // 2. Author new Proxy(...) and revoked Proxy must NOT carry native platform
+                //    identity and must be rejected BEFORE invoking any Proxy traps.
+                let traps = 0;
+                const trapHandler = {
+                    get() { traps++; throw new Error('trap get invoked'); },
+                    getPrototypeOf() { traps++; throw new Error('trap getPrototypeOf invoked'); },
+                };
+                const authorForm = new Proxy(form, trapHandler);
+                const authorTokenList = new Proxy(form.classList, trapHandler);
+                const authorAttrs = new Proxy(form.attributes, trapHandler);
+                const authorStyle = new Proxy(form.style, trapHandler);
+                const { proxy: revokedForm, revoke } = Proxy.revocable(form, trapHandler);
+                revoke();
+
+                const checkTypeErr = fn => {
+                    try { fn(); return false; }
+                    catch (e) { return e instanceof TypeError; }
+                };
+                const rejIo = checkTypeErr(() => io.observe(authorForm));
+                const rejRo = checkTypeErr(() => ro.observe(authorForm));
+                const rejRevoked = checkTypeErr(() => io.observe(revokedForm));
+                const rejTokenList = checkTypeErr(() => DOMTokenList.prototype.contains.call(authorTokenList, 'a'));
+                const rejAttrs = checkTypeErr(() => NamedNodeMap.prototype.getNamedItemNS.call(authorAttrs, null, 'id'));
+                const rejStyle = checkTypeErr(() => CSSStyleDeclaration.prototype.getPropertyValue.call(authorStyle, 'color'));
+
+                return {
+                    hasClassA,
+                    idAttr,
+                    formColor,
+                    lsVal,
+                    traps,
+                    rejIo,
+                    rejRo,
+                    rejRevoked,
+                    rejTokenList,
+                    rejAttrs,
+                    rejStyle,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "hasClassA": true,
+            "idAttr": "f",
+            "formColor": "rgb(1, 2, 3)",
+            "lsVal": "px_v",
+            "traps": 0,
+            "rejIo": true,
+            "rejRo": true,
+            "rejRevoked": true,
+            "rejTokenList": true,
+            "rejAttrs": true,
+            "rejStyle": true,
+        })
+    );
+}

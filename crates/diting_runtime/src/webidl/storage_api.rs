@@ -41,7 +41,10 @@ pub(crate) fn storage_external_refs() -> [RawCb; 17] {
 // Storage + StorageEvent + localStorage / sessionStorage
 // ---------------------------------------------------------------------------
 
-fn storage_origin(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> Option<String> {
+pub(super) fn storage_origin(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+) -> Option<String> {
     let lk = v8::String::new(scope, "location").unwrap();
     let loc = Local::<v8::Object>::try_from(global.get(scope, lk.into())?).ok()?;
     let ok = v8::String::new(scope, "origin").unwrap();
@@ -161,11 +164,6 @@ fn storage_notify(
     old_val: Option<&str>,
     new_val: Option<&str>,
 ) {
-    if let Some(k) = key {
-        if k.starts_with("__diting_idb__") {
-            return;
-        }
-    }
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     let area: Local<v8::Value> = {
@@ -1029,7 +1027,7 @@ fn create_storage_proxy<'s>(
             let _ = handler.set(scope, k.into(), f.into());
         }
     }
-    let proxy = v8::Proxy::new(scope, target, handler)?;
+    let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
     let proxy_obj: Local<v8::Object> = proxy.into();
     wm_set(scope, storage_wm, proxy_obj.into(), backing.into());
     Some(proxy_obj)

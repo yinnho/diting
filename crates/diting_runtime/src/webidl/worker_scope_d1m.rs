@@ -440,7 +440,7 @@ pub(super) fn worker_self_proxy<'s>(
     set_prop(scope, handler, "get", f_get.into());
     set_prop(scope, handler, "set", f_set.into());
     set_prop(scope, handler, "deleteProperty", f_del.into());
-    v8::Proxy::new(scope, target, handler)
+    super::dispatch::new_platform_proxy(scope, target, handler)
         .map(Local::<v8::Object>::from)
         .unwrap_or(target)
 }

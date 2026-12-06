@@ -184,6 +184,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         storage::op_set_cookie(),
         storage::op_storage_read(),
         storage::op_storage_write(),
+        storage::op_idb_read(),
+        storage::op_idb_write(),
         nav::op_navigate(),
         nav::op_history_jump_to(),
         nav::op_binding_called(),

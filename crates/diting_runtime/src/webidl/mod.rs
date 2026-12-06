@@ -44,6 +44,8 @@ pub mod console_img_d1g;
 pub mod convert;
 pub mod crypto_asym_d1p;
 pub mod crypto_cipher_kdf_d1p;
+pub mod crypto_import_export_d1p;
+pub mod crypto_kem_d1p;
 pub mod crypto_keys_d1p;
 pub mod crypto_sign_gen_d1p;
 pub mod crypto_subtle_d1p;

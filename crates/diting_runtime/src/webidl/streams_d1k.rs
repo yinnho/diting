@@ -13,7 +13,7 @@ use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::streams_wt_d1k::{
     cb_rs_ctrl_ctor, cb_rs_ctrl_desired, cb_rs_ctrl_method, cb_rs_reader_closed, cb_rs_reader_ctor,
     cb_rs_reader_method, cb_ts_ctor, cb_ws_ctor, cb_ws_ctrl_ctor, cb_ws_ctrl_error, cb_ws_locked,
-    cb_ws_method, install_writable_transform,
+    cb_ws_method, handle_tee_runtime_cb, install_writable_transform,
 };
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
 
@@ -39,7 +39,7 @@ pub(crate) fn streams_d1k_external_refs() -> [RawCb; 16] {
 }
 
 // Shared Streams WeakMap slot layout (Array len 3):
-// 0: rs_state WeakMap (ReadableStream -> Array[source, queue, closed, errored, locked, pullBusy, pendingReads, controller])
+// 0: rs_state WeakMap (ReadableStream -> Array[source, queue, closed, errored, locked, pulling, pendingReads, controller, closedBox, pullAgain])
 // 1: rs_stream WeakMap (Controller | Reader -> ReadableStream)
 // 2: ws_state WeakMap (WritableStream -> Array[sink, locked, controller])
 
@@ -339,6 +339,8 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
                     let item = mk_iter_res(scope, chunk, false);
                     let undef: Local<v8::Value> = v8::undefined(scope).into();
                     let _ = res.call(scope, undef, &[item.into()]);
+                    let global = scope.get_current_context().global(scope);
+                    rs_pull_if_needed(scope, global, rec);
                     return;
                 }
             }
@@ -350,6 +352,75 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
     {
         let len = q.length();
         q.set_index(scope, len, chunk);
+    }
+}
+
+pub(crate) fn rs_pull_if_needed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+) {
+    if rec
+        .get_index(scope, 2)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let has_demand = rec
+        .get_index(scope, 6)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .is_some_and(|p| p.length() > 0);
+    if !has_demand {
+        return;
+    }
+    let has_pull = rec
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|s| get_prop(scope, s, "pull"))
+        .is_some_and(|v| v.is_function());
+    if !has_pull {
+        return;
+    }
+    if rec
+        .get_index(scope, 5)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        let tv = v8::Boolean::new(scope, true);
+        rec.set_index(scope, 9, tv.into());
+        return;
+    }
+    let tv = v8::Boolean::new(scope, true);
+    let fv = v8::Boolean::new(scope, false);
+    rec.set_index(scope, 5, tv.into());
+    rec.set_index(scope, 9, fv.into());
+    let Some(pr) =
+        p_resolve(scope, global, None).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        rec.set_index(scope, 5, fv.into());
+        return;
+    };
+    let c1 = v8::Array::new(scope, 2);
+    let k1 = v8::Integer::new(scope, 1);
+    c1.set_index(scope, 0, k1.into());
+    c1.set_index(scope, 1, rec.into());
+    let f1 = mk_fn(scope, cb_stream_runtime_cb, "", 0, c1.into());
+
+    let c2 = v8::Array::new(scope, 2);
+    let k2 = v8::Integer::new(scope, 2);
+    c2.set_index(scope, 0, k2.into());
+    c2.set_index(scope, 1, rec.into());
+    let f2 = mk_fn(scope, cb_stream_runtime_cb, "", 0, c2.into());
+
+    let c3 = v8::Array::new(scope, 2);
+    let k3 = v8::Integer::new(scope, 3);
+    c3.set_index(scope, 0, k3.into());
+    c3.set_index(scope, 1, rec.into());
+    let f3 = mk_fn(scope, cb_stream_runtime_cb, "", 1, c3.into());
+
+    if let Some(p1) = call_method(scope, pr, "then", &[f1.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = call_method(scope, p1, "then", &[f2.into(), f3.into()]);
     }
 }
 
@@ -410,27 +481,14 @@ pub(crate) unsafe extern "C" fn cb_stream_runtime_cb(info: *const FunctionCallba
                 return;
             };
             let fv = v8::Boolean::new(scope, false);
+            let pull_again = rec
+                .get_index(scope, 9)
+                .is_some_and(|v| v.boolean_value(scope));
             rec.set_index(scope, 5, fv.into());
-            if let Some(q) = rec
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                if q.length() > 0 {
-                    let v = call_method(scope, q.into(), "shift", &[])
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    rv.set(mk_iter_res(scope, v, false).into());
-                    return;
-                }
+            rec.set_index(scope, 9, fv.into());
+            if pull_again {
+                rs_pull_if_needed(scope, global, rec);
             }
-            if let Some(err) = rec
-                .get_index(scope, 3)
-                .filter(|v| !v.is_null_or_undefined())
-            {
-                scope.throw_exception(err);
-                return;
-            }
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            rv.set(mk_iter_res(scope, undef, true).into());
         }
         3 => {
             let Some(rec) = ctx
@@ -441,10 +499,8 @@ pub(crate) unsafe extern "C" fn cb_stream_runtime_cb(info: *const FunctionCallba
             };
             let fv = v8::Boolean::new(scope, false);
             rec.set_index(scope, 5, fv.into());
+            rec.set_index(scope, 9, fv.into());
             ctrl_error_impl(scope, rec, args.get(0));
-            if let Some(err) = rec.get_index(scope, 3) {
-                scope.throw_exception(err);
-            }
         }
         4 => {
             let Some(rec) = ctx
@@ -862,110 +918,9 @@ pub(crate) unsafe extern "C" fn cb_stream_runtime_cb(info: *const FunctionCallba
                 _ => {}
             }
         }
-        15 => {
-            // tee branch pull: ctx = [15, teeState]
-            let Some(ts) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
-                return;
-            };
-            if ts
-                .get_index(scope, 3)
-                .is_some_and(|v| v.boolean_value(scope))
-            {
-                if let Some(p) = p_resolve(scope, global, None) {
-                    rv.set(p);
-                }
-                return;
-            }
-            let Some(reader) = ts
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let tv = v8::Boolean::new(scope, true);
-            ts.set_index(scope, 3, tv.into());
-            let Some(rp) = call_method(scope, reader, "read", &[])
-                .and_then(|v| p_resolve(scope, global, Some(v)))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let c_ok = v8::Array::new(scope, 2);
-            let k16 = v8::Integer::new(scope, 16);
-            c_ok.set_index(scope, 0, k16.into());
-            c_ok.set_index(scope, 1, ts.into());
-            let f_ok = mk_fn(scope, cb_stream_runtime_cb, "", 1, c_ok.into());
-
-            let c_er = v8::Array::new(scope, 2);
-            let k17 = v8::Integer::new(scope, 17);
-            c_er.set_index(scope, 0, k17.into());
-            c_er.set_index(scope, 1, ts.into());
-            let f_er = mk_fn(scope, cb_stream_runtime_cb, "", 1, c_er.into());
-
-            if let Some(p2) = call_method(scope, rp, "then", &[f_ok.into(), f_er.into()]) {
-                rv.set(p2);
-            }
-        }
-        16 => {
-            // tee read fulfilled: ctx = [16, teeState]
-            let Some(ts) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
-                return;
-            };
-            let fv = v8::Boolean::new(scope, false);
-            ts.set_index(scope, 3, fv.into());
-            let res_o = Local::<v8::Object>::try_from(args.get(0)).ok();
-            let done = res_o
-                .and_then(|o| get_prop(scope, o, "done"))
-                .is_some_and(|v| v.boolean_value(scope));
-            let c1 = ts
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let c2 = ts
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            if done {
-                if let Some(c) = c1 {
-                    let _ = call_method(scope, c, "close", &[]);
-                }
-                if let Some(c) = c2 {
-                    let _ = call_method(scope, c, "close", &[]);
-                }
-            } else {
-                let val = res_o
-                    .and_then(|o| get_prop(scope, o, "value"))
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                if let Some(c) = c1 {
-                    let _ = call_method(scope, c, "enqueue", &[val]);
-                }
-                if let Some(c) = c2 {
-                    let _ = call_method(scope, c, "enqueue", &[val]);
-                }
-            }
-        }
-        17 => {
-            // tee read rejected: ctx = [17, teeState]
-            let Some(ts) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
-                return;
-            };
-            let fv = v8::Boolean::new(scope, false);
-            ts.set_index(scope, 3, fv.into());
-            let err = args.get(0);
-            for i in [1u32, 2u32] {
-                if let Some(c) = ts
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = call_method(scope, c, "error", &[err]);
-                }
+        15 | 16 | 17 | 19 => {
+            if let Some(res) = handle_tee_runtime_cb(scope, global, ctx, kind, &args) {
+                rv.set(res);
             }
         }
         18 => {
@@ -1006,7 +961,7 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
         ctrl.set_prototype(scope, p);
     }
 
-    let rec = v8::Array::new(scope, 9);
+    let rec = v8::Array::new(scope, 10);
     let q = v8::Array::new(scope, 0);
     let fv = v8::Boolean::new(scope, false);
     let nv = v8::null(scope);
@@ -1020,6 +975,7 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 6, pend.into());
     rec.set_index(scope, 7, ctrl.into());
     rec.set_index(scope, 8, nv.into());
+    rec.set_index(scope, 9, fv.into());
 
     if let (Some(wm_rs), Some(wm_aux)) =
         (st_wm(scope, global, slot, 0), st_wm(scope, global, slot, 1))
@@ -1212,21 +1168,45 @@ unsafe extern "C" fn cb_rs_method(info: *const FunctionCallbackInfo) {
         }
         // 4: tee()
         4 => {
-            let Some(rs_ctor) = get_prop(scope, global, "ReadableStream")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let (Some(rs_ctor), Some(p_ctor)) = (
+                get_prop(scope, global, "ReadableStream")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                get_prop(scope, global, "Promise")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) else {
                 return;
             };
             let Some(reader) = call_method(scope, this, "getReader", &[]) else {
                 return;
             };
-            let tee_st = v8::Array::new(scope, 4);
+            let cbox = v8::Array::new(scope, 3);
+            let ec = v8::Array::new(scope, 2);
+            let k18 = v8::Integer::new(scope, 18);
+            ec.set_index(scope, 0, k18.into());
+            ec.set_index(scope, 1, cbox.into());
+            let exec = mk_fn(scope, cb_stream_runtime_cb, "", 2, ec.into());
+            if let Some(cp) = p_ctor.new_instance(scope, &[exec.into()]) {
+                cbox.set_index(scope, 0, cp.into());
+            }
+            let tee_st = v8::Array::new(scope, 14);
             let nv = v8::null(scope);
             let fv = v8::Boolean::new(scope, false);
+            let undef = v8::undefined(scope);
+            let slot_v = v8::Integer::new(scope, slot);
             tee_st.set_index(scope, 0, reader);
             tee_st.set_index(scope, 1, nv.into());
             tee_st.set_index(scope, 2, nv.into());
             tee_st.set_index(scope, 3, fv.into());
+            tee_st.set_index(scope, 4, fv.into());
+            tee_st.set_index(scope, 5, fv.into());
+            tee_st.set_index(scope, 6, fv.into());
+            tee_st.set_index(scope, 7, undef.into());
+            tee_st.set_index(scope, 8, undef.into());
+            tee_st.set_index(scope, 9, cbox.into());
+            tee_st.set_index(scope, 10, nv.into());
+            tee_st.set_index(scope, 11, nv.into());
+            tee_st.set_index(scope, 12, fv.into());
+            tee_st.set_index(scope, 13, slot_v.into());
             let pair = v8::Array::new(scope, 2);
             for i in 0..2 {
                 let sctx = v8::Array::new(scope, 3);
@@ -1239,12 +1219,20 @@ unsafe extern "C" fn cb_rs_method(info: *const FunctionCallbackInfo) {
                 let k15 = v8::Integer::new(scope, 15);
                 pctx.set_index(scope, 0, k15.into());
                 pctx.set_index(scope, 1, tee_st.into());
+                let cctx = v8::Array::new(scope, 3);
+                let k19 = v8::Integer::new(scope, 19);
+                cctx.set_index(scope, 0, k19.into());
+                cctx.set_index(scope, 1, tee_st.into());
+                cctx.set_index(scope, 2, bi.into());
                 let src = v8::Object::new(scope);
                 let sf = mk_fn(scope, cb_stream_runtime_cb, "start", 1, sctx.into());
                 let pf = mk_fn(scope, cb_stream_runtime_cb, "pull", 1, pctx.into());
+                let cf = mk_fn(scope, cb_stream_runtime_cb, "cancel", 1, cctx.into());
                 set_prop(scope, src, "start", sf.into());
                 set_prop(scope, src, "pull", pf.into());
+                set_prop(scope, src, "cancel", cf.into());
                 if let Some(rs) = rs_ctor.new_instance(scope, &[src.into()]) {
+                    tee_st.set_index(scope, 10 + i, rs.into());
                     pair.set_index(scope, i, rs.into());
                 }
             }

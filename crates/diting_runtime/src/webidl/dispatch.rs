@@ -216,9 +216,90 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
         .collect()
 }
 
-/// O(1) unforgeable Euler-interval brand check against V8 internal field 0.
 #[inline]
-pub fn is_brand(
+fn platform_proxy_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:platform_proxy",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+/// Construct a Diting-owned platform `v8::Proxy` whose handler carries an
+/// unforgeable private marker. Only proxies created here share their target's
+/// WebIDL brand/prototype identity; author `new Proxy(obj, handler)` and
+/// revoked proxies are rejected without invoking any JS traps.
+#[inline]
+pub(crate) fn new_platform_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'s, v8::Object>,
+    handler: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Proxy>> {
+    if !handler.is_proxy() {
+        let key = platform_proxy_priv_key(scope);
+        if handler.has_private(scope, key) != Some(true) {
+            let tv = v8::Boolean::new(scope, true);
+            let _ = handler.set_private(scope, key, tv.into());
+        }
+    }
+    v8::Proxy::new(scope, target, handler)
+}
+
+/// Mark a reusable internal Proxy handler object as platform-owned before
+/// wrapping targets via `v8::Proxy::new` / `new_platform_proxy`.
+#[inline]
+pub(crate) fn mark_platform_proxy_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    handler: Local<'_, v8::Object>,
+) {
+    if !handler.is_proxy() {
+        let key = platform_proxy_priv_key(scope);
+        if handler.has_private(scope, key) != Some(true) {
+            let tv = v8::Boolean::new(scope, true);
+            let _ = handler.set_private(scope, key, tv.into());
+        }
+    }
+}
+
+/// Resolve a JS object to its native WebIDL backing object:
+/// - Ordinary (non-Proxy) objects return `Some(obj)`.
+/// - Diting-owned platform Proxies unwrap to their underlying target without
+///   invoking JS traps.
+/// - Author `new Proxy(...)` and revoked Proxies return `None` without
+///   invoking any `getPrototypeOf` / `get` traps.
+#[inline]
+pub fn unwrap_platform_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let mut obj = Local::new(scope, obj);
+    let mut hops = 0u8;
+    while obj.is_proxy() {
+        if hops >= 2 {
+            return None;
+        }
+        hops += 1;
+        let proxy = Local::<v8::Proxy>::try_from(obj).ok()?;
+        if proxy.is_revoked() {
+            return None;
+        }
+        let handler = Local::<v8::Object>::try_from(proxy.get_handler(scope)).ok()?;
+        if handler.is_proxy() {
+            return None;
+        }
+        let key = platform_proxy_priv_key(scope);
+        if handler.has_private(scope, key) != Some(true) {
+            return None;
+        }
+        obj = Local::<v8::Object>::try_from(proxy.get_target(scope)).ok()?;
+    }
+    Some(obj)
+}
+
+#[inline]
+fn is_brand_unwrapped(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<v8::Object>,
     brand_id: u16,
@@ -239,13 +320,30 @@ pub fn is_brand(
     b >= i32::from(brand_id) && b <= i32::from(subtree_end)
 }
 
+/// O(1) unforgeable Euler-interval brand check against V8 internal field 0.
+#[inline]
+pub fn is_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    brand_id: u16,
+    subtree_end: u16,
+) -> bool {
+    let Some(obj) = unwrap_platform_proxy(scope, obj) else {
+        return false;
+    };
+    is_brand_unwrapped(scope, obj, brand_id, subtree_end)
+}
+
 #[inline]
 pub fn is_iface_instance(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<v8::Object>,
     iface: &IfaceDesc,
 ) -> bool {
-    if is_brand(scope, obj, iface.brand_id, iface.subtree_end) {
+    let Some(obj) = unwrap_platform_proxy(scope, obj) else {
+        return false;
+    };
+    if is_brand_unwrapped(scope, obj, iface.brand_id, iface.subtree_end) {
         return true;
     }
     // Transitional Phase B fallback: for legacy JS-constructed classes patched
@@ -303,7 +401,8 @@ pub fn read_handle(
     brand_id: u16,
     subtree_end: u16,
 ) -> Option<u32> {
-    if obj.internal_field_count() < 2 || !is_brand(scope, obj, brand_id, subtree_end) {
+    let obj = unwrap_platform_proxy(scope, obj)?;
+    if obj.internal_field_count() < 2 || !is_brand_unwrapped(scope, obj, brand_id, subtree_end) {
         return None;
     }
     let raw = obj.get_internal_field(scope, 1)?;
@@ -390,6 +489,7 @@ fn read_slots(
     iface: &IfaceDesc,
     slots: &[SlotDesc],
 ) -> Option<Vec<SlotVal>> {
+    let obj = unwrap_platform_proxy(scope, obj)?;
     if !is_iface_instance(scope, obj, iface) {
         return None;
     }

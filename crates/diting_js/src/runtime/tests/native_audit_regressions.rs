@@ -1200,3 +1200,81 @@ async fn webgl_program_params_native_scheduler_then_and_fetch_null_body_204() {
     assert_eq!(v["bodyIsNull"], true, "{v}");
     assert_eq!(v["textEmpty"], true, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn streams_async_pull_fifo_and_response_clone_tee() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. Async pull + Response.clone() (tee) read concurrently must not drop chunks
+                let step = 0;
+                const asyncBytes = new ReadableStream({
+                    async pull(c) {
+                        await new Promise(r => setTimeout(r, 2));
+                        step++;
+                        if (step === 1) c.enqueue(new TextEncoder().encode('hello '));
+                        else if (step === 2) c.enqueue(new TextEncoder().encode('world'));
+                        else c.close();
+                    }
+                });
+                const r1 = new Response(asyncBytes);
+                const r2 = r1.clone();
+                const [b1, b2] = await Promise.all([r1.bytes(), r2.bytes()]);
+                b1[0] = 0x58; // mutating branch 1 buffer must not corrupt branch 2
+                const dec = new TextDecoder();
+                const t1 = dec.decode(b1);
+                const t2 = dec.decode(b2);
+
+                // 2. Pipelined concurrent reader.read() calls preserve strict FIFO order
+                let pStep = 0;
+                const fifoRs = new ReadableStream({
+                    async pull(c) {
+                        await Promise.resolve();
+                        pStep++;
+                        if (pStep <= 3) c.enqueue('c' + pStep);
+                        else c.close();
+                    }
+                });
+                const fr = fifoRs.getReader();
+                const [x1, x2, x3, x4] = await Promise.all([
+                    fr.read(), fr.read(), fr.read(), fr.read()
+                ]);
+
+                // 3. Dual-branch tee() cancel propagates [r1, r2] to underlying source
+                let cancelReason = null;
+                const cancelRs = new ReadableStream({
+                    cancel(r) { cancelReason = r; }
+                });
+                const [cb1, cb2] = cancelRs.tee();
+                await Promise.all([cb1.cancel('left'), cb2.cancel('right')]);
+
+                return JSON.stringify({
+                    t1,
+                    t2,
+                    fifo: [x1.value, x2.value, x3.value, x4.done],
+                    cancelReason,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["t1"], "Xello world", "{v}");
+    assert_eq!(v["t2"], "hello world", "{v}");
+    assert_eq!(
+        v["fifo"],
+        serde_json::json!(["c1", "c2", "c3", true]),
+        "{v}"
+    );
+    assert_eq!(
+        v["cancelReason"],
+        serde_json::json!(["left", "right"]),
+        "{v}"
+    );
+}

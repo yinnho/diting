@@ -128,7 +128,7 @@ fn named_live_collection<'s>(
         let f = mk_fn(scope, cb_live_trap, trap, 2, ctx.into());
         set_prop(scope, handler, trap, f.into());
     }
-    v8::Proxy::new(scope, target, handler).map(Into::into)
+    super::dispatch::new_platform_proxy(scope, target, handler).map(Into::into)
 }
 
 unsafe extern "C" fn cb_live_trap(info: *const FunctionCallbackInfo) {

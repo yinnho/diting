@@ -605,17 +605,55 @@ pub(super) fn idb_new_store_rec<'s>(
     sr
 }
 
+pub(super) fn idb_meta_read_all<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let origin = super::storage_api::storage_origin(scope, global)?;
+    let ops =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let orig_v = v8_str(scope, &origin);
+    let raw = call_method(scope, ops, "op_idb_read", &[orig_v.into()])?;
+    let raw_s = Local::<v8::String>::try_from(raw).ok()?;
+    let parsed = v8::json::parse(scope, raw_s)?;
+    Local::<v8::Object>::try_from(parsed).ok()
+}
+
+pub(super) fn idb_meta_write(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    op: &str,
+    name: &str,
+    value: Option<Local<'_, v8::Value>>,
+) {
+    let Some(origin) = super::storage_api::storage_origin(scope, global) else {
+        return;
+    };
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let payload = v8::Object::new(scope);
+    let op_v = v8_str(scope, op);
+    let nm_v = v8_str(scope, name);
+    set_prop(scope, payload, "__diting_op", op_v.into());
+    set_prop(scope, payload, "key", nm_v.into());
+    if let Some(val) = value {
+        set_prop(scope, payload, "value", val);
+    }
+    if let Some(json) = v8::json::stringify(scope, payload.into()) {
+        let orig_v = v8_str(scope, &origin);
+        let _ = call_method(scope, ops, "op_idb_write", &[orig_v.into(), json.into()]);
+    }
+}
+
 pub(super) fn idb_persist_meta(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     rec: Local<'_, v8::Object>,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(ls) =
-        get_prop(tc, global, "localStorage").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
     let Some(stores_map) =
         get_prop(tc, rec, "stores").and_then(|v| Local::<v8::Map>::try_from(v).ok())
     else {
@@ -698,8 +736,7 @@ pub(super) fn idb_persist_meta(
         let rname = get_prop(tc, rec, "name")
             .map(|v| v.to_rust_string_lossy(tc))
             .unwrap_or_default();
-        let ls_k = v8_str(tc, &format!("__diting_idb__{rname}"));
-        let _ = call_method(tc, ls, "setItem", &[ls_k.into(), json_s.into()]);
+        idb_meta_write(tc, global, "set", &rname, Some(json_s.into()));
     }
     if tc.has_caught() {
         tc.reset();
@@ -731,11 +768,13 @@ pub(super) fn idb_record<'s>(
 
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(ls) =
-            get_prop(tc, global, "localStorage").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let ls_k = v8_str(tc, &format!("__diting_idb__{name}"));
-            if let Some(raw_s) = call_method(tc, ls, "getItem", &[ls_k.into()])
+        if let Some(entries) = idb_meta_read_all(tc, global) {
+            let db_k = v8_str(tc, name);
+            if let Some(raw_s) = entries
+                .has_own_property(tc, db_k.into())
+                .unwrap_or(false)
+                .then(|| entries.get(tc, db_k.into()))
+                .flatten()
                 .and_then(|v| Local::<v8::String>::try_from(v).ok())
             {
                 if let Some(meta) =

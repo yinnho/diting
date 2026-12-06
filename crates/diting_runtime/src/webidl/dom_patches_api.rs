@@ -133,15 +133,12 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
     if !upgraded {
         return;
     }
-    let Ok(mut el_obj) = Local::<v8::Object>::try_from(el) else {
+    let Ok(raw_el) = Local::<v8::Object>::try_from(el) else {
         return;
     };
-    while let Ok(px) = Local::<v8::Proxy>::try_from(el_obj) {
-        let Ok(t) = Local::<v8::Object>::try_from(px.get_target(scope)) else {
-            return;
-        };
-        el_obj = t;
-    }
+    let Some(el_obj) = super::dispatch::unwrap_platform_proxy(scope, raw_el) else {
+        return;
+    };
     let Some(proto) = el_obj.get_prototype(scope) else {
         return;
     };
@@ -243,13 +240,9 @@ fn nl_find_desc<'s>(
     let cache = Local::<v8::Object>::try_from(data.get_index(scope, 2)?).ok()?;
     let np = data.get_index(scope, 3)?;
 
-    let mut target = this;
-    while let Ok(px) = Local::<v8::Proxy>::try_from(target) {
-        let Ok(t) = Local::<v8::Object>::try_from(px.get_target(scope)) else {
-            return Some(base_desc);
-        };
-        target = t;
-    }
+    let Some(target) = super::dispatch::unwrap_platform_proxy(scope, this) else {
+        return Some(base_desc);
+    };
     let Some(proto) = target.get_prototype(scope) else {
         return Some(base_desc);
     };

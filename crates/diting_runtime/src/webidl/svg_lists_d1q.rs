@@ -177,7 +177,7 @@ pub(crate) fn mk_svg_string_list<'s>(
             set_prop(scope, handler, tname, tf.into());
         }
     }
-    if let Some(px) = v8::Proxy::new(scope, target, handler) {
+    if let Some(px) = super::dispatch::new_platform_proxy(scope, target, handler) {
         if let Some(wm) = super::svg_values_d1q::svg_wm(scope, global) {
             wm_set(scope, wm, px.into(), bag.into());
         }

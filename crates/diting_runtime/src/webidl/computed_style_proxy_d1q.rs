@@ -314,7 +314,7 @@ pub(super) unsafe extern "C" fn cb_get_computed_style(info: *const FunctionCallb
             set_prop(scope, handler, tname, tf.into());
         }
     }
-    if let Some(px) = v8::Proxy::new(scope, style, handler) {
+    if let Some(px) = super::dispatch::new_platform_proxy(scope, style, handler) {
         rv.set(px.into());
     }
 }

@@ -298,15 +298,12 @@ pub(super) fn is_instance_of_global(
     val: Local<v8::Value>,
     ctor_name: &str,
 ) -> bool {
-    let Ok(mut obj) = Local::<v8::Object>::try_from(val) else {
+    let Ok(raw_obj) = Local::<v8::Object>::try_from(val) else {
         return false;
     };
-    while let Ok(proxy) = Local::<v8::Proxy>::try_from(obj) {
-        let Ok(t) = Local::<v8::Object>::try_from(proxy.get_target(scope)) else {
-            return false;
-        };
-        obj = t;
-    }
+    let Some(obj) = super::dispatch::unwrap_platform_proxy(scope, raw_obj) else {
+        return false;
+    };
     let Some((_, target_proto)) = super::finalize::get_proto(scope, global, ctor_name) else {
         return false;
     };

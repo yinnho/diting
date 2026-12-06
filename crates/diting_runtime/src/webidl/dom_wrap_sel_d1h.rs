@@ -180,7 +180,7 @@ fn maybe_proxy_form<'s>(
         if let Some(handler) = get_prop(scope, global, "_formNamedProxy")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(p) = v8::Proxy::new(scope, el, handler) {
+            if let Some(p) = super::dispatch::new_platform_proxy(scope, el, handler) {
                 return p.into();
             }
         }

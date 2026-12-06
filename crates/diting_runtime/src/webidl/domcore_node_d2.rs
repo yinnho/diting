@@ -128,18 +128,10 @@ fn has_proto_fast(
     obj: Local<'_, v8::Object>,
     ep: Local<'_, v8::Value>,
 ) -> bool {
-    let mut cur = if let Ok(px) = Local::<v8::Proxy>::try_from(obj) {
-        let mut t = px.get_target(scope);
-        while let Ok(px2) = Local::<v8::Proxy>::try_from(t) {
-            t = px2.get_target(scope);
-        }
-        let Ok(to) = Local::<v8::Object>::try_from(t) else {
-            return false;
-        };
-        to.get_prototype(scope)
-    } else {
-        obj.get_prototype(scope)
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, obj) else {
+        return false;
     };
+    let mut cur = to.get_prototype(scope);
     for _ in 0..5 {
         let Some(p) = cur else {
             break;

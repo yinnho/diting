@@ -2,7 +2,7 @@
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::idb_cursor_d1p::install_idb_cursors;
 use super::idb_db_index_d1p::install_idb_db_and_index;
@@ -576,12 +576,7 @@ unsafe extern "C" fn cb_fa_delete_mt(info: *const FunctionCallbackInfo) {
 
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(ls) =
-            get_prop(tc, global, "localStorage").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let ls_k = v8_str(tc, &format!("__diting_idb__{nm}"));
-            let _ = call_method(tc, ls, "removeItem", &[ls_k.into()]);
-        }
+        super::idb_range_d1p::idb_meta_write(tc, global, "remove", &nm, None);
         if tc.has_caught() {
             tc.reset();
         }
@@ -642,23 +637,17 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
     let out = v8::Array::new(scope, 0);
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(ls) =
-            get_prop(tc, global, "localStorage").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(tc, ls, "length")
-                .and_then(|v| v.uint32_value(tc))
-                .unwrap_or(0);
-            let mut idx = 0u32;
-            for i in 0..len {
-                let iv = v8::Integer::new_from_unsigned(tc, i);
-                if let Some(ks) = call_method(tc, ls, "key", &[iv.into()])
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                {
-                    if let Some(nm) = ks.strip_prefix("__diting_idb__") {
+        if let Some(entries) = super::idb_range_d1p::idb_meta_read_all(tc, global) {
+            if let Some(keys) =
+                entries.get_own_property_names(tc, v8::GetPropertyNamesArgs::default())
+            {
+                let mut idx = 0u32;
+                for i in 0..keys.length() {
+                    if let Some(kv) = keys.get_index(tc, i).filter(|v| v.is_string()) {
+                        let nm = kv.to_rust_string_lossy(tc);
                         let mut ver = 0.0;
-                        let kv = v8_str(tc, &ks);
-                        if let Some(raw) = call_method(tc, ls, "getItem", &[kv.into()])
+                        if let Some(raw) = entries
+                            .get(tc, kv)
                             .and_then(|v| Local::<v8::String>::try_from(v).ok())
                         {
                             if let Some(parsed) = v8::json::parse(tc, raw)
@@ -675,7 +664,7 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
                             tc.reset();
                         }
                         let entry = v8::Object::new(tc);
-                        let nv = v8_str(tc, nm);
+                        let nv = v8_str(tc, &nm);
                         set_prop(tc, entry, "name", nv.into());
                         let vv = v8::Number::new(tc, ver);
                         set_prop(tc, entry, "version", vv.into());

@@ -228,7 +228,7 @@ fn pl_mk<'s>(
             set_prop(scope, handler, tname, tf.into());
         }
     }
-    let px = v8::Proxy::new(scope, target, handler)?;
+    let px = super::dispatch::new_platform_proxy(scope, target, handler)?;
     wm_set(scope, plst, px.into(), st.into());
     Some(px.into())
 }

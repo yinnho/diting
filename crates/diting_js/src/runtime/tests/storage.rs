@@ -131,8 +131,10 @@ async fn idb_open_dispatches_upgrade_then_success_and_skips_on_reopen() {
     let mut rt = setup_runtime("<html><body></body></html>");
     // Disk-backed localStorage outlives the process; a meta row a previous
     // run persisted would make open() skip the upgrade path under test.
-    rt.evaluate("localStorage.removeItem('__diting_idb__probe-db')")
-        .unwrap();
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'probe-db'}))",
+    )
+    .unwrap();
     rt.evaluate(r#"
         globalThis.__log = [];
         function openDb(v) {
@@ -181,8 +183,10 @@ async fn idb_open_dispatches_upgrade_then_success_and_skips_on_reopen() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_close_is_per_connection_not_per_database() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    rt.evaluate("localStorage.removeItem('__diting_idb__close-db')")
-        .unwrap();
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'close-db'}))",
+    )
+    .unwrap();
     rt.evaluate(
         r#"
         function openDb() {
@@ -235,8 +239,10 @@ async fn idb_close_is_per_connection_not_per_database() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_open_request_exposes_versionchange_tx_during_upgrade() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    rt.evaluate("localStorage.removeItem('__diting_idb__reqtx-db')")
-        .unwrap();
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'reqtx-db'}))",
+    )
+    .unwrap();
     rt.evaluate(
         r#"
         globalThis.__log = [];
@@ -280,8 +286,10 @@ async fn idb_store_data_survives_across_transactions() {
     let mut rt = setup_runtime("<html><body></body></html>");
     // localStorage outlives the process (disk-backed), so a meta row a
     // previous run left behind would make open() skip the upgrade path.
-    rt.evaluate("localStorage.removeItem('__diting_idb__tx-db')")
-        .unwrap();
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'tx-db'}))",
+    )
+    .unwrap();
     // Phase 1: open + upgrade + put in a readwrite tx, resolve when written.
     rt.evaluate(
         r#"
@@ -333,8 +341,10 @@ async fn idb_store_data_survives_across_transactions() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_error_contracts_version_constraint_and_keypath() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    rt.evaluate("localStorage.removeItem('__diting_idb__err-db')")
-        .unwrap();
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'err-db'}))",
+    )
+    .unwrap();
     rt.evaluate(
         r#"
         globalThis.__out = null;
@@ -391,8 +401,10 @@ async fn idb_error_contracts_version_constraint_and_keypath() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_interfaces_are_exposed_with_prototypes() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    rt.evaluate("localStorage.removeItem('__diting_idb__iface-db')")
-        .unwrap();
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'iface-db'}))",
+    )
+    .unwrap();
     rt.evaluate(r#"
         (function () {
           const names = ['IDBRequest','IDBOpenDBRequest','IDBDatabase','IDBTransaction',
@@ -471,7 +483,7 @@ async fn idb_interfaces_are_exposed_with_prototypes() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_proto_ops_forward_and_gate_idb() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    rt.evaluate("localStorage.removeItem('__diting_idb__proto-ops')")
+    rt.evaluate("_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'proto-ops'}))")
         .unwrap();
     rt.evaluate(
         r#"
@@ -548,7 +560,7 @@ async fn idb_proto_ops_forward_and_gate_idb() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_cursor_guard_and_arity_follow_chrome() {
     let mut rt = setup_runtime("<html><body></body></html>");
-    rt.evaluate("localStorage.removeItem('__diting_idb__cursor-guard')")
+    rt.evaluate("_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'cursor-guard'}))")
         .unwrap();
     rt.evaluate(r#"
         (function () {
@@ -752,4 +764,58 @@ fn storage_matches_chrome_truth() {
         bad.len(),
         bad.join("\n")
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn idb_metadata_is_isolated_from_local_storage_and_clear() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.evaluate(
+        "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'iso-db'}))",
+    )
+    .unwrap();
+    rt.evaluate("localStorage.clear(); localStorage.setItem('appKey', 'v1');")
+        .unwrap();
+    rt.evaluate(
+        r#"
+        globalThis.__iso = null;
+        const req = indexedDB.open('iso-db', 4);
+        req.onupgradeneeded = function (e) {
+          e.target.result.createObjectStore('records', { keyPath: 'id' });
+        };
+        req.onsuccess = async function (e) {
+          const db = e.target.result;
+          const lsKeysBeforeClear = Object.keys(localStorage);
+          const lsLenBeforeClear = localStorage.length;
+          const leakedKey = localStorage.getItem('__diting_idb__iso-db');
+          db.close();
+          localStorage.clear();
+          const dbsAfterClear = await indexedDB.databases();
+          const reopen = indexedDB.open('iso-db');
+          reopen.onsuccess = function (ev) {
+            const db2 = ev.target.result;
+            globalThis.__iso = JSON.stringify({
+              lsKeysBeforeClear,
+              lsLenBeforeClear,
+              leakedKey,
+              lsLenAfterClear: localStorage.length,
+              hasIsoDb: dbsAfterClear.some(d => d.name === 'iso-db' && d.version === 4),
+              reopenVersion: db2.version,
+              hasStore: db2.objectStoreNames.contains('records'),
+            });
+            db2.close();
+          };
+        };
+    "#,
+    )
+    .unwrap();
+    let _ = rt.run_event_loop_bounded(300).await;
+    let raw = rt.evaluate("globalThis.__iso").unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(v["lsKeysBeforeClear"], serde_json::json!(["appKey"]), "{v}");
+    assert_eq!(v["lsLenBeforeClear"], 1, "{v}");
+    assert!(v["leakedKey"].is_null(), "{v}");
+    assert_eq!(v["lsLenAfterClear"], 0, "{v}");
+    assert_eq!(v["hasIsoDb"], true, "{v}");
+    assert_eq!(v["reopenVersion"], 4, "{v}");
+    assert_eq!(v["hasStore"], true, "{v}");
 }

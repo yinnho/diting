@@ -45,25 +45,13 @@ pub(super) fn is_instance_of_ctor(
     val: Local<'_, v8::Value>,
     ctor: Local<'_, v8::Object>,
 ) -> bool {
-    let mut cur_val: Option<Local<v8::Value>> = None;
-    if let Ok(px) = Local::<v8::Proxy>::try_from(val) {
-        let mut t = px.get_target(scope);
-        while let Ok(px2) = Local::<v8::Proxy>::try_from(t) {
-            t = px2.get_target(scope);
-        }
-        cur_val = Some(t);
-    }
-    let first_proto = if let Some(tv) = cur_val {
-        let Ok(to) = Local::<v8::Object>::try_from(tv) else {
-            return false;
-        };
-        to.get_prototype(scope)
-    } else {
-        let Ok(vo) = Local::<v8::Object>::try_from(val) else {
-            return false;
-        };
-        vo.get_prototype(scope)
+    let Ok(vo) = Local::<v8::Object>::try_from(val) else {
+        return false;
     };
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, vo) else {
+        return false;
+    };
+    let first_proto = to.get_prototype(scope);
     let Some(proto) = get_prop(scope, ctor, "prototype") else {
         return false;
     };

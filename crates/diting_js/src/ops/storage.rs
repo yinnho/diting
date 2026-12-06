@@ -130,8 +130,15 @@ pub(super) static LOCAL_STORAGE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 pub(super) static LOCAL_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+pub(super) static IDB_STORAGE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+pub(super) static IDB_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-pub(super) fn storage_file(origin: &str) -> Option<std::path::PathBuf> {
+const LEGACY_IDB_PREFIX: &str = "__diting_idb__";
+
+fn origin_bucket_file(subdir: &str, origin: &str) -> Option<std::path::PathBuf> {
     if diting_env::env_knobs::ephemeral() {
         return None;
     }
@@ -156,9 +163,17 @@ pub(super) fn storage_file(origin: &str) -> Option<std::path::PathBuf> {
     }
     Some(
         std::path::Path::new(&dir)
-            .join("localStorage")
+            .join(subdir)
             .join(format!("{sanitized}-{:016x}.json", hash)),
     )
+}
+
+pub(super) fn storage_file(origin: &str) -> Option<std::path::PathBuf> {
+    origin_bucket_file("localStorage", origin)
+}
+
+fn idb_storage_file(origin: &str) -> Option<std::path::PathBuf> {
+    origin_bucket_file("indexedDB", origin)
 }
 
 pub(super) fn storage_load_locked(origin: &str) {
@@ -174,13 +189,53 @@ pub(super) fn storage_load_locked(origin: &str) {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
     };
-    let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+    let Ok(mut entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
         return;
     };
+    let mut migrated_idb = HashMap::new();
+    entries.retain(|k, v| {
+        if let Some(db_name) = k.strip_prefix(LEGACY_IDB_PREFIX) {
+            migrated_idb.insert(db_name.to_string(), v.clone());
+            false
+        } else {
+            true
+        }
+    });
     LOCAL_STORAGE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(origin.to_string(), entries);
+    if !migrated_idb.is_empty() {
+        let mut idb_map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let bucket = idb_map.entry(origin.to_string()).or_default();
+        for (db_name, meta) in migrated_idb {
+            bucket.entry(db_name).or_insert(meta);
+        }
+    }
+}
+
+fn idb_load_locked(origin: &str) {
+    storage_load_locked(origin);
+    let mut loaded = IDB_STORAGE_LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !loaded.insert(origin.to_string()) {
+        return;
+    }
+    let Some(path) = idb_storage_file(origin) else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        return;
+    };
+    let mut idb_map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let bucket = idb_map.entry(origin.to_string()).or_default();
+    for (k, v) in entries {
+        bucket.insert(k, v);
+    }
 }
 
 #[diting_op]
@@ -287,6 +342,60 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
     }
 }
 
+#[diting_op]
+#[string]
+pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
+    let partition = state
+        .borrow::<SharedState>()
+        .borrow()
+        .storage_partition
+        .clone();
+    let key = match partition {
+        Some(part) => format!("{part}::{origin}"),
+        None => {
+            idb_load_locked(origin);
+            origin.to_string()
+        }
+    };
+    let map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let entries = map.get(&key);
+    serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[diting_op]
+pub(super) fn op_idb_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
+    let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let partition = state
+        .borrow::<SharedState>()
+        .borrow()
+        .storage_partition
+        .clone();
+    let partitioned = partition.is_some();
+    let key = match partition {
+        Some(part) => format!("{part}::{origin}"),
+        None => {
+            idb_load_locked(origin);
+            origin.to_string()
+        }
+    };
+    let storage_path = if partitioned {
+        None
+    } else {
+        idb_storage_file(origin)
+    };
+    {
+        let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !apply_storage_write_locked(&mut map, &key, &write) {
+            return;
+        }
+    }
+    if let Some(path) = storage_path {
+        mark_idb_dirty(&key, path);
+    }
+}
+
 /// Origins whose in-memory map is ahead of disk → the file to write.
 /// The path is captured at mutation time (the storage dir is env-derived).
 static STORAGE_DIRTY: std::sync::LazyLock<(
@@ -307,7 +416,10 @@ static STORAGE_FLUSH_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Debounce window: writes landing inside it coalesce into one file swap.
 const STORAGE_FLUSH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
+static IDB_DIRTY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn ensure_storage_flusher() {
     static FLUSHER: std::sync::Once = std::sync::Once::new();
     FLUSHER.call_once(|| {
         let spawned = std::thread::Builder::new()
@@ -316,7 +428,13 @@ fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
                 let (lock, cvar) = &*STORAGE_DIRTY;
                 let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 let guard = cvar
-                    .wait_while(guard, |dirty| dirty.is_empty())
+                    .wait_while(guard, |dirty| {
+                        dirty.is_empty()
+                            && IDB_DIRTY
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .is_empty()
+                    })
                     .unwrap_or_else(PoisonError::into_inner);
                 drop(guard);
                 std::thread::sleep(STORAGE_FLUSH_DEBOUNCE);
@@ -326,6 +444,10 @@ fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
             tracing::warn!("localStorage persist: flusher thread spawn failed: {}", e);
         }
     });
+}
+
+fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
+    ensure_storage_flusher();
     let (lock, cvar) = &*STORAGE_DIRTY;
     lock.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -333,8 +455,19 @@ fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
     cvar.notify_one();
 }
 
-/// Synchronously write every dirty localStorage origin to disk. The
-/// background flusher calls this after its debounce; shutdown paths (and
+fn mark_idb_dirty(origin: &str, path: std::path::PathBuf) {
+    ensure_storage_flusher();
+    let (lock, cvar) = &*STORAGE_DIRTY;
+    let _wake_guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    IDB_DIRTY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(origin.to_string(), path);
+    cvar.notify_one();
+}
+
+/// Synchronously write every dirty localStorage and IndexedDB origin to disk.
+/// The background flusher calls this after its debounce; shutdown paths (and
 /// tests that read the file right after a setItem) call it directly.
 pub fn flush_local_storage_now() {
     let _io = STORAGE_FLUSH_IO
@@ -346,11 +479,24 @@ pub fn flush_local_storage_now() {
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
     );
+    let idb_dirty = std::mem::take(&mut *IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner));
     for (origin, path) in dirty {
         // Short lock: serialize this origin only. A missing entry (the map
         // was reset) is skipped — writing "{}" would wipe the disk copy.
         let payload = {
             let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            match map.get(&origin) {
+                Some(entries) => {
+                    serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string())
+                }
+                None => continue,
+            }
+        };
+        write_storage_file(&path, &payload);
+    }
+    for (origin, path) in idb_dirty {
+        let payload = {
+            let map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
             match map.get(&origin) {
                 Some(entries) => {
                     serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string())
@@ -423,6 +569,10 @@ pub fn clear_storage_partition(prefix: &str) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|k, _| !k.starts_with(prefix));
+    IDB_STORAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|k, _| !k.starts_with(prefix));
 }
 
 #[cfg(test)]
@@ -437,6 +587,18 @@ pub(crate) fn reset_local_storage_for_tests() {
         .clear();
     STORAGE_DIRTY
         .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    IDB_STORAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    IDB_STORAGE_LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    IDB_DIRTY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();

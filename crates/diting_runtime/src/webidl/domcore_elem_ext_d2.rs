@@ -863,7 +863,7 @@ unsafe extern "C" fn cb_dataset_get(info: *const FunctionCallbackInfo) {
         return;
     };
     wm_set(scope, wm, target.into(), this.into());
-    if let Some(px) = v8::Proxy::new(scope, target, handler) {
+    if let Some(px) = super::dispatch::new_platform_proxy(scope, target, handler) {
         def_own_hidden(scope, this, "_dataset", px.into());
         rv.set(px.into());
     }

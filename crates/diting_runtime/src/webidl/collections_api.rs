@@ -1060,7 +1060,7 @@ unsafe extern "C" fn cb_coll_make(info: *const FunctionCallbackInfo) {
         v8::String::new(scope, &kind_s).unwrap().into(),
     );
     wm_set(scope, store_wm, t.into(), st.into());
-    if let Some(p) = v8::Proxy::new(scope, t, handler) {
+    if let Some(p) = super::dispatch::new_platform_proxy(scope, t, handler) {
         let pv: Local<v8::Value> = p.into();
         wm_set(scope, store_wm, pv, st.into());
         rv.set(pv);

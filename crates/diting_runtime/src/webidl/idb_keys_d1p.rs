@@ -1229,7 +1229,7 @@ pub(super) fn idb_str_list<'s>(
     set_prop(scope, handler, "ownKeys", f_ok.into());
     set_prop(scope, handler, "getOwnPropertyDescriptor", f_gopd.into());
 
-    v8::Proxy::new(scope, target, handler).map(|p| p.into())
+    super::dispatch::new_platform_proxy(scope, target, handler).map(|p| p.into())
 }
 
 pub(super) fn install_idb_state(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

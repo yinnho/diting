@@ -697,7 +697,7 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
         if let Some(gf) = make_native_fn(scope, cb_gl_proxy_get, "get", 2, None) {
             set_prop(scope, handler, "get", gf.into());
         }
-        let Some(gl_proxy) = v8::Proxy::new(scope, base, handler) else {
+        let Some(gl_proxy) = super::dispatch::new_platform_proxy(scope, base, handler) else {
             rv.set_null();
             return;
         };

@@ -307,7 +307,7 @@ fn map_of<'s>(
     let np = ctx_obj(scope, ctx, 3)?;
     let handler = ctx_obj(scope, ctx, 4)?;
     let target = object_create(scope, np)?;
-    let proxy = v8::Proxy::new(scope, target, handler)?;
+    let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
     let owners = ctx_obj(scope, ctx, 2)?;
     wm_set(scope, owners, target.into(), el.into());
     wm_set(scope, owners, proxy.into(), el.into());

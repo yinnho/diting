@@ -741,7 +741,7 @@ unsafe extern "C" fn cb_style_proxy(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    if let Some(proxy) = v8::Proxy::new(scope, decl, handler) {
+    if let Some(proxy) = super::dispatch::new_platform_proxy(scope, decl, handler) {
         ReturnValue::from_function_callback_info(info).set(proxy.into());
     }
 }

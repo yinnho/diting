@@ -519,7 +519,7 @@ unsafe extern "C" fn cb_dt_items_get(info: *const FunctionCallbackInfo) {
     .unwrap();
     set_prop(scope, handler, "get", trap_get.into());
 
-    if let Some(proxy) = v8::Proxy::new(scope, view, handler) {
+    if let Some(proxy) = super::dispatch::new_platform_proxy(scope, view, handler) {
         set_prop(scope, dt, "_dtItemsView", proxy.into());
         rv.set(proxy.into());
     }

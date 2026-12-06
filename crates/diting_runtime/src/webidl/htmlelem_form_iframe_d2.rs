@@ -786,6 +786,7 @@ pub(crate) fn install_form_and_iframe(
     if let Some(hf) = make_native_fn(scope, cb_form_px_has, "has", 2, None) {
         set_prop(scope, form_px, "has", hf.into());
     }
+    super::dispatch::mark_platform_proxy_handler(scope, form_px);
     install_hidden_val(scope, global, "_formNamedProxy", form_px.into());
     push_hide_list(scope, global, "_formNamedProxy");
 

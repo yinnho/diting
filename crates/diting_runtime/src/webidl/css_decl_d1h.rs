@@ -180,33 +180,21 @@ fn parse_css_into(
     }
 }
 
-fn unwrap_proxy<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    mut obj: Local<'s, v8::Object>,
-) -> Local<'s, v8::Object> {
-    while let Ok(p) = Local::<v8::Proxy>::try_from(obj) {
-        if let Ok(t) = Local::<v8::Object>::try_from(p.get_target(scope)) {
-            obj = t;
-        } else {
-            break;
-        }
-    }
-    obj
-}
-
 fn decl_slot_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let raw = unwrap_proxy(scope, this);
+    let raw = super::dispatch::unwrap_platform_proxy(scope, this)?;
     let wm = get_prop(scope, global, "__diting_cssDeclWm")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     wm_get(scope, wm, raw.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
-pub(super) fn css_decl_pull<'s>(scope: &mut v8::PinScope<'s, '_>, this: Local<'s, v8::Object>) {
-    let raw = unwrap_proxy(scope, this);
+pub(super) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
+    let Some(raw) = super::dispatch::unwrap_platform_proxy(scope, this) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let Some(st) = decl_slot_state(scope, global, raw) else {
         return;
@@ -234,8 +222,10 @@ pub(super) fn css_decl_pull<'s>(scope: &mut v8::PinScope<'s, '_>, this: Local<'s
     set_prop(scope, st, "last", attr);
 }
 
-fn css_decl_push<'s>(scope: &mut v8::PinScope<'s, '_>, this: Local<'s, v8::Object>) {
-    let raw = unwrap_proxy(scope, this);
+fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
+    let Some(raw) = super::dispatch::unwrap_platform_proxy(scope, this) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let Some(st) = decl_slot_state(scope, global, raw) else {
         return;
@@ -345,6 +335,29 @@ unsafe extern "C" fn cb_css_decl_ctor(info: *const FunctionCallbackInfo) {
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
 }
 
+fn require_css_decl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let Some(raw) = super::dispatch::unwrap_platform_proxy(scope, this) else {
+        super::convert::illegal_invocation(scope);
+        return None;
+    };
+    if decl_slot_state(scope, global, raw).is_none()
+        && !super::value_families::is_instance_of_global(
+            scope,
+            global,
+            raw.into(),
+            "CSSStyleDeclaration",
+        )
+    {
+        super::convert::illegal_invocation(scope);
+        return None;
+    }
+    Some(raw)
+}
+
 unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -352,9 +365,12 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    css_decl_pull(scope, this);
+    let Some(raw) = require_css_decl(scope, global, this) else {
+        return;
+    };
+    css_decl_pull(scope, raw);
     let Some(props) =
-        get_prop(scope, this, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
@@ -388,7 +404,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
             }
         }
     }
-    css_decl_push(scope, this);
+    css_decl_push(scope, raw);
 }
 
 unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackInfo) {
@@ -398,9 +414,12 @@ unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackIn
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    css_decl_pull(scope, this);
+    let Some(raw) = require_css_decl(scope, global, this) else {
+        return;
+    };
+    css_decl_pull(scope, raw);
     let Some(props) =
-        get_prop(scope, this, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         ReturnValue::from_function_callback_info(info).set(v8_str(scope, "").into());
         return;
@@ -416,7 +435,7 @@ unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackIn
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8_str(scope, "").into());
     let _ = props.delete(scope, kv.into());
-    css_decl_push(scope, this);
+    css_decl_push(scope, raw);
     ReturnValue::from_function_callback_info(info).set(old);
 }
 
@@ -427,10 +446,23 @@ unsafe extern "C" fn cb_css_decl_get_property_value(info: *const FunctionCallbac
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    css_decl_pull(scope, this);
+    let Some(raw_decl) = require_css_decl(scope, global, this) else {
+        return;
+    };
+    css_decl_pull(scope, raw_decl);
     let Some(props) =
-        get_prop(scope, this, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        get_prop(scope, raw_decl, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
+        if this.is_proxy() {
+            if let Some(f) = get_prop(scope, this, "getPropertyValue")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(res) = f.call(scope, this.into(), &[args.get(0)]) {
+                    ReturnValue::from_function_callback_info(info).set(res);
+                    return;
+                }
+            }
+        }
         ReturnValue::from_function_callback_info(info).set(v8_str(scope, "").into());
         return;
     };
@@ -452,7 +484,13 @@ unsafe extern "C" fn cb_css_decl_get_property_value(info: *const FunctionCallbac
 
 unsafe extern "C" fn cb_css_decl_get_property_priority(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if require_css_decl(scope, global, args.this()).is_none() {
+        return;
+    }
     let out = v8_str(scope, "");
     ReturnValue::from_function_callback_info(info).set(out.into());
 }
@@ -462,9 +500,13 @@ unsafe extern "C" fn cb_css_decl_csstext_get(info: *const FunctionCallbackInfo) 
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    css_decl_pull(scope, this);
-    let text = get_prop(scope, this, "_props")
+    let Some(raw) = require_css_decl(scope, global, this) else {
+        return;
+    };
+    css_decl_pull(scope, raw);
+    let text = get_prop(scope, raw, "_props")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .map(|p| serialize_css_props(scope, p))
         .unwrap_or_default();
@@ -479,12 +521,15 @@ unsafe extern "C" fn cb_css_decl_csstext_set(info: *const FunctionCallbackInfo) 
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
+    let Some(raw) = require_css_decl(scope, global, this) else {
+        return;
+    };
     if let Some(props) =
-        get_prop(scope, this, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         parse_css_into(scope, global, props, args.get(0));
     }
-    css_decl_push(scope, this);
+    css_decl_push(scope, raw);
 }
 
 unsafe extern "C" fn cb_css_decl_length_get(info: *const FunctionCallbackInfo) {
@@ -492,9 +537,13 @@ unsafe extern "C" fn cb_css_decl_length_get(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    css_decl_pull(scope, this);
-    let len = get_prop(scope, this, "_props")
+    let Some(raw) = require_css_decl(scope, global, this) else {
+        return;
+    };
+    css_decl_pull(scope, raw);
+    let len = get_prop(scope, raw, "_props")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|p| p.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()))
         .map(|k| k.length())
@@ -508,12 +557,16 @@ unsafe extern "C" fn cb_css_decl_item(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    css_decl_pull(scope, this);
+    let Some(raw) = require_css_decl(scope, global, this) else {
+        return;
+    };
+    css_decl_pull(scope, raw);
     let idx = args.get(0).uint32_value(scope);
     let out = idx
         .and_then(|i| {
-            let props = get_prop(scope, this, "_props")
+            let props = get_prop(scope, raw, "_props")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
             let keys = props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())?;
             if i < keys.length() {

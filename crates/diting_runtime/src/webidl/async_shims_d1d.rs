@@ -936,10 +936,30 @@ unsafe extern "C" fn cb_ro_observe(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !super::value_families::is_instance_of_global(scope, global, this.into(), "ResizeObserver") {
+        super::convert::illegal_invocation(scope);
+        return;
+    }
+    if args.length() < 1 {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'observe' on 'ResizeObserver': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let arg0 = args.get(0);
+    if !super::value_families::is_instance_of_global(scope, global, arg0, "Element") {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.",
+        );
+        return;
+    }
+    let Ok(el) = Local::<v8::Object>::try_from(arg0) else {
         return;
     };
-    let this = args.this();
     let ck = v8::String::new(scope, "_connected").unwrap();
     if !this
         .get(scope, ck.into())
@@ -998,8 +1018,27 @@ unsafe extern "C" fn cb_ro_unobserve(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
     let this = args.this();
+    if !super::value_families::is_instance_of_global(scope, global, this.into(), "ResizeObserver") {
+        super::convert::illegal_invocation(scope);
+        return;
+    }
+    if args.length() < 1 {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'unobserve' on 'ResizeObserver': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let el = args.get(0);
+    if !super::value_families::is_instance_of_global(scope, global, el, "Element") {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'unobserve' on 'ResizeObserver': parameter 1 is not of type 'Element'.",
+        );
+        return;
+    }
     let tk = v8::String::new(scope, "_targets").unwrap();
     if let Some(targets) = this
         .get(scope, tk.into())

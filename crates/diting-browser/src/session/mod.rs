@@ -14,6 +14,7 @@
 
 mod commands;
 mod interact;
+mod interact_actions;
 mod manager;
 pub(crate) mod preload_recipes;
 mod record;

@@ -282,7 +282,7 @@ unsafe extern "C" fn cb_dm_live_coll_get(info: *const FunctionCallbackInfo) {
             let _ = handler.set(scope, k.into(), f.into());
         }
     }
-    if let Some(proxy) = v8::Proxy::new(scope, target, handler) {
+    if let Some(proxy) = super::dispatch::new_platform_proxy(scope, target, handler) {
         let pv: Local<v8::Value> = proxy.into();
         cache.set_index(scope, slot_idx, pv);
         rv.set(pv);

@@ -66,27 +66,13 @@ fn is_html_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0C | b'\r')
 }
 
-fn unwrap_proxy<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    mut obj: Local<'s, v8::Object>,
-) -> Local<'s, v8::Object> {
-    while let Ok(p) = Local::<v8::Proxy>::try_from(obj) {
-        if let Ok(t) = Local::<v8::Object>::try_from(p.get_target(scope)) {
-            obj = t;
-        } else {
-            break;
-        }
-    }
-    obj
-}
-
 fn dtl_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     wm_slot: i32,
     this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let raw = unwrap_proxy(scope, this);
+    let raw = super::dispatch::unwrap_platform_proxy(scope, this)?;
     let wm = read_patch_slot(scope, global, wm_slot)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let v = wm_get(scope, wm, raw.into())?;
@@ -285,7 +271,7 @@ unsafe extern "C" fn cb_dtl_ctor(info: *const FunctionCallbackInfo) {
     if let Some(handler) = read_patch_slot(scope, global, handler_slot)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        if let Some(proxy) = v8::Proxy::new(scope, this, handler) {
+        if let Some(proxy) = super::dispatch::new_platform_proxy(scope, this, handler) {
             rv.set(proxy.into());
             return;
         }
@@ -343,9 +329,11 @@ unsafe extern "C" fn cb_dtl_length_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let n = dtl_state(scope, global, wm_slot, args.this())
-        .map(|st| dtl_read_tokens(scope, st).len() as u32)
-        .unwrap_or(0);
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let n = dtl_read_tokens(scope, st).len() as u32;
     rv.set_uint32(n);
 }
 
@@ -357,17 +345,19 @@ unsafe extern "C" fn cb_dtl_value_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = dtl_state(scope, global, wm_slot, args.this()) {
-        if let (Some(el), Some(attr)) = (
-            get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, st, "attr"),
-        ) {
-            let v = call_method(scope, el, "getAttribute", &[attr])
-                .filter(|x| x.boolean_value(scope))
-                .unwrap_or_else(|| v8_str(scope, "").into());
-            rv.set(v);
-            return;
-        }
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    if let (Some(el), Some(attr)) = (
+        get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, st, "attr"),
+    ) {
+        let v = call_method(scope, el, "getAttribute", &[attr])
+            .filter(|x| x.boolean_value(scope))
+            .unwrap_or_else(|| v8_str(scope, "").into());
+        rv.set(v);
+        return;
     }
     rv.set(v8_str(scope, "").into());
 }
@@ -379,14 +369,16 @@ unsafe extern "C" fn cb_dtl_value_set(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = dtl_state(scope, global, wm_slot, args.this()) {
-        if let (Some(el), Some(attr)) = (
-            get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, st, "attr"),
-        ) {
-            if let Some(vs) = args.get(0).to_string(scope) {
-                let _ = call_method(scope, el, "setAttribute", &[attr, vs.into()]);
-            }
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    if let (Some(el), Some(attr)) = (
+        get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, st, "attr"),
+    ) {
+        if let Some(vs) = args.get(0).to_string(scope) {
+            let _ = call_method(scope, el, "setAttribute", &[attr, vs.into()]);
         }
     }
 }
@@ -399,18 +391,20 @@ unsafe extern "C" fn cb_dtl_item(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
     let idx = args.get(0).number_value(scope).unwrap_or(-1.0);
     if !idx.is_finite() || idx < 0.0 {
         rv.set_null();
         return;
     }
     let i = idx as usize;
-    if let Some(st) = dtl_state(scope, global, wm_slot, args.this()) {
-        let toks = dtl_read_tokens(scope, st);
-        if let Some(t) = toks.get(i) {
-            rv.set(v8_str(scope, t).into());
-            return;
-        }
+    let toks = dtl_read_tokens(scope, st);
+    if let Some(t) = toks.get(i) {
+        rv.set(v8_str(scope, t).into());
+        return;
     }
     rv.set_null();
 }
@@ -423,12 +417,15 @@ unsafe extern "C" fn cb_dtl_contains(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
     let Some(ts) = args.get(0).to_string(scope) else {
         return;
     };
     let tok = ts.to_rust_string_lossy(scope);
-    let has = dtl_state(scope, global, wm_slot, args.this())
-        .is_some_and(|st| dtl_read_tokens(scope, st).iter().any(|t| t == &tok));
+    let has = dtl_read_tokens(scope, st).iter().any(|t| t == &tok);
     rv.set_bool(has);
 }
 
@@ -440,6 +437,7 @@ unsafe extern "C" fn cb_dtl_add(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
         return;
     };
     let mut toks = dtl_read_tokens(scope, st);
@@ -466,6 +464,7 @@ unsafe extern "C" fn cb_dtl_remove(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
         return;
     };
     let mut toks = dtl_read_tokens(scope, st);
@@ -490,6 +489,10 @@ unsafe extern "C" fn cb_dtl_toggle(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
@@ -497,9 +500,6 @@ unsafe extern "C" fn cb_dtl_toggle(info: *const FunctionCallbackInfo) {
     if !validate_token(scope, &tok) {
         return;
     }
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
-        return;
-    };
     let mut toks = dtl_read_tokens(scope, st);
     let force_arg = args.get(1);
     let has = toks.contains(&tok);
@@ -530,6 +530,10 @@ unsafe extern "C" fn cb_dtl_replace(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
     let Some(sa) = args.get(0).to_string(scope) else {
         return;
     };
@@ -541,10 +545,6 @@ unsafe extern "C" fn cb_dtl_replace(info: *const FunctionCallbackInfo) {
     if !validate_token(scope, &a) || !validate_token(scope, &b) {
         return;
     }
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
-        rv.set_bool(false);
-        return;
-    };
     let mut toks = dtl_read_tokens(scope, st);
     let Some(pos) = toks.iter().position(|x| x == &a) else {
         rv.set_bool(false);
