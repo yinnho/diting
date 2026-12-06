@@ -491,9 +491,13 @@ impl MarkdownStyle {
         let overflow_clips = overflow_x_clips && overflow_y_clips;
         let zero_box_clipped =
             (is_zero(s.width) && overflow_x_clips) || (is_zero(s.height) && overflow_y_clips);
-        let pos_len = |len: Option<Length>| matches!(len, Some(Length::Px(px)) if px > 0.0);
-        let inline_block_has_box_spacing = display == Display::InlineBlock
-            && (s.width.is_some() || pos_len(s.margin.left) || pos_len(s.margin.right));
+        let pos_len = |len: Option<Length>| {
+            matches!(len, Some(Length::Px(px)) if px > 0.0)
+                || matches!(len, Some(Length::Percent(pct)) if pct > 0.0)
+        };
+        let has_horiz_margin = pos_len(s.margin.left) || pos_len(s.margin.right);
+        let inline_block_has_box_spacing =
+            display == Display::InlineBlock && (s.width.is_some() || has_horiz_margin);
         Self {
             display_none: display == Display::None,
             display_inline: display == Display::Inline,

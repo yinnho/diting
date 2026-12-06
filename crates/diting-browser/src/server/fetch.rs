@@ -45,7 +45,7 @@ pub enum FetchWaitUntil {
 /// (example.com) and still-empty SPA shells never pay the retry.
 const GEO_STUB_PROBE_JS: &str = r#"(function(){var t=(document.body?document.body.innerText:'').trim();
 if(t.length>300)return false;t=t.toLowerCase();
-var m=['not available','unavailable in your','unavailable in your country','blocked in your country','geo-restricted','geo restricted','access denied','currently unavailable'];
+var m=['not available','unavailable in your','unavailable in your country','blocked in your country','geo-restricted','geo restricted','access denied','403 forbidden','currently unavailable'];
 for(var i=0;i<m.length;i++){if(t.indexOf(m[i])>=0)return true;}
 return false;})()"#;
 
@@ -514,10 +514,18 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     }
                 }
             }
+            let content_budget = std::time::Duration::from_millis(
+                deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
+            );
             let rendered = match req.format {
                 OutputFormat::Html => String::new(),
                 OutputFormat::Markdown => {
-                    let md = wait_for_rendered_markdown(&mut page, req.selector.as_deref()).await;
+                    let md = wait_for_rendered_markdown(
+                        &mut page,
+                        req.selector.as_deref(),
+                        content_budget,
+                    )
+                    .await;
                     if md.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,
@@ -528,7 +536,9 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     md
                 }
                 OutputFormat::Text => {
-                    let text = wait_for_rendered_text(&mut page, req.selector.as_deref()).await;
+                    let text =
+                        wait_for_rendered_text(&mut page, req.selector.as_deref(), content_budget)
+                            .await;
                     if text.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,

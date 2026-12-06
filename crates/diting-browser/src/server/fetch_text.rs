@@ -209,6 +209,7 @@ fn probe_readiness_signals(page: &mut crate::page::Page, text: &str) -> Readines
 
 async fn wait_for_rendered_content(
     page: &mut crate::page::Page,
+    max_budget: std::time::Duration,
     mut extract: impl FnMut(&mut crate::page::Page) -> String,
 ) -> String {
     let started = std::time::Instant::now();
@@ -217,17 +218,25 @@ async fn wait_for_rendered_content(
         // (GitHub, WHATWG) is what pushes the response past the client
         // read timeout after the navigation deadline already fired.
         let text = extract(page);
+        let elapsed = started.elapsed();
+        if elapsed >= max_budget {
+            return text;
+        }
         let signals = probe_readiness_signals(page, &text);
-        match decide_readiness(signals, started.elapsed()) {
+        match decide_readiness(signals, elapsed) {
             ReadinessDecision::Ready | ReadinessDecision::GraceExpired => return text,
             ReadinessDecision::Wait(reason) => {
+                let rem_ms = max_budget.saturating_sub(started.elapsed()).as_millis() as u64;
+                if rem_ms == 0 {
+                    return text;
+                }
                 tracing::debug!(
                     reason,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     text_bytes = signals.text_bytes,
                     "fetch_text: waiting for rendered content"
                 );
-                page.pump_event_loop_slice(250).await;
+                page.pump_event_loop_slice(rem_ms.min(250)).await;
             }
         }
     }
@@ -236,15 +245,17 @@ async fn wait_for_rendered_content(
 pub(super) async fn wait_for_rendered_markdown(
     page: &mut crate::page::Page,
     selector: Option<&str>,
+    max_budget: std::time::Duration,
 ) -> String {
-    wait_for_rendered_content(page, |p| p.export_rendered_markdown(selector)).await
+    wait_for_rendered_content(page, max_budget, |p| p.export_rendered_markdown(selector)).await
 }
 
 pub(super) async fn wait_for_rendered_text(
     page: &mut crate::page::Page,
     selector: Option<&str>,
+    max_budget: std::time::Duration,
 ) -> String {
-    wait_for_rendered_content(page, |p| rendered_text(p, selector)).await
+    wait_for_rendered_content(page, max_budget, |p| rendered_text(p, selector)).await
 }
 
 pub(super) fn rendered_text(page: &mut crate::page::Page, selector: Option<&str>) -> String {

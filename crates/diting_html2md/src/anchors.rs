@@ -13,6 +13,14 @@ impl Targets {
         self.referenced.is_empty() && self.header_ids.is_empty()
     }
 
+    pub(crate) fn has_header_ids(&self) -> bool {
+        !self.header_ids.is_empty()
+    }
+
+    pub(crate) fn is_header_id(&self, id: &str) -> bool {
+        self.header_ids.contains(id)
+    }
+
     pub(crate) fn targets<'a, D: Dom + ?Sized>(&self, dom: &'a D, node: D::NodeId) -> Vec<&'a str> {
         let mut targets = Vec::new();
         if let Some(id) = dom.attribute(node, "id").filter(|id| {
@@ -112,6 +120,20 @@ pub(crate) fn contains<D: Dom + ?Sized>(
     ids: &Targets,
 ) -> bool {
     walk(dom, root, limit, |node| !ids.targets(dom, node).is_empty())
+}
+
+pub(crate) fn contains_header_id<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    limit: usize,
+    ids: &Targets,
+) -> bool {
+    walk(dom, root, limit, |node| {
+        dom.node_kind(node) == NodeKind::Element("th")
+            && dom
+                .attribute(node, "id")
+                .is_some_and(|id| ids.is_header_id(id))
+    })
 }
 
 pub(crate) fn within<D: Dom + ?Sized>(

@@ -382,16 +382,27 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 }
             }
             "a" => {
-                if let Some(href) = crate::media::link_href(self.dom, node) {
-                    self.serial += 1;
-                    let serial = self.serial;
-                    let style = Style::Link {
-                        serial,
-                        href,
-                        title: self.dom.attribute(node, "title"),
-                    };
-                    if self.writer().push_style(style) {
-                        self.tasks.push(Task::EndLink(serial));
+                let skip_bare_hash_table_toggle = !self.tables.is_empty()
+                    && self
+                        .dom
+                        .attribute(node, "href")
+                        .is_some_and(|h| h.trim() == "#")
+                    && self.dom.children(node).all(|c| {
+                        matches!(self.dom.node_kind(c), NodeKind::Text(t) if t.trim().is_empty())
+                            || matches!(self.dom.node_kind(c), NodeKind::Other)
+                    });
+                if !skip_bare_hash_table_toggle {
+                    if let Some(href) = crate::media::link_href(self.dom, node) {
+                        self.serial += 1;
+                        let serial = self.serial;
+                        let style = Style::Link {
+                            serial,
+                            href,
+                            title: self.dom.attribute(node, "title"),
+                        };
+                        if self.writer().push_style(style) {
+                            self.tasks.push(Task::EndLink(serial));
+                        }
                     }
                 }
             }
@@ -492,8 +503,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     crate::html_fallback::needed(self.dom, node, depth, self.options.max_depth);
                 if structural_table
                     && (complex_table
-                        || (!self.anchor_targets.is_empty()
-                            && crate::anchors::contains(
+                        || (self.anchor_targets.has_header_ids()
+                            && crate::anchors::contains_header_id(
                                 self.dom,
                                 node,
                                 self.options.max_depth - depth,
@@ -550,13 +561,19 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             ));
             return;
         }
-        let skip_heading_permalink_fallback = self.heading_depth > 0
+        let skip_heading_permalink_fallback = (self.heading_depth > 0
             && (tag == "button"
                 || (tag == "a"
                     && self
                         .dom
                         .attribute(node, "href")
-                        .is_some_and(|h| h.trim().starts_with('#'))));
+                        .is_some_and(|h| h.trim().starts_with('#')))))
+            || (!self.tables.is_empty()
+                && tag == "a"
+                && self
+                    .dom
+                    .attribute(node, "href")
+                    .is_some_and(|h| h.trim() == "#"));
         if self.aria_hidden_depth == 0 && !skip_heading_permalink_fallback {
             if let Some(label) =
                 crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)

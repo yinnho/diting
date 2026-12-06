@@ -58,7 +58,7 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             if matches!(tag, "td" | "th")
                 && ["rowspan", "colspan"].iter().any(|attr| {
                     dom.attribute(node, attr)
-                        .is_some_and(|value| crate::table::has_cell_span(attr, value))
+                        .is_some_and(|value| crate::table::needs_span_fallback(attr, value))
                 })
             {
                 return true;

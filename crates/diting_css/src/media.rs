@@ -133,6 +133,10 @@ fn single_media_query_applies_compact(
     } else if let Some(r) = compact.strip_prefix("onlyscreen") {
         // `only screen` legacy prefix: skip the `only` token.
         (media_type == CssMediaType::Screen, Some(r))
+    } else if let Some(r) = compact.strip_prefix("onlyall") {
+        (true, Some(r))
+    } else if let Some(r) = compact.strip_prefix("onlyprint") {
+        (media_type == CssMediaType::Print, Some(r))
     } else {
         (false, None)
     };
@@ -191,12 +195,12 @@ fn media_feature_applies(feature: &str, viewport: (f32, f32), overrides: &MediaO
             return false;
         };
         return match name {
-            "min-width" => viewport.0 >= value_px,
-            "max-width" => viewport.0 <= value_px,
-            "min-height" => viewport.1 >= value_px,
-            "max-height" => viewport.1 <= value_px,
-            "width" => (viewport.0 - value_px).abs() < f32::EPSILON,
-            "height" => (viewport.1 - value_px).abs() < f32::EPSILON,
+            "min-width" | "min-device-width" => viewport.0 >= value_px,
+            "max-width" | "max-device-width" => viewport.0 <= value_px,
+            "min-height" | "min-device-height" => viewport.1 >= value_px,
+            "max-height" | "max-device-height" => viewport.1 <= value_px,
+            "width" | "device-width" => (viewport.0 - value_px).abs() < f32::EPSILON,
+            "height" | "device-height" => (viewport.1 - value_px).abs() < f32::EPSILON,
             _ => false,
         };
     }
@@ -286,8 +290,8 @@ fn eval_media_range(expr: &str, viewport: (f32, f32)) -> Option<bool> {
         }
     }
     let axis_val = |s: &str| match s.trim() {
-        "width" => Some(viewport.0),
-        "height" => Some(viewport.1),
+        "width" | "device-width" => Some(viewport.0),
+        "height" | "device-height" => Some(viewport.1),
         _ => None,
     };
     match ops.as_slice() {
@@ -365,4 +369,39 @@ pub(crate) fn parse_px(value: &str) -> Option<f32> {
         return n.trim().css_f32().map(|x| x * (96.0 / 25.4));
     }
     lower.css_f32()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{media_query_applies, CssMediaType};
+
+    #[test]
+    fn only_prefix_and_device_dimensions_apply() {
+        let vp = (1280.0, 720.0);
+        assert!(media_query_applies(
+            "only all and (min-device-width: 1024px)",
+            vp,
+            CssMediaType::Screen
+        ));
+        assert!(!media_query_applies(
+            "only print and (min-width: 800px)",
+            vp,
+            CssMediaType::Screen
+        ));
+        assert!(media_query_applies(
+            "only print and (min-width: 800px)",
+            vp,
+            CssMediaType::Print
+        ));
+        assert!(media_query_applies(
+            "(max-device-width: 1440px) and (min-device-height: 600px)",
+            vp,
+            CssMediaType::Screen
+        ));
+        assert!(media_query_applies(
+            "(device-width >= 80rem)",
+            vp,
+            CssMediaType::Screen
+        ));
+    }
 }

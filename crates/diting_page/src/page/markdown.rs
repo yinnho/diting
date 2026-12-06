@@ -992,4 +992,44 @@ mod tests {
             "text/plain document must not be wrapped in code fences: {md}"
         );
     }
+
+    #[tokio::test]
+    async fn closed_details_and_nav_dropdown_visibility() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            details:not([open]) > *:not(summary) { display: none !important; }\
+            .vector-dropdown-content, .dropdown-menu { display: none; }\
+            .spaced { margin-left: 5px; }\
+            </style></head><body>\
+            <nav>\
+                <div class='vector-dropdown-content'>\
+                    <ul><li><a href='/special'>What links here</a></li></ul>\
+                </div>\
+                <div style='display:none'>Inline Hidden Nav</div>\
+            </nav>\
+            <main>\
+                <p><small>$</small><b class='spaced'>10</b><span>.90</span></p>\
+                <details><summary>Expand README</summary><p>Closed details prose</p><div hidden>Hidden Attr</div></details>\
+            </main>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("\\$**10**.90") || md.contains("$**10**.90"),
+            "inline element with margin must not split compound price scalar: {md}"
+        );
+        assert!(
+            md.contains("Closed details prose"),
+            "closed <details> children hidden by stylesheet must remain in Markdown: {md}"
+        );
+        assert!(
+            md.contains("[What links here](/special)") || md.contains("What links here"),
+            "stylesheet-collapsed nav dropdown links must remain in Markdown: {md}"
+        );
+        assert!(
+            !md.contains("Inline Hidden Nav") && !md.contains("Hidden Attr"),
+            "inline display:none and [hidden] must stay suppressed: {md}"
+        );
+    }
 }
