@@ -161,6 +161,10 @@ pub fn note_direct_outcome(
     let st = map
         .entry(host.to_string())
         .or_insert_with(DirectFailState::empty);
+    if st.preferred == Some(LearnedRoute::Direct) {
+        st.preferred = None;
+        st.preferred_until = 0;
+    }
     st.fails = st.fails.saturating_add(1);
     if st.fails >= DIRECT_FAIL_THRESHOLD {
         st.skip_until = now.saturating_add(DIRECT_SKIP_SECS);
@@ -219,6 +223,35 @@ pub fn note_route_win_in(
         }
     }
     evict_if_over_cap(map, host, now);
+}
+
+/// Clear a cached `LearnedRoute::Direct` preference for `host` (e.g. when a
+/// direct response won TTFB headers fast on a nearby CDN edge and then
+/// throttled its body stream), allowing subsequent requests to hedge again.
+pub fn clear_direct_win_in(map: &mut HashMap<String, DirectFailState>, host: &str) -> bool {
+    let Some(st) = map.get_mut(host) else {
+        return false;
+    };
+    if st.preferred != Some(LearnedRoute::Direct) {
+        return false;
+    }
+    st.preferred = None;
+    st.preferred_until = 0;
+    true
+}
+
+/// Revoke a cached `LearnedRoute::Direct` entry in the shared route table.
+pub fn clear_direct_win(host: &str) {
+    let body = with_table(|m| {
+        if clear_direct_win_in(m, host) {
+            snapshot_for_persist(m)
+        } else {
+            None
+        }
+    });
+    if let Some(body) = body {
+        write_persisted_body(body);
+    }
 }
 
 /// Clear any active proxy pin for `host` after a proxy transport failure so

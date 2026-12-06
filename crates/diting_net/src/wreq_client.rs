@@ -468,6 +468,7 @@ impl StealthHttpClient {
         self.fetch_inner(
             url,
             None,
+            None,
             diting_wire::Method::GET,
             None,
             None,
@@ -490,6 +491,7 @@ impl StealthHttpClient {
         self.fetch_inner(
             url,
             referrer,
+            None,
             diting_wire::Method::GET,
             None,
             None,
@@ -513,6 +515,7 @@ impl StealthHttpClient {
         self.fetch_inner(
             url,
             referrer,
+            None,
             diting_wire::Method::GET,
             None,
             None,
@@ -534,6 +537,7 @@ impl StealthHttpClient {
         self.fetch_inner(
             url,
             referrer,
+            None,
             diting_wire::Method::GET,
             None,
             None,
@@ -561,11 +565,42 @@ impl StealthHttpClient {
         request_headers: Option<&HashMap<String, String>>,
         include_cookies: bool,
     ) -> Result<Response, NetError> {
+        self.fetch_with_body_and_initiator(
+            url,
+            referrer,
+            None,
+            method,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+        )
+        .await
+    }
+
+    /// Like [`Self::fetch_with_body`], additionally carrying `initiator_url`
+    /// separately from `referrer` so scripted `fetch()`/`XHR` hops compute
+    /// SameSite cookie context, redirect-hop `Sec-Fetch-Site`, and subresource
+    /// route coherence against the initiating document without overriding an
+    /// omitted `Referer` (e.g. `Referrer-Policy: no-referrer`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_with_body_and_initiator(
+        &self,
+        url: &Url,
+        referrer: Option<&str>,
+        initiator_url: Option<&str>,
+        method: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+    ) -> Result<Response, NetError> {
         let method = diting_wire::Method::from_bytes(method.as_bytes())
             .map_err(|e| NetError::Network(format!("invalid method {method:?}: {e}")))?;
         self.fetch_inner(
             url,
             referrer,
+            initiator_url,
             method,
             body,
             content_type,
@@ -581,6 +616,7 @@ impl StealthHttpClient {
         &self,
         url: &Url,
         referrer: Option<&str>,
+        initiator_override: Option<&str>,
         method: diting_wire::Method,
         body: Option<&[u8]>,
         content_type: Option<&str>,
@@ -653,11 +689,16 @@ impl StealthHttpClient {
             }
             let is_idempotent =
                 matches!(method, diting_wire::Method::GET | diting_wire::Method::HEAD);
+            let effective_initiator = initiator_override.or(referrer);
+            let subresource_initiator = (!crate::client::metadata::is_navigation(resource_type))
+                .then_some(effective_initiator)
+                .flatten();
             let hop_plan = if self.proxied_client.is_some() {
                 crate::hedge::HopPlan::Single { via_proxy: true }
             } else {
-                crate::hedge::plan_auto_hop(
+                crate::hedge::plan_auto_hop_with_initiator(
                     current_url.as_str(),
+                    subresource_initiator,
                     is_idempotent,
                     self.auto_proxied_client.is_some(),
                 )
@@ -739,7 +780,7 @@ impl StealthHttpClient {
                 req = req.header("sec-fetch-mode", metadata.mode);
             }
             if !scripted_this_hop("sec-fetch-site") {
-                let initiator = referrer.and_then(|s| url::Url::parse(s).ok());
+                let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
                 req = req.header(
                     "sec-fetch-site",
                     crate::site::sec_fetch_site(initiator.as_ref(), &current_url),
@@ -776,19 +817,24 @@ impl StealthHttpClient {
             }
 
             // SameSite context per hop against the initiator document
-            // (referrer); a referrer-less stealth hop is a navigation.
+            // (initiator_override or referrer); only navigation resource types
+            // without an initiator use top-level navigation SameSite semantics.
             let (cookie_ctx, cookie_header) = {
-                let initiator = referrer.and_then(|s| url::Url::parse(s).ok());
+                let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
                 let cross_site = initiator
                     .as_ref()
                     .map(|i| !crate::site::is_same_site(i, &current_url))
                     .unwrap_or(false);
                 let ctx = match initiator {
                     Some(_) => crate::cookies::SendContext::subresource(cross_site),
-                    None => crate::cookies::SendContext::navigation(
-                        cross_site,
-                        method == diting_wire::Method::GET || method == diting_wire::Method::HEAD,
-                    ),
+                    None if crate::client::metadata::is_navigation(resource_type) => {
+                        crate::cookies::SendContext::navigation(
+                            cross_site,
+                            method == diting_wire::Method::GET
+                                || method == diting_wire::Method::HEAD,
+                        )
+                    }
+                    None => crate::cookies::SendContext::subresource(false),
                 };
                 let header = self.cookie_jar.get_cookie_header_for(&current_url, &ctx);
                 (ctx, header)
@@ -923,7 +969,7 @@ impl StealthHttpClient {
                                 b = b.header(k, v);
                             }
                         }
-                        b = b.orig_headers(orig_order);
+                        b = b.orig_headers(orig_order.clone());
                         async move { send_get_with_connection_reset_retry(b, &backup_url).await }
                     };
                     crate::pipeline::run_hedged_hop(
@@ -992,7 +1038,7 @@ impl StealthHttpClient {
                 }
             };
 
-            let status = resp.status();
+            let mut status = resp.status();
             tracing::info!("stealth fetch {} -> status {}", current_url, status);
 
             crate::pipeline::absorb_set_cookies(
@@ -1003,7 +1049,7 @@ impl StealthHttpClient {
                 include_cookies,
             );
 
-            let response_headers = crate::collect_response_headers(resp.headers());
+            let mut response_headers = crate::collect_response_headers(resp.headers());
 
             if let Some(redirect) = crate::pipeline::resolve_redirect(
                 status,
@@ -1023,8 +1069,62 @@ impl StealthHttpClient {
                 continue;
             }
 
-            let body = match resp.bytes().await {
-                Ok(bytes) => bytes.to_vec(),
+            let backup_body_plan = if !via_proxy && is_idempotent {
+                if let (Some(backup_client), Some(ref hdrs)) = (backup_client, &built_headers) {
+                    let backup_lang = crate::pipeline::effective_accept_language(
+                        current_url.as_str(),
+                        true,
+                        &self.lang_pinned,
+                        &self.accept_language,
+                    )
+                    .await;
+                    let backup_override_lang =
+                        !request_local("accept-language") && !extra_has("accept-language");
+                    let b_url = current_url.clone();
+                    let b_method = method.clone();
+                    let b_hdrs = hdrs.clone();
+                    let b_orig = orig_order.clone();
+                    Some(move || async move {
+                        let t0 = std::time::Instant::now();
+                        let mut b = backup_client.request(b_method, b_url.as_str());
+                        for (k, v) in b_hdrs.iter() {
+                            if k == diting_wire::header::ACCEPT_LANGUAGE && backup_override_lang {
+                                b = b.header(k, &backup_lang);
+                            } else {
+                                b = b.header(k, v);
+                            }
+                        }
+                        b = b.orig_headers(b_orig);
+                        let br = send_get_with_connection_reset_retry(b, &b_url).await?;
+                        let bs = br.status();
+                        let bh = crate::collect_response_headers(br.headers());
+                        let bb = br.bytes().await?.to_vec();
+                        let b_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        Ok((bs, bh, bb, b_ms))
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let body = match crate::pipeline::read_hedged_direct_body(
+                &current_url,
+                hop_plan,
+                via_proxy,
+                self.auto_proxied_client.is_some(),
+                resp,
+                backup_body_plan,
+            )
+            .await
+            {
+                Ok((bytes, Some((b_status, b_headers)))) => {
+                    status = b_status;
+                    response_headers = b_headers;
+                    bytes
+                }
+                Ok((bytes, None)) => bytes,
                 Err(e)
                     if e.is_timeout()
                         && !body_read_retried

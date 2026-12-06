@@ -46,7 +46,18 @@ pub enum HopPlan {
 /// Compute the per-hop execution plan for `url` when `has_auto_proxy` is true
 /// and no explicit per-context proxy was forced.
 pub fn plan_auto_hop(url: &str, is_idempotent: bool, has_auto_proxy: bool) -> HopPlan {
-    let decision = diting_env::routing::decide_route(url);
+    plan_auto_hop_with_initiator(url, None, is_idempotent, has_auto_proxy)
+}
+
+/// Like [`plan_auto_hop`], additionally honoring subresource egress coherence
+/// with `initiator_url` when the initiating document routes via proxy.
+pub fn plan_auto_hop_with_initiator(
+    url: &str,
+    initiator_url: Option<&str>,
+    is_idempotent: bool,
+    has_auto_proxy: bool,
+) -> HopPlan {
+    let decision = diting_env::routing::decide_route_with_initiator(url, initiator_url);
     if !has_auto_proxy {
         return HopPlan::Single { via_proxy: false };
     }
@@ -382,5 +393,33 @@ mod tests {
         assert_eq!(out.value, "direct-rescue");
         assert!(!out.via_proxy);
         assert!(out.switched);
+    }
+
+    #[test]
+    fn plan_auto_hop_keeps_subresources_coherent_with_proxied_initiator() {
+        let plan = plan_auto_hop_with_initiator(
+            "https://cdn-unknown.example.org/chunk.js",
+            Some("https://gemini.google.com/"),
+            true,
+            true,
+        );
+        assert_eq!(
+            plan,
+            HopPlan::FailoverOnly {
+                primary_via_proxy: true
+            }
+        );
+        let cn_plan = plan_auto_hop_with_initiator(
+            "https://g.alicdn.com/chunk.js",
+            Some("https://gemini.google.com/"),
+            true,
+            true,
+        );
+        assert_eq!(
+            cn_plan,
+            HopPlan::FailoverOnly {
+                primary_via_proxy: false
+            }
+        );
     }
 }

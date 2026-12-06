@@ -602,25 +602,29 @@ pub(crate) fn ensure_layout_run_needed(
         *gs.style_cache.borrow_mut() = Some((epoch, run.2));
         return;
     }
-    let stale = gs.layout_cache.borrow().as_ref().map(|(e, _)| *e == epoch) != Some(true);
+    const LAYOUT_BURST_FREEZE_NODES: usize = 600;
+    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const LAYOUT_BURST_THRESHOLD: u32 = 2;
+    const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
+    let prev = gs.last_layout_solve_at.get();
+    let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
+        && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
+    let epoch_matches = gs.layout_cache.borrow().as_ref().map(|(e, _)| *e == epoch) == Some(true);
+    let stale = !epoch_matches || (gs.layout_burst_borrowed.get() && !in_cooldown);
     if stale {
         // Adaptive burst throttle on large trees under OnDemand layout:
-        // virtual-DOM table libraries (e.g. Tabulator's `_create()`) insert
-        // rows in a tight loop and read `offsetHeight`/`clientHeight` after
-        // each row. Cooldown scales with the previous solve cost (8x, clamped
-        // to 80ms..1200ms) so fast pages refresh quickly while heavy 200ms+
-        // trees do not trip the V8 watchdog in one synchronous turn. Small
-        // documents (<= 600 nodes, including all unit/WPT tests) always solve
-        // per epoch.
-        const LAYOUT_BURST_FREEZE_NODES: usize = 600;
-        const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
-        const LAYOUT_BURST_THRESHOLD: u32 = 3;
-        let prev = gs.last_layout_solve_at.get();
-        if dom.len() > LAYOUT_BURST_FREEZE_NODES
-            && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown)
-        {
+        // virtual-DOM table libraries and SPA boot lifecycles insert nodes in a
+        // tight loop and read `offsetHeight`/`clientHeight` after each write.
+        // Cooldown scales with the previous solve cost (8x, clamped to
+        // 80ms..1200ms). Any run re-stamped during cooldown sets
+        // `layout_burst_borrowed`, so the first read after cooldown expires
+        // re-solves fresh against the settled DOM rather than keeping the
+        // pre-mutation boxes forever. Small documents (<= 600 nodes, including
+        // all unit/WPT tests) always solve per epoch.
+        if in_cooldown {
             let taken = gs.layout_cache.borrow_mut().take();
             if let Some((_, run)) = taken {
+                gs.layout_burst_borrowed.set(true);
                 *gs.layout_cache.borrow_mut() = Some((epoch, run));
                 return;
             }
@@ -635,7 +639,10 @@ pub(crate) fn ensure_layout_run_needed(
             }
             _ => 1,
         };
-        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
+        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD
+            || (dom.len() > LAYOUT_BURST_FREEZE_NODES
+                && solve_elapsed >= HEAVY_SOLVE_COOLDOWN_FLOOR)
+        {
             solve_elapsed.saturating_mul(8).clamp(
                 std::time::Duration::from_millis(80),
                 std::time::Duration::from_millis(1200),
@@ -643,6 +650,7 @@ pub(crate) fn ensure_layout_run_needed(
         } else {
             std::time::Duration::ZERO
         };
+        gs.layout_burst_borrowed.set(false);
         *gs.layout_cache.borrow_mut() = Some((epoch, run));
         gs.last_layout_solve_at
             .set(Some((std::time::Instant::now(), cooldown, burst_count)));

@@ -126,6 +126,176 @@ where
     }
 }
 
+/// Delay before launching a parallel backup GET when a hedged direct leg
+/// delivered headers quickly (e.g. nearby CDN anycast edge) and then stalled or
+/// severely throttled the response body stream.
+const DIRECT_BODY_HEDGE_DELAY: std::time::Duration = std::time::Duration::from_millis(3_500);
+
+fn backup_body_acceptable(
+    primary_status: StatusCode,
+    expected_len: Option<usize>,
+    b_status: StatusCode,
+    b_len: usize,
+) -> bool {
+    if b_status != primary_status || b_status.is_redirection() {
+        return false;
+    }
+    match expected_len {
+        Some(0) => true,
+        Some(cl) => b_len.saturating_mul(2) >= cl,
+        None => b_len >= 256 || primary_status == StatusCode::NO_CONTENT,
+    }
+}
+
+fn maybe_demote_throttled_direct(url: &Url, elapsed_ms: u64, byte_len: usize) {
+    // If a direct body took >= 6s at < 50 KB/s average throughput when a proxy
+    // is available, clear the cached Direct win so subsequent requests hedge.
+    if elapsed_ms >= 6_000 && (byte_len as u64).saturating_mul(1_000) / elapsed_ms < 50_000 {
+        if let Some(h) = url.host_str() {
+            diting_env::route_table::clear_direct_win(h);
+        }
+    }
+}
+
+/// Read `resp.bytes()`, hedging against a parallel backup body download if an
+/// auto-hedged direct leg stalls its body stream past [`DIRECT_BODY_HEDGE_DELAY`].
+pub(crate) async fn read_hedged_direct_body<F, Fut>(
+    url: &Url,
+    hop_plan: crate::hedge::HopPlan,
+    via_proxy: bool,
+    has_auto_proxy: bool,
+    resp: diting_wire::Response,
+    make_backup_body: Option<F>,
+) -> Result<(Vec<u8>, Option<(StatusCode, HashMap<String, String>)>), diting_wire::Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<(StatusCode, HashMap<String, String>, Vec<u8>, u32), diting_wire::Error>,
+    >,
+{
+    let primary_status = resp.status();
+    let expected_len = resp
+        .headers()
+        .get(diting_wire::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let started = std::time::Instant::now();
+
+    let can_hedge_body = !via_proxy
+        && matches!(hop_plan, crate::hedge::HopPlan::Hedge { .. })
+        && make_backup_body.is_some();
+    if !can_hedge_body {
+        return match resp.bytes().await {
+            Ok(bytes) => {
+                let v = bytes.to_vec();
+                if !via_proxy && has_auto_proxy {
+                    maybe_demote_throttled_direct(
+                        url,
+                        started.elapsed().as_millis() as u64,
+                        v.len(),
+                    );
+                }
+                Ok((v, None))
+            }
+            Err(e) => {
+                if !via_proxy && has_auto_proxy {
+                    if let Some(h) = url.host_str() {
+                        diting_env::route_table::note_direct(h, false);
+                    }
+                }
+                Err(e)
+            }
+        };
+    }
+
+    let make_backup = make_backup_body.expect("checked is_some above");
+    let primary_fut = resp.bytes();
+    tokio::pin!(primary_fut);
+
+    let early = tokio::select! {
+        res = &mut primary_fut => Some(res),
+        _ = tokio::time::sleep(DIRECT_BODY_HEDGE_DELAY) => None,
+    };
+    if let Some(res) = early {
+        return match res {
+            Ok(bytes) => Ok((bytes.to_vec(), None)),
+            Err(e1) => {
+                if let Some(h) = url.host_str() {
+                    diting_env::route_table::note_direct(h, false);
+                }
+                match make_backup().await {
+                    Ok((bs, bh, bb, b_ms))
+                        if backup_body_acceptable(primary_status, expected_len, bs, bb.len()) =>
+                    {
+                        if let Some(h) = url.host_str() {
+                            diting_env::route_table::note_route_win(h, true, b_ms);
+                        }
+                        Ok((bb, Some((bs, bh))))
+                    }
+                    _ => Err(e1),
+                }
+            }
+        };
+    }
+
+    let backup_fut = make_backup();
+    tokio::pin!(backup_fut);
+    tokio::select! {
+        res = &mut primary_fut => match res {
+            Ok(bytes) => {
+                let v = bytes.to_vec();
+                maybe_demote_throttled_direct(url, started.elapsed().as_millis() as u64, v.len());
+                Ok((v, None))
+            }
+            Err(e1) => {
+                if let Some(h) = url.host_str() {
+                    diting_env::route_table::note_direct(h, false);
+                }
+                match backup_fut.await {
+                    Ok((bs, bh, bb, b_ms))
+                        if backup_body_acceptable(primary_status, expected_len, bs, bb.len()) =>
+                    {
+                        if let Some(h) = url.host_str() {
+                            diting_env::route_table::note_route_win(h, true, b_ms);
+                        }
+                        Ok((bb, Some((bs, bh))))
+                    }
+                    _ => Err(e1),
+                }
+            }
+        },
+        res = &mut backup_fut => match res {
+            Ok((bs, bh, bb, b_ms))
+                if backup_body_acceptable(primary_status, expected_len, bs, bb.len()) =>
+            {
+                tracing::info!(
+                    %url,
+                    proxy_ms = b_ms,
+                    bytes = bb.len(),
+                    "hedged proxy body beat stalled direct stream"
+                );
+                if let Some(h) = url.host_str() {
+                    diting_env::route_table::note_route_win(h, true, b_ms);
+                }
+                Ok((bb, Some((bs, bh))))
+            }
+            _ => match primary_fut.await {
+                Ok(bytes) => {
+                    let v = bytes.to_vec();
+                    maybe_demote_throttled_direct(url, started.elapsed().as_millis() as u64, v.len());
+                    Ok((v, None))
+                }
+                Err(e1) => {
+                    if let Some(h) = url.host_str() {
+                        diting_env::route_table::note_direct(h, false);
+                    }
+                    Err(e1)
+                }
+            },
+        },
+    }
+}
+
 /// Whether a connect-phase failure qualifies for a single 1-second retry.
 pub(crate) fn should_retry_connect(
     err: &diting_wire::Error,

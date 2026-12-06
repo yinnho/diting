@@ -576,12 +576,18 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
             }
             if let (Some(ops), Some(ctor)) = (
                 get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                get_prop(scope, global, "ProcessingInstruction")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                super::dom_wrap_sel_d1h::intrinsic_dom_ctor(
+                    scope,
+                    global,
+                    2,
+                    "ProcessingInstruction",
+                ),
             ) {
                 let sv = v8_str(scope, &s);
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
-                    if let Some(pi) = ctor.new_instance(scope, &[nid, tv.into()]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(pi) = ctor.new_instance(scope, &[mint, nid, tv.into()]) {
                         rv.set(pi.into());
                     }
                 }

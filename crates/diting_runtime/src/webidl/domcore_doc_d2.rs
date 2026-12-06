@@ -824,7 +824,9 @@ unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallbackInfo) {
             ) {
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[dat_js.into()])
                 {
-                    if let Some(inst) = pi_ctor.new_instance(scope, &[nid, tgt_js.into()]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = pi_ctor.new_instance(scope, &[mint, nid, tgt_js.into()]) {
                         if let Some(c) = cache {
                             let _ = c.set(scope, nid, inst.into());
                         }

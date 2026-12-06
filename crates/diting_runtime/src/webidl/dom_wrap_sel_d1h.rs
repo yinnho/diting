@@ -222,42 +222,39 @@ fn wrap_impl<'s>(
         3 => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            get_prop(scope, global, "Text")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            intrinsic_dom_ctor(scope, global, 4, "Text")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
                 .map(Into::into)
         }
         8 => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            get_prop(scope, global, "Comment")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            intrinsic_dom_ctor(scope, global, 0, "Comment")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
                 .map(Into::into)
         }
         9 => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            get_prop(scope, global, "HTMLDocument")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            intrinsic_dom_ctor(scope, global, 5, "HTMLDocument")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
                 .map(Into::into)
         }
         7 => {
+            let mint = get_prop(scope, global, "__diting_ctorMint")
+                .unwrap_or_else(|| v8::undefined(scope).into());
             let nm = ops
                 .and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .unwrap_or_else(|| v8_str(scope, "").into());
-            get_prop(scope, global, "ProcessingInstruction")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|c| c.new_instance(scope, &[nid, nm]))
+            intrinsic_dom_ctor(scope, global, 2, "ProcessingInstruction")
+                .and_then(|c| c.new_instance(scope, &[mint, nid, nm]))
                 .map(Into::into)
         }
         _ => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            get_prop(scope, global, "Node")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            intrinsic_dom_ctor(scope, global, 6, "Node")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
                 .map(Into::into)
         }
@@ -267,6 +264,23 @@ fn wrap_impl<'s>(
         None => return v8::undefined(scope).into(),
     };
     call_global(scope, global, "_wrapBirth", &[nid, n]).unwrap_or(n)
+}
+
+pub(super) fn intrinsic_dom_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    leaf_idx: u32,
+    fallback_name: &str,
+) -> Option<Local<'s, v8::Function>> {
+    get_prop(scope, global, "__diting_domLeafCtors")
+        .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(|a| a.get_index(scope, leaf_idx))
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, fallback_name)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        })
 }
 
 unsafe extern "C" fn cb_element_class_for(info: *const FunctionCallbackInfo) {

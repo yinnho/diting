@@ -211,9 +211,12 @@ async fn cors_preflight(
     let stealth_preflight = match http_client.as_ref() {
         Some(hc) => match url::Url::parse(&url) {
             Ok(u) => {
-                hc.scripted_stealth_hop(
+                let doc_init =
+                    (!deps.document_url.is_empty()).then_some(deps.document_url.as_str());
+                hc.scripted_stealth_hop_with_initiator(
                     &diting_net::wire::Method::OPTIONS,
                     &u,
+                    doc_init,
                     None,
                     None,
                     Some(&preflight_headers),
@@ -671,9 +674,11 @@ pub(crate) async fn fetch_url_walk(
         let stealth_hop = match http_client.as_ref() {
             Some(hc) => match url::Url::parse(&current_url) {
                 Ok(u) => {
-                    hc.scripted_stealth_hop(
+                    let doc_init = (!document_url.is_empty()).then_some(document_url.as_str());
+                    hc.scripted_stealth_hop_with_initiator(
                         &current_method,
                         &u,
+                        doc_init,
                         (!current_body.is_empty()).then_some(current_body.as_slice()),
                         hop_ctype.as_deref(),
                         Some(&hop_headers),

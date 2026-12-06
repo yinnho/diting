@@ -122,6 +122,7 @@ impl HttpClient {
             .fetch_inner(
                 &current_url,
                 referrer,
+                None,
                 method.clone(),
                 eff_body,
                 content_type,
@@ -199,6 +200,34 @@ impl HttpClient {
         request_headers: Option<&HashMap<String, String>>,
         include_cookies: bool,
     ) -> Option<Result<Response, NetError>> {
+        self.scripted_stealth_hop_with_initiator(
+            method,
+            url,
+            None,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+        )
+        .await
+    }
+
+    /// Like [`Self::scripted_stealth_hop`], carrying the initiating document's
+    /// URL (`initiator_url`) so SameSite cookie context, redirect-hop
+    /// `Sec-Fetch-Site`, and subresource proxy route coherence match the
+    /// initiating document without overriding the hop's resolved `Referer`
+    /// policy (e.g. `Referrer-Policy: no-referrer`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scripted_stealth_hop_with_initiator(
+        &self,
+        method: &Method,
+        url: &Url,
+        initiator_url: Option<&str>,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+    ) -> Option<Result<Response, NetError>> {
         if !self.rides_stealth {
             return None;
         }
@@ -217,9 +246,10 @@ impl HttpClient {
         }
         let stealth = self.synced_stealth_transport().await;
         let res = stealth
-            .fetch_with_body(
+            .fetch_with_body_and_initiator(
                 url,
                 None,
+                initiator_url,
                 method.as_str(),
                 body,
                 content_type,

@@ -410,6 +410,7 @@ impl JsRuntime {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MarkdownStyle {
     pub display_none: bool,
+    pub display_contents: bool,
     pub display_inline: bool,
     pub display_inline_block: bool,
     pub display_inline_container: bool,
@@ -575,6 +576,7 @@ impl MarkdownStyle {
             );
         Self {
             display_none: display == Display::None,
+            display_contents: s.display_contents,
             display_inline: (display == Display::Inline && !s.display_inline_list_item)
                 || s.display_contents,
             display_inline_block: display == Display::InlineBlock,

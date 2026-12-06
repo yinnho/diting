@@ -57,9 +57,16 @@ unsafe extern "C" fn cb_pi_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let is_minted = args.length() >= 3 && mint.is_some_and(|m| args.get(0).strict_equals(m));
+    if !is_minted {
+        svg_throw_type(scope, "Illegal constructor");
+        return;
+    }
     let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(0));
-    def_own_hidden(scope, this, "_target", args.get(1));
+    def_own_hidden(scope, this, "_nid", args.get(1));
+    def_own_hidden(scope, this, "_target", args.get(2));
     hide_own_underscore_props(scope, this);
 }
 
@@ -525,6 +532,27 @@ fn check_cd_offset(scope: &mut v8::PinScope<'_, '_>, off: usize, len: usize, mth
     true
 }
 
+fn check_cd_args(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &FunctionCallbackArguments<'_>,
+    min_args: i32,
+    iface: &str,
+    mth: &str,
+) -> bool {
+    if args.length() < min_args {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on '{iface}': {min_args} argument{} required, but only {} present.",
+                if min_args == 1 { "" } else { "s" },
+                args.length()
+            ),
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -534,6 +562,9 @@ unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
     let Some(ds) = get_prop(scope, args.this(), "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
+    if !check_cd_args(scope, &args, 2, "CharacterData", "substringData") {
+        return;
+    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -558,6 +589,9 @@ unsafe extern "C" fn cb_cd_append_data(info: *const FunctionCallbackInfo) {
     let Some(d0) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
+    if !check_cd_args(scope, &args, 1, "CharacterData", "appendData") {
+        return;
+    }
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
@@ -579,6 +613,9 @@ unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
+    if !check_cd_args(scope, &args, 2, "CharacterData", "insertData") {
+        return;
+    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -609,6 +646,9 @@ unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
+    if !check_cd_args(scope, &args, 2, "CharacterData", "deleteData") {
+        return;
+    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -638,6 +678,9 @@ unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
+    if !check_cd_args(scope, &args, 3, "CharacterData", "replaceData") {
+        return;
+    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -691,6 +734,9 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
+    if !check_cd_args(scope, &args, 1, "Text", "splitText") {
+        return;
+    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };

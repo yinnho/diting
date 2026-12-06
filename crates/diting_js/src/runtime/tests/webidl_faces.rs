@@ -3307,3 +3307,73 @@ fn htmlreflect_brand_check_matches_chrome() {
     });
     assert_eq!(v, chrome, "brand matrix mismatch");
 }
+
+#[test]
+fn pi_illegal_ctor_sanitizer_brand_chardata_arity_and_intrinsic_dom_ctors() {
+    let mut rt = setup_runtime(
+        "<html><body><p id='p'>hello<!--cmt--></p>\
+         <form id='fm' action='https://example.test/go'>\
+         <textarea name='notes' id='ta'>Old default</textarea>\
+         </form></body></html>",
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+              const throwsType = (fn) => {
+                try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+              };
+              const piIllegal = throwsType(() => new ProcessingInstruction(1, 'xml'));
+              const piValid = document.createProcessingInstruction('xml-stylesheet', 'href="a.css"');
+              const fakeSan = Object.create(Sanitizer.prototype);
+              const sanFakeBlocked = throwsType(() => fakeSan.get());
+              const realSan = new Sanitizer();
+              const SavedSan = window.Sanitizer;
+              window.Sanitizer = null;
+              const sanSurvivesClobber = typeof realSan.get() === 'object';
+              window.Sanitizer = SavedSan;
+
+              const tn = new Text('abcdef');
+              const cdArity = [
+                throwsType(() => tn.substringData(0)),
+                throwsType(() => tn.appendData()),
+                throwsType(() => tn.insertData(0)),
+                throwsType(() => tn.deleteData(0)),
+                throwsType(() => tn.replaceData(0, 1)),
+                throwsType(() => tn.splitText()),
+              ];
+
+              const SavedText = window.Text;
+              const SavedComment = window.Comment;
+              window.Text = null;
+              window.Comment = null;
+              const p = document.getElementById('p');
+              const wrappedTypes = [p.firstChild.nodeType, p.lastChild.nodeType];
+              window.Text = SavedText;
+              window.Comment = SavedComment;
+
+              const ta = document.getElementById('ta');
+              ta.value = '';
+              document.getElementById('fm').submit();
+
+              return [
+                piIllegal,
+                piValid.target === 'xml-stylesheet',
+                sanFakeBlocked,
+                sanSurvivesClobber,
+                cdArity.every(Boolean),
+                wrappedTypes,
+              ];
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!([true, true, true, true, true, [3, 8]]),
+        "WebIDL brand/constructor/arity/snapshot invariants"
+    );
+    let nav = rt.take_pending_navigation().expect("form submitted");
+    assert_eq!(
+        nav.0, "https://example.test/go?notes=",
+        "cleared <textarea> must submit empty string rather than resurrected textContent"
+    );
+}

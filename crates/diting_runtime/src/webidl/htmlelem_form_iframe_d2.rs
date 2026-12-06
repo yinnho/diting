@@ -152,13 +152,13 @@ fn read_control_val(
     }
     if tag == "textarea" {
         if let Some(v) = get_prop(scope, f, "value")
-            .filter(|x| x.boolean_value(scope))
+            .filter(|x| !x.is_null_or_undefined())
             .and_then(|x| x.to_string(scope))
         {
             return v.to_rust_string_lossy(scope);
         }
         return get_prop(scope, f, "textContent")
-            .filter(|x| x.boolean_value(scope))
+            .filter(|x| !x.is_null_or_undefined())
             .and_then(|x| x.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_default();

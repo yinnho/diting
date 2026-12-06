@@ -36,6 +36,7 @@ impl HttpClient {
     pub(super) async fn plan_and_clients_for(
         &self,
         url: &Url,
+        initiator_url: Option<&str>,
         is_idempotent: bool,
     ) -> (crate::hedge::HopPlan, &Client, Option<&Client>, bool) {
         if self
@@ -59,7 +60,12 @@ impl HttpClient {
             );
         }
         let auto_proxy = self.get_auto_proxy_client_raw().await;
-        let plan = crate::hedge::plan_auto_hop(url.as_str(), is_idempotent, auto_proxy.is_some());
+        let plan = crate::hedge::plan_auto_hop_with_initiator(
+            url.as_str(),
+            initiator_url,
+            is_idempotent,
+            auto_proxy.is_some(),
+        );
         match plan {
             crate::hedge::HopPlan::Single { via_proxy: true } => match auto_proxy {
                 Some(p) => (plan, p, None, true),

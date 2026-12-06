@@ -295,6 +295,12 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(super) last_layout_solve_at:
         std::cell::Cell<Option<(std::time::Instant, std::time::Duration, u32)>>,
+    /// True while `layout_cache` holds an earlier `LayoutRun` re-stamped onto a
+    /// newer DOM epoch during an active burst cooldown window. Once the
+    /// cooldown elapses, the next `ensure_layout_run` call must re-solve fresh
+    /// for the current epoch instead of treating the re-stamped epoch as clean.
+    #[cfg(feature = "screenshot")]
+    pub(super) layout_burst_borrowed: std::cell::Cell<bool>,
     /// Memoized diting-layout run for the live DOM tree, keyed by the
     /// tree's epoch (see DomTree::epoch): element rects, the paint order,
     /// and the cascaded ComputedStyle per element. Filled on the first
@@ -584,9 +590,11 @@ impl JsState {
         if keep_for_burst {
             if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
                 *e = u64::MAX;
+                self.layout_burst_borrowed.set(true);
             }
         } else {
             *self.layout_cache.borrow_mut() = None;
+            self.layout_burst_borrowed.set(false);
         }
         *self.geometry_cache.borrow_mut() = None;
         *self.style_cache.borrow_mut() = None;
@@ -616,9 +624,11 @@ impl JsState {
         if keep_for_burst {
             if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
                 *e = u64::MAX;
+                self.layout_burst_borrowed.set(true);
             }
         } else {
             *self.layout_cache.borrow_mut() = None;
+            self.layout_burst_borrowed.set(false);
         }
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
@@ -702,6 +712,8 @@ impl JsState {
             mock_cascade_done: std::cell::Cell::new(false),
             #[cfg(feature = "screenshot")]
             last_layout_solve_at: std::cell::Cell::new(None),
+            #[cfg(feature = "screenshot")]
+            layout_burst_borrowed: std::cell::Cell::new(false),
             // Memoized diting-layout rects for the live DOM tree, keyed by
             // the tree's epoch (see DomTree::epoch). Filled on the first
             // `layout_rect` op after each mutation; backs getBoundingClientRect.

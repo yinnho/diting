@@ -898,8 +898,10 @@ impl HttpClient {
             // Route picked up front: the via-proxy flag also drives the
             // route-following Accept-Language below.
             let is_idempotent = matches!(method, Method::GET | Method::HEAD);
-            let (hop_plan, route_client, backup_client, via_proxy) =
-                self.plan_and_clients_for(&current_url, is_idempotent).await;
+            let subresource_initiator = (!is_navigation).then_some(referrer).flatten();
+            let (hop_plan, route_client, backup_client, via_proxy) = self
+                .plan_and_clients_for(&current_url, subresource_initiator, is_idempotent)
+                .await;
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, platform) = derive_client_hints(&ua);
             let lang = crate::pipeline::effective_accept_language(

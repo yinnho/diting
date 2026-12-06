@@ -172,6 +172,11 @@ pub fn cascade_element(
 
     // Inherited defaults from parent BEFORE author rules (author overrides).
     if let Some(parent) = parent {
+        style.parent_blockifies = if parent.display_contents {
+            parent.parent_blockifies
+        } else {
+            matches!(parent.display, Some(Display::Flex | Display::Grid))
+        };
         style.color = parent.color;
         style.color_modern = parent.color_modern;
         // The ancestor-resolved used scheme (#18): a root `color-scheme:dark`

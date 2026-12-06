@@ -718,23 +718,6 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     svg_dmth(scope, fp, "cloneNode", 0, cb_frag_clone_node, None);
     set_prop(scope, global, "DocumentFragment", frag_ctor.into());
 
-    // Snapshot-bound leaf constructors `[Comment, CDATASection, ProcessingInstruction, DocumentFragment]`
-    {
-        let leaf_arr = v8::Array::new(scope, 4);
-        for (idx, cn) in ["Comment", "CDATASection", "ProcessingInstruction"]
-            .iter()
-            .enumerate()
-        {
-            if let Some(c) = get_prop(scope, global, cn) {
-                leaf_arr.set_index(scope, idx as u32, c);
-            }
-        }
-        leaf_arr.set_index(scope, 3, frag_ctor.into());
-        let lslot = alloc_patch_slot(scope, global, leaf_arr.into());
-        install_hidden_val(scope, global, "__diting_domLeafCtors", lslot);
-        push_hide_list(scope, global, "__diting_domLeafCtors");
-    }
-
     // DocumentType extends Node
     let (dt_ctor, dtp) = build_elem_sub_ctor(
         scope,
@@ -817,6 +800,31 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         set_prop(scope, global, "HTMLDocument", hd_ctor.into());
     }
     set_prop(scope, global, "self", global.into());
+
+    // Snapshot-bound intrinsic DOM constructors:
+    // `[Comment, CDATASection, ProcessingInstruction, DocumentFragment, Text, HTMLDocument, Node]`
+    {
+        let leaf_arr = v8::Array::new(scope, 7);
+        for (idx, cn) in [
+            "Comment",
+            "CDATASection",
+            "ProcessingInstruction",
+            "DocumentFragment",
+            "Text",
+            "HTMLDocument",
+            "Node",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(c) = get_prop(scope, global, cn) {
+                leaf_arr.set_index(scope, idx as u32, c);
+            }
+        }
+        let lslot = alloc_patch_slot(scope, global, leaf_arr.into());
+        install_hidden_val(scope, global, "__diting_domLeafCtors", lslot);
+        push_hide_list(scope, global, "__diting_domLeafCtors");
+    }
 
     // ShadowRoot extends DocumentFragment
     if let Some((sr_ctor, srp)) = build_elem_sub_ctor(

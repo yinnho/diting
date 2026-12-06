@@ -127,7 +127,9 @@ impl ReadinessSignals {
     }
 
     fn grace_budget(self) -> Duration {
-        let ms = if self.unfilled() && (self.pending_module || self.soon_work) {
+        let ms = if (self.unfilled() || self.text_bytes < SHELL_BYTES)
+            && (self.pending_module || self.soon_work)
+        {
             ROUTE_SHELL_GRACE_MS
         } else if self.main_outlet_empty {
             MAIN_OUTLET_GRACE_MS
@@ -675,6 +677,28 @@ mod tests {
         );
         assert_eq!(
             decide_readiness(mod_hold, Duration::from_millis(EMPTY_TEXT_GRACE_MS)),
+            ReadinessDecision::GraceExpired
+        );
+
+        let empty_shell_mod_hold = ReadinessSignals {
+            text_bytes: 0,
+            text_short: true,
+            pending_module: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(
+                empty_shell_mod_hold,
+                Duration::from_millis(MAIN_OUTLET_GRACE_MS)
+            ),
+            ReadinessDecision::Wait("pending_module")
+        );
+        assert_eq!(
+            decide_readiness(
+                empty_shell_mod_hold,
+                Duration::from_millis(ROUTE_SHELL_GRACE_MS)
+            ),
             ReadinessDecision::GraceExpired
         );
 

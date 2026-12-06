@@ -264,7 +264,17 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     NodeKind::Element("tr" | "thead" | "tbody" | "tfoot")
                 );
             let aria_and_visually_hidden = (values.visually_clipped
-                && (is_aria_hidden || inside_cell))
+                && (is_aria_hidden
+                    || inside_cell
+                    || parent.is_some_and(|p| {
+                        visually_clipped_duplicates_parent_visible_text(
+                            dom,
+                            styles,
+                            &suppressed,
+                            p,
+                            node,
+                        )
+                    })))
                 || (values.opacity_zero && is_aria_hidden);
             if collapsed_table_part
                 || ((values.display_none || aria_and_visually_hidden)
@@ -287,16 +297,31 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 source_regions.insert(node);
             }
 
-            let parent_style = parent.and_then(|p| styles.get(&p).copied());
-            let parent_item_block = parent_style.and_then(|ps| {
-                if ps.display_flex_col || ps.display_grid {
-                    Some(true)
-                } else if ps.display_flex_row || ps.display_inline_grid {
-                    Some(false)
-                } else {
-                    None
+            let parent_item_block = {
+                let mut anc = parent;
+                let mut resolved = None;
+                for _ in 0..32 {
+                    let Some(p) = anc else {
+                        break;
+                    };
+                    let Some(ps) = styles.get(&p).copied() else {
+                        break;
+                    };
+                    if ps.display_contents {
+                        anc = parent_map.get(&p).copied();
+                        continue;
+                    }
+                    resolved = if ps.display_flex_col || ps.display_grid {
+                        Some(true)
+                    } else if ps.display_flex_row || ps.display_inline_grid {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    break;
                 }
-            });
+                resolved
+            };
             let out_of_flow =
                 values.out_of_flow_positioned || (parent_item_block.is_none() && values.floated);
             let item_block = if values.out_of_flow_positioned {
@@ -554,6 +579,102 @@ fn has_role(value: &str, expected: &str) -> bool {
     value
         .split_ascii_whitespace()
         .any(|token| token.eq_ignore_ascii_case(expected))
+}
+
+/// True when `clipped_node` (already proven to be 0/1px visually clipped via CSS
+/// box rules) repeats verbatim the non-clipped visible text already present in
+/// `parent` — e.g. `<a href="...">Explore products<span class="visually-hidden"> Explore products</span></a>`.
+/// Preserves `.sr-only` labels on icon-only controls (`<a><svg/><span class="sr-only">Search</span></a>`)
+/// and disambiguating suffixes (`<a>Read more<span class="sr-only"> about Rust</span></a>`).
+fn visually_clipped_duplicates_parent_visible_text<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    suppressed: &HashSet<NodeId>,
+    parent: NodeId,
+    clipped_node: NodeId,
+) -> bool {
+    let Some(clipped_text) =
+        collect_normalized_visible_text(dom, styles, suppressed, clipped_node, None, false)
+    else {
+        return false;
+    };
+    if clipped_text.is_empty() {
+        return false;
+    }
+    let Some(visible_text) =
+        collect_normalized_visible_text(dom, styles, suppressed, parent, Some(clipped_node), true)
+    else {
+        return false;
+    };
+    !visible_text.is_empty() && visible_text.eq_ignore_ascii_case(&clipped_text)
+}
+
+fn collect_normalized_visible_text<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    suppressed: &HashSet<NodeId>,
+    root: NodeId,
+    skip_node: Option<NodeId>,
+    skip_visually_clipped: bool,
+) -> Option<String> {
+    const MAX_STEPS: usize = 64;
+    const MAX_BYTES: usize = 256;
+    let mut stack: Vec<NodeId> = dom.children(root).collect();
+    stack.reverse();
+    let mut out = String::new();
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > MAX_STEPS {
+            return None;
+        }
+        if Some(cur) == skip_node || suppressed.contains(&cur) {
+            continue;
+        }
+        match dom.node_kind(cur) {
+            NodeKind::Text(t) => {
+                for word in t.split_whitespace() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(word);
+                    if out.len() > MAX_BYTES {
+                        return None;
+                    }
+                }
+            }
+            NodeKind::Element(tag) => {
+                if matches!(tag, "script" | "style" | "template" | "noscript" | "svg") {
+                    continue;
+                }
+                if dom
+                    .attribute(cur, "hidden")
+                    .is_some_and(|v| !v.trim().eq_ignore_ascii_case("until-found"))
+                    || dom
+                        .attribute(cur, "aria-hidden")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                {
+                    continue;
+                }
+                if let Some(st) = styles.get(&cur) {
+                    if st.display_none
+                        || st.hides_contents
+                        || st.visibility_hidden
+                        || st.visibility_collapse
+                        || (skip_visually_clipped && st.visually_clipped)
+                    {
+                        continue;
+                    }
+                }
+                let kids: Vec<NodeId> = dom.children(cur).collect();
+                for kid in kids.into_iter().rev() {
+                    stack.push(kid);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 impl<D: Dom<NodeId = NodeId>> Dom for MarkdownDom<'_, D> {

@@ -431,11 +431,16 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             if let (Some(&parent), false) = (stack.last(), target.is_empty()) {
                 let dv = v8_str(tc, pi_data);
                 if let Some(pid) = call_method(tc, ops, "op_create_text_node", &[dv.into()]) {
-                    if let Some(pi_ctor) = get_prop(tc, global, "ProcessingInstruction")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(pi_ctor) = super::dom_wrap_sel_d1h::intrinsic_dom_ctor(
+                        tc,
+                        global,
+                        2,
+                        "ProcessingInstruction",
+                    ) {
+                        let mint = get_prop(tc, global, "__diting_ctorMint")
+                            .unwrap_or_else(|| v8::undefined(tc).into());
                         let tv = v8_str(tc, target);
-                        if let Some(pin) = pi_ctor.new_instance(tc, &[pid, tv.into()]) {
+                        if let Some(pin) = pi_ctor.new_instance(tc, &[mint, pid, tv.into()]) {
                             if let Some(c) = cache {
                                 let _ = c.set(tc, pid, pin.into());
                             }

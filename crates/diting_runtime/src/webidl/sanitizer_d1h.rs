@@ -422,23 +422,13 @@ fn san_use<'s>(
     wm_slot: i32,
     this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let san_ctor =
-        get_prop(scope, global, "Sanitizer").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let is_inst = san_ctor
-        .and_then(|c| Local::<v8::Value>::from(this).instance_of(scope, c))
-        .unwrap_or(false);
-    if !is_inst {
+    let wm = read_slot_obj(scope, global, wm_slot)?;
+    let Some(st) =
+        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
         throw_type_error(scope, "Illegal invocation");
         return None;
-    }
-    let wm = read_slot_obj(scope, global, wm_slot)?;
-    if let Some(st) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return Some(st);
-    }
-    let st = san_default_state(scope);
-    wm_set(scope, wm, this.into(), st.into());
+    };
     Some(st)
 }
 

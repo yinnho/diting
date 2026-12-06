@@ -90,6 +90,30 @@ pub fn decide_route(url: &str) -> RouteDecision {
     }
 }
 
+/// Like [`decide_route`], additionally considering the initiating document's
+/// URL for subresource requests.
+///
+/// When a subresource targets an unlearned non-CN, non-`NO_PROXY` host
+/// (`RouteDecision::RacePreferDirect | RouteDecision::RacePreferProxy`) and its
+/// initiating document routes strictly via proxy (`RouteDecision::Proxy`), keep
+/// the subresource egress-coherent with the parent document (`Proxy`) so
+/// blocked/proxy-sentenced origins never hedge their CDN JS/CSS/WASM onto a
+/// body-throttled direct CN leg.
+pub fn decide_route_with_initiator(url: &str, initiator_url: Option<&str>) -> RouteDecision {
+    let decision = decide_route(url);
+    if matches!(
+        decision,
+        RouteDecision::RacePreferDirect | RouteDecision::RacePreferProxy
+    ) {
+        if let Some(init) = initiator_url.filter(|s| !s.is_empty()) {
+            if decide_route(init) == RouteDecision::Proxy {
+                return RouteDecision::Proxy;
+            }
+        }
+    }
+    decision
+}
+
 /// Operator-controlled routing policy when `DITING_PROXY` is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyMode {
@@ -344,5 +368,31 @@ mod tests {
             "https://www.taobao.com/",
             "https://www.taobao.com/"
         ));
+    }
+
+    #[test]
+    fn subresource_inherits_proxy_from_proxied_initiator_except_cn_and_loopback() {
+        assert_eq!(
+            decide_route_with_initiator(
+                "https://cdn-unknown.example.org/app.js",
+                Some("https://gemini.google.com/"),
+            ),
+            RouteDecision::Proxy
+        );
+        // Domestic CN CDNs and loopback stay Direct even under a proxied initiator.
+        assert_eq!(
+            decide_route_with_initiator(
+                "https://g.alicdn.com/lib.js",
+                Some("https://gemini.google.com/"),
+            ),
+            RouteDecision::Direct
+        );
+        assert_eq!(
+            decide_route_with_initiator(
+                "http://127.0.0.1:8080/local.js",
+                Some("https://gemini.google.com/"),
+            ),
+            RouteDecision::Direct
+        );
     }
 }

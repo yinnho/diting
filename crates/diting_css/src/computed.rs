@@ -41,6 +41,10 @@ pub struct ComputedStyle {
     pub display_contents: bool,
     /// True when authored `display: inline list-item` mapped onto `Display::Inline`.
     pub display_inline_list_item: bool,
+    /// True when the nearest box-generating ancestor (propagating through
+    /// `display: contents` wrappers per CSS Display 3 §2.7) is a flex or grid
+    /// container, blockifying this element's computed outer display role.
+    pub parent_blockifies: bool,
     pub color: Option<Color>,
     /// Authored-space twins of the three colour slots (#17): Chrome's
     /// computed value keeps modern colour functions in their own space

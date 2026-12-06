@@ -280,9 +280,11 @@ pub(super) async fn proxy_retry_pair(
         .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to open a page: {e}"))?;
     page2.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     page2.inner.set_pump_task_watchdog_ms(Some(8_000));
-    page2
-        .inner
-        .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+    if req.layout {
+        page2
+            .inner
+            .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+    }
     // Same committed-document tolerance as the primary navigation above: a
     // deadline after commit still leaves a readable live page.
     if let Err(e) = page2.goto(&req.url).await {

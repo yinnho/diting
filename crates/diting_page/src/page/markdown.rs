@@ -1231,4 +1231,43 @@ mod tests {
             "CSS-class-only tabpanel without author suppression remains unveiled: {md}"
         );
     }
+
+    #[tokio::test]
+    async fn flex_item_blockification_and_visually_clipped_duplicate_label_dedup() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }\
+            </style></head><body>\
+            <div style='display:flex'><a id='fx' href='https://example.test/x'><span>A</span> B</a></div>\
+            <p><a href='https://example.test/products' title='Explore products'>Explore products<span class='vh'> Explore products</span></a></p>\
+            <p><a href='https://example.test/rust'>Read more<span class='vh'> about Rust 2.0</span></a></p>\
+            <p><a href='https://example.test/search'><svg aria-hidden='true'></svg><span class='vh'>Search</span></a></p>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let disp = page.evaluate("getComputedStyle(document.getElementById('fx')).display");
+        assert_eq!(
+            disp,
+            serde_json::json!("block"),
+            "flex child anchor must blockify in CSSOM"
+        );
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("[A B](https://example.test/x)"),
+            "flex child anchor must keep authored inline flow inside Markdown link: {md}"
+        );
+        assert!(
+            md.contains("[Explore products](https://example.test/products \"Explore products\")")
+                && !md.contains("Explore products Explore products"),
+            "1px visually-clipped duplicate label inside link must be deduplicated: {md}"
+        );
+        assert!(
+            md.contains("[Read more about Rust 2.0](https://example.test/rust)"),
+            "non-duplicate visually-clipped disambiguating suffix must be preserved: {md}"
+        );
+        assert!(
+            md.contains("[Search](https://example.test/search)"),
+            "icon-only link must preserve visually-clipped accessible name: {md}"
+        );
+    }
 }

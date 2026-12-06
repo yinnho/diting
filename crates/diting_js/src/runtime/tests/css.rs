@@ -1707,3 +1707,42 @@ async fn test_export_markdown_styles_ignores_burst_freeze_and_sees_late_unhide()
         "export_markdown_styles must run a fresh cascade and not read frozen pre-hydration caches"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_computed_display_blockification_for_oof_float_and_flex_grid_items() {
+    let mut rt = setup_runtime(
+        "<html><head><style>\
+         .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; }\
+         .fl { float: left; }\
+         </style></head><body>\
+         <a id='btn' href='/p'>Explore<span id='sr' class='sr'> Explore</span></a>\
+         <span id='fl' class='fl'>Floated</span>\
+         <div style='display:flex'><a id='fx-a' href='/x'><span>A</span> B</a><span id='fx-if' style='display:inline-flex'>IF</span><div style='display:contents'><span id='fx-contents-kid'>CK</span></div></div>\
+         <div style='display:grid'><span id='gr-ib' style='display:inline-block'>IB</span></div>\
+         </body></html>",
+    );
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              const d = id => getComputedStyle(document.getElementById(id)).display;
+              const srCs = getComputedStyle(document.getElementById('sr'));
+              return [
+                srCs.display,
+                srCs.width,
+                srCs.height,
+                d('fl'),
+                d('fx-a'),
+                d('fx-if'),
+                d('fx-contents-kid'),
+                d('gr-ib'),
+              ];
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!(["block", "1px", "1px", "block", "block", "flex", "block", "block"]),
+        "CSS 2.2 §9.7 / Display 3 §2.7 / Flexbox §4 / Grid §6.1 blockification"
+    );
+}

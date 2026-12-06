@@ -12,7 +12,9 @@ impl Drop for NetGuard {
     }
 }
 fn net_test_guard() -> NetGuard {
-    let guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    let guard = crate::PRIVATE_NET_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
     NetGuard(guard)
 }
@@ -946,10 +948,12 @@ async fn late_stylesheet_applies_to_existing_elements_and_survives_churn() {
         Some(2.0),
         "late sheet must be fetched and parsed into CSSOM"
     );
-    // The late rules must now apply to elements that predate the sheet.
+    // The late rules must now apply to elements that predate the sheet
+    // (`.late`'s `inline-block` blockifies to `block` under `#w { display: flex }`,
+    // CSS Flexbox 1 §4).
     assert_eq!(
         p.evaluate("getComputedStyle(document.getElementById('s0')).display"),
-        serde_json::json!("inline-block"),
+        serde_json::json!("block"),
         "late-sheet cascade must reach pre-existing elements"
     );
     assert_eq!(
@@ -963,7 +967,7 @@ async fn late_stylesheet_applies_to_existing_elements_and_survives_churn() {
     p.evaluate("var w=document.getElementById('w');var par=w.parentNode;par.removeChild(w);par.appendChild(w)");
     assert_eq!(
         p.evaluate("getComputedStyle(document.getElementById('s7')).display"),
-        serde_json::json!("inline-block"),
+        serde_json::json!("block"),
         "re-inserted subtree must still match the late sheet"
     );
     assert_eq!(
@@ -975,7 +979,7 @@ async fn late_stylesheet_applies_to_existing_elements_and_survives_churn() {
     p.evaluate("var w=document.getElementById('w');w.innerHTML=w.innerHTML;");
     assert_eq!(
         p.evaluate("getComputedStyle(document.getElementById('s3')).display"),
-        serde_json::json!("inline-block"),
+        serde_json::json!("block"),
         "innerHTML-rebuilt children must match the late sheet"
     );
 }

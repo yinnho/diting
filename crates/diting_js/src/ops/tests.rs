@@ -334,6 +334,89 @@ fn mock_cascade_freeze_restamps_without_double_borrow() {
     assert_eq!(n_after, n_styles);
 }
 
+#[cfg(feature = "screenshot")]
+#[test]
+fn on_demand_burst_borrowed_layout_resolves_fresh_after_cooldown_expires() {
+    use super::layout_run::ensure_layout_run;
+    use super::state::JsState;
+
+    let body: String = (0..650)
+        .map(|i| format!("<div id='r{i}' style='height:10px'>row</div>"))
+        .collect();
+    let dom = diting_dom::parse_html(&format!("<html><body>{body}</body></html>"));
+    assert!(dom.len() > 600);
+
+    let gs = JsState {
+        layout_policy: crate::LayoutPolicy::OnDemand,
+        ..Default::default()
+    };
+
+    let e0 = dom.layout_epoch();
+    ensure_layout_run(&gs, &dom, e0);
+    let solves_initial = gs.solves.get();
+    assert_eq!(solves_initial, 1);
+
+    // Simulate an active burst cooldown window and mutate the DOM.
+    gs.last_layout_solve_at.set(Some((
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(5),
+        2,
+    )));
+    let extra = dom.new_node(diting_dom::NodeData::Element {
+        name: diting_html5ever::QualName::new(
+            None,
+            diting_html5ever::ns!(html),
+            diting_html5ever::LocalName::from("div"),
+        ),
+        attrs: vec![],
+        template_contents: None,
+        mathml_annotation_xml_integration_point: false,
+        live_value: None,
+        live_checked: None,
+        live_indeterminate: false,
+    });
+    let body_id = dom.query_selector("body").unwrap().unwrap();
+    dom.append_child(body_id, extra);
+    let e1 = dom.layout_epoch();
+    assert_ne!(e1, e0);
+
+    // Inside cooldown: reuses the borrowed run without an extra solve.
+    ensure_layout_run(&gs, &dom, e1);
+    assert_eq!(gs.solves.get(), solves_initial);
+    assert!(gs.layout_burst_borrowed.get());
+    assert!(
+        !gs.layout_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .1
+             .0
+            .contains_key(&extra),
+        "borrowed run predates the appended child"
+    );
+
+    // Once cooldown expires, the very next read at the SAME epoch `e1` must
+    // re-solve fresh rather than staying poisoned by the re-stamped epoch.
+    gs.last_layout_solve_at.set(Some((
+        std::time::Instant::now() - std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(80),
+        2,
+    )));
+    ensure_layout_run(&gs, &dom, e1);
+    assert_eq!(gs.solves.get(), solves_initial + 1);
+    assert!(!gs.layout_burst_borrowed.get());
+    assert!(
+        gs.layout_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .1
+             .0
+            .contains_key(&extra),
+        "fresh post-cooldown solve must include the appended child"
+    );
+}
+
 // Ephemeral deployments must not persist login tokens: storage_file is
 // the single choke point every localStorage flush goes through.
 #[test]

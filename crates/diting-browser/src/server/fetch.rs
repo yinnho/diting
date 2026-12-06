@@ -261,8 +261,10 @@ async fn navigate_with_recovery(
     );
     page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     page.inner.set_pump_task_watchdog_ms(Some(8_000));
-    page.inner
-        .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+    if req.layout {
+        page.inner
+            .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+    }
 
     let nav_progress = page.inner.nav_progress();
     let nav_result = if starve_ms > 0 {

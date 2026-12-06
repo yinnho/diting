@@ -1026,3 +1026,55 @@ fn neutered_image_pixel_is_a_decodable_gif() {
         "a real pixel decodes, onload fires"
     );
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn scripted_initiator_enforces_cross_site_samesite_without_synthesizing_referer() {
+    let _guard = crate::PRIVATE_NET_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    let (port, log) = method_recording_fixture().await;
+    let jar = Arc::new(CookieJar::new());
+    let target = Url::parse(&format!("http://127.0.0.1:{port}/echo")).unwrap();
+    jar.set_cookie("lax_tok=secret_lax; Path=/; SameSite=Lax", &target);
+    jar.set_cookie("strict_tok=secret_strict; Path=/; SameSite=Strict", &target);
+
+    let client = StealthHttpClient::new(jar);
+    client
+        .allow_private_network
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let resp = client
+        .fetch_with_body_and_initiator(
+            &target,
+            None,
+            Some("https://cross-site-origin.example/page"),
+            "GET",
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    assert_eq!(resp.expect("cross-site scripted GET").status, 200);
+
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let req = log
+        .iter()
+        .find(|r| r.starts_with("GET /echo "))
+        .unwrap_or_else(|| panic!("no GET /echo recorded: {log:?}"));
+    let lower = req.to_ascii_lowercase();
+    assert!(
+        !lower.contains("secret_lax") && !lower.contains("secret_strict"),
+        "cross-site scripted fetch must not leak SameSite=Lax/Strict cookies: {req}"
+    );
+    assert!(
+        !lower.contains("\nreferer:") && !lower.contains("\r\nreferer:"),
+        "omitted referrer (no-referrer policy) must not be synthesized from initiator_url: {req}"
+    );
+    assert!(
+        lower.contains("sec-fetch-site: cross-site"),
+        "sec-fetch-site must reflect cross-site initiator: {req}"
+    );
+}
