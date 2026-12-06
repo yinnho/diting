@@ -66,7 +66,10 @@ impl Page {
     /// (default 3s) still caps a dynamic script or stylesheet fetch. A
     /// live ES `import()` keeps the loop turning until that graph finishes;
     /// synchronous work inside the pump is bounded separately per task.
-    pub(super) async fn settle_pending_work(&mut self) {
+    pub(super) async fn settle_pending_work_until(
+        &mut self,
+        ceiling: Option<tokio::time::Instant>,
+    ) {
         let Some(js) = self.js.as_mut() else { return };
         let dynamic_settle_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
             .ok()
@@ -74,13 +77,23 @@ impl Page {
             .unwrap_or(3_000)
             .max(500);
         let started = tokio::time::Instant::now();
-        let deadline = started + tokio::time::Duration::from_millis(500);
-        let dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
+        if ceiling.is_some_and(|c| started >= c) {
+            return;
+        }
+        let mut deadline = started + tokio::time::Duration::from_millis(500);
+        let mut dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
+        if let Some(c) = ceiling {
+            deadline = deadline.min(c);
+            dynamic_deadline = dynamic_deadline.min(c);
+        }
         let mut idle_count = 0u32;
         let mut idle_sleep_ms = 1u64;
         let mut import_stall_since: Option<tokio::time::Instant> = None;
         loop {
             let now = tokio::time::Instant::now();
+            if ceiling.is_some_and(|c| now >= c) {
+                break;
+            }
             let import_pending = js.has_pending_dynamic_imports();
             if now >= deadline
                 && !import_pending
@@ -88,7 +101,13 @@ impl Page {
             {
                 break;
             }
-            let idle = js.run_event_loop_until_idle(10).await;
+            let slice_ms = ceiling
+                .map(|c| c.saturating_duration_since(now).as_millis().min(10) as u64)
+                .unwrap_or(10);
+            if slice_ms == 0 {
+                break;
+            }
+            let idle = js.run_event_loop_until_idle(slice_ms).await;
             if import_pending && idle && self.http_client.active_requests() == 0 {
                 let since = *import_stall_since.get_or_insert(now);
                 if now.duration_since(since)

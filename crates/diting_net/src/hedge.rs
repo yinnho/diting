@@ -104,7 +104,7 @@ pub fn plan_auto_hop_with_initiator(
 
     let hedge_ms = route_hedge_ms();
     match decision {
-        RouteDecision::RacePreferDirect | RouteDecision::RacePreferProxy => {
+        RouteDecision::RacePreferDirect => {
             // A concurrent second GET would consume one-time credentials
             // twice (OAuth `?code=`, magic links, email confirms) and drop the
             // loser's Set-Cookie: such URLs only fail over, never race.
@@ -115,6 +115,16 @@ pub fn plan_auto_hop_with_initiator(
                 }
             } else {
                 HopPlan::FailoverOnly { primary_via_proxy }
+            }
+        }
+        RouteDecision::RacePreferProxy => {
+            // Under `ProxyMode::Foreign`, keep foreign hosts on the proxy leg
+            // unless the proxy actually fails with a transport error before
+            // headers: launching a 600ms concurrent direct leg lets nearby
+            // domestic CDN edges win with a 40ms 302 `/zh-cn` or `/zh-hans`
+            // geo-redirect and sentence `route_table` to Direct.
+            HopPlan::FailoverOnly {
+                primary_via_proxy: true,
             }
         }
         RouteDecision::Direct => {

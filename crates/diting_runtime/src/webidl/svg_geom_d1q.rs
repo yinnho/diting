@@ -174,20 +174,50 @@ unsafe extern "C" fn cb_svg_pt_matrix_transform(info: *const FunctionCallbackInf
             )
         })
         .unwrap_or((0.0, 0.0));
-    let m_obj = Local::<v8::Object>::try_from(args.get(0)).ok();
-    let mut g = |k: &str| -> f64 {
-        let v = m_obj
-            .and_then(|mo| get_prop(scope, mo, k))
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        if v.is_nan() || v == 0.0 {
-            0.0
-        } else {
-            v
-        }
+    let arg0 = args.get(0);
+    let m_obj = if arg0.is_null_or_undefined() {
+        None
+    } else if let Ok(o) = Local::<v8::Object>::try_from(arg0) {
+        Some(o)
+    } else {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'matrixTransform' on 'SVGPoint': parameter 1 is not of type 'DOMMatrix2DInit'.",
+        );
+        return;
     };
-    let nx = g("a") * x + g("c") * y + g("e");
-    let ny = g("b") * x + g("d") * y + g("f");
+    let read_comp = |sc: &mut v8::PinScope<'_, '_>, k: &str, default: f64| -> Option<f64> {
+        let Some(mo) = m_obj else {
+            return Some(default);
+        };
+        let key = v8_str(sc, k);
+        let pv = mo.get(sc, key.into())?;
+        if pv.is_undefined() {
+            return Some(default);
+        }
+        let v = pv.number_value(sc)?;
+        Some(if v == 0.0 { 0.0 } else { v })
+    };
+    let Some(ma) = read_comp(scope, "a", 1.0) else {
+        return;
+    };
+    let Some(mb) = read_comp(scope, "b", 0.0) else {
+        return;
+    };
+    let Some(mc) = read_comp(scope, "c", 0.0) else {
+        return;
+    };
+    let Some(md) = read_comp(scope, "d", 1.0) else {
+        return;
+    };
+    let Some(me) = read_comp(scope, "e", 0.0) else {
+        return;
+    };
+    let Some(mf) = read_comp(scope, "f", 0.0) else {
+        return;
+    };
+    let nx = ma * x + mc * y + me;
+    let ny = mb * x + md * y + mf;
     let st = v8::Object::new(scope);
     set_num(scope, st, "x", nx);
     set_num(scope, st, "y", ny);

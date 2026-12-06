@@ -7,6 +7,7 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
@@ -587,11 +588,10 @@ unsafe extern "C" fn cb_mql_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let q_str = args
-        .get(0)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(q_js) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let q_str = q_js.to_rust_string_lossy(scope);
     let last = {
         v8::tc_scope!(let tc, scope);
         mq_matches(tc, global, &q_str)
@@ -772,6 +772,13 @@ unsafe extern "C" fn cb_match_media(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(ctor) = get_prop(scope, global, "MediaQueryList")

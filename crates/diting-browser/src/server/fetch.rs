@@ -11,8 +11,8 @@ use super::fetch_facts::{
 };
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
-    note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair, starve_bail_ms,
-    wait_for_load_or_deadline,
+    note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair,
+    remaining_retry_nav_ms, starve_bail_ms, wait_for_load_or_deadline,
 };
 use crate::browser::Browser;
 use crate::page::Page;
@@ -342,19 +342,27 @@ async fn navigate_with_recovery(
         note_direct_navigation_outcome(&req.url, direct_leg, true);
     }
 
-    // CN-IP geo-redirect rescue: a direct leg requested a non-CN URL and was
-    // 30x'd to .cn or /zh-cn. Retry through the proxy when available.
-    if direct_leg
-        && proxy_configured
+    // CN-IP geo-redirect rescue: an auto/direct leg requested a non-CN URL and
+    // was 30x'd to `.cn`, `/zh-cn`, or `/zh-hans`. Retry through the proxy when
+    // budget remains; if the caller's timeout budget is already nearly spent,
+    // sentence the host to proxy for future calls while keeping the committed page.
+    if proxy_configured
         && !req.use_proxy
         && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
     {
         let landed = page.url();
-        tracing::info!(url = %req.url, landed = %landed, "fetch: CN geo-redirect on direct leg; retrying through proxy");
-        let cause = format!("direct leg geo-redirected to {landed}");
-        (page, browser) =
-            failover_to_proxy(page, browser, req, direct_leg, false, &cause, started).await?;
-        direct_leg = false;
+        note_proxy_fallback_started(&req.url, |host| {
+            diting::route_table::note_proxy_pending(host);
+        });
+        if remaining_retry_nav_ms(started, req.timeout_ms).is_ok() {
+            tracing::info!(url = %req.url, landed = %landed, "fetch: CN geo-redirect detected; retrying through proxy");
+            let cause = format!("direct leg geo-redirected to {landed}");
+            (page, browser) =
+                failover_to_proxy(page, browser, req, direct_leg, false, &cause, started).await?;
+            direct_leg = false;
+        } else {
+            tracing::warn!(url = %req.url, landed = %landed, "fetch: CN geo-redirect detected after budget exhausted; keeping committed page");
+        }
     }
 
     Ok((page, browser, direct_leg))
@@ -452,7 +460,11 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             // is still alive (v8::OwnedIsolate panics otherwise). The
             // stub is worthless anyway; if the proxy leg fails the error
             // says what happened.
-            if direct_leg && proxy_configured && geo_block_stub(&mut page) {
+            if direct_leg
+                && proxy_configured
+                && geo_block_stub(&mut page)
+                && remaining_retry_nav_ms(started, req.timeout_ms).is_ok()
+            {
                 tracing::info!(
                     url = %req.url,
                     "fetch: geo-block stub on the direct route; retrying through the proxy"

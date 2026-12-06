@@ -3471,3 +3471,88 @@ fn table_rows_attr_ns_webkit_computed_and_form_submit_zero_arg_invariants() {
         nav.0
     );
 }
+
+#[test]
+fn round6_matchmedia_cssom_svg_exception_and_arity_guards() {
+    let mut rt = setup_runtime("<html><head><style id='s'>.a { color: red; }</style></head><body><svg id='svg'></svg></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                let mmNoArg = false, mmSym = false;
+                try { window.matchMedia(); } catch (e) { mmNoArg = e instanceof TypeError; }
+                try { window.matchMedia(Symbol('q')); } catch (e) { mmSym = e instanceof TypeError; }
+
+                const sheet = document.getElementById('s').sheet;
+                let insNoArg = false, insSymIdx = false, delNoArg = false, delSym = false, repNoArg = false;
+                try { sheet.insertRule(); } catch (e) { insNoArg = e instanceof TypeError; }
+                try { sheet.insertRule('.b { color: blue; }', Symbol('i')); } catch (e) { insSymIdx = e instanceof TypeError; }
+                try { sheet.deleteRule(); } catch (e) { delNoArg = e instanceof TypeError; }
+                try { sheet.deleteRule(Symbol('i')); } catch (e) { delSym = e instanceof TypeError; }
+                const s2 = new CSSStyleSheet();
+                try { s2.replaceSync(); } catch (e) { repNoArg = e instanceof TypeError; }
+                const lenUnchanged = sheet.cssRules.length === 1;
+
+                sheet.insertRule('@media all { .m { display: block; } }', 1);
+                const mediaRule = sheet.cssRules[1];
+                let grpInsSym = false, grpDelSym = false;
+                try { mediaRule.insertRule('.n {}', Symbol('i')); } catch (e) { grpInsSym = e instanceof TypeError; }
+                try { mediaRule.deleteRule(Symbol('i')); } catch (e) { grpDelSym = e instanceof TypeError; }
+                const grpLenUnchanged = mediaRule.cssRules.length === 1;
+
+                const svg = document.getElementById('svg');
+                const pt = svg.createSVGPoint();
+                pt.x = 5;
+                pt.y = 7;
+                let ptThrowPropagated = false;
+                try {
+                    pt.matrixTransform({ get a() { throw new RangeError('boom'); } });
+                } catch (e) {
+                    ptThrowPropagated = e instanceof RangeError && e.message === 'boom';
+                }
+                let ptPrimThrew = false;
+                try { pt.matrixTransform(42); } catch (e) { ptPrimThrew = e instanceof TypeError; }
+                const ptIdentity = pt.matrixTransform({ e: 10, f: -2 });
+
+                svg.setAttribute('requiredExtensions', 'ext1 ext2');
+                const sl = svg.requiredExtensions;
+                let slInsSym = false, slGetSym = false, slGetNoArg = false;
+                try { sl.insertItemBefore('ext0', Symbol('idx')); } catch (e) { slInsSym = e instanceof TypeError; }
+                try { sl.getItem(Symbol('idx')); } catch (e) { slGetSym = e instanceof TypeError; }
+                try { sl.getItem(); } catch (e) { slGetNoArg = e instanceof TypeError; }
+                const slUnchanged = sl.numberOfItems === 2 && sl.getItem(0) === 'ext1';
+
+                return {
+                    mmNoArg, mmSym,
+                    insNoArg, insSymIdx, delNoArg, delSym, repNoArg, lenUnchanged,
+                    grpInsSym, grpDelSym, grpLenUnchanged,
+                    ptThrowPropagated, ptPrimThrew,
+                    ptOut: [ptIdentity.x, ptIdentity.y],
+                    slInsSym, slGetSym, slGetNoArg, slUnchanged,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "mmNoArg": true,
+            "mmSym": true,
+            "insNoArg": true,
+            "insSymIdx": true,
+            "delNoArg": true,
+            "delSym": true,
+            "repNoArg": true,
+            "lenUnchanged": true,
+            "grpInsSym": true,
+            "grpDelSym": true,
+            "grpLenUnchanged": true,
+            "ptThrowPropagated": true,
+            "ptPrimThrew": true,
+            "ptOut": [15, 5],
+            "slInsSym": true,
+            "slGetSym": true,
+            "slGetNoArg": true,
+            "slUnchanged": true,
+        })
+    );
+}

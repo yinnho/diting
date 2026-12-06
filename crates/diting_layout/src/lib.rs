@@ -51,6 +51,7 @@ mod pseudo;
 pub mod sticky;
 pub mod svg;
 mod table;
+mod table_sizing;
 pub mod text;
 pub mod text_geom;
 mod text_src;

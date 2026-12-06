@@ -14,7 +14,7 @@
 //! - `globalThis.__cssParseRules` and `globalThis.__cssSetRules`
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::convert::throw_dom_exception;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_parse_d1m::{
     collapse_ws, cs_valid_decl_head, norm_condition, norm_key_text, norm_selector, parse_at_head,
     parse_container_conditions, parse_import_href, parse_import_layer_name,
@@ -1165,10 +1165,24 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
 
     match op {
         0 => {
+            if args.length() < 1 {
+                let cname = owner_ctor_name(scope, owner);
+                throw_type_error(
+                    scope,
+                    &format!("Failed to execute 'insertRule' on '{cname}': 1 argument required, but only 0 present."),
+                );
+                return;
+            }
+            let Some(text_js) = args.get(0).to_string(scope) else {
+                return;
+            };
             let idx = if args.get(1).is_undefined() {
                 0u32
             } else {
-                args.get(1).uint32_value(scope).unwrap_or(0)
+                let Some(v) = args.get(1).uint32_value(scope) else {
+                    return;
+                };
+                v
             };
             let len = kids.length();
             if idx > len {
@@ -1182,7 +1196,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
                 );
                 return;
             }
-            let text = args.get(0).to_rust_string_lossy(scope);
+            let text = text_js.to_rust_string_lossy(scope);
             let items = scan_css(&text);
             if items.len() != 1 {
                 let cname = owner_ctor_name(scope, owner);
@@ -1219,7 +1233,17 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
             rv.set(iv.into());
         }
         1 => {
-            let idx = args.get(0).uint32_value(scope).unwrap_or(0);
+            if args.length() < 1 {
+                let cname = owner_ctor_name(scope, owner);
+                throw_type_error(
+                    scope,
+                    &format!("Failed to execute 'deleteRule' on '{cname}': 1 argument required, but only 0 present."),
+                );
+                return;
+            }
+            let Some(idx) = args.get(0).uint32_value(scope) else {
+                return;
+            };
             let len = kids.length();
             if idx >= len {
                 let cname = owner_ctor_name(scope, owner);

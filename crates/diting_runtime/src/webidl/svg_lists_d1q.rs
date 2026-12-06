@@ -232,20 +232,29 @@ unsafe extern "C" fn cb_sl_get_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    use super::svg_values_d1q::svg_throw_type;
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'getItem' on 'SVGStringList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     let toks = sl_read_toks(scope, bag);
-    let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-    if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-        let s = args
-            .get(0)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    if (idx_u32 as usize) >= toks.len() {
+        let Some(s_js) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let s = s_js.to_rust_string_lossy(scope);
         oor_list(scope, "SVGStringList", "getItem", &s);
         return;
     }
-    rv.set(v8_str(scope, &toks[idx_f as usize]).into());
+    rv.set(v8_str(scope, &toks[idx_u32 as usize]).into());
 }
 
 unsafe extern "C" fn cb_sl_initialize(info: *const FunctionCallbackInfo) {
@@ -270,15 +279,25 @@ unsafe extern "C" fn cb_sl_insert_before(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    use super::svg_values_d1q::svg_throw_type;
+    if args.length() < 2 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'insertItemBefore' on 'SVGStringList': 2 arguments required.",
+        );
+        return;
+    }
     let Some(sv_js) = args.get(0).to_string(scope) else {
         return;
     };
     let sv = sv_js.to_rust_string_lossy(scope);
-    let idx_f = args.get(1).number_value(scope).unwrap_or(0.0);
+    let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     let mut toks = sl_read_toks(scope, bag);
-    let at = (idx_f.max(0.0) as usize).min(toks.len());
+    let at = (idx_u32 as usize).min(toks.len());
     toks.insert(at, sv.clone());
     sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &sv).into());
@@ -290,20 +309,29 @@ unsafe extern "C" fn cb_sl_remove_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    use super::svg_values_d1q::svg_throw_type;
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'removeItem' on 'SVGStringList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     let mut toks = sl_read_toks(scope, bag);
-    let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-    if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-        let s = args
-            .get(0)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    if (idx_u32 as usize) >= toks.len() {
+        let Some(s_js) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let s = s_js.to_rust_string_lossy(scope);
         oor_list(scope, "SVGStringList", "removeItem", &s);
         return;
     }
-    let gone = toks.remove(idx_f as usize);
+    let gone = toks.remove(idx_u32 as usize);
     let arr = v8::Array::new(scope, toks.len() as i32);
     for (i, tk) in toks.iter().enumerate() {
         let sv = v8_str(scope, tk);
@@ -319,24 +347,33 @@ unsafe extern "C" fn cb_sl_replace_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    use super::svg_values_d1q::svg_throw_type;
+    if args.length() < 2 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'replaceItem' on 'SVGStringList': 2 arguments required.",
+        );
+        return;
+    }
     let Some(sv_js) = args.get(0).to_string(scope) else {
         return;
     };
     let sv = sv_js.to_rust_string_lossy(scope);
+    let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     let mut toks = sl_read_toks(scope, bag);
-    let idx_f = args.get(1).number_value(scope).unwrap_or(f64::NAN);
-    if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-        let s = args
-            .get(1)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    if (idx_u32 as usize) >= toks.len() {
+        let Some(s_js) = args.get(1).to_string(scope) else {
+            return;
+        };
+        let s = s_js.to_rust_string_lossy(scope);
         oor_list(scope, "SVGStringList", "replaceItem", &s);
         return;
     }
-    toks[idx_f as usize] = sv.clone();
+    toks[idx_u32 as usize] = sv.clone();
     sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &sv).into());
 }

@@ -30,6 +30,7 @@ pub mod blob_form_d1e;
 pub mod bootstrap_d2;
 pub mod canvas2d_draw_d1o;
 pub mod canvas2d_elem_d1o;
+pub mod canvas2d_raster_d1o;
 pub mod canvas2d_text_d1o;
 pub mod canvas_api;
 pub mod canvas_font_d1m;

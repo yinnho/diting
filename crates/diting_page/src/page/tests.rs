@@ -4333,6 +4333,69 @@ async fn slow_but_live_blocking_script_outlives_the_fetch_deadline() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn trickling_blocking_script_yields_before_nav_deadline_so_arrived_scripts_and_load_run() {
+    let _net = net_test_guard();
+    let _deadline = script_deadline_guard("500");
+    // Sends HTTP 200 headers immediately (`started == true`) then trickles past
+    // the page's navigation timeout (`3_000ms`). `execute_scripts` must bound
+    // `fetch_backstop` inside `nav_deadline` so arrived scripts, inline scripts,
+    // `DOMContentLoaded`, and `window.onload` still run cleanly.
+    let trickle = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let trickle_port = trickle.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let Ok((mut stream, _)) = trickle.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n/* start */"
+        );
+        let _ = stream.flush();
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    });
+    let port = local_http_server_typed(vec![
+        (
+            "/doc.html",
+            200,
+            "text/html",
+            format!(
+                r#"<html><head>
+                        <script src="http://127.0.0.1:{trickle_port}/trickle.js"></script>
+                        <script src="/fast.js"></script>
+                        <script>
+                            window.__dcl = false;
+                            window.__loaded = false;
+                            document.addEventListener('DOMContentLoaded', function() {{ window.__dcl = true; }});
+                            window.addEventListener('load', function() {{ window.__loaded = true; }});
+                        </script>
+                    </head><body>ok</body></html>"#
+            ),
+        ),
+        (
+            "/fast.js",
+            200,
+            "application/javascript",
+            "window.__fast = 'arrived';".to_string(),
+        ),
+    ]);
+    let mut p = test_page();
+    p.set_navigation_timeout(Some(3_000));
+    p.navigate(&format!("http://127.0.0.1:{port}/doc.html"))
+        .await
+        .expect("navigation must finish cleanly inside nav_deadline instead of timing out");
+    assert_eq!(p.evaluate("window.__fast"), serde_json::json!("arrived"));
+    assert_eq!(p.evaluate("window.__dcl"), serde_json::json!(true));
+    assert_eq!(p.evaluate("window.__loaded"), serde_json::json!(true));
+    assert_eq!(
+        p.evaluate("document.readyState"),
+        serde_json::json!("complete")
+    );
+}
+
 /// The per-script 5s guard's other half: a script killed by ITS OWN
 /// watchdog (not the phase deadline's) used to leave V8's termination
 /// flag pending, so every later script on the page died instantly —

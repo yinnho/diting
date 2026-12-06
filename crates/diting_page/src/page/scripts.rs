@@ -160,7 +160,7 @@ impl Page {
         dropped
     }
 
-    pub(super) async fn execute_scripts(&mut self) {
+    pub(super) async fn execute_scripts(&mut self, nav_deadline: tokio::time::Instant) {
         tracing::info!(
             "execute_scripts called, js runtime exists: {}",
             self.js.is_some()
@@ -171,15 +171,27 @@ impl Page {
         // (GitHub, Linear, CodeSandbox) ship 50+ scripts and our serial
         // fetch + execute loop can blow past a 25s Puppeteer goto timeout.
         // Override via DITING_SCRIPT_DEADLINE_MS for slow networks.
-        // The execution phase gets the same budget AGAIN, armed after the
-        // fetch phase (#79) — a network stall that eats the whole fetch
-        // deadline must not also behead the CPU phase.
+        // The execution phase gets its own bounded budget armed after the
+        // fetch phase (#79), while sharing `nav_deadline` (Moli `FetchDeadline`
+        // invariant) so a trickling script fetch never runs into outer future
+        // cancellation before arrived scripts, `DOMContentLoaded`, and `load` fire.
         let script_deadline_ms: u64 = std::env::var("DITING_SCRIPT_DEADLINE_MS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(10_000);
-        let script_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+        let rem_before = |reserve_ms: u64| -> u64 {
+            (nav_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64)
+                .saturating_sub(reserve_ms)
+        };
+        let initial_nav_rem_ms = rem_before(0);
+        let exec_tail_reserve_ms = (initial_nav_rem_ms / 2).clamp(600, 4_500);
+        let fetch_cap_ms = rem_before(exec_tail_reserve_ms);
+        let now_start = tokio::time::Instant::now();
+        let script_deadline = now_start + tokio::time::Duration::from_millis(script_deadline_ms);
+        let nav_fetch_ceiling =
+            (now_start + tokio::time::Duration::from_millis(fetch_cap_ms)).max(script_deadline);
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum ScriptKind {
@@ -578,9 +590,10 @@ impl Page {
         // scripts still land while slow third-party async trackers/widgets
         // cannot hold the whole page up to the 10s script deadline.
         const ASYNC_ONLY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(400);
-        let fetch_backstop = script_deadline
+        let fetch_backstop = (script_deadline
             + SCRIPT_FETCH_BACKSTOP
-                .saturating_sub(tokio::time::Duration::from_millis(script_deadline_ms));
+                .saturating_sub(tokio::time::Duration::from_millis(script_deadline_ms)))
+        .min(nav_fetch_ceiling);
         let mut fetch_stream = std::pin::pin!(fetch_stream);
         let mut fetch_results: Vec<_> = Vec::with_capacity(external_total);
         let mut cut = false;
@@ -754,12 +767,17 @@ impl Page {
         // burning the budget across many synchronous scripts (the real-world
         // SPA / anti-bot busy-loop hang — the xiaohongshu jsvmp-scan shape
         // that filed this issue).
+        let lifecycle_close_reserve_ms = (rem_before(0) / 3).clamp(300, 800);
+        let classic_exec_ms =
+            script_deadline_ms.min(rem_before(lifecycle_close_reserve_ms).max(100));
         let exec_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
-        let mut exec_wd = self
-            .js
-            .as_mut()
-            .map(|js| js.arm_watchdog(std::time::Duration::from_millis(script_deadline_ms + 1000)));
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(classic_exec_ms);
+        let wd_grace_ms = rem_before(classic_exec_ms + 250).clamp(250, 1000);
+        let mut exec_wd = self.js.as_mut().map(|js| {
+            js.arm_watchdog(std::time::Duration::from_millis(
+                classic_exec_ms + wd_grace_ms,
+            ))
+        });
 
         for (i, script) in all_to_execute.iter().enumerate() {
             // Both exit conditions matter: the wall-clock deadline stops the
@@ -1081,11 +1099,21 @@ impl Page {
         // Consume any ES module / modulepreload bodies already fetched on the
         // warm stealth HTTP/2 connection during `navigate_single`, and only
         // fetch remaining un-preloaded URLs via `prefetch_module_sources`.
+        let mod_fetch_ms = script_deadline_ms.min(rem_before(lifecycle_close_reserve_ms));
         let mut preloaded_mod_futs = Vec::new();
         let mut remaining_mod_urls = Vec::new();
         for u in network_urls {
             if let Some(handle) = self.preloaded_scripts.remove(&u) {
-                preloaded_mod_futs.push(async move { (u, handle.finish().await) });
+                preloaded_mod_futs.push(async move {
+                    let res = tokio::time::timeout(
+                        tokio::time::Duration::from_millis(mod_fetch_ms),
+                        handle.finish(),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    (u, res)
+                });
             } else {
                 remaining_mod_urls.push(u);
             }
@@ -1097,7 +1125,7 @@ impl Page {
                 self.subresource_transport(),
                 remaining_mod_urls,
                 referrer,
-                script_deadline_ms,
+                mod_fetch_ms,
             ),
         )
         .await;
@@ -1161,7 +1189,9 @@ impl Page {
             }
         }
 
-        let graph_budget_ms = script_deadline_ms.max(module_eval_budget_ms());
+        let graph_budget_ms = script_deadline_ms
+            .max(module_eval_budget_ms())
+            .min(rem_before(lifecycle_close_reserve_ms / 2).max(100));
         let loaded_graphs = match self.js.as_mut() {
             Some(js) if !batch_roots.is_empty() => {
                 js.preload_module_graphs(batch_roots, graph_budget_ms).await
@@ -1169,8 +1199,9 @@ impl Page {
             _ => Vec::new(),
         };
 
+        let mod_eval_phase_ms = script_deadline_ms.min(rem_before(350).max(50));
         let module_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(mod_eval_phase_ms);
         for (batch_idx, plan) in planned_modules {
             if tokio::time::Instant::now() >= module_deadline {
                 tracing::warn!(
@@ -1181,13 +1212,14 @@ impl Page {
             let Some(graph_res) = loaded_graphs.get(batch_idx) else {
                 continue;
             };
+            let per_mod_budget_ms = module_eval_budget_ms().min(rem_before(300).max(50));
             match (plan, graph_res) {
                 (PlannedModuleScript::External { full_url }, Ok(module_id)) => {
                     let eval_res = match self.js.as_mut() {
                         Some(js) => {
                             js.evaluate_loaded_module(
                                 *module_id,
-                                module_eval_budget_ms(),
+                                per_mod_budget_ms,
                                 &format!("Module {}", full_url),
                             )
                             .await
@@ -1220,11 +1252,7 @@ impl Page {
                 (PlannedModuleScript::Inline, Ok(module_id)) => {
                     if let Some(js) = self.js.as_mut() {
                         if let Err(e) = js
-                            .evaluate_loaded_module(
-                                *module_id,
-                                module_eval_budget_ms(),
-                                "Inline module",
-                            )
+                            .evaluate_loaded_module(*module_id, per_mod_budget_ms, "Inline module")
                             .await
                         {
                             tracing::warn!("Inline ES module error: {}", e);
@@ -1259,9 +1287,9 @@ impl Page {
         }
 
         // (#44) Give dynamically-inserted scripts their landing window before
-        // load fires (script elements delay the load event until they
-        // execute, parser-inserted or not).
-        self.settle_pending_work().await;
+        // load fires, bounded so `load` still fires inside `nav_deadline`.
+        let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
+        self.settle_pending_work_until(pre_load_ceil).await;
 
         if let Some(js) = &mut self.js {
             // (#44) Now that the settle loop has let dynamically-inserted
@@ -1288,7 +1316,8 @@ impl Page {
         // (load fired first); now it needs its own bounded window or the
         // JS-triggered navigation chain started from a load handler never
         // lands before the navigation call returns.
-        self.settle_pending_work().await;
+        let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
+        self.settle_pending_work_until(post_load_ceil).await;
     }
 }
 

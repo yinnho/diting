@@ -297,7 +297,11 @@ pub fn is_cn_geo_redirect(requested_url: &str, final_url: &str) -> bool {
         return false;
     }
     let req_path = req.path().to_ascii_lowercase();
-    if req_path.contains("/zh-cn") || req_path.contains("/zh_cn") {
+    if req_path.contains("/zh-cn")
+        || req_path.contains("/zh_cn")
+        || req_path.contains("/zh-hans")
+        || req_path.contains("/zh_hans")
+    {
         return false;
     }
     if fin_h.ends_with(".cn") && !req_h.ends_with(".cn") {
@@ -306,6 +310,8 @@ pub fn is_cn_geo_redirect(requested_url: &str, final_url: &str) -> bool {
     let fin_path = fin.path().to_ascii_lowercase();
     fin_path.starts_with("/zh-cn")
         || fin_path.contains("/zh-cn/")
+        || fin_path.starts_with("/zh-hans")
+        || fin_path.contains("/zh-hans/")
         || fin_path.starts_with("/cn-cn")
         || fin_path.contains("/cn-cn/")
 }
@@ -359,6 +365,14 @@ mod tests {
         assert!(is_cn_geo_redirect(
             "https://www.elsevier.com/en-us",
             "https://www.elsevier.cn/"
+        ));
+        assert!(is_cn_geo_redirect(
+            "https://cloud.microsoft/",
+            "https://m365.cloud.microsoft/zh-hans/#r"
+        ));
+        assert!(!is_cn_geo_redirect(
+            "https://m365.cloud.microsoft/zh-hans/",
+            "https://m365.cloud.microsoft/zh-hans/"
         ));
         assert!(!is_cn_geo_redirect(
             "https://www.feishu.cn/hc/zh-CN/articles/1",

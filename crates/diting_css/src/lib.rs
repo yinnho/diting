@@ -30,6 +30,7 @@ use calc::eval_calc_with;
 pub use calc::{eval_math_call, eval_width_expr};
 mod anim_sample;
 mod apply_decl;
+mod apply_flex_grid;
 mod apply_layout;
 mod apply_visual;
 mod cascade;

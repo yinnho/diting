@@ -203,15 +203,28 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             }
         }
         1 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
             let Some(rules) =
                 get_prop(scope, this, "_rules").and_then(|v| Local::<v8::Array>::try_from(v).ok())
             else {
                 return;
             };
+            let Some(text_js) = args.get(0).to_string(scope) else {
+                return;
+            };
             let idx = if args.get(1).is_undefined() {
                 0u32
             } else {
-                args.get(1).uint32_value(scope).unwrap_or(0)
+                let Some(v) = args.get(1).uint32_value(scope) else {
+                    return;
+                };
+                v
             };
             let len = rules.length();
             if idx > len {
@@ -224,7 +237,7 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 );
                 return;
             }
-            let text = args.get(0).to_rust_string_lossy(scope);
+            let text = text_js.to_rust_string_lossy(scope);
             let items = scan_css(&text);
             let null_v = v8::null(scope);
             let r = if items.len() == 1 {
@@ -285,12 +298,21 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             rv.set(iv.into());
         }
         2 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
             let Some(rules) =
                 get_prop(scope, this, "_rules").and_then(|v| Local::<v8::Array>::try_from(v).ok())
             else {
                 return;
             };
-            let idx = args.get(0).uint32_value(scope).unwrap_or(0);
+            let Some(idx) = args.get(0).uint32_value(scope) else {
+                return;
+            };
             let len = rules.length();
             if idx >= len {
                 let raw = args.get(0).to_rust_string_lossy(scope);
@@ -335,7 +357,17 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             let _ = call_method(scope, this, "deleteRule", &[idx_v]);
         }
         5 => {
-            let text = args.get(0).to_rust_string_lossy(scope);
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'replaceSync' on 'CSSStyleSheet': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(text_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let text = text_js.to_rust_string_lossy(scope);
             let parsed = parse_rule_list(scope, global, slot, &text, this.into());
             let filtered = v8::Array::new(scope, 0);
             let mut fidx = 0u32;
