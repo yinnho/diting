@@ -313,16 +313,29 @@ pub(crate) fn paren_aware_tokens(v: &str) -> Vec<String> {
 }
 
 /// Length arithmetic for transform accumulation: same-unit adds fold, a
-/// zero px collapses into the other side; mixed units without a box to
-/// resolve against can't compose and invalidate the whole list.
+/// zero px collapses into the other side, and mixed px + percent fold into
+/// `Length::Calc { percent, px }` so `translateX(-50%) translateX(20px)`
+/// and `translate(calc(-50% + 20px), 0)` compose cleanly.
 pub(crate) fn add_len(a: Length, b: Length) -> Option<Length> {
-    match (a, b) {
-        (Length::Px(x), Length::Px(y)) => Some(Length::Px(x + y)),
-        (Length::Percent(x), Length::Percent(y)) => Some(Length::Percent(x + y)),
-        (Length::Px(0.0), b) => Some(b),
-        (a, Length::Px(0.0)) => Some(a),
-        _ => None,
-    }
+    let to_parts = |l: Length| -> Option<(f32, f32)> {
+        match l {
+            Length::Px(x) => Some((0.0, x)),
+            Length::Percent(p) => Some((p, 0.0)),
+            Length::Calc { percent, px } => Some((percent, px)),
+            _ => None,
+        }
+    };
+    let (p1, x1) = to_parts(a)?;
+    let (p2, x2) = to_parts(b)?;
+    let p = p1 + p2;
+    let x = x1 + x2;
+    Some(if p == 0.0 {
+        Length::Px(x)
+    } else if x == 0.0 {
+        Length::Percent(p)
+    } else {
+        Length::Calc { percent: p, px: x }
+    })
 }
 
 /// Scale a Length by a factor: px scales numerically, and a percent of the
@@ -331,6 +344,10 @@ pub(crate) fn mul_len(a: Length, s: f32) -> Length {
     match a {
         Length::Px(x) => Length::Px(x * s),
         Length::Percent(f) => Length::Percent(f * s),
+        Length::Calc { percent, px } => Length::Calc {
+            percent: percent * s,
+            px: px * s,
+        },
         other => other,
     }
 }
@@ -356,70 +373,109 @@ pub(crate) fn parse_angle_deg(s: &str) -> Option<f32> {
     deg.is_finite().then_some(deg)
 }
 
-/// `translate: <x> [y]` — the individual property (#140, css-transforms-2).
-/// Slots share the transform-list translate grammar (px/percent/0, viewport
-/// units fold at parse time); a third z component is 3D and drops the
-/// declaration, same 2D posture as the list. `none` is the initial value.
-pub(crate) fn parse_translate_prop(v: &str, vw: f32, vh: f32) -> Option<(Length, Length)> {
+/// `translate: <x> [y [z]]` — CSS Transforms L2 individual property (#140).
+/// Supports full font/viewport/calc lengths and optional 3rd `<length>` Z
+/// component (projected to 2D).
+pub(crate) fn parse_translate_prop(
+    v: &str,
+    fonts: &crate::geom::FontCtx,
+) -> Option<(Length, Length)> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") {
         return None;
     }
     let one = |s: &str| -> Option<Length> {
         let s = s.trim();
-        if let Some(num) = s.strip_suffix('%') {
-            num.trim().css_f32().map(Length::Percent)
-        } else if let Some(num) = s.strip_suffix("px") {
-            num.trim().css_f32().map(Length::Px)
-        } else if let Some(num) = s.strip_suffix("vw") {
-            num.trim().css_f32().map(|n| Length::Px(n * vw / 100.0))
-        } else if let Some(num) = s.strip_suffix("vh") {
-            num.trim().css_f32().map(|n| Length::Px(n * vh / 100.0))
-        } else {
-            (s == "0").then_some(Length::Px(0.0))
+        if let Some(l) = crate::calc::eval_math_call(s, fonts) {
+            return match l {
+                Length::Px(px) if px.is_finite() => Some(Length::Px(px)),
+                Length::Percent(p) if p.is_finite() => Some(Length::Percent(p)),
+                Length::Calc { percent, px } if percent.is_finite() && px.is_finite() => {
+                    Some(Length::Calc { percent, px })
+                }
+                _ => None,
+            };
         }
+        crate::geom::parse_css_length(s).and_then(|cl| match crate::geom::resolve_len(cl, fonts) {
+            Length::Px(px) if px.is_finite() => Some(Length::Px(px)),
+            Length::Percent(p) if p.is_finite() => Some(Length::Percent(p)),
+            _ => None,
+        })
     };
-    let mut parts = v.split_whitespace();
-    let x = one(parts.next()?)?;
-    let y = match parts.next() {
-        Some(tok) => one(tok)?,
-        None => Length::Px(0.0),
+    let parts = paren_aware_tokens(v);
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let x = one(&parts[0])?;
+    let y = if parts.len() >= 2 {
+        one(&parts[1])?
+    } else {
+        Length::Px(0.0)
     };
-    if parts.next().is_some() {
-        return None; // z component: 3D, out of v1 scope
+    if parts.len() == 3 && !matches!(one(&parts[2]), Some(Length::Px(z)) if z == 0.0) {
+        return None;
     }
     Some((x, y))
 }
 
-/// `rotate: <angle>` — Z-axis only in v1; the axis forms (`x 45deg`) are 3D
-/// and drop the declaration. `none` is the initial value.
+/// `rotate: <angle> | [z | 0 0 <nz>] <angle>` — Z-axis rotation in degrees.
 pub(crate) fn parse_rotate_prop(v: &str) -> Option<f32> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") {
         return None;
     }
-    if v.contains(' ') {
-        return None;
+    let parts: Vec<&str> = v.split_whitespace().collect();
+    match parts.as_slice() {
+        [ang] => parse_angle_deg(ang),
+        [axis, ang] if axis.eq_ignore_ascii_case("z") => parse_angle_deg(ang),
+        [ang, axis] if axis.eq_ignore_ascii_case("z") => parse_angle_deg(ang),
+        [x, y, z, ang]
+            if x.css_f32() == Some(0.0)
+                && y.css_f32() == Some(0.0)
+                && z.css_f32().is_some_and(|nz| nz.is_finite() && nz != 0.0) =>
+        {
+            let sign = if z.css_f32().unwrap_or(1.0) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            parse_angle_deg(ang).map(|d| d * sign)
+        }
+        _ => None,
     }
-    parse_angle_deg(v)
 }
 
-/// `scale: <x> [y]` — single value is uniform; negatives are legal (the
-/// flip idiom `scale: -1` relies on them). `none` is the initial value.
+/// `scale: <x> [y [z]]` — supports `<number> | <percentage>` and optional 3rd
+/// Z scale (projected to 2D).
 pub(crate) fn parse_scale_prop(v: &str) -> Option<(f32, f32)> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") {
         return None;
     }
-    let num = |s: &str| s.trim().css_f32().filter(|n| n.is_finite());
-    let mut parts = v.split_whitespace();
-    let x = num(parts.next()?)?;
-    let y = match parts.next() {
-        Some(tok) => num(tok)?,
-        None => x,
+    let num = |s: &str| -> Option<f32> {
+        let s = s.trim();
+        if let Some(pct) = s.strip_suffix('%') {
+            return pct
+                .trim()
+                .css_f32()
+                .filter(|n| n.is_finite())
+                .map(|n| n / 100.0);
+        }
+        s.css_f32().filter(|n| n.is_finite())
     };
-    if parts.next().is_some() {
-        return None; // z component: 3D, out of v1 scope
+    let parts: Vec<&str> = v.split_whitespace().collect();
+    match parts.as_slice() {
+        [x] => {
+            let s = num(x)?;
+            Some((s, s))
+        }
+        [x, y] => Some((num(x)?, num(y)?)),
+        [x, y, z] => {
+            if (num(z)? - 1.0).abs() > 1e-6 {
+                return None;
+            }
+            Some((num(x)?, num(y)?))
+        }
+        _ => None,
     }
-    Some((x, y))
 }

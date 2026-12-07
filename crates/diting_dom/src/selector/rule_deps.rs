@@ -203,6 +203,11 @@ impl RuleDeps {
                     self.wild = true;
                     self.wild_inherited = true;
                 }
+                PseudoClass::HostContext(list) => {
+                    self.wild = true;
+                    self.zone_unsafe = true;
+                    self.add_list(list, Side::Descendant);
+                }
             },
             Component::Scope
             | Component::ImplicitScope

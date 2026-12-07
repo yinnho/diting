@@ -811,6 +811,7 @@ fn individual_translate_rotate_scale_parse_and_compose() {
 
     // 3D forms drop the declaration (same 2D posture as the list) —
     // rejected, and the slot stays at its prior value (none).
+    let mut s = ComputedStyle::default();
     assert!(!apply_declarations(&mut s, "translate: 1px 2px 3px"));
     assert_eq!(s.translate_prop, None);
     assert!(!apply_declarations(&mut s, "rotate: x 45deg"));
@@ -6108,4 +6109,62 @@ fn ua_hidden_attrs_logical_sizing_visibility_revert_and_cached_layers() {
         Some(Length::Px(20.0)),
         "later @layer b must still beat earlier @layer a after interleaved parse"
     );
+}
+
+#[test]
+fn round19_quote_escape_scanner_and_3d_transform_recovery() {
+    // 1. Quoted `{`, `}`, `;`, `/*`, `\"` and backslash-escaped selector tokens (`\.`, `\:`)
+    // must not split rules, corrupt comments, or drop declarations with `{ }` in strings.
+    let css = r#"
+        .sm\:w-1\/2\.5::before {
+            content: "a { b } ; /* not comment */ \"end\"";
+            color: rgb(10, 20, 30);
+        }
+        [data-tpl="{foo: 'bar;baz'}"] {
+            width: 42px;
+        }
+    "#;
+    let rules = parse_stylesheet(css);
+    assert_eq!(
+        rules.len(),
+        2,
+        "quoted braces must not desync rule scanner: {rules:?}"
+    );
+    let decls = split_declarations(&rules[0].declarations);
+    assert_eq!(
+        decls.len(),
+        2,
+        "content string with braces must survive split_declarations: {decls:?}"
+    );
+    assert_eq!(decls[0].0, "content");
+    assert_eq!(decls[1].0, "color");
+    let mut cs0 = ComputedStyle::default();
+    apply_declarations(&mut cs0, &rules[0].declarations);
+    assert_eq!(cs0.color, Some(Color(10, 20, 30, 255)));
+
+    // 2. Planar 3D/compound transform functions + nested calc()/rem/% + non-destructive error recovery.
+    let mut cs = ComputedStyle::default();
+    apply_declarations(
+        &mut cs,
+        "transform: translate(calc(10px + 1rem), 25%) translateZ(0) scale3d(2, 1.5, 1) rotateZ(0deg) skew(0deg, 0deg) perspective(none)",
+    );
+    let xf = cs.transform.expect("compound 2D+3D transform parses");
+    assert_eq!(xf.tx, Length::Px(26.0));
+    assert_eq!(xf.ty, Length::Percent(25.0));
+    assert!((xf.a - 2.0).abs() < 1e-4);
+    assert!((xf.d - 1.5).abs() < 1e-4);
+    let mat = xf.to_matrix_with(200.0, 100.0);
+    assert!((mat[4] - 26.0).abs() < 1e-4 && (mat[5] - 25.0).abs() < 1e-4);
+
+    // Invalid subsequent transform declaration must NOT destroy the prior valid value.
+    apply_declarations(&mut cs, "transform: translateX(bogus)");
+    assert_eq!(cs.transform.map(|t| t.tx), Some(Length::Px(26.0)));
+
+    // `transform: none` clears the transform and `@supports (transform: none)` is true.
+    apply_declarations(&mut cs, "transform: none");
+    assert_eq!(cs.transform, None);
+    let sup = parse_stylesheet(
+        "@supports (transform: none) and (translate: 1rem 2rem 0px) { .ok { width: 9px } }",
+    );
+    assert_eq!(sup.len(), 1);
 }

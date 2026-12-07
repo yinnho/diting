@@ -198,7 +198,7 @@ unsafe extern "C" fn cb_on_set(info: *const FunctionCallbackInfo) {
     store.set(scope, name_v, val);
 }
 
-// Constant getters: 0=null, 1=0, 2=1, 3=Element.assignedSlot
+// Constant getters: 0=null, 1=0, 2=1, 3=Element.assignedSlot, 4=Element.clientTop, 5=Element.clientLeft
 pub(super) unsafe extern "C" fn cb_const_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -235,6 +235,22 @@ pub(super) unsafe extern "C" fn cb_const_get(info: *const FunctionCallbackInfo) 
                     (!w.is_null_or_undefined() && w.boolean_value(scope)).then_some(w)
                 })
                 .unwrap_or_else(|| v8::null(scope).into())
+        }
+        4 | 5 => {
+            let global = scope.get_current_context().global(scope);
+            let this = args.this();
+            if !is_instance_of_global(scope, global, this.into(), "Element") {
+                super::convert::illegal_invocation(scope);
+                return;
+            }
+            let n = if super::domcore_elem_box_d2::is_viewport_root(scope, this) {
+                0.0
+            } else {
+                super::domcore_elem_box_d2::query_client_offset_geom(scope, global, this, false)
+                    .map(|g| if tag == 4 { g[0] } else { g[1] })
+                    .unwrap_or(0.0)
+            };
+            v8::Number::new(scope, n).into()
         }
         _ => v8::null(scope).into(),
     };

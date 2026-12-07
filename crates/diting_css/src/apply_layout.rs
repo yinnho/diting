@@ -20,7 +20,7 @@ use crate::style_kw::{
     BoxSizing, ClearSide, FloatSide, ObjectFit, ObjectPositionPart, Overflow, PositionMode,
     TextOverflow, WhiteSpace,
 };
-use crate::transform::{parse_transform_origin, parse_transform_with_vp};
+use crate::transform::{parse_transform_origin, parse_transform_with_fonts};
 use crate::transition::{
     parse_easing_token, parse_rotate_prop, parse_scale_prop, parse_transition_shorthand,
     parse_translate_prop, Easing, TransitionSpec,
@@ -241,29 +241,52 @@ pub(crate) fn apply_effects(
             true
         }
         "transform" => {
-            // Full 2D function list (obscura #740 lineage, widened twice):
-            // translate/scale/rotate/skew/matrix compose into one affine.
-            // One unknown function still invalidates the whole declaration
-            // (spec) — parse_transform returns None and the element paints
-            // where layout put it. Viewport-threaded so translateX(100vw)
-            // — the deck/carousel idiom — folds against the page viewport.
-            style.transform = parse_transform_with_vp(v, fonts.viewport_w, fonts.viewport_h);
-            style.transform.is_some()
+            if v.eq_ignore_ascii_case("none") {
+                style.transform = None;
+                true
+            } else if let Some(t) = parse_transform_with_fonts(v, fonts) {
+                style.transform = Some(t);
+                true
+            } else {
+                false
+            }
         }
         // CSS Transforms L2 individual properties (#140) — the modern
-        // longhand spelling Motion/Framer/GSAP sites emit. Each folds into
-        // effective_transform() at collect time; `none` resets to nothing.
+        // longhand spelling Motion/Framer/GSAP/Tailwind v4 sites emit. Each
+        // folds into effective_transform() at collect time; `none` resets to
+        // nothing, while an invalid declaration leaves any prior value intact.
         "translate" => {
-            style.translate_prop = parse_translate_prop(v, fonts.viewport_w, fonts.viewport_h);
-            style.translate_prop.is_some()
+            if v.eq_ignore_ascii_case("none") {
+                style.translate_prop = None;
+                true
+            } else if let Some(tp) = parse_translate_prop(v, fonts) {
+                style.translate_prop = Some(tp);
+                true
+            } else {
+                false
+            }
         }
         "rotate" => {
-            style.rotate_prop = parse_rotate_prop(v);
-            style.rotate_prop.is_some()
+            if v.eq_ignore_ascii_case("none") {
+                style.rotate_prop = None;
+                true
+            } else if let Some(rp) = parse_rotate_prop(v) {
+                style.rotate_prop = Some(rp);
+                true
+            } else {
+                false
+            }
         }
         "scale" => {
-            style.scale_prop = parse_scale_prop(v);
-            style.scale_prop.is_some()
+            if v.eq_ignore_ascii_case("none") {
+                style.scale_prop = None;
+                true
+            } else if let Some(sp) = parse_scale_prop(v) {
+                style.scale_prop = Some(sp);
+                true
+            } else {
+                false
+            }
         }
         // transform-origin (#244): keywords normalize to percentages. The
         // 2D pivot resolves x/y at collect time; z is stored for the CSSOM.

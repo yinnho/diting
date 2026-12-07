@@ -233,6 +233,7 @@ fn parse_stylesheet_with_containers(
     let mut current_decls = String::new();
     let mut block_depth = 0usize;
     let mut in_comment = false;
+    let mut in_quote: Option<char> = None;
     let mut chars = css.chars().peekable();
 
     while let Some(c) = chars.next() {
@@ -243,9 +244,46 @@ fn parse_stylesheet_with_containers(
             }
             continue;
         }
+        if let Some(q) = in_quote {
+            let dst = if block_depth > 0 {
+                &mut current_decls
+            } else {
+                &mut current_selector
+            };
+            dst.push(c);
+            if c == '\\' {
+                if let Some(escaped) = chars.next() {
+                    dst.push(escaped);
+                }
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
         if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
             in_comment = true;
+            continue;
+        }
+        if c == '\\' {
+            let dst = if block_depth > 0 {
+                &mut current_decls
+            } else {
+                &mut current_selector
+            };
+            dst.push(c);
+            if let Some(escaped) = chars.next() {
+                dst.push(escaped);
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            in_quote = Some(c);
+            if block_depth > 0 {
+                current_decls.push(c);
+            } else {
+                current_selector.push(c);
+            }
             continue;
         }
 
@@ -283,9 +321,11 @@ fn parse_stylesheet_with_containers(
                     // gone (globo.com, 2026-11-23). The reparse therefore runs
                     // with flatten disabled — the braces land as literal
                     // declaration text, which is their real meaning.
-                    (allow_flatten && depth < MAX_PARSE_DEPTH && decls.contains('{'))
-                            .then(|| nesting::flatten(sel, decls))
-                            .flatten()
+                    (allow_flatten
+                        && depth < MAX_PARSE_DEPTH
+                        && crate::has_unquoted_unescaped_char(decls, '{'))
+                    .then(|| nesting::flatten(sel, decls))
+                    .flatten()
                 {
                     let (r, k) = parse_stylesheet_with_containers(
                         &flat,

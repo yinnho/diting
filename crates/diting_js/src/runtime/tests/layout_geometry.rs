@@ -1615,3 +1615,139 @@ fn detached_mutations_do_not_invalidate_main_document_layout() {
         "connected width change must trigger a fresh solve"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[cfg(feature = "screenshot")]
+async fn round19_fixed_scroll_hit_testing_and_cssom_client_offset_metrics() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            #fixed-bar { position: fixed; top: 10px; left: 20px; width: 200px; height: 40px; z-index: 20; }
+            #fixed-btn { width: 60px; height: 20px; margin-top: 5px; margin-left: 8px; }
+            #clip-box { position: relative; margin-top: 80px; margin-left: 30px; width: 100px; height: 80px;
+                        border: 6px solid black; padding: 10px; overflow: hidden; box-sizing: border-box; }
+            #child-in { width: 180px; height: 40px; border-top: 3px solid red; border-left: 5px solid red;
+                        border-right: 5px solid red; border-bottom: 3px solid red; padding: 4px; box-sizing: border-box; }
+            #inline-sp { border: 4px solid blue; padding: 3px; }
+            #vis-hide { position: absolute; top: 220px; left: 20px; width: 120px; height: 60px; visibility: hidden; z-index: 15; }
+            #vis-show { width: 50px; height: 30px; visibility: visible; }
+            #pe-none { position: absolute; top: 300px; left: 20px; width: 120px; height: 60px; pointer-events: none; z-index: 15; }
+            #pe-auto { width: 50px; height: 30px; pointer-events: auto; }
+            #under-vis { position: absolute; top: 220px; left: 20px; width: 120px; height: 60px; z-index: 1; }
+            #under-pe { position: absolute; top: 300px; left: 20px; width: 120px; height: 60px; z-index: 1; }
+            #spacer { height: 3000px; }
+        </style></head><body>
+            <div id="fixed-bar"><div id="fixed-btn">F</div></div>
+            <div id="clip-box"><div id="child-in"><span id="inline-sp">hi</span></div></div>
+            <div id="under-vis">UV</div>
+            <div id="vis-hide"><div id="vis-show">VS</div></div>
+            <div id="under-pe">UP</div>
+            <div id="pe-none"><div id="pe-auto">PA</div></div>
+            <div id="spacer"></div>
+        </body></html>"#,
+    );
+    let script = r#"async () => {
+        const bar = document.getElementById('fixed-bar');
+        const btn = document.getElementById('fixed-btn');
+        const clip = document.getElementById('clip-box');
+        const child = document.getElementById('child-in');
+        const sp = document.getElementById('inline-sp');
+
+        const metrics = {
+            clipCT: clip.clientTop,
+            clipCL: clip.clientLeft,
+            clipCW: clip.clientWidth,
+            clipCH: clip.clientHeight,
+            childCT: child.clientTop,
+            childCL: child.clientLeft,
+            childCW: child.clientWidth,
+            childCH: child.clientHeight,
+            childOT: child.offsetTop,
+            childOL: child.offsetLeft,
+            spCW: sp.clientWidth,
+            spCH: sp.clientHeight,
+            spCT: sp.clientTop,
+            spCL: sp.clientLeft,
+        };
+
+        // Clipping + visibility + pointer-events hit-testing before scroll:
+        const hitsBefore = {
+            insideClip: document.elementFromPoint(55, 105)?.id || null,
+            outsideClipX: document.elementFromPoint(155, 105)?.id || null,
+            visVisibleChild: document.elementFromPoint(35, 235)?.id || null,
+            visHiddenParentArea: document.elementFromPoint(100, 260)?.id || null,
+            peAutoChild: document.elementFromPoint(35, 315)?.id || null,
+            peNoneParentArea: document.elementFromPoint(100, 340)?.id || null,
+        };
+
+        window.scrollTo(0, 450);
+        await new Promise(r => setTimeout(r, 10));
+        const barRect = bar.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        const btnRects0 = btn.getClientRects()[0];
+        const rootTop = document.documentElement.getBoundingClientRect().top;
+        const fixedHitAfterScroll = document.elementFromPoint(35, 22)?.id || null;
+
+        return {
+            metrics,
+            hitsBefore,
+            afterScroll: {
+                barTop: Math.round(barRect.top),
+                barLeft: Math.round(barRect.left),
+                btnTop: Math.round(btnRect.top),
+                btnLeft: Math.round(btnRect.left),
+                rects0Top: Math.round(btnRects0.top),
+                rootTop: Math.round(rootTop),
+                fixedHit: fixedHitAfterScroll,
+            },
+        };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        res["metrics"],
+        serde_json::json!({
+            "clipCT": 6,
+            "clipCL": 6,
+            "clipCW": 88,
+            "clipCH": 68,
+            "childCT": 3,
+            "childCL": 5,
+            "childCW": 170,
+            "childCH": 34,
+            "childOT": 10,
+            "childOL": 10,
+            "spCW": 0,
+            "spCH": 0,
+            "spCT": 0,
+            "spCL": 0,
+        })
+    );
+    assert_eq!(
+        res["hitsBefore"],
+        serde_json::json!({
+            "insideClip": "inline-sp",
+            "outsideClipX": null,
+            "visVisibleChild": "vis-show",
+            "visHiddenParentArea": "under-vis",
+            "peAutoChild": "pe-auto",
+            "peNoneParentArea": "under-pe",
+        })
+    );
+    assert_eq!(
+        res["afterScroll"],
+        serde_json::json!({
+            "barTop": 10,
+            "barLeft": 20,
+            "btnTop": 15,
+            "btnLeft": 28,
+            "rects0Top": 15,
+            "rootTop": -450,
+            "fixedHit": "fixed-btn",
+        })
+    );
+}

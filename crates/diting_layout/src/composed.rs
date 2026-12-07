@@ -30,16 +30,12 @@ pub(crate) fn render_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
     out
 }
 
-/// Tree-scoped shadow stylesheets (W3C CSS Scoping Module Level 1 §3.1):
-/// collects `<style>` elements inside each shadow root plus per-host
-/// `shadowRoot.adoptedStyleSheets` (`adopted_by_host` keyed by `host_id.raw()`),
-/// deduplicates identical sheet texts across component instances (keeping last-
-/// occurrence cascade order), and pairs each distinct sheet with the sorted
-/// `NodeId::index()` slice of elements in its owning shadow tree(s).
-pub fn shadow_scoped_style_groups(
+/// Tree-scoped shadow stylesheets paired with their owning `ShadowRoot` IDs
+/// in document order (W3C CSS Scoping Module Level 1 §3.1).
+pub fn shadow_scoped_style_roots(
     tree: &diting_dom::DomTree,
     adopted_by_host: &std::collections::HashMap<u32, String>,
-) -> Vec<(String, Vec<usize>)> {
+) -> Vec<(String, Vec<diting_dom::NodeId>)> {
     fn collect_into(
         tree: &diting_dom::DomTree,
         id: diting_dom::NodeId,
@@ -91,16 +87,38 @@ pub fn shadow_scoped_style_groups(
     }
     ordered_sheets.reverse();
     for (sheet, root) in raw_pairs {
-        roots_by_sheet.entry(sheet).or_default().push(root);
+        let entry = roots_by_sheet.entry(sheet).or_default();
+        if !entry.contains(&root) {
+            entry.push(root);
+        }
     }
 
-    let mut desc_cache: std::collections::HashMap<diting_dom::NodeId, Vec<usize>> =
-        std::collections::HashMap::new();
     let mut groups = Vec::with_capacity(ordered_sheets.len());
     for sheet in ordered_sheets {
-        let Some(roots) = roots_by_sheet.remove(&sheet) else {
-            continue;
-        };
+        if let Some(roots) = roots_by_sheet.remove(&sheet) {
+            if !roots.is_empty() {
+                groups.push((sheet, roots));
+            }
+        }
+    }
+    groups
+}
+
+/// Tree-scoped shadow stylesheets (W3C CSS Scoping Module Level 1 §3.1):
+/// collects `<style>` elements inside each shadow root plus per-host
+/// `shadowRoot.adoptedStyleSheets` (`adopted_by_host` keyed by `host_id.raw()`),
+/// deduplicates identical sheet texts across component instances (keeping last-
+/// occurrence cascade order), and pairs each distinct sheet with the sorted
+/// `NodeId::index()` slice of elements in its owning shadow tree(s).
+pub fn shadow_scoped_style_groups(
+    tree: &diting_dom::DomTree,
+    adopted_by_host: &std::collections::HashMap<u32, String>,
+) -> Vec<(String, Vec<usize>)> {
+    let by_roots = shadow_scoped_style_roots(tree, adopted_by_host);
+    let mut desc_cache: std::collections::HashMap<diting_dom::NodeId, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut groups = Vec::with_capacity(by_roots.len());
+    for (sheet, roots) in by_roots {
         let mut slots = Vec::new();
         for root in roots {
             let root_slots = desc_cache.entry(root).or_insert_with(|| {

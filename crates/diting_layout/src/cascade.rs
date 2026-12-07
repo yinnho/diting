@@ -311,6 +311,7 @@ fn compute_styles_impl(
     within_root: Option<NodeId>,
     transitions: &[diting_css::CssTransition],
     gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
     viewport: (f32, f32),
     css_key: Option<u64>,
 ) -> HashMap<NodeId, diting_css::ComputedStyle> {
@@ -723,36 +724,121 @@ fn compute_styles_impl(
     // The incremental face hands out an Arc to the parked hit sets (the
     // next sync reclaims them in place when this handle is dropped); the
     // one-shot faces wrap their fresh sets to keep the arms one type.
-    let sets = match (within_root, css_key) {
-        (Some(root), _) => {
-            std::sync::Arc::new(tree.rule_match_sets_within(&rule_selectors, &[root]))
-        }
-        (None, Some(key)) => tree.rule_match_sets_incremental(&rule_selectors, key),
-        (None, None) => std::sync::Arc::new(tree.rule_match_sets(&rule_selectors)),
-    };
-    let t_match = t_styles.elapsed();
-
-    // Inverted match index (#109): visit used to walk the ENTIRE rule table
-    // per element (a `hits` hash probe per rule per element, twice more for
-    // the pseudo scans) — the membership test itself, not the cascade, was
-    // the cost on real sheets. One pass over the rule→hits maps builds
-    // node→matched-rule buckets; filling in ascending rule order preserves
-    // cascade order exactly. Rules without a parsed specificity drop here,
-    // the same None the old per-element filter_map returned for them.
     let node_slots = tree.node_slot_count();
     let mut normal_rows = Vec::new();
     let mut pseudo_rows = [Vec::new(), Vec::new()];
-    for (ri, _) in rules.iter().enumerate() {
-        if let Some(hits) = sets.hits.get(&ri) {
-            for &(hi, spec) in hits {
+    let has_pseudo;
+    let matched_rule_sets_len: usize;
+    let t_match;
+    if shadow_ranges.is_empty() && (within_root.is_some() || tree.shadow_roots().is_empty()) {
+        let sets = match (within_root, css_key) {
+            (Some(root), _) => {
+                std::sync::Arc::new(tree.rule_match_sets_within(&rule_selectors, &[root]))
+            }
+            (None, Some(key)) => tree.rule_match_sets_incremental(&rule_selectors, key),
+            (None, None) => std::sync::Arc::new(tree.rule_match_sets(&rule_selectors)),
+        };
+        t_match = t_styles.elapsed();
+        matched_rule_sets_len = sets.hits.len();
+        for (ri, _) in rules.iter().enumerate() {
+            if let Some(hits) = sets.hits.get(&ri) {
+                for &(hi, spec) in hits {
+                    normal_rows.push((hi, ri, spec));
+                }
+            }
+            if let Some(slots) = sets.pseudo_hits.get(&ri) {
+                for (slot, hits) in slots.iter().enumerate() {
+                    for &(hi, spec) in hits {
+                        pseudo_rows[slot].push((hi, ri, spec));
+                    }
+                }
+            }
+        }
+        has_pseudo = !sets.pseudo_hits.is_empty();
+    } else {
+        let mut is_shadow_rule = vec![false; rules.len()];
+        for &(start, end, _) in shadow_ranges {
+            for flag in is_shadow_rule
+                .iter_mut()
+                .take(end.min(rules.len()))
+                .skip(start)
+            {
+                *flag = true;
+            }
+        }
+        let mut outer_indices = Vec::new();
+        let mut outer_selectors = Vec::new();
+        for (ri, &sel) in rule_selectors.iter().enumerate() {
+            if !is_shadow_rule[ri] {
+                outer_indices.push(ri);
+                outer_selectors.push(sel);
+            }
+        }
+        let outer_sets = tree.rule_match_sets_outer_document(&outer_selectors);
+        let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
+            Vec::with_capacity(shadow_ranges.len());
+        for (start, end, roots) in shadow_ranges {
+            let s = (*start).min(rule_selectors.len());
+            let e = (*end).min(rule_selectors.len());
+            if s < e {
+                let sets = tree.rule_match_sets_for_shadow_roots(roots, &rule_selectors[s..e]);
+                shadow_sets.push((s, e, sets));
+            }
+        }
+        t_match = t_styles.elapsed();
+        matched_rule_sets_len = outer_sets.hits.len()
+            + shadow_sets
+                .iter()
+                .map(|(_, _, s)| s.hits.len())
+                .sum::<usize>();
+        has_pseudo = !outer_sets.pseudo_hits.is_empty()
+            || shadow_sets
+                .iter()
+                .any(|(_, _, s)| !s.pseudo_hits.is_empty());
+
+        let mut rows_by_rule: Vec<Vec<(usize, u32)>> = vec![Vec::new(); rules.len()];
+        let mut pseudo_by_rule: Vec<[Vec<(usize, u32)>; 2]> =
+            vec![[Vec::new(), Vec::new()]; rules.len()];
+        for (local_i, &abs_ri) in outer_indices.iter().enumerate() {
+            if let Some(hits) = outer_sets.hits.get(&local_i) {
+                rows_by_rule[abs_ri].extend_from_slice(hits);
+            }
+            if let Some(slots) = outer_sets.pseudo_hits.get(&local_i) {
+                pseudo_by_rule[abs_ri][0].extend_from_slice(&slots[0]);
+                pseudo_by_rule[abs_ri][1].extend_from_slice(&slots[1]);
+            }
+        }
+        for (start, _end, sets) in shadow_sets {
+            for (local_i, hits) in sets.hits {
+                let abs_ri = start + local_i;
+                for (hi, spec) in hits {
+                    rows_by_rule[abs_ri]
+                        .push((hi, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                }
+            }
+            for (local_i, [b_hits, a_hits]) in sets.pseudo_hits {
+                let abs_ri = start + local_i;
+                for (hi, spec) in b_hits {
+                    pseudo_by_rule[abs_ri][0]
+                        .push((hi, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                }
+                for (hi, spec) in a_hits {
+                    pseudo_by_rule[abs_ri][1]
+                        .push((hi, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                }
+            }
+        }
+        for (ri, hits) in rows_by_rule.into_iter().enumerate() {
+            for (hi, spec) in hits {
                 normal_rows.push((hi, ri, spec));
             }
         }
-        if let Some(slots) = sets.pseudo_hits.get(&ri) {
-            for (slot, hits) in slots.iter().enumerate() {
-                for &(hi, spec) in hits {
-                    pseudo_rows[slot].push((hi, ri, spec));
-                }
+        for (ri, [b_hits, a_hits]) in pseudo_by_rule.into_iter().enumerate() {
+            for (hi, spec) in b_hits {
+                pseudo_rows[0].push((hi, ri, spec));
+            }
+            for (hi, spec) in a_hits {
+                pseudo_rows[1].push((hi, ri, spec));
             }
         }
     }
@@ -761,18 +847,21 @@ fn compute_styles_impl(
         RuleBuckets::build(node_slots, &pseudo_rows[0]),
         RuleBuckets::build(node_slots, &pseudo_rows[1]),
     ];
-    let has_pseudo = !sets.pseudo_hits.is_empty();
     let t_buckets = t_styles.elapsed();
 
     // The memo rides the document faces only: a within-run styles an orphan
     // subtree against a default root, and the plain uncached face
     // (screenshot paths, css_key None) is one-shot. DITING_STYLE_MEMO=0
     // turns it off for A/B triage.
-    let memo_slot = match (within_root, gated, css_key) {
+    let memo_slot = match (
+        within_root,
+        !shadow_ranges.is_empty() || gated.is_some(),
+        css_key,
+    ) {
         (Some(_), _, _) => None,
-        (None, Some(_), _) => Some(1),
-        (None, None, Some(_)) => Some(0),
-        (None, None, None) => None,
+        (None, true, _) => Some(1),
+        (None, false, Some(_)) => Some(0),
+        (None, false, None) => None,
     }
     .filter(|_| std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0"));
     let mut memo = memo_slot.map(|slot| style_memo::MemoRun::begin(tree, slot, rules, viewport));
@@ -873,7 +962,7 @@ fn compute_styles_impl(
             out.len(),
             memo_hits,
             memo_misses,
-            sets.hits.len(),
+            matched_rule_sets_len,
             total_matched,
             t_match,
             t_buckets - t_match,
@@ -909,8 +998,34 @@ pub fn compute_styles_timed(
         None,
         transitions,
         None,
+        &[],
         viewport,
         css_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_shadow_scoped(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    transitions: &[diting_css::CssTransition],
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
+    gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+    viewport: (f32, f32),
+) -> HashMap<NodeId, diting_css::ComputedStyle> {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        None,
+        transitions,
+        gated,
+        shadow_ranges,
+        viewport,
+        None,
     )
 }
 
@@ -939,6 +1054,7 @@ pub fn compute_styles_gated(
         None,
         transitions,
         Some((base_len, gates)),
+        &[],
         viewport,
         None,
     )
@@ -964,6 +1080,7 @@ pub fn compute_styles_timed_within(
         Some(root),
         transitions,
         None,
+        &[],
         viewport,
         None,
     )

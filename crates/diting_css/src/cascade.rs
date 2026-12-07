@@ -24,12 +24,20 @@ use crate::ParsedRule;
 // Cascade
 // ---------------------------------------------------------------------------
 
+/// High bit on a matched specificity word marking an inner shadow encapsulation
+/// context (`:host` / `::slotted()` rules styling elements outside their shadow
+/// root). Per CSS Cascade L4 §6.1, outer-context normal rules beat inner
+/// `:host`/`::slotted` normal rules, while inner `!important` beats outer
+/// `!important`.
+pub const SHADOW_ENCAPSULATED_SPEC_BIT: u32 = 1 << 31;
+
 /// One candidate: a compiled rule plus how strongly it applies.
 struct CascadeCandidate<'a> {
     declarations: &'a str,
     specificity: u32,
     source_order: usize,
     layer_rank: u32,
+    encap_rank: i8,
 }
 
 /// Compute the style for one element: UA defaults ← author rules (specificity,
@@ -228,6 +236,7 @@ pub fn cascade_element(
         // the element's own attribute read below overrides.
         style.lang = parent.lang.clone();
         style.visibility = parent.visibility;
+        style.pointer_events_none = parent.pointer_events_none;
     }
     // #139 (Han unification): the element's own lang/xml:lang attribute
     // wins over the inherited one; neither present keeps the parent's
@@ -296,23 +305,29 @@ pub fn cascade_element(
         style.white_space = style.white_space.or(Some(ws));
     }
 
-    // Author rules: sort by (specificity, source order) ascending, apply in
-    // order so later/higher-specificity wins per property.
+    // Author rules: sort by (encap_rank, layer_rank, specificity, source order)
+    // ascending, apply in order so later/higher-specificity wins per property.
     let mut candidates: Vec<CascadeCandidate> = matched_rules
         .iter()
         .enumerate()
         .map(|(order, (rule, spec))| CascadeCandidate {
             declarations: &rule.declarations,
-            specificity: *spec,
+            specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
             source_order: order,
             layer_rank: layers::baked_rank(rule.layer),
+            encap_rank: if (*spec & SHADOW_ENCAPSULATED_SPEC_BIT) != 0 {
+                -1
+            } else {
+                0
+            },
         })
         .collect();
-    candidates.sort_by_key(|c| (c.layer_rank, c.specificity, c.source_order));
-    // !important inverts layer order: the earlier layer wins, unlayered loses.
+    candidates.sort_by_key(|c| (c.encap_rank, c.layer_rank, c.specificity, c.source_order));
+    // !important inverts encapsulation context and layer order.
     let mut important_order: Vec<&CascadeCandidate> = candidates.iter().collect();
     important_order.sort_by_key(|c| {
         (
+            std::cmp::Reverse(c.encap_rank),
             std::cmp::Reverse(c.layer_rank),
             c.specificity,
             c.source_order,

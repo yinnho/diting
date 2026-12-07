@@ -466,6 +466,8 @@ pub struct ComputedStyle {
     pub visibility_declared: bool,
     /// `content-visibility` (CSS Containment 2), non-inherited.
     pub content_visibility: Option<crate::style_kw::ContentVisibility>,
+    /// `pointer-events` (UI Events / SVG2), inherited (`true` = `none`, `false` = hit-testable).
+    pub pointer_events_none: bool,
 }
 
 impl ComputedStyle {
@@ -688,6 +690,7 @@ impl ComputedStyle {
         self.outline_color = None;
         self.outline_width = None;
         self.outline_offset = None;
+        self.pointer_events_none = false;
         self.custom = Default::default();
         if let Some(pair) = self.pseudos.as_mut() {
             if let Some(before) = pair.before.as_mut() {

@@ -313,4 +313,12 @@ impl DomTree {
         hosts.sort_by_key(|(host, _, _)| host.index());
         hosts
     }
+
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        self.inner
+            .borrow()
+            .shadow_roots
+            .get(&root)
+            .map(|sr| sr.host)
+    }
 }

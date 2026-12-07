@@ -15,11 +15,158 @@ use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, ensure_layout_run_needed, iframe_layout_run, is_element_scroller,
-    is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
+    ensure_layout_run, ensure_layout_run_needed, flat_parent, iframe_layout_run,
+    is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport,
+    sticky_shifts,
 };
 use super::text_geom;
 use super::JsState;
+
+#[cfg(feature = "screenshot")]
+fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
+    if style.border_style.is_none() {
+        return [0.0; 4];
+    }
+    let side = |l: Option<diting_css::Length>| match l {
+        Some(diting_css::Length::Px(v)) => v.max(0.0),
+        _ => 0.0,
+    };
+    [
+        side(style.border_width.top),
+        side(style.border_width.right),
+        side(style.border_width.bottom),
+        side(style.border_width.left),
+    ]
+}
+
+#[cfg(feature = "screenshot")]
+fn is_non_replaced_inline(dom: &DomTree, nid: NodeId, style: &diting_css::ComputedStyle) -> bool {
+    if style.display != Some(diting_css::Display::Inline)
+        || style.display_contents
+        || style.display_inline_list_item
+        || matches!(
+            style.position,
+            Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
+        )
+        || style.float_side.is_some()
+        || style.parent_blockifies
+    {
+        return false;
+    }
+    let tag = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .map(|e| e.local.to_ascii_lowercase().to_string())
+        })
+        .flatten();
+    let Some(t) = tag.as_deref() else {
+        return false;
+    };
+    if style.display_from_ua && cssom_value::ua_display_cssom(Some(t)).is_some() {
+        return false;
+    }
+    !matches!(
+        t,
+        "img"
+            | "input"
+            | "button"
+            | "select"
+            | "textarea"
+            | "canvas"
+            | "video"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "svg"
+            | "audio"
+            | "progress"
+            | "meter"
+    )
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn hit_point_clipped_by_ancestors(
+    dom: &DomTree,
+    rects: &HashMap<NodeId, [f32; 4]>,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    shifts: &HashMap<NodeId, [f32; 2]>,
+    doc_el: Option<NodeId>,
+    doc_body: Option<NodeId>,
+    sx: f32,
+    sy: f32,
+    x: f32,
+    y: f32,
+    nid: NodeId,
+) -> bool {
+    use diting_css::{Overflow, PositionMode};
+    let mut need_transform_cb = false;
+    let mut need_positioned = false;
+    if let Some(st) = styles.get(&nid) {
+        match st.position {
+            Some(PositionMode::Fixed) => need_transform_cb = true,
+            Some(PositionMode::Absolute) => need_positioned = true,
+            _ => {}
+        }
+    }
+    let mut cur = flat_parent(dom, nid);
+    while let Some(anc) = cur {
+        if anc == dom.document() || Some(anc) == doc_el {
+            break;
+        }
+        let Some(ast) = styles.get(&anc) else {
+            cur = flat_parent(dom, anc);
+            continue;
+        };
+        let is_xf_cb = ast.effective_transform().is_some()
+            || ast.filter.is_some()
+            || ast.perspective.is_some();
+        let is_pos_cb = is_xf_cb || !matches!(ast.position, None | Some(PositionMode::Static));
+        if need_transform_cb && !is_xf_cb {
+            cur = flat_parent(dom, anc);
+            continue;
+        }
+        if need_positioned && !is_pos_cb {
+            cur = flat_parent(dom, anc);
+            continue;
+        }
+        need_transform_cb = false;
+        need_positioned = false;
+        match ast.position {
+            Some(PositionMode::Fixed) => need_transform_cb = true,
+            Some(PositionMode::Absolute) => need_positioned = true,
+            _ => {}
+        }
+        let body_prop = Some(anc) == doc_body
+            && diting_layout::body_overflow_propagates(dom, styles, anc, |id| {
+                rects.contains_key(&id)
+            });
+        if !body_prop && ast.clips_descendants() {
+            if let Some(&[ax, ay, aw, ah]) = rects.get(&anc) {
+                let (anc_sx, anc_sy) = if is_in_viewport_fixed_subtree(dom, styles, anc) {
+                    (0.0, 0.0)
+                } else {
+                    (sx, sy)
+                };
+                let ash = shifts.get(&anc).copied().unwrap_or([0.0, 0.0]);
+                let [bt, br, bb, bl] = border_sides_px(ast);
+                let cx0 = ax + ash[0] - anc_sx + bl;
+                let cx1 = (ax + ash[0] - anc_sx + aw - br).max(cx0);
+                let cy0 = ay + ash[1] - anc_sy + bt;
+                let cy1 = (ay + ash[1] - anc_sy + ah - bb).max(cy0);
+                let (ox, oy) = ast.resolved_overflow();
+                if ox != Overflow::Visible && (x < cx0 || x >= cx1) {
+                    return true;
+                }
+                if oy != Overflow::Visible && (y < cy0 || y >= cy1) {
+                    return true;
+                }
+            }
+        }
+        cur = flat_parent(dom, anc);
+    }
+    false
+}
 
 /// Native Rust hit-test over the cached layout run (`rects` + `sticky_shifts` +
 /// `local_geom` transform inverse check + `paint_order` ranking). Replaces the
@@ -30,8 +177,6 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
     let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let (sx, sy) = gs.scroll_offset;
-    let gx = x + sx;
-    let gy = y + sy;
     let shifts = sticky_shifts(gs, dom);
     let doc_el = dom.children(dom.document()).into_iter().find(|id| {
         dom.with_node(*id, |n| n.as_element().is_some())
@@ -50,7 +195,7 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         })
     });
     let guard = gs.layout_cache.borrow();
-    let (_, (rects, order, _, _, local_geom, _, _)) =
+    let (_, (rects, order, styles, _, local_geom, _, _)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;
     let mut cands: Vec<NodeId> = Vec::new();
     for (&nid, &[rx, ry, rw, rh]) in rects.iter() {
@@ -60,9 +205,25 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         if rw == 0.0 || rh == 0.0 {
             continue;
         }
+        if styles.get(&nid).is_some_and(|s| {
+            s.pointer_events_none
+                || matches!(
+                    s.visibility,
+                    Some(diting_css::Visibility::Hidden | diting_css::Visibility::Collapse)
+                )
+        }) {
+            continue;
+        }
+        let (eff_sx, eff_sy) = if is_in_viewport_fixed_subtree(dom, styles, nid) {
+            (0.0, 0.0)
+        } else {
+            (sx, sy)
+        };
+        let gx = x + eff_sx;
+        let gy = y + eff_sy;
         let sh = shifts.get(&nid).copied().unwrap_or([0.0, 0.0]);
-        let left = rx + sh[0] - sx;
-        let top = ry + sh[1] - sy;
+        let left = rx + sh[0] - eff_sx;
+        let top = ry + sh[1] - eff_sy;
         if !(x >= left && x < left + rw && y >= top && y < top + rh) {
             continue;
         }
@@ -80,6 +241,11 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
                 }
             }
         }
+        if hit_point_clipped_by_ancestors(
+            dom, rects, styles, &shifts, doc_el, doc_body, sx, sy, x, y, nid,
+        ) {
+            continue;
+        }
         cands.push(nid);
     }
     if cands.len() > 1 {
@@ -89,7 +255,7 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
                 if let Some(pos) = order.iter().position(|&o| o == id) {
                     return pos as i32;
                 }
-                cur = dom.get_node(id).and_then(|n| n.parent);
+                cur = flat_parent(dom, id);
             }
             -1
         };
@@ -462,6 +628,141 @@ pub(crate) fn dom_cmd_geometry(
             } else {
                 format!("[{},{}]", lx - bx, ly - by)
             }
+        }
+        #[cfg(feature = "screenshot")]
+        "is_viewport_fixed" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("0".into());
+            }
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("0".into());
+            };
+            let epoch = dom.layout_epoch();
+            ensure_layout_run(gs, dom, epoch);
+            let is_fixed = gs
+                .layout_cache
+                .borrow()
+                .as_ref()
+                .filter(|(e, _)| *e == epoch)
+                .is_some_and(|(_, run)| is_in_viewport_fixed_subtree(dom, &run.2, nid));
+            if is_fixed {
+                "1".into()
+            } else {
+                "0".into()
+            }
+        }
+        // CSSOM View §7.1 / §7.2 box metrics: `[clientTop, clientLeft, clientWidth,
+        // clientHeight, offsetTop, offsetLeft]` from pre-transform layout geometry.
+        #[cfg(feature = "screenshot")]
+        "client_offset_geom" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
+            };
+            let epoch = dom.layout_epoch();
+            ensure_layout_run(gs, dom, epoch);
+            let shifts = sticky_shifts(gs, dom);
+            let guard = gs.layout_cache.borrow();
+            let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
+                return Ok("null".into());
+            };
+            let box_rect = run
+                .4
+                .get(&nid)
+                .map(|(r, _)| *r)
+                .or_else(|| run.0.get(&nid).copied());
+            let Some([bx, by, bw, bh]) = box_rect else {
+                return Ok("[0,0,0,0,0,0]".into());
+            };
+            let scrolls = dom.scroll_offsets();
+            let unscrolled_shift = |id: NodeId| -> [f32; 2] {
+                let mut sh = shifts.get(&id).copied().unwrap_or([0.0, 0.0]);
+                if !scrolls.is_empty() {
+                    let gated = {
+                        let mut g = false;
+                        let mut c = Some(id);
+                        while let Some(a) = c {
+                            if run.2.get(&a).is_some_and(|s| {
+                                s.position == Some(diting_css::PositionMode::Fixed)
+                                    || s.effective_transform().is_some()
+                            }) {
+                                g = true;
+                                break;
+                            }
+                            c = dom.get_node(a).and_then(|nd| nd.parent);
+                        }
+                        g
+                    };
+                    if !gated {
+                        let mut cur = dom.get_node(id).and_then(|nd| nd.parent);
+                        while let Some(anc) = cur {
+                            if let Some(o) = scrolls.get(&anc) {
+                                if (o[0] != 0.0 || o[1] != 0.0)
+                                    && is_element_scroller(dom, &run.0, &run.2, anc)
+                                {
+                                    sh[0] += o[0];
+                                    sh[1] += o[1];
+                                }
+                            }
+                            cur = dom.get_node(anc).and_then(|nd| nd.parent);
+                        }
+                    }
+                }
+                sh
+            };
+            let sh = unscrolled_shift(nid);
+            let (lx, ly) = (bx + sh[0], by + sh[1]);
+            let style = run.2.get(&nid);
+            let (ct, cl, cw, ch) = match style {
+                Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
+                Some(st) => {
+                    let [bt, br, bb, bl] = border_sides_px(st);
+                    (
+                        bt.round() as i32,
+                        bl.round() as i32,
+                        (bw - bl - br).max(0.0).round() as i32,
+                        (bh - bt - bb).max(0.0).round() as i32,
+                    )
+                }
+                None => (0, 0, bw.max(0.0).round() as i32, bh.max(0.0).round() as i32),
+            };
+            let mut ox = 0.0f32;
+            let mut oy = 0.0f32;
+            if let Some(op_nid) = parse_nid(&arg2) {
+                let is_body = dom
+                    .with_node(op_nid, |n| {
+                        n.as_element()
+                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
+                    })
+                    .unwrap_or(false);
+                let op_pos = run.2.get(&op_nid).and_then(|s| s.position);
+                let is_static_body =
+                    is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
+                if !is_static_body {
+                    if let Some([px, py, _, _]) = run
+                        .4
+                        .get(&op_nid)
+                        .map(|(r, _)| *r)
+                        .or_else(|| run.0.get(&op_nid).copied())
+                    {
+                        let psh = unscrolled_shift(op_nid);
+                        if is_body {
+                            ox = px + psh[0];
+                            oy = py + psh[1];
+                        } else {
+                            let [pbt, _, _, pbl] =
+                                run.2.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
+                            ox = px + psh[0] + pbl;
+                            oy = py + psh[1] + pbt;
+                        }
+                    }
+                }
+            }
+            let ot = (ly - oy).round() as i32;
+            let ol = (lx - ox).round() as i32;
+            format!("[{ct},{cl},{cw},{ch},{ot},{ol}]")
         }
         _ => return Err((arg1, arg2)),
     })

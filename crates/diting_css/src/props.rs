@@ -333,7 +333,7 @@ fn insert(name: &str, p: RegProp) {
 /// The active registry as a comparable value. The cascade reads it
 /// (inheritance, initial values, syntax checks), so a style memo keys on
 /// it: two equal snapshots cascade identically.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RegistrySnapshot(Vec<(String, RegProp)>);
 
 pub fn registry_snapshot() -> RegistrySnapshot {
@@ -347,6 +347,34 @@ pub fn registry_snapshot() -> RegistrySnapshot {
         v.sort_by(|a, b| a.0.cmp(&b.0));
         RegistrySnapshot(v)
     })
+}
+
+pub fn restore_snapshot(snap: &RegistrySnapshot) {
+    ACTIVE.with(|r| {
+        let mut r = r.borrow_mut();
+        r.map = snap.0.iter().cloned().collect();
+        rebuild(&mut r);
+    });
+}
+
+/// Synchronize the per-document `CSS.registerProperty` table before parsing
+/// stylesheets or restoring a cached `@property` snapshot, isolating runtimes
+/// that share a thread.
+pub fn sync_js_entries(entries: &[(String, String, bool, Option<String>)]) {
+    let mut map = HashMap::with_capacity(entries.len());
+    for (name, syntax, inherits, initial) in entries {
+        if let Some(p) = build(syntax, *inherits, initial.as_deref()) {
+            map.insert(name.clone(), p);
+        }
+    }
+    JS.with(|j| *j.borrow_mut() = map.clone());
+    ACTIVE.with(|r| {
+        let mut r = r.borrow_mut();
+        for (k, p) in map {
+            r.map.insert(k, p);
+        }
+        rebuild(&mut r);
+    });
 }
 
 /// A new stylesheet parse starts: drop the previous document's `@property`

@@ -334,8 +334,8 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         define_accessor(scope, &h, el, k, g, s, true, true);
     }
     add_const(scope, "assignedSlot", 3);
-    add_const(scope, "clientTop", 1);
-    add_const(scope, "clientLeft", 1);
+    add_const(scope, "clientTop", 4);
+    add_const(scope, "clientLeft", 5);
     for on in ["onbeforecopy", "onbeforecut", "onbeforepaste", "onsearch"] {
         install_on_handler(scope, global, &h, el, on, false);
     }

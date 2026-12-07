@@ -65,8 +65,7 @@ fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
 struct ScopedCascadeRules {
     rules: Vec<diting_css::ParsedRule>,
     keyframes: diting_css::KeyframesMap,
-    gate_base: usize,
-    gates: HashMap<usize, Vec<usize>>,
+    shadow_ranges: Vec<(usize, usize, Vec<NodeId>)>,
 }
 
 /// Run the full diting style + layout pipeline over the live DOM tree and
@@ -192,7 +191,8 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             }
         }
     }
-    let shadow_groups = diting_layout::shadow_scoped_style_groups(dom, &adopted_shadow_by_host);
+    let shadow_groups = diting_layout::shadow_scoped_style_roots(dom, &adopted_shadow_by_host);
+    let reg_props_snap = gs.registered_props.borrow().clone();
     let t_css = t0.elapsed();
     // Identity of the collected css bytes PLUS everything else that shapes
     // the parsed rules (media emulation re-filters @media arms with the
@@ -205,6 +205,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         css.hash(&mut hasher);
         shadow_groups.hash(&mut hasher);
+        reg_props_snap.hash(&mut hasher);
         format!(
             "{:?}|{:?}|{:?}",
             gs.viewport, gs.media_type, gs.media_overrides
@@ -216,6 +217,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         css.hash(&mut hasher);
+        reg_props_snap.hash(&mut hasher);
         format!(
             "{:?}|{:?}|{:?}",
             gs.viewport, gs.media_type, gs.media_overrides
@@ -231,14 +233,22 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         .map(|(_, parsed)| parsed.clone());
     let cache_hit = cached.is_some();
     let parsed = match cached {
-        Some(parsed) => parsed,
+        Some(parsed) => {
+            diting_css::props::restore_snapshot(&parsed.3);
+            diting_css::props::sync_js_entries(&reg_props_snap);
+            parsed
+        }
         _ => {
-            let parsed = std::sync::Arc::new(diting_css::parse_stylesheet_full(
+            diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
+            diting_css::props::sync_js_entries(&reg_props_snap);
+            let (r, kf, c) = diting_css::parse_stylesheet_full(
                 &css,
                 (viewport_width, viewport_height),
                 gs.media_type,
                 &gs.media_overrides,
-            ));
+            );
+            let snap = diting_css::props::registry_snapshot();
+            let parsed = std::sync::Arc::new((r, kf, c, snap));
             *gs.sheet_parse_cache.borrow_mut() = Some((light_css_key, parsed.clone()));
             parsed
         }
@@ -260,39 +270,39 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             Some(css_key),
         )
     } else {
-        let gate_base = base_rules.len();
         let mut all_rules = base_rules.clone();
         let mut all_kf = keyframes.clone();
-        let mut shadow_gates: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (sheet_text, allowed_slots) in &shadow_groups {
+        let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> =
+            Vec::with_capacity(shadow_groups.len());
+        for (sheet_text, roots) in &shadow_groups {
             let (s_rules, s_kf, _) = diting_css::parse_stylesheet_full(
                 sheet_text,
                 (viewport_width, viewport_height),
                 gs.media_type,
                 &gs.media_overrides,
             );
-            for r in s_rules {
-                let ri = all_rules.len();
-                all_rules.push(r);
-                shadow_gates.insert(ri, allowed_slots.clone());
+            let start = all_rules.len();
+            all_rules.extend(s_rules);
+            let end = all_rules.len();
+            if start < end {
+                shadow_ranges.push((start, end, roots.clone()));
             }
             all_kf.extend(s_kf);
         }
-        let out = diting_layout::compute_styles_gated(
+        let out = diting_layout::compute_styles_shadow_scoped(
             dom,
             &all_rules,
             &all_kf,
             gs.css_time,
             &gs.css_transitions.borrow(),
-            gate_base,
-            &shadow_gates,
+            &shadow_ranges,
+            None,
             (viewport_width, viewport_height),
         );
         scoped_rules = Some(ScopedCascadeRules {
             rules: all_rules,
             keyframes: all_kf,
-            gate_base,
-            gates: shadow_gates,
+            shadow_ranges,
         });
         out
     };
@@ -361,21 +371,32 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             let mut scoped = scoped_rules.take().unwrap_or_else(|| ScopedCascadeRules {
                 rules: base_rules.clone(),
                 keyframes: keyframes.clone(),
-                gate_base: base_rules.len(),
-                gates: HashMap::new(),
+                shadow_ranges: Vec::new(),
             });
             scoped.rules.extend(plan.extra_rules);
-            scoped.gates.extend(plan.gates);
-            styles_map = diting_layout::compute_styles_gated(
-                dom,
-                &scoped.rules,
-                &scoped.keyframes,
-                gs.css_time,
-                &gs.css_transitions.borrow(),
-                scoped.gate_base,
-                &scoped.gates,
-                (viewport_width, viewport_height),
-            );
+            styles_map = if scoped.shadow_ranges.is_empty() {
+                diting_layout::compute_styles_gated(
+                    dom,
+                    &scoped.rules,
+                    &scoped.keyframes,
+                    gs.css_time,
+                    &gs.css_transitions.borrow(),
+                    pre_container_len,
+                    &plan.gates,
+                    (viewport_width, viewport_height),
+                )
+            } else {
+                diting_layout::compute_styles_shadow_scoped(
+                    dom,
+                    &scoped.rules,
+                    &scoped.keyframes,
+                    gs.css_time,
+                    &gs.css_transitions.borrow(),
+                    &scoped.shadow_ranges,
+                    Some((pre_container_len, &plan.gates)),
+                    (viewport_width, viewport_height),
+                )
+            };
             *gs.attr_selector_names.borrow_mut() =
                 Some(diting_css::collect_selector_attr_names(&scoped.rules));
             cached_ident = None;
@@ -726,6 +747,8 @@ pub(crate) fn iframe_layout_run(
             css.push('\n');
         }
     }
+    let saved_props = diting_css::props::registry_snapshot();
+    diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
     let (rules, keyframes) =
         diting_css::parse_stylesheet_timed_with(&css, (vw, vh), gs.media_type, &gs.media_overrides);
     let styles_map = diting_layout::compute_styles_timed_within(
@@ -739,6 +762,7 @@ pub(crate) fn iframe_layout_run(
         &[],
         (vw, vh),
     );
+    diting_css::props::restore_snapshot(&saved_props);
     let fonts = diting_layout::diting_fonts::font_book();
     let solved = diting_layout::layout_solve_rooted(
         dom,
@@ -788,6 +812,17 @@ pub(crate) fn iframe_layout_run(
 /// kind is exempt (blitz#841: upstream's viewport became scrollable because
 /// a translated fixed element entered the overflow walk).
 #[cfg(feature = "screenshot")]
+pub(crate) fn flat_parent(dom: &DomTree, id: NodeId) -> Option<NodeId> {
+    if let Some(slot) = dom.assigned_slot(id) {
+        return Some(slot);
+    }
+    match dom.get_node(id).and_then(|n| n.parent) {
+        Some(p) => Some(dom.shadow_host(p).unwrap_or(p)),
+        None => dom.shadow_host(id),
+    }
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn is_viewport_fixed(
     dom: &DomTree,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
@@ -800,20 +835,39 @@ pub(crate) fn is_viewport_fixed(
     {
         return false;
     }
-    let mut cur = dom.get_node(node).and_then(|n| n.parent);
+    let mut cur = flat_parent(dom, node);
     while let Some(id) = cur {
         if id == root {
             return true;
         }
-        if styles
-            .get(&id)
-            .is_some_and(|st| st.effective_transform().is_some())
-        {
+        if styles.get(&id).is_some_and(|st| {
+            st.effective_transform().is_some() || st.filter.is_some() || st.perspective.is_some()
+        }) {
             return false;
         }
-        cur = dom.get_node(id).and_then(|n| n.parent);
+        cur = flat_parent(dom, id);
     }
     true
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn is_in_viewport_fixed_subtree(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    node: NodeId,
+) -> bool {
+    let root = dom.document();
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        if id == root {
+            break;
+        }
+        if is_viewport_fixed(dom, styles, id, root) {
+            return true;
+        }
+        cur = flat_parent(dom, id);
+    }
+    false
 }
 
 /// A real element scroll container for sticky v2: boxed, clipping,
@@ -1321,7 +1375,9 @@ pub(crate) fn export_computed_styles_map<R>(
         return Some(out);
     }
     let main_styles = run.2.clone();
+    let saved_props = diting_css::props::registry_snapshot();
     for (frame_root, frame_base) in frame_roots {
+        diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
         let frame_css = collect_subdoc_css(gs, dom, *frame_root, frame_base);
         let (rules, keyframes) = diting_css::parse_stylesheet_timed_with(
             &frame_css,
@@ -1340,6 +1396,7 @@ pub(crate) fn export_computed_styles_map<R>(
         );
         run.2.extend(sub_styles);
     }
+    diting_css::props::restore_snapshot(&saved_props);
     let out = f(&run.2);
     *gs.style_cache.borrow_mut() = Some((epoch, main_styles));
     Some(out)

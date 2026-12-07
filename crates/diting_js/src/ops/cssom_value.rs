@@ -79,6 +79,8 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "position",
     "z-index",
     "display",
+    "visibility",
+    "pointer-events",
     "float",
     "clear",
     "content",
@@ -351,6 +353,15 @@ fn computed_box(
             Some(z) => z.to_string(),
             None => "auto".into(),
         }),
+        "visibility" => s.visibility.map(|v| {
+            match v {
+                Visibility::Visible => "visible",
+                Visibility::Hidden => "hidden",
+                Visibility::Collapse => "collapse",
+            }
+            .into()
+        }),
+        "pointer-events" => s.pointer_events_none.then(|| "none".into()),
         "border-collapse" => Some(
             match s.border_collapse {
                 Some(BorderCollapse::Collapse) => "collapse",

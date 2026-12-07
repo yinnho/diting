@@ -46,10 +46,97 @@ pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 20] {
 
 // ---------- Box & scroll geometry -------------------------------------------
 
-fn is_viewport_root(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(super) fn is_viewport_root(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     get_prop(scope, el, "tagName")
         .and_then(|v| v.to_string(scope))
         .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "HTML" | "BODY"))
+}
+
+pub(super) fn is_node_viewport_fixed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "is_viewport_fixed");
+    let a1 = v8_str(tc, &nid.to_string());
+    let emp = v8_str(tc, "");
+    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
+        .and_then(|v| v.to_string(tc))
+        .is_some_and(|s| s.to_rust_string_lossy(tc) == "1")
+}
+
+fn root_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> (f64, f64) {
+    let rnid = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|doc| get_prop(scope, doc, "documentElement"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|root| get_prop(scope, root, "_nid"))
+        .filter(|v| !v.is_null_or_undefined())
+        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+    if let Some(ops) = ops_obj(scope, global) {
+        let bt = v8::Boolean::new(scope, true);
+        let sx = call_method(scope, ops, "op_get_scroll_x", &[rnid, bt.into()])
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        let sy = call_method(scope, ops, "op_get_scroll_y", &[rnid, bt.into()])
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        (sx, sy)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+pub(super) fn query_client_offset_geom(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    need_offset_parent: bool,
+) -> Option<[f64; 6]> {
+    if call_global(scope, global, "_ditingIframeDoc", &[el.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return None;
+    }
+    let nid = nid_i32(scope, el)?;
+    let op_arg = if need_offset_parent {
+        call_global(scope, global, "_ditingOffsetParent", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|o| nid_i32(scope, o))
+            .map(|i| i.to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "client_offset_geom");
+    let a1 = v8_str(tc, &nid.to_string());
+    let a2 = v8_str(tc, &op_arg);
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])?;
+    let arr_v = if let Ok(s) = Local::<v8::String>::try_from(raw) {
+        v8::json::parse(tc, s)?
+    } else {
+        raw
+    };
+    let arr = Local::<v8::Array>::try_from(arr_v).ok()?;
+    if arr.length() != 6 {
+        return None;
+    }
+    let mut out = [0.0f64; 6];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let v = arr.get_index(tc, i as u32)?.number_value(tc)?;
+        if !v.is_finite() {
+            return None;
+        }
+        *dst = v;
+    }
+    Some(out)
 }
 
 fn root_scroller<'s>(
@@ -294,18 +381,23 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Number::new(scope, n).into());
         }
         2 | 3 => {
-            let k = if args.data().int32_value(scope).unwrap_or(2) == 2 {
-                "y"
+            let is_top = args.data().int32_value(scope).unwrap_or(2) == 2;
+            let n = if let Some(g) = query_client_offset_geom(scope, global, this, true) {
+                if is_top {
+                    g[4]
+                } else {
+                    g[5]
+                }
             } else {
-                "x"
+                let k = if is_top { "y" } else { "x" };
+                call_global(scope, global, "_ditingLocalBox", &[this.into()])
+                    .filter(|v| v.boolean_value(scope))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|b| get_prop(scope, b, k))
+                    .and_then(|v| v.number_value(scope))
+                    .map(|v| v.round())
+                    .unwrap_or(0.0)
             };
-            let n = call_global(scope, global, "_ditingLocalBox", &[this.into()])
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|b| get_prop(scope, b, k))
-                .and_then(|v| v.number_value(scope))
-                .map(|v| v.round())
-                .unwrap_or(0.0);
             rv.set(v8::Number::new(scope, n).into());
         }
         4 => {
@@ -313,12 +405,40 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                 .unwrap_or_else(|| v8::null(scope).into());
             rv.set(v);
         }
-        5 => {
-            let n = el_extent(scope, global, this, true, 100.0);
-            rv.set(v8::Number::new(scope, n).into());
-        }
-        6 => {
-            let n = el_extent(scope, global, this, false, 20.0);
+        5 | 6 => {
+            let axis_w = args.data().int32_value(scope).unwrap_or(5) == 5;
+            let n = if !is_viewport_root(scope, this) {
+                if let Some(g) = query_client_offset_geom(scope, global, this, false) {
+                    let val = if axis_w { g[2] } else { g[3] };
+                    if val > 0.0 {
+                        let axis_k = if axis_w { "w" } else { "h" };
+                        call_global(scope, global, "_ditingFontBox", &[this.into()])
+                            .filter(|v| v.boolean_value(scope))
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|fb| get_prop(scope, fb, axis_k))
+                            .and_then(|v| v.number_value(scope))
+                            .unwrap_or(val)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    el_extent(
+                        scope,
+                        global,
+                        this,
+                        axis_w,
+                        if axis_w { 100.0 } else { 20.0 },
+                    )
+                }
+            } else {
+                el_extent(
+                    scope,
+                    global,
+                    this,
+                    axis_w,
+                    if axis_w { 100.0 } else { 20.0 },
+                )
+            };
             rv.set(v8::Number::new(scope, n).into());
         }
         7 => {
@@ -500,13 +620,17 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     if is_viewport_root(scope, this) {
         let ww = win_dim(scope, global, true);
         let wh = win_dim(scope, global, false);
-        if let Some(r) = new_dom_rect(scope, global, 0.0, 0.0, ww, wh) {
+        let (sx, sy) = root_scroll_xy(scope, global);
+        let ox = if sx != 0.0 { -sx } else { 0.0 };
+        let oy = if sy != 0.0 { -sy } else { 0.0 };
+        if let Some(r) = new_dom_rect(scope, global, ox, oy, ww, wh) {
             rv.set(r.into());
         }
         return;
     }
 
-    // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll).
+    // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll,
+    // except for viewport-fixed subtrees which remain anchored to the viewport).
     if let Some(nid) = nid_i32(scope, this) {
         let rect_opt = {
             v8::tc_scope!(let tc, scope);
@@ -537,23 +661,8 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
                 })
         };
         if let Some((mut x, mut y, w, h)) = rect_opt {
-            let rnid = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|doc| get_prop(scope, doc, "documentElement"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|root| get_prop(scope, root, "_nid"))
-                .filter(|v| !v.is_null_or_undefined())
-                .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-            if let Some(ops) = ops_obj(scope, global) {
-                let bt = v8::Boolean::new(scope, true);
-                let sx = call_method(scope, ops, "op_get_scroll_x", &[rnid, bt.into()])
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|n| !n.is_nan())
-                    .unwrap_or(0.0);
-                let sy = call_method(scope, ops, "op_get_scroll_y", &[rnid, bt.into()])
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|n| !n.is_nan())
-                    .unwrap_or(0.0);
+            if !is_node_viewport_fixed(scope, global, nid) {
+                let (sx, sy) = root_scroll_xy(scope, global);
                 x -= sx;
                 y -= sy;
             }

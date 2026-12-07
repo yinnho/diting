@@ -561,8 +561,13 @@ fn to_client_rects<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     rects: &[[f64; 4]],
+    skip_scroll: bool,
 ) -> Vec<Local<'s, v8::Value>> {
-    let (sx, sy) = get_scroll_xy(scope, global);
+    let (sx, sy) = if skip_scroll {
+        (0.0, 0.0)
+    } else {
+        get_scroll_xy(scope, global)
+    };
     rects
         .iter()
         .map(|r| make_rect(scope, global, r[0] - sx, r[1] - sy, r[2], r[3]))
@@ -626,7 +631,10 @@ unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
             if !nid.is_null_or_undefined() {
                 if let Some(lines) = ask_rects(scope, global, "elem_rects", nid, "") {
                     if !lines.is_empty() {
-                        let rs = to_client_rects(scope, global, &lines);
+                        let fixed = nid.int32_value(scope).is_some_and(|id| {
+                            super::domcore_elem_box_d2::is_node_viewport_fixed(scope, global, id)
+                        });
+                        let rs = to_client_rects(scope, global, &lines, fixed);
                         rv.set(make_rect_list(scope, global, &rs));
                         return;
                     }
@@ -767,7 +775,10 @@ fn walk_range_rects<'s>(
         if let Some(nid) = get_prop(scope, n, "_nid") {
             let arg = format!("{from},{to}");
             if let Some(rects) = ask_rects(scope, global, "text_rects", nid, &arg) {
-                out.extend(to_client_rects(scope, global, &rects));
+                let fixed = nid.int32_value(scope).is_some_and(|id| {
+                    super::domcore_elem_box_d2::is_node_viewport_fixed(scope, global, id)
+                });
+                out.extend(to_client_rects(scope, global, &rects, fixed));
             }
         }
         return;

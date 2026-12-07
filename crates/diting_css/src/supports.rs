@@ -63,6 +63,9 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "vertical-align",
         "opacity",
         "transform",
+        "translate",
+        "rotate",
+        "scale",
         "list-style-type",
         "list-style",
         "text-align-last",
@@ -272,7 +275,22 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             Ok(n) => n.is_finite() && (0.0..=1.0).contains(&n),
             Err(_) => false,
         },
-        "transform" => parse_transform(value).is_some(),
+        "transform" => {
+            value.trim().eq_ignore_ascii_case("none") || parse_transform(value).is_some()
+        }
+        "translate" => {
+            value.trim().eq_ignore_ascii_case("none")
+                || crate::transition::parse_translate_prop(value, &crate::geom::FontCtx::default())
+                    .is_some()
+        }
+        "rotate" => {
+            value.trim().eq_ignore_ascii_case("none")
+                || crate::transition::parse_rotate_prop(value).is_some()
+        }
+        "scale" => {
+            value.trim().eq_ignore_ascii_case("none")
+                || crate::transition::parse_scale_prop(value).is_some()
+        }
         "border-radius" => {
             // 1-4 radii, optionally `/` plus 1-4 vertical radii.
             let (horiz, vert) = match value.split_once('/') {

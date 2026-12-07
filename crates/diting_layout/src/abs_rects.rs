@@ -28,8 +28,7 @@ fn translate_px(l: &Length, basis: f32) -> f32 {
     match l {
         Length::Px(v) => *v,
         Length::Percent(p) => p / 100.0 * basis,
-        // Percent-only approximation, same as to_taffy_style.
-        Length::Calc { percent, .. } => percent / 100.0 * basis,
+        Length::Calc { percent, px } => percent / 100.0 * basis + *px,
         _ => 0.0,
     }
 }

@@ -400,6 +400,15 @@ pub(crate) fn apply_paint_text(
             style.visibility_declared = true;
             true
         }
+        "pointer-events" => {
+            style.pointer_events_none = match v {
+                "none" => true,
+                "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible"
+                | "painted" | "fill" | "stroke" | "all" | "bounding-box" => false,
+                _ => return Some(false),
+            };
+            true
+        }
         _ => return None,
     })
 }

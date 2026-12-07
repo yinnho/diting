@@ -13,12 +13,14 @@ use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::parser::{self, AncestorHashes, SelectorList};
+use diting_selectors::parser::{AncestorHashes, SelectorList};
+use diting_selectors::Element as _;
 
 use super::bloom::AncestorBloom;
-use super::rule_deps::RuleDeps;
-use super::{parse_selector, DitingSelector, DomElement};
-use crate::split_top_level_commas;
+use super::rule_compile::{
+    compile_rule, selector_crosses_shadow, selector_has_part, CompiledRule, RuleKey,
+};
+use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
 
 impl DomTree {
@@ -97,7 +99,7 @@ impl DomTree {
     /// far from free on real sheets (~7ms for 1.7MB), so the incremental
     /// path parks it in [`MatchCacheBox`] with the selector texts — and a
     /// changed rule list re-parses only the selectors it has not seen.
-    fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
+    pub(super) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
         self.assemble_rule_index(rule_selectors.iter().map(|s| compile_rule(s)).collect())
     }
 
@@ -247,6 +249,17 @@ impl DomTree {
         hits: &mut HashMap<usize, Vec<(usize, u32)>>,
         pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
     ) {
+        self.probe_elements_into_scoped(index, probe_ids, false, hits, pseudo_hits);
+    }
+
+    pub(super) fn probe_elements_into_scoped(
+        &self,
+        index: &RuleIndex,
+        probe_ids: impl IntoIterator<Item = NodeId>,
+        isolate_outer_shadow: bool,
+        hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+        pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+    ) {
         let quirks_mode = self.selector_quirks_mode();
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut anc_bloom = AncestorBloom::new();
@@ -322,9 +335,13 @@ impl DomTree {
             for ri in candidates.drain(..) {
                 let rh = &index.rule_hashes[ri];
                 if let Some(list) = index.rules[ri].plain.as_ref() {
-                    if let Some(spec) =
-                        matched_selector_specificity(list, &rh.plain, element, &mut context)
-                    {
+                    if let Some(spec) = matched_selector_specificity(
+                        list,
+                        &rh.plain,
+                        element,
+                        &mut context,
+                        isolate_outer_shadow,
+                    ) {
                         hits.entry(ri).or_default().push((desc_id.index(), spec));
                     }
                 }
@@ -335,9 +352,13 @@ impl DomTree {
                     ];
                     for (slot, (list, hashes)) in slots.into_iter().enumerate() {
                         if let Some(list) = list {
-                            if let Some(spec) =
-                                matched_selector_specificity(list, hashes, element, &mut context)
-                            {
+                            if let Some(spec) = matched_selector_specificity(
+                                list,
+                                hashes,
+                                element,
+                                &mut context,
+                                isolate_outer_shadow,
+                            ) {
                                 pseudo_hits.entry(ri).or_default()[slot]
                                     .push((desc_id.index(), spec));
                             }
@@ -359,7 +380,7 @@ impl DomTree {
 
     /// The full probe set: document descendants plus every shadow tree's,
     /// the same population `rule_match_sets` covers.
-    fn match_probe_all_ids(&self) -> Vec<NodeId> {
+    pub(super) fn match_probe_all_ids(&self) -> Vec<NodeId> {
         let mut probe_ids: Vec<NodeId> = self.descendants(self.document());
         for root in self.shadow_roots() {
             probe_ids.extend(self.descendants(root));
@@ -1115,191 +1136,30 @@ impl DomTree {
     }
 }
 
-/// One rule's quirks-independent compiled selector state: the plain list,
-/// the pseudo routing, the specificity, each sub-selector's rightmost key
-/// (`None` = keyless), and whether any sub-selector bears `:has()`.
-#[derive(Clone)]
-struct CompiledRule {
-    plain: Option<SelectorList<DitingSelector>>,
-    routing: Option<PseudoRouting>,
-    specificity: Option<u32>,
-    keys: Vec<Option<RuleKey>>,
-    deps: RuleDeps,
-}
-
-fn compile_rule(selector: &str) -> CompiledRule {
-    // A trailing pseudo-element suffix routes that sub-selector to
-    // the pseudo cascade instead of the normal one — decided per
-    // SUB-SELECTOR, because comma lists mix them freely
-    // (`.row:after,.row:before` is every legacy clearfix,
-    // Bootstrap 3's whole grid). Each part is split, its
-    // `::before`/`::after` suffix stripped, and the plain
-    // remainder keeps cascading normally: `.d3 p,.d3:after`
-    // styles `p` exactly like Chrome and routes only the ::after.
-    let mut plain_parts: Vec<String> = Vec::new();
-    let mut before_parts: Vec<String> = Vec::new();
-    let mut after_parts: Vec<String> = Vec::new();
-    for part in split_top_level_commas(selector) {
-        let p = part.trim();
-        let lower = p.to_ascii_lowercase();
-        // ::before strips before :before, or `.x::before` would
-        // leave a dangling colon on the base.
-        let stripped = lower
-            .strip_suffix("::before")
-            .map(|rest| (rest.len(), 0))
-            .or_else(|| lower.strip_suffix("::after").map(|rest| (rest.len(), 1)))
-            .or_else(|| lower.strip_suffix(":before").map(|rest| (rest.len(), 0)))
-            .or_else(|| lower.strip_suffix(":after").map(|rest| (rest.len(), 1)));
-        // to_ascii_lowercase is byte-for-byte, so slicing the
-        // original by the lowered length keeps the author's case.
-        match stripped {
-            Some((base_len, slot)) => match p.get(..base_len) {
-                Some(base) if !base.trim().is_empty() => {
-                    if slot == 0 {
-                        before_parts.push(base.to_string());
-                    } else {
-                        after_parts.push(base.to_string());
-                    }
-                }
-                // A bare pseudo (base empty) parses as nothing;
-                // let it die in the plain pile like a parse error.
-                _ => plain_parts.push(p.to_string()),
-            },
-            None => plain_parts.push(p.to_string()),
-        }
-    }
-    let routing = (!before_parts.is_empty() || !after_parts.is_empty()).then(|| PseudoRouting {
-        before: parse_selector(&before_parts.join(",")).ok(),
-        after: parse_selector(&after_parts.join(",")).ok(),
-    });
-    let plain = if plain_parts.is_empty() {
-        None
-    } else {
-        parse_selector(&plain_parts.join(",")).ok()
-    };
-    // Base-spec semantics, unchanged: the rule keeps one specificity
-    // from its first surviving list (the pseudo bit itself stays
-    // uncounted).
-    let first_list = plain
-        .as_ref()
-        .or(routing.as_ref().and_then(|r| r.before.as_ref()))
-        .or(routing.as_ref().and_then(|r| r.after.as_ref()));
-    let specificity = first_list.and_then(|l| l.slice().first().map(|s| s.specificity()));
-    // A comma list matches if ANY sub-selector matches, so every
-    // sub-selector of every list — plain and pseudo bases alike —
-    // contributes its own key.
-    let mut lists: Vec<&SelectorList<DitingSelector>> = Vec::new();
-    if let Some(list) = plain.as_ref() {
-        lists.push(list);
-    }
-    if let Some(r) = routing.as_ref() {
-        if let Some(list) = r.before.as_ref() {
-            lists.push(list);
-        }
-        if let Some(list) = r.after.as_ref() {
-            lists.push(list);
-        }
-    }
-    let keys = lists
-        .iter()
-        .flat_map(|l| l.slice())
-        .map(rightmost_key)
-        .collect();
-    let mut deps = RuleDeps::default();
-    for sel in lists.iter().flat_map(|l| l.slice()) {
-        deps.add_selector(sel);
-    }
-    for v in [&mut deps.classes, &mut deps.ids, &mut deps.attrs] {
-        v.sort_unstable();
-        v.dedup();
-    }
-    CompiledRule {
-        specificity,
-        keys,
-        deps,
-        plain,
-        routing,
-    }
-}
-
-/// The rightmost-compound key a rule selector's subject element must
-/// carry, ranked by selectivity (id > class > tag). Extracted per
-/// sub-selector for [`DomTree::rule_match_sets`]'s buckets; a compound
-/// with none of the three keys nothing, so its rule is tested against
-/// every element.
-#[derive(Clone)]
-enum RuleKey {
-    Attr(String),
-    Tag(String),
-    Class(String),
-    Id(String),
-}
-
-impl RuleKey {
-    fn rank(&self) -> u8 {
-        match self {
-            RuleKey::Attr(a) if matches!(a.as_str(), "class" | "style" | "id") => 0,
-            RuleKey::Tag(_) => 1,
-            RuleKey::Attr(_) => 2,
-            RuleKey::Class(_) => 3,
-            RuleKey::Id(_) => 4,
-        }
-    }
-}
-
-/// Extract the key from one parsed selector's rightmost compound. Servo's
-/// `Selector::iter()` yields components right-to-left starting at the
-/// rightmost compound; the iterator stops at the compound boundary, which
-/// is exactly the span that constrains the subject element (anything left
-/// of a combinator describes ancestors, not the subject).
-fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey> {
-    let mut best: Option<RuleKey> = None;
-    for component in selector.iter() {
-        let key = match component {
-            parser::Component::ID(id) => Some(RuleKey::Id(id.0.clone())),
-            parser::Component::Class(class) => Some(RuleKey::Class(class.0.clone())),
-            // The DOM-side probe reaches this bucket through the element's
-            // lowercased local name, so the parser's lower_name is the
-            // spelling both sides agree on.
-            parser::Component::LocalName(name) => Some(RuleKey::Tag(name.lower_name.0.to_string())),
-            parser::Component::AttributeInNoNamespaceExists {
-                local_name_lower, ..
-            } => Some(RuleKey::Attr(local_name_lower.0.to_string())),
-            parser::Component::AttributeInNoNamespace { local_name, .. } => {
-                Some(RuleKey::Attr(local_name.0.to_string()))
-            }
-            parser::Component::AttributeOther(attr) => {
-                Some(RuleKey::Attr(attr.local_name_lower.0.to_string()))
-            }
-            _ => None,
-        };
-        if let Some(key) = key {
-            if best.as_ref().is_none_or(|b| key.rank() > b.rank()) {
-                best = Some(key);
-            }
-        }
-    }
-    best
-}
-
 /// CSS Selectors §16: a comma-separated selector list carries the highest
 /// specificity among the sub-selectors that actually matched `element`, NEVER
-/// the specificity of an unrelated sibling selector in the same list (e.g.
-/// minified `#banner, .sidebar { display: none }` must give `.sidebar` class
-/// specificity `(0, 1, 0)`, not `#banner`'s ID specificity `(1, 0, 0)`).
-fn matched_selector_specificity(
+/// the specificity of an unrelated sibling selector in the same list.
+pub(super) fn matched_selector_specificity(
     selector_list: &SelectorList<DitingSelector>,
     hashes: &[AncestorHashes],
     element: DomElement<'_>,
     context: &mut MatchingContext<DitingSelector>,
+    isolate_outer_shadow: bool,
 ) -> Option<u32> {
+    let in_shadow_from_outer_doc = isolate_outer_shadow
+        && context.shadow_host().is_none()
+        && element.containing_shadow_host().is_some();
     let mut best: Option<u32> = None;
     for (selector, anc) in selector_list.slice().iter().zip(hashes.iter()) {
+        if in_shadow_from_outer_doc && !selector_has_part(selector) {
+            continue;
+        }
         let spec = selector.specificity();
         if best.is_some_and(|b| spec <= b) {
             continue;
         }
-        if diting_selectors::matching::matches_selector(selector, 0, Some(anc), element, context) {
+        let anc_opt = (!selector_crosses_shadow(selector)).then_some(anc);
+        if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
             best = Some(spec);
         }
     }
@@ -1308,47 +1168,24 @@ fn matched_selector_specificity(
 
 /// Chrome-style rule-hash match sets for stylesheet application, built by
 /// [`DomTree::rule_match_sets`].
-///
-/// `compute_styles` used to precompute each rule's document match set
-/// with one full-document `querySelectorAll` per rule: O(rules x docsize)
-/// selector matches per layout run, re-paid on every epoch bump. On the
-/// WeChat article pages (6912 rules, 483 elements, 3 MB of CSS) that
-/// phase alone was ~3.7s of EVERY layout run, and page scripts'
-/// write-then-read layout thrashing re-triggered it several times per
-/// navigation, the engine-side root cause behind the appmsg.js
-/// synchronous "dead spin" that blew the nav deadline (a V8 terminate
-/// cannot land inside a long Rust phase).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleMatchSets {
     /// Rule index to matching `(element node index, matched specificity)` pairs,
     /// sorted ascending by node index.
     pub hits: HashMap<usize, Vec<(usize, u32)>>,
-    /// Rule index to the first parsed sub-selector's specificity (validity
-    /// indicator; the cascade uses the per-hit specificity stored in `hits`
-    /// and `pseudo_hits`).
+    /// Rule index to the first parsed sub-selector's specificity.
     pub specificity: Vec<Option<u32>>,
-    /// Pseudo-element rule hit sets, slot-indexed (0 = `::before`, 1 =
-    /// `::after`): each hit is `(element node index, matched specificity)`.
+    /// Pseudo-element rule hit sets, slot-indexed (0 = `::before`, 1 = `::after`).
     pub pseudo_hits: HashMap<usize, [Vec<(usize, u32)>; 2]>,
-}
-
-/// Per-rule pseudo-element routing after comma-list splitting: the bases
-/// of the rule's `::before`/`::after` sub-selectors with their suffixes
-/// stripped, kept apart from [`CompiledRule::plain`]'s sub-selectors so
-/// the normal cascade never applies a pseudo base to real elements.
-#[derive(Clone)]
-struct PseudoRouting {
-    before: Option<SelectorList<DitingSelector>>,
-    after: Option<SelectorList<DitingSelector>>,
 }
 
 /// Precomputed per-sub-selector [`AncestorHashes`] for one rule, aligned with
 /// `CompiledRule::{plain, routing.before, routing.after}` under the index's
 /// quirks mode.
-struct RuleAncestorHashes {
-    plain: Vec<AncestorHashes>,
-    before: Vec<AncestorHashes>,
-    after: Vec<AncestorHashes>,
+pub(super) struct RuleAncestorHashes {
+    pub(super) plain: Vec<AncestorHashes>,
+    pub(super) before: Vec<AncestorHashes>,
+    pub(super) after: Vec<AncestorHashes>,
 }
 
 /// The compiled selector-side state a match run probes against: parsed
@@ -1357,15 +1194,15 @@ struct RuleAncestorHashes {
 /// [`MatchCacheBox`] across incremental runs, with its selector texts.
 pub(crate) struct RuleIndex {
     /// Per-rule compiled selectors, rule order.
-    rules: Vec<CompiledRule>,
-    rule_hashes: Vec<RuleAncestorHashes>,
-    specificity: Vec<Option<u32>>,
-    by_id: HashMap<String, Vec<usize>>,
-    by_class: HashMap<String, Vec<usize>>,
-    by_attr: HashMap<String, Vec<usize>>,
-    by_tag: HashMap<String, Vec<usize>>,
-    unkeyed: Vec<usize>,
-    quirks: bool,
+    pub(super) rules: Vec<CompiledRule>,
+    pub(super) rule_hashes: Vec<RuleAncestorHashes>,
+    pub(super) specificity: Vec<Option<u32>>,
+    pub(super) by_id: HashMap<String, Vec<usize>>,
+    pub(super) by_class: HashMap<String, Vec<usize>>,
+    pub(super) by_attr: HashMap<String, Vec<usize>>,
+    pub(super) by_tag: HashMap<String, Vec<usize>>,
+    pub(super) unkeyed: Vec<usize>,
+    pub(super) quirks: bool,
     /// Rule-scoped invalidation tables (see [`RuleDeps`]): lowercased
     /// class/id/attribute-name keys to the rules that read them, plus the
     /// structural, state and wild rule lists.

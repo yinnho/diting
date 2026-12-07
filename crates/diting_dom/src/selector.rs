@@ -121,6 +121,8 @@ pub enum PseudoClass {
     },
     /// The element indicated by the document URL's fragment.
     Target,
+    /// CSS Scoping `:host-context(<compound-selector>)`.
+    HostContext(Box<SelectorList<DitingSelector>>),
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -163,6 +165,11 @@ impl ToCss for PseudoClass {
             PseudoClass::Dir { rtl: true } => dest.write_str(":dir(rtl)"),
             PseudoClass::Dir { rtl: false } => dest.write_str(":dir(ltr)"),
             PseudoClass::Target => dest.write_str(":target"),
+            PseudoClass::HostContext(list) => {
+                dest.write_str(":host-context(")?;
+                list.to_css(dest)?;
+                dest.write_str(")")
+            }
         }
     }
 }
@@ -210,6 +217,18 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
     // gate, same swallowed-parse-error failure (the whole selector matched
     // nothing). Matching (Component::NthOf) is built into the crate.
     fn parse_nth_child_of(&self) -> bool {
+        true
+    }
+
+    fn parse_host(&self) -> bool {
+        true
+    }
+
+    fn parse_slotted(&self) -> bool {
+        true
+    }
+
+    fn parse_part(&self) -> bool {
         true
     }
 
@@ -266,6 +285,10 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
                 }
             };
             return Ok(PseudoClass::Dir { rtl });
+        }
+        if name.eq_ignore_ascii_case("host-context") {
+            let list = SelectorList::parse_disallow_pseudo(self, parser, ParseRelative::No)?;
+            return Ok(PseudoClass::HostContext(Box::new(list)));
         }
         Err(diting_cssparser::ParseError::custom(
             SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
@@ -620,11 +643,17 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.tree
+            .with_node(self.node_id, |n| n.parent)
+            .flatten()
+            .is_some_and(|p| self.tree.is_shadow_root(p))
     }
 
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        self.tree
+            .containing_shadow_root(self.node_id)
+            .and_then(|sr| self.tree.shadow_host(sr))
+            .map(|h| DomElement::new(self.tree, h))
     }
 
     fn pseudo_element_originating_element(&self) -> Option<Self> {
@@ -862,7 +891,7 @@ impl<'a> Element for DomElement<'a> {
             // parent. Automation frameworks probe `:root` as an
             // is-this-document-alive sentinel (Playwright's waitForSelector
             // in a frame), so parse-fail here reads as a dead document.
-            PseudoClass::Root => self.parent_element().is_none(),
+            PseudoClass::Root => self.is_root(),
             // #219 / lightpanda #3718: :read-write is the editable face
             // (text controls + the contenteditable host chain); :read-only
             // is its negation over every element, not "has readonly attr".
@@ -916,6 +945,44 @@ impl<'a> Element for DomElement<'a> {
                 let frag = self.tree.css_target();
                 !frag.is_empty() && self.tree.get_element_by_id(&frag) == Some(self.node_id)
             }
+            PseudoClass::HostContext(list) => {
+                let quirks = self.tree.selector_quirks_mode();
+                let mut caches = diting_selectors::context::SelectorCaches::default();
+                let mut ctx = MatchingContext::new(
+                    diting_selectors::matching::MatchingMode::Normal,
+                    None,
+                    &mut caches,
+                    quirks,
+                    diting_selectors::matching::NeedsSelectorFlags::No,
+                    diting_selectors::matching::MatchingForInvalidation::No,
+                );
+                let mut cur = Some(self.node_id);
+                let mut steps = 0usize;
+                while let Some(id) = cur {
+                    steps += 1;
+                    if steps > 512 {
+                        break;
+                    }
+                    if self.tree.with_node(id, |n| n.is_element()).unwrap_or(false) {
+                        let cand = DomElement::new(self.tree, id);
+                        if list.slice().iter().any(|sel| {
+                            diting_selectors::matching::matches_selector(
+                                sel, 0, None, cand, &mut ctx,
+                            )
+                        }) {
+                            return true;
+                        }
+                    }
+                    if let Some(slot) = self.tree.assigned_slot(id) {
+                        cur = Some(slot);
+                    } else if let Some(host) = self.tree.shadow_host(id) {
+                        cur = Some(host);
+                    } else {
+                        cur = self.tree.with_node(id, |n| n.parent).flatten();
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -943,11 +1010,13 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn is_html_slot_element(&self) -> bool {
-        false
+        self.tree.is_html_slot_element(self.node_id)
     }
 
     fn assigned_slot(&self) -> Option<Self> {
-        None
+        self.tree
+            .assigned_slot(self.node_id)
+            .map(|s| DomElement::new(self.tree, s))
     }
 
     fn has_id(&self, id: &CssString, case_sensitivity: CaseSensitivity) -> bool {
@@ -983,12 +1052,35 @@ impl<'a> Element for DomElement<'a> {
         false
     }
 
-    fn imported_part(&self, _name: &CssString) -> Option<CssString> {
-        None
+    fn imported_part(&self, name: &CssString) -> Option<CssString> {
+        self.tree
+            .with_node(self.node_id, |n| {
+                let raw = n.get_attribute("exportparts")?;
+                for entry in raw.split(',') {
+                    let entry = entry.trim();
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let (inner, outer) = match entry.split_once(':') {
+                        Some((l, r)) => (l.trim(), r.trim()),
+                        None => (entry, entry),
+                    };
+                    if !inner.is_empty() && outer == name.0.as_str() {
+                        return Some(CssString(inner.to_string()));
+                    }
+                }
+                None
+            })
+            .flatten()
     }
 
-    fn is_part(&self, _name: &CssString) -> bool {
-        false
+    fn is_part(&self, name: &CssString) -> bool {
+        self.tree
+            .with_node(self.node_id, |n| {
+                n.get_attribute("part")
+                    .is_some_and(|p| p.split_ascii_whitespace().any(|tok| tok == name.0.as_str()))
+            })
+            .unwrap_or(false)
     }
 
     fn is_empty(&self) -> bool {
@@ -1109,9 +1201,11 @@ mod bloom;
 mod dirty;
 mod match_index;
 mod query;
+mod rule_compile;
 // Rule-dependency collection for the incremental sync's zone routing,
 // split from match_index.rs (god-file ratchet, ARCHITECTURE.md §6 P2).
 mod rule_deps;
+mod shadow_match;
 
 pub(crate) use dirty::MatchDirty;
 pub(crate) use match_index::MatchCacheBox;

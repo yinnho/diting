@@ -26,6 +26,8 @@ fn pieces(body: &str) -> Option<Vec<(String, Option<String>)>> {
             } else if c == q {
                 quote = None;
             }
+        } else if c == '\\' {
+            i += 1;
         } else {
             match c {
                 '"' | '\'' => quote = Some(c),
@@ -47,6 +49,8 @@ fn pieces(body: &str) -> Option<Vec<(String, Option<String>)>> {
                             } else if d == q {
                                 q2 = None;
                             }
+                        } else if d == '\\' {
+                            j += 1;
                         } else if d == '"' || d == '\'' {
                             q2 = Some(d);
                         } else if d == '{' {
@@ -83,11 +87,23 @@ pub(crate) fn split_top_commas(s: &str) -> Vec<String> {
     let mut cur = String::new();
     let (mut paren, mut bracket) = (0i32, 0i32);
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
         if let Some(q) = quote {
             cur.push(c);
-            if c == q {
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    cur.push(esc);
+                }
+            } else if c == q {
                 quote = None;
+            }
+            continue;
+        }
+        if c == '\\' {
+            cur.push(c);
+            if let Some(esc) = chars.next() {
+                cur.push(esc);
             }
             continue;
         }

@@ -54,7 +54,7 @@ pub use animation::{KeyframeStop, Keyframes, KeyframesMap};
 pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed_px};
 #[cfg(test)]
 use apply_decl::{apply_one, css_wide_copy_field};
-pub use cascade::{cascade_element, rule_layer_ranks};
+pub use cascade::{cascade_element, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT};
 pub use computed::ComputedStyle;
 #[cfg(test)]
 use font_shorthand::parse_font_shorthand;
@@ -97,7 +97,7 @@ pub use style_kw::{
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;
 pub use text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
-pub use transform::{parse_transform, parse_transform_with_vp};
+pub use transform::{parse_transform, parse_transform_with_fonts, parse_transform_with_vp};
 pub use transition::{
     parse_easing_token, sample_css_transitions, AnimationSpec, CssTransition, Easing,
     TransitionSpec, TransitionValue,
@@ -107,19 +107,88 @@ pub use ua::{
     ua_padding, ua_text_align, ua_text_decoration, ua_white_space, wants_monospace,
 };
 
-/// Split a declaration block into (name, value) pairs. Quote- and paren-aware;
-/// nested `{}` blocks become one dropped chunk rather than leaking into the
-/// parent rule (upstream split_declarations semantics).
-pub fn split_declarations(css: &str) -> Vec<(String, String)> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
+fn has_unquoted_unescaped_char(s: &str, needle: char) -> bool {
     let mut in_quote: Option<char> = None;
-    let mut start = 0;
-    for (i, c) in css.char_indices() {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let _ = chars.next();
+            continue;
+        }
         if let Some(q) = in_quote {
             if c == q {
                 in_quote = None;
             }
+            continue;
+        }
+        match c {
+            '\'' | '"' => in_quote = Some(c),
+            x if x == needle => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn split_decl_colon(decl: &str) -> Option<(&str, &str)> {
+    let mut in_quote: Option<char> = None;
+    let mut paren = 0i32;
+    let mut iter = decl.char_indices();
+    while let Some((i, c)) = iter.next() {
+        if c == '\\' {
+            let _ = iter.next();
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => in_quote = Some(c),
+            '(' => paren += 1,
+            ')' => paren = (paren - 1).max(0),
+            ':' if paren == 0 => return Some((&decl[..i], &decl[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split a declaration block into (name, value) pairs. Quote-, escape-, and
+/// paren-aware; nested `{}` blocks become one dropped chunk rather than
+/// leaking into the parent rule (upstream split_declarations semantics).
+pub fn split_declarations(css: &str) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut in_comment = false;
+    let mut start = 0;
+    let mut iter = css.char_indices().peekable();
+    while let Some((i, c)) = iter.next() {
+        if in_comment {
+            if c == '*' && iter.peek().is_some_and(|&(_, n)| n == '/') {
+                let _ = iter.next();
+                in_comment = false;
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                let _ = iter.next();
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if c == '/' && iter.peek().is_some_and(|&(_, n)| n == '*') {
+            let _ = iter.next();
+            in_comment = true;
+            continue;
+        }
+        if c == '\\' {
+            let _ = iter.next();
             continue;
         }
         match c {
@@ -138,15 +207,16 @@ pub fn split_declarations(css: &str) -> Vec<(String, String)> {
     parts
         .into_iter()
         .filter_map(|decl| {
-            let (name, value) = decl.split_once(':')?;
+            let (name, value) = split_decl_colon(decl)?;
             let name = name.trim();
             if name.starts_with('!') || name.is_empty() {
                 return None;
             }
             // Nested-rule chunks (`&:hover { ... }`) split into a bogus
-            // (selector, body) pair whose value contains `{` — drop them
-            // rather than treating the selector as a property name.
-            if value.contains('{') {
+            // (selector, body) pair whose value contains an unquoted `{` —
+            // drop them rather than treating the selector as a property name,
+            // while preserving quoted strings like `content: "{ }"`.
+            if has_unquoted_unescaped_char(value, '{') {
                 return None;
             }
             // Custom property names are case-SENSITIVE (--Main ≠ --main);

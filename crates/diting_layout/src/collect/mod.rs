@@ -196,8 +196,7 @@ pub(crate) fn collect(
             let resolve = |l: diting_css::Length, basis: f32| match l {
                 diting_css::Length::Px(v) => v,
                 diting_css::Length::Percent(p) => p / 100.0 * basis,
-                // Percent-only approximation, same as to_taffy_style.
-                diting_css::Length::Calc { percent, .. } => percent / 100.0 * basis,
+                diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
                 diting_css::Length::Auto
                 | diting_css::Length::MinContent
                 | diting_css::Length::MaxContent

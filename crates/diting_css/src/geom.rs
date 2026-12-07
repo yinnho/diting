@@ -86,6 +86,7 @@ impl Transform2D {
         let px = |l: Length, r: f32| match l {
             Length::Px(v) => v,
             Length::Percent(p) => p * r / 100.0,
+            Length::Calc { percent, px } => percent * r / 100.0 + px,
             _ => 0.0,
         };
         [

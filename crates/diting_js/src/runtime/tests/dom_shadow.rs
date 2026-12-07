@@ -1332,3 +1332,112 @@ async fn round18_shadow_composed_events_slots_dsd_unsafe_mo_newlines_and_ce_upgr
         })
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn round19_shadow_dom_style_scoping_cascade_and_property_isolation() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><head><style>
+            *, ::before, ::after, ::backdrop, ::placeholder { box-sizing: border-box; }
+            .card { color: rgb(200, 0, 0); width: 333px; }
+            x-widget { color: rgb(10, 20, 30); }
+            x-widget.imp { background-color: rgb(1, 2, 3) !important; }
+            x-widget::part(badge) { color: rgb(0, 128, 255); }
+            .slotted-item { font-weight: 700; }
+        </style></head>
+        <body class="theme-dark">
+            <x-widget id="w1" class="active imp">
+                <span id="s1" class="slotted-item">item</span>
+            </x-widget>
+            <x-widget id="w2"></x-widget>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                CSS.registerProperty({
+                    name: '--r19-accent',
+                    syntax: '<color>',
+                    inherits: false,
+                    initialValue: 'rgb(12, 34, 56)',
+                });
+                const makeShadow = (host) => {
+                    const sr = host.attachShadow({ mode: 'open' });
+                    sr.innerHTML = `
+                        <style>
+                            :host { display: block; color: rgb(40, 50, 60); background-color: rgb(9, 8, 7) !important; }
+                            :host(.active) { border-top: 4px solid rgb(0, 0, 0); }
+                            :host-context(.theme-dark) .inner-box { background-color: rgb(22, 33, 44); }
+                            .card { color: rgb(0, 180, 0); width: 120px; }
+                            ::slotted(.slotted-item) { color: rgb(90, 80, 70); }
+                        </style>
+                        <div class="card inner-box"><span id="b" part="badge">B</span><span id="reg">R</span><slot></slot></div>
+                    `;
+                    sr.querySelector('#reg').style.color = 'var(--r19-accent)';
+                    return sr;
+                };
+                const w1 = document.getElementById('w1');
+                const w2 = document.getElementById('w2');
+                const s1 = document.getElementById('s1');
+                const sr1 = makeShadow(w1);
+                const sr2 = makeShadow(w2);
+                const card1 = sr1.querySelector('.card');
+                const badge1 = sr1.querySelector('#b');
+                const reg1 = sr1.querySelector('#reg');
+                return {
+                    // Tailwind preflight `*, ::before, ::after, ::backdrop, ::placeholder` survives on light tree:
+                    outerPreflightBoxSizing: getComputedStyle(w1).boxSizing,
+                    // Outer `*` and `.card` must NOT leak into shadow `.card`:
+                    innerCardColor: getComputedStyle(card1).color,
+                    innerCardW: Math.round(card1.getBoundingClientRect().width),
+                    innerCardBoxSizing: getComputedStyle(card1).boxSizing,
+                    // Outer normal `x-widget` beats shadow normal `:host` (CSS Cascade L4 §6.1):
+                    hostNormalOuterWins: getComputedStyle(w1).color,
+                    // Shadow `!important` `:host` beats outer `!important` `x-widget.imp` (CSS Cascade L4 §6.1 inversion):
+                    hostImportantShadowWins: getComputedStyle(w1).backgroundColor,
+                    // `:host(.active)` matches w1 (clientTop == 4) and not w2 (clientTop == 0):
+                    w1ClientTop: w1.clientTop,
+                    w2ClientTop: w2.clientTop,
+                    // `:host-context(.theme-dark)` matches inside shadow:
+                    hostCtxBg: getComputedStyle(card1).backgroundColor,
+                    // `::slotted(.slotted-item)` styles assigned light child while keeping outer `font-weight: 700`:
+                    slottedColor: getComputedStyle(s1).color,
+                    slottedWeight: getComputedStyle(s1).fontWeight,
+                    // Outer `x-widget::part(badge)` styles exported shadow part:
+                    partColor: getComputedStyle(badge1).color,
+                    // Registered non-inheriting custom property uses initialValue:
+                    regInitial: getComputedStyle(reg1).color,
+                    unused2: !!sr2,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "outerPreflightBoxSizing": "border-box",
+            "innerCardColor": "rgb(0, 180, 0)",
+            "innerCardW": 120,
+            "innerCardBoxSizing": "content-box",
+            "hostNormalOuterWins": "rgb(10, 20, 30)",
+            "hostImportantShadowWins": "rgb(9, 8, 7)",
+            "w1ClientTop": 4,
+            "w2ClientTop": 0,
+            "hostCtxBg": "rgb(22, 33, 44)",
+            "slottedColor": "rgb(90, 80, 70)",
+            "slottedWeight": "700",
+            "partColor": "rgb(0, 128, 255)",
+            "regInitial": "rgb(12, 34, 56)",
+            "unused2": true,
+        })
+    );
+
+    // Fresh runtime on the same thread must NOT inherit `--r19-accent` from `rt`!
+    let mut rt2 = setup_runtime(
+        "<!DOCTYPE html><html><body><div id='probe' style='color: var(--r19-accent, rgb(7, 8, 9))'>x</div></body></html>",
+    );
+    let out2 = rt2
+        .evaluate("getComputedStyle(document.getElementById('probe')).color")
+        .unwrap();
+    assert_eq!(out2, serde_json::json!("rgb(7, 8, 9)"));
+}

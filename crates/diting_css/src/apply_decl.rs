@@ -229,6 +229,7 @@ css_wide_longhands! {
     "quotes" => quotes, true;
     "text-shadow" => text_shadow, true;
     "visibility" => visibility, true;
+    "pointer-events" => pointer_events_none, true;
     // --- non-inherited (unset behaves like initial) ---
     "content-visibility" => content_visibility, false;
     "color-scheme" => color_scheme, false;

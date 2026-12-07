@@ -95,7 +95,10 @@ pub(crate) type ParsedSheets = std::sync::Arc<(
     Vec<diting_css::ParsedRule>,
     diting_css::KeyframesMap,
     Vec<diting_css::ContainerRule>,
+    diting_css::props::RegistrySnapshot,
 )>;
+
+pub(crate) type RegisteredPropEntry = (String, String, bool, Option<String>);
 
 #[derive(Debug, Clone)]
 pub struct StoredSwRegistration {
@@ -344,6 +347,10 @@ pub struct JsState {
     /// decoded CSS text). Joined into the cascade by [`layout_run_all`]
     /// and served to the JS side as `document.styleSheets` rule content.
     pub(crate) ext_sheets: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// Per-document `CSS.registerProperty` entries `(name, syntax, inherits, initial)`
+    /// kept on the realm state so custom-property definitions never leak across
+    /// navigations or concurrent realms through the thread-local cascade registry.
+    pub(crate) registered_props: std::cell::RefCell<Vec<RegisteredPropEntry>>,
     /// Parsed-sheet memo for `layout_run_all`, keyed by the css_key (the
     /// collected css bytes + viewport + media identity — exactly the parse
     /// inputs). A layout run used to re-parse every stylesheet from text on
@@ -764,6 +771,7 @@ impl JsState {
             // getComputedStyle answers initial values and every rect-based
             // consumer (gBCR, elementFromPoint) sees unstyled geometry.
             ext_sheets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            registered_props: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]
             sheet_parse_cache: std::cell::RefCell::new(None),
             resource_timings: std::cell::RefCell::new(Vec::new()),
