@@ -639,11 +639,33 @@ unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
                 rv.set(resolver.get_promise(scope).into());
             }
         }
-        2 => {
+        2 | 3 => {
             let msg = args.get(0);
-            let tctx = v8::Array::new(scope, 2);
-            tctx.set_index(scope, 0, entry.into());
-            tctx.set_index(scope, 1, msg);
+            let tx_opt = (args.length() >= 2 && !args.get(1).is_undefined()).then(|| args.get(1));
+            let Some((cloned, ports_arr)) =
+                super::clone_worker_d1h::structured_clone_with_transfer_ports(
+                    scope, global, msg, tx_opt, true,
+                )
+            else {
+                return;
+            };
+            let origin_str = if op == 2 {
+                doc_href_and_origin(scope, global).1
+            } else {
+                let su = entry
+                    .get_index(scope, RE_SCRIPT_URL)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                url_origin(scope, global, &su)
+            };
+            let origin_v = v8_str(scope, &origin_str);
+            let dir_v = v8::Integer::new(scope, if op == 2 { 0 } else { 1 });
+            let tctx = v8::Array::new(scope, 5);
+            tctx.set_index(scope, 0, dir_v.into());
+            tctx.set_index(scope, 1, entry.into());
+            tctx.set_index(scope, 2, cloned);
+            tctx.set_index(scope, 3, ports_arr.into());
+            tctx.set_index(scope, 4, origin_v.into());
             if let Some(tfn) = make_native_fn(scope, cb_sw_post_msg_task, "", 0, Some(tctx.into()))
             {
                 let z = v8::Integer::new(scope, 0);
@@ -659,6 +681,31 @@ unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn make_sw_client_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    entry: Local<'s, v8::Array>,
+    doc_href: &str,
+) -> Local<'s, v8::Object> {
+    let cl = v8::Object::new(scope);
+    let id_v = v8_str(scope, "client-document-1");
+    let url_v = v8_str(scope, doc_href);
+    let ty_v = v8_str(scope, "window");
+    let ft_v = v8_str(scope, "top-level");
+    let vs_v = v8_str(scope, "visible");
+    let tr_v = v8::Boolean::new(scope, true);
+    set_prop(scope, cl, "id", id_v.into());
+    set_prop(scope, cl, "url", url_v.into());
+    set_prop(scope, cl, "type", ty_v.into());
+    set_prop(scope, cl, "frameType", ft_v.into());
+    set_prop(scope, cl, "visibilityState", vs_v.into());
+    set_prop(scope, cl, "focused", tr_v.into());
+    let f_post = mk_ctx_fn(scope, cb_sw_reg_method, "postMessage", 1, 3, entry.into());
+    def_own_val(scope, cl, "postMessage", f_post.into(), true);
+    let _ = global;
+    cl
+}
+
 unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -668,24 +715,81 @@ unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
     let Ok(tctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    let dir = tctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
     let (Some(entry), Some(data)) = (
-        tctx.get_index(scope, 0)
+        tctx.get_index(scope, 1)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        tctx.get_index(scope, 1),
+        tctx.get_index(scope, 2),
     ) else {
         return;
     };
-    let Some(wself) = entry
-        .get_index(scope, RE_WSELF)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let ev = v8::Object::new(scope);
-    let ty = v8_str(scope, "message");
-    set_prop(scope, ev, "type", ty.into());
-    set_prop(scope, ev, "data", data);
-    dispatch_wself_event(scope, global, wself, "message", ev);
+    let ports_v = tctx
+        .get_index(scope, 3)
+        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    let origin_v = tctx
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    let empty_id = v8_str(scope, "");
+
+    if dir == 0 {
+        let Some(wself) = entry
+            .get_index(scope, RE_WSELF)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        // W3C Service Workers §4.5: `ExtendableMessageEvent` inherits from
+        // `ExtendableEvent` (carrying `waitUntil(p)`) plus `data`, `origin`,
+        // `lastEventId`, `source` (Client), and `ports`.
+        let (ev, _wait_arr) = make_extendable_event(scope, global, "message");
+        let (doc_href, _) = doc_href_and_origin(scope, global);
+        let source_obj = make_sw_client_obj(scope, global, entry, &doc_href);
+        set_prop(scope, ev, "data", data);
+        set_prop(scope, ev, "origin", origin_v);
+        set_prop(scope, ev, "lastEventId", empty_id.into());
+        set_prop(scope, ev, "source", source_obj.into());
+        set_prop(scope, ev, "ports", ports_v);
+        dispatch_wself_event(scope, global, wself, "message", ev);
+    } else {
+        let Some(nav) = get_prop(scope, global, "navigator")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        let Some(swc) = get_prop(scope, nav, "serviceWorker")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        let sw_src = entry
+            .get_index(scope, RE_SW_OBJ)
+            .unwrap_or_else(|| v8::null(scope).into());
+        let ty = v8_str(scope, "message");
+        let init = v8::Object::new(scope);
+        set_prop(scope, init, "data", data);
+        set_prop(scope, init, "origin", origin_v);
+        set_prop(scope, init, "lastEventId", empty_id.into());
+        set_prop(scope, init, "source", sw_src);
+        set_prop(scope, init, "ports", ports_v);
+        let ev = get_prop(scope, global, "MessageEvent")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|c| c.new_instance(scope, &[ty.into(), init.into()]))
+            .unwrap_or_else(|| {
+                let o = v8::Object::new(scope);
+                set_prop(scope, o, "type", ty.into());
+                set_prop(scope, o, "data", data);
+                set_prop(scope, o, "origin", origin_v);
+                set_prop(scope, o, "lastEventId", empty_id.into());
+                set_prop(scope, o, "source", sw_src);
+                set_prop(scope, o, "ports", ports_v);
+                o
+            });
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, swc, "dispatchEvent", &[ev.into()]);
+    }
 }
 
 // `wself` methods:
@@ -874,19 +978,7 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
                 .unwrap_or_default();
             let out = v8::Array::new(scope, 0);
             if url_origin(scope, global, &sc) == doc_origin && (is_ctrl || include_uncontrolled) {
-                let cl = v8::Object::new(scope);
-                let id_v = v8_str(scope, "client-document-1");
-                let url_v = v8_str(scope, &doc_href);
-                let ty_v = v8_str(scope, "window");
-                let ft_v = v8_str(scope, "top-level");
-                let vs_v = v8_str(scope, "visible");
-                let tr_v = v8::Boolean::new(scope, true);
-                set_prop(scope, cl, "id", id_v.into());
-                set_prop(scope, cl, "url", url_v.into());
-                set_prop(scope, cl, "type", ty_v.into());
-                set_prop(scope, cl, "frameType", ft_v.into());
-                set_prop(scope, cl, "visibilityState", vs_v.into());
-                set_prop(scope, cl, "focused", tr_v.into());
+                let cl = make_sw_client_obj(scope, global, entry, &doc_href);
                 out.set_index(scope, 0, cl.into());
             }
             if let Some(resolver) = v8::PromiseResolver::new(scope) {
@@ -898,14 +990,7 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
             let want = args.get(0).to_rust_string_lossy(scope);
             let (doc_href, _) = doc_href_and_origin(scope, global);
             let val: Local<v8::Value> = if want == "client-document-1" {
-                let cl = v8::Object::new(scope);
-                let id_v = v8_str(scope, "client-document-1");
-                let url_v = v8_str(scope, &doc_href);
-                let ty_v = v8_str(scope, "window");
-                set_prop(scope, cl, "id", id_v.into());
-                set_prop(scope, cl, "url", url_v.into());
-                set_prop(scope, cl, "type", ty_v.into());
-                cl.into()
+                make_sw_client_obj(scope, global, entry, &doc_href).into()
             } else {
                 v8::undefined(scope).into()
             };

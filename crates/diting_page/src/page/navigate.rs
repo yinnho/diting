@@ -941,7 +941,7 @@ impl Page {
             .collect();
 
         let sheet_base = stylesheet_base(&response.url, &dom);
-        let mut css_fetch_urls: Vec<String> = Vec::new();
+        let mut css_fetch_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
         let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut css_sec_meta: std::collections::HashMap<String, (Option<String>, Option<String>)> =
             std::collections::HashMap::new();
@@ -981,7 +981,8 @@ impl Page {
                 .entry(full_url.clone())
                 .or_insert_with(|| (integrity.clone(), crossorigin.clone()));
             if seen_css_urls.insert(full_url.clone()) {
-                css_fetch_urls.push(full_url);
+                let css_rt = diting_net::ResourceType::for_stylesheet(crossorigin.as_deref());
+                css_fetch_urls.push((full_url, css_rt));
             }
         }
 
@@ -1018,9 +1019,10 @@ impl Page {
         // flood cold proxy/TLS sockets ahead of CSS.
         let subresource_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
         let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
-        for full_url in &css_fetch_urls {
+        for (full_url, css_rt) in &css_fetch_urls {
             let transport = transport.clone();
             let url_str = full_url.clone();
+            let css_rt = *css_rt;
             let doc_referrer = doc_referrer.clone();
             let pre_permit = subresource_sem.clone().try_acquire_owned().ok();
             let sem = subresource_sem.clone();
@@ -1038,12 +1040,7 @@ impl Page {
                 let rt_t0 = std::time::Instant::now();
                 let fetched = tokio::time::timeout(
                     tokio::time::Duration::from_millis(sheet_budget_ms),
-                    transport.fetch(
-                        &parsed,
-                        diting_net::ResourceType::Stylesheet,
-                        doc_referrer.as_deref(),
-                        true,
-                    ),
+                    transport.fetch(&parsed, css_rt, doc_referrer.as_deref(), true),
                 )
                 .await;
                 match fetched {

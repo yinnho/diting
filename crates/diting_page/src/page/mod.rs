@@ -399,7 +399,8 @@ pub struct Page {
     /// External `<script src>` bodies prefetched concurrently with stylesheets
     /// during `navigate_single` (Chrome preload-scanner pattern), consumed by
     /// `execute_scripts` so CSS and JS never download serially.
-    preloaded_scripts: std::collections::HashMap<String, load::PreloadedScript>,
+    preloaded_scripts:
+        std::collections::HashMap<(String, diting_net::ResourceType), load::PreloadedScript>,
     /// One-shot Tier-1 HTTP document response handed to Tier-2 on SPA/WAF
     /// upgrade so `navigate_single` parses the already-downloaded response
     /// without issuing a duplicate GET.

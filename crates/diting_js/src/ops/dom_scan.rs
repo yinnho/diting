@@ -55,6 +55,22 @@ pub(crate) fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
 /// light-tree-only for named access and animation bookkeeping; CE reactions
 /// are the one consumer whose spec traversal crosses host edges.
 pub(crate) fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
+    shadow_including_elements_filtered(dom, root, "")
+}
+
+/// Shadow-including preorder element traversal with an optional HTML-namespace
+/// local-name filter:
+/// - `""`: all elements (any namespace)
+/// - `"*"`: HTML elements whose local name contains `'-'` (custom-element
+///   candidates for `customElements.upgrade(root)`)
+/// - any other non-empty string: HTML elements whose local name equals
+///   `tag_filter` (for `customElements.define(name, ctor)`)
+pub(crate) fn shadow_including_elements_filtered(
+    dom: &DomTree,
+    root: NodeId,
+    tag_filter: &str,
+) -> Vec<NodeId> {
+    const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
     let mut out = Vec::new();
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
@@ -62,19 +78,31 @@ pub(crate) fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<Node
         if !seen.insert(nid) {
             continue;
         }
-        if dom
-            .with_node(nid, |node| matches!(node.data, NodeData::Element { .. }))
-            .unwrap_or(false)
-        {
+        let matches = dom
+            .with_node(nid, |node| match &node.data {
+                NodeData::Element { name, .. } => {
+                    if tag_filter.is_empty() {
+                        true
+                    } else if tag_filter == "*" {
+                        name.ns.as_str() == HTML_NS && name.local.contains('-')
+                    } else {
+                        name.ns.as_str() == HTML_NS && name.local.as_str() == tag_filter
+                    }
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if matches {
             out.push(nid);
         }
-        let mut next = Vec::new();
-        if let Some(shadow_root) = dom.shadow_root(nid) {
-            next.push(shadow_root);
-        }
-        next.extend(dom.children(nid));
-        for child in next.into_iter().rev() {
+        // Push light children in reverse first, then shadow root on top so LIFO
+        // pops shadow_root immediately before the first light child.
+        let children = dom.children(nid);
+        for &child in children.iter().rev() {
             stack.push(child);
+        }
+        if let Some(shadow_root) = dom.shadow_root(nid) {
+            stack.push(shadow_root);
         }
     }
     out

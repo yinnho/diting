@@ -50,14 +50,19 @@ pub(crate) fn neutered_tracker_response(url: &Url, resource_type: ResourceType) 
             headers.insert("content-type".to_string(), "image/gif".to_string());
             GIF_1X1.to_vec()
         }
-        ResourceType::Script | ResourceType::ModuleScript => {
+        ResourceType::Script
+        | ResourceType::ModuleScript
+        | ResourceType::CorsScript
+        | ResourceType::CorsScriptCredentials => {
             headers.insert(
                 "content-type".to_string(),
                 "application/javascript".to_string(),
             );
             Vec::new()
         }
-        ResourceType::Stylesheet => {
+        ResourceType::Stylesheet
+        | ResourceType::CorsStylesheet
+        | ResourceType::CorsStylesheetCredentials => {
             headers.insert("content-type".to_string(), "text/css".to_string());
             Vec::new()
         }

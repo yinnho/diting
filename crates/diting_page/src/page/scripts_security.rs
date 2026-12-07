@@ -211,7 +211,7 @@ pub(super) struct PrefetchedModule {
 /// throw away the entry chunk that finished beside it.
 pub(super) async fn prefetch_module_sources(
     transport: super::load::SubresourceTransport,
-    urls: Vec<String>,
+    urls: Vec<(String, diting_net::ResourceType)>,
     referrer: Option<String>,
     budget_ms: u64,
 ) -> HashMap<String, Result<PrefetchedModule, String>> {
@@ -220,18 +220,13 @@ pub(super) async fn prefetch_module_sources(
         return HashMap::new();
     }
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(budget_ms);
-    let fetches = urls.into_iter().map(|url| {
+    let fetches = urls.into_iter().map(|(url, resource_type)| {
         let transport = transport.clone();
         let referrer = referrer.clone();
         async move {
             let result = match Url::parse(&url) {
                 Ok(spec) => match transport
-                    .fetch(
-                        &spec,
-                        diting_net::ResourceType::ModuleScript,
-                        referrer.as_deref(),
-                        false,
-                    )
+                    .fetch(&spec, resource_type, referrer.as_deref(), false)
                     .await
                 {
                     Ok(resp) if (200..=299).contains(&resp.status) => {

@@ -24,9 +24,11 @@ pub(crate) fn metadata_for(rt: ResourceType) -> FetchMetadata {
             mode: "no-cors",
             default_accept: "*/*",
         },
-        // `<script type=module>` and import(): the CORS-mode fetch Chrome
-        // makes for module graphs.
-        ResourceType::ModuleScript => FetchMetadata {
+        // `<script type=module>`, import(), and `<script crossorigin>`:
+        // CORS-mode script fetches.
+        ResourceType::ModuleScript
+        | ResourceType::CorsScript
+        | ResourceType::CorsScriptCredentials => FetchMetadata {
             dest: "script",
             mode: "cors",
             default_accept: "*/*",
@@ -34,6 +36,11 @@ pub(crate) fn metadata_for(rt: ResourceType) -> FetchMetadata {
         ResourceType::Stylesheet => FetchMetadata {
             dest: "style",
             mode: "no-cors",
+            default_accept: "text/css,*/*;q=0.1",
+        },
+        ResourceType::CorsStylesheet | ResourceType::CorsStylesheetCredentials => FetchMetadata {
+            dest: "style",
+            mode: "cors",
             default_accept: "text/css,*/*;q=0.1",
         },
         ResourceType::Image => FetchMetadata {
@@ -53,37 +60,92 @@ pub(crate) fn is_navigation(rt: ResourceType) -> bool {
     matches!(rt, ResourceType::Document)
 }
 
-/// A module-script fetch is CORS-mode with credentials "same-origin": a
-/// cross-origin hop carries `Origin` and no cookies. `Some(origin)` is that
-/// case (the initiating document's origin); `None` is every other request.
-pub(crate) fn cross_origin_module(
+/// Cross-origin CORS metadata for subresources (`<script type="module">`,
+/// `<script crossorigin>`, `<link rel="stylesheet" crossorigin>`).
+///
+/// Returns `Some((origin, omit_cookies))` when `rt` is a CORS-mode subresource
+/// crossing an origin boundary from `initiator` to `target`:
+/// - Anonymous / same-origin credentials (`ModuleScript`, `CorsScript`,
+///   `CorsStylesheet`): `Origin` on, `Cookie` omitted (`omit_cookies = true`).
+/// - `use-credentials` (`CorsScriptCredentials`, `CorsStylesheetCredentials`):
+///   `Origin` on, `Cookie` kept (`omit_cookies = false`).
+pub(crate) fn cross_origin_cors(
     rt: ResourceType,
     initiator: Option<&url::Url>,
     target: &url::Url,
-) -> Option<String> {
+) -> Option<(String, bool)> {
+    let omit_cookies = match rt {
+        ResourceType::ModuleScript | ResourceType::CorsScript | ResourceType::CorsStylesheet => {
+            true
+        }
+        ResourceType::CorsScriptCredentials | ResourceType::CorsStylesheetCredentials => false,
+        _ => return None,
+    };
     let initiator = initiator?;
-    (rt == ResourceType::ModuleScript && initiator.origin() != target.origin())
-        .then(|| initiator.origin().ascii_serialization())
+    (initiator.origin() != target.origin())
+        .then(|| (initiator.origin().ascii_serialization(), omit_cookies))
 }
 
 /// CDP `Network.ResourceType`-shaped label for a request. Drives
 /// `RequestInfo.resource_type` and the page's NetworkEvent kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceType {
     Document,
     Script,
     ModuleScript,
+    CorsScript,
+    CorsScriptCredentials,
     Stylesheet,
+    CorsStylesheet,
+    CorsStylesheetCredentials,
     Image,
     Fetch,
 }
 
 impl ResourceType {
+    /// Choose the `ResourceType` for a `<script>` or `<link rel="modulepreload">`
+    /// element per WHATWG HTML §2.6.5 ("CORS settings attribute"):
+    /// - `crossorigin="use-credentials"` → CORS with credentials (`include`)
+    /// - `<script type="module">` (with or without `crossorigin="anonymous"`) →
+    ///   CORS with `same-origin` credentials (`ModuleScript`)
+    /// - classic `<script crossorigin>` (empty, `"anonymous"`, or invalid value)
+    ///   → CORS with `same-origin` credentials (`CorsScript`)
+    /// - classic `<script>` without `crossorigin` → `no-cors` (`Script`)
+    pub fn for_script(is_module: bool, crossorigin: Option<&str>) -> Self {
+        let use_creds = crossorigin
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("use-credentials"));
+        if use_creds {
+            return Self::CorsScriptCredentials;
+        }
+        if is_module {
+            Self::ModuleScript
+        } else if crossorigin.is_some() {
+            Self::CorsScript
+        } else {
+            Self::Script
+        }
+    }
+
+    /// Choose the `ResourceType` for a `<link rel="stylesheet">` element per
+    /// WHATWG HTML §2.6.5 ("CORS settings attribute").
+    pub fn for_stylesheet(crossorigin: Option<&str>) -> Self {
+        match crossorigin.map(str::trim) {
+            None => Self::Stylesheet,
+            Some(v) if v.eq_ignore_ascii_case("use-credentials") => Self::CorsStylesheetCredentials,
+            Some(_) => Self::CorsStylesheet,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Document => "Document",
-            Self::Script | Self::ModuleScript => "Script",
-            Self::Stylesheet => "Stylesheet",
+            Self::Script | Self::ModuleScript | Self::CorsScript | Self::CorsScriptCredentials => {
+                "Script"
+            }
+            Self::Stylesheet | Self::CorsStylesheet | Self::CorsStylesheetCredentials => {
+                "Stylesheet"
+            }
             Self::Image => "Image",
             Self::Fetch => "Fetch",
         }

@@ -107,9 +107,22 @@ impl HttpClient {
             && callbacks.and_then(|c| c.intercept_tx()).is_none();
         let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
+            let cors_origin = super::metadata::cross_origin_cors(
+                resource_type,
+                referrer.and_then(|s| Url::parse(s).ok()).as_ref(),
+                &current_url,
+            )
+            .map(|(origin, _)| origin);
+            let mut lookup_hdrs: Option<HashMap<String, String>> = header_override.clone();
+            if let Some(origin) = cors_origin {
+                let hdrs = lookup_hdrs.get_or_insert_with(HashMap::new);
+                if !hdrs.keys().any(|k| k.eq_ignore_ascii_case("origin")) {
+                    hdrs.insert("origin".to_string(), origin);
+                }
+            }
             match self
                 .http_cache
-                .lookup(current_url.as_str(), header_override.as_ref())
+                .lookup(current_url.as_str(), lookup_hdrs.as_ref())
             {
                 super::cache::CacheLookup::Fresh(cached) => return Ok(cached),
                 super::cache::CacheLookup::Revalidate { cached, validators } => {

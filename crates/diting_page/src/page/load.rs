@@ -67,6 +67,7 @@ impl SubresourceTransport {
     pub(super) async fn fetch_script_with_intercept(
         &self,
         parsed: &Url,
+        resource_type: ResourceType,
         referrer: Option<&str>,
     ) -> (Result<Response, NetError>, Option<String>) {
         let minted = self
@@ -78,7 +79,7 @@ impl SubresourceTransport {
             .fetch_with_callbacks_and_request_id(
                 parsed,
                 Some(self.callbacks.as_ref()),
-                ResourceType::Script,
+                resource_type,
                 referrer,
                 minted.as_deref(),
             )
@@ -150,15 +151,16 @@ pub(super) fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Chrome-style HTML preload scanner: collect deduplicated external `<script src>`
-/// URLs from the parsed DOM so they can be downloaded concurrently with
-/// `<link rel=stylesheet>` instead of waiting for every stylesheet to finish.
+/// URLs paired with their CORS-aware `ResourceType` from the parsed DOM so they
+/// can be downloaded concurrently with `<link rel=stylesheet>` instead of
+/// waiting for every stylesheet to finish.
 pub(super) fn collect_preload_script_urls(
     dom: &DomTree,
     page_url: Option<&Url>,
     sheet_base: Option<&Url>,
     blocked: impl Fn(&str) -> bool,
-) -> Vec<String> {
-    let mut seen = HashSet::new();
+) -> Vec<(String, ResourceType)> {
+    let mut seen: HashSet<(String, ResourceType)> = HashSet::new();
     let mut out = Vec::new();
     for nid in dom.query_selector_all("script[src]").unwrap_or_default() {
         let Some(node) = dom.get_node(nid) else {
@@ -173,15 +175,16 @@ pub(super) fn collect_preload_script_urls(
             node.get_attribute("for"),
             node.get_attribute("event"),
         );
-        match classified {
-            "module" => {}
+        let is_module = match classified {
+            "module" => true,
             "classic" => {
                 if node.get_attribute("nomodule").is_some() {
                     continue;
                 }
+                false
             }
             _ => continue,
-        }
+        };
         let Some(src) = node.get_attribute("src").map(str::trim) else {
             continue;
         };
@@ -200,8 +203,9 @@ pub(super) fn collect_preload_script_urls(
         if !subresource_allowed(page_url, &full_url) || blocked(&full_url) {
             continue;
         }
-        if seen.insert(full_url.clone()) {
-            out.push(full_url);
+        let rt = ResourceType::for_script(is_module, node.get_attribute("crossorigin"));
+        if seen.insert((full_url.clone(), rt)) {
+            out.push((full_url, rt));
         }
     }
     // Also include `<link rel="modulepreload" href="...">` hints (capped at 64)
@@ -243,8 +247,9 @@ pub(super) fn collect_preload_script_urls(
         if !subresource_allowed(page_url, &full_url) || blocked(&full_url) {
             continue;
         }
-        if seen.insert(full_url.clone()) {
-            out.push(full_url);
+        let rt = ResourceType::for_script(true, node.get_attribute("crossorigin"));
+        if seen.insert((full_url.clone(), rt)) {
+            out.push((full_url, rt));
             hints += 1;
         }
     }
@@ -283,46 +288,45 @@ impl Drop for PreloadedScript {
 /// when CDP Fetch interception is armed so intercept pauses still happen inside
 /// `execute_scripts` with their row ids.
 pub(super) fn spawn_script_prefetches(
-    urls: Vec<String>,
+    urls: Vec<(String, ResourceType)>,
     transport: SubresourceTransport,
     doc_referrer: Option<String>,
     budget_ms: u64,
     sem: Arc<tokio::sync::Semaphore>,
-) -> HashMap<String, PreloadedScript> {
+) -> HashMap<(String, ResourceType), PreloadedScript> {
     if urls.is_empty() || transport.callbacks.intercept_tx().is_some() {
         return HashMap::new();
     }
     let mut out = HashMap::with_capacity(urls.len());
-    for url_str in urls {
+    for (url_str, resource_type) in urls {
         let transport = transport.clone();
         let doc_referrer = doc_referrer.clone();
         let sem = sem.clone();
-        let key = url_str.clone();
+        let key = (url_str.clone(), resource_type);
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_bg = started.clone();
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok()?;
             let parsed = Url::parse(&url_str).ok()?;
-            if let Some(cached) = transport.client.cache_get(parsed.as_str()) {
-                started_bg.store(true, std::sync::atomic::Ordering::Release);
-                return Some((cached, 0.0));
-            }
             let rt_t0 = std::time::Instant::now();
             let fetched = diting_net::progress::track_response_start(
-                started_bg,
+                started_bg.clone(),
                 tokio::time::timeout(
                     tokio::time::Duration::from_millis(budget_ms),
-                    transport.fetch(
-                        &parsed,
-                        ResourceType::Script,
-                        doc_referrer.as_deref(),
-                        false,
-                    ),
+                    transport.fetch(&parsed, resource_type, doc_referrer.as_deref(), false),
                 ),
             )
             .await;
             match fetched {
-                Ok(Ok(resp)) => Some((resp, rt_t0.elapsed().as_secs_f64() * 1000.0)),
+                Ok(Ok(resp)) => {
+                    started_bg.store(true, std::sync::atomic::Ordering::Release);
+                    let dur_ms = if resp.from_cache {
+                        0.0
+                    } else {
+                        rt_t0.elapsed().as_secs_f64() * 1000.0
+                    };
+                    Some((resp, dur_ms))
+                }
                 _ => None,
             }
         });

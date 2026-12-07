@@ -1009,16 +1009,18 @@ impl HttpClient {
             } else {
                 crate::cookies::SendContext::subresource(cross_site)
             };
-            // Module scripts: a cross-origin hop is CORS with credentials
-            // "same-origin" — Origin on, cookies off.
-            let module_origin =
-                metadata::cross_origin_module(resource_type, initiator.as_ref(), &current_url);
-            if let Some(origin) = &module_origin {
+            // CORS subresources (`<script type="module">`, `<script crossorigin>`,
+            // `<link rel="stylesheet" crossorigin>`): cross-origin hops carry
+            // `Origin`, omitting cookies unless `use-credentials` was requested.
+            let cors_hop =
+                metadata::cross_origin_cors(resource_type, initiator.as_ref(), &current_url);
+            if let Some((origin, _)) = &cors_hop {
                 if let Ok(v) = HeaderValue::from_str(origin) {
                     headers.insert(diting_wire::header::ORIGIN, v);
                 }
             }
-            let cookie_header = if module_origin.is_some() {
+            let omit_cookies = cors_hop.as_ref().is_some_and(|(_, omit)| *omit);
+            let cookie_header = if omit_cookies {
                 String::new()
             } else {
                 self.cookie_jar

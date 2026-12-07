@@ -839,19 +839,23 @@ impl StealthHttpClient {
                 let header = self.cookie_jar.get_cookie_header_for(&current_url, &ctx);
                 (ctx, header)
             };
-            // Module scripts: a cross-origin hop is CORS with credentials
-            // "same-origin" — Origin on, cookies off.
-            let module_origin = crate::client::metadata::cross_origin_module(
+            // CORS subresources (`<script type="module">`, `<script crossorigin>`,
+            // `<link rel="stylesheet" crossorigin>`): cross-origin hops carry
+            // `Origin`, omitting cookies unless `use-credentials` was requested.
+            let cors_hop = crate::client::metadata::cross_origin_cors(
                 resource_type,
-                referrer.and_then(|s| url::Url::parse(s).ok()).as_ref(),
+                effective_initiator
+                    .and_then(|s| url::Url::parse(s).ok())
+                    .as_ref(),
                 &current_url,
             );
-            if let Some(origin) = &module_origin {
+            if let Some((origin, _)) = &cors_hop {
                 if !request_local("origin") {
                     req = req.header("Origin", origin);
                 }
             }
-            if include_cookies && module_origin.is_none() && !cookie_header.is_empty() {
+            let omit_cookies = cors_hop.as_ref().is_some_and(|(_, omit)| *omit);
+            if include_cookies && !omit_cookies && !cookie_header.is_empty() {
                 req = req.header("Cookie", &cookie_header);
             }
 

@@ -387,10 +387,11 @@ pub(crate) fn dom_cmd_tree(
                 .ok()
                 .map(NodeId::new)
                 .unwrap_or_else(|| dom.document());
-            let elems: Vec<u32> = super::dom_scan::shadow_including_elements(dom, root)
-                .into_iter()
-                .map(|id| id.raw())
-                .collect();
+            let elems: Vec<u32> =
+                super::dom_scan::shadow_including_elements_filtered(dom, root, &arg2)
+                    .into_iter()
+                    .map(|id| id.raw())
+                    .collect();
             serde_json::to_string(&elems).unwrap_or_else(|_| "[]".to_string())
         }
         "assigned_slot" => {

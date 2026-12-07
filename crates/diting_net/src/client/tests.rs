@@ -1150,3 +1150,122 @@ async fn module_script_fetch_is_cors_with_same_origin_credentials() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn cors_script_and_stylesheet_send_origin_and_respect_credentials() {
+    for stealth in [false, true] {
+        let (url, server) = loopback_header_echo().await;
+        let jar = Arc::new(CookieJar::new());
+        jar.set_cookie("sid=1", &url);
+        let mut client = HttpClient::with_full_options(jar, None, true);
+        client.rides_stealth = stealth;
+        // Different port on 127.0.0.1 is cross-origin but same-site, so the
+        // SameSite cookie gate lets `use-credentials` prove Cookie inclusion
+        // while `anonymous` omits it.
+        let cross_origin_doc = "http://127.0.0.1:1/app";
+
+        let anon_script = client
+            .fetch_with_callbacks(&url, None, ResourceType::CorsScript, Some(cross_origin_doc))
+            .await
+            .expect("echo answers");
+        let echo = String::from_utf8_lossy(&anon_script.body).to_string();
+        assert_eq!(
+            echoed(&echo, "sec-fetch-mode"),
+            vec!["cors"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "sec-fetch-dest"),
+            vec!["script"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "origin"),
+            vec!["http://127.0.0.1:1"],
+            "stealth={stealth}: {echo}"
+        );
+        assert!(
+            echoed(&echo, "cookie").is_empty(),
+            "stealth={stealth}: {echo}"
+        );
+
+        let cred_script = client
+            .fetch_with_callbacks(
+                &url,
+                None,
+                ResourceType::CorsScriptCredentials,
+                Some(cross_origin_doc),
+            )
+            .await
+            .expect("echo answers");
+        let echo = String::from_utf8_lossy(&cred_script.body).to_string();
+        assert_eq!(
+            echoed(&echo, "sec-fetch-mode"),
+            vec!["cors"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "origin"),
+            vec!["http://127.0.0.1:1"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "cookie"),
+            vec!["sid=1"],
+            "stealth={stealth}: {echo}"
+        );
+
+        let anon_style = client
+            .fetch_with_callbacks(
+                &url,
+                None,
+                ResourceType::CorsStylesheet,
+                Some(cross_origin_doc),
+            )
+            .await
+            .expect("echo answers");
+        let echo = String::from_utf8_lossy(&anon_style.body).to_string();
+        assert_eq!(
+            echoed(&echo, "sec-fetch-mode"),
+            vec!["cors"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "sec-fetch-dest"),
+            vec!["style"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "origin"),
+            vec!["http://127.0.0.1:1"],
+            "stealth={stealth}: {echo}"
+        );
+        assert!(
+            echoed(&echo, "cookie").is_empty(),
+            "stealth={stealth}: {echo}"
+        );
+
+        let cred_style = client
+            .fetch_with_callbacks(
+                &url,
+                None,
+                ResourceType::CorsStylesheetCredentials,
+                Some(cross_origin_doc),
+            )
+            .await
+            .expect("echo answers");
+        let echo = String::from_utf8_lossy(&cred_style.body).to_string();
+        assert_eq!(
+            echoed(&echo, "origin"),
+            vec!["http://127.0.0.1:1"],
+            "stealth={stealth}: {echo}"
+        );
+        assert_eq!(
+            echoed(&echo, "cookie"),
+            vec!["sid=1"],
+            "stealth={stealth}: {echo}"
+        );
+
+        server.abort();
+    }
+}

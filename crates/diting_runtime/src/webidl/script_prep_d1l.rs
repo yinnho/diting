@@ -1035,8 +1035,9 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
                 .unwrap_or(src_s)
         };
         let inorder = get_prop(scope, prep, "inorder").is_some_and(|v| v.boolean_value(scope));
-        // CSP3 `script-src-elem` / `script-src` / `default-src` check.
-        let kv = v8_str(scope, "script");
+        // CSP3 `script-src-elem` / `script-src` / `default-src` check
+        // (non-parser-inserted so `'strict-dynamic'` propagates trust).
+        let kv = v8_str(scope, "script-dynamic");
         let uv_csp = v8_str(scope, &full_url);
         let nv_csp = v8_str(scope, &nonce_s);
         if call_method(

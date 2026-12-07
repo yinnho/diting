@@ -88,10 +88,10 @@ impl HttpCache {
         let Some(variants) = map.get_mut(url) else {
             return CacheLookup::Miss;
         };
-        let Some(idx) = variants
-            .iter()
-            .position(|entry| vary_matches(&entry.vary_snapshot, req_headers))
-        else {
+        let Some(idx) = variants.iter().position(|entry| {
+            vary_matches(&entry.vary_snapshot, req_headers)
+                && cors_origin_compatible(&entry.response, req_headers)
+        }) else {
             return CacheLookup::Miss;
         };
         if !force_validate && variants[idx].expires_at.is_some_and(|exp| now < exp) {
@@ -172,11 +172,18 @@ impl HttpCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let req_origin = eff_req
+            .and_then(|h| get_header_ci(h, "origin"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if let Some(variants) = map.get_mut(url) {
-            if let Some(pos) = variants
-                .iter()
-                .position(|e| e.vary_snapshot == vary_snapshot)
-            {
+            if let Some(pos) = variants.iter().position(|e| {
+                e.vary_snapshot == vary_snapshot
+                    && get_header_ci(&e.response.request_headers, "origin")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        == req_origin
+            }) {
                 let prev = variants.remove(pos);
                 self.total_bytes.fetch_sub(prev.body_len, Ordering::Relaxed);
                 self.entry_count.fetch_sub(1, Ordering::Relaxed);
@@ -424,6 +431,26 @@ fn vary_matches(
         let actual = req_headers.and_then(|h| get_header_ci(h, name));
         expected.as_deref().map(str::trim) == actual.map(str::trim)
     })
+}
+
+/// Prevent a cached `no-cors` (no `Origin`) or different-origin representation
+/// from satisfying a CORS request even when the origin server omitted
+/// `Vary: Origin`, so the browser re-fetches with `Origin:` and gets `ACAO`.
+fn cors_origin_compatible(
+    cached: &Response,
+    req_headers: Option<&HashMap<String, String>>,
+) -> bool {
+    let Some(req_origin) = req_headers
+        .and_then(|h| get_header_ci(h, "origin"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let cached_origin = get_header_ci(&cached.request_headers, "origin")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    cached_origin == Some(req_origin)
 }
 
 fn extract_validators(headers: &HashMap<String, String>) -> Vec<(&'static str, String)> {
@@ -719,5 +746,39 @@ mod tests {
         assert!(
             matches!(cache.lookup(u_reval, Some(&req_en)), CacheLookup::Fresh(r) if r.body == b"{\"v\":1}")
         );
+
+        // 5. A cached no-cors representation (no Origin header) must never
+        // satisfy a subsequent CORS request carrying Origin even if the server
+        // omitted Vary: Origin, and both variants can coexist in the cache.
+        let u_cors = "https://cdn.example.com/bundle.js";
+        let req_nocors = HashMap::new();
+        let mut req_cors = HashMap::new();
+        req_cors.insert("origin".to_string(), "https://app.example.com".to_string());
+
+        let resp_nocors = make_resp(u_cors, &[("cache-control", "max-age=600")], b"nocors");
+        cache.maybe_store_with_req(u_cors, Some(&req_nocors), &resp_nocors);
+        assert!(matches!(
+            cache.lookup(u_cors, Some(&req_cors)),
+            CacheLookup::Miss
+        ));
+
+        let mut resp_cors = make_resp(
+            u_cors,
+            &[
+                ("cache-control", "max-age=600"),
+                ("access-control-allow-origin", "https://app.example.com"),
+            ],
+            b"cors",
+        );
+        resp_cors.request_headers = req_cors.clone();
+        cache.maybe_store_with_req(u_cors, Some(&req_cors), &resp_cors);
+        assert!(matches!(
+            cache.lookup(u_cors, Some(&req_cors)),
+            CacheLookup::Fresh(r) if r.body == b"cors"
+        ));
+        assert!(matches!(
+            cache.lookup(u_cors, Some(&req_nocors)),
+            CacheLookup::Fresh(r) if r.body == b"nocors"
+        ));
     }
 }

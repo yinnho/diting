@@ -235,7 +235,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                         get_prop(tc, doc, "_nid").unwrap_or_else(|| v8_str(tc, "").into());
                     let cmd = v8_str(tc, "shadow_including_elements");
                     if let Some(nids_arr) =
-                        call_global(tc, global, "_domParse", &[cmd.into(), doc_nid])
+                        call_global(tc, global, "_domParse", &[cmd.into(), doc_nid, name_v])
                             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                     {
                         for i in 0..nids_arr.length() {
@@ -397,9 +397,14 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let cmd = v8_str(scope, "shadow_including_elements");
-            let Some(nids_arr) = call_global(scope, global, "_domParse", &[cmd.into(), root_nid])
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let star = v8_str(scope, "*");
+            let Some(nids_arr) = call_global(
+                scope,
+                global,
+                "_domParse",
+                &[cmd.into(), root_nid, star.into()],
+            )
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok()) else {
                 return;
             };
             for i in 0..nids_arr.length() {

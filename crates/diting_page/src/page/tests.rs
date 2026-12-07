@@ -6068,3 +6068,282 @@ async fn round23_csp_sri_corp_and_frame_ancestors_enforcement() {
     assert_eq!(corp_facts["corpErr"], serde_json::json!(true));
     assert_eq!(corp_facts["fetchBlocked"], serde_json::json!(true));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round24_cors_crossorigin_script_and_stylesheet_send_origin_and_dedup_modules() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let _g = net_test_guard();
+
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_port = cdn_listener.local_addr().unwrap().port();
+    let doc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let doc_port = doc_listener.local_addr().unwrap().port();
+    let expected_origin = format!("http://127.0.0.1:{doc_port}");
+
+    let expected_origin_cdn = expected_origin.clone();
+    std::thread::spawn(move || {
+        for stream in cdn_listener.incoming().flatten() {
+            let expected_origin = expected_origin_cdn.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let got_origin = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("origin")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let origin_ok = got_origin == expected_origin;
+                // Only emit ACAO when Origin was sent — mimics real CDNs
+                // (CloudFront/Fastly/Canva/Globo).
+                let acao_hdr = if origin_ok && path != "/no-acao.js" {
+                    format!("access-control-allow-origin: {expected_origin}\r\nvary: Origin\r\n")
+                } else {
+                    String::new()
+                };
+                let (ct, body) = match path {
+                    "/cors.css" => ("text/css", "#styled { color: rgb(11, 22, 33); }"),
+                    "/cors.js" => ("application/javascript", "window.__corsJs = true;"),
+                    "/no-acao.js" => ("application/javascript", "window.__noAcaoRan = true;"),
+                    "/parser-no-nonce.js" => (
+                        "application/javascript",
+                        "window.__parserNoNonceRan = true;",
+                    ),
+                    "/dyn-chunk.js" => ("application/javascript", "window.__dynChunkRan = true;"),
+                    "/dup-mod.mjs" => (
+                        "application/javascript",
+                        "window.__modCount = (window.__modCount || 0) + 1;",
+                    ),
+                    _ => ("text/plain", "ok"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n{acao_hdr}cache-control: max-age=300\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    std::thread::spawn(move || {
+        for stream in doc_listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let html = format!(
+                    "<!doctype html><html><head>\
+                     <link rel=\"stylesheet\" href=\"http://127.0.0.1:{cdn_port}/cors.css\" crossorigin=\"anonymous\">\
+                     <script nonce=\"boot24\">window.__modLoads = 0;</script>\
+                     <script nonce=\"boot24\" src=\"http://127.0.0.1:{cdn_port}/cors.js\" crossorigin=\"anonymous\"></script>\
+                     <script nonce=\"boot24\" src=\"http://127.0.0.1:{cdn_port}/no-acao.js\" crossorigin=\"anonymous\" onerror=\"window.__blockedNoAcao = true\"></script>\
+                     <script nonce=\"boot24\" type=\"module\" src=\"http://127.0.0.1:{cdn_port}/dup-mod.mjs\" onload=\"window.__modLoads++\"></script>\
+                     <script nonce=\"boot24\" type=\"module\" src=\"http://127.0.0.1:{cdn_port}/dup-mod.mjs\" onload=\"window.__modLoads++\"></script>\
+                     <script nonce=\"boot24\" type=\"module\" src=\"http://127.0.0.1:{cdn_port}/dup-mod.mjs\" onload=\"window.__modLoads++\"></script>\
+                     <script src=\"http://127.0.0.1:{cdn_port}/parser-no-nonce.js\" onerror=\"window.__parserBlocked = true\"></script>\
+                     </head><body><div id=\"styled\">hello</div></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-security-policy: script-src 'nonce-boot24' 'strict-dynamic' http://127.0.0.1:{cdn_port}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{doc_port}/"))
+        .await
+        .unwrap();
+
+    let facts = p
+        .evaluate_remote(
+            &format!(
+                "(() => (async () => {{\
+                    await new Promise((res, rej) => {{\
+                        const s = document.createElement('script');\
+                        s.src = 'http://127.0.0.1:{cdn_port}/dyn-chunk.js';\
+                        s.crossOrigin = 'anonymous';\
+                        s.onload = () => res(true);\
+                        s.onerror = () => rej(new Error('dyn-chunk blocked'));\
+                        document.head.appendChild(s);\
+                    }});\
+                    return {{ \
+                        corsJs: !!window.__corsJs, \
+                        noAcaoRan: !!window.__noAcaoRan, \
+                        blockedNoAcao: !!window.__blockedNoAcao, \
+                        parserNoNonceRan: !!window.__parserNoNonceRan, \
+                        dynChunkRan: !!window.__dynChunkRan, \
+                        styledColor: getComputedStyle(document.getElementById('styled')).color, \
+                        modCount: window.__modCount || 0, \
+                        modLoads: window.__modLoads || 0 \
+                    }};\
+                }})())()"
+            ),
+            true,
+            true,
+        )
+        .await
+        .value
+        .unwrap();
+    assert_eq!(facts["corsJs"], serde_json::json!(true));
+    assert_eq!(facts["noAcaoRan"], serde_json::json!(false));
+    assert_eq!(facts["blockedNoAcao"], serde_json::json!(true));
+    assert_eq!(facts["parserNoNonceRan"], serde_json::json!(false));
+    assert_eq!(facts["dynChunkRan"], serde_json::json!(true));
+    assert_eq!(facts["styledColor"], serde_json::json!("rgb(11, 22, 33)"));
+    assert_eq!(facts["modCount"], serde_json::json!(1));
+    assert_eq!(facts["modLoads"], serde_json::json!(3));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round24_custom_elements_adopted_sheets_and_sw_extendable_message() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let _g = net_test_guard();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body) = match path {
+                    "/sw.js" => (
+                        "application/javascript",
+                        "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));\
+                         self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\
+                         self.addEventListener('message', e => {\
+                           const hasWU = typeof e.waitUntil === 'function';\
+                           e.waitUntil(Promise.resolve('ok'));\
+                           if (e.ports && e.ports[0]) {\
+                             e.ports[0].postMessage({ hasWU, origin: e.origin, echo: e.data.cmd, clientId: e.source && e.source.id });\
+                           }\
+                           if (e.source && typeof e.source.postMessage === 'function') {\
+                             e.source.postMessage({ fromSource: true, cmd: e.data.cmd });\
+                           }\
+                         });",
+                    ),
+                    _ => (
+                        "text/html; charset=utf-8",
+                        "<!doctype html><html><body>\
+                         <x-card id=\"c1\"></x-card>\
+                         <x-card id=\"c2\"></x-card>\
+                         <svg><x-card></x-card></svg>\
+                         </body></html>",
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+
+    let eval_res = p
+        .evaluate_remote(
+            "(() => (async () => {\
+              try {\
+                const hostSheet = new CSSStyleSheet();\
+                hostSheet.replaceSync(':host { color: rgb(4, 5, 6); } .inner { background-color: rgb(7, 8, 9); }');\
+                const extraSheet = new CSSStyleSheet();\
+                extraSheet.replaceSync('.inner { color: rgb(10, 20, 30); }');\
+                const unusedSheet = new CSSStyleSheet();\
+                let upgraded = 0;\
+                class XCard extends HTMLElement {\
+                    constructor() {\
+                        super();\
+                        upgraded++;\
+                        const sr = this.attachShadow({ mode: 'open' });\
+                        sr.innerHTML = '<span class=\"inner\">hi</span>';\
+                        sr.adoptedStyleSheets = [hostSheet];\
+                        sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, extraSheet];\
+                    }\
+                }\
+                customElements.define('x-card', XCard);\
+                unusedSheet.replaceSync(':host { color: rgb(255, 0, 0); }');\
+                const c1 = document.getElementById('c1');\
+                const inner1 = c1.shadowRoot.querySelector('.inner');\
+                const hostColorBefore = getComputedStyle(c1).color;\
+                const innerBg = getComputedStyle(inner1).backgroundColor;\
+                const innerColor = getComputedStyle(inner1).color;\
+                hostSheet.replaceSync(':host { color: rgb(40, 50, 60); } .inner { background-color: rgb(7, 8, 9); }');\
+                const hostColorAfter = getComputedStyle(c1).color;\
+                const det = document.createElement('div');\
+                det.innerHTML = '<x-card></x-card>';\
+                customElements.upgrade(det);\
+                const detUpgraded = det.firstElementChild instanceof XCard;\
+                const reg = await navigator.serviceWorker.register('/sw.js');\
+                await navigator.serviceWorker.ready;\
+                const ch = new MessageChannel();\
+                const portReply = new Promise(r => { ch.port1.onmessage = e => r(e.data); });\
+                const srcReply = new Promise(r => { navigator.serviceWorker.addEventListener('message', e => r(e.data), { once: true }); });\
+                reg.active.postMessage({ cmd: 'ping' }, [ch.port2]);\
+                const [pr, sr] = await Promise.all([portReply, srcReply]);\
+                return { upgraded, detUpgraded, hostColorBefore, hostColorAfter, innerBg, innerColor, pr, sr };\
+              } catch (e) { return { err: String(e), stack: e && e.stack }; }\
+            })())()",
+            true,
+            true,
+        )
+        .await;
+    let facts = eval_res
+        .value
+        .clone()
+        .unwrap_or_else(|| panic!("expected value, got: {eval_res:?}"));
+    assert!(
+        facts.get("err").is_none(),
+        "JS error: {facts:?}; net_events={:?}",
+        p.network_events_since(0)
+    );
+
+    assert_eq!(facts["upgraded"], serde_json::json!(3));
+    assert_eq!(facts["detUpgraded"], serde_json::json!(true));
+    assert_eq!(facts["hostColorBefore"], serde_json::json!("rgb(4, 5, 6)"));
+    assert_eq!(
+        facts["hostColorAfter"],
+        serde_json::json!("rgb(40, 50, 60)")
+    );
+    assert_eq!(facts["innerBg"], serde_json::json!("rgb(7, 8, 9)"));
+    assert_eq!(facts["innerColor"], serde_json::json!("rgb(10, 20, 30)"));
+    assert_eq!(facts["pr"]["hasWU"], serde_json::json!(true));
+    assert_eq!(
+        facts["pr"]["origin"],
+        serde_json::json!(format!("http://127.0.0.1:{port}"))
+    );
+    assert_eq!(facts["pr"]["echo"], serde_json::json!("ping"));
+    assert_eq!(
+        facts["pr"]["clientId"],
+        serde_json::json!("client-document-1")
+    );
+    assert_eq!(facts["sr"]["fromSource"], serde_json::json!(true));
+    assert_eq!(facts["sr"]["cmd"], serde_json::json!("ping"));
+}

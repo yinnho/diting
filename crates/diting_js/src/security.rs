@@ -502,11 +502,19 @@ fn directive_allows_inline(sources: &[SourceExpr], source_text: &str, nonce: Opt
     has_unsafe_inline && !has_nonce_or_hash
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalKind {
+    ParserScript,
+    DynamicScript,
+    Other,
+}
+
 fn directive_allows_external(
     sources: &[SourceExpr],
     doc_url: Option<&Url>,
     target_url: &Url,
     nonce: Option<&str>,
+    kind: ExternalKind,
 ) -> bool {
     if sources.is_empty() {
         return false;
@@ -514,13 +522,17 @@ fn directive_allows_external(
     if directive_allows_nonce(sources, nonce) {
         return true;
     }
-    // CSP3: when `'strict-dynamic'` is active in a script directive, host/scheme/`'self'`/`*`
-    // expressions are ignored for external scripts; only a matching nonce authorizes it.
-    if sources
-        .iter()
-        .any(|s| matches!(s, SourceExpr::StrictDynamic))
+    // CSP3 §6.7.2.1 (`'strict-dynamic'`): applies only to script directives.
+    // - Non-parser-inserted (dynamically created) scripts inherit trust from
+    //   the already-trusted script that inserted them and are allowed.
+    // - Parser-inserted scripts ignore host/scheme/`'self'`/`*` allowlists and
+    //   must carry a matching nonce.
+    if kind != ExternalKind::Other
+        && sources
+            .iter()
+            .any(|s| matches!(s, SourceExpr::StrictDynamic))
     {
-        return false;
+        return kind == ExternalKind::DynamicScript;
     }
     sources
         .iter()
@@ -621,7 +633,32 @@ impl CspPolicyList {
     ) -> bool {
         const CHAIN: &[&str] = &["script-src-elem", "script-src", "default-src"];
         self.policies.iter().all(|p| match p.effective(CHAIN) {
-            Some(srcs) => directive_allows_external(srcs, doc_url, script_url, nonce),
+            Some(srcs) => directive_allows_external(
+                srcs,
+                doc_url,
+                script_url,
+                nonce,
+                ExternalKind::ParserScript,
+            ),
+            None => true,
+        })
+    }
+
+    pub fn allows_dynamic_script(
+        &self,
+        doc_url: Option<&Url>,
+        script_url: &Url,
+        nonce: Option<&str>,
+    ) -> bool {
+        const CHAIN: &[&str] = &["script-src-elem", "script-src", "default-src"];
+        self.policies.iter().all(|p| match p.effective(CHAIN) {
+            Some(srcs) => directive_allows_external(
+                srcs,
+                doc_url,
+                script_url,
+                nonce,
+                ExternalKind::DynamicScript,
+            ),
             None => true,
         })
     }
@@ -642,7 +679,9 @@ impl CspPolicyList {
     ) -> bool {
         const CHAIN: &[&str] = &["style-src-elem", "style-src", "default-src"];
         self.policies.iter().all(|p| match p.effective(CHAIN) {
-            Some(srcs) => directive_allows_external(srcs, doc_url, style_url, nonce),
+            Some(srcs) => {
+                directive_allows_external(srcs, doc_url, style_url, nonce, ExternalKind::Other)
+            }
             None => true,
         })
     }
@@ -805,5 +844,23 @@ mod tests {
         assert!(
             !hdr_csp.allows_frame_ancestors(Some(&doc), &["https://trusted.example".to_string()])
         );
+
+        // CSP3 'strict-dynamic': parser-inserted scripts ignore host allowlists and
+        // require a matching nonce, whereas dynamically inserted scripts inherit trust
+        // without needing a nonce or allowlist entry.
+        let mut sd_csp = CspPolicyList::default();
+        sd_csp.add_header_value(
+            "script-src 'nonce-boot1' 'strict-dynamic' https://ignored.example; style-src 'self'",
+        );
+        let ignored_u = Url::parse("https://ignored.example/a.js").unwrap();
+        let chunk_u = Url::parse("https://chunks.cdn.example/b.js").unwrap();
+        assert!(!sd_csp.allows_external_script(Some(&doc), &ignored_u, None));
+        assert!(sd_csp.allows_external_script(Some(&doc), &ignored_u, Some("boot1")));
+        assert!(sd_csp.allows_dynamic_script(Some(&doc), &chunk_u, None));
+        assert!(sd_csp.allows_external_style(
+            Some(&doc),
+            &Url::parse("https://app.example.com/a.css").unwrap(),
+            None
+        ));
     }
 }

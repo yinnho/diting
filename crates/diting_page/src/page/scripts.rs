@@ -332,7 +332,7 @@ impl Page {
         );
 
         let mut resolved: Vec<(usize, String)> = Vec::new();
-        let mut fetch_tasks: Vec<(usize, String)> = Vec::new();
+        let mut fetch_tasks: Vec<(usize, String, diting_net::ResourceType)> = Vec::new();
 
         for (i, script) in all_to_execute.iter().enumerate() {
             if let Some(src_url) = &script.src {
@@ -373,8 +373,10 @@ impl Page {
                         continue;
                     }
                 }
+                let script_rt =
+                    diting_net::ResourceType::for_script(false, script.crossorigin.as_deref());
                 resolved.push((i, full_url.clone()));
-                fetch_tasks.push((i, full_url));
+                fetch_tasks.push((i, full_url, script_rt));
             }
         }
 
@@ -384,12 +386,13 @@ impl Page {
             Vec::with_capacity(fetch_tasks.len());
         let fetch_futures: Vec<_> = fetch_tasks
             .iter()
-            .map(|(idx, url)| {
+            .map(|(idx, url, script_rt)| {
                 let transport = transport.clone();
                 let url = url.clone();
                 let idx = *idx;
+                let script_rt = *script_rt;
                 let doc_referrer = doc_referrer.clone();
-                let preloaded = self.preloaded_scripts.remove(&url);
+                let preloaded = self.preloaded_scripts.remove(&(url.clone(), script_rt));
                 started.push(
                     preloaded
                         .as_ref()
@@ -403,9 +406,7 @@ impl Page {
                         Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
                     if let Some(handle) = preloaded {
                         if let Some((resp, dur_ms)) = handle.finish().await {
-                            transport
-                                .notify_observers(&parsed, diting_net::ResourceType::Script, &resp)
-                                .await;
+                            transport.notify_observers(&parsed, script_rt, &resp).await;
                             let rt_start_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs_f64() * 1000.0)
@@ -442,7 +443,7 @@ impl Page {
                     }
                     let rt_t0 = std::time::Instant::now();
                     let (fetched, intercept_row_id) = transport
-                        .fetch_script_with_intercept(&parsed, doc_referrer.as_deref())
+                        .fetch_script_with_intercept(&parsed, script_rt, doc_referrer.as_deref())
                         .await;
                     match fetched {
                         Ok(resp) => {
@@ -482,7 +483,7 @@ impl Page {
         // under ASYNC_ONLY_GRACE.
         let blocking: Vec<bool> = fetch_tasks
             .iter()
-            .map(|(idx, url)| {
+            .map(|(idx, url, _)| {
                 let s = &all_to_execute[*idx];
                 !(s.src.is_some() && s.is_async)
                     || self.url.as_ref().is_some_and(|doc_url| {
@@ -799,7 +800,7 @@ impl Page {
             String,
             Result<PrefetchedModule, String>,
         > = std::collections::HashMap::new();
-        let mut network_urls: Vec<String> = Vec::new();
+        let mut network_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
         let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         for script in &module_scripts {
             let Some(src) = script.src.as_deref() else {
@@ -854,7 +855,9 @@ impl Page {
             }
             if full_url.starts_with("http://") || full_url.starts_with("https://") {
                 if seen_urls.insert(full_url.clone()) {
-                    network_urls.push(full_url);
+                    let mod_rt =
+                        diting_net::ResourceType::for_script(true, script.crossorigin.as_deref());
+                    network_urls.push((full_url, mod_rt));
                 }
             } else {
                 module_sources.insert(
@@ -866,7 +869,7 @@ impl Page {
         if let Some(first_mod) = module_scripts.first() {
             const MAX_MODULEPRELOAD_HINTS: usize = 128;
             let doc_base = first_mod.base_url.clone();
-            let preload_hrefs: Vec<String> = self
+            let preload_hrefs: Vec<(String, diting_net::ResourceType)> = self
                 .js
                 .as_ref()
                 .and_then(|js| {
@@ -884,21 +887,25 @@ impl Page {
                                     return None;
                                 }
                                 let href = node.get_attribute("href")?.trim();
-                                (!href.is_empty()).then(|| href.to_string())
+                                let rt = diting_net::ResourceType::for_script(
+                                    true,
+                                    node.get_attribute("crossorigin"),
+                                );
+                                (!href.is_empty()).then(|| (href.to_string(), rt))
                             })
                             .take(MAX_MODULEPRELOAD_HINTS)
                             .collect()
                     })
                 })
                 .unwrap_or_default();
-            for href in preload_hrefs {
+            for (href, rt) in preload_hrefs {
                 let full_url = resolve_module_specifier(&href, &doc_base);
                 if (full_url.starts_with("http://") || full_url.starts_with("https://"))
                     && subresource_allowed(self.url.as_ref(), &full_url)
                     && !self.url_blocked(&full_url)
                     && seen_urls.insert(full_url.clone())
                 {
-                    network_urls.push(full_url);
+                    network_urls.push((full_url, rt));
                 }
             }
         }
@@ -906,8 +913,8 @@ impl Page {
         let mod_fetch_ms = script_deadline_ms.min(rem_before(lifecycle_close_reserve_ms));
         let mut preloaded_mod_futs = Vec::new();
         let mut remaining_mod_urls = Vec::new();
-        for u in network_urls {
-            if let Some(handle) = self.preloaded_scripts.remove(&u) {
+        for (u, rt) in network_urls {
+            if let Some(handle) = self.preloaded_scripts.remove(&(u.clone(), rt)) {
                 preloaded_mod_futs.push(async move {
                     let res = tokio::time::timeout(
                         tokio::time::Duration::from_millis(mod_fetch_ms),
@@ -919,7 +926,7 @@ impl Page {
                     (u, res)
                 });
             } else {
-                remaining_mod_urls.push(u);
+                remaining_mod_urls.push((u, rt));
             }
         }
         self.preloaded_scripts.clear();
@@ -974,6 +981,8 @@ impl Page {
             FailedExternal { nid: u32 },
         }
         let mut batch_roots: Vec<(String, Option<String>)> = Vec::new();
+        let mut batch_idx_by_url: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         let mut planned_by_mod: Vec<Option<(Option<usize>, PlannedModuleScript)>> =
             Vec::with_capacity(module_scripts.len());
         for module_script in &module_scripts {
@@ -1034,8 +1043,14 @@ impl Page {
                             )));
                             continue;
                         }
-                        let idx = batch_roots.len();
-                        batch_roots.push((entry.final_url.clone(), Some(entry.code.clone())));
+                        let idx = *batch_idx_by_url
+                            .entry(entry.final_url.clone())
+                            .or_insert_with(|| {
+                                let i = batch_roots.len();
+                                batch_roots
+                                    .push((entry.final_url.clone(), Some(entry.code.clone())));
+                                i
+                            });
                         planned_by_mod.push(Some((
                             Some(idx),
                             PlannedModuleScript::External {
@@ -1095,6 +1110,8 @@ impl Page {
         let post_parse_phase_ms = script_deadline_ms.min(rem_before(350).max(50));
         let post_parse_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(post_parse_phase_ms);
+        let mut evaluated_modules: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
         for item in deferred_queue.into_iter().chain(async_queue) {
             if tokio::time::Instant::now() >= post_parse_deadline {
                 tracing::warn!(
@@ -1140,6 +1157,12 @@ impl Page {
                     let per_mod_budget_ms = module_eval_budget_ms().min(rem_before(300).max(50));
                     match (plan, graph_res) {
                         (PlannedModuleScript::External { full_url, nid }, Ok(module_id)) => {
+                            if !evaluated_modules.insert(batch_idx) {
+                                // ES modules evaluate at most once per realm; duplicate
+                                // `<script type="module">` tags still fire their `load` event.
+                                self.fire_parser_script_event(nid, "load");
+                                continue;
+                            }
                             let eval_res = match self.js.as_mut() {
                                 Some(js) => {
                                     js.evaluate_loaded_module(

@@ -42,6 +42,7 @@ pub(super) fn op_csp_allows_url(
     let nonce_opt = (!nonce.is_empty()).then_some(nonce.as_str());
     match kind.as_str() {
         "script" => csp.allows_external_script(doc_url.as_ref(), &target, nonce_opt),
+        "script-dynamic" => csp.allows_dynamic_script(doc_url.as_ref(), &target, nonce_opt),
         "style" => csp.allows_external_style(doc_url.as_ref(), &target, nonce_opt),
         "connect" => csp.allows_connect(doc_url.as_ref(), &target),
         _ => true,

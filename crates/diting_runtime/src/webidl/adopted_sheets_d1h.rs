@@ -315,6 +315,7 @@ fn adopted_sync(
     let owners_arr = owners_set.as_array(scope);
     let next_doc = v8::Set::new(scope);
     let next_shadow = v8::Set::new(scope);
+    let next_host_tokens = v8::Set::new(scope);
     let mut emitted: Vec<String> = Vec::new();
     let mut shadow_by_host: Vec<(u32, Vec<String>)> = Vec::new();
 
@@ -365,6 +366,11 @@ fn adopted_sync(
             if let Some(lines) = get_prop(scope, info, doc_or_host_field)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
+                if is_shadow && lines.length() > 0 {
+                    if let Some(tok_v) = get_prop(scope, info, "token").filter(|v| v.is_string()) {
+                        let _ = next_host_tokens.add(scope, tok_v);
+                    }
+                }
                 for li in 0..lines.length() {
                     if let Some(lv) = lines.get_index(scope, li) {
                         emitted.push(lv.to_rust_string_lossy(scope));
@@ -389,6 +395,7 @@ fn adopted_sync(
     }
     set_prop(scope, state, "activeDocSheets", next_doc.into());
     set_prop(scope, state, "activeShadowSheets", next_shadow.into());
+    set_prop(scope, state, "emittedHostTokens", next_host_tokens.into());
 
     if let Some(last_shadow_map) =
         get_prop(scope, state, "lastShadowByHost").and_then(|v| Local::<v8::Map>::try_from(v).ok())
@@ -465,6 +472,12 @@ pub(super) unsafe extern "C" fn cb_adopted_resync(info: *const FunctionCallbackI
             {
                 let _ = call_method(scope, cache, "delete", &[sh.into()]);
             }
+            let disabled = get_prop(scope, sh, "disabled")
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            if disabled && !adopted_sheet_is_active(scope, state, sh) {
+                return;
+            }
         }
     } else if let Some(fresh) = new_wm(scope, global) {
         set_prop(scope, state, "sheetCache", fresh.into());
@@ -522,16 +535,29 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
         }
     }
 
-    let prev_len = get_prop(scope, owner, "_adoptedStyleSheets")
+    let prev_items: Vec<Local<v8::Value>> = get_prop(scope, owner, "_adoptedStyleSheets")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .map(|a| a.length())
-        .unwrap_or(0);
+        .map(|a| {
+            let mut v = Vec::with_capacity(a.length() as usize);
+            for i in 0..a.length() {
+                if let Some(el) = a.get_index(scope, i) {
+                    v.push(el);
+                }
+            }
+            v
+        })
+        .unwrap_or_default();
+    let prev_len = prev_items.len() as u32;
+    let is_prefix = prev_items.len() <= items.len()
+        && prev_items
+            .iter()
+            .zip(items.iter())
+            .all(|(a, b)| a.strict_equals(*b));
     let list = v8::Array::new(scope, items.len() as i32);
     for (i, item) in items.iter().enumerate() {
         list.set_index(scope, i as u32, *item);
     }
     let host_opt = adopted_is_shadow(scope, owner);
-    let is_shadow = host_opt.is_some();
 
     if let Some(owners_set) =
         get_prop(scope, state, "owners").and_then(|v| Local::<v8::Set>::try_from(v).ok())
@@ -547,29 +573,117 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
     }
     set_prop(scope, owner, "_adoptedStyleSheets", list.into());
 
-    if prev_len == 0 && !items.is_empty() {
-        let active_key = if is_shadow {
-            "activeShadowSheets"
-        } else {
-            "activeDocSheets"
-        };
-        if let Some(active_set) =
-            get_prop(scope, state, active_key).and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
-            let mut all_known = true;
-            for item in &items {
-                if let Ok(sh) = Local::<v8::Object>::try_from(*item) {
-                    let dis = get_prop(scope, sh, "disabled")
+    // O(1) incremental fast path for additive shadow/document adoptions:
+    // - Shadow roots: mounting a new root (`prev_len == 0`) or appending to an
+    //   existing root (`is_prefix`) avoids scanning all other owners when we
+    //   only need to update this host's attr + `\0adopted_shadow:{hnid}` and
+    //   optionally append brand-new `:host` rules to `\0adopted`.
+    // - Document: adding already-active sheets on initial set stays O(1).
+    if is_prefix && !items.is_empty() {
+        if let Some(host) = host_opt {
+            if let (Some(active_set), Some(emitted_tokens)) = (
+                get_prop(scope, state, "activeShadowSheets")
+                    .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
+                get_prop(scope, state, "emittedHostTokens")
+                    .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
+            ) {
+                let mut can_fast = true;
+                let mut new_host_lines: Vec<String> = Vec::new();
+                let mut new_host_tokens: Vec<Local<v8::Value>> = Vec::new();
+                let mut seen_new_tokens: HashSet<String> = HashSet::new();
+                for (idx, item) in items.iter().enumerate() {
+                    let Ok(sh) = Local::<v8::Object>::try_from(*item) else {
+                        continue;
+                    };
+                    if get_prop(scope, sh, "disabled")
                         .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                    if !dis && !active_set.has(scope, sh.into()).unwrap_or(false) {
-                        all_known = false;
-                        break;
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let is_newly_added = idx >= prev_items.len();
+                    if !is_newly_added {
+                        continue;
+                    }
+                    let sheet_info = adopted_analyze_sheet(scope, state, sh);
+                    let host_lines_len = get_prop(scope, sheet_info, "shadowHostLines")
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        .map(|a| a.length())
+                        .unwrap_or(0);
+                    if host_lines_len == 0 {
+                        continue;
+                    }
+                    let tok_v = get_prop(scope, sheet_info, "token")
+                        .filter(|v| v.is_string())
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let tok_s = tok_v.to_rust_string_lossy(scope);
+                    let already_emitted = emitted_tokens.has(scope, tok_v).unwrap_or(false)
+                        || seen_new_tokens.contains(&tok_s);
+                    if already_emitted {
+                        // When appending onto a non-empty root (`prev_len > 0`),
+                        // an already-emitted `:host` rule might appear earlier
+                        // than `prev_items`'s `:host` rules in `\0adopted`, so
+                        // fall back to full sync to preserve cascade order.
+                        if prev_len > 0 {
+                            can_fast = false;
+                            break;
+                        }
+                    } else {
+                        seen_new_tokens.insert(tok_s);
+                        new_host_tokens.push(tok_v);
+                        if let Some(lines) = get_prop(scope, sheet_info, "shadowHostLines")
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        {
+                            for li in 0..lines.length() {
+                                if let Some(lv) = lines.get_index(scope, li) {
+                                    new_host_lines.push(lv.to_rust_string_lossy(scope));
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            if all_known {
-                if let Some(host) = host_opt {
+                if can_fast {
+                    for item in &items[prev_items.len()..] {
+                        if let Ok(sh) = Local::<v8::Object>::try_from(*item) {
+                            if !get_prop(scope, sh, "disabled")
+                                .map(|v| v.boolean_value(scope))
+                                .unwrap_or(false)
+                            {
+                                let _ = active_set.add(scope, sh.into());
+                            }
+                        }
+                    }
+                    if !new_host_lines.is_empty() {
+                        for tok_v in new_host_tokens {
+                            let _ = emitted_tokens.add(scope, tok_v);
+                        }
+                        let mut next_text = get_prop(scope, state, "lastText")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let mut seen_append: HashSet<String> = HashSet::new();
+                        let mut dedup_append: Vec<String> = Vec::new();
+                        for line in new_host_lines.into_iter().rev() {
+                            if seen_append.insert(line.clone()) {
+                                dedup_append.push(line);
+                            }
+                        }
+                        dedup_append.reverse();
+                        for line in dedup_append {
+                            next_text.push_str(&line);
+                            next_text.push('\n');
+                        }
+                        let tv = v8_str(scope, &next_text);
+                        set_prop(scope, state, "lastText", tv.into());
+                        v8::tc_scope!(let tc, scope);
+                        let c = v8_str(tc, "ext_sheet_put");
+                        let k = v8_str(tc, "\0adopted");
+                        let _ =
+                            call_global(tc, global, "_domRaw", &[c.into(), k.into(), tv.into()]);
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
+                    }
                     adopted_update_owner_host_attr(scope, state, owner, &items);
                     if let (Some(hnid), Some(last_shadow_map)) = (
                         get_prop(scope, host, "_nid").and_then(|v| v.uint32_value(scope)),
@@ -606,14 +720,50 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                             scoped_lines,
                         );
                     }
+                    ReturnValue::from_function_callback_info(info).set(list.into());
+                    return;
                 }
-                ReturnValue::from_function_callback_info(info).set(list.into());
-                return;
+            }
+        } else if prev_len == 0 {
+            if let Some(active_set) = get_prop(scope, state, "activeDocSheets")
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            {
+                let mut all_known = true;
+                for item in &items {
+                    if let Ok(sh) = Local::<v8::Object>::try_from(*item) {
+                        let dis = get_prop(scope, sh, "disabled")
+                            .map(|v| v.boolean_value(scope))
+                            .unwrap_or(false);
+                        if !dis && !active_set.has(scope, sh.into()).unwrap_or(false) {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                }
+                if all_known {
+                    ReturnValue::from_function_callback_info(info).set(list.into());
+                    return;
+                }
             }
         }
     }
     adopted_sync(scope, global, state);
     ReturnValue::from_function_callback_info(info).set(list.into());
+}
+
+fn adopted_sheet_is_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: Local<'_, v8::Object>,
+    sheet: Local<'_, v8::Object>,
+) -> bool {
+    get_prop(scope, state, "activeDocSheets")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .and_then(|s| s.has(scope, sheet.into()))
+        .unwrap_or(false)
+        || get_prop(scope, state, "activeShadowSheets")
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            .and_then(|s| s.has(scope, sheet.into()))
+            .unwrap_or(false)
 }
 
 pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCallbackInfo) {
@@ -649,11 +799,7 @@ pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCall
     {
         let _ = call_method(scope, cache, "delete", &[this.into()]);
     }
-    let has_owners = get_prop(scope, state, "owners")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        .map(|s| s.size() > 0)
-        .unwrap_or(false);
-    if has_owners {
+    if adopted_sheet_is_active(scope, state, this) {
         adopted_sync(scope, global, state);
     }
     ReturnValue::from_function_callback_info(info).set(res);
@@ -668,6 +814,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let host_tokens = v8::Map::new(scope);
     let active_doc = v8::Set::new(scope);
     let active_shadow = v8::Set::new(scope);
+    let emitted_host_tokens = v8::Set::new(scope);
     let last_shadow_by_host = v8::Map::new(scope);
     let zero = v8::Integer::new(scope, 0);
     let empty = v8_str(scope, "");
@@ -677,6 +824,12 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     set_prop(scope, state, "sheetCache", sheet_cache.into());
     set_prop(scope, state, "activeDocSheets", active_doc.into());
     set_prop(scope, state, "activeShadowSheets", active_shadow.into());
+    set_prop(
+        scope,
+        state,
+        "emittedHostTokens",
+        emitted_host_tokens.into(),
+    );
     set_prop(scope, state, "lastShadowByHost", last_shadow_by_host.into());
     set_prop(scope, state, "lastText", empty.into());
 
