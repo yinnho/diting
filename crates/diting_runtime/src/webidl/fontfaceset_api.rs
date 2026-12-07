@@ -322,12 +322,78 @@ pub(super) unsafe extern "C" fn cb_ffs_check(info: *const FunctionCallbackInfo) 
     rv.set(v8::Boolean::new(scope, true).into());
 }
 
+fn dispatch_ffs_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev_type: &str,
+    fontfaces: Local<'_, v8::Array>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let tv = v8::String::new(tc, ev_type).unwrap();
+    let ev_ctor_k = v8::String::new(tc, "Event").unwrap();
+    let Some(ev) = global
+        .get(tc, ev_ctor_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|c| c.new_instance(tc, &[tv.into()]))
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
+    };
+    if let Some((_, ffs_ev_proto)) = get_proto(tc, global, "FontFaceSetLoadEvent") {
+        let _ = ev.set_prototype(tc, ffs_ev_proto.into());
+    }
+    let ffk = v8::String::new(tc, "fontfaces").unwrap();
+    let _ = ev.define_own_property(
+        tc,
+        ffk.into(),
+        fontfaces.into(),
+        PropertyAttribute::READ_ONLY,
+    );
+    let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
 pub(super) unsafe extern "C" fn cb_ffs_load_return_hit(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    rv.set(args.data());
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        rv.set(args.data());
+        return;
+    };
+    let mode = ctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let ffs_opt = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let hit_opt = ctx
+        .get_index(scope, 2)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let global = scope.get_current_context().global(scope);
+    if mode == 0 {
+        if let (Some(ffs), Some(hit_arr)) = (ffs_opt, hit_opt) {
+            if hit_arr.length() > 0 {
+                dispatch_ffs_event(scope, global, ffs, "loadingdone", hit_arr);
+            }
+            rv.set(hit_arr.into());
+        }
+    } else {
+        if let (Some(ffs), Some(hit_arr)) = (ffs_opt, hit_opt) {
+            if hit_arr.length() > 0 {
+                dispatch_ffs_event(scope, global, ffs, "loadingerror", hit_arr);
+            }
+        }
+        scope.throw_exception(args.get(0));
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_ffs_load(info: *const FunctionCallbackInfo) {
@@ -356,7 +422,8 @@ pub(super) unsafe extern "C" fn cb_ffs_load(info: *const FunctionCallbackInfo) {
         }
         return;
     };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let this = args.this();
+    let Some(st) = ffs_state(scope, wm, this) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
@@ -398,8 +465,9 @@ pub(super) unsafe extern "C" fn cb_ffs_load(info: *const FunctionCallbackInfo) {
         Some(faces) => matching_faces(scope, faces, face_wm, &fams),
         None => Vec::new(),
     };
-    let hit_arr = v8::Array::new(scope, hit.len() as i32);
-    let prom_arr = v8::Array::new(scope, hit.len() as i32);
+    let hit_len = hit.len();
+    let hit_arr = v8::Array::new(scope, hit_len as i32);
+    let prom_arr = v8::Array::new(scope, hit_len as i32);
     for (i, f) in hit.into_iter().enumerate() {
         hit_arr.set_index(scope, i as u32, f);
         if let Ok(fo) = Local::<v8::Object>::try_from(f) {
@@ -409,6 +477,9 @@ pub(super) unsafe extern "C" fn cb_ffs_load(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
+    if hit_len > 0 {
+        dispatch_ffs_event(scope, global, this, "loading", hit_arr);
+    }
     let pk = v8::String::new(scope, "Promise").unwrap();
     let Some(p_ctor) = global
         .get(scope, pk.into())
@@ -422,12 +493,25 @@ pub(super) unsafe extern "C" fn cb_ffs_load(info: *const FunctionCallbackInfo) {
     let Ok(all_p) = Local::<v8::Promise>::try_from(all_v) else {
         return;
     };
-    if let Some(then_fn) = v8::Function::builder_raw(cb_ffs_load_return_hit)
-        .data(hit_arr.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope)
-    {
-        if let Some(res_p) = all_p.then(scope, then_fn) {
+    let ok_ctx = v8::Array::new(scope, 3);
+    ok_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
+    ok_ctx.set_index(scope, 1, this.into());
+    ok_ctx.set_index(scope, 2, hit_arr.into());
+    let err_ctx = v8::Array::new(scope, 3);
+    err_ctx.set_index(scope, 0, v8::Integer::new(scope, 1).into());
+    err_ctx.set_index(scope, 1, this.into());
+    err_ctx.set_index(scope, 2, hit_arr.into());
+    if let (Some(then_fn), Some(catch_fn)) = (
+        v8::Function::builder_raw(cb_ffs_load_return_hit)
+            .data(ok_ctx.into())
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope),
+        v8::Function::builder_raw(cb_ffs_load_return_hit)
+            .data(err_ctx.into())
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope),
+    ) {
+        if let Some(res_p) = all_p.then2(scope, then_fn, catch_fn) {
             rv.set(res_p.into());
         }
     }

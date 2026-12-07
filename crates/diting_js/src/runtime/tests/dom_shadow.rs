@@ -1112,11 +1112,10 @@ fn text_node_text_content_updates_data_and_fires_character_data_observer() {
     );
 }
 
-/// A standalone `new Document()` has no backing arena `_nid`, so calling
-/// `Node.prototype` tree getters (`childNodes`, `firstChild`, `lastChild`,
-/// `parentNode`, `nextSibling`, `previousSibling`, `isConnected`) must return
-/// empty/null/false rather than passing `undefined` into an `i32` op and
-/// throwing `TypeError: expected i32`.
+/// A standalone `new Document()` allocates its own detached `Document` node
+/// (whose shadow-including root is itself, so `d.isConnected === true` per
+/// WHATWG DOM §4.4), while an unbacked `Node` prototype receiver (`_nid ===
+/// undefined`) still returns empty/null/false without throwing `expected i32`.
 #[test]
 fn new_document_tree_getters_do_not_throw_expected_i32() {
     let mut rt = setup_runtime("<html><body></body></html>");
@@ -1124,6 +1123,7 @@ fn new_document_tree_getters_do_not_throw_expected_i32() {
         .evaluate(
             r#"
             const d = new Document();
+            const unbacked = Object.create(Node.prototype);
             [
               d.childNodes.length,
               d.firstChild === null,
@@ -1131,10 +1131,14 @@ fn new_document_tree_getters_do_not_throw_expected_i32() {
               d.parentNode === null,
               d.nextSibling === null,
               d.previousSibling === null,
-              d.isConnected
+              d.isConnected,
+              unbacked.isConnected
             ].join('|')
             "#,
         )
         .unwrap();
-    assert_eq!(out, serde_json::json!("0|true|true|true|true|true|false"));
+    assert_eq!(
+        out,
+        serde_json::json!("0|true|true|true|true|true|true|false")
+    );
 }

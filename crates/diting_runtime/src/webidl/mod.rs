@@ -65,6 +65,7 @@ pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
 pub mod document_gaps_d1k;
+pub mod dom_form_shims_d1c;
 pub mod dom_patches_api;
 pub mod dom_shims_d1c;
 pub mod dom_shims_d1d;

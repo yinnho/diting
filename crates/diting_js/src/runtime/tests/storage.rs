@@ -766,8 +766,10 @@ fn storage_matches_chrome_truth() {
     );
 }
 
+#[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "current_thread")]
 async fn idb_metadata_is_isolated_from_local_storage_and_clear() {
+    let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = setup_runtime("<html><body></body></html>");
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'iso-db'}))",

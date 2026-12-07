@@ -304,8 +304,12 @@ mod fake_ip_tests {
         }
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn non_fake_ranges_stay_blocked_whatever_the_dns_looks_like() {
+        let _guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // These never reach the probe: loopback/RFC1918/metadata are not
         // 198.18/15, so the exemption cannot apply to them.
         for bad in [

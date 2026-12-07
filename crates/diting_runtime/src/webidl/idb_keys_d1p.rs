@@ -950,13 +950,19 @@ unsafe extern "C" fn cb_strlist_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !idb_argc(scope, args.length(), 1, "item", "DOMStringList") {
+        return;
+    }
+    let Some(idx_u) = args.get(0).uint32_value(scope) else {
+        return;
+    };
     let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
         rv.set_null();
         return;
     };
     let global = scope.get_current_context().global(scope);
     let list = eval_strlist_view(scope, global, desc);
-    let idx = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let idx = idx_u as usize;
     if idx < list.len() {
         rv.set(v8_str(scope, &list[idx]).into());
     } else {
@@ -970,6 +976,9 @@ unsafe extern "C" fn cb_strlist_contains(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !idb_argc(scope, args.length(), 1, "contains", "DOMStringList") {
+        return;
+    }
     let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
         rv.set_bool(false);
         return;

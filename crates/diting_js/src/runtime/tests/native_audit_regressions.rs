@@ -1567,3 +1567,181 @@ async fn round12_worker_fetch_xhr_and_detached_document_contracts() {
     assert_eq!(v["detachedInitialNull"], true, "{v}");
     assert_eq!(v["detachedPopulatedOk"], true, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round13_animation_canvas2d_blob_and_idb_contracts() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><div id='box'></div><canvas id='cv' width='20' height='20'></canvas></body></html>",
+    );
+    rt.set_url("https://example.test/round13");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. Animation callbacks (oncancel / onfinish) + KeyframeEffect composite enum validation + FontFaceSet loading events
+                const box = document.getElementById('box');
+                const anim = box.animate([{ opacity: 0 }, { opacity: 1 }], 5);
+                let cancelFired = false;
+                anim.oncancel = () => { cancelFired = true; };
+                anim.cancel();
+                await new Promise(r => setTimeout(r, 30));
+                let badCompositeThrew = false;
+                try {
+                    anim.effect.composite = 'bogus';
+                } catch (e) {
+                    badCompositeThrew = e instanceof TypeError;
+                }
+                const ff = new FontFace('R13Font', 'local(Arial)');
+                document.fonts.add(ff);
+                const ffsEvents = [];
+                document.fonts.onloading = () => ffsEvents.push('loading');
+                document.fonts.onloadingdone = () => ffsEvents.push('loadingdone');
+                await document.fonts.load('12px R13Font');
+
+                // 2. Canvas2D unified state stack across save()/restore()/reset() & non-finite guards + rotated clearRect
+                const cv = document.getElementById('cv');
+                const ctx = cv.getContext('2d');
+                ctx.save();
+                ctx.setLineDash([4, 2]);
+                ctx.lineCap = 'round';
+                ctx.filter = 'blur(3px)';
+                ctx.globalCompositeOperation = 'multiply';
+                ctx.restore();
+                const restoredStateOk =
+                    ctx.getLineDash().length === 0 &&
+                    ctx.lineCap === 'butt' &&
+                    ctx.filter === 'none' &&
+                    ctx.globalCompositeOperation === 'source-over';
+
+                ctx.translate(NaN, 10);
+                ctx.scale(Infinity, 2);
+                ctx.rotate(NaN);
+                ctx.transform(1, 0, 0, 1, Infinity, 0);
+                const tAfterNan = ctx.getTransform();
+                const nonFiniteIgnored =
+                    tAfterNan.a === 1 && tAfterNan.d === 1 && tAfterNan.e === 0 && tAfterNan.f === 0;
+
+                ctx.fillStyle = '#ff0000';
+                ctx.fillRect(0, 0, 20, 20);
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(0, 0, 2, 2);
+                ctx.clip();
+                ctx.reset();
+                const pxCenter = ctx.getImageData(10, 10, 1, 1).data;
+                const resetClearedOutsideClip = pxCenter[0] === 0 && pxCenter[3] === 0;
+
+                ctx.fillStyle = '#00ff00';
+                ctx.fillRect(0, 0, 20, 20);
+                ctx.translate(10, 10);
+                ctx.rotate(Math.PI / 4);
+                ctx.clearRect(-8, -8, 16, 16);
+                const pxRotCenter = ctx.getImageData(10, 10, 1, 1).data;
+                const rotatedClearWorked = pxRotCenter[1] === 0 && pxRotCenter[3] === 0;
+
+                // 3. Blob / File / FormData brand & argument contracts
+                let blobProtoSliceThrew = false;
+                try { Blob.prototype.slice.call({}); } catch (e) { blobProtoSliceThrew = e instanceof TypeError; }
+                let blobProtoTextRej = false;
+                try { await Blob.prototype.text.call({}); } catch (e) { blobProtoTextRej = e instanceof TypeError; }
+                let blobBadOptsThrew = false;
+                try { new Blob(['a'], 123); } catch (e) { blobBadOptsThrew = e instanceof TypeError; }
+                const sliced = new Blob(['hello']).slice(1, 4, 'TEXT/PLAIN');
+                const badCtSliced = new Blob(['hello']).slice(0, 2, 'text/plain\n');
+                let fdIllegalThrew = false;
+                try { FormData.prototype.get.call({}, 'k'); } catch (e) { fdIllegalThrew = e instanceof TypeError; }
+                let fdMissingArgsThrew = false;
+                try { new FormData().append('only-one'); } catch (e) { fdMissingArgsThrew = e instanceof TypeError; }
+
+                // 4. IndexedDB uncaught listener exception aborts & rolls back active transaction + DOMStringList item validation
+                const idbOut = await new Promise((resolve, reject) => {
+                    const openReq = indexedDB.open('r13_rollback_db', 1);
+                    openReq.onupgradeneeded = () => {
+                        openReq.result.createObjectStore('items');
+                    };
+                    openReq.onerror = () => reject(openReq.error);
+                    openReq.onsuccess = () => {
+                        const db = openReq.result;
+                        let slZeroArgThrew = false;
+                        try { db.objectStoreNames.item(); } catch (e) { slZeroArgThrew = e instanceof TypeError; }
+                        let slSymThrew = false;
+                        try { db.objectStoreNames.item(Symbol()); } catch (e) { slSymThrew = e instanceof TypeError; }
+
+                        const tx = db.transaction('items', 'readwrite');
+                        let aborted = false;
+                        tx.onabort = () => {
+                            aborted = true;
+                            const rtx = db.transaction('items', 'readonly');
+                            const getReq = rtx.objectStore('items').get('k1');
+                            getReq.onsuccess = () => {
+                                db.close();
+                                resolve({
+                                    aborted,
+                                    rolledBack: getReq.result === undefined,
+                                    slZeroArgThrew,
+                                    slSymThrew,
+                                });
+                            };
+                        };
+                        tx.oncomplete = () => {
+                            db.close();
+                            resolve({ aborted: false, rolledBack: false, slZeroArgThrew, slSymThrew });
+                        };
+                        const putReq = tx.objectStore('items').put('should-rollback', 'k1');
+                        putReq.onsuccess = () => {
+                            throw new Error('uncaught listener failure');
+                        };
+                    };
+                });
+
+                return JSON.stringify({
+                    cancelFired,
+                    badCompositeThrew,
+                    ffsEvents,
+                    restoredStateOk,
+                    nonFiniteIgnored,
+                    resetClearedOutsideClip,
+                    rotatedClearWorked,
+                    blobProtoSliceThrew,
+                    blobProtoTextRej,
+                    blobBadOptsThrew,
+                    slicedType: sliced.type,
+                    slicedText: await sliced.text(),
+                    badCtType: badCtSliced.type,
+                    fdIllegalThrew,
+                    fdMissingArgsThrew,
+                    idbOut,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["cancelFired"], true, "{v}");
+    assert_eq!(v["badCompositeThrew"], true, "{v}");
+    assert_eq!(
+        v["ffsEvents"],
+        serde_json::json!(["loading", "loadingdone"]),
+        "{v}"
+    );
+    assert_eq!(v["restoredStateOk"], true, "{v}");
+    assert_eq!(v["nonFiniteIgnored"], true, "{v}");
+    assert_eq!(v["resetClearedOutsideClip"], true, "{v}");
+    assert_eq!(v["rotatedClearWorked"], true, "{v}");
+    assert_eq!(v["blobProtoSliceThrew"], true, "{v}");
+    assert_eq!(v["blobProtoTextRej"], true, "{v}");
+    assert_eq!(v["blobBadOptsThrew"], true, "{v}");
+    assert_eq!(v["slicedType"], "text/plain", "{v}");
+    assert_eq!(v["slicedText"], "ell", "{v}");
+    assert_eq!(v["badCtType"], "", "{v}");
+    assert_eq!(v["fdIllegalThrew"], true, "{v}");
+    assert_eq!(v["fdMissingArgsThrew"], true, "{v}");
+    assert_eq!(v["idbOut"]["aborted"], true, "{v}");
+    assert_eq!(v["idbOut"]["rolledBack"], true, "{v}");
+    assert_eq!(v["idbOut"]["slZeroArgThrew"], true, "{v}");
+    assert_eq!(v["idbOut"]["slSymThrew"], true, "{v}");
+}

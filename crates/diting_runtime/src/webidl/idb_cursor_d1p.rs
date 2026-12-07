@@ -12,7 +12,7 @@ use super::idb_keys_d1p::{
     throw_idb_err, throw_idb_ex, throw_type_err, IDB_DIRS, IDB_KEYERR, WM_CU, WM_KR, WM_RQ, WM_TX,
 };
 use super::idb_range_d1p::{
-    enqueue_mt, idb_clone, idb_err_event, idb_fire, idb_in_range, idb_new_event, idb_to_range,
+    enqueue_mt, idb_clone, idb_err_event, idb_in_range, idb_new_event, idb_to_range,
 };
 use super::idb_tx_d1p::{idb_maybe_complete, idb_new_req, idb_queue, idb_snap};
 use super::value_families::{build_iface, seal_iface};
@@ -365,7 +365,18 @@ unsafe extern "C" fn cb_idb_cursor_step_mt(info: *const FunctionCallbackInfo) {
         set_prop(scope, rs, "error", err);
         set_prop(scope, rs, "result", undef.into());
         if let Some(ev) = idb_err_event(scope, global) {
-            idb_fire(scope, req, ev);
+            let listener_threw =
+                super::idb_range_d1p::idb_fire_in_tx(scope, global, req, ev, Some(tx), Some(t));
+            let prevented =
+                get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
+            if !listener_threw {
+                let still_open = !get_prop(scope, t, "aborted")
+                    .is_some_and(|v| v.boolean_value(scope))
+                    && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope));
+                if !prevented && still_open {
+                    super::idb_tx_d1p::idb_abort(scope, global, tx, Some(err));
+                }
+            }
         }
     } else if target >= list.length() {
         let nul = v8::null(scope);

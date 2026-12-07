@@ -468,7 +468,7 @@ unsafe extern "C" fn cb_pattern_set_transform(info: *const FunctionCallbackInfo)
 // CanvasRenderingContext2D state attributes & methods
 // ---------------------------------------------------------------------------
 
-const STATE_ATTRS: &[&str] = &[
+pub(super) const STATE_ATTRS: &[&str] = &[
     "lang",
     "direction",
     "fontKerning",
@@ -490,7 +490,7 @@ const STATE_ATTRS: &[&str] = &[
     "lineDashOffset",
 ];
 
-fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8::Object>) {
+pub(super) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8::Object>) {
     let str_fields: [(&str, &str); 13] = [
         ("lang", "inherit"),
         ("direction", "inherit"),
@@ -953,21 +953,27 @@ unsafe extern "C" fn cb_ctx_reset(info: *const FunctionCallbackInfo) {
     };
     fill_state_defaults(scope, st);
 
-    let ck = v8::String::new(scope, "canvas").unwrap();
-    if let Some(canvas) = this
-        .get(scope, ck.into())
+    let global = scope.get_current_context().global(scope);
+    if let Some(font_wm) = super::blob_form_d1e::get_prop(scope, global, "_dFontSlots")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        let wk = v8::String::new(scope, "width").unwrap();
-        let hk = v8::String::new(scope, "height").unwrap();
-        let w = canvas
-            .get(scope, wk.into())
-            .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-        let h = canvas
-            .get(scope, hk.into())
-            .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-        let zero: Local<v8::Value> = v8::Number::new(scope, 0.0).into();
-        let _ = call_method(scope, this, "clearRect", &[zero, zero, w, h]);
+        let _ = call_method(scope, font_wm, "delete", &[this.into()]);
+    }
+    if let Some(c2d_st) = super::canvas2d_raster_d1o::c2d_state(scope, global, this) {
+        if let Some(ab) = super::blob_form_d1e::get_prop(scope, c2d_st, "ab")
+            .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+        {
+            let store = ab.get_backing_store();
+            for byte in store.iter() {
+                byte.set(0);
+            }
+        }
+        super::canvas2d_raster_d1o::write_mat(scope, c2d_st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let null_v: Local<v8::Value> = v8::null(scope).into();
+        super::blob_form_d1e::set_prop(scope, c2d_st, "p2d", null_v);
+        super::blob_form_d1e::set_prop(scope, c2d_st, "clip", null_v);
+        let empty_stack = v8::Array::new(scope, 0);
+        super::blob_form_d1e::set_prop(scope, c2d_st, "stack", empty_stack.into());
     }
     let props: [(&str, Local<v8::Value>); 8] = [
         (
@@ -998,15 +1004,6 @@ unsafe extern "C" fn cb_ctx_reset(info: *const FunctionCallbackInfo) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = this.set(scope, ks.into(), v);
     }
-    let one: Local<v8::Value> = v8::Number::new(scope, 1.0).into();
-    let zero: Local<v8::Value> = v8::Number::new(scope, 0.0).into();
-    let _ = call_method(
-        scope,
-        this,
-        "setTransform",
-        &[one, zero, zero, one, zero, zero],
-    );
-    let _ = call_method(scope, this, "beginPath", &[]);
 }
 
 fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
@@ -1256,6 +1253,12 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
 
     // CanvasRenderingContext2D state accessors & methods
     if let Some(state_wm) = new_weak_map(scope, global) {
+        super::dom_shims_d1c::install_hidden_val(
+            scope,
+            global,
+            "__diting_c2d_attr_wm",
+            state_wm.into(),
+        );
         for (i, &name) in STATE_ATTRS.iter().enumerate() {
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, state_wm.into());

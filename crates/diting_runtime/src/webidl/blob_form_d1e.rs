@@ -113,6 +113,28 @@ fn promise_resolve<'s>(
     resolver.get_promise(scope).into()
 }
 
+#[inline]
+fn promise_reject_illegal<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Value> {
+    let msg = v8_str(scope, "Illegal invocation");
+    let err = v8::Exception::type_error(scope, msg);
+    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let _ = resolver.reject(scope, err);
+    resolver.get_promise(scope).into()
+}
+
+#[inline]
+fn is_blob_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> bool {
+    if !is_instance_of_global(scope, global, this.into(), "Blob") {
+        return false;
+    }
+    let bk = v8_str(scope, "_bytes");
+    this.has_own_property(scope, bk.into()) == Some(true)
+}
+
 pub(super) fn def_named_accessor(
     scope: &mut v8::PinScope<'_, '_>,
     proto: Local<v8::Object>,
@@ -413,12 +435,16 @@ fn init_blob_instance(
     parts_val: Local<'_, v8::Value>,
     opts_val: Local<'_, v8::Value>,
 ) -> bool {
-    let opts_obj = if opts_val.boolean_value(scope) {
-        opts_val
-            .to_object(scope)
-            .unwrap_or_else(|| v8::Object::new(scope))
-    } else {
+    let opts_obj = if opts_val.is_null_or_undefined() {
         v8::Object::new(scope)
+    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_val) {
+        o
+    } else {
+        throw_type_error(
+            scope,
+            "Failed to construct 'Blob': parameter 2 ('options') is not an object.",
+        );
+        return false;
     };
 
     // Spec left-to-right conversion: parts first (ToString side effects),
@@ -571,6 +597,10 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
+    if !is_blob_this(scope, global, this) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
 
     let len = get_prop(scope, this, "size")
         .and_then(|v| v.number_value(scope))
@@ -615,13 +645,18 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
         e = s;
     }
     let ct = args.get(2);
-    let ct_s = if ct.is_undefined() {
-        None
+    let clean_ct = if ct.is_undefined() {
+        String::new()
     } else {
         let Some(cs) = ct.to_string(scope) else {
             return;
         };
-        Some(cs)
+        let raw_ct = cs.to_rust_string_lossy(scope);
+        if raw_ct.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            raw_ct.to_ascii_lowercase()
+        } else {
+            String::new()
+        }
     };
     let bytes = read_blob_bytes(scope, this);
     let si = (s.max(0.0) as usize).min(bytes.len());
@@ -639,9 +674,8 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     };
     let empty_arr = v8::Array::new(scope, 0);
     let opts = v8::Object::new(scope);
-    if let Some(cs) = ct_s {
-        set_prop(scope, opts, "type", cs.into());
-    }
+    let ct_v8 = v8_str(scope, &clean_ct);
+    set_prop(scope, opts, "type", ct_v8.into());
     let Some(out_obj) = blob_ctor.new_instance(scope, &[empty_arr.into(), opts.into()]) else {
         return;
     };
@@ -662,7 +696,13 @@ unsafe extern "C" fn cb_blob_text(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let bytes = read_blob_bytes(scope, args.this());
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !is_blob_this(scope, global, this) {
+        rv.set(promise_reject_illegal(scope));
+        return;
+    }
+    let bytes = read_blob_bytes(scope, this);
     let decoded = String::from_utf8_lossy(&bytes);
     let s = v8_str(scope, &decoded);
     rv.set(promise_resolve(scope, s.into()));
@@ -676,6 +716,10 @@ unsafe extern "C" fn cb_blob_array_buffer(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
+    if !is_blob_this(scope, global, this) {
+        rv.set(promise_reject_illegal(scope));
+        return;
+    }
     let bytes_v = get_prop(scope, this, "_bytes")
         .unwrap_or_else(|| uint8_array_from_slice(scope, &[]).into());
     let ab = call_global(scope, global, "_arrayBufferFromBytes", &[bytes_v]).unwrap_or_else(|| {
@@ -696,7 +740,13 @@ unsafe extern "C" fn cb_blob_bytes(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let bytes = read_blob_bytes(scope, args.this());
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !is_blob_this(scope, global, this) {
+        rv.set(promise_reject_illegal(scope));
+        return;
+    }
+    let bytes = read_blob_bytes(scope, this);
     let u8_copy = uint8_array_from_slice(scope, &bytes);
     rv.set(promise_resolve(scope, u8_copy.into()));
 }
@@ -725,12 +775,16 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let opts_v = args.get(2);
-    let opts_obj = if opts_v.boolean_value(scope) {
-        opts_v
-            .to_object(scope)
-            .unwrap_or_else(|| v8::Object::new(scope))
-    } else {
+    let opts_obj = if opts_v.is_null_or_undefined() {
         v8::Object::new(scope)
+    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_v) {
+        o
+    } else {
+        throw_type_error(
+            scope,
+            "Failed to construct 'File': parameter 3 ('options') is not an object.",
+        );
+        return;
     };
     if !init_blob_instance(scope, global, this, args.get(0), opts_obj.into()) {
         return;
@@ -1015,8 +1069,31 @@ fn get_fd_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let v = get_prop(scope, this, "_d")?;
-    Local::<v8::Array>::try_from(v).ok()
+    let dk = v8_str(scope, "_d");
+    if this.has_own_property(scope, dk.into()) != Some(true) {
+        throw_type_error(scope, "Illegal invocation");
+        return None;
+    }
+    let v = this.get(scope, dk.into())?;
+    let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+        throw_type_error(scope, "Illegal invocation");
+        return None;
+    };
+    Some(arr)
+}
+
+fn require_fd_args(scope: &mut v8::PinScope<'_, '_>, argc: i32, need: i32, meth: &str) -> bool {
+    if argc < need {
+        let s = if need > 1 { "s" } else { "" };
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute '{meth}' on 'FormData': {need} argument{s} required, but only {argc} present."
+            ),
+        );
+        return false;
+    }
+    true
 }
 
 unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) {
@@ -1028,6 +1105,9 @@ unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) {
     let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
+    if !require_fd_args(scope, args.length(), 2, "append") {
+        return;
+    }
     let Some(k) = args.get(0).to_string(scope) else {
         return;
     };
@@ -1047,6 +1127,9 @@ unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
     let Some(d) = get_fd_array(scope, this) else {
         return;
     };
+    if !require_fd_args(scope, args.length(), 2, "set") {
+        return;
+    }
     let Some(k) = args.get(0).to_string(scope) else {
         return;
     };
@@ -1091,6 +1174,9 @@ unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) {
     let Some(d) = get_fd_array(scope, this) else {
         return;
     };
+    if !require_fd_args(scope, args.length(), 1, "delete") {
+        return;
+    }
     let Some(ks) = args.get(0).to_string(scope) else {
         return;
     };
@@ -1118,14 +1204,16 @@ unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "get") {
+        return;
+    };
     let Some(ks) = args.get(0).to_string(scope) else {
         return;
     };
     let k_rs = ks.to_rust_string_lossy(scope);
-    let Some(d) = get_fd_array(scope, args.this()) else {
-        rv.set_null();
-        return;
-    };
     for i in 0..d.length() {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
@@ -1149,14 +1237,16 @@ unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "getAll") {
+        return;
+    };
     let Some(ks) = args.get(0).to_string(scope) else {
         return;
     };
     let k_rs = ks.to_rust_string_lossy(scope);
-    let Some(d) = get_fd_array(scope, args.this()) else {
-        rv.set(v8::Array::new(scope, 0).into());
-        return;
-    };
     let mut out = Vec::new();
     for i in 0..d.length() {
         if let Some(p_v) = d.get_index(scope, i) {
@@ -1180,14 +1270,16 @@ unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "has") {
+        return;
+    };
     let Some(ks) = args.get(0).to_string(scope) else {
         return;
     };
     let k_rs = ks.to_rust_string_lossy(scope);
-    let Some(d) = get_fd_array(scope, args.this()) else {
-        rv.set_bool(false);
-        return;
-    };
     for i in 0..d.length() {
         if let Some(p_v) = d.get_index(scope, i) {
             if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
@@ -1209,8 +1301,10 @@ unsafe extern "C" fn cb_fd_entries(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let d = get_prop(scope, args.this(), "_d").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    rv.set(make_pair_iterator(scope, d, 0).into());
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, d.into(), 0).into());
 }
 
 unsafe extern "C" fn cb_fd_keys(info: *const FunctionCallbackInfo) {
@@ -1219,8 +1313,10 @@ unsafe extern "C" fn cb_fd_keys(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let d = get_prop(scope, args.this(), "_d").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    rv.set(make_pair_iterator(scope, d, 1).into());
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, d.into(), 1).into());
 }
 
 unsafe extern "C" fn cb_fd_values(info: *const FunctionCallbackInfo) {
@@ -1229,8 +1325,10 @@ unsafe extern "C" fn cb_fd_values(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let d = get_prop(scope, args.this(), "_d").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    rv.set(make_pair_iterator(scope, d, 2).into());
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, d.into(), 2).into());
 }
 
 pub(super) unsafe extern "C" fn cb_call_entries(info: *const FunctionCallbackInfo) {

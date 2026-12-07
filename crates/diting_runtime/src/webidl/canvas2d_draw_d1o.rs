@@ -193,6 +193,13 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
     match op {
         0 => {
             // fillRect(x, y, rw, rh)
+            if args.length() < 4 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'fillRect' on 'CanvasRenderingContext2D': 4 arguments required.",
+                );
+                return;
+            }
             let (Some(x), Some(y), Some(rw), Some(rh)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -201,6 +208,9 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
+            if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
+                return;
+            }
             let fs = get_prop(scope, this, "fillStyle")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
@@ -266,6 +276,13 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
         }
         1 => {
             // clearRect(x, y, rw, rh)
+            if args.length() < 4 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'clearRect' on 'CanvasRenderingContext2D': 4 arguments required.",
+                );
+                return;
+            }
             let (Some(x), Some(y), Some(rw), Some(rh)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -274,17 +291,20 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
+            if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
+                return;
+            }
+            let Some(ab) =
+                get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+            else {
+                return;
+            };
+            let clip_ab = get_prop(scope, st, "clip")
+                .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
+                .and_then(|vw| vw.buffer(scope));
+            let store = ab.get_backing_store();
+            let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
             if m[1] == 0.0 && m[2] == 0.0 {
-                let Some(ab) = get_prop(scope, st, "ab")
-                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-                else {
-                    return;
-                };
-                let clip_ab = get_prop(scope, st, "clip")
-                    .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                    .and_then(|vw| vw.buffer(scope));
-                let store = ab.get_backing_store();
-                let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
                 let x0 = m[0] * x + m[4];
                 let x1 = m[0] * (x + rw) + m[4];
                 let y0 = m[3] * y + m[5];
@@ -310,10 +330,41 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                         }
                     }
                 }
+            } else {
+                let poly = vec![
+                    tp_pt(m, x, y),
+                    tp_pt(m, x + rw, y),
+                    tp_pt(m, x + rw, y + rh),
+                    tp_pt(m, x, y + rh),
+                ];
+                each_span(&[poly], false, w, h, |py, px0, px1| {
+                    for px in px0..px1 {
+                        let pix = (py as usize) * (w as usize) + (px as usize);
+                        if let Some(cm) = cstore.as_deref().map(|v| &**v) {
+                            if pix >= cm.len() || cm[pix].get() == 0 {
+                                continue;
+                            }
+                        }
+                        let idx = pix * 4;
+                        if idx + 3 < store.len() {
+                            store[idx].set(0);
+                            store[idx + 1].set(0);
+                            store[idx + 2].set(0);
+                            store[idx + 3].set(0);
+                        }
+                    }
+                });
             }
         }
         2 => {
             // strokeRect(x, y, rw, rh)
+            if args.length() < 4 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'strokeRect' on 'CanvasRenderingContext2D': 4 arguments required.",
+                );
+                return;
+            }
             let (Some(x), Some(y), Some(rw), Some(rh)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -322,6 +373,9 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
+            if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
+                return;
+            }
             let ss = get_prop(scope, this, "strokeStyle")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
@@ -627,39 +681,71 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
         }
         7 => {
             // translate(x, y)
+            if args.length() < 2 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'translate' on 'CanvasRenderingContext2D': 2 arguments required.",
+                );
+                return;
+            }
             let (Some(x), Some(y)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
             ) else {
                 return;
             };
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
             write_mat(scope, st, mul_mat(m, [1.0, 0.0, 0.0, 1.0, x, y]));
         }
         8 => {
             // scale(x, y)
-            let Some(x) = args.get(0).number_value(scope) else {
+            if args.length() < 2 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'scale' on 'CanvasRenderingContext2D': 2 arguments required.",
+                );
+                return;
+            }
+            let (Some(x), Some(y)) = (
+                args.get(0).number_value(scope),
+                args.get(1).number_value(scope),
+            ) else {
                 return;
             };
-            let y = if args.length() < 2 {
-                x
-            } else {
-                let Some(yv) = args.get(1).number_value(scope) else {
-                    return;
-                };
-                yv
-            };
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
             write_mat(scope, st, mul_mat(m, [x, 0.0, 0.0, y, 0.0, 0.0]));
         }
         9 => {
             // rotate(a)
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'rotate' on 'CanvasRenderingContext2D': 1 argument required.",
+                );
+                return;
+            }
             let Some(a) = args.get(0).number_value(scope) else {
                 return;
             };
+            if !a.is_finite() {
+                return;
+            }
             let (s, c) = a.sin_cos();
             write_mat(scope, st, mul_mat(m, [c, s, -s, c, 0.0, 0.0]));
         }
         10 => {
             // transform(a, b, c, d, e, f)
+            if args.length() < 6 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'transform' on 'CanvasRenderingContext2D': 6 arguments required.",
+                );
+                return;
+            }
             let mut o = [0.0; 6];
             for (i, slot) in o.iter_mut().enumerate() {
                 let Some(n) = args.get(i as i32).number_value(scope) else {
@@ -667,10 +753,13 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                 };
                 *slot = n;
             }
+            if !o.iter().all(|v| v.is_finite()) {
+                return;
+            }
             write_mat(scope, st, mul_mat(m, o));
         }
         11 => {
-            // setTransform(a, b, c, d, e, f)
+            // setTransform(a, b, c, d, e, f) or setTransform(matrixInit?)
             if args.length() >= 6 {
                 let mut o = [0.0; 6];
                 for (i, slot) in o.iter_mut().enumerate() {
@@ -679,9 +768,54 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                     };
                     *slot = n;
                 }
+                if !o.iter().all(|v| v.is_finite()) {
+                    return;
+                }
+                write_mat(scope, st, o);
+            } else if args.length() == 0 || (args.length() == 1 && args.get(0).is_undefined()) {
+                write_mat(scope, st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            } else if args.length() == 1 {
+                let Ok(mo) = Local::<v8::Object>::try_from(args.get(0)) else {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'setTransform' on 'CanvasRenderingContext2D': parameter 1 ('transform') is not an object.",
+                    );
+                    return;
+                };
+                let mut o = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                for (idx, (k1, k2, def)) in [
+                    ("a", "m11", 1.0),
+                    ("b", "m12", 0.0),
+                    ("c", "m21", 0.0),
+                    ("d", "m22", 1.0),
+                    ("e", "m41", 0.0),
+                    ("f", "m42", 0.0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let v1 = get_prop(scope, mo, k1).filter(|v| !v.is_undefined());
+                    let v2 = get_prop(scope, mo, k2).filter(|v| !v.is_undefined());
+                    let chosen = v1.or(v2);
+                    o[idx] = match chosen {
+                        Some(v) => {
+                            let Some(n) = v.number_value(scope) else {
+                                return;
+                            };
+                            n
+                        }
+                        None => def,
+                    };
+                }
+                if !o.iter().all(|v| v.is_finite()) {
+                    return;
+                }
                 write_mat(scope, st, o);
             } else {
-                write_mat(scope, st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'setTransform' on 'CanvasRenderingContext2D': Valid arities are: [0], [1], [6].",
+                );
             }
         }
         12 => {
@@ -992,6 +1126,7 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                 "fillStyle",
                 "strokeStyle",
                 "globalAlpha",
+                "globalCompositeOperation",
                 "font",
                 "lineWidth",
                 "textAlign",
@@ -999,6 +1134,44 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ] {
                 if let Some(v) = get_prop(scope, this, prop) {
                     set_prop(scope, snap, prop, v);
+                }
+            }
+            if let Some(font_wm) = get_prop(scope, global, "_dFontSlots")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let fs = super::finalize_window::wm_get(scope, font_wm, this.into())
+                    .filter(|v| !v.is_undefined())
+                    .unwrap_or_else(|| v8::null(scope).into());
+                set_prop(scope, snap, "_fontSlot", fs);
+            }
+            if let Some(attr_wm) = get_prop(scope, global, "__diting_c2d_attr_wm")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(attr_st) = super::finalize_window::wm_get(scope, attr_wm, this.into())
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let cloned_attrs = v8::Object::new(scope);
+                    for &attr in super::canvas_api::STATE_ATTRS {
+                        if let Some(v) = get_prop(scope, attr_st, attr) {
+                            set_prop(scope, cloned_attrs, attr, v);
+                        }
+                    }
+                    if let Some(ld) = get_prop(scope, attr_st, "lineDash")
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        let n = ld.length();
+                        let copy_ld = v8::Array::new(scope, n as i32);
+                        for i in 0..n {
+                            if let Some(item) = ld.get_index(scope, i) {
+                                copy_ld.set_index(scope, i, item);
+                            }
+                        }
+                        set_prop(scope, cloned_attrs, "lineDash", copy_ld.into());
+                    }
+                    set_prop(scope, snap, "_attrs", cloned_attrs.into());
+                } else {
+                    let null_v: Local<v8::Value> = v8::null(scope).into();
+                    set_prop(scope, snap, "_attrs", null_v);
                 }
             }
             let ma = mk_mat_arr(scope, m);
@@ -1024,6 +1197,7 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                 "fillStyle",
                 "strokeStyle",
                 "globalAlpha",
+                "globalCompositeOperation",
                 "font",
                 "lineWidth",
                 "textAlign",
@@ -1031,6 +1205,56 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ] {
                 if let Some(v) = get_prop(scope, snap, prop) {
                     set_prop(scope, this, prop, v);
+                }
+            }
+            if let Some(font_wm) = get_prop(scope, global, "_dFontSlots")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(fs) = get_prop(scope, snap, "_fontSlot") {
+                    if fs.is_null_or_undefined() {
+                        let _ = call_method(scope, font_wm, "delete", &[this.into()]);
+                    } else {
+                        super::finalize_window::wm_set(scope, font_wm, this.into(), fs);
+                    }
+                }
+            }
+            if let Some(attr_wm) = get_prop(scope, global, "__diting_c2d_attr_wm")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(saved_attrs) = get_prop(scope, snap, "_attrs") {
+                    if saved_attrs.is_null_or_undefined() {
+                        if let Some(cur_st) =
+                            super::finalize_window::wm_get(scope, attr_wm, this.into())
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            super::canvas_api::fill_state_defaults(scope, cur_st);
+                        }
+                    } else if let Ok(saved_obj) = Local::<v8::Object>::try_from(saved_attrs) {
+                        let restored = v8::Object::new(scope);
+                        for &attr in super::canvas_api::STATE_ATTRS {
+                            if let Some(v) = get_prop(scope, saved_obj, attr) {
+                                set_prop(scope, restored, attr, v);
+                            }
+                        }
+                        if let Some(ld) = get_prop(scope, saved_obj, "lineDash")
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        {
+                            let n = ld.length();
+                            let copy_ld = v8::Array::new(scope, n as i32);
+                            for i in 0..n {
+                                if let Some(item) = ld.get_index(scope, i) {
+                                    copy_ld.set_index(scope, i, item);
+                                }
+                            }
+                            set_prop(scope, restored, "lineDash", copy_ld.into());
+                        }
+                        super::finalize_window::wm_set(
+                            scope,
+                            attr_wm,
+                            this.into(),
+                            restored.into(),
+                        );
+                    }
                 }
             }
             if let Some(ma) = get_prop(scope, snap, "_m") {

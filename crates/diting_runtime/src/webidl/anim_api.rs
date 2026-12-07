@@ -428,7 +428,11 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
             let s = if v.is_null_or_undefined() {
                 "normal".to_string()
             } else {
-                v.to_rust_string_lossy(scope)
+                let pre = format!("Failed to set the '{key}' property on 'Animation'");
+                let Some(ds) = dom_string(scope, v, &pre) else {
+                    return;
+                };
+                ds
             };
             set_str(scope, a, key, &s);
         }

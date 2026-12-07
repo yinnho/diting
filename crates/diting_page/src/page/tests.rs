@@ -5018,16 +5018,21 @@ async fn intercept_fulfill_strips_marker_and_records_network_event() {
         });
     assert_eq!(fulfilled.status, 200);
 
-    // Face pin: the fetch entry throws Chrome's TypeError for an
-    // unparseable URL — synchronously, before any op involvement.
-    let face = p
-        .evaluate(
-            "(function(){ try { fetch('http://['); return 'no-throw'; } \
-                 catch (e) { return e.name + '|' + e.message; } })()",
+    // Face pin: per WebIDL §3.2.4.3 / Fetch §5.5, `fetch()` rejects its
+    // returned Promise with Chrome's TypeError for an unparseable URL —
+    // failing closed before any op involvement.
+    let face_info = p
+        .evaluate_remote(
+            "fetch('http://[').then(function(){ return 'resolved'; }, \
+                 function(e){ return e.name + '|' + e.message; })",
+            true,
+            true,
         )
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+        .await;
+    let face = face_info
+        .value
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
     assert_eq!(
         face, "TypeError|Failed to parse URL from http://[",
         "Chrome face: {face}"

@@ -72,12 +72,28 @@ pub(super) fn init_c2d_state(
     {
         wm_set(scope, wm, ctx.into(), st.into());
     }
+    if let Some(attr_wm) = get_prop(scope, global, "__diting_c2d_attr_wm")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(attr_st) =
+            wm_get(scope, attr_wm, ctx.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            super::canvas_api::fill_state_defaults(scope, attr_st);
+        }
+    }
+    if let Some(font_wm) =
+        get_prop(scope, global, "_dFontSlots").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = super::blob_form_d1e::call_method(scope, font_wm, "delete", &[ctx.into()]);
+    }
 
     let blk = v8_str(scope, "#000000");
     let one = v8::Number::new(scope, 1.0);
     let fnt = v8_str(scope, "10px sans-serif");
     let start_s = v8_str(scope, "start");
     let alpha_s = v8_str(scope, "alphabetic");
+    let comp = v8_str(scope, "source-over");
+    let _ = reset_comp;
     set_prop(scope, ctx, "fillStyle", blk.into());
     set_prop(scope, ctx, "strokeStyle", blk.into());
     set_prop(scope, ctx, "lineWidth", one.into());
@@ -85,10 +101,7 @@ pub(super) fn init_c2d_state(
     set_prop(scope, ctx, "textAlign", start_s.into());
     set_prop(scope, ctx, "textBaseline", alpha_s.into());
     set_prop(scope, ctx, "globalAlpha", one.into());
-    if reset_comp {
-        let comp = v8_str(scope, "source-over");
-        set_prop(scope, ctx, "globalCompositeOperation", comp.into());
-    }
+    set_prop(scope, ctx, "globalCompositeOperation", comp.into());
 }
 
 pub(super) fn mk_mat_arr<'s>(

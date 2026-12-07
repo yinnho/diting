@@ -630,11 +630,29 @@ unsafe extern "C" fn cb_ke_accessor_set(info: *const FunctionCallbackInfo) {
             s.set(scope, k.into(), sv);
         }
         _ => {
-            let c = v.to_rust_string_lossy(scope);
-            if matches!(c.as_str(), "replace" | "add" | "accumulate") {
-                let k = v8::String::new(scope, "composite").unwrap();
-                let sv: Local<v8::Value> = v8::String::new(scope, &c).unwrap().into();
-                s.set(scope, k.into(), sv);
+            let pre = "Failed to set the 'composite' property on 'KeyframeEffect'";
+            let Some(c) = dom_string(scope, v, pre) else {
+                return;
+            };
+            if !matches!(c.as_str(), "replace" | "add" | "accumulate") {
+                fail(
+                    scope,
+                    &format!(
+                        "The provided value '{c}' is not a valid enum value of type CompositeOperation."
+                    ),
+                    Some(pre),
+                );
+                return;
+            }
+            let k = v8::String::new(scope, "composite").unwrap();
+            let sv: Local<v8::Value> = v8::String::new(scope, &c).unwrap().into();
+            s.set(scope, k.into(), sv);
+            let ak = v8::String::new(scope, "animation").unwrap();
+            if let Some(anim) = s
+                .get(scope, ak.into())
+                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+            {
+                anim_changed(scope, actx, anim);
             }
         }
     }
