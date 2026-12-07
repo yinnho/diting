@@ -986,4 +986,168 @@ mod tests {
             "320th IntersectionObserver target beyond old 256 cap must mount its code block: {scoped_md}"
         );
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round16_iframe_external_css_nested_base_shadow_frames_and_data_urls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _net = crate::page::tests::net_test_guard();
+
+        async fn spawn_static_server(routes: Vec<(&'static str, &'static str, String)>) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let routes = routes.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, ct, body) = routes
+                            .iter()
+                            .find(|(p, _, _)| *p == path)
+                            .map(|(_, ct, b)| ("200 OK", *ct, b.as_str()))
+                            .unwrap_or(("404 Not Found", "text/plain", "not found"));
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            port
+        }
+
+        let xport = spawn_static_server(vec![
+            (
+                "/xorigin-frameset.html",
+                "text/html; charset=utf-8",
+                "<!doctype html><html><head><title>FS</title></head>\
+                 <frameset cols='100%'><frame src='pane.html'></frameset></html>"
+                    .to_string(),
+            ),
+            (
+                "/pane.html",
+                "text/html; charset=utf-8",
+                "<!doctype html><html><body><p>Frameset Pane Content</p>\
+                 <img src='hero.png' alt='PaneHero'></body></html>"
+                    .to_string(),
+            ),
+        ])
+        .await;
+
+        let main_html = format!(
+            "<!doctype html><html><body>\
+             <div id='shadow-widget'></div>\
+             <iframe src='data:text/html;charset=utf-8,%3Clink%20rel%3D%22stylesheet%22%20href%3D%22data%3Atext%2Fcss%2C.data-hide%7Bdisplay%3Anone%7D%22%3E%3Cp%3EData%20Iframe%20Visible%3C%2Fp%3E%3Cp%20class%3D%22data-hide%22%3EData%20Iframe%20Hidden%3C%2Fp%3E'></iframe>\
+             <iframe id='dyn-sd' srcdoc='<p>Initial Srcdoc</p>'></iframe>\
+             <iframe src='http://127.0.0.1:{xport}/xorigin-frameset.html'></iframe>\
+             <script>\
+               const host = document.getElementById('shadow-widget');\
+               const sr = host.attachShadow({{ mode: 'closed' }});\
+               const f = document.createElement('iframe');\
+               f.src = '/sub/frame.html';\
+               sr.appendChild(f);\
+               document.getElementById('dyn-sd').srcdoc = '<p>Updated Srcdoc</p>';\
+             </script>\
+             </body></html>"
+        );
+
+        let port = spawn_static_server(vec![
+            ("/index.html", "text/html; charset=utf-8", main_html),
+            (
+                "/sub/frame.html",
+                "text/html; charset=utf-8",
+                "<!doctype html><html style='visibility:hidden'><head>\
+                 <base href='/assets/'>\
+                 <link rel='stylesheet' href='frame.css'>\
+                 </head><body>\
+                 <header>Subframe Header</header>\
+                 <body-card id=':r1:'>Pending Colon ID</body-card>\
+                 <p class='ext-secret'>External CSS Secret</p>\
+                 <a href='doc.pdf'>Asset Doc</a>\
+                 <iframe src='leaf.html'></iframe>\
+                 <script>\
+                   const el = document.getElementById(':r1:');\
+                   if (el && el.tagName === 'BODY-CARD') el.textContent = 'React Colon ID Ready';\
+                 </script>\
+                 </body></html>"
+                    .to_string(),
+            ),
+            (
+                "/assets/frame.css",
+                "text/css; charset=utf-8",
+                ".ext-secret { display: none; }".to_string(),
+            ),
+            (
+                "/assets/leaf.html",
+                "text/html; charset=utf-8",
+                "<!doctype html><html><body><p>Nested Base Leaf Ready</p></body></html>"
+                    .to_string(),
+            ),
+        ])
+        .await;
+
+        let mut page = crate::page::tests::test_page();
+        page.navigate(&format!("http://127.0.0.1:{port}/index.html"))
+            .await
+            .unwrap();
+
+        let md = page
+            .wait_for_rendered_markdown(None, std::time::Duration::from_secs(3))
+            .await;
+
+        assert!(
+            md.contains("Subframe Header") && md.contains("React Colon ID Ready"),
+            "closed-shadow iframe, <header>, <body-card>, subdoc root veil, and getElementById(':r1:') must survive: {md}"
+        );
+        assert!(
+            !md.contains("External CSS Secret") && !md.contains("Pending Colon ID"),
+            "external <link rel='stylesheet'> inside iframe must hide .ext-secret: {md}"
+        );
+        assert!(
+            md.contains(&format!(
+                "[Asset Doc](http://127.0.0.1:{port}/assets/doc.pdf)"
+            )),
+            "iframe <base href='/assets/'> must govern relative links in LiveDom: {md}"
+        );
+        assert!(
+            md.contains("Nested Base Leaf Ready"),
+            "nested iframe relative src must resolve against parent iframe baseURI: {md}"
+        );
+        assert!(
+            md.contains("Data Iframe Visible") && !md.contains("Data Iframe Hidden"),
+            "data:text/html iframe and data:text/css stylesheet link must decode and cascade: {md}"
+        );
+        assert!(
+            md.contains("Updated Srcdoc") && !md.contains("Initial Srcdoc"),
+            "mutating iframe.srcdoc on a connected iframe must reload subdocument: {md}"
+        );
+        assert!(
+            md.contains("Frameset Pane Content")
+                && md.contains(&format!("![PaneHero](http://127.0.0.1:{xport}/hero.png)")),
+            "cross-origin <frameset><frame> subdocument must load and inline with its base URL: {md}"
+        );
+
+        let exported = page.export_rendered_dom(&diting_dom::DomExportOptions::html_document());
+        assert!(
+            exported.inlined_frames >= 4
+                && exported.html.contains("Frameset Pane Content")
+                && exported.html.contains("Nested Base Leaf Ready"),
+            "HTML document export must inline Shadow DOM, nested, and <frame> subdocuments: inlined={}, html={}",
+            exported.inlined_frames,
+            exported.html
+        );
+    }
 }

@@ -45,11 +45,15 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_data_script_url_rust(url: &str) -> Result<String, &'static str> {
+pub(crate) fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
     let Some(comma) = url.find(',') else {
         return Err("Invalid dynamic script data URL");
     };
-    if !url.starts_with("data:") || comma < 5 {
+    let has_data_prefix = url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"));
+    if !has_data_prefix || comma < 5 {
         return Err("Invalid dynamic script data URL");
     }
     let meta = &url[5..comma];
@@ -130,7 +134,7 @@ unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    match decode_data_script_url_rust(&url) {
+    match decode_data_text_url_rust(&url) {
         Ok(text) => rv.set(v8_str(scope, &text).into()),
         Err(msg) => throw_type_error(scope, msg),
     }
@@ -527,7 +531,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 return;
             }
             if full_url.starts_with("data:") {
-                match decode_data_script_url_rust(&full_url) {
+                match decode_data_text_url_rust(&full_url) {
                     Ok(body_s) => {
                         let bv = v8_str(scope, &body_s);
                         handle_script_body(

@@ -73,8 +73,10 @@ function walkLd(node,base,inImgProp,depth){
     if(val&&typeof val==='object')walkLd(val,base,key==='image'||key==='thumbnail'||key==='logo',depth+1);
   }
 }
+var seenRoots=new Set();
 function scan(root,base){
-  if(!root||!root.querySelectorAll)return;
+  if(!root||!root.querySelectorAll||seenRoots.has(root))return;
+  seenRoots.add(root);
   var ms=root.querySelectorAll('meta[property="og:image"],meta[property="og:image:url"],meta[property="og:image:secure_url"],meta[name="og:image"],meta[name="twitter:image"],meta[name="twitter:image:src"],meta[property="twitter:image"],meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[property="og:audio"],meta[property="og:audio:url"],meta[property="og:audio:secure_url"]');
   for(var i=0;i<ms.length;i++){add(ms[i].getAttribute('content'),base)}
   var lks=root.querySelectorAll('link[rel]');
@@ -98,9 +100,9 @@ function scan(root,base){
   var srcs=root.querySelectorAll('picture source');
   for(var i=0;i<srcs.length;i++){srcset(srcs[i],['srcset','data-srcset'],base);plain(srcs[i],['src'],base)}
   var all=root.querySelectorAll('*');
-  for(var i=0;i<all.length&&i<3000;i++){var sr=all[i].shadowRoot;if(sr)scan(sr,base)}
-  var frms=root.querySelectorAll('iframe');
-  for(var i=0;i<frms.length&&i<20;i++){try{var d=frms[i].contentDocument;if(d)scan(d,d.baseURI||base)}catch(e){}}
+  for(var i=0;i<all.length&&i<3000;i++){var sr=all[i]._shadowRoot||all[i].shadowRoot;if(sr)scan(sr,base)}
+  var frms=root.querySelectorAll('iframe, frame');
+  for(var i=0;i<frms.length&&i<32;i++){try{var d=frms[i]._iframeDoc;if(d)scan(d,d.baseURI||d._url||base)}catch(e){}}
 }
 scan(document,document.baseURI||location.href);
 if(sawBlobMedia&&typeof performance!=='undefined'&&performance.getEntriesByType){

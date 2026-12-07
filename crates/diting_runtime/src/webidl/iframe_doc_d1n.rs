@@ -156,6 +156,15 @@ fn parse_open_tag_attrs(html: &str, tag_lower: &str) -> Vec<(String, String)> {
     Vec::new()
 }
 
+fn is_tag_delim(b: Option<u8>, allow_slash: bool) -> bool {
+    match b {
+        Some(b'>') => true,
+        Some(b'/') if allow_slash => true,
+        Some(c) if c.is_ascii_whitespace() => true,
+        _ => false,
+    }
+}
+
 fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
     let open_pat = format!("<{tag_lower}");
     let close_pat = format!("</{tag_lower}");
@@ -167,10 +176,12 @@ fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
             let rem = &input[i..];
             let is_open = rem
                 .get(..open_pat.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&open_pat));
+                .is_some_and(|p| p.eq_ignore_ascii_case(&open_pat))
+                && is_tag_delim(rem.as_bytes().get(open_pat.len()).copied(), true);
             let is_close = rem
                 .get(..close_pat.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat));
+                .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat))
+                && is_tag_delim(rem.as_bytes().get(close_pat.len()).copied(), false);
             if is_open || is_close {
                 if let Some(gt) = rem.find('>') {
                     i += gt + 1;
@@ -185,8 +196,33 @@ fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
     out
 }
 
+fn extract_outer_frameset_inner(body_content: &str) -> Option<String> {
+    let trimmed = body_content.trim_start();
+    if !trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<frameset"))
+        || !is_tag_delim(trimmed.as_bytes().get(9).copied(), true)
+    {
+        return None;
+    }
+    let gt = trimmed[9..].find('>')? + 9;
+    let rest = &trimmed[gt + 1..];
+    let mut last_close = None;
+    let mut pos = 0;
+    while let Some(idx) = find_tag_ci(rest, "</frameset", pos) {
+        if is_tag_delim(rest.as_bytes().get(idx + 10).copied(), false) {
+            last_close = Some(idx);
+        }
+        pos = idx + 10;
+    }
+    Some(match last_close {
+        Some(end) => rest[..end].to_string(),
+        None => rest.to_string(),
+    })
+}
+
 fn extract_body_content(html: &str) -> String {
-    let mut s = html.to_string();
+    let mut s = html.trim_start().to_string();
     // ^<!DOCTYPE[^>]*>
     if s.get(..9)
         .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
@@ -197,8 +233,13 @@ fn extract_body_content(html: &str) -> String {
     }
     // strip </?html[^>]*>
     s = strip_tag_ci(&s, "html");
-    // strip <head[^>]*>[\s\S]*?</head>
-    while let Some(hstart) = find_tag_ci(&s, "<head", 0) {
+    // strip <head(?=[>\s/])[^>]*>[\s\S]*?</head>
+    let mut hpos = 0;
+    while let Some(hstart) = find_tag_ci(&s, "<head", hpos) {
+        if !is_tag_delim(s.as_bytes().get(hstart + 5).copied(), true) {
+            hpos = hstart + 5;
+            continue;
+        }
         let Some(gt_rel) = s[hstart + 5..].find('>') else {
             break;
         };
@@ -210,6 +251,7 @@ fn extract_body_content(html: &str) -> String {
         next.push_str(&s[..hstart]);
         next.push_str(&s[hend + 7..]);
         s = next;
+        hpos = hstart;
     }
     // strip </?body[^>]*>
     s = strip_tag_ci(&s, "body");
@@ -262,9 +304,18 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     if let Some(doc) =
         get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let body_content = extract_body_content(&html);
+        let frameset_inner = extract_outer_frameset_inner(&body_content);
         let t_html = v8_str(scope, "html");
         let t_head = v8_str(scope, "head");
-        let t_body = v8_str(scope, "body");
+        let t_body = v8_str(
+            scope,
+            if frameset_inner.is_some() {
+                "frameset"
+            } else {
+                "body"
+            },
+        );
         let root = call_method(scope, doc, "createElement", &[t_html.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let head = call_method(scope, doc, "createElement", &[t_head.into()])
@@ -286,7 +337,12 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
                 let v = v8_str(scope, &attr_v);
                 let _ = call_method(scope, root, "setAttribute", &[k.into(), v.into()]);
             }
-            for (attr_k, attr_v) in parse_open_tag_attrs(&html, "body") {
+            let body_tag_name = if frameset_inner.is_some() {
+                "frameset"
+            } else {
+                "body"
+            };
+            for (attr_k, attr_v) in parse_open_tag_attrs(&html, body_tag_name) {
                 let k = v8_str(scope, &attr_k);
                 let v = v8_str(scope, &attr_v);
                 let _ = call_method(scope, body, "setAttribute", &[k.into(), v.into()]);
@@ -303,9 +359,9 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
                 let hs = v8_str(scope, &head_inner);
                 super::domcore_elem_d2::set_element_inner_html_native(scope, global, head, hs);
             }
-            let body_content = extract_body_content(&html);
-            if !body_content.is_empty() {
-                let bs = v8_str(scope, &body_content);
+            let inner_to_parse = frameset_inner.as_deref().unwrap_or(&body_content);
+            if !inner_to_parse.is_empty() {
+                let bs = v8_str(scope, inner_to_parse);
                 super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, bs);
             }
             let empty_s = v8_str(scope, "");
@@ -501,12 +557,35 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
     match op {
         0 => {
             let id = args.get(0).to_rust_string_lossy(scope);
-            let sel = v8_str(scope, &format!("#{id}"));
+            rv.set_null();
+            if id.is_empty() {
+                return;
+            }
             if let Some(root) =
                 get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if let Some(r) = call_method(scope, root, "querySelector", &[sel.into()]) {
-                    rv.set(r);
+                let sel = v8_str(scope, "[id]");
+                let id_k = v8_str(scope, "id");
+                if let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(scope, list, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(el) = list
+                            .get_index(scope, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            if call_method(scope, el, "getAttribute", &[id_k.into()])
+                                .filter(|v| v.is_string())
+                                .is_some_and(|v| v.to_rust_string_lossy(scope) == id)
+                            {
+                                rv.set(el.into());
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }

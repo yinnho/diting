@@ -333,6 +333,22 @@ pub(crate) fn set_element_inner_html_native(
                     &[this.into(), sc.into()],
                 );
             }
+            if super::domcore_scan_d2::in_iframe_doc_root(scope, this.into()) {
+                let l_arg = get_prop(scope, sc, "l").unwrap_or_else(|| v8::undefined(scope).into());
+                let y_arg = get_prop(scope, sc, "y").unwrap_or_else(|| v8::undefined(scope).into());
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__prepareInsertedStylesheetLinksIn",
+                    &[this.into(), bt.into(), l_arg],
+                );
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__prepareInsertedStylesIn",
+                    &[this.into(), bt.into(), y_arg],
+                );
+            }
         }
         let _ = call_global(
             scope,
@@ -908,11 +924,16 @@ pub(crate) fn set_element_attr_native(
         }
     }
     if n_str == "src" || n_str == "srcdoc" {
-        let is_iframe = get_prop(scope, this, "tagName")
+        let is_frame_el = get_prop(scope, this, "tagName")
             .and_then(|v| v.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("IFRAME"));
-        if is_iframe && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
-        {
+            .is_some_and(|s| {
+                let tag = s.to_rust_string_lossy(scope);
+                tag.eq_ignore_ascii_case("IFRAME") || tag.eq_ignore_ascii_case("FRAME")
+            });
+        let is_live_frame = is_frame_el
+            && (get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                || super::domcore_scan_d2::in_iframe_doc_root(scope, this.into()));
+        if is_live_frame {
             if n_str == "src" {
                 let vs = val_s.to_rust_string_lossy(scope);
                 if !vs.is_empty() && vs != "about:blank" {
@@ -923,7 +944,10 @@ pub(crate) fn set_element_attr_native(
                         &[this.into(), val_s.into()],
                     );
                 }
-            } else {
+            } else if get_prop(scope, this, "tagName")
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("IFRAME"))
+            {
                 let nl = v8::null(scope);
                 super::htmlelem_core_d2::def_own_hidden(scope, this, "_iframeLoadUrl", nl.into());
                 let sd = v8_str(scope, "about:srcdoc");

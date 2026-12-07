@@ -5,13 +5,13 @@ use super::*;
 /// into the next test (several diting_net tests assert on the unset
 /// state). The field is the point: holding the guard is what locks.
 #[allow(dead_code)]
-struct NetGuard(std::sync::MutexGuard<'static, ()>);
+pub(super) struct NetGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for NetGuard {
     fn drop(&mut self) {
         std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
     }
 }
-fn net_test_guard() -> NetGuard {
+pub(super) fn net_test_guard() -> NetGuard {
     let guard = crate::PRIVATE_NET_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());

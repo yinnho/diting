@@ -855,10 +855,14 @@ fn prepare_stylesheet_link(
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
 
-    let base = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| get_prop(scope, d, "baseURI"))
-        .filter(|v| v.boolean_value(scope))
+    let base = get_prop(scope, link, "baseURI")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .or_else(|| {
+            get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.boolean_value(scope))
+        })
         .or_else(|| {
             get_prop(scope, global, "location")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -898,8 +902,35 @@ fn prepare_stylesheet_link(
             return;
         }
     }
-    if abs.starts_with("data:") {
-        schedule_link_event(scope, global, link, "load");
+    if abs
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+    {
+        match super::script_prep_d1l::decode_data_text_url_rust(&abs) {
+            Ok(decoded) => {
+                if cache_as_sheet {
+                    let abs_v = v8_str(scope, &abs);
+                    let body = v8_str(scope, &decoded);
+                    let cmd = v8_str(scope, "ext_sheet_put");
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "_domRaw",
+                        &[cmd.into(), abs_v.into(), body.into()],
+                    );
+                    if let Some(map) = get_prop(scope, global, "_extSheetsMap")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        map.set(scope, abs_v.into(), body.into());
+                    }
+                }
+                schedule_link_event(scope, global, link, "load");
+            }
+            Err(msg) => {
+                report_sheet_error(scope, global, link, &abs, msg);
+            }
+        }
         return;
     }
 

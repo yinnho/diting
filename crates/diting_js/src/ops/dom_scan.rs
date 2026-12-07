@@ -195,7 +195,7 @@ pub(crate) fn scan_families(
                 "script" => scripts.push(nid.raw() as i32),
                 "link" => links.push(nid.raw() as i32),
                 "style" => styles.push(nid.raw() as i32),
-                "iframe" => iframes.push(nid.raw() as i32),
+                "iframe" | "frame" => iframes.push(nid.raw() as i32),
                 _ => {}
             }
         });

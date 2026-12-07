@@ -242,6 +242,24 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 invisible.insert(node);
             }
 
+            let parent_visibility = parent
+                .and_then(|p| visibility_modes.get(&p).copied())
+                .unwrap_or(VisibilityMode::Normal);
+            let is_vis_hidden = values.visibility_hidden || values.visibility_collapse;
+            let is_subdoc_html = matches!(dom.node_kind(node), NodeKind::Element("html"))
+                && parent.is_some_and(|p| {
+                    !matches!(dom.node_kind(p), NodeKind::Element(_)) && styles.contains_key(&p)
+                });
+            let is_subdoc_body = matches!(dom.node_kind(node), NodeKind::Element("body"))
+                && parent.is_some_and(|p| {
+                    matches!(dom.node_kind(p), NodeKind::Element("html"))
+                        && parent_map.get(&p).copied().is_some_and(|gp| {
+                            !matches!(dom.node_kind(gp), NodeKind::Element(_))
+                                && styles.contains_key(&gp)
+                        })
+                });
+            let subdoc_root_veil =
+                (is_subdoc_html || is_subdoc_body) && parent_visibility != VisibilityMode::Hidden;
             let document_root = Some(node) == document_element || Some(node) == body;
             let ssr_content_veil = !has_unveiled_body_element
                 && matches!(
@@ -249,13 +267,11 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     NodeKind::Element("div" | "main" | "article" | "section")
                 )
                 && content_context(dom, &parent_map, node);
-            let parent_visibility = parent
-                .and_then(|p| visibility_modes.get(&p).copied())
-                .unwrap_or(VisibilityMode::Normal);
-            let is_vis_hidden = values.visibility_hidden || values.visibility_collapse;
             let visibility_mode = if in_source {
                 VisibilityMode::Normal
-            } else if ((document_root && document_visibility_is_hidden) || ssr_content_veil)
+            } else if ((document_root && document_visibility_is_hidden)
+                || subdoc_root_veil
+                || ssr_content_veil)
                 && is_vis_hidden
             {
                 VisibilityMode::RootVeil

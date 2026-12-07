@@ -24,24 +24,43 @@ impl EmbeddedDocProvider for FrameMapProvider {
 }
 
 /// Collects `(iframe_nid, child_doc_nid, child_base_url)` for all loaded
-/// iframes (including nested frames, BFS-capped) plus the root `baseURI`.
+/// iframes/frames (including nested frames and Shadow DOM hosts, BFS-capped)
+/// plus the root `baseURI`.
 const FRAME_MAP_PROBE: &str = r#"(function(){
+function collectFrames(root){
+  var out=[],rq=[root],seenRoots=new Set();
+  while(rq.length&&seenRoots.size<128){
+    var r=rq.shift();
+    if(!r||!r.querySelectorAll||seenRoots.has(r))continue;
+    seenRoots.add(r);
+    try{
+      var fs=r.querySelectorAll('iframe, frame');
+      for(var i=0;i<fs.length;i++)out.push(fs[i]);
+      var all=r.querySelectorAll('*');
+      for(var j=0;j<all.length&&j<4000;j++){
+        var sr=all[j]._shadowRoot||all[j].shadowRoot;
+        if(sr&&!seenRoots.has(sr))rq.push(sr);
+      }
+    }catch(e){}
+  }
+  return out;
+}
 var base=(document.baseURI||location.href||'');
 var frames=[],seen=new Set(),q=[[document,base,0]];
 while(q.length&&frames.length<64){
   var cur=q.shift(),doc=cur[0],pbase=cur[1],depth=cur[2];
   if(!doc||seen.has(doc)||depth>4)continue;
   seen.add(doc);
-  var ifs=[];try{ifs=doc.querySelectorAll('iframe, frame');}catch(e){}
+  var ifs=collectFrames(doc);
   for(var i=0;i<ifs.length&&frames.length<64;i++){
     var f=ifs[i],fnid=f._nid;
     if(!fnid)continue;
-    var cd=null;try{cd=f._iframeDoc||f.contentDocument;}catch(e){}
+    var cd=null;try{cd=f._iframeDoc;}catch(e){}
     if(!cd||seen.has(cd))continue;
     var dnid=cd._nid||(cd._root&&cd._root._nid)||(cd.documentElement&&cd.documentElement._nid)||0;
     if(!dnid)continue;
     var cbase='';
-    try{cbase=cd._url||cd.baseURI||cd.URL||'';}catch(e){}
+    try{cbase=cd.baseURI||cd._url||cd.URL||'';}catch(e){}
     if(!cbase||cbase==='about:blank'||cbase==='about:srcdoc'){
       var src=(f.getAttribute('src')||'').trim();
       if(src&&src!=='about:blank'){try{cbase=new URL(src,pbase).href;}catch(e){cbase=pbase;}}

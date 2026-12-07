@@ -175,11 +175,11 @@ impl DomTree {
                         continue;
                     }
 
-                    // Inline loaded <iframe> child documents either as `<div data-diting-frame-url>`
-                    // (Markdown mode) or `<iframe ... srcdoc="..." data-frame-url="...">` (HTML mode).
+                    // Inline loaded <iframe>/<frame> child documents either as `<div data-diting-frame-url>`
+                    // (Markdown mode) or `<iframe|frame ... srcdoc="..." data-frame-url="...">` (HTML mode).
                     if opts.with_frames
                         && html_ns
-                        && tag == "iframe"
+                        && (tag == "iframe" || tag == "frame")
                         && frame_depth < opts.max_frame_depth
                     {
                         if let Some(emb) = frames.and_then(|p| p.iframe_document(node_id)) {
@@ -213,7 +213,8 @@ impl DomTree {
                                         );
                                         visited_docs.remove(&emb.doc_node);
                                         inlined_frames += child_res.inlined_frames;
-                                        buf.push_str("<iframe");
+                                        buf.push('<');
+                                        buf.push_str(tag);
                                         for attr in attrs {
                                             let local = attr.name.local.as_str();
                                             if attr.name.prefix.is_none()
@@ -238,7 +239,13 @@ impl DomTree {
                                         escape_attr(&child_res.html, &mut buf);
                                         buf.push_str("\" data-frame-url=\"");
                                         escape_attr(&emb.base_url, &mut buf);
-                                        buf.push_str("\"></iframe>");
+                                        if is_void_element(tag) {
+                                            buf.push_str("\">");
+                                        } else {
+                                            buf.push_str("\"></");
+                                            buf.push_str(tag);
+                                            buf.push('>');
+                                        }
                                         if child_res.truncated || buf.len() >= opts.max_bytes {
                                             truncated = true;
                                             break;
@@ -420,12 +427,16 @@ fn is_void_element(tag: &str) -> bool {
         tag,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"

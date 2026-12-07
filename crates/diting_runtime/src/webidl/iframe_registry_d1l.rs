@@ -413,9 +413,26 @@ fn frame_load_allowed(
     let mut abs = url.to_string();
     {
         v8::tc_scope!(let tc, scope);
+        let parent_base = get_prop(tc, f, "_parentWin")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|pw| !pw.strict_equals(global.into()))
+            .and_then(|pw| {
+                get_prop(tc, pw, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|d| get_prop(tc, d, "baseURI"))
+                    .filter(|v| v.is_string() && v.boolean_value(tc))
+                    .or_else(|| {
+                        get_prop(tc, pw, "location")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|l| get_prop(tc, l, "href"))
+                            .filter(|v| v.is_string() && v.boolean_value(tc))
+                    })
+            })
+            .or_else(|| get_prop(tc, f, "baseURI").filter(|v| v.is_string() && v.boolean_value(tc)))
+            .or_else(|| call_global(tc, global, "_docBase", &[]));
         if let (Some(uct), Some(base)) = (
             get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            call_global(tc, global, "_docBase", &[]),
+            parent_base,
         ) {
             let uv = v8_str(tc, url);
             if let Some(u) = uct.new_instance(tc, &[uv.into(), base]) {
@@ -918,19 +935,52 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
             get_prop(scope, doc, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             v8::tc_scope!(let tc, scope);
-            let sel = v8_str(tc, "iframe");
-            if let Some(nested) = call_method(tc, root, "querySelectorAll", &[sel.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let nlen = get_prop(tc, nested, "length")
-                    .and_then(|v| v.uint32_value(tc))
-                    .unwrap_or(0);
-                for i in 0..nlen {
-                    if let Some(nf) = nested
-                        .get_index(tc, i)
+            let mut roots_to_scan = vec![root];
+            let mut r_idx = 0usize;
+            let frame_sel = v8_str(tc, "iframe, frame");
+            let all_sel = v8_str(tc, "*");
+            while r_idx < roots_to_scan.len() && roots_to_scan.len() <= 64 {
+                let cur_root = roots_to_scan[r_idx];
+                r_idx += 1;
+                if let Some(nested) =
+                    call_method(tc, cur_root, "querySelectorAll", &[frame_sel.into()])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        attach_frame_to(tc, global, slot, nf, win);
+                {
+                    let nlen = get_prop(tc, nested, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for i in 0..nlen {
+                        if let Some(nf) = nested
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            attach_frame_to(tc, global, slot, nf, win);
+                        }
+                    }
+                }
+                if let Some(all_els) =
+                    call_method(tc, cur_root, "querySelectorAll", &[all_sel.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let alen = get_prop(tc, all_els, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for i in 0..alen {
+                        if let Some(sr) = all_els
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|e| {
+                                get_prop(tc, e, "_shadowRoot")
+                                    .filter(|v| v.is_object() && !v.is_null())
+                                    .or_else(|| {
+                                        get_prop(tc, e, "shadowRoot")
+                                            .filter(|v| v.is_object() && !v.is_null())
+                                    })
+                            })
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            roots_to_scan.push(sr);
+                        }
                     }
                 }
             }

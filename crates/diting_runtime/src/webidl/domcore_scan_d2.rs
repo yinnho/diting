@@ -84,7 +84,10 @@ pub(crate) fn post_remove_scan_reactions_ex(
     );
 }
 
-fn in_iframe_doc_root(scope: &mut v8::PinScope<'_, '_>, node_w: Local<'_, v8::Value>) -> bool {
+pub(crate) fn in_iframe_doc_root(
+    scope: &mut v8::PinScope<'_, '_>,
+    node_w: Local<'_, v8::Value>,
+) -> bool {
     let mut cur = Local::<v8::Object>::try_from(node_w).ok();
     for _ in 0..512 {
         let Some(n) = cur else { return false };
@@ -148,13 +151,26 @@ pub(crate) fn post_insert_scan_reactions_ex(
             if let Some(sub) =
                 super::dom_tokens_life_d1g::run_scan_op(scope, global, 3, nid, undef, false, None)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .filter(|o| {
-                        o.get(scope, k_f.into())
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                            .is_some_and(|a| a.length() > 0)
-                    })
             {
-                let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
+                if sub
+                    .get(scope, k_f.into())
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .is_some_and(|a| a.length() > 0)
+                {
+                    let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
+                }
+                let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
+                if (sub_bits & 0x030) != 0 {
+                    super::domhit_prep_d1j::prepare_inserted_subtree_direct(
+                        scope,
+                        global,
+                        node_w,
+                        sub,
+                        (sub_bits & 0x030) | 0x001,
+                        None,
+                        is_elem_known,
+                    );
+                }
             }
         }
     }
