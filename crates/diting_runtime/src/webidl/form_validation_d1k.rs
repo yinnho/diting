@@ -199,14 +199,45 @@ fn parse_num_str(s: &str) -> f64 {
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> f64 {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m64 = m as u64;
-    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + (d as u64) - 1;
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from(m) + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146097 + doe as i64 - 719468) as f64
+    era * 146_097 + doe - 719_468
+}
+
+fn cal_days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn cal_iso_weeks_in_year(y: i64) -> u32 {
+    let p =
+        |yy: i64| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
+    if p(y) == 4 || p(y - 1) == 3 {
+        53
+    } else {
+        52
+    }
+}
+
+fn cal_iso_week1_monday_ms(y: i64) -> i64 {
+    let jan4 = days_from_civil(y, 1, 4);
+    let dow = (jan4 + 3).rem_euclid(7);
+    (jan4 - dow) * 86_400_000
 }
 
 fn parse_temporal(t: &str, s: &str) -> f64 {
@@ -214,7 +245,10 @@ fn parse_temporal(t: &str, s: &str) -> f64 {
     match t {
         "date" => {
             let parts: Vec<&str> = s.split('-').collect();
-            if parts.len() != 3 || parts[0].len() < 4 || parts[1].len() != 2 || parts[2].len() != 2
+            if parts.len() != 3
+                || !(4..=6).contains(&parts[0].len())
+                || parts[1].len() != 2
+                || parts[2].len() != 2
             {
                 return f64::NAN;
             }
@@ -228,36 +262,49 @@ fn parse_temporal(t: &str, s: &str) -> f64 {
             ) else {
                 return f64::NAN;
             };
-            days_from_civil(y, m, d)
+            if !(1..=275_760).contains(&y)
+                || !(1..=12).contains(&m)
+                || d < 1
+                || d > cal_days_in_month(y, m)
+            {
+                return f64::NAN;
+            }
+            (days_from_civil(y, m, d) * 86_400_000) as f64
         }
         "month" => {
             let parts: Vec<&str> = s.split('-').collect();
-            if parts.len() != 2 || parts[0].len() < 4 || parts[1].len() != 2 {
+            if parts.len() != 2 || !(4..=6).contains(&parts[0].len()) || parts[1].len() != 2 {
                 return f64::NAN;
             }
             if !parts.iter().all(|p| p.bytes().all(|c| c.is_ascii_digit())) {
                 return f64::NAN;
             }
-            let (Ok(y), Ok(m)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) else {
+            let (Ok(y), Ok(m)) = (parts[0].parse::<i64>(), parts[1].parse::<u32>()) else {
                 return f64::NAN;
             };
-            y * 12.0 + (m - 1.0)
+            if !(1..=275_760).contains(&y) || !(1..=12).contains(&m) {
+                return f64::NAN;
+            }
+            ((y - 1970) * 12 + i64::from(m - 1)) as f64
         }
         "week" => {
             let Some((ys, ws)) = s.split_once("-W") else {
                 return f64::NAN;
             };
-            if ys.len() < 4
+            if !(4..=6).contains(&ys.len())
                 || ws.len() != 2
                 || !ys.bytes().all(|c| c.is_ascii_digit())
                 || !ws.bytes().all(|c| c.is_ascii_digit())
             {
                 return f64::NAN;
             }
-            let (Ok(y), Ok(w)) = (ys.parse::<f64>(), ws.parse::<f64>()) else {
+            let (Ok(y), Ok(w)) = (ys.parse::<i64>(), ws.parse::<u32>()) else {
                 return f64::NAN;
             };
-            y * 53.0 + w
+            if !(1..=275_760).contains(&y) || w < 1 || w > cal_iso_weeks_in_year(y) {
+                return f64::NAN;
+            }
+            (cal_iso_week1_monday_ms(y) + i64::from(w - 1) * 604_800_000) as f64
         }
         "time" => {
             if b.len() < 5 || b[2] != b':' {
@@ -268,33 +315,48 @@ fn parse_temporal(t: &str, s: &str) -> f64 {
                     if f.is_empty() || f.len() > 3 || !f.bytes().all(|c| c.is_ascii_digit()) {
                         return f64::NAN;
                     }
-                    (m, f.parse::<f64>().unwrap_or(0.0) / 1000.0)
+                    let mut pad = String::from(f);
+                    while pad.len() < 3 {
+                        pad.push('0');
+                    }
+                    (m, pad.parse::<u32>().unwrap_or(0))
                 }
-                None => (s, 0.0),
+                None => (s, 0),
             };
             let p: Vec<&str> = main.split(':').collect();
             if !(p.len() == 2 || p.len() == 3)
+                || (p.len() == 2 && s.contains('.'))
                 || !p
                     .iter()
                     .all(|x| x.len() == 2 && x.bytes().all(|c| c.is_ascii_digit()))
             {
                 return f64::NAN;
             }
-            let hh: f64 = p[0].parse().unwrap_or(f64::NAN);
-            let mm: f64 = p[1].parse().unwrap_or(f64::NAN);
-            let ss: f64 = p.get(2).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-            hh * 3600.0 + mm * 60.0 + ss + ms
-        }
-        "datetime-local" => {
-            let Some((dp, tp)) = s.split_once('T') else {
+            let (Ok(hh), Ok(mm)) = (p[0].parse::<u32>(), p[1].parse::<u32>()) else {
                 return f64::NAN;
             };
-            let days = parse_temporal("date", dp);
-            let secs = parse_temporal("time", tp);
-            if days.is_nan() || secs.is_nan() {
+            let ss: u32 = match p.get(2) {
+                Some(x) => match x.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => return f64::NAN,
+                },
+                None => 0,
+            };
+            if hh > 23 || mm > 59 || ss > 59 {
+                return f64::NAN;
+            }
+            (((hh * 60 + mm) * 60 + ss) * 1000 + ms) as f64
+        }
+        "datetime-local" => {
+            let Some((dp, tp)) = s.split_once('T').or_else(|| s.split_once(' ')) else {
+                return f64::NAN;
+            };
+            let date_ms = parse_temporal("date", dp);
+            let time_ms = parse_temporal("time", tp);
+            if date_ms.is_nan() || time_ms.is_nan() {
                 f64::NAN
             } else {
-                days * 86400.0 + secs
+                date_ms + time_ms
             }
         }
         _ => f64::NAN,
@@ -367,11 +429,10 @@ fn radio_group_members<'s>(
         return vec![el];
     };
     let form = get_prop(scope, el, "form");
-    let root = form
-        .filter(|v| v.boolean_value(scope))
+    let root = call_method(scope, el, "getRootNode", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .or_else(|| {
-            call_method(scope, el, "getRootNode", &[])
+            form.filter(|v| v.boolean_value(scope))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         });
     let Some(root) = root else {
@@ -424,10 +485,17 @@ fn step_info(
         "time" | "datetime-local" => 60.0,
         _ => 1.0,
     };
+    let scale = match t {
+        "date" => 86_400_000.0,
+        "week" => 604_800_000.0,
+        "time" | "datetime-local" => 1000.0,
+        _ => 1.0,
+    };
     let mut step = raw.as_deref().map(parse_num_str).unwrap_or(f64::NAN);
     if step.is_nan() || step <= 0.0 {
         step = dflt;
     }
+    let scaled_step = step * scale;
     let min_v = parse_range_val(t, &elem_attr(scope, el, "min").unwrap_or_default());
     let base = if min_v.is_finite() {
         min_v
@@ -436,12 +504,12 @@ fn step_info(
         if val_v.is_finite() {
             val_v
         } else if t == "week" {
-            parse_temporal("week", "1970-W01")
+            -259_200_000.0
         } else {
             0.0
         }
     };
-    Some((step, base))
+    Some((scaled_step, base))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -629,11 +697,9 @@ fn compute_validity<'s>(
                 if max_v.is_finite() && x > max_v {
                     out.range_overflow = true;
                 }
-                if matches!(t.as_str(), "number" | "range" | "date") {
-                    if let Some((step, base)) = step_info(scope, el, &t) {
-                        let q = (x - base) / step;
-                        out.step_mismatch = (q - q.round()).abs() > 1e-9;
-                    }
+                if let Some((step, base)) = step_info(scope, el, &t) {
+                    let q = (x - base) / step;
+                    out.step_mismatch = (q - q.round()).abs() > 1e-7;
                 }
             }
         }
@@ -804,11 +870,26 @@ fn validation_message<'s>(
             let val = get_prop(scope, el, "value")
                 .map(|x| x.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let x = parse_num_str(&val);
+            let x = parse_range_val(&t, &val);
             let lo = base + ((x - base) / step).floor() * step;
             let hi = lo + step;
-            let los = fmt_num(lo);
-            let his = fmt_num(hi);
+            let fmt_step_val = |sc: &mut v8::PinScope<'_, '_>, v_num: f64| -> String {
+                if matches!(
+                    t.as_str(),
+                    "date" | "month" | "week" | "time" | "datetime-local"
+                ) {
+                    let ts = v8_str(sc, &t);
+                    let nv = v8::Number::new(sc, v_num);
+                    if let Some(s) =
+                        call_global(sc, global, "_inputFormatNumber", &[ts.into(), nv.into()])
+                    {
+                        return s.to_rust_string_lossy(sc);
+                    }
+                }
+                fmt_num(v_num)
+            };
+            let los = fmt_step_val(scope, lo);
+            let his = fmt_step_val(scope, hi);
             return if zh {
                 format!("请输入有效值。两个最接近的有效值分别为{los}和{his}。")
             } else {
@@ -857,10 +938,14 @@ fn form_check(
     form: Local<'_, v8::Object>,
     report: bool,
 ) -> bool {
-    let sel = v8_str(scope, "input,select,textarea,button");
-    let Some(list) = call_method(scope, form, "querySelectorAll", &[sel.into()])
+    let list = get_prop(scope, form, "elements")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+        .or_else(|| {
+            let sel = v8_str(scope, "input,select,textarea,button");
+            call_method(scope, form, "querySelectorAll", &[sel.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let Some(list) = list else {
         return true;
     };
     let len = get_prop(scope, list, "length")

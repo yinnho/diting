@@ -1120,7 +1120,25 @@ async fn input_carries_special_characters_and_enter() {
     let plain = state_index_of(&state, "plain");
 
     // Simple path: every character class that used to break the literal.
+    // On <textarea>, newlines/quotes/backslashes all survive verbatim; on a
+    // single-line <input>, HTML value sanitization strips CR/LF while keeping
+    // quotes and backslashes intact.
     let tricky = "line1\nline2 \"quoted\" 'single' \\ tail";
+    let resp_ta = mgr
+        .send(&sid, |reply| SessionCommand::Input {
+            index: ta,
+            text: tricky.to_string(),
+            full_events: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_ta["filled"], true,
+        "special chars must fill textarea: {resp_ta}"
+    );
+    assert_eq!(resp_ta["value"], tricky);
+
     let resp = mgr
         .send(&sid, |reply| SessionCommand::Input {
             index: plain,
@@ -1131,7 +1149,7 @@ async fn input_carries_special_characters_and_enter() {
         .await
         .unwrap();
     assert_eq!(resp["filled"], true, "special chars must fill: {resp}");
-    assert_eq!(resp["value"], tricky);
+    assert_eq!(resp["value"], "line1line2 \"quoted\" 'single' \\ tail");
 
     // Full path on a textarea: the trailing \n types as Enter and the
     // newline lands in the value (Chrome's default action).

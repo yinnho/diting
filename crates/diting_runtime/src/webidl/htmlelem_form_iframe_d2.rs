@@ -49,6 +49,52 @@ pub(crate) fn htmlelem_form_iframe_external_refs() -> [RawCb; 20] {
 
 // ---------- Form encoding & _navigateFormSubmit -----------------------------
 
+fn collect_form_associated_controls<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    form: Local<'_, v8::Object>,
+    selector: &str,
+) -> Local<'s, v8::Array> {
+    let form_nid = get_prop(scope, form, "_nid").and_then(|v| v.int32_value(scope));
+    let root = call_method(scope, form, "getRootNode", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
+        .unwrap_or(form);
+    let qsel = v8_str(scope, selector);
+    let out = v8::Array::new(scope, 0);
+    let Some(cands) = call_method(scope, root, "querySelectorAll", &[qsel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return out;
+    };
+    let len = get_prop(scope, cands, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let mut out_i = 0u32;
+    for i in 0..len {
+        let Some(ctrl) = cands
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let owner = super::html_input_sanitize_d1n::resolve_control_form_owner(scope, global, ctrl);
+        let matches_form = if owner.strict_equals(form.into()) {
+            true
+        } else if let (Some(fnid), Ok(owner_obj)) = (form_nid, Local::<v8::Object>::try_from(owner))
+        {
+            get_prop(scope, owner_obj, "_nid").and_then(|v| v.int32_value(scope)) == Some(fnid)
+        } else {
+            false
+        };
+        if matches_form {
+            out.set_index(scope, out_i, ctrl.into());
+            out_i += 1;
+        }
+    }
+    out
+}
+
 fn base64_encode(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -216,12 +262,9 @@ fn navigate_form_submit(
     let target_url =
         resolve_url_against(scope, global, &action, &base_url).unwrap_or_else(|| action.clone());
 
-    let qsel = v8_str(scope, "input, select, textarea, button");
-    let Some(fields) = call_method(scope, el, "querySelectorAll", &[qsel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
+    let fields: Local<v8::Object> =
+        collect_form_associated_controls(scope, global, el, "input, select, textarea, button")
+            .into();
     let flen = get_prop(scope, fields, "length")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
@@ -454,16 +497,20 @@ unsafe extern "C" fn cb_form_elements_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let sel = v8_str(
+    let global = scope.get_current_context().global(scope);
+    let nl = collect_form_associated_controls(
         scope,
+        global,
+        args.this(),
         "input, select, textarea, button, fieldset, output, object",
     );
-    let Some(nl) = call_method(scope, args.this(), "querySelectorAll", &[sel.into()]) else {
-        return;
-    };
     let kind = v8_str(scope, "controls");
-    let global = scope.get_current_context().global(scope);
-    if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[nl, kind.into()]) {
+    if let Some(col) = call_global(
+        scope,
+        global,
+        "__diting_mkCollection",
+        &[nl.into(), kind.into()],
+    ) {
         rv.set(col);
     }
 }
@@ -688,6 +735,40 @@ unsafe extern "C" fn cb_form_reset(info: *const FunctionCallbackInfo) {
     }
 }
 
+thread_local! {
+    static FORM_PX_ACTIVE: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct FormPxGuard(Option<i32>);
+
+impl FormPxGuard {
+    fn enter(nid: Option<i32>) -> Option<Self> {
+        let Some(id) = nid else {
+            return Some(Self(None));
+        };
+        let already = FORM_PX_ACTIVE.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.contains(&id) {
+                true
+            } else {
+                v.push(id);
+                false
+            }
+        });
+        (!already).then_some(Self(Some(id)))
+    }
+}
+
+impl Drop for FormPxGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            FORM_PX_ACTIVE.with(|c| {
+                c.borrow_mut().retain(|&x| x != id);
+            });
+        }
+    }
+}
+
 unsafe extern "C" fn cb_form_px_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -707,6 +788,11 @@ unsafe extern "C" fn cb_form_px_get(info: *const FunctionCallbackInfo) {
         rv.set(v);
         return;
     }
+    let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+    let Some(_guard) = FormPxGuard::enter(fnid) else {
+        rv.set_undefined();
+        return;
+    };
     if let Some(els) =
         get_prop(scope, target, "elements").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -738,6 +824,11 @@ unsafe extern "C" fn cb_form_px_has(info: *const FunctionCallbackInfo) {
         rv.set_bool(false);
         return;
     }
+    let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+    let Some(_guard) = FormPxGuard::enter(fnid) else {
+        rv.set_bool(false);
+        return;
+    };
     let hit = get_prop(scope, target, "elements")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|els| call_method(scope, els, "namedItem", &[prop]))

@@ -324,6 +324,16 @@ fn iso_week1_monday_ms(y: i64) -> i64 {
     (jan4_days - dow) * 86_400_000
 }
 
+fn iso_weeks_in_year(y: i64) -> u32 {
+    let p =
+        |yy: i64| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
+    if p(y) == 4 || p(y - 1) == 3 {
+        53
+    } else {
+        52
+    }
+}
+
 fn parse_u32_exact(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
     if s.len() < min_len || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -368,13 +378,17 @@ fn parse_date_part(s: &str) -> Option<(i64, u32, u32)> {
     let ys = parts.next()?;
     let ms = parts.next()?;
     let ds = parts.next()?;
-    if parts.next().is_some() || ys.len() < 4 || !ys.bytes().all(|b| b.is_ascii_digit()) {
+    if parts.next().is_some()
+        || ys.len() < 4
+        || ys.len() > 6
+        || !ys.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let y = ys.parse::<i64>().ok()?;
     let mo = parse_u32_exact(ms, 2, 2)?;
     let d = parse_u32_exact(ds, 2, 2)?;
-    if (1..=12).contains(&mo) && d >= 1 && d <= days_in_month(y, mo) {
+    if (1..=275_760).contains(&y) && (1..=12).contains(&mo) && d >= 1 && d <= days_in_month(y, mo) {
         Some((y, mo, d))
     } else {
         None
@@ -416,10 +430,10 @@ pub(super) unsafe extern "C" fn cb_input_parse_number(info: *const FunctionCallb
             let mut it = v.split('-');
             match (it.next(), it.next(), it.next()) {
                 (Some(ys), Some(ms), None)
-                    if ys.len() >= 4 && ys.bytes().all(|b| b.is_ascii_digit()) =>
+                    if (4..=6).contains(&ys.len()) && ys.bytes().all(|b| b.is_ascii_digit()) =>
                 {
                     if let (Ok(y), Some(mo)) = (ys.parse::<i64>(), parse_u32_exact(ms, 2, 2)) {
-                        if (1..=12).contains(&mo) {
+                        if (1..=275_760).contains(&y) && (1..=12).contains(&mo) {
                             ((y - 1970) * 12 + i64::from(mo - 1)) as f64
                         } else {
                             f64::NAN
@@ -432,9 +446,11 @@ pub(super) unsafe extern "C" fn cb_input_parse_number(info: *const FunctionCallb
             }
         }
         "week" => match v.split_once("-W") {
-            Some((ys, ws)) if ys.len() >= 4 && ys.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((ys, ws))
+                if (4..=6).contains(&ys.len()) && ys.bytes().all(|b| b.is_ascii_digit()) =>
+            {
                 if let (Ok(y), Some(w)) = (ys.parse::<i64>(), parse_u32_exact(ws, 2, 2)) {
-                    if (1..=53).contains(&w) {
+                    if (1..=275_760).contains(&y) && w >= 1 && w <= iso_weeks_in_year(y) {
                         (iso_week1_monday_ms(y) + i64::from(w - 1) * 604_800_000) as f64
                     } else {
                         f64::NAN
@@ -449,7 +465,7 @@ pub(super) unsafe extern "C" fn cb_input_parse_number(info: *const FunctionCallb
             Some((h, mi, s, ms)) => (((h * 60 + mi) * 60 + s) * 1000 + ms) as f64,
             None => f64::NAN,
         },
-        "datetime-local" => match v.split_once('T') {
+        "datetime-local" => match v.split_once('T').or_else(|| v.split_once(' ')) {
             Some((dp, tp)) => match (parse_date_part(dp), parse_time_part(tp)) {
                 (Some((y, mo, d)), Some((h, mi, s, ms))) => utc_ms(y, mo, d, h, mi, s, ms),
                 _ => f64::NAN,
@@ -572,13 +588,7 @@ pub fn install_html_input_conv(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     );
     let date_types = make_num_table(
         scope,
-        &[
-            ("date", 1.0),
-            ("month", 1.0),
-            ("week", 1.0),
-            ("time", 1.0),
-            ("datetime-local", 1.0),
-        ],
+        &[("date", 1.0), ("month", 1.0), ("week", 1.0), ("time", 1.0)],
     );
     let step_scale = make_num_table(
         scope,

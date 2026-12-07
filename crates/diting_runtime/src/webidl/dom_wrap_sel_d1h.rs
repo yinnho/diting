@@ -655,10 +655,18 @@ fn parse_time_part(s: &str) -> Option<String> {
     if b.len() == 8 {
         return Some(norm_time(hh, mm, Some(ss), None));
     }
-    if b[8] != b'.' || b.len() == 9 || !b[9..].iter().all(|c| c.is_ascii_digit()) {
+    if b[8] != b'.' || b.len() == 9 || b.len() > 12 || !b[9..].iter().all(|c| c.is_ascii_digit()) {
         return None;
     }
     Some(norm_time(hh, mm, Some(ss), Some(&s[8..])))
+}
+
+fn parse_year_digits(s: &str) -> Option<i32> {
+    if !(4..=6).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y = s.parse::<i32>().ok()?;
+    (1..=275_760).contains(&y).then_some(y)
 }
 
 fn sanitize_date_str(ty: &str, raw: &str) -> String {
@@ -667,14 +675,15 @@ fn sanitize_date_str(ty: &str, raw: &str) -> String {
     }
     match ty {
         "date" => {
-            let b = raw.as_bytes();
-            if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+            let mut it = raw.split('-');
+            let (Some(ys), Some(ms), Some(ds), None) = (it.next(), it.next(), it.next(), it.next())
+            else {
                 return String::new();
-            }
+            };
             let (Some(y), Some(mo), Some(d)) = (
-                parse_digits(&raw[0..4], 4),
-                parse_digits(&raw[5..7], 2),
-                parse_digits(&raw[8..10], 2),
+                parse_year_digits(ys),
+                parse_digits(ms, 2),
+                parse_digits(ds, 2),
             ) else {
                 return String::new();
             };
@@ -685,12 +694,11 @@ fn sanitize_date_str(ty: &str, raw: &str) -> String {
             }
         }
         "month" => {
-            let b = raw.as_bytes();
-            if b.len() != 7 || b[4] != b'-' {
+            let mut it = raw.split('-');
+            let (Some(ys), Some(ms), None) = (it.next(), it.next(), it.next()) else {
                 return String::new();
-            }
-            let (Some(_), Some(mo)) = (parse_digits(&raw[0..4], 4), parse_digits(&raw[5..7], 2))
-            else {
+            };
+            let (Some(_), Some(mo)) = (parse_year_digits(ys), parse_digits(ms, 2)) else {
                 return String::new();
             };
             if (1..=12).contains(&mo) {
@@ -700,12 +708,10 @@ fn sanitize_date_str(ty: &str, raw: &str) -> String {
             }
         }
         "week" => {
-            let b = raw.as_bytes();
-            if b.len() != 8 || b[4] != b'-' || b[5] != b'W' {
+            let Some((ys, ws)) = raw.split_once("-W") else {
                 return String::new();
-            }
-            let (Some(y), Some(w)) = (parse_digits(&raw[0..4], 4), parse_digits(&raw[6..8], 2))
-            else {
+            };
+            let (Some(y), Some(w)) = (parse_year_digits(ys), parse_digits(ws, 2)) else {
                 return String::new();
             };
             if w >= 1 && w <= iso_weeks_in_year(y) {
@@ -716,15 +722,14 @@ fn sanitize_date_str(ty: &str, raw: &str) -> String {
         }
         "time" => parse_time_part(raw).unwrap_or_default(),
         "datetime-local" => {
-            let b = raw.as_bytes();
-            if b.len() < 16 || (b[10] != b'T' && b[10] != b' ') {
+            let Some((date_part, time_part)) = raw.split_once('T').or_else(|| raw.split_once(' '))
+            else {
                 return String::new();
-            }
-            let date_part = &raw[0..10];
+            };
             if sanitize_date_str("date", date_part).is_empty() {
                 return String::new();
             }
-            match parse_time_part(&raw[11..]) {
+            match parse_time_part(time_part) {
                 Some(t) => format!("{date_part}T{t}"),
                 None => String::new(),
             }

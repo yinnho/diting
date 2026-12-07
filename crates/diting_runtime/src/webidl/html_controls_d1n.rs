@@ -216,6 +216,8 @@ fn step_by(
     }
 }
 
+use super::html_input_sanitize_d1n::{resolve_control_form_owner, sanitize_input_value_mode};
+
 unsafe extern "C" fn cb_ctrl_form(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -223,26 +225,7 @@ unsafe extern "C" fn cb_ctrl_form(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(nid) = get_prop(scope, args.this(), "_nid") else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    let Some(ops) = ops_obj(scope, global) else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    let fk = v8_str(scope, "form");
-    let a = call_method(scope, ops, "op_ancestor_local_name", &[nid, fk.into()])
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    if a >= 0 {
-        let av = v8::Integer::new(scope, a);
-        if let Some(w) = call_global(scope, global, "_wrap", &[av.into()]) {
-            rv.set(w);
-            return;
-        }
-    }
-    rv.set(v8::null(scope).into());
+    rv.set(resolve_control_form_owner(scope, global, args.this()));
 }
 
 unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
@@ -415,11 +398,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         }
         2 => {
             // HTMLInputElement get value
-            let tk = v8_str(scope, "type");
-            let itype = call_method(scope, this, "getAttribute", &[tk.into()])
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-                .unwrap_or_default();
+            let itype = input_type(scope, this);
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             if itype == "file" {
                 if let Some(fi) = get_prop(scope, global, "_fileInputs")
@@ -449,17 +428,20 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 rv.set(v8_str(scope, "").into());
                 return;
             }
-            if let Some(ops) = ops_obj(scope, global) {
-                if let Some(live) = call_method(scope, ops, "op_get_live_value", &[nid]) {
-                    if !live.is_null() {
-                        rv.set(live);
-                        return;
-                    }
-                }
-            }
             let vk = v8_str(scope, "value");
             let attr = call_method(scope, this, "getAttribute", &[vk.into()])
                 .unwrap_or_else(|| v8::null(scope).into());
+            if matches!(
+                itype.as_str(),
+                "hidden" | "submit" | "image" | "reset" | "button"
+            ) {
+                if !attr.is_null() {
+                    rv.set(attr);
+                } else {
+                    rv.set(v8_str(scope, "").into());
+                }
+                return;
+            }
             if itype == "checkbox" || itype == "radio" {
                 if !attr.is_null() {
                     rv.set(attr);
@@ -468,38 +450,39 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            if is_date_value_type(&itype) {
-                let ts = v8_str(scope, &itype);
-                let av = if attr.boolean_value(scope) {
-                    attr
-                } else {
-                    v8_str(scope, "").into()
-                };
-                if let Some(clean) =
-                    call_global(scope, global, "_ns_sanitizeDateValue", &[ts.into(), av])
-                {
-                    rv.set(clean);
-                    return;
+            if let Some(ops) = ops_obj(scope, global) {
+                if let Some(live) = call_method(scope, ops, "op_get_live_value", &[nid]) {
+                    if !live.is_null() {
+                        let live_s = live.to_rust_string_lossy(scope);
+                        let clean = sanitize_input_value_mode(scope, global, this, &itype, &live_s);
+                        rv.set(v8_str(scope, &clean).into());
+                        return;
+                    }
                 }
             }
-            if attr.boolean_value(scope) {
-                rv.set(attr);
+            let raw_attr = if !attr.is_null() && !attr.is_undefined() {
+                attr.to_rust_string_lossy(scope)
             } else {
-                rv.set(v8_str(scope, "").into());
-            }
+                String::new()
+            };
+            let clean = sanitize_input_value_mode(scope, global, this, &itype, &raw_attr);
+            rv.set(v8_str(scope, &clean).into());
         }
         3 => {
-            // HTMLInputElement set value
+            // HTMLInputElement set value ([LegacyNullToEmptyString])
             let v = args.get(0);
-            let tk = v8_str(scope, "type");
-            let itype = call_method(scope, this, "getAttribute", &[tk.into()])
-                .filter(|x| x.boolean_value(scope))
-                .map(|x| x.to_rust_string_lossy(scope).to_ascii_lowercase())
-                .unwrap_or_default();
+            let raw_s = if v.is_null() {
+                String::new()
+            } else {
+                match v.to_string(scope) {
+                    Some(s) => s.to_rust_string_lossy(scope),
+                    None => return,
+                }
+            };
+            let itype = input_type(scope, this);
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             if itype == "file" {
-                let sv = v.to_rust_string_lossy(scope);
-                if sv.is_empty() {
+                if raw_s.is_empty() {
                     if let Some(fi) = get_prop(scope, global, "_fileInputs")
                         .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                     {
@@ -514,18 +497,19 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
+            if matches!(
+                itype.as_str(),
+                "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio"
+            ) {
+                let vk = v8_str(scope, "value");
+                let sv = v8_str(scope, &raw_s);
+                let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv.into()]);
+                return;
+            }
             if is_date_value_type(&itype) {
-                let raw_s = v.to_rust_string_lossy(scope);
-                let ts = v8_str(scope, &itype);
                 let raw_js = v8_str(scope, &raw_s);
-                let clean = call_global(
-                    scope,
-                    global,
-                    "_ns_sanitizeDateValue",
-                    &[ts.into(), raw_js.into()],
-                )
-                .unwrap_or_else(|| v8_str(scope, "").into());
-                let clean_s = clean.to_rust_string_lossy(scope);
+                let clean_s = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
+                let clean = v8_str(scope, &clean_s);
                 if let Some(dd) = get_prop(scope, global, "_ns_dateDraft")
                     .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                 {
@@ -537,7 +521,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 }
                 bump_mutation_epoch(scope, global);
                 if let Some(ops) = ops_obj(scope, global) {
-                    let _ = call_method(scope, ops, "op_set_live_value", &[nid, clean]);
+                    let _ = call_method(scope, ops, "op_set_live_value", &[nid, clean.into()]);
                 }
                 let raw_len = raw_s.encode_utf16().count() as u32;
                 let lv = v8::Integer::new_from_unsigned(scope, raw_len);
@@ -554,11 +538,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
                 return;
             }
-            let shown = if v.is_null() {
-                String::new()
-            } else {
-                v.to_rust_string_lossy(scope)
-            };
+            let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
             bump_mutation_epoch(scope, global);
             let shown_js = v8_str(scope, &shown);
             if let Some(ops) = ops_obj(scope, global) {

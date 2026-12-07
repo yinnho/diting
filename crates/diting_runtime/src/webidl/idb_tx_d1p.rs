@@ -234,6 +234,13 @@ unsafe extern "C" fn cb_idb_complete_mt(info: *const FunctionCallbackInfo) {
     }
     let tru = v8::Boolean::new(scope, true);
     set_prop(scope, t, "done", tru.into());
+    if get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "readwrite") {
+        if let Some(rec) =
+            get_prop(scope, t, "rec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            super::idb_range_d1p::idb_persist_meta(scope, global, rec);
+        }
+    }
     if let Some(ev) = idb_new_event(scope, global, "complete", false, false) {
         idb_fire(scope, tx, ev);
     }

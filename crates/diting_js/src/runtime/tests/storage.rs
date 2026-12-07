@@ -821,3 +821,285 @@ async fn idb_metadata_is_isolated_from_local_storage_and_clear() {
     assert_eq!(v["reopenVersion"], 4, "{v}");
     assert_eq!(v["hasStore"], true, "{v}");
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn round22_idb_records_autoincrement_blobs_files_and_cycles_persist_across_realms() {
+    let _ephemeral = diting_env::env_knobs::EPHEMERAL_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("diting-r22-idb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("DITING_STORAGE_DIR", &dir);
+    crate::ops::reset_local_storage_for_tests();
+
+    {
+        let mut rt1 = setup_runtime("<html><body></body></html>");
+        rt1.evaluate(
+            r#"
+            globalThis.__r22_wrote = false;
+            const req = indexedDB.open('r22_persist_db', 2);
+            req.onupgradeneeded = function (e) {
+              const db = e.target.result;
+              const docs = db.createObjectStore('docs', { keyPath: 'id', autoIncrement: true });
+              docs.createIndex('byTag', 'tag', { unique: false });
+              db.createObjectStore('kv');
+            };
+            req.onsuccess = function (e) {
+              const db = e.target.result;
+              const tx = db.transaction(['docs', 'kv'], 'readwrite');
+              const docs = tx.objectStore('docs');
+              const kv = tx.objectStore('kv');
+              const buf = new ArrayBuffer(8);
+              const u8 = new Uint8Array(buf, 0, 4);
+              u8.set([10, 20, 30, 40]);
+              const dv = new DataView(buf, 4, 4);
+              dv.setUint32(0, 0x11223344, false);
+
+              const cyc = { tag: 'alpha', negZero: -0, nanVal: NaN, big: 9007199254740993n };
+              cyc.self = cyc;
+
+              docs.add(cyc);
+              docs.add({
+                tag: 'beta',
+                blob: new Blob(['hello-blob'], { type: 'text/plain' }),
+                file: new File(['file-payload'], 'memo.md', { type: 'text/markdown', lastModified: 1700000000123 }),
+                u8,
+                dv,
+                map: new Map([['k1', 42]]),
+                set: new Set(['s1', 's2']),
+                when: new Date(1710000000000),
+                rx: /abc+/gi,
+              });
+              kv.put('out-of-line-ok', ['compound', 7]);
+
+              tx.oncomplete = function () {
+                const txAbort = db.transaction(['docs', 'kv'], 'readwrite');
+                txAbort.objectStore('docs').add({ tag: 'ghost' });
+                txAbort.objectStore('kv').put('should-not-persist', 'aborted');
+                txAbort.onabort = function () {
+                  db.close();
+                  globalThis.__r22_wrote = true;
+                };
+                txAbort.abort();
+              };
+            };
+            "#,
+        )
+        .unwrap();
+        let _ = rt1.run_event_loop_bounded(400).await;
+        assert_eq!(
+            rt1.evaluate("globalThis.__r22_wrote").unwrap(),
+            serde_json::json!(true)
+        );
+        crate::ops::flush_local_storage_now();
+    }
+
+    // Drop in-memory mirrors to simulate full process restart.
+    crate::ops::reset_local_storage_for_tests();
+
+    let mut rt2 = setup_runtime("<html><body></body></html>");
+    rt2.evaluate(
+        r#"
+        globalThis.__r22_read = null;
+        const req2 = indexedDB.open('r22_persist_db');
+        req2.onsuccess = function (e) {
+          const db = e.target.result;
+          const tx = db.transaction(['docs', 'kv'], 'readwrite');
+          const docs = tx.objectStore('docs');
+          const kv = tx.objectStore('kv');
+          let d1, d2, kvOk, kvAborted, nextId, idxHit;
+          docs.get(1).onsuccess = ev => { d1 = ev.target.result; };
+          docs.get(2).onsuccess = ev => { d2 = ev.target.result; };
+          docs.index('byTag').get('beta').onsuccess = ev => { idxHit = ev.target.result; };
+          kv.get(['compound', 7]).onsuccess = ev => { kvOk = ev.target.result; };
+          kv.get('aborted').onsuccess = ev => { kvAborted = ev.target.result; };
+          docs.add({ tag: 'gamma' }).onsuccess = ev => { nextId = ev.target.result; };
+          tx.oncomplete = async function () {
+            const blobText = await d2.blob.text();
+            const fileText = await d2.file.text();
+            globalThis.__r22_read = JSON.stringify({
+              ver: db.version,
+              d1Id: d1.id,
+              d1Cycle: d1.self === d1,
+              d1NegZero: Object.is(d1.negZero, -0),
+              d1Nan: Number.isNaN(d1.nanVal),
+              d1Big: String(d1.big),
+              isBlob: d2.blob instanceof Blob,
+              blobType: d2.blob.type,
+              blobText,
+              isFile: d2.file instanceof File,
+              fileName: d2.file.name,
+              fileType: d2.file.type,
+              fileLm: d2.file.lastModified,
+              fileText,
+              sharedBuf: d2.u8.buffer === d2.dv.buffer,
+              u8Arr: Array.from(d2.u8),
+              dvU32: d2.dv.getUint32(0, false),
+              mapVal: d2.map.get('k1'),
+              setArr: Array.from(d2.set),
+              whenMs: d2.when.getTime(),
+              rxStr: String(d2.rx),
+              idxId: idxHit && idxHit.id,
+              kvOk,
+              kvAbortedUndef: kvAborted === undefined,
+              nextId,
+            });
+            db.close();
+          };
+        };
+        "#,
+    )
+    .unwrap();
+    let _ = rt2.run_event_loop_bounded(400).await;
+    let raw = rt2.evaluate("globalThis.__r22_read").unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(v["ver"], 2, "{v}");
+    assert_eq!(v["d1Id"], 1, "{v}");
+    assert_eq!(v["d1Cycle"], true, "{v}");
+    assert_eq!(v["d1NegZero"], true, "{v}");
+    assert_eq!(v["d1Nan"], true, "{v}");
+    assert_eq!(v["d1Big"], "9007199254740993", "{v}");
+    assert_eq!(v["isBlob"], true, "{v}");
+    assert_eq!(v["blobType"], "text/plain", "{v}");
+    assert_eq!(v["blobText"], "hello-blob", "{v}");
+    assert_eq!(v["isFile"], true, "{v}");
+    assert_eq!(v["fileName"], "memo.md", "{v}");
+    assert_eq!(v["fileType"], "text/markdown", "{v}");
+    assert_eq!(v["fileLm"], 1700000000123i64, "{v}");
+    assert_eq!(v["fileText"], "file-payload", "{v}");
+    assert_eq!(v["sharedBuf"], true, "{v}");
+    assert_eq!(v["u8Arr"], serde_json::json!([10, 20, 30, 40]), "{v}");
+    assert_eq!(v["dvU32"], 0x11223344, "{v}");
+    assert_eq!(v["mapVal"], 42, "{v}");
+    assert_eq!(v["setArr"], serde_json::json!(["s1", "s2"]), "{v}");
+    assert_eq!(v["whenMs"], 1710000000000i64, "{v}");
+    assert_eq!(v["rxStr"], "/abc+/gi", "{v}");
+    assert_eq!(v["idxId"], 2, "{v}");
+    assert_eq!(v["kvOk"], "out-of-line-ok", "{v}");
+    assert_eq!(v["kvAbortedUndef"], true, "{v}");
+    assert_eq!(v["nextId"], 3, "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
+    let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rt = setup_runtime(
+        r#"<html><body>
+            <iframe id="same" src="about:blank"></iframe>
+            <iframe id="xo" src="about:blank"></iframe>
+            <iframe id="sb" sandbox="allow-scripts" src="about:blank"></iframe>
+            <iframe id="sb_ok" sandbox="allow-scripts allow-same-origin" src="about:blank"></iframe>
+            <iframe id="dt" src="about:blank"></iframe>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"
+            return (function () {
+              localStorage.clear();
+              sessionStorage.clear();
+              const sameEl = document.getElementById('same');
+              const xoEl = document.getElementById('xo');
+              const sbEl = document.getElementById('sb');
+              const sbOkEl = document.getElementById('sb_ok');
+              const dtEl = document.getElementById('dt');
+
+              // Touch contentWindow to initialize _iframeWin on each frame.
+              const sameWin = sameEl.contentWindow;
+              const xoRealWin = xoEl._iframeWin || xoEl.contentWindow;
+              xoRealWin._url = 'https://third-party.example/widget';
+              const sbWin = sbEl._iframeWin || sbEl.contentWindow;
+              const sbOkWin = sbOkEl.contentWindow;
+              const dtWin = dtEl._iframeWin || dtEl.contentWindow;
+              dtWin._url = 'data:text/html,<h1>opaque</h1>';
+
+              const topEvents = [];
+              const sameEvents = [];
+              const xoEvents = [];
+              window.addEventListener('storage', e => topEvents.push([e.key, e.newValue, e.storageArea === localStorage, e.storageArea === sessionStorage]));
+              sameWin.addEventListener('storage', e => sameEvents.push([e.key, e.newValue, e.storageArea === sameWin.localStorage, e.storageArea === sameWin.sessionStorage]));
+              xoRealWin.addEventListener('storage', e => xoEvents.push([e.key, e.newValue]));
+
+              // 1. Same-origin frame shares data but has distinct Storage instances & receives events for BOTH local & session storage.
+              localStorage.setItem('shared_l', 'L1');
+              sessionStorage.setItem('shared_s', 'S1');
+
+              // 2. Cross-origin frame has partitioned storage & zero cross-origin StorageEvent leaks either way.
+              xoRealWin.localStorage.setItem('xo_only', 'X1');
+              xoRealWin.sessionStorage.setItem('xo_sess', 'XS1');
+
+              // 3. Sandboxed without allow-same-origin and data: frames throw SecurityError.
+              function errName(fn) {
+                try { fn(); return 'NONE'; } catch (e) { return e && e.name || 'ERR'; }
+              }
+              const sbLocalErr = errName(() => sbWin.localStorage);
+              const sbSessErr = errName(() => sbWin.sessionStorage);
+              const dtLocalErr = errName(() => dtWin.localStorage);
+              const dtSessErr = errName(() => dtWin.sessionStorage);
+              const sbOkVal = sbOkWin.localStorage.getItem('shared_l');
+
+              // 4. 5 MiB UTF-16 quota enforcement (2,621,440 UTF-16 code units = 5,242,880 bytes).
+              const eventsBeforeQuota = sameEvents.length;
+              const bigChunk = 'a'.repeat(2_621_400);
+              sessionStorage.setItem('big', bigChunk);
+              const quotaErr = errName(() => sessionStorage.setItem('overflow', 'x'.repeat(100)));
+              const eventsAfterFailedQuota = sameEvents.length - 1; // +1 for 'big', +0 for 'overflow'
+
+              return JSON.stringify({
+                distinctLocalObj: sameWin.localStorage !== window.localStorage,
+                distinctSessObj: sameWin.sessionStorage !== window.sessionStorage,
+                sameSeesLocal: sameWin.localStorage.getItem('shared_l'),
+                sameSeesSess: sameWin.sessionStorage.getItem('shared_s'),
+                xoIsolatedFromTopLocal: xoRealWin.localStorage.getItem('shared_l'),
+                xoIsolatedFromTopSess: xoRealWin.sessionStorage.getItem('shared_s'),
+                topIsolatedFromXo: localStorage.getItem('xo_only'),
+                sameEventsFirstTwo: sameEvents.slice(0, 2),
+                xoEventCount: xoEvents.length,
+                topEventCount: topEvents.length,
+                sbLocalErr,
+                sbSessErr,
+                dtLocalErr,
+                dtSessErr,
+                sbOkVal,
+                quotaErr,
+                overflowMissing: sessionStorage.getItem('overflow'),
+                bigIntact: sessionStorage.getItem('big').length,
+                noEventOnQuotaFail: eventsAfterFailedQuota === eventsBeforeQuota,
+              });
+            })()
+            "#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["distinctLocalObj"], true, "{v}");
+    assert_eq!(v["distinctSessObj"], true, "{v}");
+    assert_eq!(v["sameSeesLocal"], "L1", "{v}");
+    assert_eq!(v["sameSeesSess"], "S1", "{v}");
+    assert!(v["xoIsolatedFromTopLocal"].is_null(), "{v}");
+    assert!(v["xoIsolatedFromTopSess"].is_null(), "{v}");
+    assert!(v["topIsolatedFromXo"].is_null(), "{v}");
+    assert_eq!(
+        v["sameEventsFirstTwo"],
+        serde_json::json!([
+            ["shared_l", "L1", true, false],
+            ["shared_s", "S1", false, true]
+        ]),
+        "{v}"
+    );
+    assert_eq!(v["xoEventCount"], 0, "{v}");
+    assert_eq!(v["topEventCount"], 0, "{v}");
+    assert_eq!(v["sbLocalErr"], "SecurityError", "{v}");
+    assert_eq!(v["sbSessErr"], "SecurityError", "{v}");
+    assert_eq!(v["dtLocalErr"], "SecurityError", "{v}");
+    assert_eq!(v["dtSessErr"], "SecurityError", "{v}");
+    assert_eq!(v["sbOkVal"], "L1", "{v}");
+    assert_eq!(v["quotaErr"], "QuotaExceededError", "{v}");
+    assert!(v["overflowMissing"].is_null(), "{v}");
+    assert_eq!(v["bigIntact"], 2_621_400, "{v}");
+    assert_eq!(v["noEventOnQuotaFail"], true, "{v}");
+}

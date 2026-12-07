@@ -717,12 +717,44 @@ pub(super) fn idb_persist_meta(
                     j += 2;
                 }
             }
-            let srow = v8::Array::new(tc, 4);
+            let seq = get_prop(tc, st, "seq").unwrap_or_else(|| v8::Number::new(tc, 0.0).into());
+            let rows_out = v8::Array::new(tc, 0);
+            if let Some(data_map) =
+                get_prop(tc, st, "data").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            {
+                let da = data_map.as_array(tc);
+                let mut rj = 0u32;
+                let mut r_idx = 0u32;
+                while rj + 1 < da.length() {
+                    if let (Some(enc_k), Some(row_obj)) = (
+                        da.get_index(tc, rj),
+                        da.get_index(tc, rj + 1)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    ) {
+                        let rk = get_prop(tc, row_obj, "key")
+                            .unwrap_or_else(|| v8::undefined(tc).into());
+                        let rv = get_prop(tc, row_obj, "value")
+                            .unwrap_or_else(|| v8::undefined(tc).into());
+                        let sk = super::idb_persist_d1p::idb_serialize_value(tc, global, rk);
+                        let sv = super::idb_persist_d1p::idb_serialize_value(tc, global, rv);
+                        let rrow = v8::Array::new(tc, 3);
+                        rrow.set_index(tc, 0, enc_k);
+                        rrow.set_index(tc, 1, sk);
+                        rrow.set_index(tc, 2, sv);
+                        rows_out.set_index(tc, r_idx, rrow.into());
+                        r_idx += 1;
+                    }
+                    rj += 2;
+                }
+            }
+            let srow = v8::Array::new(tc, 6);
             srow.set_index(tc, 0, nm);
             srow.set_index(tc, 1, kp);
             let aiv = v8::Integer::new(tc, ai);
             srow.set_index(tc, 2, aiv.into());
             srow.set_index(tc, 3, ix_out.into());
+            srow.set_index(tc, 4, seq);
+            srow.set_index(tc, 5, rows_out.into());
             stores_out.set_index(tc, out_i, srow.into());
             out_i += 1;
         }
@@ -839,6 +871,52 @@ pub(super) fn idb_record<'s>(
                                         set_prop(tc, irec, "multiEntry", meb.into());
                                         let _ = ixs.set(tc, iname, irec.into());
                                     }
+                                }
+                            }
+                            if let Some(seq_n) = s
+                                .get_index(tc, 4)
+                                .and_then(|v| v.number_value(tc))
+                                .filter(|n| n.is_finite() && *n >= 0.0)
+                            {
+                                let sq = v8::Number::new(tc, seq_n.floor());
+                                set_prop(tc, sr, "seq", sq.into());
+                            }
+                            if let (Some(data_map), Some(ra)) = (
+                                get_prop(tc, sr, "data")
+                                    .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+                                s.get_index(tc, 5)
+                                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                            ) {
+                                for rj in 0..ra.length() {
+                                    let Some(rrow) = ra
+                                        .get_index(tc, rj)
+                                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    let (Some(enc_v), Some(sk), Some(sv)) = (
+                                        rrow.get_index(tc, 0),
+                                        rrow.get_index(tc, 1),
+                                        rrow.get_index(tc, 2),
+                                    ) else {
+                                        continue;
+                                    };
+                                    let k = super::idb_persist_d1p::idb_deserialize_value(
+                                        tc, global, sk,
+                                    );
+                                    let v = super::idb_persist_d1p::idb_deserialize_value(
+                                        tc, global, sv,
+                                    );
+                                    let row = v8::Object::new(tc);
+                                    set_prop(tc, row, "key", k);
+                                    set_prop(tc, row, "value", v);
+                                    let enc_k: Local<v8::Value> = if enc_v.is_string() {
+                                        enc_v
+                                    } else {
+                                        let enc_s = super::idb_keys_d1p::idb_enc(tc, k);
+                                        v8_str(tc, &enc_s).into()
+                                    };
+                                    let _ = data_map.set(tc, enc_k, row.into());
                                 }
                             }
                             let sn_v = v8_str(tc, &snm);

@@ -100,7 +100,7 @@ pub(super) fn get_or_create_iframe_scope_proxy<'s>(
                             return d !== undefined;
                         }
                         if (!Reflect.has(t, k)) return false;
-                        if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent') {
+                        if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent' || k === 'localStorage' || k === 'sessionStorage') {
                             return true;
                         }
                         return !(k in host) || Reflect.get(t, k, t) !== host[k];
@@ -403,8 +403,6 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         "navigator",
         "screen",
         "devicePixelRatio",
-        "localStorage",
-        "sessionStorage",
         "performance",
         "crypto",
         "console",
@@ -446,6 +444,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
 
     let loc = make_frame_location(scope, global, this, owner_el);
     set_prop(scope, this, "location", loc.into());
+    super::storage_api::install_window_storage_accessors(scope, global, this);
     let hist = make_frame_history(scope, global, this);
     set_prop(scope, this, "history", hist.into());
 

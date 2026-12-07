@@ -1177,3 +1177,227 @@ async fn htmlform_behaviors_match_chrome_truth() {
         bad.join("\n")
     );
 }
+
+#[test]
+fn round22_form_owner_attr_input_value_modes_sanitization_and_temporal_validation() {
+    let mut rt = setup_runtime(
+        r#"<html><body>
+            <div id="not_a_form"></div>
+            <form id="f1">
+                <input id="inside" name="in_a" value="inside_val">
+                <input id="disassoc_empty" name="skip1" form="" value="no1">
+                <input id="disassoc_div" name="skip2" form="not_a_form" value="no2">
+                <input id="to_f2" name="moved" form="f2" value="for_f2">
+            </form>
+            <form id="f2"></form>
+            <input id="ext_in" name="ext_a" form="f1" value="ext_val" required>
+            <textarea id="ext_ta" name="ext_t" form="f1">hello</textarea>
+            <button id="ext_btn" type="submit" form="f1">Go</button>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"
+            return (function () {
+              const f1 = document.getElementById('f1');
+              const f2 = document.getElementById('f2');
+              const extIn = document.getElementById('ext_in');
+              const fd1 = Array.from(new FormData(f1).entries());
+              const fd2 = Array.from(new FormData(f2).entries());
+              extIn.value = '';
+              const validWhenExtEmpty = f1.checkValidity();
+              f1.reset();
+              const restoredAfterReset = extIn.value;
+
+              // Value modes & sanitization
+              const hid = document.createElement('input');
+              hid.type = 'hidden';
+              hid.value = 'h1';
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              const cbDefault = cb.value;
+              cb.value = 'custom_cb';
+
+              const txt = document.createElement('input');
+              txt.type = 'text';
+              txt.value = 'a\r\nb\nc';
+
+              const urlIn = document.createElement('input');
+              urlIn.type = 'url';
+              urlIn.value = '  \nhttps://example.com/p\r\n  ';
+
+              const emIn = document.createElement('input');
+              emIn.type = 'email';
+              emIn.multiple = true;
+              emIn.value = ' a@b.co , \n c@d.org \r ';
+
+              const numIn = document.createElement('input');
+              numIn.type = 'number';
+              numIn.value = 'not-a-num';
+              const numBad = numIn.value;
+              numIn.value = '-12.5e2';
+              const numGood = numIn.value;
+
+              const rng = document.createElement('input');
+              rng.type = 'range';
+              const rngDefault = rng.value;
+              rng.min = '10';
+              rng.max = '20';
+              rng.value = '999';
+              const rngClamped = rng.value;
+
+              const col = document.createElement('input');
+              col.type = 'color';
+              const colDefault = col.value;
+              col.value = '#AAbbCC';
+              const colNorm = col.value;
+              col.value = 'red';
+              const colInvalid = col.value;
+
+              // datetime-local valueAsDate vs valueAsNumber
+              const dtl = document.createElement('input');
+              dtl.type = 'datetime-local';
+              dtl.value = '2024-03-15 09:30';
+              const dtlDateGet = dtl.valueAsDate;
+              let dtlDateSetErr = 'NONE';
+              try { dtl.valueAsDate = new Date(); } catch (e) { dtlDateSetErr = e.name; }
+
+              // Temporal calendar bounds & stepMismatch across month/week/time/datetime-local
+              const dBadYear = document.createElement('input');
+              dBadYear.type = 'date';
+              dBadYear.value = '0000-01-01';
+              const dBadFeb = document.createElement('input');
+              dBadFeb.type = 'date';
+              dBadFeb.value = '2025-02-29';
+              const dSixYear = document.createElement('input');
+              dSixYear.type = 'date';
+              dSixYear.value = '010000-01-01';
+
+              const w53Bad = document.createElement('input');
+              w53Bad.type = 'week';
+              w53Bad.value = '2025-W53';
+              const w53Good = document.createElement('input');
+              w53Good.type = 'week';
+              w53Good.value = '2020-W53';
+
+              const mStep = document.createElement('input');
+              mStep.type = 'month';
+              mStep.min = '2024-01';
+              mStep.step = '2';
+              mStep.value = '2024-02';
+
+              const wStep = document.createElement('input');
+              wStep.type = 'week';
+              wStep.min = '2024-W01';
+              wStep.step = '2';
+              wStep.value = '2024-W02';
+
+              const tStep = document.createElement('input');
+              tStep.type = 'time';
+              tStep.step = '120';
+              tStep.value = '00:01';
+
+              const dtlStep = document.createElement('input');
+              dtlStep.type = 'datetime-local';
+              dtlStep.step = '120';
+              dtlStep.value = '2024-01-01T00:01';
+
+              return JSON.stringify({
+                extOwner: extIn.form === f1,
+                emptyOwner: document.getElementById('disassoc_empty').form,
+                divOwner: document.getElementById('disassoc_div').form,
+                movedOwner: document.getElementById('to_f2').form === f2,
+                f1Ids: Array.from(f1.elements).map(e => e.id),
+                f2Ids: Array.from(f2.elements).map(e => e.id),
+                f1Len: f1.length,
+                fd1,
+                fd2,
+                validWhenExtEmpty,
+                restoredAfterReset,
+                hidAttr: hid.getAttribute('value'),
+                cbDefault,
+                cbAttr: cb.getAttribute('value'),
+                txtVal: txt.value,
+                urlVal: urlIn.value,
+                emVal: emIn.value,
+                numBad,
+                numGood,
+                rngDefault,
+                rngClamped,
+                colDefault,
+                colNorm,
+                colInvalid,
+                dtlNorm: dtl.value,
+                dtlDateGet,
+                dtlDateSetErr,
+                dtlNumFinite: Number.isFinite(dtl.valueAsNumber),
+                dBadYear: dBadYear.value,
+                dBadFeb: dBadFeb.value,
+                dSixYear: dSixYear.value,
+                w53Bad: w53Bad.value,
+                w53Good: w53Good.value,
+                stepMismatches: [
+                  mStep.validity.stepMismatch,
+                  wStep.validity.stepMismatch,
+                  tStep.validity.stepMismatch,
+                  dtlStep.validity.stepMismatch,
+                ],
+                tStepMsgHasNearest: tStep.validationMessage.includes('00:00') && tStep.validationMessage.includes('00:02'),
+              });
+            })()
+            "#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["extOwner"], true, "{v}");
+    assert!(v["emptyOwner"].is_null(), "{v}");
+    assert!(v["divOwner"].is_null(), "{v}");
+    assert_eq!(v["movedOwner"], true, "{v}");
+    assert_eq!(
+        v["f1Ids"],
+        serde_json::json!(["inside", "ext_in", "ext_ta", "ext_btn"]),
+        "{v}"
+    );
+    assert_eq!(v["f2Ids"], serde_json::json!(["to_f2"]), "{v}");
+    assert_eq!(v["f1Len"], 4, "{v}");
+    assert_eq!(
+        v["fd1"],
+        serde_json::json!([
+            ["in_a", "inside_val"],
+            ["ext_a", "ext_val"],
+            ["ext_t", "hello"]
+        ]),
+        "{v}"
+    );
+    assert_eq!(v["fd2"], serde_json::json!([["moved", "for_f2"]]), "{v}");
+    assert_eq!(v["validWhenExtEmpty"], false, "{v}");
+    assert_eq!(v["restoredAfterReset"], "ext_val", "{v}");
+    assert_eq!(v["hidAttr"], "h1", "{v}");
+    assert_eq!(v["cbDefault"], "on", "{v}");
+    assert_eq!(v["cbAttr"], "custom_cb", "{v}");
+    assert_eq!(v["txtVal"], "abc", "{v}");
+    assert_eq!(v["urlVal"], "https://example.com/p", "{v}");
+    assert_eq!(v["emVal"], "a@b.co,c@d.org", "{v}");
+    assert_eq!(v["numBad"], "", "{v}");
+    assert_eq!(v["numGood"], "-12.5e2", "{v}");
+    assert_eq!(v["rngDefault"], "50", "{v}");
+    assert_eq!(v["rngClamped"], "20", "{v}");
+    assert_eq!(v["colDefault"], "#000000", "{v}");
+    assert_eq!(v["colNorm"], "#aabbcc", "{v}");
+    assert_eq!(v["colInvalid"], "#000000", "{v}");
+    assert_eq!(v["dtlNorm"], "2024-03-15T09:30", "{v}");
+    assert!(v["dtlDateGet"].is_null(), "{v}");
+    assert_eq!(v["dtlDateSetErr"], "InvalidStateError", "{v}");
+    assert_eq!(v["dtlNumFinite"], true, "{v}");
+    assert_eq!(v["dBadYear"], "", "{v}");
+    assert_eq!(v["dBadFeb"], "", "{v}");
+    assert_eq!(v["dSixYear"], "010000-01-01", "{v}");
+    assert_eq!(v["w53Bad"], "", "{v}");
+    assert_eq!(v["w53Good"], "2020-W53", "{v}");
+    assert_eq!(
+        v["stepMismatches"],
+        serde_json::json!([true, true, true, true]),
+        "{v}"
+    );
+    assert_eq!(v["tStepMsgHasNearest"], true, "{v}");
+}
