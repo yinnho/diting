@@ -1150,6 +1150,33 @@ pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
 // 2: Keyframes appendRule(text)
 // 3: Keyframes deleteRule(sel)
 // 4: Keyframes findRule(sel)
+pub(super) fn detach_rule_tree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    rule_v: Local<'_, v8::Value>,
+    depth: u32,
+) {
+    if depth > 64 {
+        return;
+    }
+    let Some(rec) = get_rec(scope, global, slot, rule_v) else {
+        return;
+    };
+    let nl = v8::null(scope);
+    set_prop(scope, rec, "parent", nl.into());
+    set_prop(scope, rec, "sheet", nl.into());
+    if let Some(kids) =
+        get_prop(scope, rec, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..kids.length() {
+            if let Some(child) = kids.get_index(scope, i) {
+                detach_rule_tree(scope, global, slot, child, depth + 1);
+            }
+        }
+    }
+}
+
 pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -1265,9 +1292,13 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
                 );
                 return;
             }
+            let removed = kids.get_index(scope, idx);
             let iv = v8::Integer::new_from_unsigned(scope, idx);
             let one = v8::Integer::new(scope, 1);
             let _ = call_method(scope, kids.into(), "splice", &[iv.into(), one.into()]);
+            if let Some(r) = removed {
+                detach_rule_tree(scope, global, slot, r, 0);
+            }
             notify_sheet_changed(scope, d);
         }
         2 => {

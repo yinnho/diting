@@ -1278,3 +1278,152 @@ async fn streams_async_pull_fifo_and_response_clone_tee() {
         "{v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round10_streams_anim_cssom_xslt_audio_regressions() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='box'></div></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. WritableStream / TransformStream async FIFO serialization & locked close() rejection
+                const ts = new TransformStream({
+                    async transform(chunk, ctrl) {
+                        await new Promise(r => setTimeout(r, chunk === 'a' ? 8 : 1));
+                        ctrl.enqueue(chunk.toUpperCase());
+                    }
+                });
+                const w = ts.writable.getWriter();
+                let lockedCloseRejected = false;
+                try {
+                    await ts.writable.close();
+                } catch (e) {
+                    lockedCloseRejected = e instanceof TypeError;
+                }
+                const p1 = w.write('a');
+                const p2 = w.write('b');
+                const pc = w.close();
+                const reader = ts.readable.getReader();
+                const outChunks = [];
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    outChunks.push(value);
+                }
+                await Promise.all([p1, p2, pc]);
+
+                // 2. Web Animations: property-indexed easing/offset arrays, steps(0), endDelay: NaN
+                const box = document.getElementById('box');
+                const anim = box.animate(
+                    {
+                        opacity: [0, 0.5, 1],
+                        easing: ['ease-in', 'ease-out'],
+                        offset: [undefined, 0.5, 1],
+                    },
+                    100
+                );
+                const kfs = anim.effect.getKeyframes();
+                let stepsZeroThrew = false;
+                try {
+                    box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100, easing: 'steps(0)' });
+                } catch (e) {
+                    stepsZeroThrew = e instanceof TypeError;
+                }
+                let badOffsetThrew = false;
+                try {
+                    box.animate({ opacity: [0, 1], offset: [0.8, 0.2] }, 100);
+                } catch (e) {
+                    badOffsetThrew = e instanceof TypeError;
+                }
+                let badEndDelayThrew = false;
+                try {
+                    box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100, endDelay: NaN });
+                } catch (e) {
+                    badEndDelayThrew = e instanceof TypeError;
+                }
+
+                // 3. CSSStyleSheet @layer before @import & deleteRule detaches parent pointers
+                const stEl = document.createElement('style');
+                stEl.textContent = '@import url("https://example.com/a.css"); @media screen { .x { color: red; } }';
+                document.head.appendChild(stEl);
+                const sheet = stEl.sheet;
+                sheet.insertRule('@layer base;', 0);
+                const mediaRule = sheet.cssRules[2];
+                const innerRule = mediaRule.cssRules[0];
+                sheet.deleteRule(2);
+                const detachedOk = mediaRule.parentStyleSheet === null
+                    && innerRule.parentStyleSheet === null
+                    && innerRule.parentRule === null;
+
+                // 4. XSLTProcessor >31 sibling elements preserved & fake cyclic plain object rejected
+                const itemsXml = Array.from({ length: 45 }, (_, i) => `<p>v${i}</p>`).join('');
+                const xslDoc = new DOMParser().parseFromString(
+                    `<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">` +
+                    `<xsl:template match="/"><div>${itemsXml}</div></xsl:template></xsl:stylesheet>`,
+                    'application/xml'
+                );
+                const xmlDoc = new DOMParser().parseFromString('<root/>', 'application/xml');
+                const xp = new XSLTProcessor();
+                xp.importStylesheet(xslDoc);
+                const frag = xp.transformToFragment(xmlDoc, document);
+                const xsltCount = frag.querySelectorAll('p').length;
+                let fakeNodeThrew = (() => {
+                    try {
+                        new XSLTProcessor().importStylesheet({});
+                        return false;
+                    } catch (e) {
+                        return e instanceof TypeError;
+                    }
+                })();
+
+                // 5. BaseAudioContext direct construction throws Illegal constructor
+                let bacThrew = false;
+                try {
+                    new BaseAudioContext();
+                } catch (e) {
+                    bacThrew = e instanceof TypeError;
+                }
+                const oac = new OfflineAudioContext(1, 128, 44100);
+
+                return JSON.stringify({
+                    lockedCloseRejected,
+                    outChunks,
+                    kfEasings: kfs.map(k => k.easing),
+                    kfOffsets: kfs.map(k => k.offset),
+                    stepsZeroThrew,
+                    badOffsetThrew,
+                    badEndDelayThrew,
+                    layerFirst: sheet.cssRules[0].cssText.startsWith('@layer'),
+                    detachedOk,
+                    xsltCount,
+                    fakeNodeThrew,
+                    bacThrew,
+                    oacOk: oac instanceof BaseAudioContext,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["lockedCloseRejected"], true, "{v}");
+    assert_eq!(v["outChunks"], serde_json::json!(["A", "B"]), "{v}");
+    assert_eq!(
+        v["kfEasings"],
+        serde_json::json!(["ease-in", "ease-out", "linear"]),
+        "{v}"
+    );
+    assert_eq!(v["kfOffsets"], serde_json::json!([null, 0.5, 1]), "{v}");
+    assert_eq!(v["stepsZeroThrew"], true, "{v}");
+    assert_eq!(v["badOffsetThrew"], true, "{v}");
+    assert_eq!(v["badEndDelayThrew"], true, "{v}");
+    assert_eq!(v["layerFirst"], true, "{v}");
+    assert_eq!(v["detachedOk"], true, "{v}");
+    assert_eq!(v["xsltCount"], 45, "{v}");
+    assert_eq!(v["fakeNodeThrew"], true, "{v}");
+    assert_eq!(v["bacThrew"], true, "{v}");
+    assert_eq!(v["oacOk"], true, "{v}");
+}

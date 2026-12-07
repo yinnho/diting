@@ -75,10 +75,7 @@ fn is_dom_node(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) -> bool {
     let Ok(o) = Local::<v8::Object>::try_from(v) else {
         return false;
     };
-    let k = v8::String::new(scope, "nodeType").unwrap();
-    o.get(scope, k.into())
-        .map(|nt| nt.is_number())
-        .unwrap_or(false)
+    matches!(node_type_num(scope, o), 1..=11)
 }
 
 fn node_type_num(scope: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>) -> i32 {
@@ -164,7 +161,9 @@ fn xslt_select(
     else {
         return String::new();
     };
-    let sel_s = v8::String::new(scope, sel).unwrap();
+    let Some(sel_s) = v8::String::new(scope, sel) else {
+        return String::new();
+    };
     let Some(list) = gf
         .call(scope, s.into(), &[sel_s.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -195,11 +194,12 @@ fn xslt_fill<'s>(
     node: Local<'s, v8::Object>,
     ancestors: &mut Vec<Local<'s, v8::Object>>,
 ) {
-    if ancestors.len() >= 32 || ancestors.iter().any(|a| a.strict_equals(node.into())) {
+    if ancestors.len() >= 64 || ancestors.iter().any(|a| a.strict_equals(node.into())) {
         return;
     }
     ancestors.push(node);
     let Some(kids) = nodes_of(scope, node) else {
+        ancestors.pop();
         return;
     };
     let lk = v8::String::new(scope, "length").unwrap();
@@ -213,6 +213,7 @@ fn xslt_fill<'s>(
         .get(scope, apk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
+        ancestors.pop();
         return;
     };
     for i in 0..len {
@@ -247,6 +248,7 @@ fn xslt_fill<'s>(
                     .unwrap_or_default();
                 let text = xslt_select(scope, src, &sel);
                 let Some(ts) = v8::String::new(scope, &text) else {
+                    ancestors.pop();
                     return;
                 };
                 if let Some(tn) = ct_fn.call(scope, doc.into(), &[ts.into()]) {
@@ -254,6 +256,7 @@ fn xslt_fill<'s>(
                 }
             } else {
                 let Some(lns) = v8::String::new(scope, &ln) else {
+                    ancestors.pop();
                     return;
                 };
                 if let Some(elem) = ce_fn
@@ -266,6 +269,7 @@ fn xslt_fill<'s>(
             }
         }
     }
+    ancestors.pop();
     ancestors.pop();
 }
 

@@ -352,16 +352,25 @@ pub(super) fn transition_check_one(
             } else {
                 &prop_raw
             };
-            let props: Vec<String> = prop_src.split(',').map(|s| s.trim().to_string()).collect();
+            let props: Vec<String> = split_top_commas(prop_src)
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
             let del_raw = read_prop(scope, "transition-delay");
-            let delays: Vec<f64> = del_raw.split(',').map(css_seconds).collect();
+            let delays: Vec<f64> = split_top_commas(&del_raw)
+                .into_iter()
+                .map(css_seconds)
+                .collect();
             let ease_raw = read_prop(scope, "transition-timing-function");
             let ease_src = if ease_raw.is_empty() {
                 "ease"
             } else {
                 &ease_raw
             };
-            let easings: Vec<String> = ease_src.split(',').map(|s| s.trim().to_string()).collect();
+            let easings: Vec<String> = split_top_commas(ease_src)
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
             let nid_str = nid.to_rust_string_lossy(scope);
             for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
                 let prev_v = get_prop(scope, prev, p)
@@ -542,6 +551,25 @@ pub(super) unsafe extern "C" fn cb_schedule_transition(info: *const FunctionCall
     }
 }
 
+fn split_top_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
 pub(super) fn js_parse_float(s: &str) -> f64 {
     let t = s.trim_start();
     let bytes = t.as_bytes();
@@ -653,10 +681,20 @@ pub(super) fn animation_css_gate(
         if let Some(doc) =
             get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let q = v8_str(tc, "style, link[rel~=\"stylesheet\"], [style]");
-            match call_method(tc, doc, "querySelector", &[q.into()]) {
-                Some(v) => v.boolean_value(tc),
-                None => true,
+            let has_adopted = get_prop(tc, doc, "adoptedStyleSheets")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|a| get_prop(tc, a, "length"))
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0)
+                > 0;
+            if has_adopted {
+                true
+            } else {
+                let q = v8_str(tc, "style, link[rel~=\"stylesheet\"], [style]");
+                match call_method(tc, doc, "querySelector", &[q.into()]) {
+                    Some(v) => v.boolean_value(tc),
+                    None => true,
+                }
             }
         } else {
             true
@@ -800,6 +838,30 @@ fn anim_candidate_selector(
                     }
                 }
             }
+            if let Some(adopted) = get_prop(tc, doc, "adoptedStyleSheets")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let alen = get_prop(tc, adopted, "length")
+                    .and_then(|v| v.uint32_value(tc))
+                    .unwrap_or(0);
+                if alen > 0 {
+                    sig.push_str("|a");
+                    sig.push_str(&alen.to_string());
+                    for i in 0..alen {
+                        if let Some(sh) = adopted
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let rlen = get_prop(tc, sh, "_rules")
+                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                .map(|a| a.length())
+                                .unwrap_or(0);
+                            sig.push(':');
+                            sig.push_str(&rlen.to_string());
+                        }
+                    }
+                }
+            }
             !tc.has_caught()
         } else {
             false
@@ -858,6 +920,28 @@ fn anim_candidate_selector(
                 };
                 if let Some(rules) = r_inner.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
                     collect_rule_selectors(tc, doc, rules, &mut sels, &mut tsels);
+                }
+            }
+            if ok {
+                if let Some(adopted) = get_prop(tc, doc, "adoptedStyleSheets")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let alen = get_prop(tc, adopted, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for i in 0..alen {
+                        let Some(sh) = adopted
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        if let Some(rules) = get_prop(tc, sh, "cssRules")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            collect_rule_selectors(tc, doc, rules, &mut sels, &mut tsels);
+                        }
+                    }
                 }
             }
             ok && !tc.has_caught()

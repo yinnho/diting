@@ -5,8 +5,8 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_d1m::{
     alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_method, cb_rule_set,
-    get_rec, get_wm, mk_fn, notify_sheet_changed, pack_data, parse_rule_list, set_sheet_rules,
-    unpack_op, unpack_slot, wm_get, ST_MEDIALIST_WM, ST_RULELIST_WM, ST_RULES_WM,
+    detach_rule_tree, get_rec, get_wm, mk_fn, notify_sheet_changed, pack_data, parse_rule_list,
+    set_sheet_rules, unpack_op, unpack_slot, wm_get, ST_MEDIALIST_WM, ST_RULELIST_WM, ST_RULES_WM,
 };
 use super::css_rules_parse_d1m::{cs_validate_descriptor, is_cs_ident, scan_css, split_top};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
@@ -292,7 +292,9 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 && kinds[..idx as usize]
                     .iter()
                     .any(|k| k != "import" && k != "layerstmt");
-            let bad_before_import = new_kind != "import" && last_import.is_some_and(|li| li >= idx);
+            let bad_before_import = new_kind != "import"
+                && new_kind != "layerstmt"
+                && last_import.is_some_and(|li| li >= idx);
             if bad_import || bad_before_import {
                 throw_dom_exception(
                     scope,
@@ -343,9 +345,13 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 );
                 return;
             }
+            let removed = rules.get_index(scope, idx);
             let iv = v8::Integer::new_from_unsigned(scope, idx);
             let one = v8::Integer::new(scope, 1);
             let _ = call_method(scope, rules.into(), "splice", &[iv.into(), one.into()]);
+            if let Some(r) = removed {
+                detach_rule_tree(scope, global, slot, r, 0);
+            }
             let tr = v8::Boolean::new(scope, true);
             super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);

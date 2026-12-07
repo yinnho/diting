@@ -598,6 +598,13 @@ unsafe extern "C" fn cb_ke_accessor_set(info: *const FunctionCallbackInfo) {
             }
             let k = v8::String::new(scope, "target").unwrap();
             s.set(scope, k.into(), v);
+            let ak = v8::String::new(scope, "animation").unwrap();
+            if let Some(anim) = s
+                .get(scope, ak.into())
+                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+            {
+                anim_changed(scope, actx, anim);
+            }
         }
         1 => {
             let k = v8::String::new(scope, "pseudo").unwrap();
@@ -675,6 +682,13 @@ unsafe extern "C" fn cb_ke_keyframes_method(info: *const FunctionCallbackInfo) {
             return;
         };
         s.set(scope, kfk.into(), kfs.into());
+        let ak = v8::String::new(scope, "animation").unwrap();
+        if let Some(anim) = s
+            .get(scope, ak.into())
+            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+        {
+            anim_changed(scope, actx, anim);
+        }
     }
 }
 

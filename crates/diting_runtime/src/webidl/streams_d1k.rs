@@ -661,91 +661,10 @@ pub(crate) unsafe extern "C" fn cb_stream_runtime_cb(info: *const FunctionCallba
             }
         }
         13 => {
-            let Some(ws_rec) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
-                return;
-            };
-            let mkind = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            match mkind {
-                0 => {
-                    let mut ret_v = None;
-                    if let Some(sink) = ws_rec
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, sink, "write").is_some_and(|v| v.is_function()) {
-                            let ctrl = ws_rec
-                                .get_index(scope, 2)
-                                .unwrap_or_else(|| v8::undefined(scope).into());
-                            let caught = {
-                                v8::tc_scope!(let tc, scope);
-                                ret_v = call_method(tc, sink, "write", &[args.get(0), ctrl]);
-                                if tc.has_caught() {
-                                    let ex = tc.exception();
-                                    tc.reset();
-                                    ex
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(e) = caught {
-                                if let Some(p) = p_reject(scope, global, e) {
-                                    rv.set(p);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(p) = p_resolve(scope, global, ret_v) {
-                        rv.set(p);
-                    }
-                }
-                1 => {
-                    let mut ret_v = None;
-                    if let Some(sink) = ws_rec
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, sink, "close").is_some_and(|v| v.is_function()) {
-                            let caught = {
-                                v8::tc_scope!(let tc, scope);
-                                ret_v = call_method(tc, sink, "close", &[]);
-                                if tc.has_caught() {
-                                    let ex = tc.exception();
-                                    tc.reset();
-                                    ex
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(e) = caught {
-                                if let Some(p) = p_reject(scope, global, e) {
-                                    rv.set(p);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(p) = p_resolve(scope, global, ret_v) {
-                        rv.set(p);
-                    }
-                }
-                2 | 4 | 5 => {
-                    if let Some(p) = p_resolve(scope, global, None) {
-                        rv.set(p);
-                    }
-                }
-                3 => {
-                    let fv = v8::Boolean::new(scope, false);
-                    ws_rec.set_index(scope, 1, fv.into());
-                }
-                6 => rv.set(v8::Integer::new(scope, 1).into()),
-                _ => {}
+            if let Some(res) =
+                super::streams_wt_d1k::handle_ws_runtime_cb(scope, global, ctx, &args)
+            {
+                rv.set(res);
             }
         }
         14 => {

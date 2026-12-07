@@ -58,14 +58,24 @@ pub(super) fn valid_easing(raw: &str) -> bool {
     if let Some(inner) = s.strip_prefix("steps(").and_then(|r| r.strip_suffix(')')) {
         let parts: Vec<&str> = inner.split(',').collect();
         if parts.len() == 1 || parts.len() == 2 {
-            let n_ok =
-                !parts[0].trim().is_empty() && parts[0].trim().bytes().all(|b| b.is_ascii_digit());
-            let pos_ok = parts.len() == 1
-                || matches!(
-                    parts[1].trim(),
-                    "start" | "end" | "jump-start" | "jump-end" | "jump-none" | "jump-both"
-                );
-            return n_ok && pos_ok;
+            let n_str = parts[0].trim();
+            let Some(n_val) = (!n_str.is_empty() && n_str.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| n_str.parse::<u32>().ok())
+                .flatten()
+            else {
+                return false;
+            };
+            let pos = if parts.len() == 2 {
+                parts[1].trim()
+            } else {
+                "end"
+            };
+            let pos_ok = matches!(
+                pos,
+                "start" | "end" | "jump-start" | "jump-end" | "jump-none" | "jump-both"
+            );
+            let min_steps = if pos == "jump-none" { 2 } else { 1 };
+            return pos_ok && n_val >= min_steps;
         }
         return false;
     }
@@ -344,7 +354,8 @@ pub(super) fn parse_timing(
     }
     let v = get(scope, o, "endDelay")?;
     if !v.is_undefined() {
-        t.end_delay = v.number_value(scope)?;
+        let rd = format!("{pre}: Failed to read the 'endDelay' property from '{dict_name}'");
+        t.end_delay = dbl(scope, v, &rd)?;
     }
     let v = get(scope, o, "fill")?;
     if !v.is_undefined() {
@@ -764,17 +775,43 @@ pub(super) fn parse_keyframes<'s>(
     // Property-indexed keyframes
     let ck = v8::String::new(scope, "composite").unwrap();
     let cv = vo.get(scope, ck.into())?;
-    let composite = if cv.is_undefined() {
-        "auto".to_string()
+    let composites: Vec<String> = if cv.is_undefined() {
+        Vec::new()
+    } else if let Ok(arr) = Local::<v8::Array>::try_from(cv) {
+        let mut res = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let item = arr.get_index(scope, i)?;
+            let c = if item.is_null_or_undefined() {
+                "auto".to_string()
+            } else {
+                kf_composite_enum(scope, item, pre, "BasePropertyIndexedKeyframe")?
+            };
+            res.push(c);
+        }
+        res
+    } else if cv.is_null() {
+        vec!["auto".to_string()]
     } else {
-        kf_composite_enum(scope, cv, pre, "BasePropertyIndexedKeyframe")?
+        vec![kf_composite_enum(
+            scope,
+            cv,
+            pre,
+            "BasePropertyIndexedKeyframe",
+        )?]
     };
     let ek = v8::String::new(scope, "easing").unwrap();
     let ev = vo.get(scope, ek.into())?;
-    let easing = if ev.is_undefined() {
-        "linear".to_string()
+    let easings: Vec<String> = if ev.is_undefined() {
+        Vec::new()
+    } else if let Ok(arr) = Local::<v8::Array>::try_from(ev) {
+        let mut res = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let item = arr.get_index(scope, i)?;
+            res.push(kf_easing(scope, item, pre)?);
+        }
+        res
     } else {
-        kf_easing(scope, ev, pre)?
+        vec![kf_easing(scope, ev, pre)?]
     };
     let ok = v8::String::new(scope, "offset").unwrap();
     let ov = vo.get(scope, ok.into())?;
@@ -784,7 +821,7 @@ pub(super) fn parse_keyframes<'s>(
         let mut res = Vec::with_capacity(arr.length() as usize);
         for i in 0..arr.length() {
             let x = arr.get_index(scope, i)?;
-            if x.is_null() {
+            if x.is_null_or_undefined() {
                 res.push(None);
             } else {
                 res.push(Some(x.number_value(scope)?));
@@ -794,6 +831,30 @@ pub(super) fn parse_keyframes<'s>(
     } else {
         Some(vec![Some(ov.number_value(scope)?)])
     };
+    if let Some(ref os) = offsets {
+        let mut last = f64::NEG_INFINITY;
+        for &off_opt in os {
+            if let Some(off) = off_opt {
+                if !(0.0..=1.0).contains(&off) {
+                    fail(
+                        scope,
+                        "Offsets must be null or in the range [0,1].",
+                        Some(pre),
+                    );
+                    return None;
+                }
+                if off < last {
+                    fail(
+                        scope,
+                        "Offsets must be monotonically non-decreasing.",
+                        Some(pre),
+                    );
+                    return None;
+                }
+                last = off;
+            }
+        }
+    }
 
     let mut entries: Vec<(String, KfEntry)> = Vec::new();
     for k in own_enum_keys(scope, vo) {
@@ -817,14 +878,6 @@ pub(super) fn parse_keyframes<'s>(
                 None if nv == 1 => 1.0,
                 None => (i as f64) / ((nv - 1) as f64),
             };
-            if !(0.0..=1.0).contains(&comp) {
-                fail(
-                    scope,
-                    "Offsets must be null or in the range [0,1].",
-                    Some(pre),
-                );
-                return None;
-            }
             let key = v8::Number::new(scope, comp)
                 .to_string(scope)
                 .map(|s| s.to_rust_string_lossy(scope))
@@ -842,8 +895,8 @@ pub(super) fn parse_keyframes<'s>(
                     KfEntry {
                         props: vec![(k.clone(), vs)],
                         offset: off,
-                        easing: easing.clone(),
-                        composite: composite.clone(),
+                        easing: "linear".to_string(),
+                        composite: "auto".to_string(),
                         computed: comp,
                     },
                 ));
@@ -852,6 +905,27 @@ pub(super) fn parse_keyframes<'s>(
     }
     let mut out: Vec<KfEntry> = entries.into_iter().map(|(_, e)| e).collect();
     out.sort_by(|a, b| a.computed.total_cmp(&b.computed));
+    let m = out.len();
+    if easings.len() > m.max(1) {
+        fail(scope, "Too many easings provided.", Some(pre));
+        return None;
+    }
+    if !easings.is_empty() && m > 0 {
+        for (i, kf) in out.iter_mut().enumerate() {
+            if i + 1 < m {
+                kf.easing = easings[i % easings.len()].clone();
+            } else if m == 1 || i < easings.len() {
+                kf.easing = easings[i].clone();
+            } else {
+                kf.easing = "linear".to_string();
+            }
+        }
+    }
+    if !composites.is_empty() {
+        for (i, kf) in out.iter_mut().enumerate() {
+            kf.composite = composites[i % composites.len()].clone();
+        }
+    }
     Some(kf_entries_to_js(scope, &out))
 }
 

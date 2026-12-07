@@ -3,7 +3,7 @@
 
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop};
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
@@ -13,6 +13,296 @@ use super::streams_d1k::{
     init_reader_closed_resolver, mk_iter_res, p_reject, p_resolve, rs_cancel_impl, rs_from_aux,
     rs_pull_if_needed, rs_rec, st_wm,
 };
+
+fn is_thenable(scope: &mut v8::PinScope<'_, '_>, v: Option<Local<'_, v8::Value>>) -> bool {
+    v.and_then(|val| Local::<v8::Object>::try_from(val).ok())
+        .and_then(|o| get_prop(scope, o, "then"))
+        .is_some_and(|t| t.is_function())
+}
+
+fn attach_ws_tail<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ws_rec: Local<'_, v8::Array>,
+    ret_v: Option<Local<'s, v8::Value>>,
+) -> Option<Local<'s, v8::Value>> {
+    let po = p_resolve(scope, global, ret_v).and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let box_p = v8::Array::new(scope, 1);
+    let ok_c = v8::Array::new(scope, 4);
+    let k13 = v8::Integer::new(scope, 13);
+    let m13 = v8::Integer::new(scope, 13);
+    ok_c.set_index(scope, 0, k13.into());
+    ok_c.set_index(scope, 1, ws_rec.into());
+    ok_c.set_index(scope, 2, m13.into());
+    ok_c.set_index(scope, 3, box_p.into());
+    let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, ok_c.into());
+
+    let ec = v8::Array::new(scope, 4);
+    let m12 = v8::Integer::new(scope, 12);
+    ec.set_index(scope, 0, k13.into());
+    ec.set_index(scope, 1, ws_rec.into());
+    ec.set_index(scope, 2, m12.into());
+    ec.set_index(scope, 3, box_p.into());
+    let ef = mk_fn(scope, cb_stream_runtime_cb, "", 1, ec.into());
+
+    let np = call_method(scope, po, "then", &[ok_f.into(), ef.into()])?;
+    box_p.set_index(scope, 0, np);
+    ws_rec.set_index(scope, 3, np);
+    Some(np)
+}
+
+pub(crate) fn enqueue_ws_op<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ws_rec: Local<'_, v8::Array>,
+    is_close: bool,
+    chunk: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let tail_opt = ws_rec
+        .get_index(scope, 3)
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(tail) = tail_opt {
+        let box_p = v8::Array::new(scope, 1);
+        let sc = v8::Array::new(scope, 5);
+        let k13 = v8::Integer::new(scope, 13);
+        let sub_k = v8::Integer::new(scope, if is_close { 11 } else { 10 });
+        sc.set_index(scope, 0, k13.into());
+        sc.set_index(scope, 1, ws_rec.into());
+        sc.set_index(scope, 2, sub_k.into());
+        sc.set_index(scope, 3, chunk);
+        sc.set_index(scope, 4, box_p.into());
+        let step = mk_fn(scope, cb_stream_runtime_cb, "", 0, sc.into());
+        let np = call_method(scope, tail, "then", &[step.into(), step.into()])?;
+        box_p.set_index(scope, 0, np);
+        ws_rec.set_index(scope, 3, np);
+        return Some(np);
+    }
+    if let Some(err) = ws_rec.get_index(scope, 4).filter(|v| !v.is_undefined()) {
+        return p_reject(scope, global, err);
+    }
+    let mut ret_v = None;
+    if let Some(sink) = ws_rec
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let mname = if is_close { "close" } else { "write" };
+        if get_prop(scope, sink, mname).is_some_and(|v| v.is_function()) {
+            let ctrl = ws_rec
+                .get_index(scope, 2)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let caught = {
+                v8::tc_scope!(let tc, scope);
+                ret_v = if is_close {
+                    call_method(tc, sink, "close", &[])
+                } else {
+                    call_method(tc, sink, "write", &[chunk, ctrl])
+                };
+                if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    ex
+                } else {
+                    None
+                }
+            };
+            if let Some(e) = caught {
+                ws_rec.set_index(scope, 4, e);
+                return p_reject(scope, global, e);
+            }
+        }
+    }
+    if is_thenable(scope, ret_v) {
+        attach_ws_tail(scope, global, ws_rec, ret_v)
+    } else {
+        p_resolve(scope, global, ret_v)
+    }
+}
+
+pub(crate) fn handle_ws_runtime_cb<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    args: &FunctionCallbackArguments<'s>,
+) -> Option<Local<'s, v8::Value>> {
+    let ws_rec = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let mkind = ctx
+        .get_index(scope, 2)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    match mkind {
+        0 | 1 => enqueue_ws_op(scope, global, ws_rec, mkind == 1, args.get(0)),
+        2 => {
+            let reason = args.get(0);
+            let stored = if reason.is_undefined() {
+                let msg = v8_str(scope, "WritableStream aborted");
+                v8::Exception::error(scope, msg)
+            } else {
+                reason
+            };
+            ws_rec.set_index(scope, 4, stored);
+            let mut ret_v = None;
+            if let Some(sink) = ws_rec
+                .get_index(scope, 0)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if get_prop(scope, sink, "abort").is_some_and(|v| v.is_function()) {
+                    let caught = {
+                        v8::tc_scope!(let tc, scope);
+                        ret_v = call_method(tc, sink, "abort", &[reason]);
+                        if tc.has_caught() {
+                            let ex = tc.exception();
+                            tc.reset();
+                            ex
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(e) = caught {
+                        return p_reject(scope, global, e);
+                    }
+                }
+            }
+            p_resolve(scope, global, ret_v)
+        }
+        4 | 5 => {
+            if let Some(err) = ws_rec.get_index(scope, 4).filter(|v| !v.is_undefined()) {
+                p_reject(scope, global, err)
+            } else {
+                p_resolve(scope, global, None)
+            }
+        }
+        3 => {
+            let fv = v8::Boolean::new(scope, false);
+            ws_rec.set_index(scope, 1, fv.into());
+            None
+        }
+        6 => Some(v8::Integer::new(scope, 1).into()),
+        10 | 11 => {
+            let box_p = ctx
+                .get_index(scope, 4)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            if let Some(err) = ws_rec.get_index(scope, 4).filter(|v| !v.is_undefined()) {
+                if let Some(bp) = box_p.and_then(|b| b.get_index(scope, 0)) {
+                    if ws_rec
+                        .get_index(scope, 3)
+                        .is_some_and(|t| t.strict_equals(bp))
+                    {
+                        let nv = v8::null(scope);
+                        ws_rec.set_index(scope, 3, nv.into());
+                    }
+                }
+                scope.throw_exception(err);
+                return None;
+            }
+            let chunk = ctx
+                .get_index(scope, 3)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let mut ret_v = None;
+            if let Some(sink) = ws_rec
+                .get_index(scope, 0)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let mname = if mkind == 11 { "close" } else { "write" };
+                if get_prop(scope, sink, mname).is_some_and(|v| v.is_function()) {
+                    let ctrl = ws_rec
+                        .get_index(scope, 2)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let caught = {
+                        v8::tc_scope!(let tc, scope);
+                        ret_v = if mkind == 11 {
+                            call_method(tc, sink, "close", &[])
+                        } else {
+                            call_method(tc, sink, "write", &[chunk, ctrl])
+                        };
+                        if tc.has_caught() {
+                            let ex = tc.exception();
+                            tc.reset();
+                            ex
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(e) = caught {
+                        ws_rec.set_index(scope, 4, e);
+                        if let Some(bp) = box_p.and_then(|b| b.get_index(scope, 0)) {
+                            if ws_rec
+                                .get_index(scope, 3)
+                                .is_some_and(|t| t.strict_equals(bp))
+                            {
+                                let nv = v8::null(scope);
+                                ws_rec.set_index(scope, 3, nv.into());
+                            }
+                        }
+                        scope.throw_exception(e);
+                        return None;
+                    }
+                }
+            }
+            let po = p_resolve(scope, global, ret_v)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let ok_c = v8::Array::new(scope, 4);
+            let k13 = v8::Integer::new(scope, 13);
+            let m13 = v8::Integer::new(scope, 13);
+            ok_c.set_index(scope, 0, k13.into());
+            ok_c.set_index(scope, 1, ws_rec.into());
+            ok_c.set_index(scope, 2, m13.into());
+            if let Some(bp) = box_p {
+                ok_c.set_index(scope, 3, bp.into());
+            }
+            let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, ok_c.into());
+
+            let ec = v8::Array::new(scope, 4);
+            let m12 = v8::Integer::new(scope, 12);
+            ec.set_index(scope, 0, k13.into());
+            ec.set_index(scope, 1, ws_rec.into());
+            ec.set_index(scope, 2, m12.into());
+            if let Some(bp) = box_p {
+                ec.set_index(scope, 3, bp.into());
+            }
+            let ef = mk_fn(scope, cb_stream_runtime_cb, "", 1, ec.into());
+            call_method(scope, po, "then", &[ok_f.into(), ef.into()])
+        }
+        12 => {
+            let e = args.get(0);
+            ws_rec.set_index(scope, 4, e);
+            if let Some(bp) = ctx
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(|b| b.get_index(scope, 0))
+            {
+                if ws_rec
+                    .get_index(scope, 3)
+                    .is_some_and(|t| t.strict_equals(bp))
+                {
+                    let nv = v8::null(scope);
+                    ws_rec.set_index(scope, 3, nv.into());
+                }
+            }
+            scope.throw_exception(e);
+            None
+        }
+        13 => {
+            if let Some(bp) = ctx
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(|b| b.get_index(scope, 0))
+            {
+                if ws_rec
+                    .get_index(scope, 3)
+                    .is_some_and(|t| t.strict_equals(bp))
+                {
+                    let nv = v8::null(scope);
+                    ws_rec.set_index(scope, 3, nv.into());
+                }
+            }
+            Some(args.get(0))
+        }
+        _ => None,
+    }
+}
 
 pub(crate) unsafe extern "C" fn cb_ws_ctrl_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -41,11 +331,36 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     {
         ctrl.set_prototype(scope, p);
     }
-    let rec = v8::Array::new(scope, 3);
+    let rec = v8::Array::new(scope, 5);
     let fv = v8::Boolean::new(scope, false);
+    let nv = v8::null(scope);
+    let undef = v8::undefined(scope);
     rec.set_index(scope, 0, sink.into());
     rec.set_index(scope, 1, fv.into());
     rec.set_index(scope, 2, ctrl.into());
+    rec.set_index(scope, 3, nv.into());
+    rec.set_index(scope, 4, undef.into());
+    if get_prop(scope, sink, "start").is_some_and(|v| v.is_function()) {
+        let (start_ret, caught) = {
+            v8::tc_scope!(let tc, scope);
+            let sr = call_method(tc, sink, "start", &[ctrl.into()]);
+            let ex = if tc.has_caught() {
+                let e = tc.exception();
+                tc.reset();
+                e
+            } else {
+                None
+            };
+            (sr, ex)
+        };
+        if let Some(e) = caught {
+            scope.throw_exception(e);
+            return;
+        }
+        if is_thenable(scope, start_ret) {
+            let _ = attach_ws_tail(scope, global, rec, start_ret);
+        }
+    }
     if let Some(wm) = st_wm(scope, global, slot, 2) {
         wm_set(scope, wm, args.this().into(), rec.into());
     }
@@ -127,8 +442,63 @@ pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) 
         }
         // 1: close() / 2: abort()
         1 | 2 => {
-            if let Some(p) = p_resolve(scope, global, None) {
-                rv.set(p);
+            let Some(rec) = st_wm(scope, global, slot, 2)
+                .and_then(|wm| wm_get(scope, wm, args.this().into()))
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            if rec
+                .get_index(scope, 1)
+                .is_some_and(|v| v.boolean_value(scope))
+            {
+                let mname = if kind == 1 { "close" } else { "abort" };
+                let msg = super::blob_form_d1e::v8_str(
+                    scope,
+                    &format!("Failed to execute '{mname}' on 'WritableStream': Cannot {mname} a locked stream"),
+                );
+                let err = v8::Exception::type_error(scope, msg);
+                if let Some(p) = p_reject(scope, global, err) {
+                    rv.set(p);
+                }
+                return;
+            }
+            if kind == 1 {
+                let u = v8::undefined(scope);
+                if let Some(np) = enqueue_ws_op(scope, global, rec, true, u.into()) {
+                    rv.set(np);
+                }
+            } else {
+                let reason = args.get(0);
+                let stored = if reason.is_undefined() {
+                    let msg = super::blob_form_d1e::v8_str(scope, "WritableStream aborted");
+                    v8::Exception::error(scope, msg)
+                } else {
+                    reason
+                };
+                rec.set_index(scope, 4, stored);
+                let mut ret_v = None;
+                if let Some(sink) = rec
+                    .get_index(scope, 0)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if get_prop(scope, sink, "abort").is_some_and(|v| v.is_function()) {
+                        v8::tc_scope!(let tc, scope);
+                        ret_v = call_method(tc, sink, "abort", &[reason]);
+                        if tc.has_caught() {
+                            if let Some(e) = tc.exception() {
+                                tc.reset();
+                                if let Some(p) = p_reject(tc, global, e) {
+                                    rv.set(p);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = p_resolve(scope, global, ret_v) {
+                    rv.set(p);
+                }
             }
         }
         _ => {}

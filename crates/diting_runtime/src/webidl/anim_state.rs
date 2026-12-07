@@ -1032,6 +1032,7 @@ pub(super) fn make_animation<'s>(
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 set_null(scope, old_a, "effect");
+                anim_changed(scope, actx, old_a);
             }
             es.set(scope, ak.into(), a.into());
         }

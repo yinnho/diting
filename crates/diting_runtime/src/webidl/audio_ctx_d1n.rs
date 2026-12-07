@@ -8,6 +8,7 @@ use super::audio_nodes_d1n::{
     cb_audio_noop, ctx_bag, make_audio_listener, make_audio_node, make_audio_param,
 };
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::convert::throw_type_error;
 use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
 use super::value_families::{call_method, object_create, reflect_construct};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
@@ -186,6 +187,16 @@ pub(super) unsafe extern "C" fn cb_bac_ctor(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if !args.is_construct_call()
+        || get_prop(scope, global, "BaseAudioContext")
+            .is_some_and(|bac| args.new_target().strict_equals(bac))
+    {
+        throw_type_error(
+            scope,
+            "Failed to construct 'BaseAudioContext': Illegal constructor",
+        );
+        return;
+    }
     let Some(self_v) = reflect_construct(scope, global, "EventTarget", &[], args.new_target())
     else {
         return;
