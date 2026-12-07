@@ -6,9 +6,10 @@
 //! `JsRuntime` internals (`__MT_STATE`, `__diting_settle_quiet`) or carry
 //! site/framework class-name scrapers.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use diting_dom::{DomTree, NodeData, NodeId};
+use diting_dom::{DomTree, EmbeddedDoc, NodeData, NodeId};
 use url::Url;
 
 use crate::lifecycle::WaitUntil;
@@ -217,9 +218,15 @@ fn inline_style_hides(style: &str) -> bool {
 }
 
 /// Bounded O(limit) visible non-whitespace character count over `root`
-/// (including Shadow DOM and `<slot>` projections), stopping immediately once
-/// `limit` non-whitespace characters have been observed.
-fn visible_chars_bounded(dom: &DomTree, root: NodeId, limit: usize) -> usize {
+/// (including Shadow DOM, `<slot>` projections, and loaded `<iframe>`/`<frame>`
+/// subdocuments), stopping immediately once `limit` non-whitespace characters
+/// have been observed.
+fn visible_chars_bounded(
+    dom: &DomTree,
+    root: NodeId,
+    limit: usize,
+    frame_map: Option<&HashMap<NodeId, EmbeddedDoc>>,
+) -> usize {
     let mut count = 0usize;
     let mut stack = vec![root];
     let max_steps = 8_192usize;
@@ -268,6 +275,12 @@ fn visible_chars_bounded(dom: &DomTree, root: NodeId, limit: usize) -> usize {
         if skip {
             continue;
         }
+        if matches!(tag.as_str(), "iframe" | "frame") {
+            if let Some(emb) = frame_map.and_then(|m| m.get(&nid)) {
+                stack.push(emb.doc_node);
+                continue;
+            }
+        }
         let kids = if tag == "slot" {
             let assigned = dom.assigned_nodes(nid).unwrap_or_default();
             if assigned.is_empty() {
@@ -287,7 +300,7 @@ fn visible_chars_bounded(dom: &DomTree, root: NodeId, limit: usize) -> usize {
     count
 }
 
-fn probe_dom_outlets(dom: &DomTree) -> (bool, bool) {
+fn probe_dom_outlets(dom: &DomTree, frame_map: &HashMap<NodeId, EmbeddedDoc>) -> (bool, bool) {
     let outlets = dom.query_selector_all("router-outlet").unwrap_or_default();
     let mut router_outlet_empty = !outlets.is_empty();
     if router_outlet_empty {
@@ -310,10 +323,14 @@ fn probe_dom_outlets(dom: &DomTree) -> (bool, bool) {
         }
     }
 
-    let main_el = dom.query_selector("main, [role=\"main\"]").ok().flatten();
-    let main_outlet_empty = main_el.is_some_and(|m| {
-        visible_chars_bounded(dom, m, MAIN_OUTLET_MIN_CHARS) < MAIN_OUTLET_MIN_CHARS
-    });
+    let mains = dom
+        .query_selector_all("main, [role=\"main\"]")
+        .unwrap_or_default();
+    let main_outlet_empty = !mains.is_empty()
+        && mains.into_iter().all(|m| {
+            visible_chars_bounded(dom, m, MAIN_OUTLET_MIN_CHARS, Some(frame_map))
+                < MAIN_OUTLET_MIN_CHARS
+        });
 
     (router_outlet_empty, main_outlet_empty)
 }
@@ -489,7 +506,7 @@ impl Page {
                 if delay_secs > 1.0 {
                     let body = dom.query_selector("body").ok().flatten();
                     let body_chars = body.map_or(0, |b| {
-                        visible_chars_bounded(dom, b, META_REFRESH_STUB_MAX_CHARS + 1)
+                        visible_chars_bounded(dom, b, META_REFRESH_STUB_MAX_CHARS + 1, None)
                     });
                     if body_chars > META_REFRESH_STUB_MAX_CHARS {
                         continue;
@@ -510,15 +527,26 @@ impl Page {
         tail_budget_ms: u64,
     ) {
         match wait_until {
-            WaitUntil::DomContentLoaded => {}
+            WaitUntil::DomContentLoaded => {
+                let mut hops = 0usize;
+                self.drain_pending_readiness_navigations(&mut hops).await;
+            }
             WaitUntil::Load => {
                 self.settle(200).await;
                 let mut hops = 0usize;
                 self.drain_pending_readiness_navigations(&mut hops).await;
             }
-            WaitUntil::DomStable | WaitUntil::NetworkIdle0 | WaitUntil::NetworkIdle2 => {
+            WaitUntil::DomStable => {
                 let floor_ms = explicit_wait_ms.unwrap_or(0);
                 self.wait_dom_stable(floor_ms, tail_budget_ms).await;
+            }
+            WaitUntil::NetworkIdle0 => {
+                let floor_ms = explicit_wait_ms.unwrap_or(0);
+                self.wait_network_idle(0, floor_ms, tail_budget_ms).await;
+            }
+            WaitUntil::NetworkIdle2 => {
+                let floor_ms = explicit_wait_ms.unwrap_or(0);
+                self.wait_network_idle(2, floor_ms, tail_budget_ms).await;
             }
             WaitUntil::Done => {
                 if let Some(floor_ms) = explicit_wait_ms {
@@ -549,9 +577,11 @@ impl Page {
         navigated
     }
 
-    fn probe_readiness_signals(&mut self, text: &str) -> ReadinessSignals {
-        let (router_outlet_empty, main_outlet_empty) =
-            self.with_dom(probe_dom_outlets).unwrap_or((false, false));
+    fn probe_readiness_signals(&mut self, text: &str, interval_steady: bool) -> ReadinessSignals {
+        let (_, frame_map) = self.collect_frame_map_and_base(true);
+        let (router_outlet_empty, main_outlet_empty) = self
+            .with_dom(|dom| probe_dom_outlets(dom, &frame_map))
+            .unwrap_or((false, false));
         let rt_signals = self
             .js
             .as_mut()
@@ -564,6 +594,8 @@ impl Page {
             .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < IN_FLIGHT_NET_MAX_AGE_MS);
         let in_flight_network =
             active_scripted_fetch || rt_signals.pending_module || rt_signals.pending_iframe_loads;
+        let quiet_effective =
+            rt_signals.quiet_within_window || (interval_steady && rt_signals.intervals_only);
         ReadinessSignals {
             text_bytes: text.len(),
             text_short: rendered_text_is_short(text),
@@ -574,9 +606,7 @@ impl Page {
             main_outlet_empty,
             pending_module: rt_signals.pending_module,
             in_flight_network,
-            soon_work: rt_signals.pending_module
-                || in_flight_network
-                || !rt_signals.quiet_within_window,
+            soon_work: rt_signals.pending_module || in_flight_network || !quiet_effective,
             delayed_oneshot: rt_signals.delayed_oneshot,
         }
     }
@@ -588,17 +618,29 @@ impl Page {
     ) -> String {
         let started = Instant::now();
         let mut redirect_hops = 0usize;
+        let mut prev_output: Option<String> = None;
+        let mut unchanged_slices = 0u32;
         loop {
-            if started.elapsed() < max_budget {
-                self.drain_pending_readiness_navigations(&mut redirect_hops)
-                    .await;
+            if started.elapsed() < max_budget
+                && self
+                    .drain_pending_readiness_navigations(&mut redirect_hops)
+                    .await
+            {
+                prev_output = None;
+                unchanged_slices = 0;
             }
             let output = extract(self);
+            if !output.trim().is_empty() && prev_output.as_deref() == Some(output.as_str()) {
+                unchanged_slices = unchanged_slices.saturating_add(1);
+            } else {
+                prev_output = Some(output.clone());
+                unchanged_slices = 0;
+            }
             let elapsed = started.elapsed();
             if elapsed >= max_budget {
                 return output;
             }
-            let signals = self.probe_readiness_signals(&output);
+            let signals = self.probe_readiness_signals(&output, unchanged_slices >= 2);
             match decide_readiness(signals, elapsed) {
                 ReadinessDecision::Ready | ReadinessDecision::GraceExpired => return output,
                 ReadinessDecision::Wait(reason) => {
@@ -1148,5 +1190,199 @@ mod tests {
 
             server.abort();
         });
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round17_network_idle_domstable_long_timer_multi_main_and_batched_resize_observer() {
+        let _net = crate::page::tests::net_test_guard();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/api/step1" => {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let body = r#"{"next":"/api/step2"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/api/step2" => {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let body = r#"{"rows":["RowAlpha","RowBeta","RowGamma"]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/api/longpoll" => {
+                            tokio::time::sleep(Duration::from_millis(3_000)).await;
+                            let body = r#"{"hold":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/netidle.html" => {
+                            let body = "<!doctype html><html><body>\
+                                <div id='ticker'>0</div>\
+                                <main hidden></main>\
+                                <main id='real-main'><div id='out'>loading</div></main>\
+                                <script>\
+                                  let t = 0;\
+                                  setInterval(() => { document.getElementById('ticker').textContent = String(++t); }, 120);\
+                                  fetch('/api/longpoll');\
+                                  fetch('/api/step1').then(r => r.json()).then(d => {\
+                                    setTimeout(() => {\
+                                      fetch(d.next).then(r2 => r2.json()).then(d2 => {\
+                                        document.getElementById('out').textContent = d2.rows.join(' ') + ' ' + 'prose '.repeat(30);\
+                                      });\
+                                    }, 150);\
+                                  });\
+                                </script></body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. NetworkIdle2 settles across chained fetches in < 2.2s even while 1
+        //    3s long-poll fetch stays open AND a 120ms DOM ticker mutates #ticker;
+        //    multi-<main> (`<main hidden>` + populated `#real-main`) exits immediately.
+        let mut p_net = crate::page::tests::test_page();
+        p_net
+            .navigate(&format!("http://127.0.0.1:{port}/netidle.html"))
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        p_net
+            .settle_for_wait_until(WaitUntil::NetworkIdle2, None, 8_000)
+            .await;
+        let net2_elapsed = t0.elapsed();
+        let md_net = p_net
+            .wait_for_rendered_markdown(None, Duration::from_secs(4))
+            .await;
+        assert!(
+            md_net.contains("RowAlpha RowBeta RowGamma"),
+            "NetworkIdle2 must wait for chained fetch inside 500ms quiet window: {md_net}"
+        );
+        assert!(
+            net2_elapsed < Duration::from_millis(2_500),
+            "NetworkIdle2 must not wait on 1 single long-poll or 120ms DOM ticker (took {net2_elapsed:?})"
+        );
+
+        // 2. DomStable honors a 450ms post-load timer (> 350ms base window) without
+        //    taking a bogus 0ms fast-exit, AND ResizeObserver batches deliveries,
+        //    preserves 0x0 sizes, cancels sync observe+unobserve, and reactivates
+        //    after disconnect().
+        let mut p_dom = crate::page::tests::test_page();
+        let dom_html = "<!doctype html><html><head><style>\
+            #zero-box { display: none; width: 0; height: 0; }\
+            #vlist { width: 400px; height: 240px; }\
+            .vitem { width: 400px; height: 24px; }\
+            </style></head><body>\
+            <div id='zero-box'></div>\
+            <div id='cancelled'></div>\
+            <div id='vlist'></div>\
+            <div id='delayed-mount'>pending</div>\
+            <script>\
+              let batchCalls = 0;\
+              let batchLen = 0;\
+              let cancelledSeen = false;\
+              let zeroSize = null;\
+              let reconnectedRows = 0;\
+              const list = document.getElementById('vlist');\
+              const ro = new ResizeObserver((entries) => {\
+                batchCalls++;\
+                batchLen += entries.length;\
+                for (const e of entries) {\
+                  if (e.target.id === 'cancelled') cancelledSeen = true;\
+                  if (e.target.id === 'zero-box') zeroSize = [e.contentRect.width, e.contentRect.height];\
+                  if (e.target.id === 'vlist' && e.contentRect.height > 0) {\
+                    reconnectedRows = Math.floor(e.contentRect.height / 24);\
+                  }\
+                }\
+              });\
+              const c = document.getElementById('cancelled');\
+              ro.observe(c);\
+              ro.unobserve(c);\
+              ro.observe(document.getElementById('zero-box'));\
+              for (let i = 0; i < 30; i++) {\
+                const item = document.createElement('div');\
+                item.className = 'vitem';\
+                list.appendChild(item);\
+                ro.observe(item);\
+              }\
+              Promise.resolve().then(() => {\
+                ro.disconnect();\
+                ro.observe(list);\
+              });\
+              setTimeout(() => {\
+                document.getElementById('delayed-mount').textContent = 'HydratedAfter450ms';\
+              }, 450);\
+              window.__roStats = () => ({ batchCalls, batchLen, cancelledSeen, zeroSize, reconnectedRows });\
+            </script></body></html>";
+        p_dom
+            .navigate(&format!("data:text/html,{dom_html}"))
+            .await
+            .unwrap();
+        p_dom
+            .settle_for_wait_until(WaitUntil::DomStable, None, 5_000)
+            .await;
+
+        let stats = p_dom.evaluate("window.__roStats()");
+        assert_eq!(
+            stats["cancelledSeen"],
+            serde_json::json!(false),
+            "sync observe+unobserve must not deliver ResizeObserver entry: {stats}"
+        );
+        assert_eq!(
+            stats["zeroSize"],
+            serde_json::json!([0, 0]),
+            "ResizeObserver must preserve 0x0 geometry instead of fabricating 100x20: {stats}"
+        );
+        assert_eq!(
+            stats["reconnectedRows"],
+            serde_json::json!(10),
+            "ResizeObserver must reactivate cleanly when observe() is called after disconnect(): {stats}"
+        );
+        assert!(
+            stats["batchCalls"].as_u64().unwrap_or(99) <= 3
+                && stats["batchLen"].as_u64().unwrap_or(0) >= 32,
+            "31 initial observations + reconnect must be delivered in batched turns: {stats}"
+        );
+        assert_eq!(
+            p_dom
+                .evaluate("document.getElementById('delayed-mount').textContent")
+                .as_str(),
+            Some("HydratedAfter450ms"),
+            "DomStable must wait for 450ms post-load timer instead of exiting in 0ms"
+        );
+
+        server.abort();
     }
 }

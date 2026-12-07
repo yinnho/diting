@@ -13,6 +13,29 @@ pub struct RuntimeReadiness {
     pub quiet_within_window: bool,
     pub delayed_oneshot: bool,
     pub pending_iframe_loads: bool,
+    pub intervals_only: bool,
+}
+
+/// Snapshot of JS timer-wheel deadline and `document.readyState` for Moli-style
+/// `domstable` and `networkidle` observation loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleTimerProbe {
+    pub ms_to_next_timeout: Option<u64>,
+    pub has_any_timer: bool,
+    pub completely_quiet: bool,
+    /// `0` = `"loading"`, `1` = `"interactive"`, `2` = `"complete"`.
+    pub ready_state_stage: u8,
+}
+
+impl Default for SettleTimerProbe {
+    fn default() -> Self {
+        Self {
+            ms_to_next_timeout: None,
+            has_any_timer: false,
+            completely_quiet: true,
+            ready_state_stage: 2,
+        }
+    }
 }
 
 impl super::JsRuntime {
@@ -33,8 +56,49 @@ impl super::JsRuntime {
             .unwrap_or(false)
     }
 
+    /// Probe the JS timer wheel (`armedIn`, `heap`), macrotask/fetch quiescence,
+    /// and `document.readyState` in one compact call for `wait_dom_stable` and
+    /// `wait_network_idle`.
+    pub fn probe_settle_timers(&mut self) -> SettleTimerProbe {
+        const EXPR: &str = "(function(){\
+            var rs=(typeof document!=='undefined'&&document&&document.readyState)||'complete';\
+            var stage=rs==='complete'?2:(rs==='interactive'?1:0);\
+            var q0=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet(0):true;\
+            var st=globalThis.__MT_STATE?globalThis.__MT_STATE():null;\
+            var w=st&&st.wheel;\
+            var heap=(w&&w.heap)||0;\
+            var armed=-1;\
+            if(heap>0&&w&&w.armedIn!==null&&w.armedIn!==undefined&&isFinite(w.armedIn)){\
+                armed=Math.max(0,Math.min(600000,Math.floor(w.armedIn)));\
+            }\
+            return [stage,heap>0?1:0,(q0&&heap===0)?1:0,armed];\
+        })()";
+        let Ok(serde_json::Value::Array(arr)) = self.evaluate(EXPR) else {
+            return SettleTimerProbe {
+                completely_quiet: false,
+                ..SettleTimerProbe::default()
+            };
+        };
+        let as_i64 = |idx: usize| -> Option<i64> {
+            arr.get(idx).and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+            })
+        };
+        let stage = as_i64(0).unwrap_or(2).clamp(0, 2) as u8;
+        let has_any_timer = as_i64(1).unwrap_or(0) != 0;
+        let completely_quiet = as_i64(2).unwrap_or(0) != 0;
+        let ms_to_next_timeout = as_i64(3).filter(|&v| v >= 0).map(|v| v as u64);
+        SettleTimerProbe {
+            ms_to_next_timeout,
+            has_any_timer,
+            completely_quiet,
+            ready_state_stage: stage,
+        }
+    }
+
     /// Collect all JS-realm readiness signals in a single evaluation:
-    /// pending dynamic `<script>` / `import()` loads, timer/macrotask
+    /// pending dynamic `<script>` / stylesheet / `import()` loads, timer/macrotask
     /// quiescence within `soon_window_ms`, small delayed one-shot `setTimeout`
     /// wheels (`1..=4` timers within `delayed_max_ms`, no intervals), and
     /// in-flight `<iframe>` subdocument loads.
@@ -43,7 +107,7 @@ impl super::JsRuntime {
         soon_window_ms: u64,
         delayed_max_ms: u64,
     ) -> RuntimeReadiness {
-        let pending_module = self.has_pending_module_load();
+        let pending_module = self.has_pending_module_load() || self.has_pending_dynamic_scripts();
         let expr = format!(
             "(function(){{\
                 var quiet=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet({soon_window_ms}):true;\
@@ -51,7 +115,9 @@ impl super::JsRuntime {
                 var w=st&&st.wheel;\
                 var dly=!!(w&&w.heap>0&&w.heap<=4&&!w.intervals&&w.armedIn!==null&&w.armedIn!==undefined&&w.armedIn<={delayed_max_ms});\
                 var ifr=(globalThis.__diting_inflightIframes||0)>0;\
-                return (quiet?1:0)|(dly?2:0)|(ifr?4:0);\
+                var inf=(globalThis.__inflightFetches&&globalThis.__inflightFetches.size)||0;\
+                var ivOnly=!!(!quiet&&!ifr&&!inf&&st&&!st.depth&&!st.armed&&!st.qlen&&w&&w.intervals>0&&w.heap<=w.intervals);\
+                return (quiet?1:0)|(dly?2:0)|(ifr?4:0)|(ivOnly?8:0);\
             }})()"
         );
         let mask = self
@@ -70,6 +136,7 @@ impl super::JsRuntime {
             quiet_within_window: (mask & 1) != 0,
             delayed_oneshot: (mask & 2) != 0,
             pending_iframe_loads: (mask & 4) != 0,
+            intervals_only: (mask & 8) != 0,
         }
     }
 

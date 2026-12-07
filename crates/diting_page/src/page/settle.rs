@@ -188,25 +188,137 @@ impl Page {
     }
 
     /// Event-driven DOM stability wait (`wait_until: "domstable"`): watches
-    /// `dom_epoch()`, pending ES module loads, deep macrotask backlogs, and
-    /// queued JS navigations until mutations stay quiet or `tail_budget_ms` expires.
+    /// `dom_epoch()`, `network_activity_epoch()`, `document.readyState`,
+    /// timer-wheel deadlines, pending ES module / dynamic script / iframe loads,
+    /// deep macrotask backlogs, and queued JS navigations until mutations stay
+    /// quiet across the Moli-aligned stability window (`350ms` base / `1_200ms`
+    /// interactive or post-DCL runtime/timer window) or `tail_budget_ms` expires.
     pub async fn wait_dom_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
         self.settle_until_stable(StabilityMode::DomEpoch, min_ms, tail_budget_ms)
             .await;
     }
 
+    /// Network-idle wait (`wait_until: "networkidle0"` / `"networkidle2"`):
+    /// observes a continuous `500ms` quiet window where in-flight scripted
+    /// network requests plus pending module/script/child-frame lifecycle loads
+    /// stay `<= max_inflight` (and for `max_inflight == 0`, `network_activity_epoch`
+    /// does not advance), matching Moli's `NETWORK_IDLE_QUIET_WINDOW`.
+    pub async fn wait_network_idle(
+        &mut self,
+        max_inflight: usize,
+        min_ms: u64,
+        tail_budget_ms: u64,
+    ) {
+        const NETWORK_IDLE_QUIET_WINDOW_MS: u64 = 500;
+        const NETWORK_IDLE_MAX_TAIL_MS: u64 = 25_000;
+        const NETWORK_IDLE_POLL_SLICE_MS: u64 = 120;
+        const NETWORK_IDLE_FETCH_MAX_AGE_MS: u64 = 8_000;
+
+        let started = tokio::time::Instant::now();
+        let initial_wait_ms = min_ms.min(tail_budget_ms);
+        if initial_wait_ms > 0 {
+            self.settle(initial_wait_ms).await;
+        }
+        let rem_budget_ms = tail_budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        let tail = NETWORK_IDLE_MAX_TAIL_MS.min(rem_budget_ms);
+        if tail == 0 {
+            return;
+        }
+        let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
+        let quiet_target = tokio::time::Duration::from_millis(NETWORK_IDLE_QUIET_WINDOW_MS);
+        let mut observed_activity_epoch: Option<u64> = None;
+        let mut quiet_since: Option<tokio::time::Instant> = None;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= cap {
+                return;
+            }
+            if self.has_pending_navigation() {
+                if let Err(e) = self.process_pending_navigation().await {
+                    tracing::warn!("wait_network_idle: JS navigation failed: {e}");
+                }
+                observed_activity_epoch = None;
+                quiet_since = None;
+                continue;
+            }
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let pending_idle_work =
+                self.pending_network_idle_work(NETWORK_IDLE_FETCH_MAX_AGE_MS, elapsed_ms);
+            let activity_epoch = self.js.as_ref().map_or(0, |js| js.network_activity_epoch());
+            let probe = self
+                .js
+                .as_mut()
+                .map(|js| js.probe_settle_timers())
+                .unwrap_or_default();
+
+            if pending_idle_work == 0 && probe.completely_quiet && probe.ready_state_stage == 2 {
+                return;
+            }
+
+            let quiet_remaining_ms = if pending_idle_work <= max_inflight {
+                if max_inflight == 0 && observed_activity_epoch != Some(activity_epoch) {
+                    observed_activity_epoch = Some(activity_epoch);
+                    quiet_since = Some(now);
+                } else if observed_activity_epoch.is_none() {
+                    observed_activity_epoch = Some(activity_epoch);
+                }
+                let since = *quiet_since.get_or_insert(now);
+                let quiet_elapsed = now.saturating_duration_since(since);
+                if quiet_elapsed >= quiet_target {
+                    return;
+                }
+                quiet_target.saturating_sub(quiet_elapsed).as_millis() as u64
+            } else {
+                observed_activity_epoch = Some(activity_epoch);
+                quiet_since = None;
+                NETWORK_IDLE_QUIET_WINDOW_MS
+            };
+
+            let cap_rem_ms = cap.saturating_duration_since(now).as_millis() as u64;
+            if cap_rem_ms == 0 {
+                return;
+            }
+            let step_ms = settle_sleep_slice_ms(
+                probe.ms_to_next_timeout,
+                NETWORK_IDLE_POLL_SLICE_MS,
+                quiet_remaining_ms,
+                cap_rem_ms,
+            );
+            if step_ms == 0 {
+                return;
+            }
+            let _ = self.settle_until_idle(step_ms).await;
+        }
+    }
+
+    fn pending_network_idle_work(
+        &mut self,
+        active_fetch_max_age_ms: u64,
+        elapsed_ms: u64,
+    ) -> usize {
+        let now_ms = diting_net::client::epoch_ms();
+        let active_fetches = self
+            .scripted_in_flight()
+            .iter()
+            .filter(|f| now_ms.saturating_sub(f.dispatched_at_ms) < active_fetch_max_age_ms)
+            .count();
+        let pending_lifecycle = self.js.as_mut().is_some_and(|js| {
+            js.has_pending_module_load()
+                || js.has_pending_dynamic_scripts()
+                || (elapsed_ms < active_fetch_max_age_ms && js.has_pending_iframe_loads())
+        });
+        active_fetches + usize::from(pending_lifecycle)
+    }
+
     fn is_settle_busy(&mut self, active_fetch_max_age_ms: u64, elapsed_ms: u64) -> bool {
         const DEEP_MACROTASK_BACKLOG: u64 = 20;
-        let now_ms = diting_net::client::epoch_ms();
-        self.scripted_in_flight()
-            .iter()
-            .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < active_fetch_max_age_ms)
-            || self.js.as_mut().is_some_and(|js| {
-                js.has_pending_module_load()
-                    || js.has_pending_dynamic_scripts()
-                    || (elapsed_ms < active_fetch_max_age_ms && js.has_pending_iframe_loads())
-                    || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
-            })
+        self.pending_network_idle_work(active_fetch_max_age_ms, elapsed_ms) > 0
+            || self
+                .js
+                .as_mut()
+                .is_some_and(|js| js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG)
     }
 
     async fn stability_sample(&mut self, mode: StabilityMode) -> u64 {
@@ -243,47 +355,119 @@ impl Page {
             return;
         }
         let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
+        let base_window_ms = mode.base_window_ms();
         let runtime_window_ms = mode.runtime_window_ms();
         let slice_ms = mode.poll_slice_ms();
         let fetch_age = mode.active_fetch_max_age_ms();
+        let init_probe = self
+            .js
+            .as_mut()
+            .map(|js| js.probe_settle_timers())
+            .unwrap_or_default();
         let mut saw_runtime_work = self
             .is_settle_busy(fetch_age, started.elapsed().as_millis() as u64)
-            || self
-                .js
-                .as_mut()
-                .is_some_and(|js| !js.settle_quiet(runtime_window_ms));
+            || !init_probe.completely_quiet
+                && init_probe
+                    .ms_to_next_timeout
+                    .is_none_or(|ms| ms <= runtime_window_ms);
+        let mut saw_long_timeout_for_obs = init_probe
+            .ms_to_next_timeout
+            .is_some_and(|ms| ms > base_window_ms);
         let mut last = self.stability_sample(mode).await;
         let mut quiet_since: Option<tokio::time::Instant> = None;
+
         loop {
             let now = tokio::time::Instant::now();
             if now >= cap {
                 return;
             }
-            let target_window_ms = if saw_runtime_work {
-                runtime_window_ms
-            } else {
-                mode.base_window_ms()
+            if self.has_pending_navigation() {
+                if let Err(e) = self.process_pending_navigation().await {
+                    tracing::warn!("{}: JS navigation failed: {}", mode.label(), e);
+                }
+                saw_runtime_work = true;
+                saw_long_timeout_for_obs = false;
+                last = self.stability_sample(mode).await;
+                quiet_since = None;
+                continue;
+            }
+
+            let probe = self
+                .js
+                .as_mut()
+                .map(|js| js.probe_settle_timers())
+                .unwrap_or_default();
+            let busy = self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64);
+
+            match mode {
+                StabilityMode::TextLen => {
+                    if !busy
+                        && self
+                            .js
+                            .as_mut()
+                            .is_none_or(|js| js.settle_quiet(runtime_window_ms))
+                    {
+                        return;
+                    }
+                }
+                StabilityMode::DomEpoch => {
+                    // Only take a 0ms fast-exit when the document is complete
+                    // and has zero timers, zero macrotasks, and zero in-flight
+                    // fetches/subwork — nothing can ever fire later.
+                    if !saw_runtime_work
+                        && quiet_since.is_none()
+                        && !busy
+                        && probe.completely_quiet
+                        && !probe.has_any_timer
+                        && probe.ready_state_stage == 2
+                    {
+                        return;
+                    }
+                }
+            }
+
+            let target_window_opt = match mode {
+                StabilityMode::TextLen => Some(if saw_runtime_work {
+                    runtime_window_ms
+                } else {
+                    base_window_ms
+                }),
+                StabilityMode::DomEpoch => dom_stable_window_ms(
+                    probe.ready_state_stage,
+                    saw_runtime_work,
+                    saw_long_timeout_for_obs
+                        || probe
+                            .ms_to_next_timeout
+                            .is_some_and(|ms| ms > base_window_ms),
+                ),
             };
-            let target_window = tokio::time::Duration::from_millis(target_window_ms);
-            let can_probe_quiet = match mode {
-                StabilityMode::TextLen => true,
-                // In DomEpoch (`domstable`), allow a 0ms fast-exit only when
-                // no post-load runtime/timer activity was ever observed.
-                StabilityMode::DomEpoch => !saw_runtime_work && quiet_since.is_none(),
+            let stable_remaining_ms = match (target_window_opt, quiet_since) {
+                (Some(win_ms), Some(since)) => {
+                    let elapsed = now.saturating_duration_since(since);
+                    let win = tokio::time::Duration::from_millis(win_ms);
+                    if !busy && elapsed >= win {
+                        return;
+                    }
+                    win.saturating_sub(elapsed).as_millis() as u64
+                }
+                (Some(win_ms), None) => win_ms,
+                (None, _) => slice_ms,
             };
-            if can_probe_quiet
-                && !self.has_pending_navigation()
-                && !self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64)
-                && self
-                    .js
-                    .as_mut()
-                    .is_none_or(|js| js.settle_quiet(runtime_window_ms))
-            {
+
+            let iter_start = tokio::time::Instant::now();
+            let cap_rem_ms = cap.saturating_duration_since(iter_start).as_millis() as u64;
+            if cap_rem_ms == 0 {
                 return;
             }
-            let iter_start = tokio::time::Instant::now();
-            let step_ms =
-                slice_ms.min(cap.saturating_duration_since(iter_start).as_millis() as u64);
+            let step_ms = match mode {
+                StabilityMode::TextLen => slice_ms.min(cap_rem_ms),
+                StabilityMode::DomEpoch => settle_sleep_slice_ms(
+                    probe.ms_to_next_timeout,
+                    slice_ms,
+                    stable_remaining_ms,
+                    cap_rem_ms,
+                ),
+            };
             if step_ms == 0 {
                 return;
             }
@@ -293,19 +477,48 @@ impl Page {
                     tracing::warn!("{}: JS navigation failed: {}", mode.label(), e);
                 }
                 saw_runtime_work = true;
+                saw_long_timeout_for_obs = false;
                 last = self.stability_sample(mode).await;
                 quiet_since = None;
                 continue;
             }
+
             let busy = self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64);
+            let post_probe = self
+                .js
+                .as_mut()
+                .map(|js| js.probe_settle_timers())
+                .unwrap_or_default();
+            let has_long_timeout = post_probe
+                .ms_to_next_timeout
+                .is_some_and(|ms| ms > base_window_ms);
             let sample = self.stability_sample(mode).await;
             let now = tokio::time::Instant::now();
             if sample != last || busy {
                 saw_runtime_work = true;
+                saw_long_timeout_for_obs = has_long_timeout;
                 last = sample;
                 quiet_since = None;
                 continue;
             }
+            saw_long_timeout_for_obs |= has_long_timeout;
+
+            let Some(win_ms) = (match mode {
+                StabilityMode::TextLen => Some(if saw_runtime_work {
+                    runtime_window_ms
+                } else {
+                    base_window_ms
+                }),
+                StabilityMode::DomEpoch => dom_stable_window_ms(
+                    post_probe.ready_state_stage,
+                    saw_runtime_work,
+                    saw_long_timeout_for_obs,
+                ),
+            }) else {
+                quiet_since = None;
+                continue;
+            };
+            let target_window = tokio::time::Duration::from_millis(win_ms);
             let since = *quiet_since.get_or_insert(iter_start);
             let quiet_elapsed = now.saturating_duration_since(since);
             if quiet_elapsed >= target_window {
@@ -313,13 +526,15 @@ impl Page {
             }
             let idle_complete = match mode {
                 StabilityMode::TextLen => idle,
-                // In DomEpoch (`domstable`), `idle` alone only means the Tokio
-                // op driver had no active sleep at the slice boundary; confirm
-                // JS also has no timer/fetch/macrotask within the remaining
-                // stability window before finishing early.
+                // In DomEpoch (`domstable`), only finish early before
+                // `target_window` closes when the realm is 100% drained (zero
+                // timers in the wheel, zero macrotasks, zero fetches, and
+                // `readyState === "complete"`). If any timer remains armed,
+                // observe the full Moli stability window (`350ms` / `1_200ms`).
                 StabilityMode::DomEpoch => {
-                    let rem_ms = target_window.saturating_sub(quiet_elapsed).as_millis() as u64;
-                    idle && self.js.as_mut().is_none_or(|js| js.settle_quiet(rem_ms))
+                    idle && post_probe.completely_quiet
+                        && !post_probe.has_any_timer
+                        && post_probe.ready_state_stage == 2
                 }
             };
             if idle_complete {
@@ -327,4 +542,33 @@ impl Page {
             }
         }
     }
+}
+
+fn dom_stable_window_ms(
+    ready_state_stage: u8,
+    saw_runtime_work: bool,
+    has_long_pending_timeout: bool,
+) -> Option<u64> {
+    match ready_state_stage {
+        2 => Some(if saw_runtime_work || has_long_pending_timeout {
+            1_200
+        } else {
+            350
+        }),
+        1 => Some(1_200),
+        _ => None,
+    }
+}
+
+fn settle_sleep_slice_ms(
+    ms_to_next: Option<u64>,
+    poll_slice_ms: u64,
+    window_remaining_ms: u64,
+    cap_remaining_ms: u64,
+) -> u64 {
+    let timer_slice = ms_to_next.map(|ms| ms.max(10)).unwrap_or(cap_remaining_ms);
+    timer_slice
+        .min(poll_slice_ms)
+        .min(window_remaining_ms.max(1))
+        .min(cap_remaining_ms)
 }

@@ -23,13 +23,22 @@ use crate::{
 use anyhow::{Context, Result};
 
 /// Explicit page readiness condition for `/fetch` (`domcontentloaded`, `load`,
-/// `networkidle`, `domstable`, `done`).
+/// `networkidle` / `networkidle0`, `networkidle2`, `domstable`, `done`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FetchWaitUntil {
+    #[serde(alias = "dom_content_loaded")]
     DomContentLoaded,
     Load,
+    #[serde(
+        alias = "networkidle0",
+        alias = "network_idle",
+        alias = "network_idle_0"
+    )]
     NetworkIdle,
+    #[serde(alias = "network_idle_2")]
+    NetworkIdle2,
+    #[serde(alias = "dom_stable")]
     DomStable,
     Done,
 }
@@ -41,6 +50,7 @@ impl FetchWaitUntil {
             Self::DomContentLoaded => WaitUntil::DomContentLoaded,
             Self::Load => WaitUntil::Load,
             Self::NetworkIdle => WaitUntil::NetworkIdle0,
+            Self::NetworkIdle2 => WaitUntil::NetworkIdle2,
             Self::DomStable => WaitUntil::DomStable,
             Self::Done => WaitUntil::Done,
         }
@@ -506,15 +516,25 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
             page.settle_for_wait_until(wait_until, explicit_wait_ms, tail_budget)
                 .await;
 
+            let explicit_stage_settled = matches!(
+                wait_until,
+                diting::diting_browser::lifecycle::WaitUntil::DomContentLoaded
+                    | diting::diting_browser::lifecycle::WaitUntil::Load
+                    | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle0
+                    | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle2
+            );
             let content_budget = std::time::Duration::from_millis(
                 deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
             );
             let rendered = match req.format {
                 OutputFormat::Html => String::new(),
                 OutputFormat::Markdown => {
-                    let md = page
-                        .wait_for_rendered_markdown(req.selector.as_deref(), content_budget)
-                        .await;
+                    let md = if explicit_stage_settled {
+                        page.export_rendered_markdown(req.selector.as_deref())
+                    } else {
+                        page.wait_for_rendered_markdown(req.selector.as_deref(), content_budget)
+                            .await
+                    };
                     if md.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,
@@ -525,9 +545,12 @@ pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
                     md
                 }
                 OutputFormat::Text => {
-                    let text = page
-                        .wait_for_rendered_text(req.selector.as_deref(), content_budget)
-                        .await;
+                    let text = if explicit_stage_settled {
+                        page.export_rendered_text(req.selector.as_deref())
+                    } else {
+                        page.wait_for_rendered_text(req.selector.as_deref(), content_budget)
+                            .await
+                    };
                     if text.trim().is_empty() {
                         tracing::warn!(
                             url = %req.url,

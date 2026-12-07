@@ -192,6 +192,12 @@ impl Page {
         self.inner.export_rendered_dom(opts)
     }
 
+    /// Convert the live rendered DOM to Markdown (Shadow DOM + `<slot>`
+    /// projection + loaded `<iframe>` subdocuments).
+    pub fn export_rendered_markdown(&mut self, selector: Option<&str>) -> String {
+        self.inner.export_rendered_markdown(selector)
+    }
+
     /// Convert the live rendered DOM to plain text (Shadow DOM + `<slot>`
     /// projection + loaded `<iframe>` subdocuments).
     pub fn export_rendered_text(&mut self, selector: Option<&str>) -> String {
