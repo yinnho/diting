@@ -1130,7 +1130,9 @@ pub(super) fn frame_window_face_for<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let target =
         get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if is_same_origin_frame(scope, global, el) {
+    if !get_prop(scope, el, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope))
+        && is_same_origin_frame(scope, global, el)
+    {
         return Some(target.into());
     }
     ensure_xo_window_proxy(scope, global, Some(el), target)

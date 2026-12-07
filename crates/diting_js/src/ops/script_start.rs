@@ -210,6 +210,8 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         "src": src_attr,
         "code": code,
         "inorder": inorder,
+        "nonce": attr("nonce").unwrap_or_default(),
+        "integrity": attr("integrity").unwrap_or_default(),
     })
     .to_string()
 }
@@ -357,7 +359,14 @@ pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> String {
         claims.insert(node_id, href.to_string());
     }
     let as_dest = get("as").to_ascii_lowercase();
-    serde_json::json!({ "kind": kind, "href": href, "as": as_dest }).to_string()
+    serde_json::json!({
+        "kind": kind,
+        "href": href,
+        "as": as_dest,
+        "nonce": get("nonce"),
+        "integrity": get("integrity"),
+    })
+    .to_string()
 }
 
 /// Reset sheet-load claims after re-insertion — a re-inserted link restarts

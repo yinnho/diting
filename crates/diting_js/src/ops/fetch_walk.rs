@@ -1185,6 +1185,43 @@ pub(crate) async fn fetch_url_walk(
         }
     }
 
+    // Fetch §4.9 Cross-Origin-Resource-Policy check on cross-origin `no-cors` responses.
+    if !manual_redirect_hit && response_is_cors_tainted && mode == "no-cors" {
+        if let Ok(final_parsed) = Url::parse(&current_url) {
+            let eff_init = if tainted_origin {
+                "null"
+            } else {
+                page_origin.as_str()
+            };
+            if let Err(corp_err) =
+                crate::security::check_corp_headers(&resp_headers, eff_init, &final_parsed)
+            {
+                deps.failures.push(FetchFailure {
+                    url: url.clone(),
+                    method: current_method.as_str().to_string(),
+                    reason: corp_err.clone(),
+                    kind: diting_net::NetFailure::Other,
+                    final_url: current_url.clone(),
+                    redirects: redirect_hops.clone(),
+                    started: deps.started_unix,
+                });
+                return Ok(FetchWalkOutcome {
+                    json: serde_json::json!({
+                        "status": 0,
+                        "body": "",
+                        "url": url,
+                        "headers": {},
+                        "blocked": true,
+                        "error": corp_err,
+                        "redirect_chain": redirect_chain,
+                    })
+                    .to_string(),
+                    network: None,
+                });
+            }
+        }
+    }
+
     // Cap the buffered body (upstream #581): the retained-for-CDP limits
     // above only gate the cache, never the allocation, and everything
     // downstream (utf8-lossy, base64) copies the full buffer again.

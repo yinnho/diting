@@ -263,6 +263,66 @@ fn detached_scan_payload(moved_conn: bool, nd: &super::named_reg::NamedDelta) ->
     }
 }
 
+fn register_connected_meta_csp(gs: &JsState, dom: &DomTree, parent: NodeId, inserted: NodeId) {
+    let parent_is_head = dom
+        .with_node(parent, |n| {
+            n.as_element()
+                .is_some_and(|name| name.local.as_str().eq_ignore_ascii_case("head"))
+        })
+        .unwrap_or(false);
+    let inserted_is_head_or_frag = dom
+        .with_node(inserted, |n| match &n.data {
+            NodeData::DocumentFragment => true,
+            NodeData::Element { name, .. } => name.local.as_str().eq_ignore_ascii_case("head"),
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !parent_is_head && !inserted_is_head_or_frag {
+        return;
+    }
+    for nid in dom.descendants(inserted) {
+        let content_opt = dom
+            .with_node(nid, |n| {
+                let name = n.as_element()?;
+                if !name.local.as_str().eq_ignore_ascii_case("meta") {
+                    return None;
+                }
+                let he = n.get_attribute("http-equiv")?;
+                if !he.trim().eq_ignore_ascii_case("content-security-policy") {
+                    return None;
+                }
+                n.get_attribute("content")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
+        if let Some(content) = content_opt {
+            // HTML §4.2.5.3: only `<meta http-equiv="Content-Security-Policy">` inside `<head>` applies.
+            let mut in_head = parent_is_head;
+            if !in_head {
+                let mut cur = dom.with_node(nid, |n| n.parent).flatten();
+                while let Some(anc) = cur {
+                    if dom
+                        .with_node(anc, |n| {
+                            n.as_element()
+                                .is_some_and(|el| el.local.as_str().eq_ignore_ascii_case("head"))
+                        })
+                        .unwrap_or(false)
+                    {
+                        in_head = true;
+                        break;
+                    }
+                    cur = dom.with_node(anc, |n| n.parent).flatten();
+                }
+            }
+            if in_head {
+                gs.csp.borrow_mut().add_meta_content(&content);
+            }
+        }
+    }
+}
+
 fn append_scan_impl(
     gs: &JsState,
     dom: &DomTree,
@@ -296,6 +356,9 @@ fn append_scan_impl(
     super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
+        if !moved_conn {
+            register_connected_meta_csp(gs, dom, parent, child);
+        }
     }
     let mo = !batch && mo_emit_insertion(gs, dom, parent, child, mv);
     let mut payload = if deep_scan {
@@ -342,6 +405,9 @@ fn insert_before_scan_impl(
     super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
+        if !moved_conn {
+            register_connected_meta_csp(gs, dom, parent, new_node);
+        }
     }
     let mo = !batch && mo_emit_insertion(gs, dom, parent, new_node, mv);
     let mut payload = if deep_scan {

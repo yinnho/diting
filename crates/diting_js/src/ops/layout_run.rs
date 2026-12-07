@@ -110,9 +110,10 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                         .map(str::trim)
                         .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
                         .map(|m| m.to_string()),
+                    n.get_attribute("nonce").map(|v| v.to_string()),
                 ))
             });
-            let Some((tag, rel, href, media)) = meta.flatten() else {
+            let Some((tag, rel, href, media, nonce)) = meta.flatten() else {
                 continue;
             };
             let push_sheet = |out: &mut String, body: &str, media: Option<&str>| {
@@ -138,7 +139,17 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                         .and_then(|v| v.strip_prefix('\u{2}'))
                     {
                         Some(edited) => push_sheet(&mut css, edited, media.as_deref()),
-                        None => push_sheet(&mut css, &dom.text_content(el), media.as_deref()),
+                        None => {
+                            let raw_css = dom.text_content(el);
+                            let csp_ok = {
+                                let csp = gs.csp.borrow();
+                                csp.is_empty()
+                                    || csp.allows_inline_style(&raw_css, nonce.as_deref())
+                            };
+                            if csp_ok {
+                                push_sheet(&mut css, &raw_css, media.as_deref());
+                            }
+                        }
                     }
                 }
                 "link" => {

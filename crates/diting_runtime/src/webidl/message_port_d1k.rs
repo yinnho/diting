@@ -5,7 +5,7 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::clone_worker_d1h::structured_clone_with_transfer;
+use super::clone_worker_d1h::structured_clone_with_transfer_ports;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
@@ -30,11 +30,26 @@ pub(crate) fn message_port_d1k_external_refs() -> [RawCb; 12] {
 
 const STALL_MS: f64 = 5000.0;
 
-// Shared state slot layout (Array len 4):
-// 0: port_state WeakMap (MessagePort -> Array[deliver, onmessage, onmessageerror, other, started, closed, queue, pending, inflight, inflightT])
+// Shared state slot layout (Array len 5):
+// 0: port_state WeakMap (MessagePort -> Array[deliver, onmessage, onmessageerror, other, started, closed, queue, pending, inflight, inflightT, incWin, neutered])
 // 1: port_reg Set (live MessagePort instances)
 // 2: sweep_armed (Boolean)
 // 3: orig_recover (Function | Null)
+// 4: mint_tok Object (unforgeable internal constructor token)
+
+fn mp_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k =
+        v8::String::new_from_one_byte(scope, b"diting:mp_slot", v8::NewStringType::Internalized)
+            .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn mp_slot_of(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> Option<i32> {
+    let key = mp_slot_priv_key(scope);
+    global
+        .get_private(scope, key)
+        .and_then(|v| v.int32_value(scope))
+}
 
 fn mp_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -54,6 +69,148 @@ fn mp_rec<'s>(
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     wm_get(scope, wm, port.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+pub(super) fn is_port_neutered(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+) -> bool {
+    let Some(slot) = mp_slot_of(scope, global) else {
+        return false;
+    };
+    let Some(rec) = mp_rec(scope, global, slot, port) else {
+        return true;
+    };
+    rec.get_index(scope, 11)
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(super) fn mint_transferred_port<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    old_port: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let slot = mp_slot_of(scope, global)?;
+    let st = mp_state(scope, global, slot)?;
+    let mint = st.get_index(scope, 4)?;
+    let old_rec = mp_rec(scope, global, slot, old_port)?;
+    let deliver = old_rec
+        .get_index(scope, 0)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let mp_ctor = get_prop(scope, global, "MessagePort")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    mp_ctor.new_instance(scope, &[mint, deliver])
+}
+
+pub(super) fn commit_port_transfers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    pairs: &[(Local<'s, v8::Object>, Local<'s, v8::Object>)],
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    let Some(slot) = mp_slot_of(scope, global) else {
+        return;
+    };
+    let Some(st) = mp_state(scope, global, slot) else {
+        return;
+    };
+    let reg = st
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+
+    // Snapshot each old port's target peer before mutating any records,
+    // handling simultaneous transfer of both entangled ends.
+    let mut resolved_peers: Vec<Option<Local<'s, v8::Object>>> = Vec::with_capacity(pairs.len());
+    for (old_p, _) in pairs {
+        let old_peer = mp_rec(scope, global, slot, *old_p)
+            .and_then(|r| r.get_index(scope, 3))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mapped = old_peer.map(|peer| {
+            pairs
+                .iter()
+                .find(|(op, _)| op.strict_equals(peer.into()))
+                .map(|(_, np)| *np)
+                .unwrap_or(peer)
+        });
+        resolved_peers.push(mapped);
+    }
+
+    let tv = v8::Boolean::new(scope, true);
+    let nv = v8::null(scope);
+    for ((old_p, new_p), peer_opt) in pairs.iter().zip(resolved_peers) {
+        let (Some(old_rec), Some(new_rec)) = (
+            mp_rec(scope, global, slot, *old_p),
+            mp_rec(scope, global, slot, *new_p),
+        ) else {
+            continue;
+        };
+        let new_q = v8::Array::new(scope, 0);
+        let mut qidx = 0u32;
+        if let Some(old_q) = old_rec
+            .get_index(scope, 6)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            for i in 0..old_q.length() {
+                if let Some(item) = old_q.get_index(scope, i) {
+                    new_q.set_index(scope, qidx, item);
+                    qidx += 1;
+                }
+            }
+        }
+        if let Some(old_pend) = old_rec
+            .get_index(scope, 7)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            for i in 0..old_pend.length() {
+                if let Some(entry) = old_pend
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    // Invalidate old scheduled arm and move payload to new unstarted queue.
+                    let g = get_prop(scope, entry, "gen")
+                        .and_then(|v| v.int32_value(scope))
+                        .unwrap_or(0)
+                        + 1;
+                    let gv = v8::Integer::new(scope, g);
+                    set_prop(scope, entry, "gen", gv.into());
+                    let item = v8::Array::new(scope, 2);
+                    let d = get_prop(scope, entry, "data")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let p = get_prop(scope, entry, "ports")
+                        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+                    item.set_index(scope, 0, d);
+                    item.set_index(scope, 1, p);
+                    new_q.set_index(scope, qidx, item.into());
+                    qidx += 1;
+                }
+            }
+            let z = v8::Integer::new(scope, 0);
+            set_prop(scope, old_pend.into(), "length", z.into());
+        }
+        new_rec.set_index(scope, 6, new_q.into());
+        let empty_q = v8::Array::new(scope, 0);
+        old_rec.set_index(scope, 3, nv.into());
+        old_rec.set_index(scope, 5, tv.into());
+        old_rec.set_index(scope, 6, empty_q.into());
+        old_rec.set_index(scope, 11, tv.into());
+
+        if let Some(peer) = peer_opt {
+            new_rec.set_index(scope, 3, peer.into());
+            let peer_was_transferred = pairs.iter().any(|(_, np)| np.strict_equals(peer.into()));
+            if !peer_was_transferred {
+                if let Some(peer_rec) = mp_rec(scope, global, slot, peer) {
+                    peer_rec.set_index(scope, 3, (*new_p).into());
+                }
+            }
+        }
+        if let Some(r) = reg {
+            let _ = r.delete(scope, (*old_p).into());
+            let _ = r.add(scope, (*new_p).into());
+        }
+    }
 }
 
 fn date_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
@@ -96,6 +253,7 @@ fn mp_fire(
     port: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
     data: Local<'_, v8::Value>,
+    ports: Local<'_, v8::Value>,
 ) {
     let now = date_now(scope, global);
     if rec
@@ -141,6 +299,9 @@ fn mp_fire(
         {
             let init = v8::Object::new(tc);
             set_prop(tc, init, "data", data);
+            if ports.is_array() {
+                set_prop(tc, init, "ports", ports);
+            }
             let ty = v8_str(tc, "message");
             if let Some(ev) = me_ctor.new_instance(tc, &[ty.into(), init.into()]) {
                 let _ = call_method(tc, port, "dispatchEvent", &[ev.into()]);
@@ -231,7 +392,8 @@ unsafe extern "C" fn cb_mp_arm_run(info: *const FunctionCallbackInfo) {
         }
     }
     let data = get_prop(scope, entry, "data").unwrap_or_else(|| v8::undefined(scope).into());
-    mp_fire(scope, global, port, rec, data);
+    let ports = get_prop(scope, entry, "ports").unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    mp_fire(scope, global, port, rec, data, ports);
 }
 
 fn mp_arm_entry(
@@ -276,10 +438,12 @@ fn mp_dispatch(
     port: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
     data: Local<'_, v8::Value>,
+    ports: Local<'_, v8::Value>,
 ) {
     let entry = v8::Object::new(scope);
     let z = v8::Integer::new(scope, 0);
     set_prop(scope, entry, "data", data);
+    set_prop(scope, entry, "ports", ports);
     set_prop(scope, entry, "gen", z.into());
     set_prop(scope, entry, "since", z.into());
     if let Some(pend) = rec
@@ -298,6 +462,7 @@ fn mp_enqueue(
     port: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
     data: Local<'_, v8::Value>,
+    ports: Local<'_, v8::Value>,
 ) {
     if rec
         .get_index(scope, 5)
@@ -313,12 +478,15 @@ fn mp_enqueue(
             .get_index(scope, 6)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
+            let pair = v8::Array::new(scope, 2);
+            pair.set_index(scope, 0, data);
+            pair.set_index(scope, 1, ports);
             let len = q.length();
-            q.set_index(scope, len, data);
+            q.set_index(scope, len, pair.into());
         }
         return;
     }
-    mp_dispatch(scope, global, port, rec, data);
+    mp_dispatch(scope, global, port, rec, data, ports);
 }
 
 fn mp_start(
@@ -342,8 +510,19 @@ fn mp_start(
     rec.set_index(scope, 6, empty.into());
     if let Some(q) = old_q {
         for i in 0..q.length() {
-            if let Some(d) = q.get_index(scope, i) {
-                mp_dispatch(scope, global, port, rec, d);
+            if let Some(item) = q.get_index(scope, i) {
+                if let Ok(pair) = Local::<v8::Array>::try_from(item) {
+                    let d = pair
+                        .get_index(scope, 0)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let p = pair
+                        .get_index(scope, 1)
+                        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+                    mp_dispatch(scope, global, port, rec, d, p);
+                } else {
+                    let empty_p = v8::Array::new(scope, 0);
+                    mp_dispatch(scope, global, port, rec, item, empty_p.into());
+                }
             }
         }
     }
@@ -534,14 +713,26 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let deliver = if args.get(0).is_function() {
-        args.get(0)
+    let st = mp_state(scope, global, slot);
+    let valid_mint = args.is_construct_call()
+        && st
+            .and_then(|s| s.get_index(scope, 4))
+            .is_some_and(|m| args.get(0).strict_equals(m));
+    if !valid_mint {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to construct 'MessagePort': Illegal constructor",
+        );
+        return;
+    }
+    let deliver = if args.get(1).is_function() {
+        args.get(1)
     } else {
         make_native_fn(scope, cb_mp_default_deliver, "", 1, None)
             .unwrap()
             .into()
     };
-    let rec = v8::Array::new(scope, 11);
+    let rec = v8::Array::new(scope, 12);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let q = v8::Array::new(scope, 0);
@@ -561,7 +752,8 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 8, fv.into());
     rec.set_index(scope, 9, z.into());
     rec.set_index(scope, 10, inc);
-    if let Some(wm) = mp_state(scope, global, slot)
+    rec.set_index(scope, 11, fv.into());
+    if let Some(wm) = st
         .and_then(|s| s.get_index(scope, 0))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -641,8 +833,8 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let tx_opt = (args.length() >= 2).then(|| args.get(1));
-            let Some(cloned) =
-                structured_clone_with_transfer(scope, global, args.get(0), tx_opt, true)
+            let Some((cloned, tx_ports)) =
+                structured_clone_with_transfer_ports(scope, global, args.get(0), tx_opt, true)
             else {
                 return;
             };
@@ -659,7 +851,7 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             if let Some(orec) = mp_rec(scope, global, slot, other) {
-                mp_enqueue(scope, global, other, orec, cloned);
+                mp_enqueue(scope, global, other, orec, cloned, tx_ports.into());
             }
         }
         // 1: start()
@@ -688,10 +880,12 @@ fn new_port_pair_impl<'s>(
     slot: i32,
     deliver: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
+    let st = mp_state(scope, global, slot)?;
+    let mint = st.get_index(scope, 4)?;
     let mp_ctor = get_prop(scope, global, "MessagePort")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let a = mp_ctor.new_instance(scope, &[deliver])?;
-    let b = mp_ctor.new_instance(scope, &[deliver])?;
+    let a = mp_ctor.new_instance(scope, &[mint, deliver])?;
+    let b = mp_ctor.new_instance(scope, &[mint, deliver])?;
     if let (Some(ra), Some(rb)) = (
         mp_rec(scope, global, slot, a),
         mp_rec(scope, global, slot, b),
@@ -826,21 +1020,25 @@ unsafe extern "C" fn cb_mp_recover_wrap(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let state = v8::Array::new(scope, 4);
+    let state = v8::Array::new(scope, 5);
     let wm = new_wm(scope, global).unwrap();
     let reg = v8::Set::new(scope);
     let fv = v8::Boolean::new(scope, false);
     let orig_rec = get_prop(scope, global, "__diting_mt_recover_termination")
         .filter(|v| v.is_function())
         .unwrap_or_else(|| v8::null(scope).into());
+    let mint = v8::Object::new(scope);
     state.set_index(scope, 0, wm.into());
     state.set_index(scope, 1, reg.into());
     state.set_index(scope, 2, fv.into());
     state.set_index(scope, 3, orig_rec);
+    state.set_index(scope, 4, mint.into());
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+    let priv_k = mp_slot_priv_key(scope);
+    let _ = global.set_private(scope, priv_k, slot_v);
 
-    let mp_ctor = mk_ctor(scope, cb_mp_ctor, "MessagePort", 1, slot_v);
+    let mp_ctor = mk_ctor(scope, cb_mp_ctor, "MessagePort", 0, slot_v);
     let mp_proto = get_prop(scope, mp_ctor.into(), "prototype")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap();

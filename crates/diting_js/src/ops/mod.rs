@@ -231,6 +231,11 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         encoding::op_url_encode_query(),
         crate::ws::op_ws_send(),
         crate::ws::op_ws_close(),
+        security_ops::op_csp_add_meta(),
+        security_ops::op_csp_allows_url(),
+        security_ops::op_csp_allows_inline(),
+        security_ops::op_csp_allows_framing(),
+        security_ops::op_sri_verify(),
     ];
     // The async four ride the hand glue (promise stub + OpDriver spawn).
     decls.extend(crate::async_glue::all_decls());
@@ -248,6 +253,7 @@ mod fetch_ops;
 mod layout_run;
 mod nav;
 mod script_start;
+mod security_ops;
 mod state;
 mod storage;
 mod svg;

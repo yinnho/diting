@@ -43,6 +43,7 @@ pub struct PageDownload {
     pub bytes: Vec<u8>,
 }
 mod scripts;
+mod scripts_security;
 mod viewport;
 
 #[cfg(test)]

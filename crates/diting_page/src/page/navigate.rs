@@ -895,8 +895,11 @@ impl Page {
             .unwrap_or_default();
         draft.set_title(&title);
 
+        let doc_csp = super::scripts_security::extract_document_csp(&response.headers, &dom);
+
+        type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>);
         let (media_vp, media_type, media_overrides) = self.media_eval_environment();
-        let stylesheet_urls: Vec<String> = dom
+        let stylesheet_links: Vec<StylesheetLinkSpec> = dom
             .query_selector_all("link")
             .unwrap_or_default()
             .iter()
@@ -928,14 +931,22 @@ impl Page {
                         return None;
                     }
                 }
-                node.get_attribute("href").map(|s| s.to_string())
+                Some((
+                    node.get_attribute("href")?.to_string(),
+                    node.get_attribute("nonce").map(str::to_string),
+                    node.get_attribute("integrity").map(str::to_string),
+                    node.get_attribute("crossorigin").map(str::to_string),
+                ))
             })
             .collect();
 
         let sheet_base = stylesheet_base(&response.url, &dom);
         let mut css_fetch_urls: Vec<String> = Vec::new();
         let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for href in &stylesheet_urls {
+        let mut css_sec_meta: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
+        let mut pre_rejected_css_urls: Vec<String> = Vec::new();
+        for (href, nonce, integrity, crossorigin) in &stylesheet_links {
             let full_url = if href.starts_with("http://") || href.starts_with("https://") {
                 href.clone()
             } else {
@@ -956,6 +967,19 @@ impl Page {
                 tracing::info!("Blocked stylesheet by Network.setBlockedURLs: {}", full_url);
                 continue;
             }
+            if !doc_csp.is_empty() {
+                let allowed = Url::parse(&full_url).ok().is_some_and(|u| {
+                    doc_csp.allows_external_style(Some(&response.url), &u, nonce.as_deref())
+                });
+                if !allowed {
+                    tracing::info!("Blocked stylesheet by CSP: {}", full_url);
+                    pre_rejected_css_urls.push(full_url);
+                    continue;
+                }
+            }
+            css_sec_meta
+                .entry(full_url.clone())
+                .or_insert_with(|| (integrity.clone(), crossorigin.clone()));
             if seen_css_urls.insert(full_url.clone()) {
                 css_fetch_urls.push(full_url);
             }
@@ -1057,7 +1081,13 @@ impl Page {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|nid| {
+                let nonce = dom
+                    .get_node(nid)
+                    .and_then(|n| n.get_attribute("nonce").map(str::to_string));
                 let raw = dom.text_content(nid);
+                if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
+                    return None;
+                }
                 raw.as_bytes()
                     .windows(7)
                     .any(|w| w.eq_ignore_ascii_case(b"@import"))
@@ -1076,6 +1106,11 @@ impl Page {
         self.dom = Some(dom);
         self.commit_navigation_history(method);
         self.init_js();
+        if !doc_csp.is_empty() {
+            if let Some(js) = &self.js {
+                js.set_csp(doc_csp);
+            }
+        }
         let realm_ms = t_realm.elapsed().as_micros();
 
         let css_transport = self.subresource_transport();
@@ -1085,7 +1120,7 @@ impl Page {
             css_results.push(handle.await.ok().flatten());
         }
         let mut css_sources: Vec<(String, String)> = Vec::new();
-        let mut rejected_css_urls: Vec<String> = Vec::new();
+        let mut rejected_css_urls: Vec<String> = pre_rejected_css_urls;
         let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
         for (url_str, resp, rt_start_ms, dur_ms) in css_results.into_iter().flatten() {
             self.record_network_event_with_body(
@@ -1106,11 +1141,23 @@ impl Page {
                 body_size: resp.body.len(),
                 render_blocking: true,
             });
-            if !super::load::should_accept_stylesheet_response(
+            let (integ_opt, co_opt) = css_sec_meta
+                .get(&url_str)
+                .map(|(i, c)| (i.as_deref(), c.as_deref()))
+                .unwrap_or((None, None));
+            if super::scripts_security::subresource_passes_corp_and_sri(
                 &resp,
-                &doc_url_for_css,
-                is_quirks_doc,
-            ) {
+                Some(&doc_url_for_css),
+                co_opt,
+                integ_opt,
+            )
+            .is_err()
+                || !super::load::should_accept_stylesheet_response(
+                    &resp,
+                    &doc_url_for_css,
+                    is_quirks_doc,
+                )
+            {
                 tracing::debug!(
                     "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
                     url_str,

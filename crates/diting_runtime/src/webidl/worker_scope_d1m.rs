@@ -91,17 +91,29 @@ const SURFACE_COPIES: &[&str] = &[
     "Response",
     "Headers",
     "Blob",
+    "File",
+    "FileReader",
     "FormData",
     "URL",
     "URLSearchParams",
     "AbortController",
     "AbortSignal",
     "WebSocket",
+    "XMLHttpRequest",
+    "BroadcastChannel",
+    "DOMException",
     "Event",
+    "CustomEvent",
     "MessageEvent",
     "ErrorEvent",
     "MessageChannel",
     "MessagePort",
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+    "CompressionStream",
+    "DecompressionStream",
+    "PerformanceObserver",
     "indexedDB",
     "IDBFactory",
     "IDBRequest",
@@ -656,11 +668,33 @@ pub(super) unsafe extern "C" fn cb_surface_fn(info: *const FunctionCallbackInfo)
     }
 }
 
+pub(super) fn make_module_reject_import_scripts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Local<'s, v8::Value> {
+    let flag = v8::Boolean::new(scope, false);
+    make_native_fn(
+        scope,
+        cb_import_scripts_call,
+        "importScripts",
+        0,
+        Some(flag.into()),
+    )
+    .unwrap()
+    .into()
+}
+
 pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if args.data().is_boolean() {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
         return;

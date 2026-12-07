@@ -945,6 +945,50 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
 
             let body = args.get(0);
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+            // CSP3 `connect-src` gate for local `data:`/`blob:` and synchronous XHR
+            // (async `http(s)` XHR delegates to `__ditingFetchShim`, which runs the same check).
+            let csp_blocked = get_prop(scope, global, "_OPS")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|ops| {
+                    let kv = v8_str(scope, "connect");
+                    let uv = v8_str(scope, &url);
+                    let ev = v8_str(scope, "");
+                    call_method(
+                        scope,
+                        ops,
+                        "op_csp_allows_url",
+                        &[kv.into(), uv.into(), ev.into()],
+                    )
+                })
+                .is_some_and(|v| !v.boolean_value(scope));
+            if csp_blocked {
+                if is_async {
+                    fire_xhr_event(scope, global, this, "loadstart");
+                    let ccfg = v8::Array::new(scope, 2);
+                    ccfg.set_index(scope, 0, this.into());
+                    ccfg.set_index(scope, 1, bag.into());
+                    if let Some(on_catch) =
+                        make_native_fn(scope, cb_xhr_resp_catch, "", 0, Some(ccfg.into()))
+                    {
+                        let z = v8::Integer::new(scope, 0);
+                        let _ =
+                            call_global(scope, global, "setTimeout", &[on_catch.into(), z.into()]);
+                    }
+                } else {
+                    let z = v8::Integer::new(scope, 0);
+                    set_prop(scope, xs, "status", z.into());
+                    set_ready_state(scope, global, this, 4);
+                    fire_xhr_event(scope, global, this, "error");
+                    fire_xhr_event(scope, global, this, "loadend");
+                    throw_dom_exception(
+                        scope,
+                        global,
+                        "Failed to execute 'send' on 'XMLHttpRequest': Refused to connect because it violates Content Security Policy.",
+                        "NetworkError",
+                    );
+                }
+                return;
+            }
             if url.starts_with("data:") || url.starts_with("blob:") {
                 let rt_t0 = perf_now(scope, global);
                 if is_async {

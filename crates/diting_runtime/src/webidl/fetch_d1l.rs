@@ -43,6 +43,31 @@ const REFERRER_POLICIES: &[&str] = &[
 // Shared state slot layout (Array len 1):
 // 0: _OPS Object (Deno.core.ops captured at install time)
 
+fn verify_fetch_sri(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    payload: Local<'_, v8::Value>,
+    is_b64: bool,
+    integrity: &str,
+) -> bool {
+    if integrity.trim().is_empty() {
+        return true;
+    }
+    get_prop(scope, global, "_OPS")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|ops| {
+            let bv = v8::Boolean::new(scope, is_b64);
+            let iv = v8_str(scope, integrity);
+            call_method(
+                scope,
+                ops,
+                "op_sri_verify",
+                &[payload, bv.into(), iv.into()],
+            )
+        })
+        .is_none_or(|v| v.boolean_value(scope))
+}
+
 fn fetch_ops<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -484,6 +509,17 @@ fn continue_network_fetch<'s>(
         })
         .unwrap_or_else(|| "about:client".to_string());
 
+    let fetch_integrity = get_prop(scope, init, "integrity")
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            req_obj
+                .and_then(|r| get_prop(scope, r, "integrity"))
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_default();
+
     let inc_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
     let page_origin = super::iframe_nav_d1n::window_origin(scope, global, inc_win, "");
     let inc_val: Local<v8::Value> = inc_win
@@ -586,10 +622,11 @@ fn continue_network_fetch<'s>(
         outer
     };
 
-    let res_ctx = v8::Array::new(scope, 7);
+    let res_ctx = v8::Array::new(scope, 8);
     let k4 = v8::Integer::new(scope, 4);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
+    let integ_v = v8_str(scope, &fetch_integrity);
     res_ctx.set_index(scope, 0, k4.into());
     res_ctx.set_index(scope, 1, fk_v.into());
     res_ctx.set_index(scope, 2, t0_v.into());
@@ -597,6 +634,7 @@ fn continue_network_fetch<'s>(
     res_ctx.set_index(scope, 4, init_v.into());
     res_ctx.set_index(scope, 5, modv.into());
     res_ctx.set_index(scope, 6, crv.into());
+    res_ctx.set_index(scope, 7, integ_v.into());
     let on_res = mk_fn(scope, cb_fetch_step, "", 1, res_ctx.into());
 
     let thr_ctx = v8::Array::new(scope, 5);
@@ -684,6 +722,23 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 _ => return,
             };
             let bytes = get_prop(scope, r_obj, "bytes").unwrap_or(undef);
+            let integ = ctx
+                .get_index(scope, 6)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if !integ.trim().is_empty() {
+                let raw_vec = read_bytes_from_val(scope, bytes);
+                let b64 = v8_str(scope, &encode_base64(&raw_vec));
+                if !verify_fetch_sri(scope, global, b64.into(), true, &integ) {
+                    let nv: Local<v8::Value> = v8::null(scope).into();
+                    let _ =
+                        call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
+                    let msg = v8_str(scope, "Failed to fetch: Subresource Integrity check failed");
+                    let err = v8::Exception::type_error(scope, msg);
+                    let _ = rej_f.call(scope, undef, &[err]);
+                    return;
+                }
+            }
             let mime = get_prop(scope, r_obj, "mime").unwrap_or_else(|| v8_str(scope, "").into());
             let blen = Local::<v8::Object>::try_from(bytes)
                 .ok()
@@ -755,6 +810,23 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 .and_then(|c| c.new_instance(scope, &[raw_b]))
                 .map(Into::into)
                 .unwrap_or(raw_b);
+            let integ = ctx
+                .get_index(scope, 7)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if !integ.trim().is_empty() {
+                let raw_vec = read_bytes_from_val(scope, copied);
+                let b64 = v8_str(scope, &encode_base64(&raw_vec));
+                if !verify_fetch_sri(scope, global, b64.into(), true, &integ) {
+                    let nv: Local<v8::Value> = v8::null(scope).into();
+                    let _ =
+                        call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
+                    let msg = v8_str(scope, "Failed to fetch: Subresource Integrity check failed");
+                    let err = v8::Exception::type_error(scope, msg);
+                    let _ = rej_f.call(scope, undef, &[err]);
+                    return;
+                }
+            }
             let blen = Local::<v8::Object>::try_from(copied)
                 .ok()
                 .and_then(|b| get_prop(scope, b, "length"))
@@ -902,6 +974,30 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 "basic"
             };
             let is_null_filtered = matches!(resp_type, "opaque" | "opaqueredirect");
+            let integ = ctx
+                .get_index(scope, 7)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if !integ.trim().is_empty() {
+                if is_null_filtered {
+                    throw_type_error(scope, "Failed to fetch: Subresource Integrity check failed");
+                    return;
+                }
+                let (payload_v, is_b64) = if let Some(b64) =
+                    get_prop(scope, parsed, "bodyBase64").filter(|v| v.is_string())
+                {
+                    (b64, true)
+                } else {
+                    (
+                        get_prop(scope, parsed, "body").unwrap_or_else(|| v8_str(scope, "").into()),
+                        false,
+                    )
+                };
+                if !verify_fetch_sri(scope, global, payload_v, is_b64, &integ) {
+                    throw_type_error(scope, "Failed to fetch: Subresource Integrity check failed");
+                    return;
+                }
+            }
             let status = if is_null_filtered { 0 } else { raw_status };
             let resp_body = if matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
                 v8::null(scope).into()
@@ -1156,6 +1252,42 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let nv = v8::null(scope);
     set_prop(scope, global, "_initiatorHint", nv.into());
 
+    // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`.
+    if let Some(ops) = fetch_ops(scope, global, slot) {
+        let kind_v = v8_str(scope, "connect");
+        let url_v = v8_str(scope, &url);
+        let emp_v = v8_str(scope, "");
+        if call_method(
+            scope,
+            ops,
+            "op_csp_allows_url",
+            &[kind_v.into(), url_v.into(), emp_v.into()],
+        )
+        .is_some_and(|v| !v.boolean_value(scope))
+        {
+            let m = v8_str(
+                scope,
+                "Failed to fetch: Refused to connect because it violates Content Security Policy",
+            );
+            let err = v8::Exception::type_error(scope, m);
+            if let Some(p) = p_reject(scope, global, err) {
+                rv.set(p);
+            }
+            return;
+        }
+    }
+
+    let entry_integrity = get_prop(scope, init, "integrity")
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            req_obj
+                .and_then(|r| get_prop(scope, r, "integrity"))
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_default();
+
     // Local data: URL
     if url
         .get(..5)
@@ -1182,11 +1314,12 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         let Some(p) = pctor.new_instance(scope, &[exec.into()]) else {
             return;
         };
-        let task_ctx = v8::Array::new(scope, 6);
+        let task_ctx = v8::Array::new(scope, 7);
         let k0 = v8::Integer::new(scope, 0);
         let uv = v8_str(scope, &url);
         let t0v = v8::Number::new(scope, rt_t0);
         let iv = v8_str(scope, &rt_init);
+        let int_v = v8_str(scope, &entry_integrity);
         task_ctx.set_index(scope, 0, k0.into());
         task_ctx.set_index(scope, 1, uv.into());
         task_ctx.set_index(scope, 2, t0v.into());
@@ -1197,6 +1330,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         if let Some(j) = box_res.get_index(scope, 1) {
             task_ctx.set_index(scope, 5, j);
         }
+        task_ctx.set_index(scope, 6, int_v.into());
         let task_fn = mk_fn(scope, cb_fetch_step, "", 0, task_ctx.into());
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(
@@ -1228,11 +1362,12 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         let Some(p) = pctor.new_instance(scope, &[exec.into()]) else {
             return;
         };
-        let task_ctx = v8::Array::new(scope, 7);
+        let task_ctx = v8::Array::new(scope, 8);
         let k1 = v8::Integer::new(scope, 1);
         let uv = v8_str(scope, &url);
         let t0v = v8::Number::new(scope, rt_t0);
         let iv = v8_str(scope, &rt_init);
+        let int_v = v8_str(scope, &entry_integrity);
         task_ctx.set_index(scope, 0, k1.into());
         task_ctx.set_index(scope, 1, uv.into());
         task_ctx.set_index(scope, 2, t0v.into());
@@ -1244,6 +1379,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         if let Some(j) = box_res.get_index(scope, 1) {
             task_ctx.set_index(scope, 6, j);
         }
+        task_ctx.set_index(scope, 7, int_v.into());
         let task_fn = mk_fn(scope, cb_fetch_step, "", 0, task_ctx.into());
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(

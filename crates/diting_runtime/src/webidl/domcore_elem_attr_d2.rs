@@ -1,0 +1,459 @@
+//! Phase D2b: Native `Element` attribute operations (`getAttribute`,
+//! `setAttribute`, `setAttributeNS`, `removeAttribute`, `removeAttributeNS`,
+//! `getAttributeNames`, `hasAttribute`, `hasAttributes`, `toggleAttribute`),
+//! split out of `domcore_elem_d2.rs`.
+
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
+use super::bootstrap_d2::bump_mutation_epoch;
+use super::domcore_elem_ext_d2::popover_type_maybe_changed;
+use super::domcore_node_d2::{nid_val, ops_obj};
+use super::svg_values_d1q::svg_dmth;
+
+#[inline]
+fn resolve_elem_global<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if ops_obj(scope, global)
+        .and_then(|ops| get_prop(scope, ops, "op_get_attribute"))
+        .is_some_and(|v| v.is_function())
+    {
+        return v8::Local::new(scope, global);
+    }
+    this.get_creation_context(scope)
+        .map(|ctx| ctx.global(scope))
+        .unwrap_or_else(|| v8::Local::new(scope, global))
+}
+
+pub(crate) fn get_element_attr_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    n_arg: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let global = resolve_elem_global(scope, global, this);
+    let ops = ops_obj(scope, global)?;
+    let nid = nid_val(scope, this);
+    let v = call_method(scope, ops, "op_get_attribute", &[nid, n_arg])?;
+    if v.is_null() {
+        if let Some(ln) = call_global(scope, global, "_htmlAttrName", &[this.into(), n_arg])
+            .filter(|x| !x.strict_equals(n_arg))
+        {
+            if let Some(v2) = call_method(scope, ops, "op_get_attribute", &[nid, ln]) {
+                return Some(v2);
+            }
+        }
+    }
+    Some(v)
+}
+
+pub(crate) fn has_element_attr_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    n_arg: Local<'_, v8::Value>,
+) -> bool {
+    get_element_attr_native(scope, global, this, n_arg).is_some_and(|v| !v.is_null_or_undefined())
+}
+
+pub(super) unsafe extern "C" fn cb_el_get_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let n_arg = args.get(0);
+    let global = scope.get_current_context().global(scope);
+    match get_element_attr_native(scope, global, this, n_arg) {
+        Some(v) => rv.set(v),
+        None => rv.set_null(),
+    }
+}
+
+fn handle_attr_op_result(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    ar_v: Local<'_, v8::Value>,
+    check_nd: bool,
+) -> Option<Local<'static, v8::Object>> {
+    let Ok(ar) = Local::<v8::Object>::try_from(ar_v) else {
+        return None;
+    };
+    if check_nd {
+        if let Some(nd) = get_prop(scope, ar, "nd").filter(|v| v.is_array()) {
+            let _ = call_global(scope, global, "_namedDelta", &[nd]);
+        }
+    }
+    if let Some(ce) = get_prop(scope, ar, "ce").and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
+        let u = v8::undefined(scope);
+        let a1 = ce.get_index(scope, 1).unwrap_or_else(|| u.into());
+        let a2 = ce.get_index(scope, 2).unwrap_or_else(|| u.into());
+        let a3 = ce.get_index(scope, 3).unwrap_or_else(|| u.into());
+        let a4 = ce.get_index(scope, 4).unwrap_or_else(|| u.into());
+        let _ = call_global(
+            scope,
+            global,
+            "__diting_ceAttrInvoke",
+            &[this.into(), a1, a2, a3, a4],
+        );
+    }
+    if get_prop(scope, ar, "mo").is_some_and(|v| v.boolean_value(scope)) {
+        let _ = call_global(scope, global, "__moArm", &[]);
+    }
+    if let Some(sc) = get_prop(scope, ar, "sc").filter(|v| v.is_array()) {
+        super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc);
+    }
+    None
+}
+
+pub(crate) fn set_element_attr_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    name_arg: Local<'_, v8::Value>,
+    val_arg: Local<'_, v8::Value>,
+) {
+    let global = resolve_elem_global(scope, global, this);
+    let Some(n_v) = call_global(scope, global, "_htmlAttrName", &[this.into(), name_arg])
+        .and_then(|v| v.to_string(scope))
+    else {
+        return;
+    };
+    let Some(val_s) = val_arg.to_string(scope) else {
+        return;
+    };
+    let n_str = n_v.to_rust_string_lossy(scope);
+    let popover_prev = if n_str == "popover" {
+        get_prop(scope, this, "popover")
+    } else {
+        None
+    };
+    if n_str == "open" {
+        let _ = call_global(scope, global, "__detailsAttr", &[this.into()]);
+    }
+    bump_mutation_epoch(scope, global);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let nid = nid_val(scope, this);
+    let emp = v8_str(scope, "");
+    let Some(ar_v) = call_method(
+        scope,
+        ops,
+        "op_set_attribute",
+        &[nid, n_v.into(), val_s.into(), emp.into()],
+    ) else {
+        return;
+    };
+    handle_attr_op_result(scope, global, this, ar_v, true);
+    if let Some(prev) = popover_prev {
+        popover_type_maybe_changed(scope, global, this, prev);
+    }
+    if let Ok(ar) = Local::<v8::Object>::try_from(ar_v) {
+        if get_prop(scope, ar, "sh").is_some_and(|v| v.boolean_value(scope)) {
+            let _ = call_global(
+                scope,
+                global,
+                "__prepareInsertedStylesheetLink",
+                &[this.into()],
+            );
+        }
+    }
+    if n_str == "src" || n_str == "srcdoc" {
+        let is_frame_el = get_prop(scope, this, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| {
+                let tag = s.to_rust_string_lossy(scope);
+                tag.eq_ignore_ascii_case("IFRAME") || tag.eq_ignore_ascii_case("FRAME")
+            });
+        let is_live_frame = is_frame_el
+            && (get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                || super::domcore_scan_d2::in_iframe_doc_root(scope, this.into()));
+        if is_live_frame {
+            if n_str == "src" {
+                let vs = val_s.to_rust_string_lossy(scope);
+                if !vs.is_empty() && vs != "about:blank" {
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__diting_loadIframeSrc",
+                        &[this.into(), val_s.into()],
+                    );
+                }
+            } else if get_prop(scope, this, "tagName")
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("IFRAME"))
+            {
+                let nl = v8::null(scope);
+                super::htmlelem_core_d2::def_own_hidden(scope, this, "_iframeLoadUrl", nl.into());
+                let sd = v8_str(scope, "about:srcdoc");
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__diting_loadIframeSrc",
+                    &[this.into(), sd.into()],
+                );
+            }
+        }
+    }
+    if n_str == "class" || n_str == "style" {
+        let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
+        let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_el_set_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    set_element_attr_native(scope, global, args.this(), args.get(0), args.get(1));
+}
+
+pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let ns_arg = args.get(0);
+    let ns_s = if ns_arg.is_null_or_undefined() {
+        v8_str(scope, "")
+    } else {
+        let Some(s) = ns_arg.to_string(scope) else {
+            return;
+        };
+        s
+    };
+    let Some(n_s) = args.get(1).to_string(scope) else {
+        return;
+    };
+    let Some(v_s) = args.get(2).to_string(scope) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    bump_mutation_epoch(scope, global);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let nid = nid_val(scope, this);
+    let Some(ar_v) = call_method(
+        scope,
+        ops,
+        "op_set_attribute",
+        &[nid, n_s.into(), v_s.into(), ns_s.into()],
+    ) else {
+        return;
+    };
+    handle_attr_op_result(scope, global, this, ar_v, false);
+    let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
+    if ln == "class" || ln == "style" {
+        let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
+        let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
+    }
+}
+
+pub(crate) fn remove_element_attr_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    name_arg: Local<'_, v8::Value>,
+) {
+    let global = resolve_elem_global(scope, global, this);
+    let Some(n_v) = call_global(scope, global, "_htmlAttrName", &[this.into(), name_arg])
+        .and_then(|v| v.to_string(scope))
+    else {
+        return;
+    };
+    let n_str = n_v.to_rust_string_lossy(scope);
+    let popover_prev = if n_str == "popover" {
+        get_prop(scope, this, "popover")
+    } else {
+        None
+    };
+    if n_str == "open" {
+        let _ = call_global(scope, global, "__detailsAttr", &[this.into()]);
+    }
+    bump_mutation_epoch(scope, global);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let nid = nid_val(scope, this);
+    let bf = v8::Boolean::new(scope, false);
+    let emp = v8_str(scope, "");
+    let Some(ar_v) = call_method(
+        scope,
+        ops,
+        "op_remove_attribute",
+        &[nid, n_v.into(), bf.into(), emp.into()],
+    ) else {
+        return;
+    };
+    handle_attr_op_result(scope, global, this, ar_v, true);
+    if let Some(prev) = popover_prev {
+        popover_type_maybe_changed(scope, global, this, prev);
+    }
+    if n_str == "class" || n_str == "style" {
+        let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
+        let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_el_rm_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    remove_element_attr_native(scope, global, args.this(), args.get(0));
+}
+
+pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let ns_arg = args.get(0);
+    let ns_s = if ns_arg.is_null_or_undefined() {
+        v8_str(scope, "")
+    } else {
+        let Some(s) = ns_arg.to_string(scope) else {
+            return;
+        };
+        s
+    };
+    let Some(n_s) = args.get(1).to_string(scope) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    bump_mutation_epoch(scope, global);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let nid = nid_val(scope, this);
+    let bt = v8::Boolean::new(scope, true);
+    let Some(ar_v) = call_method(
+        scope,
+        ops,
+        "op_remove_attribute",
+        &[nid, n_s.into(), bt.into(), ns_s.into()],
+    ) else {
+        return;
+    };
+    handle_attr_op_result(scope, global, this, ar_v, false);
+    let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
+    if ln == "class" || ln == "style" {
+        let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
+        let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_el_get_attr_names(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let cmd = v8_str(scope, "attribute_names");
+    let nid = nid_val(scope, args.this());
+    let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
+        return;
+    };
+    if res.boolean_value(scope) {
+        rv.set(res);
+    } else {
+        rv.set(v8::Array::new(scope, 0).into());
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(v) = call_method(scope, args.this(), "getAttribute", &[args.get(0)]) else {
+        return;
+    };
+    rv.set_bool(!v.is_null());
+}
+
+pub(super) unsafe extern "C" fn cb_el_has_attrs(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let cmd = v8_str(scope, "attribute_names");
+    let nid = nid_val(scope, args.this());
+    let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
+        return;
+    };
+    let non_empty = Local::<v8::Array>::try_from(res).is_ok_and(|a| a.length() > 0);
+    rv.set_bool(non_empty);
+}
+
+pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(ns) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let Some(pres_v) = call_method(scope, this, "hasAttribute", &[ns.into()]) else {
+        return;
+    };
+    let present = pres_v.boolean_value(scope);
+    let want = if args.length() < 2 {
+        !present
+    } else {
+        args.get(1).boolean_value(scope)
+    };
+    if want && !present {
+        let emp = v8_str(scope, "");
+        if call_method(scope, this, "setAttribute", &[ns.into(), emp.into()]).is_none() {
+            return;
+        }
+        rv.set_bool(true);
+        return;
+    }
+    if !want && present {
+        if call_method(scope, this, "removeAttribute", &[ns.into()]).is_none() {
+            return;
+        }
+        rv.set_bool(false);
+        return;
+    }
+    rv.set_bool(want);
+}
+
+pub(super) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<'_, v8::Object>) {
+    svg_dmth(scope, ep, "getAttribute", 1, cb_el_get_attr, None);
+    svg_dmth(scope, ep, "setAttribute", 2, cb_el_set_attr, None);
+    svg_dmth(scope, ep, "setAttributeNS", 3, cb_el_set_attr_ns, None);
+    svg_dmth(scope, ep, "removeAttribute", 1, cb_el_rm_attr, None);
+    svg_dmth(scope, ep, "removeAttributeNS", 2, cb_el_rm_attr_ns, None);
+    svg_dmth(
+        scope,
+        ep,
+        "getAttributeNames",
+        0,
+        cb_el_get_attr_names,
+        None,
+    );
+    svg_dmth(scope, ep, "hasAttribute", 1, cb_el_has_attr, None);
+    svg_dmth(scope, ep, "hasAttributes", 0, cb_el_has_attrs, None);
+    svg_dmth(scope, ep, "toggleAttribute", 1, cb_el_toggle_attr, None);
+}

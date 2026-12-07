@@ -129,6 +129,43 @@ fn page_origin_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
         .unwrap_or_default()
 }
 
+fn iframe_ancestor_origins_json(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> String {
+    let mut origins: Vec<String> = Vec::new();
+    let mut cur_win =
+        get_prop(scope, el, "_parentWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    for _ in 0..32 {
+        let Some(w) = cur_win else {
+            break;
+        };
+        if w.strict_equals(global.into()) {
+            origins.push(page_origin_str(scope, global));
+            break;
+        }
+        let orig = super::iframe_nav_d1n::window_origin(scope, global, Some(w), "");
+        origins.push(orig);
+        let next_win = get_prop(scope, w, "_frameEl")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|fe| get_prop(scope, fe, "_parentWin"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur_win = next_win;
+    }
+    if origins.is_empty() {
+        origins.push(page_origin_str(scope, global));
+    }
+    let arr = v8::Array::new(scope, origins.len() as i32);
+    for (idx, orig) in origins.iter().enumerate() {
+        let ov = v8_str(scope, orig);
+        arr.set_index(scope, idx as u32, ov.into());
+    }
+    v8::json::stringify(scope, arr.into())
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "[]".to_string())
+}
+
 fn has_non_fetch_iframe_scheme(url: &str) -> bool {
     let trimmed = url.trim_start();
     trimmed
@@ -247,6 +284,8 @@ pub(crate) fn load_iframe_src_impl(
     let fu_s = v8_str(scope, &full_url);
     def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
     def_own_hidden(scope, el, "_iframeLoadUrl", fu_s.into());
+    let fl_blk = v8::Boolean::new(scope, false);
+    def_own_hidden(scope, el, "_iframeBlocked", fl_blk.into());
     let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
     let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
 
@@ -346,7 +385,7 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_start(info: *const FunctionCallb
     let get_s = v8_str(scope, "GET");
     let hdr_s = v8_str(scope, "{}");
     let empty_s = v8_str(scope, "");
-    let mode_s = v8_str(scope, "no-cors");
+    let mode_s = v8_str(scope, "navigate");
     let cred_s = v8_str(scope, "include");
     let ref_s = v8_str(scope, "\0about:client");
     if let Some(p) = call_method(
@@ -434,6 +473,8 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
 
     if (200..=399).contains(&status) {
         let mut ct = String::new();
+        let mut csp_hdr = String::new();
+        let mut xfo_hdr = String::new();
         if let Some(hdrs) = parsed
             .and_then(|p| get_prop(scope, p, "headers"))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -451,10 +492,48 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
                                 .and_then(|v| v.to_string(scope))
                                 .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
                                 .unwrap_or_default();
-                            break;
+                        } else if ks.eq_ignore_ascii_case("content-security-policy") {
+                            csp_hdr = hdrs
+                                .get(scope, k)
+                                .and_then(|v| v.to_string(scope))
+                                .map(|s| s.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                        } else if ks.eq_ignore_ascii_case("x-frame-options") {
+                            xfo_hdr = hdrs
+                                .get(scope, k)
+                                .and_then(|v| v.to_string(scope))
+                                .map(|s| s.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
                         }
                     }
                 }
+            }
+        }
+        if !csp_hdr.is_empty() || !xfo_hdr.is_empty() {
+            let anc_json = iframe_ancestor_origins_json(scope, global, el);
+            let allowed = get_prop(scope, global, "_OPS")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|ops| {
+                    let c_v = v8_str(scope, &csp_hdr);
+                    let x_v = v8_str(scope, &xfo_hdr);
+                    let u_v = v8_str(scope, &fin_url);
+                    let a_v = v8_str(scope, &anc_json);
+                    call_method(
+                        scope,
+                        ops,
+                        "op_csp_allows_framing",
+                        &[c_v.into(), x_v.into(), u_v.into(), a_v.into()],
+                    )
+                })
+                .is_none_or(|v| v.boolean_value(scope));
+            if !allowed {
+                // Blocked by CSP `frame-ancestors` or `X-Frame-Options`: commit an
+                // opaque blank error document so parent `contentDocument` returns `null`
+                // and `contentWindow` exposes only the cross-origin restricted face.
+                finish_empty_iframe_load(scope, global, el, "data:text/html,");
+                let tr_blk = v8::Boolean::new(scope, true);
+                def_own_hidden(scope, el, "_iframeBlocked", tr_blk.into());
+                return;
             }
         }
         if ct.contains("pdf") || ct.contains("wordprocessingml") || ct == "application/octet-stream"
@@ -645,6 +724,10 @@ pub(super) unsafe extern "C" fn cb_iframe_content_doc_get(info: *const FunctionC
         rv.set_null();
         return;
     }
+    if get_prop(scope, this, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope)) {
+        rv.set_null();
+        return;
+    }
     if let Some(idoc) = get_prop(scope, this, "_iframeDoc")
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -708,6 +791,10 @@ pub(super) unsafe extern "C" fn cb_iframe_content_win_get(info: *const FunctionC
     if !get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
         && !in_iframe_doc(scope, this)
     {
+        rv.set_null();
+        return;
+    }
+    if get_prop(scope, this, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope)) {
         rv.set_null();
         return;
     }

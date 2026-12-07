@@ -1,0 +1,425 @@
+//! Security policy extraction & enforcement (CSP, SRI, CORP) and classic/module
+//! script runner helpers for [`Page`], split out of `scripts.rs` to keep both
+//! modules well below the 1,500-line production cap.
+
+use std::collections::HashMap;
+
+use diting_dom::DomTree;
+use diting_js::security::{check_corp_headers, verify_subresource_integrity, CspPolicyList};
+use url::Url;
+
+use super::Page;
+
+/// Module evaluation budget (ms): the timeout driving a module's load + eval
+/// to completion during the script phase. Default 10s;
+/// `DITING_MODULE_EVAL_TIMEOUT_MS` raises it for slow module graphs
+/// (dev-server HMR clients — obscura#531).
+pub(super) fn module_eval_budget_ms() -> u64 {
+    module_eval_budget_from(
+        std::env::var("DITING_MODULE_EVAL_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(super) fn module_eval_budget_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.parse().ok()).unwrap_or(10_000)
+}
+
+pub(super) fn resolve_module_specifier(src: &str, base_url: &str) -> String {
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        src.to_string()
+    } else {
+        Url::parse(base_url)
+            .ok()
+            .and_then(|base| base.join(src).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| src.to_string())
+    }
+}
+
+/// Engine-side init hook: `DITING_INIT_SCRIPT=<path>` runs its file
+/// contents before any page script on every navigation (same slot as CDP
+/// preloads).
+pub(super) fn env_init_script_source() -> Option<String> {
+    env_init_script_from(std::env::var("DITING_INIT_SCRIPT").ok().as_deref())
+}
+
+pub(super) fn env_init_script_from(path: Option<&str>) -> Option<String> {
+    let source = path.and_then(|p| std::fs::read_to_string(p).ok())?;
+    if source.trim().is_empty() {
+        None
+    } else {
+        Some(source)
+    }
+}
+
+/// Engine-side signer-wait gate: `DITING_SIGNER_GATE=<url-regex>;<js-expr>;<wait-ms>`.
+pub(super) fn env_signer_gate_source() -> Option<String> {
+    signer_gate_source_from(std::env::var("DITING_SIGNER_GATE").ok().as_deref())
+}
+
+pub(super) fn signer_gate_source_from(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut parts = raw.split(';');
+    let pattern = parts.next().unwrap_or("").trim();
+    let signer = parts.next().unwrap_or("").trim();
+    let wait_ms: u64 = parts
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(12_000);
+    if pattern.is_empty() || signer.is_empty() {
+        return None;
+    }
+    let pattern = serde_json::to_string(pattern).ok()?;
+    let signer = serde_json::to_string(signer).ok()?;
+    Some(format!(
+        "try{{Object.defineProperty(globalThis,'__ditingSignerGate',{{value:{{\
+re:new RegExp({p}),signer:new Function(\"return (\" + {s} + \");\"),\
+waitMs:{w},settleMs:2000,pollMs:50,seenAt:0,signed:0,\
+resigned:0,passthrough:0,softfail:0,dropped:0,unsigned:0\
+}},writable:true,configurable:true,enumerable:false}});}}catch(e){{}}",
+        p = pattern,
+        s = signer,
+        w = wait_ms
+    ))
+}
+
+/// Build the initial [`CspPolicyList`] for a committed document from HTTP
+/// `Content-Security-Policy` headers and `<head>` `<meta http-equiv="Content-Security-Policy">`
+/// elements.
+pub(super) fn extract_document_csp(
+    response_headers: &HashMap<String, String>,
+    dom: &DomTree,
+) -> CspPolicyList {
+    let mut csp = CspPolicyList::default();
+    for (k, v) in response_headers {
+        if k.eq_ignore_ascii_case("content-security-policy") && !v.trim().is_empty() {
+            csp.add_header_value(v);
+        }
+    }
+    if let Ok(Some(head_id)) = dom.query_selector("head") {
+        for nid in dom.descendants(head_id) {
+            let Some(node) = dom.get_node(nid) else {
+                continue;
+            };
+            let Some(el) = node.as_element() else {
+                continue;
+            };
+            if !el.local.as_str().eq_ignore_ascii_case("meta") {
+                continue;
+            }
+            let Some(he) = node.get_attribute("http-equiv") else {
+                continue;
+            };
+            if !he.trim().eq_ignore_ascii_case("content-security-policy") {
+                continue;
+            }
+            if let Some(content) = node
+                .get_attribute("content")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                csp.add_meta_content(content);
+            }
+        }
+    }
+    csp
+}
+
+/// Validate Fetch CORP (`Cross-Origin-Resource-Policy`) and W3C Subresource Integrity
+/// (`integrity="sha256-... sha384-... sha512-..."`) on a fetched subresource response.
+pub(super) fn subresource_passes_corp_and_sri(
+    resp: &diting_net::Response,
+    doc_url: Option<&Url>,
+    crossorigin: Option<&str>,
+    integrity: Option<&str>,
+) -> Result<(), String> {
+    let is_cross_origin = match doc_url {
+        Some(du)
+            if matches!(du.scheme(), "http" | "https")
+                && matches!(resp.url.scheme(), "http" | "https") =>
+        {
+            du.origin() != resp.url.origin()
+        }
+        _ => false,
+    };
+    let doc_origin = doc_url
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+
+    if is_cross_origin {
+        if let Some(co) = crossorigin {
+            // CORS-enabled subresource fetch (`crossorigin` attribute present).
+            let acao = resp
+                .header("access-control-allow-origin")
+                .map(str::trim)
+                .unwrap_or("");
+            let acac = resp
+                .header("access-control-allow-credentials")
+                .map(str::trim)
+                .unwrap_or("");
+            let use_creds = co.trim().eq_ignore_ascii_case("use-credentials");
+            let cors_ok = if use_creds {
+                !doc_origin.is_empty() && acao == doc_origin && acac == "true"
+            } else {
+                acao == "*" || (!doc_origin.is_empty() && acao == doc_origin)
+            };
+            if !cors_ok {
+                return Err(format!(
+                    "CORS block on subresource {} (ACAO='{}')",
+                    resp.url, acao
+                ));
+            }
+        } else {
+            // `no-cors` subresource fetch: enforce Cross-Origin-Resource-Policy.
+            check_corp_headers(&resp.headers, &doc_origin, &resp.url)?;
+            // W3C SRI §3.5: cross-origin `no-cors` (opaque) responses fail non-empty SRI.
+            if integrity.map(str::trim).is_some_and(|i| !i.is_empty()) {
+                return Err(format!(
+                    "Subresource Integrity requires 'crossorigin' attribute for cross-origin resource {}",
+                    resp.url
+                ));
+            }
+        }
+    }
+
+    if let Some(integ) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
+        if !verify_subresource_integrity(&resp.body, integ) {
+            return Err(format!(
+                "Subresource Integrity check failed for {}",
+                resp.url
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct PrefetchedModule {
+    pub(super) code: String,
+    pub(super) raw_bytes: Vec<u8>,
+    pub(super) final_url: String,
+    pub(super) content_type: String,
+}
+
+/// Download external module-script sources together. The deadline keeps
+/// bodies that already arrived and drops the rest; one hung URL must not
+/// throw away the entry chunk that finished beside it.
+pub(super) async fn prefetch_module_sources(
+    transport: super::load::SubresourceTransport,
+    urls: Vec<String>,
+    referrer: Option<String>,
+    budget_ms: u64,
+) -> HashMap<String, Result<PrefetchedModule, String>> {
+    let total = urls.len();
+    if total == 0 {
+        return HashMap::new();
+    }
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(budget_ms);
+    let fetches = urls.into_iter().map(|url| {
+        let transport = transport.clone();
+        let referrer = referrer.clone();
+        async move {
+            let result = match Url::parse(&url) {
+                Ok(spec) => match transport
+                    .fetch(
+                        &spec,
+                        diting_net::ResourceType::ModuleScript,
+                        referrer.as_deref(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(resp) if (200..=299).contains(&resp.status) => {
+                        let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                        let content_type = resp.content_type().unwrap_or("").to_string();
+                        Ok(PrefetchedModule {
+                            code,
+                            raw_bytes: resp.body,
+                            final_url: resp.url.to_string(),
+                            content_type,
+                        })
+                    }
+                    Ok(resp) => Err(format!("Module {url} returned HTTP {}", resp.status)),
+                    Err(e) => Err(format!("Module fetch failed ({url}): {e}")),
+                },
+                Err(e) => Err(format!("Invalid module URL {url}: {e}")),
+            };
+            (url, result)
+        }
+    });
+    use futures::StreamExt as _;
+    let mut stream = std::pin::pin!(futures::stream::iter(fetches).buffer_unordered(48));
+    let mut out = HashMap::with_capacity(total);
+    let mut cut = false;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            cut = true;
+            break;
+        }
+        match tokio::time::timeout(tokio::time::Duration::from_millis(50), stream.next()).await {
+            Ok(Some((url, result))) => {
+                out.insert(url, result);
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    if cut {
+        tracing::warn!(
+            "execute_scripts: module fetch deadline reached after {}/{} bodies arrived; \
+             arrived modules still execute on a fresh budget",
+            out.len(),
+            total
+        );
+    }
+    out
+}
+
+pub(super) struct ClassicScriptSecurity<'a> {
+    pub(super) nonce: Option<&'a str>,
+    pub(super) integrity: Option<&'a str>,
+    pub(super) crossorigin: Option<&'a str>,
+}
+
+impl Page {
+    pub(super) fn fire_parser_script_event(&mut self, nid: u32, event_name: &str) {
+        if let Some(js) = &mut self.js {
+            let _ = js.execute_script(
+                "<script-event>",
+                &format!(
+                    "globalThis.__fireParserScriptEvent&&__fireParserScriptEvent({nid},'{event_name}');"
+                ),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_classic_script_item(
+        &mut self,
+        idx: usize,
+        is_external: bool,
+        inline_code: &str,
+        nid: u32,
+        ceiling: i64,
+        script_deadline_ms: u64,
+        sec: ClassicScriptSecurity<'_>,
+        fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
+        intercept_ids: &HashMap<usize, String>,
+    ) {
+        if is_external {
+            if let Some((url, code, resp)) = fetched.remove(&idx) {
+                tracing::info!("Executing script ({} bytes): {}", code.len(), url);
+                let row_id = self.record_network_event_with_body(
+                    &url,
+                    "GET",
+                    "Script",
+                    resp.status,
+                    &resp.headers,
+                    &resp.request_headers,
+                    &resp.body,
+                );
+                if resp.from_cache {
+                    self.mark_last_network_event_from_cache();
+                }
+                if let Some(pre) = intercept_ids.get(&idx) {
+                    self.rekey_network_row(&row_id, pre);
+                }
+                if !(200..=299).contains(&resp.status) {
+                    tracing::warn!(
+                        "Skipping external script {} with HTTP status {}",
+                        url,
+                        resp.status
+                    );
+                    self.fire_parser_script_event(nid, "error");
+                    return;
+                }
+                if let Err(reason) = subresource_passes_corp_and_sri(
+                    &resp,
+                    self.url.as_ref(),
+                    sec.crossorigin,
+                    sec.integrity,
+                ) {
+                    tracing::warn!("Blocked external script {} ({})", url, reason);
+                    self.fire_parser_script_event(nid, "error");
+                    return;
+                }
+                if let Some(js) = &mut self.js {
+                    js.set_current_script(nid);
+                    let _ = js.execute_script(
+                        "<current-script>",
+                        &format!("globalThis.__parserScriptCeiling={ceiling};"),
+                    );
+                    let script_t0 = std::time::Instant::now();
+                    if let Err(e) = js.execute_script_guarded(&url, &code) {
+                        tracing::warn!("Script error ({}): {}", url, e);
+                        let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
+                        if let (Ok(m), Ok(s)) = (
+                            serde_json::to_string(msg),
+                            serde_json::to_string(url.as_str()),
+                        ) {
+                            let _ = js.execute_script(
+                                "<window-error>",
+                                &format!("globalThis.__diting_reportUncaught({m}, {s}, 0, null);"),
+                            );
+                        }
+                    }
+                    let exec_ms = script_t0.elapsed().as_millis();
+                    if exec_ms >= 100 {
+                        tracing::warn!(
+                            "slow script: {url} took {exec_ms}ms (classic budget {script_deadline_ms}ms)"
+                        );
+                    }
+                    js.set_current_script(0);
+                }
+                self.fire_parser_script_event(nid, "load");
+            } else {
+                self.fire_parser_script_event(nid, "error");
+            }
+        } else if !inline_code.is_empty() {
+            let doc_url = self.url_string();
+            if let Some(js) = &mut self.js {
+                if !js.csp_allows_inline_script(inline_code, sec.nonce) {
+                    tracing::info!("Blocked inline script [nid {}] by CSP", nid);
+                    return;
+                }
+                tracing::info!(
+                    "Executing inline script ({} bytes) [nid {}]",
+                    inline_code.len(),
+                    nid
+                );
+                js.set_current_script(nid);
+                let _ = js.execute_script(
+                    "<current-script>",
+                    &format!("globalThis.__parserScriptCeiling={ceiling};"),
+                );
+                let inline_t0 = std::time::Instant::now();
+                if let Err(e) = js.execute_script_guarded("<inline>", inline_code) {
+                    tracing::warn!("Inline script error: {}", e);
+                    let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
+                    if let (Ok(m), Ok(s)) = (
+                        serde_json::to_string(msg),
+                        serde_json::to_string(doc_url.as_str()),
+                    ) {
+                        let _ = js.execute_script(
+                            "<window-error>",
+                            &format!("globalThis.__diting_reportUncaught({m}, {s}, 0, null);"),
+                        );
+                    }
+                }
+                let inline_ms = inline_t0.elapsed().as_millis();
+                if inline_ms >= 100 {
+                    tracing::warn!(
+                        "slow inline script [nid {}] took {inline_ms}ms (classic budget {script_deadline_ms}ms)",
+                        nid
+                    );
+                }
+                js.set_current_script(0);
+            }
+        }
+    }
+}

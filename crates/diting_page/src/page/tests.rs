@@ -5636,3 +5636,435 @@ async fn round20_history_replace_state_structured_clone_location_replace_meta_re
         serde_json::json!("yes")
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round23_structured_clone_messageport_transfer_broadcast_channel_shared_and_module_workers()
+{
+    let _g = net_test_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listener_x = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_x = listener_x.local_addr().unwrap().port();
+
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (ct, body) = match path.as_str() {
+                    "/dep.js" => ("text/javascript", "export const DEP = 40;"),
+                    "/mod-worker.js" => (
+                        "text/javascript",
+                        "import { DEP } from './dep.js';\n\
+                         const two = await Promise.resolve(2);\n\
+                         function strictProbe() { return this === undefined; }\n\
+                         let impScriptsErr = '';\n\
+                         try { importScripts('./dep.js'); } catch (e) { impScriptsErr = e.name; }\n\
+                         self.onmessage = (ev) => {\n\
+                           const hasPort = ev.ports && ev.ports.length === 1;\n\
+                           if (hasPort) ev.ports[0].postMessage('via-port:' + (DEP + two));\n\
+                           self.postMessage({ sum: DEP + two, name: self.name, strict: strictProbe(), impScriptsErr, metaUrl: import.meta.url });\n\
+                         };",
+                    ),
+                    "/shared-mod.js" => (
+                        "text/javascript",
+                        "import { DEP } from './dep.js';\n\
+                         self.addEventListener('connect', (ev) => {\n\
+                           const p = ev.ports[0];\n\
+                           p.postMessage({ isME: ev instanceof MessageEvent, name: self.name, dep: DEP });\n\
+                         });",
+                    ),
+                    "/same-frame" => (
+                        "text/html",
+                        "<!DOCTYPE html><html><body><script>\
+                         const bc = new BroadcastChannel('r23-chan');\
+                         bc.onmessage = (e) => { window.__sameFrameMsg = e.origin + '|' + e.data; };\
+                         </script></body></html>",
+                    ),
+                    _ => ("text/html", "<!DOCTYPE html><html><body>main</body></html>"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener_x.accept() else {
+                return;
+            };
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = "<!DOCTYPE html><html><body><script>\
+                        const bc = new BroadcastChannel('r23-chan');\
+                        bc.onmessage = () => { window.__xFrameLeaked = true; };\
+                        bc.postMessage('from-cross-origin');\
+                        </script></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+
+    // 1. structuredClone boxed primitives, Error subclasses, MessagePort illegal ctor & transfer neutering
+    let sc_res = p
+        .evaluate_remote(
+            "(() => new Promise((resolve) => {\
+                const b = structuredClone(new Boolean(false));\
+                const n = structuredClone(new Number(42));\
+                const s = structuredClone(new String('hi'));\
+                const bi = structuredClone(Object(9n));\
+                const te = new TypeError('bad-type', { cause: new RangeError('out-of-range') });\
+                const ce = structuredClone(te);\
+                let illegalMp = '';\
+                try { new MessagePort(); } catch (e) { illegalMp = e.name; }\
+                const ch = new MessageChannel();\
+                ch.port1.postMessage('queued-before-transfer');\
+                const moved = structuredClone(ch.port2, { transfer: [ch.port2] });\
+                let doubleTransferErr = '';\
+                try { structuredClone(ch.port2, { transfer: [ch.port2] }); } catch (e) { doubleTransferErr = e.name; }\
+                moved.onmessage = (ev) => {\
+                    resolve({\
+                        boxedOk: typeof b === 'object' && b.valueOf() === false && typeof n === 'object' && n.valueOf() === 42 && typeof s === 'object' && s.valueOf() === 'hi' && typeof bi === 'object' && bi.valueOf() === 9n,\
+                        errOk: ce instanceof TypeError && ce.name === 'TypeError' && ce.message === 'bad-type' && ce.cause instanceof RangeError && ce.cause.message === 'out-of-range',\
+                        illegalMp,\
+                        distinctPort: moved !== ch.port2 && moved instanceof MessagePort,\
+                        doubleTransferErr,\
+                        handoffData: ev.data\
+                    });\
+                };\
+            }))()",
+            true,
+            true,
+        )
+        .await
+        .value
+        .unwrap();
+    assert_eq!(sc_res["boxedOk"], serde_json::json!(true));
+    assert_eq!(sc_res["errOk"], serde_json::json!(true));
+    assert_eq!(sc_res["illegalMp"], serde_json::json!("TypeError"));
+    assert_eq!(sc_res["distinctPort"], serde_json::json!(true));
+    assert_eq!(
+        sc_res["doubleTransferErr"],
+        serde_json::json!("DataCloneError")
+    );
+    assert_eq!(
+        sc_res["handoffData"],
+        serde_json::json!("queued-before-transfer")
+    );
+
+    // 2. Module Worker + transferred MessagePort + SharedWorker options & option-mismatch error + BroadcastChannel partitioning
+    let worker_res = p
+        .evaluate_remote(
+            &format!(
+                "(() => new Promise((resolve) => {{\
+                    const mainLogs = [];\
+                    const mainBc = new BroadcastChannel('r23-chan');\
+                    mainBc.onmessage = (e) => mainLogs.push(e.origin + ':' + e.data);\
+                    const fSame = document.createElement('iframe');\
+                    fSame.src = '/same-frame';\
+                    const fCross = document.createElement('iframe');\
+                    fCross.src = 'http://127.0.0.1:{port_x}/x';\
+                    const fSand = document.createElement('iframe');\
+                    fSand.setAttribute('sandbox', 'allow-scripts');\
+                    fSand.srcdoc = `<script>const b=new BroadcastChannel('r23-chan');b.postMessage('from-sandbox');</script>`;\
+                    document.body.append(fSame, fCross, fSand);\
+                    setTimeout(() => {{\
+                        mainBc.postMessage('hello-same');\
+                        const w = new Worker('/mod-worker.js', {{ type: 'module', name: 'mod-w' }});\
+                        const mch = new MessageChannel();\
+                        let portReply = '';\
+                        mch.port1.onmessage = (pe) => {{ portReply = pe.data; }};\
+                        w.onmessage = (we) => {{\
+                            const sw1 = new SharedWorker('/shared-mod.js', {{ type: 'module', name: 'sw-r23' }});\
+                            sw1.port.onmessage = (se) => {{\
+                                const swMismatch = new SharedWorker('/shared-mod.js', {{ type: 'classic', name: 'sw-r23' }});\
+                                swMismatch.onerror = (ee) => {{\
+                                    ee.preventDefault();\
+                                    resolve({{\
+                                        worker: we.data,\
+                                        portReply,\
+                                        shared: se.data,\
+                                        mismatchErrored: true,\
+                                        sameFrameMsg: fSame.contentWindow.__sameFrameMsg || '',\
+                                        mainLogs\
+                                    }});\
+                                }};\
+                            }};\
+                        }};\
+                        setTimeout(() => w.postMessage('go', [mch.port2]), 60);\
+                    }}, 120);\
+                }}))()"
+            ),
+            true,
+            true,
+        )
+        .await
+        .value
+        .unwrap();
+
+    assert_eq!(worker_res["worker"]["sum"], serde_json::json!(42));
+    assert_eq!(worker_res["worker"]["name"], serde_json::json!("mod-w"));
+    assert_eq!(worker_res["worker"]["strict"], serde_json::json!(true));
+    assert_eq!(
+        worker_res["worker"]["impScriptsErr"],
+        serde_json::json!("TypeError")
+    );
+    assert_eq!(
+        worker_res["worker"]["metaUrl"],
+        serde_json::json!(format!("http://127.0.0.1:{port}/mod-worker.js"))
+    );
+    assert_eq!(worker_res["portReply"], serde_json::json!("via-port:42"));
+    assert_eq!(worker_res["shared"]["isME"], serde_json::json!(true));
+    assert_eq!(worker_res["shared"]["name"], serde_json::json!("sw-r23"));
+    assert_eq!(worker_res["shared"]["dep"], serde_json::json!(40));
+    assert_eq!(worker_res["mismatchErrored"], serde_json::json!(true));
+    assert_eq!(
+        worker_res["sameFrameMsg"],
+        serde_json::json!(format!("http://127.0.0.1:{port}|hello-same"))
+    );
+    assert_eq!(
+        worker_res["mainLogs"],
+        serde_json::json!(Vec::<String>::new()),
+        "cross-origin and sandboxed opaque iframes must not leak into top-level BroadcastChannel partition"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round23_csp_sri_corp_and_frame_ancestors_enforcement() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256, Sha384};
+
+    let _g = net_test_guard();
+    let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+
+    let good_js = "window.__sriGood = 'loaded';";
+    let good_sha256 = B64.encode(Sha256::digest(good_js.as_bytes()));
+    let good_sha384 = B64.encode(Sha384::digest(good_js.as_bytes()));
+    let bad_sha384 = B64.encode(Sha384::digest(b"wrong-bytes"));
+
+    let main_html = format!(
+        "<!DOCTYPE html><html><head>\
+         <style>body {{ background-color: rgb(200, 0, 0); }}</style>\
+         <style nonce=\"css123\">#styled {{ color: rgb(12, 34, 56); }}</style>\
+         </head><body>\
+         <div id=\"styled\">hello</div>\
+         <script>window.__inlineBlocked = true;</script>\
+         <script nonce=\"ok123\">\
+           window.__inlineAllowed = true;\
+           window.__errs = [];\
+         </script>\
+         <script src=\"http://127.0.0.1:{port_b}/blocked-csp.js\" onerror=\"window.__errs.push('csp-ext')\"></script>\
+         <script src=\"/good-sri.js\" integrity=\"sha256-AAAA sha384-{good_sha384}\"></script>\
+         <script src=\"/tampered-sri.js\" integrity=\"sha256-{good_sha256} sha384-{bad_sha384}\" onerror=\"window.__errs.push('sri-bad')\"></script>\
+         <iframe id=\"f_denied\" src=\"/framed-denied\"></iframe>\
+         <iframe id=\"f_meta\" src=\"/framed-meta\"></iframe>\
+         </body></html>"
+    );
+    let corp_html = format!(
+        "<!DOCTYPE html><html><body>\
+         <script>window.__corpErr = false;</script>\
+         <script src=\"http://127.0.0.1:{port_b}/corp-so.js\" onerror=\"window.__corpErr = true\"></script>\
+         </body></html>"
+    );
+    let good_js_srv = good_js.to_string();
+
+    std::thread::spawn(move || {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener_a.accept() else {
+                return;
+            };
+            let main_html = main_html.clone();
+            let corp_html = corp_html.clone();
+            let good_js_srv = good_js_srv.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (extra_hdrs, ct, body): (&str, &str, String) = match path.as_str() {
+                    "/csp" => (
+                        "content-security-policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'nonce-ok123'; style-src 'self' 'nonce-css123'; connect-src 'self'\r\n",
+                        "text/html",
+                        main_html,
+                    ),
+                    "/good-sri.js" | "/tampered-sri.js" => (
+                        "",
+                        "text/javascript",
+                        good_js_srv,
+                    ),
+                    "/api" => ("", "application/json", "{\"ok\":true}".to_string()),
+                    "/framed-denied" => (
+                        "content-security-policy: frame-ancestors 'none'\r\n",
+                        "text/html",
+                        "<!DOCTYPE html><html><body><span id='secret'>denied</span></body></html>".to_string(),
+                    ),
+                    "/framed-meta" => (
+                        "",
+                        "text/html",
+                        "<!DOCTYPE html><html><head><meta http-equiv='Content-Security-Policy' content=\"frame-ancestors 'none'\"></head><body><span id='inside'>ok</span></body></html>".to_string(),
+                    ),
+                    "/corp-test" => ("", "text/html", corp_html),
+                    _ => ("", "text/html", "<html></html>".to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n{extra_hdrs}content-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener_b.accept() else {
+                return;
+            };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (extra_hdrs, ct, body) = match path.as_str() {
+                    "/blocked-csp.js" => ("", "text/javascript", "window.__cspExtRan = true;"),
+                    "/corp-so.js" => (
+                        "cross-origin-resource-policy: same-origin\r\n",
+                        "text/javascript",
+                        "window.__corpRan = true;",
+                    ),
+                    "/api" => (
+                        "access-control-allow-origin: *\r\n",
+                        "application/json",
+                        "{\"cross\":true}",
+                    ),
+                    _ => ("", "text/plain", "ok"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n{extra_hdrs}content-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port_a}/csp"))
+        .await
+        .unwrap();
+
+    let csp_sri_facts = p
+        .evaluate_remote(
+            &format!(
+                "(() => (async () => {{\
+                    const sameOk = await fetch('/api').then(r => r.ok).catch(() => false);\
+                    const crossBlocked = await fetch('http://127.0.0.1:{port_b}/api').then(() => false).catch(e => e instanceof TypeError);\
+                    const sriFetchOk = await fetch('/good-sri.js', {{ integrity: 'sha384-{good_sha384}' }}).then(r => r.ok).catch(() => false);\
+                    const sriFetchBad = await fetch('/good-sri.js', {{ integrity: 'sha384-{bad_sha384}' }}).then(() => false).catch(e => e instanceof TypeError);\
+                    const fDeniedDoc = document.getElementById('f_denied').contentDocument;\
+                    const fMetaInside = document.getElementById('f_meta').contentDocument?.getElementById('inside')?.textContent || '';\
+                    return {{\
+                        inlineBlocked: !!window.__inlineBlocked,\
+                        inlineAllowed: !!window.__inlineAllowed,\
+                        cspExtRan: !!window.__cspExtRan,\
+                        sriGood: window.__sriGood || '',\
+                        errs: window.__errs,\
+                        styledColor: getComputedStyle(document.getElementById('styled')).color,\
+                        unnoncedBg: getComputedStyle(document.body).backgroundColor,\
+                        sameOk,\
+                        crossBlocked,\
+                        sriFetchOk,\
+                        sriFetchBad,\
+                        deniedNull: fDeniedDoc === null,\
+                        fMetaInside\
+                    }};\
+                }})())()"
+            ),
+            true,
+            true,
+        )
+        .await
+        .value
+        .unwrap();
+
+    assert_eq!(csp_sri_facts["inlineBlocked"], serde_json::json!(false));
+    assert_eq!(csp_sri_facts["inlineAllowed"], serde_json::json!(true));
+    assert_eq!(csp_sri_facts["cspExtRan"], serde_json::json!(false));
+    assert_eq!(csp_sri_facts["sriGood"], serde_json::json!("loaded"));
+    let errs = csp_sri_facts["errs"].as_array().unwrap();
+    assert!(errs.contains(&serde_json::json!("csp-ext")));
+    assert!(errs.contains(&serde_json::json!("sri-bad")));
+    assert_eq!(
+        csp_sri_facts["styledColor"],
+        serde_json::json!("rgb(12, 34, 56)")
+    );
+    assert_ne!(
+        csp_sri_facts["unnoncedBg"],
+        serde_json::json!("rgb(200, 0, 0)")
+    );
+    assert_eq!(csp_sri_facts["sameOk"], serde_json::json!(true));
+    assert_eq!(csp_sri_facts["crossBlocked"], serde_json::json!(true));
+    assert_eq!(csp_sri_facts["sriFetchOk"], serde_json::json!(true));
+    assert_eq!(csp_sri_facts["sriFetchBad"], serde_json::json!(true));
+    assert_eq!(csp_sri_facts["deniedNull"], serde_json::json!(true));
+    assert_eq!(csp_sri_facts["fMetaInside"], serde_json::json!("ok"));
+
+    // CORP `same-origin` enforcement on cross-origin `no-cors` script and fetch()
+    p.navigate(&format!("http://127.0.0.1:{port_a}/corp-test"))
+        .await
+        .unwrap();
+    let corp_facts = p
+        .evaluate_remote(
+            &format!(
+                "(() => (async () => {{\
+                    const fetchBlocked = await fetch('http://127.0.0.1:{port_b}/corp-so.js', {{ mode: 'no-cors' }}).then(() => false).catch(e => e instanceof TypeError);\
+                    return {{ corpRan: !!window.__corpRan, corpErr: !!window.__corpErr, fetchBlocked }};\
+                }})())()"
+            ),
+            true,
+            true,
+        )
+        .await
+        .value
+        .unwrap();
+    assert_eq!(corp_facts["corpRan"], serde_json::json!(false));
+    assert_eq!(corp_facts["corpErr"], serde_json::json!(true));
+    assert_eq!(corp_facts["fetchBlocked"], serde_json::json!(true));
+}

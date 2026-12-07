@@ -606,6 +606,25 @@ unsafe extern "C" fn cb_ws_open_kick(info: *const FunctionCallbackInfo) {
     let url = rec
         .get_index(scope, 0)
         .unwrap_or_else(|| v8_str(scope, "").into());
+    let kv = v8_str(scope, "connect");
+    let ev = v8_str(scope, "");
+    if call_method(
+        scope,
+        ops,
+        "op_csp_allows_url",
+        &[kv.into(), url, ev.into()],
+    )
+    .is_some_and(|v| !v.boolean_value(scope))
+    {
+        ws_fail(
+            scope,
+            global,
+            ws,
+            rec,
+            "Refused to connect because it violates Content Security Policy",
+        );
+        return;
+    }
     let Some(op_p) = call_method(scope, ops, "op_ws_open", &[url, pjson])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {

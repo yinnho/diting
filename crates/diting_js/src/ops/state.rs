@@ -114,6 +114,7 @@ pub struct JsState {
     /// document the constructor's `__diting_init` can read.
     pub document: Rc<crate::Document>,
     pub blocked_urls: Vec<String>,
+    pub csp: std::cell::RefCell<crate::security::CspPolicyList>,
     pub bypass_service_worker: std::cell::Cell<bool>,
     pub sw_registrations: std::cell::RefCell<Vec<StoredSwRegistration>>,
     pub cookie_jar: Option<Arc<CookieJar>>,
@@ -673,6 +674,7 @@ impl JsState {
             dom: None,
             document: crate::Document::new(),
             blocked_urls: Vec::new(),
+            csp: std::cell::RefCell::new(crate::security::CspPolicyList::default()),
             bypass_service_worker: std::cell::Cell::new(false),
             sw_registrations: std::cell::RefCell::new(Vec::new()),
             cookie_jar: None,

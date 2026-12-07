@@ -339,13 +339,41 @@ fn handle_script_body(
     }
 }
 
+fn verify_script_sri(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    payload: Local<'_, v8::Value>,
+    is_b64: bool,
+    integrity: &str,
+) -> bool {
+    if integrity.trim().is_empty() {
+        return true;
+    }
+    let Some(ops) = sp_state(scope, global, slot)
+        .and_then(|s| s.get_index(scope, 1))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let bv = v8::Boolean::new(scope, is_b64);
+    let iv = v8_str(scope, integrity);
+    call_method(
+        scope,
+        ops,
+        "op_sri_verify",
+        &[payload, bv.into(), iv.into()],
+    )
+    .is_none_or(|v| v.boolean_value(scope))
+}
+
 fn start_fetch_attempt(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     fctx: Local<'_, v8::Array>,
     attempt: i32,
 ) {
-    // fctx: [0: slot, 1: script, 2: fullUrl, 3: pageOrigin, 4: inorder]
+    // fctx: [0: slot, 1: script, 2: fullUrl, 3: pageOrigin, 4: inorder, 5: integrity, 6: crossoriginMode]
     let slot = fctx
         .get_index(scope, 0)
         .and_then(|v| v.int32_value(scope))
@@ -362,6 +390,10 @@ fn start_fetch_attempt(
     let inorder = fctx
         .get_index(scope, 4)
         .is_some_and(|v| v.boolean_value(scope));
+    let co_attr = fctx
+        .get_index(scope, 6)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let Some(ops) = sp_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 1))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -377,8 +409,15 @@ fn start_fetch_attempt(
     let m = v8_str(scope, "GET");
     let h = v8_str(scope, "{}");
     let b = v8_str(scope, "");
-    let mode = v8_str(scope, "no-cors");
-    let cred = v8_str(scope, "include");
+    let (mode_s, cred_s) = if co_attr == "use-credentials" {
+        ("cors", "include")
+    } else if co_attr == "anonymous" {
+        ("cors", "same-origin")
+    } else {
+        ("no-cors", "include")
+    };
+    let mode = v8_str(scope, mode_s);
+    let cred = v8_str(scope, cred_s);
     let refp = v8_str(scope, "\0about:client");
 
     let op_p = {
@@ -531,9 +570,21 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 return;
             }
             if full_url.starts_with("data:") {
+                let integrity = fctx
+                    .get_index(scope, 5)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
                 match decode_data_text_url_rust(&full_url) {
                     Ok(body_s) => {
                         let bv = v8_str(scope, &body_s);
+                        if !verify_script_sri(scope, global, slot, bv.into(), false, &integrity) {
+                            let em = v8_str(scope, "Subresource Integrity check failed");
+                            let err = v8::Exception::error(scope, em);
+                            handle_script_error(
+                                scope, global, slot, script, &full_url, inorder, err,
+                            );
+                            return;
+                        }
                         handle_script_body(
                             scope,
                             global,
@@ -553,6 +604,10 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 return;
             }
             if full_url.starts_with("blob:") {
+                let integrity = fctx
+                    .get_index(scope, 5)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
                 let bytes_val = get_prop(scope, global, "__blobObjs")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .and_then(|m| get_prop(scope, m, &full_url))
@@ -570,6 +625,12 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     .and_then(|td| td.new_instance(scope, &[]))
                     .and_then(|td| call_method(scope, td, "decode", &[bv]))
                     .unwrap_or_else(|| v8_str(scope, "").into());
+                if !verify_script_sri(scope, global, slot, body_v, false, &integrity) {
+                    let em = v8_str(scope, "Subresource Integrity check failed");
+                    let err = v8::Exception::error(scope, em);
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    return;
+                }
                 handle_script_body(scope, global, slot, script, &full_url, inorder, body_v);
                 return;
             }
@@ -675,6 +736,43 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 let err = v8::Exception::error(scope, mv);
                 handle_script_error(scope, global, slot, script, &full_url, inorder, err);
                 return;
+            }
+            let integrity = fctx
+                .get_index(scope, 5)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if !integrity.trim().is_empty() {
+                let co_attr = fctx
+                    .get_index(scope, 6)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let cors_tainted =
+                    get_prop(scope, parsed, "corsTainted").is_some_and(|v| v.boolean_value(scope));
+                if cors_tainted && co_attr.is_empty() {
+                    let mv = v8_str(
+                        scope,
+                        "Subresource Integrity requires CORS ('crossorigin' attribute) for cross-origin scripts",
+                    );
+                    let err = v8::Exception::error(scope, mv);
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    return;
+                }
+                let (payload_v, is_b64) = if let Some(b64) =
+                    get_prop(scope, parsed, "bodyBase64").filter(|v| v.is_string())
+                {
+                    (b64, true)
+                } else {
+                    (
+                        get_prop(scope, parsed, "body").unwrap_or_else(|| v8_str(scope, "").into()),
+                        false,
+                    )
+                };
+                if !verify_script_sri(scope, global, slot, payload_v, is_b64, &integrity) {
+                    let mv = v8_str(scope, "Subresource Integrity check failed");
+                    let err = v8::Exception::error(scope, mv);
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    return;
+                }
             }
             let body =
                 get_prop(scope, parsed, "body").unwrap_or_else(|| v8::undefined(scope).into());
@@ -901,6 +999,14 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     }
 
     let is_module = kind.starts_with("module");
+    let nonce_s = get_prop(scope, prep, "nonce")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let integrity_s = get_prop(scope, prep, "integrity")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let src = get_prop(scope, prep, "src")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope));
@@ -928,6 +1034,29 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or(src_s)
         };
+        let inorder = get_prop(scope, prep, "inorder").is_some_and(|v| v.boolean_value(scope));
+        // CSP3 `script-src-elem` / `script-src` / `default-src` check.
+        let kv = v8_str(scope, "script");
+        let uv_csp = v8_str(scope, &full_url);
+        let nv_csp = v8_str(scope, &nonce_s);
+        if call_method(
+            scope,
+            ops,
+            "op_csp_allows_url",
+            &[kv.into(), uv_csp.into(), nv_csp.into()],
+        )
+        .is_some_and(|v| !v.boolean_value(scope))
+        {
+            if inorder {
+                let em = v8_str(scope, "Blocked by Content-Security-Policy");
+                let err = v8::Exception::error(scope, em);
+                handle_script_error(scope, global, slot, script, &full_url, true, err);
+            } else {
+                let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
+                let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+            }
+            return;
+        }
         let page_origin = {
             v8::tc_scope!(let tc, scope);
             let loc_href = get_prop(tc, global, "location")
@@ -946,17 +1075,38 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_default()
         };
-        let inorder = get_prop(scope, prep, "inorder").is_some_and(|v| v.boolean_value(scope));
-        let fctx = v8::Array::new(scope, 5);
+        let co_mode = {
+            let co_k = v8_str(scope, "crossorigin");
+            let has_co = call_method(scope, script, "hasAttribute", &[co_k.into()])
+                .is_some_and(|v| v.boolean_value(scope));
+            if !has_co {
+                String::new()
+            } else {
+                let raw_co = call_method(scope, script, "getAttribute", &[co_k.into()])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if raw_co == "use-credentials" {
+                    "use-credentials".to_string()
+                } else {
+                    "anonymous".to_string()
+                }
+            }
+        };
+        let fctx = v8::Array::new(scope, 7);
         let sv = v8::Integer::new(scope, slot);
         let uv = v8_str(scope, &full_url);
         let ov = v8_str(scope, &page_origin);
         let iob = v8::Boolean::new(scope, inorder);
+        let int_v = v8_str(scope, &integrity_s);
+        let co_v = v8_str(scope, &co_mode);
         fctx.set_index(scope, 0, sv.into());
         fctx.set_index(scope, 1, script.into());
         fctx.set_index(scope, 2, uv.into());
         fctx.set_index(scope, 3, ov.into());
         fctx.set_index(scope, 4, iob.into());
+        fctx.set_index(scope, 5, int_v.into());
+        fctx.set_index(scope, 6, co_v.into());
 
         // Match `(async () => { ... })()` semantics: synchronous entry up to first await!
         // For module: invoke dynamic import immediately; for data:/blob: run synchronously;
@@ -971,6 +1121,18 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = run_fn.call(scope, undef, &[]);
     } else if let Some(code_v) = get_prop(scope, prep, "code").filter(|v| v.boolean_value(scope)) {
+        let kv = v8_str(scope, "script");
+        let nv_csp = v8_str(scope, &nonce_s);
+        if call_method(
+            scope,
+            ops,
+            "op_csp_allows_inline",
+            &[kv.into(), nv_csp.into(), code_v],
+        )
+        .is_some_and(|v| !v.boolean_value(scope))
+        {
+            return;
+        }
         if is_module {
             let code_s = code_v.to_rust_string_lossy(scope);
             let b64 = encode_base64(code_s.as_bytes());
