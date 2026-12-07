@@ -21,3 +21,6 @@ pub use converter::{convert, Converter};
 pub use dom::{Dom, NodeKind};
 pub use media::{parse_srcset, resource_url_attributes, SrcsetCandidate};
 pub use options::Options;
+
+#[cfg(test)]
+mod copy_tests;

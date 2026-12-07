@@ -538,7 +538,7 @@ fn clip_rect_collapses(clip: Option<&str>, allow_1px_box: bool) -> bool {
 impl MarkdownStyle {
     fn from_computed(s: &diting_css::ComputedStyle) -> Self {
         use diting_css::{
-            ContentVisibility, Display, FlexDirection, Length, Overflow, PositionMode,
+            BoxSizing, ContentVisibility, Display, FlexDirection, Length, Overflow, PositionMode,
             VerticalAlign, Visibility,
         };
         let display = s.display.unwrap_or(Display::Inline);
@@ -553,11 +553,32 @@ impl MarkdownStyle {
         );
         let is_tiny = |len: Option<Length>| matches!(len, Some(Length::Px(px)) if px <= 1.0);
         let is_zero = |len: Option<Length>| matches!(len, Some(Length::Px(px)) if px <= 0.0);
+        let has_positive_len = |len: Option<Length>| match len {
+            Some(Length::Px(px)) => px > 0.0,
+            Some(Length::Percent(pct)) => pct > 0.0,
+            Some(Length::Calc { percent, px }) => percent > 0.0 || px > 0.0,
+            _ => false,
+        };
         let overflow_x_clips = matches!(s.overflow_x, Some(Overflow::Hidden | Overflow::Clip));
         let overflow_y_clips = matches!(s.overflow_y, Some(Overflow::Hidden | Overflow::Clip));
         let overflow_clips = overflow_x_clips && overflow_y_clips;
-        let zero_box_clipped =
-            (is_zero(s.width) && overflow_x_clips) || (is_zero(s.height) && overflow_y_clips);
+        let is_border_box = s.box_sizing == Some(BoxSizing::BorderBox);
+        // CSS Overflow 3 §2.2: `overflow: hidden`/`clip` clips at the padding
+        // edge, so `height: 0; padding-bottom: 56.25%; overflow: hidden`
+        // (responsive aspect-ratio boxes) or boxes with positive `min-width` /
+        // `min-height` still have a non-empty padding box.
+        let zero_width_clipped = is_zero(s.width)
+            && overflow_x_clips
+            && !has_positive_len(s.min_width)
+            && s.min_width_expr.is_none()
+            && (is_border_box
+                || (!has_positive_len(s.padding.left) && !has_positive_len(s.padding.right)));
+        let zero_height_clipped = is_zero(s.height)
+            && overflow_y_clips
+            && !has_positive_len(s.min_height)
+            && (is_border_box
+                || (!has_positive_len(s.padding.top) && !has_positive_len(s.padding.bottom)));
+        let zero_box_clipped = zero_width_clipped || zero_height_clipped;
         let min_margin_px = if display == Display::Inline { 3.0 } else { 1.0 };
         let pos_len = |len: Option<Length>| match len {
             Some(Length::Px(px)) => px >= min_margin_px,

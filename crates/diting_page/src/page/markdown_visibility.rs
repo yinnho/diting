@@ -61,12 +61,12 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             }
         }
 
-        let document_visibility_is_hidden = order.iter().any(|&node| {
-            (Some(node) == document_element || Some(node) == body)
-                && styles
+        let document_visibility_is_hidden =
+            [document_element, body].into_iter().flatten().any(|node| {
+                styles
                     .get(&node)
                     .is_some_and(|s| s.visibility_hidden || s.visibility_collapse)
-        });
+            });
         let has_unveiled_body_element = order.iter().any(|&node| {
             if Some(node) == document_element || Some(node) == body {
                 return false;
@@ -220,9 +220,11 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 aria_hidden_nodes.insert(node);
             }
             let is_cell_self = matches!(dom.node_kind(node), NodeKind::Element("td" | "th"))
-                || dom
-                    .attribute(node, "role")
-                    .is_some_and(|r| matches!(r.trim(), "cell" | "columnheader" | "gridcell"));
+                || dom.attribute(node, "role").is_some_and(|r| {
+                    ["cell", "columnheader", "gridcell"]
+                        .iter()
+                        .any(|role| has_role(r, role))
+                });
             let inside_cell = parent.is_some_and(|p| in_table_cell.contains(&p))
                 && !matches!(dom.node_kind(node), NodeKind::Element("table"));
             if is_cell_self || inside_cell {

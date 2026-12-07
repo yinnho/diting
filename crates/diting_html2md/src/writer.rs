@@ -460,11 +460,11 @@ impl<'a> Writer<'a> {
 
     // Captured child writers already transferred their readable content mark.
     pub(crate) fn append_block(&mut self, output: Output, before: usize, after: usize) {
+        self.flush_pending_table_header();
         if output.is_empty() {
             self.boundary(before.max(after));
             return;
         }
-        self.flush_pending_table_header();
         // Closing styles before detaching the tail keeps all inline edit
         // offsets local to the current String, never inside a finished block.
         self.boundary(before);

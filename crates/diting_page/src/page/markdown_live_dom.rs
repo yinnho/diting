@@ -22,6 +22,7 @@ pub(super) struct LiveDom<'a> {
     frame_map: &'a HashMap<NodeId, EmbeddedDoc>,
     frame_reverse: HashMap<NodeId, NodeId>,
     has_shadow_roots: bool,
+    has_computed_styles: bool,
     projection: RefCell<ProjectionCache>,
     resolved_urls: HashMap<(NodeId, &'static str), String>,
 }
@@ -42,6 +43,7 @@ impl<'a> LiveDom<'a> {
             frame_map,
             frame_reverse,
             has_shadow_roots: view.has_shadow_roots(),
+            has_computed_styles: false,
             projection: RefCell::new(ProjectionCache::default()),
             resolved_urls: HashMap::new(),
         };
@@ -61,6 +63,11 @@ impl<'a> LiveDom<'a> {
         }
         live.resolved_urls = resolved_urls;
         live
+    }
+
+    pub(super) fn with_computed_styles(mut self, has_computed_styles: bool) -> Self {
+        self.has_computed_styles = has_computed_styles;
+        self
     }
 
     fn assigned_children(&self, slot: NodeId) -> Option<Rc<[NodeId]>> {
@@ -144,14 +151,21 @@ impl<'a> LiveDom<'a> {
     }
 
     fn is_hidden_in_cell(&self, node: NodeId) -> bool {
+        if self.has_computed_styles {
+            return false;
+        }
         let Some(n) = self.view.get(node) else {
             return false;
         };
-        let has_hidden_marker = n
+        let inline_display = n.get_attribute("style").and_then(inline_display_is_none);
+        let hidden_attr = n
             .get_attribute("hidden")
-            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("until-found"))
-            || n.get_attribute("style")
-                .is_some_and(has_display_none_inline);
+            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("until-found"));
+        let has_hidden_marker = match inline_display {
+            Some(true) => true,
+            Some(false) => false,
+            None => hidden_attr,
+        };
         if !has_hidden_marker {
             return false;
         }
@@ -167,9 +181,13 @@ impl<'a> LiveDom<'a> {
                 let tag = el.local.as_str();
                 if tag.eq_ignore_ascii_case("td")
                     || tag.eq_ignore_ascii_case("th")
-                    || pn
-                        .get_attribute("role")
-                        .is_some_and(|r| matches!(r.trim(), "cell" | "columnheader" | "gridcell"))
+                    || pn.get_attribute("role").is_some_and(|r| {
+                        r.split_ascii_whitespace().any(|tok| {
+                            tok.eq_ignore_ascii_case("cell")
+                                || tok.eq_ignore_ascii_case("columnheader")
+                                || tok.eq_ignore_ascii_case("gridcell")
+                        })
+                    })
                 {
                     return true;
                 }
@@ -257,13 +275,29 @@ impl<'a> LiveDom<'a> {
     }
 }
 
-fn has_display_none_inline(style: &str) -> bool {
-    let lower = style.to_ascii_lowercase();
-    lower.split(';').any(|d| {
-        d.split_once(':').is_some_and(|(k, v)| {
-            k.trim() == "display" && v.trim().trim_end_matches("!important").trim() == "none"
-        })
-    })
+/// Parses inline `style` `display` declarations with CSS cascade + `!important`
+/// precedence, returning `Some(true)` for `display: none`, `Some(false)` for an
+/// explicit non-`none` `display`, and `None` when `display` is not declared.
+fn inline_display_is_none(style: &str) -> Option<bool> {
+    let mut display: Option<(bool, bool)> = None;
+    for decl in style.split(';') {
+        let Some((prop, val)) = decl.split_once(':') else {
+            continue;
+        };
+        if !prop.trim().eq_ignore_ascii_case("display") {
+            continue;
+        }
+        let lower = val.trim().to_ascii_lowercase();
+        let important = lower.trim_end().ends_with("!important");
+        let clean = lower.trim_end_matches("!important").trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !display.is_some_and(|(_, prev_imp)| prev_imp && !important) {
+            display = Some((clean == "none", important));
+        }
+    }
+    display.map(|(is_none, _)| is_none)
 }
 
 fn static_url_attr_key(name: &str) -> Option<&'static str> {
@@ -433,22 +467,19 @@ impl Dom for LiveDom<'_> {
             return n.next_sibling;
         }
         let native_parent = n.parent?;
-        if self.view.shadow_root(native_parent).is_some() {
+        let boundary_parent = self.view.shadow_root(native_parent).is_some()
+            || self.view.get(native_parent).is_some_and(|pn| {
+                matches!(pn.data, NodeData::DocumentFragment)
+                    || pn.as_element().is_some_and(|el| {
+                        el.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                            && el.local.as_str() == "slot"
+                    })
+            });
+        if boundary_parent {
             let parent = self.parent_node(node)?;
             let mut kids = self.children(parent);
             kids.find(|&c| c == node)?;
             return kids.next();
-        }
-        if self
-            .view
-            .get(native_parent)
-            .and_then(|pn| pn.as_element())
-            .is_some_and(|el| {
-                el.ns.as_str() == "http://www.w3.org/1999/xhtml" && el.local.as_str() == "slot"
-            })
-            && self.assigned_children(native_parent).is_some()
-        {
-            return None;
         }
         n.next_sibling
     }

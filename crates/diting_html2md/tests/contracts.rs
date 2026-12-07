@@ -271,3 +271,36 @@ fn closed_select_single_choice_commonmark_ampersands_and_table_joins() {
         "Fallback Text"
     );
 }
+
+#[test]
+fn pending_table_header_flushes_before_intervening_sections_and_empty_blocks() {
+    let separated_by_heading = md(
+        "<div><table><thead><tr><th>A</th><th>B</th></tr></thead></table></div>\
+         <h2>Next Section</h2>\
+         <div><table><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>",
+    );
+    assert_eq!(
+        separated_by_heading,
+        "| A | B |\n| --- | --- |\n\n## Next Section\n\n|  |  |\n| --- | --- |\n| 1 | 2 |"
+    );
+
+    let separated_by_empty_quote = md(
+        "<div><table><thead><tr><th>K</th><th>V</th></tr></thead></table></div>\
+         <blockquote></blockquote>\
+         <div><table><tbody><tr><td>x</td><td>y</td></tr></tbody></table></div>",
+    );
+    assert_eq!(
+        separated_by_empty_quote,
+        "| K | V |\n| --- | --- |\n\n|  |  |\n| --- | --- |\n| x | y |"
+    );
+
+    let separated_by_empty_pre = md(
+        "<div><table><thead><tr><th>Col1</th><th>Col2</th></tr></thead></table></div>\
+         <pre>   </pre>\
+         <div><table><tbody><tr><td>left</td><td>right</td></tr></tbody></table></div>",
+    );
+    assert_eq!(
+        separated_by_empty_pre,
+        "| Col1 | Col2 |\n| --- | --- |\n\n|  |  |\n| --- | --- |\n| left | right |"
+    );
+}

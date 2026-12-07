@@ -57,10 +57,13 @@ impl Page {
             let body_el = dom.query_selector("body").ok().flatten();
             let view = dom.read_view();
             let base_url = Url::parse(&base_url_str).ok();
-            let roots = sel_roots.unwrap_or_else(|| vec![view.document()]);
-            let live = LiveDom::new(&view, &frame_map, base_url.as_ref(), &roots);
+            let roots =
+                sel_roots.unwrap_or_else(|| vec![body_el.unwrap_or_else(|| view.document())]);
+            let live = LiveDom::new(&view, &frame_map, base_url.as_ref(), &roots)
+                .with_computed_styles(styles.is_some());
 
             let md_opts = Options {
+                default_code_language: Some("text".to_owned()),
                 emit_anchors: false,
                 ..Options::default()
             };
@@ -878,6 +881,109 @@ mod tests {
         assert!(
             md.contains("AlphaCard") && md.contains("BetaCard") && !md.contains("<table"),
             "headerless layout table with empty aria-hidden colspan spacer must not fall back to raw HTML table: {md}"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round15_padding_box_clip_cell_cascade_forwarded_slots_and_batched_io() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html style='visibility:hidden'><head><style>\
+            .reveal { display: block; }\
+            .aspect { height: 0; padding-bottom: 56.25%; overflow: hidden; }\
+            .zero-measure { height: 0; overflow: hidden; }\
+            </style></head><body>\
+            <main>\
+                <pre><code>plain code block</code></pre>\
+                <table>\
+                    <thead><tr><th>Feature</th><th>Status</th></tr></thead>\
+                    <tbody><tr>\
+                        <td><div class='aspect'>Aspect Ratio Cell</div><div class='zero-measure'>Zero Measure Noise</div></td>\
+                        <td><div hidden class='reveal'>Stylesheet Cell</div> <div style='display:none; display:inline'>Cascade Cell</div></td>\
+                    </tr></tbody>\
+                </table>\
+                <div id='outer-host'><span>Forwarded A</span><span>Forwarded B</span></div>\
+                <div id='lazy-mount'></div>\
+            </main>\
+            <script>\
+                const outer = document.getElementById('outer-host');\
+                const outerSr = outer.attachShadow({ mode: 'open' });\
+                outerSr.innerHTML = '<div id=\"inner-host\"><slot></slot></div>';\
+                const inner = outerSr.getElementById('inner-host');\
+                const innerSr = inner.attachShadow({ mode: 'open' });\
+                innerSr.innerHTML = '<slot></slot>';\
+                const mount = document.getElementById('lazy-mount');\
+                let callbacks = 0;\
+                let cancelledFired = false;\
+                let visFlag = false;\
+                const io = new IntersectionObserver((entries) => {\
+                    callbacks++;\
+                    for (const e of entries) {\
+                        if (e.target.id === 'cancelled-item') cancelledFired = true;\
+                        if (e.isVisible) visFlag = true;\
+                        if (e.isIntersecting && e.target.dataset.idx === '319' && !e.target.firstChild) {\
+                            const pre = document.createElement('pre');\
+                            const code = document.createElement('code');\
+                            code.className = 'language-tsx';\
+                            code.textContent = 'type ProFormInstance = { getFieldsFormatValue(): any };';\
+                            pre.appendChild(code);\
+                            e.target.appendChild(pre);\
+                        }\
+                    }\
+                }, { trackVisibility: true, delay: 100 });\
+                const cancelled = document.createElement('div');\
+                cancelled.id = 'cancelled-item';\
+                mount.appendChild(cancelled);\
+                io.observe(cancelled);\
+                io.unobserve(cancelled);\
+                for (let i = 0; i < 320; i++) {\
+                    const item = document.createElement('div');\
+                    item.dataset.idx = String(i);\
+                    mount.appendChild(item);\
+                    io.observe(item);\
+                }\
+                window.__ioStats = () => ({ callbacks, cancelledFired, visFlag });\
+            </script>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+
+        let stats = page.evaluate("window.__ioStats()");
+        assert_eq!(
+            stats["cancelledFired"],
+            serde_json::json!(false),
+            "synchronous observe+unobserve must not deliver entry: {stats}"
+        );
+        assert_eq!(
+            stats["visFlag"],
+            serde_json::json!(true),
+            "trackVisibility:true must populate entry.isVisible: {stats}"
+        );
+        assert!(
+            stats["callbacks"].as_u64().unwrap_or(999) <= 4,
+            "320 initial observations must be batched per observer turn: {stats}"
+        );
+
+        let scoped_md = page.export_rendered_markdown(Some("main"));
+        assert!(
+            scoped_md.contains("```text\nplain code block\n```"),
+            "unfenced pre>code must default to ```text info string: {scoped_md}"
+        );
+        assert!(
+            scoped_md.contains("Aspect Ratio Cell") && !scoped_md.contains("Zero Measure Noise"),
+            "padding-bottom aspect-ratio box in cell must survive while 0-padding measure box clips: {scoped_md}"
+        );
+        assert!(
+            scoped_md.contains("Stylesheet Cell") && scoped_md.contains("Cascade Cell"),
+            "author CSS and inline cascade overrides in table cells must survive: {scoped_md}"
+        );
+        assert!(
+            scoped_md.contains("Forwarded A") && scoped_md.contains("Forwarded B"),
+            "forwarded nested shadow <slot> siblings must project in order: {scoped_md}"
+        );
+        assert!(
+            scoped_md.contains("```tsx\ntype ProFormInstance = { getFieldsFormatValue(): any };\n```"),
+            "320th IntersectionObserver target beyond old 256 cap must mount its code block: {scoped_md}"
         );
     }
 }

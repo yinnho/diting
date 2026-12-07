@@ -148,6 +148,13 @@ fn make_rect_init<'s>(
     o
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FireMode {
+    Initial,
+    Burst,
+    ChangedOnly,
+}
+
 fn fire_observer(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -155,8 +162,10 @@ fn fire_observer(
     obs: Local<v8::Object>,
     st: Local<v8::Object>,
     targets: &[Local<v8::Value>],
-    changed_only: bool,
+    mode: FireMode,
 ) {
+    let is_initial = mode == FireMode::Initial;
+    let changed_only = mode == FireMode::ChangedOnly;
     let ck = v8::String::new(scope, "connected").unwrap();
     if !st
         .get(scope, ck.into())
@@ -170,7 +179,7 @@ fn fire_observer(
         .get(scope, fk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    if fires >= MAX_FIRES {
+    if !is_initial && fires >= MAX_FIRES {
         return;
     }
     let (Some(ep), Some(eslots)) = (
@@ -217,6 +226,11 @@ fn fire_observer(
     let yk = v8::String::new(scope, "y").unwrap();
     let wk = v8::String::new(scope, "width").unwrap();
     let hk = v8::String::new(scope, "height").unwrap();
+
+    let tvk = v8::String::new(scope, "trackVisibility").unwrap();
+    let is_vis = st
+        .get(scope, tvk.into())
+        .is_some_and(|v| v.boolean_value(scope));
 
     for &target in targets {
         let r_obj: Local<v8::Object> = if let Ok(to) = Local::<v8::Object>::try_from(target) {
@@ -266,7 +280,7 @@ fn fire_observer(
         vals.set_index(scope, 2, bcr_ro);
         vals.set_index(scope, 3, ir_ro);
         vals.set_index(scope, 4, v8::Boolean::new(scope, true).into());
-        vals.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+        vals.set_index(scope, 5, v8::Boolean::new(scope, is_vis).into());
         vals.set_index(scope, 6, v8::Number::new(scope, 1.0).into());
         vals.set_index(scope, 7, target);
         wm_set(scope, eslots, entry.into(), vals.into());
@@ -277,11 +291,13 @@ fn fire_observer(
     if rec_count == 0 {
         return;
     }
-    let _ = st.set(
-        scope,
-        fk.into(),
-        v8::Integer::new_from_unsigned(scope, fires + 1).into(),
-    );
+    if !is_initial {
+        let _ = st.set(
+            scope,
+            fk.into(),
+            v8::Integer::new_from_unsigned(scope, fires + 1).into(),
+        );
+    }
     let cbk = v8::String::new(scope, "callback").unwrap();
     if let Some(cb) = st
         .get(scope, cbk.into())
@@ -592,7 +608,7 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
         ths_arr.set_index(scope, i as u32, v8::Number::new(scope, f64::from(t)).into());
     }
     let st = v8::Object::new(scope);
-    let pairs: [(&str, Local<v8::Value>); 11] = [
+    let pairs: [(&str, Local<v8::Value>); 14] = [
         ("callback", cb),
         ("root", root),
         (
@@ -610,6 +626,9 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
             v8::Boolean::new(scope, track_visibility).into(),
         ),
         ("targets", v8::Set::new(scope).into()),
+        ("pending", v8::Set::new(scope).into()),
+        ("queued", v8::Boolean::new(scope, false).into()),
+        ("burstScheduled", v8::Boolean::new(scope, false).into()),
         ("connected", v8::Boolean::new(scope, true).into()),
         ("fires", v8::Integer::new(scope, 0).into()),
         ("sent", sent_wm.into()),
@@ -723,6 +742,15 @@ unsafe extern "C" fn cb_io_disconnect(info: *const FunctionCallbackInfo) {
     {
         tset.clear();
     }
+    let pk = v8::String::new(scope, "pending").unwrap();
+    if let Some(pset) = st
+        .get(scope, pk.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        pset.clear();
+    }
+    let qk = v8::String::new(scope, "queued").unwrap();
+    let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
     let idx_v = call_method(scope, live_arr.into(), "indexOf", &[this.into()])
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(-1);
@@ -742,19 +770,53 @@ unsafe extern "C" fn cb_io_fire_microtask(info: *const FunctionCallbackInfo) {
     let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
-    let (Some(ctx_arr), Some(obs), Some(st), Some(el)) = (
+    let (Some(ctx_arr), Some(obs), Some(st)) = (
         arr.get_index(scope, 0)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
         arr.get_index(scope, 1)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
         arr.get_index(scope, 2)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        arr.get_index(scope, 3),
     ) else {
         return;
     };
+    let qk = v8::String::new(scope, "queued").unwrap();
+    let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
+    let ck = v8::String::new(scope, "connected").unwrap();
+    if !st
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let pk = v8::String::new(scope, "pending").unwrap();
+    let tk = v8::String::new(scope, "targets").unwrap();
+    let (Some(pset), Some(tset)) = (
+        st.get(scope, pk.into())
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
+        st.get(scope, tk.into())
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let parr = pset.as_array(scope);
+    pset.clear();
+    if parr.length() == 0 {
+        return;
+    }
+    let mut batch = Vec::with_capacity(parr.length() as usize);
+    for i in 0..parr.length() {
+        if let Some(el) = parr.get_index(scope, i) {
+            if tset.has(scope, el).unwrap_or(false) {
+                batch.push(el);
+            }
+        }
+    }
+    if batch.is_empty() {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    fire_observer(scope, global, ctx_arr, obs, st, &[el], false);
+    fire_observer(scope, global, ctx_arr, obs, st, &batch, FireMode::Initial);
 }
 
 unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
@@ -766,14 +828,13 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
     let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
-    let (Some(ctx_arr), Some(obs), Some(st), Some(el)) = (
+    let (Some(ctx_arr), Some(obs), Some(st)) = (
         arr.get_index(scope, 0)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
         arr.get_index(scope, 1)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
         arr.get_index(scope, 2)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        arr.get_index(scope, 3),
     ) else {
         return;
     };
@@ -785,16 +846,24 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
     {
         return;
     }
-    let has = st
+    let Some(tset) = st
         .get(scope, tk.into())
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        .and_then(|s| s.has(scope, el))
-        .unwrap_or(false);
-    if !has {
+    else {
+        return;
+    };
+    let tarr = tset.as_array(scope);
+    if tarr.length() == 0 {
         return;
     }
+    let mut targets = Vec::with_capacity(tarr.length() as usize);
+    for i in 0..tarr.length() {
+        if let Some(el) = tarr.get_index(scope, i) {
+            targets.push(el);
+        }
+    }
     let global = scope.get_current_context().global(scope);
-    fire_observer(scope, global, ctx_arr, obs, st, &[el], false);
+    fire_observer(scope, global, ctx_arr, obs, st, &targets, FireMode::Burst);
 }
 
 unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
@@ -857,7 +926,15 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
                 targets.push(t);
             }
         }
-        fire_observer(scope, global, ctx_arr, obs, st, &targets, true);
+        fire_observer(
+            scope,
+            global,
+            ctx_arr,
+            obs,
+            st,
+            &targets,
+            FireMode::ChangedOnly,
+        );
     }
 }
 
@@ -945,31 +1022,52 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
         return;
     }
     let _ = tset.add(scope, el);
+    let pk = v8::String::new(scope, "pending").unwrap();
+    if let Some(pset) = st
+        .get(scope, pk.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let _ = pset.add(scope, el);
+    }
 
-    let payload = v8::Array::new(scope, 4);
+    let payload = v8::Array::new(scope, 3);
     payload.set_index(scope, 0, ctx_arr.into());
     payload.set_index(scope, 1, this.into());
     payload.set_index(scope, 2, st.into());
-    payload.set_index(scope, 3, el);
 
-    if let Some(resolver) = v8::PromiseResolver::new(scope) {
-        let _ = resolver.resolve(scope, v8::undefined(scope).into());
-        if let Some(cb) = v8::Function::builder_raw(cb_io_fire_microtask)
-            .data(payload.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-        {
-            let _ = resolver.get_promise(scope).then(scope, cb);
+    let qk = v8::String::new(scope, "queued").unwrap();
+    let already_queued = st
+        .get(scope, qk.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if !already_queued {
+        let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, true).into());
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            let _ = resolver.resolve(scope, v8::undefined(scope).into());
+            if let Some(cb) = v8::Function::builder_raw(cb_io_fire_microtask)
+                .data(payload.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)
+            {
+                let _ = resolver.get_promise(scope).then(scope, cb);
+            }
         }
     }
-    for delay in [120, 500, 1500, 3500, 7000] {
-        if let Some(cb) = v8::Function::builder_raw(cb_io_fire_burst)
-            .data(payload.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-        {
-            let dv: Local<v8::Value> = v8::Integer::new(scope, delay).into();
-            let _ = call_method(scope, global, "setTimeout", &[cb.into(), dv]);
+
+    let bsk = v8::String::new(scope, "burstScheduled").unwrap();
+    let burst_scheduled = st
+        .get(scope, bsk.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if !burst_scheduled {
+        let _ = st.set(scope, bsk.into(), v8::Boolean::new(scope, true).into());
+        for delay in [120, 500] {
+            if let Some(cb) = v8::Function::builder_raw(cb_io_fire_burst)
+                .data(payload.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)
+            {
+                let dv: Local<v8::Value> = v8::Integer::new(scope, delay).into();
+                let _ = call_method(scope, global, "setTimeout", &[cb.into(), dv]);
+            }
         }
     }
 }
@@ -1031,6 +1129,13 @@ unsafe extern "C" fn cb_io_unobserve(info: *const FunctionCallbackInfo) {
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
     {
         let _ = tset.delete(scope, el);
+    }
+    let pk = v8::String::new(scope, "pending").unwrap();
+    if let Some(pset) = st
+        .get(scope, pk.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let _ = pset.delete(scope, el);
     }
     let sk = v8::String::new(scope, "sent").unwrap();
     if let Some(sent_wm) = st

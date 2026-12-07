@@ -224,6 +224,9 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
     }
 
     fn capture(&mut self) {
+        if self.tables.is_empty() {
+            self.writer().materialize_pending();
+        }
         let writer = self.writer().child();
         self.writers.push(writer);
     }
@@ -771,6 +774,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
     fn end_pre(&mut self, language: Option<&str>) {
         let text = std::mem::take(&mut self.raw);
         if text.trim().is_empty() {
+            self.writer().materialize_pending();
             self.writer().boundary(2);
             return;
         }
