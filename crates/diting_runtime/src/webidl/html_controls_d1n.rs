@@ -129,10 +129,6 @@ fn parse_leading_pos_int(s: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
-pub(super) fn parse_int_base10(s: &str) -> i32 {
-    parse_leading_signed_int(s).unwrap_or(0) as i32
-}
-
 fn step_by(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

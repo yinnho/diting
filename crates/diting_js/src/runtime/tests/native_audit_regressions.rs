@@ -1745,3 +1745,224 @@ async fn round13_animation_canvas2d_blob_and_idb_contracts() {
     assert_eq!(v["idbOut"]["slZeroArgThrew"], true, "{v}");
     assert_eq!(v["idbOut"]["slSymThrew"], true, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round14_svg_lists_table_domparser_controls_and_fetch_body_contracts() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body>\
+         <svg id='s'><g id='g' requiredExtensions='ext1 ext2' transform='translate(10 20) scale(2 3)'></g>\
+         <text id='tx' x='10 20' rotate='15 30'></text></svg>\
+         <input id='inp' type='text' value='abcdef'>\
+         </body></html>",
+    );
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. SVGStringList / SVGLengthList / SVGNumberList / SVGTransformList
+                const g = document.getElementById('g');
+                const reqExt = g.requiredExtensions;
+                const removedExt = reqExt.removeItem(0);
+                const extAttrAfterRemove = g.getAttribute('requiredExtensions');
+                let slNoArgErr = false;
+                try { reqExt.appendItem(); } catch (e) { slNoArgErr = e instanceof TypeError; }
+
+                const tx = document.getElementById('tx');
+                let llSymIdxErr = false;
+                try { tx.x.baseVal.getItem(Symbol()); } catch (e) { llSymIdxErr = e instanceof TypeError; }
+                let nlNoArgErr = false;
+                try { tx.rotate.baseVal.removeItem(); } catch (e) { nlNoArgErr = e instanceof TypeError; }
+
+                const tl = g.transform.baseVal;
+                const consolidated = tl.consolidate();
+                const mat = consolidated.matrix;
+                const matVals = [mat.a, mat.b, mat.c, mat.d, mat.e, mat.f];
+                const tlLenAfterConsolidate = tl.numberOfItems;
+                const transformAttrAfterConsolidate = g.getAttribute('transform');
+                tl.removeItem(0);
+                const transformAttrAfterRemove = g.getAttribute('transform');
+                const emptyConsolidate = tl.consolidate();
+
+                // 2. HTMLTableElement ownerDocument in detached DOMParser doc + DOMParser contracts
+                let dpOneArgErr = false;
+                try { new DOMParser().parseFromString('<p>x</p>'); } catch (e) { dpOneArgErr = e instanceof TypeError; }
+                const pdoc = new DOMParser().parseFromString(
+                    '<html><body><table id="t"></table><input name=\'a"b]c\'></body></html>',
+                    'text/html',
+                );
+                const ptbl = pdoc.getElementById('t');
+                const prow = ptbl.insertRow();
+                const pcell = prow.insertCell();
+                const pthead = ptbl.createTHead();
+                const ptbody = ptbl.createTBody();
+                const pcaption = ptbl.createCaption();
+                const tableOwnerOk = prow.ownerDocument === pdoc
+                    && pcell.ownerDocument === pdoc
+                    && pthead.ownerDocument === pdoc
+                    && ptbody.ownerDocument === pdoc
+                    && pcaption.ownerDocument === pdoc;
+                const specialNameCount = pdoc.getElementsByName('a"b]c').length;
+                let dpIdSymErr = false;
+                try { pdoc.getElementById(Symbol()); } catch (e) { dpIdSymErr = e instanceof TypeError; }
+                let dpCycleName = '';
+                try { pdoc.appendChild(pdoc); } catch (e) { dpCycleName = e.name; }
+
+                // 3. HTMLInputElement selection contracts
+                const inp = document.getElementById('inp');
+                inp.setSelectionRange(1, 2);
+                inp.selectionStart = 4;
+                const selEndAdvanced = inp.selectionEnd;
+                let selSymErr = false;
+                try { inp.selectionStart = Symbol(); } catch (e) { selSymErr = e instanceof TypeError; }
+                let ssrMissingErr = false;
+                try { inp.setSelectionRange(1); } catch (e) { ssrMissingErr = e instanceof TypeError; }
+                let srtBadModeErr = false;
+                try { inp.setRangeText('X', 0, 1, 'bogus'); } catch (e) { srtBadModeErr = e instanceof TypeError; }
+
+                // 4. PointerEvent / Touch / TouchEvent zero preservation & required args
+                let peZeroArgErr = false;
+                try { new PointerEvent(); } catch (e) { peZeroArgErr = e instanceof TypeError; }
+                let touchZeroArgErr = false;
+                try { new Touch(); } catch (e) { touchZeroArgErr = e instanceof TypeError; }
+                let teZeroArgErr = false;
+                try { new TouchEvent(); } catch (e) { teZeroArgErr = e instanceof TypeError; }
+                const peZero = new PointerEvent('pointerdown', { width: 0, height: 0 });
+                const touchZero = new Touch({ identifier: 7, radiusX: 0, radiusY: 0 });
+                let touchSymErr = false;
+                try { new Touch({ identifier: 1, clientX: Symbol() }); } catch (e) { touchSymErr = e instanceof TypeError; }
+
+                // 5. Intl options immutability, explicit UTC, and Intl.PluralRules without new
+                const dtfOpts = { year: 'numeric' };
+                new Intl.DateTimeFormat('en-US', dtfOpts);
+                const optsUnmutated = !('timeZone' in dtfOpts);
+                const explicitUtc = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).resolvedOptions().timeZone;
+                let pluralNoNewErr = false;
+                try { Intl.PluralRules('en-US'); } catch (e) { pluralNoNewErr = e instanceof TypeError; }
+                const collatorNoNewOk = typeof Intl.Collator('en-US').compare === 'function';
+
+                // 6. Fetch Body stream + clone + disturbed + textStream
+                const r1 = new Response('hello');
+                const accessedStream = r1.body;
+                const usedAfterGetter = r1.bodyUsed;
+                const r1Clone = r1.clone();
+                const [r1Text, r1CloneText] = await Promise.all([r1.text(), r1Clone.text()]);
+                let secondReadAfterTextDone = false;
+                try {
+                    // original `accessedStream` was locked by tee() during r1.clone()
+                    secondReadAfterTextDone = accessedStream.locked === true;
+                } catch (_) {}
+
+                const r2 = new Response(new ReadableStream({
+                    start(c) {
+                        c.enqueue(new Uint8Array([65, 66]));
+                        c.close();
+                    }
+                }));
+                const rd2 = r2.body.getReader();
+                await rd2.read();
+                rd2.releaseLock();
+                const r2Disturbed = r2.bodyUsed;
+                let r2CloneThrew = false;
+                try { r2.clone(); } catch (e) { r2CloneThrew = e instanceof TypeError; }
+
+                const r3 = new Response(new ReadableStream({
+                    start(c) {
+                        c.enqueue(new Uint8Array([104, 105]));
+                        c.close();
+                    }
+                }));
+                const tsReader = r3.textStream().getReader();
+                let tsText = '';
+                while (true) {
+                    const step = await tsReader.read();
+                    if (step.done) break;
+                    tsText += step.value;
+                }
+
+                return JSON.stringify({
+                    removedExt,
+                    extAttrAfterRemove,
+                    slNoArgErr,
+                    llSymIdxErr,
+                    nlNoArgErr,
+                    matVals,
+                    tlLenAfterConsolidate,
+                    transformAttrAfterConsolidate,
+                    transformAttrAfterRemove,
+                    emptyConsolidateIsNull: emptyConsolidate === null,
+                    dpOneArgErr,
+                    tableOwnerOk,
+                    specialNameCount,
+                    dpIdSymErr,
+                    dpCycleName,
+                    selEndAdvanced,
+                    selSymErr,
+                    ssrMissingErr,
+                    srtBadModeErr,
+                    peZeroArgErr,
+                    touchZeroArgErr,
+                    teZeroArgErr,
+                    peZeroDims: [peZero.width, peZero.height],
+                    touchZeroRadii: [touchZero.radiusX, touchZero.radiusY],
+                    touchSymErr,
+                    optsUnmutated,
+                    explicitUtc,
+                    pluralNoNewErr,
+                    collatorNoNewOk,
+                    usedAfterGetter,
+                    r1Text,
+                    r1CloneText,
+                    secondReadAfterTextDone,
+                    r2Disturbed,
+                    r2CloneThrew,
+                    tsText,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["removedExt"], "ext1", "{v}");
+    assert_eq!(v["extAttrAfterRemove"], "ext2", "{v}");
+    assert_eq!(v["slNoArgErr"], true, "{v}");
+    assert_eq!(v["llSymIdxErr"], true, "{v}");
+    assert_eq!(v["nlNoArgErr"], true, "{v}");
+    assert_eq!(v["matVals"], serde_json::json!([2, 0, 0, 3, 10, 20]), "{v}");
+    assert_eq!(v["tlLenAfterConsolidate"], 1, "{v}");
+    assert_eq!(
+        v["transformAttrAfterConsolidate"], "matrix(2,0,0,3,10,20)",
+        "{v}"
+    );
+    assert_eq!(v["transformAttrAfterRemove"], "", "{v}");
+    assert_eq!(v["emptyConsolidateIsNull"], true, "{v}");
+    assert_eq!(v["dpOneArgErr"], true, "{v}");
+    assert_eq!(v["tableOwnerOk"], true, "{v}");
+    assert_eq!(v["specialNameCount"], 1, "{v}");
+    assert_eq!(v["dpIdSymErr"], true, "{v}");
+    assert_eq!(v["dpCycleName"], "HierarchyRequestError", "{v}");
+    assert_eq!(v["selEndAdvanced"], 4, "{v}");
+    assert_eq!(v["selSymErr"], true, "{v}");
+    assert_eq!(v["ssrMissingErr"], true, "{v}");
+    assert_eq!(v["srtBadModeErr"], true, "{v}");
+    assert_eq!(v["peZeroArgErr"], true, "{v}");
+    assert_eq!(v["touchZeroArgErr"], true, "{v}");
+    assert_eq!(v["teZeroArgErr"], true, "{v}");
+    assert_eq!(v["peZeroDims"], serde_json::json!([0, 0]), "{v}");
+    assert_eq!(v["touchZeroRadii"], serde_json::json!([0, 0]), "{v}");
+    assert_eq!(v["touchSymErr"], true, "{v}");
+    assert_eq!(v["optsUnmutated"], true, "{v}");
+    assert_eq!(v["explicitUtc"], "UTC", "{v}");
+    assert_eq!(v["pluralNoNewErr"], true, "{v}");
+    assert_eq!(v["collatorNoNewOk"], true, "{v}");
+    assert_eq!(v["usedAfterGetter"], false, "{v}");
+    assert_eq!(v["r1Text"], "hello", "{v}");
+    assert_eq!(v["r1CloneText"], "hello", "{v}");
+    assert_eq!(v["secondReadAfterTextDone"], true, "{v}");
+    assert_eq!(v["r2Disturbed"], true, "{v}");
+    assert_eq!(v["r2CloneThrew"], true, "{v}");
+    assert_eq!(v["tsText"], "hi", "{v}");
+}

@@ -423,11 +423,14 @@ fn num_or_default(
     opts: Local<'_, v8::Object>,
     name: &str,
     default: f64,
-) -> f64 {
-    get_prop(scope, opts, name)
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(default)
+) -> Option<f64> {
+    let k = v8_str(scope, name);
+    let v = opts.get(scope, k.into())?;
+    if v.is_undefined() {
+        return Some(default);
+    }
+    let n = v.number_value(scope)?;
+    Some(if n.is_nan() { 0.0 } else { n })
 }
 
 fn num_val_or_default<'s>(
@@ -435,9 +438,9 @@ fn num_val_or_default<'s>(
     opts: Local<'_, v8::Object>,
     name: &str,
     default: f64,
-) -> Local<'s, v8::Number> {
-    let n = num_or_default(scope, opts, name, default);
-    v8::Number::new(scope, n)
+) -> Option<Local<'s, v8::Number>> {
+    let n = num_or_default(scope, opts, name, default)?;
+    Some(v8::Number::new(scope, n))
 }
 
 unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
@@ -450,6 +453,13 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
         throw_type_error(
             scope,
             "Class constructor PointerEvent cannot be invoked without 'new'",
+        );
+        return;
+    }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to construct 'PointerEvent': 1 argument required, but only 0 present.",
         );
         return;
     }
@@ -481,14 +491,35 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
         .unwrap_or_else(|| v8::undefined(scope).into());
     if let Some(s_v) = call_global(scope, global, "_evxGuard", &[existing]) {
         if let Ok(s) = Local::<v8::Object>::try_from(s_v) {
-            let pid = num_val_or_default(scope, opts, "pointerId", 0.0);
-            let w = num_val_or_default(scope, opts, "width", 1.0);
-            let h = num_val_or_default(scope, opts, "height", 1.0);
-            let pr = num_val_or_default(scope, opts, "pressure", 0.0);
-            let pt = get_prop(scope, opts, "pointerType")
-                .filter(|v| !v.is_undefined())
-                .unwrap_or_else(|| v8_str(scope, "").into());
-            let ip = get_prop(scope, opts, "isPrimary").is_some_and(|v| v.boolean_value(scope));
+            let Some(pid) = num_val_or_default(scope, opts, "pointerId", 0.0) else {
+                return;
+            };
+            let Some(w) = num_val_or_default(scope, opts, "width", 1.0) else {
+                return;
+            };
+            let Some(h) = num_val_or_default(scope, opts, "height", 1.0) else {
+                return;
+            };
+            let Some(pr) = num_val_or_default(scope, opts, "pressure", 0.0) else {
+                return;
+            };
+            let pt_k = v8_str(scope, "pointerType");
+            let Some(pt_raw) = opts.get(scope, pt_k.into()) else {
+                return;
+            };
+            let pt: Local<v8::Value> = if pt_raw.is_undefined() {
+                v8_str(scope, "").into()
+            } else {
+                let Some(ps) = pt_raw.to_string(scope) else {
+                    return;
+                };
+                ps.into()
+            };
+            let ip_k = v8_str(scope, "isPrimary");
+            let Some(ip_raw) = opts.get(scope, ip_k.into()) else {
+                return;
+            };
+            let ip = ip_raw.boolean_value(scope);
             let ipv = v8::Boolean::new(scope, ip);
             set_prop(scope, s, "pointerId", pid.into());
             set_prop(scope, s, "width", w.into());
@@ -645,12 +676,17 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to construct 'Touch': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let opts_raw = args.get(0);
-    let opts = if opts_raw.is_undefined() {
-        v8::Object::new(scope)
-    } else if !opts_raw.is_null() {
+    let opts = if !opts_raw.is_null_or_undefined() {
         if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
             o
         } else {
@@ -669,38 +705,58 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
     };
     if let Some(s_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
         if let Ok(s) = Local::<v8::Object>::try_from(s_v) {
-            let ident = num_val_or_default(scope, opts, "identifier", 0.0);
-            let target = get_prop(scope, opts, "target")
-                .filter(|v| v.boolean_value(scope))
-                .unwrap_or_else(|| v8::null(scope).into());
-            let cx = num_or_default(scope, opts, "clientX", 0.0);
-            let cy = num_or_default(scope, opts, "clientY", 0.0);
+            let Some(ident) = num_val_or_default(scope, opts, "identifier", 0.0) else {
+                return;
+            };
+            let tk = v8_str(scope, "target");
+            let Some(target_raw) = opts.get(scope, tk.into()) else {
+                return;
+            };
+            let target = if target_raw.is_undefined() {
+                v8::null(scope).into()
+            } else {
+                target_raw
+            };
+            let Some(cx) = num_or_default(scope, opts, "clientX", 0.0) else {
+                return;
+            };
+            let Some(cy) = num_or_default(scope, opts, "clientY", 0.0) else {
+                return;
+            };
             let cx_v = v8::Number::new(scope, cx);
             let cy_v = v8::Number::new(scope, cy);
-            let sx_v = get_prop(scope, opts, "screenX")
-                .filter(|v| !v.is_undefined())
-                .unwrap_or_else(|| cx_v.into());
-            let sy_v = get_prop(scope, opts, "screenY")
-                .filter(|v| !v.is_undefined())
-                .unwrap_or_else(|| cy_v.into());
-            let px_v = get_prop(scope, opts, "pageX")
-                .filter(|v| !v.is_undefined())
-                .unwrap_or_else(|| cx_v.into());
-            let py_v = get_prop(scope, opts, "pageY")
-                .filter(|v| !v.is_undefined())
-                .unwrap_or_else(|| cy_v.into());
-            let rx = num_val_or_default(scope, opts, "radiusX", 1.0);
-            let ry = num_val_or_default(scope, opts, "radiusY", 1.0);
-            let ra = num_val_or_default(scope, opts, "rotationAngle", 0.0);
-            let fo = num_val_or_default(scope, opts, "force", 0.0);
+            let Some(sx_v) = num_val_or_default(scope, opts, "screenX", cx) else {
+                return;
+            };
+            let Some(sy_v) = num_val_or_default(scope, opts, "screenY", cy) else {
+                return;
+            };
+            let Some(px_v) = num_val_or_default(scope, opts, "pageX", cx) else {
+                return;
+            };
+            let Some(py_v) = num_val_or_default(scope, opts, "pageY", cy) else {
+                return;
+            };
+            let Some(rx) = num_val_or_default(scope, opts, "radiusX", 1.0) else {
+                return;
+            };
+            let Some(ry) = num_val_or_default(scope, opts, "radiusY", 1.0) else {
+                return;
+            };
+            let Some(ra) = num_val_or_default(scope, opts, "rotationAngle", 0.0) else {
+                return;
+            };
+            let Some(fo) = num_val_or_default(scope, opts, "force", 0.0) else {
+                return;
+            };
             set_prop(scope, s, "identifier", ident.into());
             set_prop(scope, s, "target", target);
             set_prop(scope, s, "clientX", cx_v.into());
             set_prop(scope, s, "clientY", cy_v.into());
-            set_prop(scope, s, "screenX", sx_v);
-            set_prop(scope, s, "screenY", sy_v);
-            set_prop(scope, s, "pageX", px_v);
-            set_prop(scope, s, "pageY", py_v);
+            set_prop(scope, s, "screenX", sx_v.into());
+            set_prop(scope, s, "screenY", sy_v.into());
+            set_prop(scope, s, "pageX", px_v.into());
+            set_prop(scope, s, "pageY", py_v.into());
             set_prop(scope, s, "radiusX", rx.into());
             set_prop(scope, s, "radiusY", ry.into());
             set_prop(scope, s, "rotationAngle", ra.into());
@@ -720,6 +776,13 @@ unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
         throw_type_error(
             scope,
             "Class constructor TouchEvent cannot be invoked without 'new'",
+        );
+        return;
+    }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to construct 'TouchEvent': 1 argument required, but only 0 present.",
         );
         return;
     }

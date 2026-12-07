@@ -460,9 +460,24 @@ pub(super) fn extract_body<'s>(
 
 pub(super) fn is_disturbed(scope: &mut v8::PinScope<'_, '_>, rec: Local<v8::Object>) -> bool {
     let uk = v8::String::new(scope, "used").unwrap();
-    rec.get(scope, uk.into())
-        .map(|v| v.is_true())
-        .unwrap_or(false)
+    if rec.get(scope, uk.into()).is_some_and(|v| v.is_true()) {
+        return true;
+    }
+    let bk = v8::String::new(scope, "body").unwrap();
+    let Some(body) = rec
+        .get(scope, bk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let sk = v8::String::new(scope, "stream").unwrap();
+    let Some(st) = body
+        .get(scope, sk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    super::streams_d1k::is_rs_disturbed(scope, st)
 }
 
 pub(super) fn is_locked(scope: &mut v8::PinScope<'_, '_>, rec: Local<v8::Object>) -> bool {
@@ -505,6 +520,7 @@ pub(super) fn own_stream<'s>(
     let bytes = body
         .get(scope, bytes_k.into())
         .unwrap_or_else(|| u8_from_slice(scope, &[]).into());
+    let _ = body.delete(scope, bytes_k.into());
     let state = v8::Array::new(scope, 3);
     state.set_index(scope, 0, rec.into());
     state.set_index(scope, 1, bytes);
@@ -694,11 +710,7 @@ pub(super) fn clone_body<'s>(
         .get(scope, sk.into())
         .map(|v| !v.is_undefined())
         .unwrap_or(false);
-    let has_bytes = body
-        .get(scope, bytes_k.into())
-        .map(|v| !v.is_undefined())
-        .unwrap_or(false);
-    if has_stream && !has_bytes {
+    if has_stream {
         let Some(st) = body
             .get(scope, sk.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -713,6 +725,7 @@ pub(super) fn clone_body<'s>(
         let (Some(a), Some(b)) = (teed.get_index(scope, 0), teed.get_index(scope, 1)) else {
             return Err(());
         };
+        let _ = body.delete(scope, bytes_k.into());
         body.set(scope, sk.into(), a);
         let out = v8::Object::new(scope);
         out.set(scope, sk.into(), b);
@@ -749,6 +762,18 @@ pub(super) fn make_text_stream<'s>(
         let uk = v8::String::new(scope, "used").unwrap();
         let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
         rec.set(scope, uk.into(), tv);
+        let sk_s = v8::String::new(scope, "stream").unwrap();
+        if let Some(st) = body
+            .get(scope, sk_s.into())
+            .filter(|v| !v.is_undefined())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let global = scope.get_current_context().global(scope);
+            let tdsk = v8::String::new(scope, "TextDecoderStream").unwrap();
+            let tds_ctor = Local::<v8::Function>::try_from(global.get(scope, tdsk.into())?).ok()?;
+            let tds = tds_ctor.new_instance(scope, &[])?;
+            return call_method(scope, st, "pipeThrough", &[tds.into()]);
+        }
         let bytes_k = v8::String::new(scope, "bytes").unwrap();
         if let Some(bv) = body
             .get(scope, bytes_k.into())

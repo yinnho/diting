@@ -772,6 +772,8 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
     };
     match kind {
         0 => {
+            let tv = v8::Boolean::new(scope, true);
+            rec.set_index(scope, 10, tv.into());
             if let Some(q) = rec
                 .get_index(scope, 1)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())

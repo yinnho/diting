@@ -82,6 +82,17 @@ fn mk_collection<'s>(
     call_global(scope, global, "__diting_mkCollection", &[arr.into()])
 }
 
+fn owner_doc_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    get_prop(scope, el, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
 fn parse_table_index(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<i64> {
     if val.is_undefined() {
         return Some(-1);
@@ -114,8 +125,7 @@ fn insert_table_row<'s>(
         throw_dom_exception(scope, &msg, "IndexSizeError");
         return None;
     }
-    let doc =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let doc = owner_doc_of(scope, global, el)?;
     let tr_tag = v8_str(scope, "tr");
     let tr = call_method(scope, doc, "createElement", &[tr_tag.into()])?;
     if index == -1 || index == rows.len() as i64 {
@@ -381,9 +391,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
                 rv.set(h);
                 return;
             }
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = owner_doc_of(scope, global, this) {
                 let tag = v8_str(scope, "thead");
                 if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
                     let ref_el = collect_children(scope, this)
@@ -413,9 +421,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
                 rv.set(f);
                 return;
             }
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = owner_doc_of(scope, global, this) {
                 let tag = v8_str(scope, "tfoot");
                 if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
                     let _ = call_method(scope, this, "appendChild", &[created]);
@@ -433,9 +439,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
         }
         // 4: createTBody
         4 => {
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = owner_doc_of(scope, global, this) {
                 let tag = v8_str(scope, "tbody");
                 if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
                     let _ = call_method(scope, this, "appendChild", &[created]);
@@ -449,9 +453,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
                 rv.set(c);
                 return;
             }
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = owner_doc_of(scope, global, this) {
                 let tag = v8_str(scope, "caption");
                 if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
                     let first = get_prop(scope, this, "firstChild")
@@ -622,9 +624,7 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
                 throw_dom_exception(scope, &msg, "IndexSizeError");
                 return;
             }
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = owner_doc_of(scope, global, this) {
                 let td = v8_str(scope, "td");
                 if let Some(cell) = call_method(scope, doc, "createElement", &[td.into()]) {
                     if index == -1 || index == cells.len() as i64 {

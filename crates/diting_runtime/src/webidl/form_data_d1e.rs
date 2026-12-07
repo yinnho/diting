@@ -1,0 +1,539 @@
+//! Phase D1e-2: `FormData` constructor, prototype methods, and iterator helpers.
+//! Split partner of `blob_form_d1e.rs`.
+
+use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{
+    call_global, call_method, collect_iterable, get_prop, make_pair_iterator, set_prop, v8_str,
+};
+use super::convert::throw_type_error;
+use super::finalize_window::make_native_fn;
+use super::tail_chrome157::make_ctor;
+use super::tail_dom_canvas::define_method_on;
+use super::value_families::is_instance_of_global;
+
+pub(super) fn form_data_push_pair(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: Local<'_, v8::Array>,
+    name: Local<'_, v8::Value>,
+    val: Local<'_, v8::Value>,
+) {
+    let idx = arr.length();
+    let pair = v8::Array::new_with_elements(scope, &[name, val]);
+    let _ = arr.set_index(scope, idx, pair.into());
+}
+
+fn form_data_coerce_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    val: Local<'s, v8::Value>,
+    filename: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    if val.is_object() && is_instance_of_global(scope, global, val, "Blob") {
+        if !filename.is_undefined() {
+            let file_ctor_v = get_prop(scope, global, "File")?;
+            let file_ctor = Local::<v8::Function>::try_from(file_ctor_v).ok()?;
+            let parts = v8::Array::new_with_elements(scope, &[val]);
+            let fname_s = filename.to_string(scope)?;
+            let opts = v8::Object::new(scope);
+            if let Ok(v_obj) = Local::<v8::Object>::try_from(val) {
+                if let Some(ty) = get_prop(scope, v_obj, "type") {
+                    set_prop(scope, opts, "type", ty);
+                }
+            }
+            let f = file_ctor.new_instance(scope, &[parts.into(), fname_s.into(), opts.into()])?;
+            return Some(f.into());
+        }
+        return Some(val);
+    }
+    Some(val.to_string(scope)?.into())
+}
+
+pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Class constructor FormData cannot be invoked without 'new'",
+        );
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let d = v8::Array::new(scope, 0);
+    set_prop(scope, this, "_d", d.into());
+
+    let form_v = args.get(0);
+    if !form_v.boolean_value(scope) {
+        rv.set(this.into());
+        return;
+    }
+    if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
+        if let Some(els_v) = get_prop(scope, form_obj, "elements") {
+            if let Ok(els) = Local::<v8::Object>::try_from(els_v) {
+                let len = get_prop(scope, els, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    let Some(el_v) = els.get_index(scope, i) else {
+                        continue;
+                    };
+                    let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+                        continue;
+                    };
+                    let Some(name_v) = get_prop(scope, el, "name") else {
+                        continue;
+                    };
+                    if !name_v.boolean_value(scope) {
+                        continue;
+                    }
+                    if get_prop(scope, el, "disabled").is_some_and(|v| v.boolean_value(scope)) {
+                        continue;
+                    }
+                    let tag = get_prop(scope, el, "tagName")
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope).to_ascii_uppercase())
+                        .unwrap_or_default();
+                    if tag == "FIELDSET" || tag == "OBJECT" {
+                        continue;
+                    }
+                    let ty = get_prop(scope, el, "type")
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(ty.as_str(), "submit" | "button" | "reset" | "image") {
+                        continue;
+                    }
+                    if (ty == "checkbox" || ty == "radio")
+                        && !get_prop(scope, el, "checked").is_some_and(|v| v.boolean_value(scope))
+                    {
+                        continue;
+                    }
+                    if ty == "file" {
+                        let fl = get_prop(scope, el, "files");
+                        let fl_len = fl
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|o| get_prop(scope, o, "length"))
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        let mut pushed_files = false;
+                        if fl_len > 0 {
+                            if let Some(fl_v) = fl {
+                                if let Some(files) = collect_iterable(scope, fl_v) {
+                                    for f in files {
+                                        form_data_push_pair(scope, d, name_v, f);
+                                    }
+                                    pushed_files = true;
+                                }
+                            }
+                        }
+                        if !pushed_files {
+                            if let Some(fc) = get_prop(scope, global, "File")
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            {
+                                let empty = v8::Array::new(scope, 0);
+                                let empty_name = v8_str(scope, "");
+                                let opts = v8::Object::new(scope);
+                                let oct = v8_str(scope, "application/octet-stream");
+                                set_prop(scope, opts, "type", oct.into());
+                                if let Some(f) = fc.new_instance(
+                                    scope,
+                                    &[empty.into(), empty_name.into(), opts.into()],
+                                ) {
+                                    form_data_push_pair(scope, d, name_v, f.into());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if tag == "SELECT" {
+                        if let Some(so_v) = get_prop(scope, el, "selectedOptions") {
+                            if so_v.boolean_value(scope) {
+                                if let Some(opts) = collect_iterable(scope, so_v) {
+                                    if !opts.is_empty() {
+                                        for opt in opts {
+                                            let ov = Local::<v8::Object>::try_from(opt)
+                                                .ok()
+                                                .and_then(|o| get_prop(scope, o, "value"))
+                                                .filter(|v| !v.is_null_or_undefined())
+                                                .and_then(|v| v.to_string(scope))
+                                                .unwrap_or_else(|| v8_str(scope, ""));
+                                            form_data_push_pair(scope, d, name_v, ov.into());
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let val_s = get_prop(scope, el, "value")
+                        .filter(|v| !v.is_null_or_undefined())
+                        .and_then(|v| v.to_string(scope))
+                        .unwrap_or_else(|| v8_str(scope, ""));
+                    form_data_push_pair(scope, d, name_v, val_s.into());
+                }
+            }
+        }
+    }
+    let sub_v = args.get(1);
+    if let Ok(sub) = Local::<v8::Object>::try_from(sub_v) {
+        if let Some(sname) = get_prop(scope, sub, "name") {
+            if sname.boolean_value(scope) {
+                let sval = get_prop(scope, sub, "value")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .and_then(|v| v.to_string(scope))
+                    .unwrap_or_else(|| v8_str(scope, ""));
+                form_data_push_pair(scope, d, sname, sval.into());
+            }
+        }
+    }
+    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
+    rv.set(this.into());
+}
+
+fn get_fd_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let dk = v8_str(scope, "_d");
+    if this.has_own_property(scope, dk.into()) != Some(true) {
+        throw_type_error(scope, "Illegal invocation");
+        return None;
+    }
+    let v = this.get(scope, dk.into())?;
+    let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+        throw_type_error(scope, "Illegal invocation");
+        return None;
+    };
+    Some(arr)
+}
+
+fn require_fd_args(scope: &mut v8::PinScope<'_, '_>, argc: i32, need: i32, meth: &str) -> bool {
+    if argc < need {
+        let s = if need > 1 { "s" } else { "" };
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute '{meth}' on 'FormData': {need} argument{s} required, but only {argc} present."
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+pub(super) unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 2, "append") {
+        return;
+    }
+    let Some(k) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let Some(v) = form_data_coerce_val(scope, global, args.get(1), args.get(2)) else {
+        return;
+    };
+    form_data_push_pair(scope, d, k.into(), v);
+}
+
+pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let Some(d) = get_fd_array(scope, this) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 2, "set") {
+        return;
+    }
+    let Some(k) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = k.to_rust_string_lossy(scope);
+    let Some(v) = form_data_coerce_val(scope, global, args.get(1), args.get(2)) else {
+        return;
+    };
+    let len = d.length();
+    let mut replaced = false;
+    let mut kept = Vec::with_capacity(len as usize + 1);
+    for i in 0..len {
+        if let Some(p_v) = d.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                if let Some(pk) = p.get_index(scope, 0) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
+                        if !replaced {
+                            let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
+                            kept.push(pair.into());
+                            replaced = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            kept.push(p_v);
+        }
+    }
+    if !replaced {
+        let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
+        kept.push(pair.into());
+    }
+    let next = v8::Array::new_with_elements(scope, &kept);
+    set_prop(scope, this, "_d", next.into());
+}
+
+pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Some(d) = get_fd_array(scope, this) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "delete") {
+        return;
+    }
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
+    let len = d.length();
+    let mut kept = Vec::new();
+    for i in 0..len {
+        if let Some(p_v) = d.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                if let Some(pk) = p.get_index(scope, 0) {
+                    if pk.to_rust_string_lossy(scope) != k_rs {
+                        kept.push(p_v);
+                    }
+                }
+            }
+        }
+    }
+    let next = v8::Array::new_with_elements(scope, &kept);
+    set_prop(scope, this, "_d", next.into());
+}
+
+pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "get") {
+        return;
+    };
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
+    for i in 0..d.length() {
+        if let Some(p_v) = d.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                if let Some(pk) = p.get_index(scope, 0) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
+                        if let Some(pv) = p.get_index(scope, 1) {
+                            rv.set(pv);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rv.set_null();
+}
+
+pub(super) unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "getAll") {
+        return;
+    };
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
+    let mut out = Vec::new();
+    for i in 0..d.length() {
+        if let Some(p_v) = d.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                if let Some(pk) = p.get_index(scope, 0) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
+                        if let Some(pv) = p.get_index(scope, 1) {
+                            out.push(pv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rv.set(v8::Array::new_with_elements(scope, &out).into());
+}
+
+pub(super) unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    if !require_fd_args(scope, args.length(), 1, "has") {
+        return;
+    };
+    let Some(ks) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let k_rs = ks.to_rust_string_lossy(scope);
+    for i in 0..d.length() {
+        if let Some(p_v) = d.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                if let Some(pk) = p.get_index(scope, 0) {
+                    if pk.to_rust_string_lossy(scope) == k_rs {
+                        rv.set_bool(true);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    rv.set_bool(false);
+}
+
+pub(super) unsafe extern "C" fn cb_fd_entries(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, d.into(), 0).into());
+}
+
+pub(super) unsafe extern "C" fn cb_fd_keys(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, d.into(), 1).into());
+}
+
+pub(super) unsafe extern "C" fn cb_fd_values(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let Some(d) = get_fd_array(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, d.into(), 2).into());
+}
+
+pub(super) unsafe extern "C" fn cb_call_entries(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if let Some(res) = call_method(scope, args.this(), "entries", &[]) {
+        rv.set(res);
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_fd_for_each(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+        throw_type_error(scope, "callback is not a function");
+        return;
+    };
+    let this_arg = args.get(1);
+    let Some(d) = get_fd_array(scope, this) else {
+        return;
+    };
+    let len = d.length();
+    for i in 0..len {
+        if let Some(p_v) = d.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                let k = p
+                    .get_index(scope, 0)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let v = p
+                    .get_index(scope, 1)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+pub fn install_form_data(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    if get_prop(scope, global, "FormData").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let Some(ctor) = make_ctor(scope, cb_form_data_ctor, "FormData", 2, None) else {
+        return;
+    };
+    let proto = get_prop(scope, ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap();
+    define_method_on(scope, proto, "append", cb_fd_append, 3, None);
+    define_method_on(scope, proto, "set", cb_fd_set, 3, None);
+    define_method_on(scope, proto, "delete", cb_fd_delete, 1, None);
+    define_method_on(scope, proto, "get", cb_fd_get, 1, None);
+    define_method_on(scope, proto, "getAll", cb_fd_get_all, 1, None);
+    define_method_on(scope, proto, "has", cb_fd_has, 1, None);
+    define_method_on(scope, proto, "entries", cb_fd_entries, 0, None);
+    define_method_on(scope, proto, "keys", cb_fd_keys, 0, None);
+    define_method_on(scope, proto, "values", cb_fd_values, 0, None);
+    define_method_on(scope, proto, "forEach", cb_fd_for_each, 2, None);
+
+    if let Some(iter_fn) = make_native_fn(scope, cb_call_entries, "[Symbol.iterator]", 0, None) {
+        let sym = v8::Symbol::get_iterator(scope);
+        let mut desc = v8::PropertyDescriptor::new_from_value_writable(iter_fn.into(), true);
+        desc.set_enumerable(false);
+        desc.set_configurable(true);
+        let _ = proto.define_property(scope, sym.into(), &desc);
+    }
+
+    set_prop(scope, global, "FormData", ctor.into());
+}

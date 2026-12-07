@@ -50,6 +50,41 @@ fn walk_find_tag<'s>(
     None
 }
 
+fn walk_collect_by_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+    out: &mut Vec<Local<'s, v8::Object>>,
+) {
+    if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+        && get_prop(scope, node, "getAttribute").is_some_and(|v| v.is_function())
+    {
+        let nk = v8_str(scope, "name");
+        if call_method(scope, node, "getAttribute", &[nk.into()])
+            .filter(|v| !v.is_null_or_undefined())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == needle)
+        {
+            out.push(node);
+        }
+    }
+    let Some(children) =
+        get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = get_prop(scope, children, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..len {
+        if let Some(ch) = children
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            walk_collect_by_name(scope, ch, needle, out);
+        }
+    }
+}
+
 fn walk_find_id<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'s, v8::Object>,
@@ -429,8 +464,18 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
         }
         // 5: getElementById(id)
         5 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'getElementById' on 'Document': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(ns) = args.get(0).to_string(scope) else {
+                return;
+            };
             let Some(r) = root else { return };
-            let needle = args.get(0).to_rust_string_lossy(scope);
+            let needle = ns.to_rust_string_lossy(scope);
             if needle.is_empty() {
                 rv.set(v8::null(scope).into());
                 return;
@@ -454,11 +499,28 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
         }
         // 7: getElementsByName(n)
         7 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'getElementsByName' on 'Document': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(ns) = args.get(0).to_string(scope) else {
+                return;
+            };
             let Some(r) = root else { return };
-            let n = args.get(0).to_rust_string_lossy(scope);
-            let sel = v8_str(scope, &format!("[name=\"{n}\"]"));
-            if let Some(res) = call_method(scope, r, "querySelectorAll", &[sel.into()]) {
-                rv.set(res);
+            let needle = ns.to_rust_string_lossy(scope);
+            let mut hits = Vec::new();
+            walk_collect_by_name(scope, r, &needle, &mut hits);
+            let arr = v8::Array::new(scope, hits.len() as i32);
+            for (i, el) in hits.into_iter().enumerate() {
+                arr.set_index(scope, i as u32, el.into());
+            }
+            if let Some(nl) = call_global(scope, global, "__diting_mkNodeList", &[arr.into()]) {
+                rv.set(nl);
+            } else {
+                rv.set(arr.into());
             }
         }
         // 8: createElement, 9: createElementNS
@@ -597,22 +659,112 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
         17 => rv.set(args.get(0)),
         // 18: appendChild, 19: removeChild, 20: insertBefore
         18..=20 => {
-            let n = args.get(0);
-            if let Some(r) = root {
-                v8::tc_scope!(let tc, scope);
-                match kind {
-                    18 => {
-                        let _ = call_method(tc, r, "appendChild", &[n]);
-                    }
-                    19 => {
-                        let _ = call_method(tc, r, "removeChild", &[n]);
-                    }
-                    _ => {
-                        let _ = call_method(tc, r, "insertBefore", &[n, args.get(1)]);
-                    }
-                }
+            let need = if kind == 20 { 2 } else { 1 };
+            let mname = match kind {
+                18 => "appendChild",
+                19 => "removeChild",
+                _ => "insertBefore",
+            };
+            if args.length() < need {
+                let s = if need > 1 { "s" } else { "" };
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute '{mname}' on 'Node': {need} argument{s} required, but only {} present.",
+                        args.length()
+                    ),
+                );
+                return;
             }
-            rv.set(n);
+            let n = args.get(0);
+            let Some(no) = (!n.is_null_or_undefined())
+                .then(|| Local::<v8::Object>::try_from(n).ok())
+                .flatten()
+            else {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute '{mname}' on 'Node': parameter 1 is not of type 'Node'."
+                    ),
+                );
+                return;
+            };
+            let Some(nt) = get_prop(scope, no, "nodeType").and_then(|v| v.int32_value(scope))
+            else {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute '{mname}' on 'Node': parameter 1 is not of type 'Node'."
+                    ),
+                );
+                return;
+            };
+            if kind == 19 {
+                if let Some(r) = root {
+                    if n.strict_equals(r.into()) {
+                        let nv = v8::null(scope);
+                        ctx.set_index(scope, 1, nv.into());
+                        def_own_null_root(scope, args.this());
+                        rv.set(n);
+                        return;
+                    }
+                    if let Some(out) = call_method(scope, r, "removeChild", &[n]) {
+                        rv.set(out);
+                    }
+                    return;
+                }
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.",
+                    "NotFoundError",
+                );
+                return;
+            }
+            if n.strict_equals(args.this().into())
+                || root.is_some_and(|r| n.strict_equals(r.into()))
+            {
+                throw_dom_exception(
+                    scope,
+                    &format!("Failed to execute '{mname}' on 'Node': The new child element contains the parent."),
+                    "HierarchyRequestError",
+                );
+                return;
+            }
+            if !matches!(nt, 1 | 7 | 8 | 10 | 11) {
+                throw_dom_exception(
+                    scope,
+                    &format!("Failed to execute '{mname}' on 'Node': Nodes of this type may not be inserted inside nodes of type '#document'."),
+                    "HierarchyRequestError",
+                );
+                return;
+            }
+            if nt == 1 && root.is_some() {
+                throw_dom_exception(
+                    scope,
+                    &format!("Failed to execute '{mname}' on 'Node': Only one element on document allowed."),
+                    "HierarchyRequestError",
+                );
+                return;
+            }
+            if nt == 1 && root.is_none() {
+                ctx.set_index(scope, 1, n);
+                set_prop(scope, args.this(), "_root", n);
+                stamp_owner_doc(scope, global, no, args.this());
+                rv.set(n);
+                return;
+            }
+            if let Some(r) = root {
+                let res = if kind == 18 {
+                    call_method(scope, r, "appendChild", &[n])
+                } else {
+                    call_method(scope, r, "insertBefore", &[n, args.get(1)])
+                };
+                if let Some(out) = res {
+                    rv.set(out);
+                }
+            } else {
+                rv.set(n);
+            }
         }
         // 21: cloneNode
         21 => {
@@ -647,6 +799,34 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn def_own_null_root(scope: &mut v8::PinScope<'_, '_>, doc_node: Local<'_, v8::Object>) {
+    let nv = v8::null(scope);
+    set_prop(scope, doc_node, "_root", nv.into());
+}
+
+fn stamp_owner_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root_el: Local<'_, v8::Object>,
+    doc_node: Local<'_, v8::Object>,
+) {
+    let od_map = get_prop(scope, global, "__diting_ownerDocs")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            let wm_ctor = get_prop(scope, global, "WeakMap")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let wm = wm_ctor.new_instance(scope, &[])?;
+            let k: Local<v8::Name> = v8_str(scope, "__diting_ownerDocs").into();
+            let _ =
+                global.define_own_property(scope, k, wm.into(), v8::PropertyAttribute::DONT_ENUM);
+            Some(wm)
+        });
+    if let Some(wm) = od_map {
+        let _ = call_method(scope, wm, "set", &[root_el.into(), doc_node.into()]);
+    }
+}
+
 unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -658,6 +838,16 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     let pk = v8::Private::for_api(scope, Some(pk_name));
     if !args.this().has_private(scope, pk).unwrap_or(false) {
         throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    if args.length() < 2 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
         return;
     }
 
@@ -942,6 +1132,7 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     let nv = v8::null(scope);
     def_data(scope, "_root", root.into(), true);
     def_data(scope, "_docType", nv.into(), true);
+    stamp_owner_doc(scope, global, root, doc_node);
     let cd_cmd = v8_str(scope, "create_document");
     let doc_nid = call_global(scope, global, "_dom", &[cd_cmd.into()])
         .and_then(|v| v.number_value(scope))

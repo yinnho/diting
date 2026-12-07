@@ -8,7 +8,8 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, wm_set, RawCb};
 use super::svg_values_d1q::{
     el_get_attr, el_set_attr, fmt_num, mk_svg_length, mk_svg_number, new_with_proto, parse_svg_len,
-    parse_svg_num, set_num, svg_bag_ensure, svg_dacc, svg_dmth, svg_proto, svg_throw_dom, usuf,
+    parse_svg_num, set_num, svg_bag_ensure, svg_dacc, svg_dmth, svg_proto, svg_throw_dom,
+    svg_throw_type, usuf,
 };
 
 pub(crate) use super::svg_point_list_d1q::{mk_svg_transform_list, pl_item_flush};
@@ -204,6 +205,13 @@ unsafe extern "C" fn cb_sl_append(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'appendItem' on 'SVGStringList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let Some(sv_js) = args.get(0).to_string(scope) else {
         return;
     };
@@ -263,6 +271,13 @@ unsafe extern "C" fn cb_sl_initialize(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'initialize' on 'SVGStringList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let Some(sv_js) = args.get(0).to_string(scope) else {
         return;
     };
@@ -332,12 +347,7 @@ unsafe extern "C" fn cb_sl_remove_item(info: *const FunctionCallbackInfo) {
         return;
     }
     let gone = toks.remove(idx_u32 as usize);
-    let arr = v8::Array::new(scope, toks.len() as i32);
-    for (i, tk) in toks.iter().enumerate() {
-        let sv = v8_str(scope, tk);
-        arr.set_index(scope, i as u32, sv.into());
-    }
-    set_prop(scope, bag, "arr", arr.into());
+    sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &gone).into());
 }
 
@@ -648,25 +658,19 @@ fn ll_items<'s>(
     ita
 }
 
-fn ll_tok_of(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> (f64, i32) {
+fn ll_tok_of(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<(f64, i32)> {
     let s = if let Ok(o) = Local::<v8::Object>::try_from(val) {
         if let Some(vas) = get_prop(scope, o, "valueAsString").filter(|v| v.is_string()) {
             vas.to_rust_string_lossy(scope)
         } else if let Some(vn) = get_prop(scope, o, "value").filter(|v| v.is_number()) {
-            vn.to_string(scope)
-                .map(|x| x.to_rust_string_lossy(scope))
-                .unwrap_or_default()
+            vn.to_string(scope)?.to_rust_string_lossy(scope)
         } else {
-            val.to_string(scope)
-                .map(|x| x.to_rust_string_lossy(scope))
-                .unwrap_or_default()
+            val.to_string(scope)?.to_rust_string_lossy(scope)
         }
     } else {
-        val.to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default()
+        val.to_string(scope)?.to_rust_string_lossy(scope)
     };
-    parse_len_list(&s).into_iter().next().unwrap_or((0.0, 1))
+    Some(parse_len_list(&s).into_iter().next().unwrap_or((0.0, 1)))
 }
 
 pub(crate) fn mk_svg_length_list<'s>(
@@ -701,8 +705,17 @@ unsafe extern "C" fn cb_ll_append(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'appendItem' on 'SVGLengthList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let tk = ll_tok_of(scope, args.get(0));
+    let Some(tk) = ll_tok_of(scope, args.get(0)) else {
+        return;
+    };
     let mut toks = len_list_toks(scope, global, args.this());
     toks.push(tk);
     let bag = svg_bag_ensure(scope, global, args.this().into());
@@ -729,19 +742,23 @@ unsafe extern "C" fn cb_ll_get_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let items = ll_items(scope, global, args.this());
-    let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-    if idx_f.is_nan() || idx_f < 0.0 || idx_f >= f64::from(items.length()) {
-        let s = args
-            .get(0)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        oor_list(scope, "SVGLengthList", "getItem", &s);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'getItem' on 'SVGLengthList': 1 argument required, but only 0 present.",
+        );
         return;
     }
-    if let Some(it) = items.get_index(scope, idx_f as u32) {
+    let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let items = ll_items(scope, global, args.this());
+    if idx_u32 >= items.length() {
+        oor_list(scope, "SVGLengthList", "getItem", &idx_u32.to_string());
+        return;
+    }
+    if let Some(it) = items.get_index(scope, idx_u32) {
         rv.set(it);
     }
 }
@@ -752,8 +769,17 @@ unsafe extern "C" fn cb_ll_initialize(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'initialize' on 'SVGLengthList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let tk = ll_tok_of(scope, args.get(0));
+    let Some(tk) = ll_tok_of(scope, args.get(0)) else {
+        return;
+    };
     let bag = svg_bag_ensure(scope, global, args.this().into());
     ll_ser(scope, bag, &[tk]);
     let items = ll_items(scope, global, args.this());
@@ -768,11 +794,25 @@ unsafe extern "C" fn cb_ll_insert_before(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 2 {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute 'insertItemBefore' on 'SVGLengthList': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let tk = ll_tok_of(scope, args.get(0));
-    let idx_f = args.get(1).number_value(scope).unwrap_or(0.0);
+    let Some(tk) = ll_tok_of(scope, args.get(0)) else {
+        return;
+    };
+    let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+        return;
+    };
     let mut toks = len_list_toks(scope, global, args.this());
-    let at = (idx_f.max(0.0) as usize).min(toks.len());
+    let at = (idx_u32 as usize).min(toks.len());
     toks.insert(at, tk);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     ll_ser(scope, bag, &toks);
@@ -788,19 +828,23 @@ unsafe extern "C" fn cb_ll_remove_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mut toks = len_list_toks(scope, global, args.this());
-    let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-    if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-        let s = args
-            .get(0)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        oor_list(scope, "SVGLengthList", "removeItem", &s);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'removeItem' on 'SVGLengthList': 1 argument required, but only 0 present.",
+        );
         return;
     }
-    let at = idx_f as usize;
+    let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let mut toks = len_list_toks(scope, global, args.this());
+    if (idx_u32 as usize) >= toks.len() {
+        oor_list(scope, "SVGLengthList", "removeItem", &idx_u32.to_string());
+        return;
+    }
+    let at = idx_u32 as usize;
     let gone = ll_items(scope, global, args.this()).get_index(scope, at as u32);
     toks.remove(at);
     let bag = svg_bag_ensure(scope, global, args.this().into());
@@ -816,20 +860,29 @@ unsafe extern "C" fn cb_ll_replace_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let tk = ll_tok_of(scope, args.get(0));
-    let mut toks = len_list_toks(scope, global, args.this());
-    let idx_f = args.get(1).number_value(scope).unwrap_or(f64::NAN);
-    if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-        let s = args
-            .get(1)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        oor_list(scope, "SVGLengthList", "replaceItem", &s);
+    if args.length() < 2 {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute 'replaceItem' on 'SVGLengthList': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
         return;
     }
-    let at = idx_f as usize;
+    let global = scope.get_current_context().global(scope);
+    let Some(tk) = ll_tok_of(scope, args.get(0)) else {
+        return;
+    };
+    let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+        return;
+    };
+    let mut toks = len_list_toks(scope, global, args.this());
+    if (idx_u32 as usize) >= toks.len() {
+        oor_list(scope, "SVGLengthList", "replaceItem", &idx_u32.to_string());
+        return;
+    }
+    let at = idx_u32 as usize;
     toks[at] = tk;
     let bag = svg_bag_ensure(scope, global, args.this().into());
     ll_ser(scope, bag, &toks);
@@ -983,21 +1036,17 @@ fn nl_items<'s>(
     ita
 }
 
-fn nl_val_of(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> f64 {
+fn nl_val_of(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<f64> {
     let n = if let Ok(o) = Local::<v8::Object>::try_from(val) {
         if let Some(vn) = get_prop(scope, o, "value").filter(|v| v.is_number()) {
-            vn.number_value(scope).unwrap_or(0.0)
+            vn.number_value(scope)?
         } else {
-            val.number_value(scope).unwrap_or(0.0)
+            val.number_value(scope)?
         }
     } else {
-        val.number_value(scope).unwrap_or(0.0)
+        val.number_value(scope)?
     };
-    if n.is_nan() || n == 0.0 {
-        0.0
-    } else {
-        n
-    }
+    Some(if n.is_nan() || n == 0.0 { 0.0 } else { n })
 }
 
 pub(crate) fn mk_svg_number_list<'s>(
@@ -1031,7 +1080,16 @@ unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new_from_unsigned(scope, toks.len() as u32).into());
         }
         1 => {
-            let nv = nl_val_of(scope, args.get(0));
+            if args.length() < 1 {
+                svg_throw_type(
+                    scope,
+                    "Failed to execute 'appendItem' on 'SVGNumberList': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(nv) = nl_val_of(scope, args.get(0)) else {
+                return;
+            };
             let mut toks = num_list_toks(scope, global, this);
             toks.push(nv);
             let bag = svg_bag_ensure(scope, global, this.into());
@@ -1046,23 +1104,36 @@ unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
             nl_ser(scope, bag, &[]);
         }
         3 => {
-            let items = nl_items(scope, global, this);
-            let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-            if idx_f.is_nan() || idx_f < 0.0 || idx_f >= f64::from(items.length()) {
-                let s = args
-                    .get(0)
-                    .to_string(scope)
-                    .map(|x| x.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                oor_list(scope, "SVGNumberList", "getItem", &s);
+            if args.length() < 1 {
+                svg_throw_type(
+                    scope,
+                    "Failed to execute 'getItem' on 'SVGNumberList': 1 argument required, but only 0 present.",
+                );
                 return;
             }
-            if let Some(it) = items.get_index(scope, idx_f as u32) {
+            let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+                return;
+            };
+            let items = nl_items(scope, global, this);
+            if idx_u32 >= items.length() {
+                oor_list(scope, "SVGNumberList", "getItem", &idx_u32.to_string());
+                return;
+            }
+            if let Some(it) = items.get_index(scope, idx_u32) {
                 rv.set(it);
             }
         }
         4 => {
-            let nv = nl_val_of(scope, args.get(0));
+            if args.length() < 1 {
+                svg_throw_type(
+                    scope,
+                    "Failed to execute 'initialize' on 'SVGNumberList': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(nv) = nl_val_of(scope, args.get(0)) else {
+                return;
+            };
             let bag = svg_bag_ensure(scope, global, this.into());
             nl_ser(scope, bag, &[nv]);
             let items = nl_items(scope, global, this);
@@ -1071,10 +1142,24 @@ unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
             }
         }
         5 => {
-            let nv = nl_val_of(scope, args.get(0));
-            let idx_f = args.get(1).number_value(scope).unwrap_or(0.0);
+            if args.length() < 2 {
+                svg_throw_type(
+                    scope,
+                    &format!(
+                        "Failed to execute 'insertItemBefore' on 'SVGNumberList': 2 arguments required, but only {} present.",
+                        args.length()
+                    ),
+                );
+                return;
+            }
+            let Some(nv) = nl_val_of(scope, args.get(0)) else {
+                return;
+            };
+            let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+                return;
+            };
             let mut toks = num_list_toks(scope, global, this);
-            let at = (idx_f.max(0.0) as usize).min(toks.len());
+            let at = (idx_u32 as usize).min(toks.len());
             toks.insert(at, nv);
             let bag = svg_bag_ensure(scope, global, this.into());
             nl_ser(scope, bag, &toks);
@@ -1084,18 +1169,22 @@ unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
             }
         }
         6 => {
-            let mut toks = num_list_toks(scope, global, this);
-            let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-            if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-                let s = args
-                    .get(0)
-                    .to_string(scope)
-                    .map(|x| x.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                oor_list(scope, "SVGNumberList", "removeItem", &s);
+            if args.length() < 1 {
+                svg_throw_type(
+                    scope,
+                    "Failed to execute 'removeItem' on 'SVGNumberList': 1 argument required, but only 0 present.",
+                );
                 return;
             }
-            let at = idx_f as usize;
+            let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+                return;
+            };
+            let mut toks = num_list_toks(scope, global, this);
+            if (idx_u32 as usize) >= toks.len() {
+                oor_list(scope, "SVGNumberList", "removeItem", &idx_u32.to_string());
+                return;
+            }
+            let at = idx_u32 as usize;
             let gone = nl_items(scope, global, this).get_index(scope, at as u32);
             toks.remove(at);
             let bag = svg_bag_ensure(scope, global, this.into());
@@ -1105,19 +1194,28 @@ unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
             }
         }
         _ => {
-            let nv = nl_val_of(scope, args.get(0));
-            let mut toks = num_list_toks(scope, global, this);
-            let idx_f = args.get(1).number_value(scope).unwrap_or(f64::NAN);
-            if idx_f.is_nan() || idx_f < 0.0 || (idx_f as usize) >= toks.len() {
-                let s = args
-                    .get(1)
-                    .to_string(scope)
-                    .map(|x| x.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                oor_list(scope, "SVGNumberList", "replaceItem", &s);
+            if args.length() < 2 {
+                svg_throw_type(
+                    scope,
+                    &format!(
+                        "Failed to execute 'replaceItem' on 'SVGNumberList': 2 arguments required, but only {} present.",
+                        args.length()
+                    ),
+                );
                 return;
             }
-            let at = idx_f as usize;
+            let Some(nv) = nl_val_of(scope, args.get(0)) else {
+                return;
+            };
+            let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+                return;
+            };
+            let mut toks = num_list_toks(scope, global, this);
+            if (idx_u32 as usize) >= toks.len() {
+                oor_list(scope, "SVGNumberList", "replaceItem", &idx_u32.to_string());
+                return;
+            }
+            let at = idx_u32 as usize;
             toks[at] = nv;
             let bag = svg_bag_ensure(scope, global, this.into());
             nl_ser(scope, bag, &toks);

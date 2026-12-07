@@ -39,9 +39,26 @@ pub(crate) fn streams_d1k_external_refs() -> [RawCb; 16] {
 }
 
 // Shared Streams WeakMap slot layout (Array len 3):
-// 0: rs_state WeakMap (ReadableStream -> Array[source, queue, closed, errored, locked, pulling, pendingReads, controller, closedBox, pullAgain])
+// 0: rs_state WeakMap (ReadableStream -> Array[source, queue, closed, errored, locked, pulling, pendingReads, controller, closedBox, pullAgain, disturbed])
 // 1: rs_stream WeakMap (Controller | Reader -> ReadableStream)
 // 2: ws_state WeakMap (WritableStream -> Array[sink, locked, controller])
+
+fn rs_rec_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting:rs_rec");
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(crate) fn is_rs_disturbed(
+    scope: &mut v8::PinScope<'_, '_>,
+    stream: Local<'_, v8::Object>,
+) -> bool {
+    let pk = rs_rec_priv_key(scope);
+    stream
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(|rec| rec.get_index(scope, 10))
+        .is_some_and(|v| v.boolean_value(scope))
+}
 
 fn st_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -273,6 +290,8 @@ pub(crate) fn rs_cancel_impl<'s>(
     rec: Local<'_, v8::Array>,
     reason: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    let tv = v8::Boolean::new(scope, true);
+    rec.set_index(scope, 10, tv.into());
     let empty_q = v8::Array::new(scope, 0);
     rec.set_index(scope, 1, empty_q.into());
     ctrl_close_impl(scope, rec);
@@ -880,7 +899,7 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
         ctrl.set_prototype(scope, p);
     }
 
-    let rec = v8::Array::new(scope, 10);
+    let rec = v8::Array::new(scope, 11);
     let q = v8::Array::new(scope, 0);
     let fv = v8::Boolean::new(scope, false);
     let nv = v8::null(scope);
@@ -895,6 +914,9 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 7, ctrl.into());
     rec.set_index(scope, 8, nv.into());
     rec.set_index(scope, 9, fv.into());
+    rec.set_index(scope, 10, fv.into());
+    let pk = rs_rec_priv_key(scope);
+    let _ = this.set_private(scope, pk, rec.into());
 
     if let (Some(wm_rs), Some(wm_aux)) =
         (st_wm(scope, global, slot, 0), st_wm(scope, global, slot, 1))

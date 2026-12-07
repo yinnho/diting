@@ -1061,6 +1061,13 @@ unsafe extern "C" fn cb_tl_append(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'appendItem' on 'SVGTransformList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let t = args.get(0);
     let a = tl_items(scope, global, args.this().into());
@@ -1090,11 +1097,33 @@ unsafe extern "C" fn cb_tl_consolidate(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let a = tl_items(scope, global, args.this().into());
-    if a.length() < 2 {
+    let len = a.length();
+    if len == 0 {
         rv.set_null();
-    } else if let Some(first) = a.get_index(scope, 0) {
-        rv.set(first);
+        return;
     }
+    let mut acc = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for i in 0..len {
+        if let Some(it) = a.get_index(scope, i) {
+            let (_, n, _) = xf_read_state(scope, global, it);
+            acc = [
+                acc[0] * n[0] + acc[2] * n[1],
+                acc[1] * n[0] + acc[3] * n[1],
+                acc[0] * n[2] + acc[2] * n[3],
+                acc[1] * n[2] + acc[3] * n[3],
+                acc[0] * n[4] + acc[2] * n[5] + acc[4],
+                acc[1] * n[4] + acc[3] * n[5] + acc[5],
+            ];
+        }
+    }
+    let t = mk_svg_transform(scope, global);
+    xf_set_state(scope, global, t.into(), acc, 1, 0.0);
+    let bag = svg_bag_ensure(scope, global, args.this().into());
+    let one = v8::Array::new(scope, 1);
+    one.set_index(scope, 0, t.into());
+    set_prop(scope, bag, "arr", one.into());
+    tl_sync_attr(scope, global, args.this().into());
+    rv.set(t.into());
 }
 
 unsafe extern "C" fn cb_tl_create_from_matrix(info: *const FunctionCallbackInfo) {
@@ -1103,6 +1132,13 @@ unsafe extern "C" fn cb_tl_create_from_matrix(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'createSVGTransformFromMatrix' on 'SVGTransformList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let t = mk_svg_transform(scope, global);
     xf_apply_matrix_val(scope, global, t.into(), args.get(0));
@@ -1115,20 +1151,23 @@ unsafe extern "C" fn cb_tl_get_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let a = tl_items(scope, global, args.this().into());
-    let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-    let len = a.length() as f64;
-    if idx_f.is_nan() || idx_f < 0.0 || idx_f >= len {
-        let s = args
-            .get(0)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        oor_list(scope, "SVGTransformList", "getItem", &s);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'getItem' on 'SVGTransformList': 1 argument required, but only 0 present.",
+        );
         return;
     }
-    if let Some(it) = a.get_index(scope, idx_f as u32) {
+    let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let a = tl_items(scope, global, args.this().into());
+    if idx_u32 >= a.length() {
+        oor_list(scope, "SVGTransformList", "getItem", &idx_u32.to_string());
+        return;
+    }
+    if let Some(it) = a.get_index(scope, idx_u32) {
         rv.set(it);
     }
 }
@@ -1139,6 +1178,13 @@ unsafe extern "C" fn cb_tl_initialize(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'initialize' on 'SVGTransformList': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let t = args.get(0);
     let bag = svg_bag_ensure(scope, global, args.this().into());
@@ -1155,12 +1201,24 @@ unsafe extern "C" fn cb_tl_insert_before(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 2 {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute 'insertItemBefore' on 'SVGTransformList': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
+        return;
+    }
+    let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let t = args.get(0);
-    let idx_f = args.get(1).number_value(scope).unwrap_or(0.0);
     let old = tl_items(scope, global, args.this().into());
     let len = old.length();
-    let at = idx_f.max(0.0).min(f64::from(len)) as u32;
+    let at = idx_u32.min(len);
     let next = v8::Array::new(scope, (len + 1) as i32);
     for i in 0..at {
         if let Some(v) = old.get_index(scope, i) {
@@ -1185,20 +1243,29 @@ unsafe extern "C" fn cb_tl_remove_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let old = tl_items(scope, global, args.this().into());
-    let idx_f = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-    let len = old.length();
-    if idx_f.is_nan() || idx_f < 0.0 || idx_f >= f64::from(len) {
-        let s = args
-            .get(0)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        oor_list(scope, "SVGTransformList", "removeItem", &s);
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            "Failed to execute 'removeItem' on 'SVGTransformList': 1 argument required, but only 0 present.",
+        );
         return;
     }
-    let at = idx_f as u32;
+    let Some(idx_u32) = args.get(0).uint32_value(scope) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let old = tl_items(scope, global, args.this().into());
+    let len = old.length();
+    if idx_u32 >= len {
+        oor_list(
+            scope,
+            "SVGTransformList",
+            "removeItem",
+            &idx_u32.to_string(),
+        );
+        return;
+    }
+    let at = idx_u32;
     let gone = old.get_index(scope, at);
     let next = v8::Array::new(scope, (len - 1) as i32);
     let mut oi = 0u32;
@@ -1212,6 +1279,7 @@ unsafe extern "C" fn cb_tl_remove_item(info: *const FunctionCallbackInfo) {
     }
     let bag = svg_bag_ensure(scope, global, args.this().into());
     set_prop(scope, bag, "arr", next.into());
+    tl_sync_attr(scope, global, args.this().into());
     if let Some(g) = gone {
         rv.set(g);
     }
@@ -1223,21 +1291,33 @@ unsafe extern "C" fn cb_tl_replace_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 2 {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute 'replaceItem' on 'SVGTransformList': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
+        return;
+    }
+    let Some(idx_u32) = args.get(1).uint32_value(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let t = args.get(0);
     let arr = tl_items(scope, global, args.this().into());
-    let idx_f = args.get(1).number_value(scope).unwrap_or(f64::NAN);
     let len = arr.length();
-    if idx_f.is_nan() || idx_f < 0.0 || idx_f >= f64::from(len) {
-        let s = args
-            .get(1)
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        oor_list(scope, "SVGTransformList", "replaceItem", &s);
+    if idx_u32 >= len {
+        oor_list(
+            scope,
+            "SVGTransformList",
+            "replaceItem",
+            &idx_u32.to_string(),
+        );
         return;
     }
-    arr.set_index(scope, idx_f as u32, t);
+    arr.set_index(scope, idx_u32, t);
     tl_sync_attr(scope, global, args.this().into());
     rv.set(t);
 }

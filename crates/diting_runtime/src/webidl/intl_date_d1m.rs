@@ -613,11 +613,16 @@ fn zoned_set<'s>(
     Some(t)
 }
 
+fn dtf_explicit_tz_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting:dtf_explicit_tz");
+    v8::Private::for_api(scope, Some(k))
+}
+
 fn bind_dtf_args<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     args_arr: Local<'s, v8::Array>,
-) -> bool {
+) -> Option<bool> {
     let a0 = args_arr
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -633,36 +638,36 @@ fn bind_dtf_args<'s>(
         let tz_v = v8_str(scope, &tz);
         set_prop(scope, o, "timeZone", tz_v.into());
         args_arr.set_index(scope, 1, o.into());
-        return true;
+        return Some(false);
     }
     if a1.is_null() || !a1.is_object() {
-        return true;
+        return Some(false);
     }
     let Ok(orig_opts) = Local::<v8::Object>::try_from(a1) else {
-        return true;
+        return Some(false);
     };
-    let Some(tz_prop) = get_prop(scope, orig_opts, "timeZone") else {
-        return false;
-    };
-    if tz_prop.is_undefined() {
-        if let Some(obj_ctor) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let tz_k = v8_str(scope, "timeZone");
+    let tz_prop = orig_opts.get(scope, tz_k.into())?;
+    if !tz_prop.is_undefined() {
+        return Some(true);
+    }
+    if let Some(obj_ctor) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(derived) = call_method(scope, obj_ctor, "create", &[orig_opts.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(derived) = call_method(scope, obj_ctor, "create", &[orig_opts.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let tz = resolve_tz(scope, global);
-                let tz_v = v8_str(scope, &tz);
-                let mut d = v8::PropertyDescriptor::new_from_value_writable(tz_v.into(), true);
-                d.set_enumerable(true);
-                d.set_configurable(true);
-                let k = v8_str(scope, "timeZone");
-                let _ = derived.define_property(scope, k.into(), &d);
-                args_arr.set_index(scope, 1, derived.into());
-            }
+            let tz = resolve_tz(scope, global);
+            let tz_v = v8_str(scope, &tz);
+            let mut d = v8::PropertyDescriptor::new_from_value_writable(tz_v.into(), true);
+            d.set_enumerable(true);
+            d.set_configurable(true);
+            let k = v8_str(scope, "timeZone");
+            let _ = derived.define_property(scope, k.into(), &d);
+            args_arr.set_index(scope, 1, derived.into());
         }
     }
-    true
+    Some(false)
 }
 
 fn build_locale_date_args<'s>(
@@ -781,24 +786,42 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let target = args.get(0);
             let a = args.get(1);
             let nt = args.get(2);
+            let mut explicit_tz = false;
             if let Ok(arr) = Local::<v8::Array>::try_from(a) {
-                if !bind_dtf_args(scope, global, arr) {
+                let Some(exp) = bind_dtf_args(scope, global, arr) else {
                     return;
-                }
+                };
+                explicit_tz = exp;
             }
             if let Some(res) = reflect_construct(scope, global, target, a, nt) {
+                if explicit_tz {
+                    if let Ok(ro) = Local::<v8::Object>::try_from(res) {
+                        let pk = dtf_explicit_tz_priv(scope);
+                        let tv = v8::Boolean::new(scope, true);
+                        let _ = ro.set_private(scope, pk, tv.into());
+                    }
+                }
                 rv.set(res);
             }
         }
         1 => {
             let target = args.get(0);
             let a = args.get(2);
+            let mut explicit_tz = false;
             if let Ok(arr) = Local::<v8::Array>::try_from(a) {
-                if !bind_dtf_args(scope, global, arr) {
+                let Some(exp) = bind_dtf_args(scope, global, arr) else {
                     return;
-                }
+                };
+                explicit_tz = exp;
             }
             if let Some(res) = reflect_construct(scope, global, target, a, target) {
+                if explicit_tz {
+                    if let Ok(ro) = Local::<v8::Object>::try_from(res) {
+                        let pk = dtf_explicit_tz_priv(scope);
+                        let tv = v8::Boolean::new(scope, true);
+                        let _ = ro.set_private(scope, pk, tv.into());
+                    }
+                }
                 rv.set(res);
             }
         }
@@ -807,13 +830,22 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let this_arg = args.get(1);
             let a = args.get(2);
             if let Some(res) = reflect_apply(scope, global, target, this_arg, a) {
-                if let Ok(obj) = Local::<v8::Object>::try_from(res) {
-                    if get_prop(scope, obj, "timeZone").map(|v| v.to_rust_string_lossy(scope))
-                        == Some("UTC".to_string())
-                    {
-                        let tz = resolve_tz(scope, global);
-                        let tz_v = v8_str(scope, &tz);
-                        set_prop(scope, obj, "timeZone", tz_v.into());
+                let is_explicit = Local::<v8::Object>::try_from(this_arg)
+                    .ok()
+                    .and_then(|to| {
+                        let pk = dtf_explicit_tz_priv(scope);
+                        to.get_private(scope, pk)
+                    })
+                    .is_some_and(|v| v.is_true());
+                if !is_explicit {
+                    if let Ok(obj) = Local::<v8::Object>::try_from(res) {
+                        if get_prop(scope, obj, "timeZone").map(|v| v.to_rust_string_lossy(scope))
+                            == Some("UTC".to_string())
+                        {
+                            let tz = resolve_tz(scope, global);
+                            let tz_v = v8_str(scope, &tz);
+                            set_prop(scope, obj, "timeZone", tz_v.into());
+                        }
                     }
                 }
                 rv.set(res);
@@ -1015,6 +1047,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
         }
         28 => {
             let target = args.get(0);
+            let this_arg = args.get(1);
             let a = args.get(2);
             if let Ok(arr) = Local::<v8::Array>::try_from(a) {
                 let a0 = arr
@@ -1023,7 +1056,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                 let loc = resolve_locale_arg(scope, global, a0);
                 arr.set_index(scope, 0, loc);
             }
-            if let Some(res) = reflect_construct(scope, global, target, a, target) {
+            if let Some(res) = reflect_apply(scope, global, target, this_arg, a) {
                 rv.set(res);
             }
         }

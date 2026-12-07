@@ -4,7 +4,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::RawCb;
-use super::html_controls_d1n::{ops_obj, parse_int_base10};
+use super::html_controls_d1n::ops_obj;
 use super::value_families::call_method;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -618,9 +618,17 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             let n = if v.is_null() || v.is_undefined() {
                 0
             } else {
-                parse_int_base10(&v.to_rust_string_lossy(scope)).max(0) as u32
+                let Some(u) = v.uint32_value(scope) else {
+                    return;
+                };
+                u
             };
-            wm_set_u32(scope, global, "_ns_selectionStart", this, n.min(len));
+            let clamped = n.min(len);
+            let cur_end = wm_get_u32(scope, global, "_ns_selectionEnd", this).unwrap_or(0);
+            wm_set_u32(scope, global, "_ns_selectionStart", this, clamped);
+            if cur_end < clamped {
+                wm_set_u32(scope, global, "_ns_selectionEnd", this, clamped);
+            }
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
         2 => {
@@ -644,7 +652,10 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             let n = if v.is_null() || v.is_undefined() {
                 0
             } else {
-                parse_int_base10(&v.to_rust_string_lossy(scope)).max(0) as u32
+                let Some(u) = v.uint32_value(scope) else {
+                    return;
+                };
+                u
             };
             wm_set_u32(scope, global, "_ns_selectionEnd", this, n.min(len));
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
@@ -678,20 +689,50 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
         }
         6 => {
             // setSelectionRange(start, end, direction)
+            if args.length() < 2 {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'setSelectionRange' on 'HTMLInputElement': 2 arguments required, but only {} present.",
+                        args.length()
+                    ),
+                );
+                return;
+            }
             if !is_text_entry(scope, global, this) {
                 throw_sel_type_err(scope, this, "setSelectionRange");
                 return;
             }
+            let raw_s = if args.get(0).is_null() || args.get(0).is_undefined() {
+                0
+            } else {
+                let Some(u) = args.get(0).uint32_value(scope) else {
+                    return;
+                };
+                u
+            };
+            let raw_e = if args.get(1).is_null() || args.get(1).is_undefined() {
+                0
+            } else {
+                let Some(u) = args.get(1).uint32_value(scope) else {
+                    return;
+                };
+                u
+            };
+            let ds_raw = if args.length() >= 3 && !args.get(2).is_undefined() {
+                let Some(js_s) = args.get(2).to_string(scope) else {
+                    return;
+                };
+                js_s.to_rust_string_lossy(scope)
+            } else {
+                String::new()
+            };
             let cur_len = get_prop(scope, this, "value")
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
                 .unwrap_or(0);
-            let s = (parse_int_base10(&args.get(0).to_rust_string_lossy(scope)).max(0) as u32)
-                .min(cur_len);
-            let e = (parse_int_base10(&args.get(1).to_rust_string_lossy(scope)).max(0) as u32)
-                .min(cur_len)
-                .max(s);
-            let ds_raw = args.get(2).to_rust_string_lossy(scope);
+            let s = raw_s.min(cur_len);
+            let e = raw_e.min(cur_len).max(s);
             let dir = if ds_raw == "forward" || ds_raw == "backward" {
                 ds_raw.as_str()
             } else {
@@ -709,10 +750,21 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
         }
         7 => {
             // setRangeText(replacement, start, end, selectMode)
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'setRangeText' on 'HTMLInputElement': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
             if !is_text_entry(scope, global, this) {
                 throw_sel_type_err(scope, this, "setRangeText");
                 return;
             }
+            let Some(repl_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let repl = repl_js.to_rust_string_lossy(scope);
             let str_val = get_prop(scope, this, "value")
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -738,6 +790,24 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 };
                 u
             };
+            let mode = if args.length() >= 4 && !args.get(3).is_undefined() {
+                let Some(ms) = args.get(3).to_string(scope) else {
+                    return;
+                };
+                let m = ms.to_rust_string_lossy(scope);
+                if !matches!(m.as_str(), "select" | "start" | "end" | "preserve") {
+                    throw_type_error(
+                        scope,
+                        &format!(
+                            "Failed to execute 'setRangeText' on 'HTMLInputElement': The provided value '{m}' is not a valid enum value of type SelectionMode."
+                        ),
+                    );
+                    return;
+                }
+                m
+            } else {
+                "preserve".to_string()
+            };
             if !args.get(1).is_undefined() && raw_start > raw_end {
                 throw_dom_exception(
                     scope,
@@ -748,7 +818,6 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             }
             let start = raw_start.min(val_len);
             let end = raw_end.min(val_len);
-            let repl = args.get(0).to_rust_string_lossy(scope);
             let repl_len = repl.encode_utf16().count() as u32;
             let old_start = wm_get_u32(scope, global, "_ns_selectionStart", this).unwrap_or(start);
             let old_end = wm_get_u32(scope, global, "_ns_selectionEnd", this).unwrap_or(end);
@@ -761,11 +830,6 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             let new_len = new_val.encode_utf16().count() as u32;
             let nv_js = v8_str(scope, &new_val);
             set_prop(scope, this, "value", nv_js.into());
-            let mode = if args.get(3).boolean_value(scope) {
-                args.get(3).to_rust_string_lossy(scope)
-            } else {
-                "preserve".to_string()
-            };
             let set_dir_none = |sc: &mut v8::PinScope<'_, '_>| {
                 if let Some(wm) = get_prop(sc, global, "_ns_selectionDir")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())

@@ -1,0 +1,615 @@
+//! Phase D2b-2: `Document` leaf/event/range factories, `DOMImplementation` methods,
+//! and [`install_document`].
+//! Split partner of `domcore_doc_d2.rs`.
+
+use v8::{
+    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
+};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::dom_shims_d1c::install_hidden_val;
+use super::domcore_chardata_d2::is_valid_pi_target_str;
+use super::domcore_doc_d2::{
+    cb_doc_clone_node, cb_doc_create_elem, cb_doc_create_elem_ns, cb_doc_get, cb_doc_loc_get,
+    cb_doc_loc_set, cb_doc_query_mth, cb_doc_set, cb_document_ctor,
+};
+use super::domcore_doc_ops_d2::install_document_ops;
+use super::domcore_elem_query_d2::{cb_el_by_class_name, cb_el_by_tag_name, cb_el_by_tag_name_ns};
+use super::domcore_node_d2::{dom_checked, ops_obj, wrap_node};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
+use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
+use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom};
+
+// data slot: `[mode: 0=Text, 1=Comment, 2=CDATA, 3=PI, 4=DocumentFragment; ctors_arr]`
+pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let mode = cfg
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let global = scope.get_current_context().global(scope);
+    let cache = get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
+    match mode {
+        0 => {
+            let Some(ts) = args.get(0).to_string(scope) else {
+                return;
+            };
+            if let Some(ops) = ops_obj(scope, global) {
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[ts.into()]) {
+                    rv.set(wrap_node(scope, global, nid));
+                }
+            }
+        }
+        1 => {
+            let a0 = args.get(0);
+            let ts = if a0.is_null_or_undefined() {
+                v8_str(scope, "")
+            } else {
+                let Some(s) = a0.to_string(scope) else {
+                    return;
+                };
+                s
+            };
+            if let (Some(ops), Some(cm_ctor)) = (
+                ops_obj(scope, global),
+                get_prop(scope, global, "__diting_domLeafCtors")
+                    .and_then(|sv| read_patch_slot(scope, sv))
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(|a| a.get_index(scope, 0))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                if let Some(nid) = call_method(scope, ops, "op_create_comment_node", &[ts.into()]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = cm_ctor.new_instance(scope, &[mint, nid]) {
+                        if let Some(c) = cache {
+                            let _ = c.set(scope, nid, inst.into());
+                        }
+                        rv.set(inst.into());
+                    }
+                }
+            }
+        }
+        2 => {
+            let ct = get_prop(scope, args.this(), "contentType")
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "text/html".to_string());
+            if ct == "text/html" {
+                svg_throw_dom(
+                    scope,
+                    "createCDATASection is not supported in HTML documents",
+                    "NotSupportedError",
+                );
+                return;
+            }
+            let Some(ds) = args.get(0).to_string(scope) else {
+                return;
+            };
+            if ds.to_rust_string_lossy(scope).contains("]]>") {
+                svg_throw_dom(
+                    scope,
+                    "CDATA section data must not contain ']]>'",
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            if let (Some(ops), Some(cd_ctor)) = (
+                ops_obj(scope, global),
+                get_prop(scope, global, "__diting_domLeafCtors")
+                    .and_then(|sv| read_patch_slot(scope, sv))
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(|a| a.get_index(scope, 1))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[ds.into()]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = cd_ctor.new_instance(scope, &[mint, nid]) {
+                        if let Some(c) = cache {
+                            let _ = c.set(scope, nid, inst.into());
+                        }
+                        rv.set(inst.into());
+                    }
+                }
+            }
+        }
+        3 => {
+            let Some(tgt_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let Some(dat_js) = args.get(1).to_string(scope) else {
+                return;
+            };
+            let tgt = tgt_js.to_rust_string_lossy(scope);
+            if !is_valid_pi_target_str(&tgt) {
+                svg_throw_dom(
+                    scope,
+                    "Invalid processing instruction target",
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            if dat_js.to_rust_string_lossy(scope).contains("?>") {
+                svg_throw_dom(
+                    scope,
+                    "Processing instruction data must not contain '?>'",
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            if let (Some(ops), Some(pi_ctor)) = (
+                ops_obj(scope, global),
+                get_prop(scope, global, "__diting_domLeafCtors")
+                    .and_then(|sv| read_patch_slot(scope, sv))
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(|a| a.get_index(scope, 2))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[dat_js.into()])
+                {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = pi_ctor.new_instance(scope, &[mint, nid, tgt_js.into()]) {
+                        if let Some(c) = cache {
+                            let _ = c.set(scope, nid, inst.into());
+                        }
+                        rv.set(inst.into());
+                    }
+                }
+            }
+        }
+        _ => {
+            let emp = v8_str(scope, "");
+            let Some(ns) = dom_checked(scope, global, "create_document_fragment", emp.into(), None)
+            else {
+                return;
+            };
+            let n = ns.number_value(scope).unwrap_or(f64::NAN);
+            let nv = v8::Number::new(scope, n);
+            if let Some(df_ctor) = get_prop(scope, global, "__diting_domLeafCtors")
+                .and_then(|sv| read_patch_slot(scope, sv))
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(|a| a.get_index(scope, 3))
+                .or_else(|| get_prop(scope, global, "DocumentFragment"))
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let mint = get_prop(scope, global, "__diting_ctorMint")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                if let Some(frag) = df_ctor.new_instance(scope, &[mint, nv.into()]) {
+                    if let Some(c) = cache {
+                        let _ = c.set(scope, nv.into(), frag.into());
+                    }
+                    rv.set(frag.into());
+                }
+            }
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_doc_create_event(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let a0 = args.get(0);
+    let ev_type = if a0.boolean_value(scope) {
+        let Some(s) = a0.to_string(scope) else {
+            return;
+        };
+        s.to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    let cls_name = match ev_type.to_ascii_lowercase().as_str() {
+        "event" | "events" | "htmlevents" | "svgevents" => Some("Event"),
+        "customevent" | "customevents" => Some("CustomEvent"),
+        "mouseevent" | "mouseevents" => Some("MouseEvent"),
+        "keyboardevent" | "keyboardevents" => Some("KeyboardEvent"),
+        "focusevent" => Some("FocusEvent"),
+        "hashchangeevent" => Some("HashChangeEvent"),
+        "inputevent" => Some("InputEvent"),
+        "messageevent" => Some("MessageEvent"),
+        "closeevent" => Some("CloseEvent"),
+        "uievent" | "uievents" => Some("UIEvent"),
+        "compositionevent" => Some("CompositionEvent"),
+        "wheelevent" => Some("WheelEvent"),
+        "pointerevent" => Some("PointerEvent"),
+        "errorevent" => Some("ErrorEvent"),
+        "popstateevent" => Some("PopStateEvent"),
+        "animationevent" => Some("AnimationEvent"),
+        "transitionevent" => Some("TransitionEvent"),
+        "storageevent" => Some("StorageEvent"),
+        _ => None,
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(ctor) = cls_name
+        .and_then(|cn| get_prop(scope, global, cn))
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        svg_throw_dom(
+            scope,
+            &format!("The provided event type ('{ev_type}') is invalid"),
+            "NotSupportedError",
+        );
+        return;
+    };
+    let emp = v8_str(scope, "");
+    if let Some(ev) = ctor.new_instance(scope, &[emp.into()]) {
+        rv.set(ev.into());
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_doc_create_range(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if let Some(rc) =
+        get_prop(scope, global, "Range").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(r) = rc.new_instance(scope, &[]) {
+            rv.set(r.into());
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_doc_get_selection(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if get_prop(scope, this, "defaultView").is_some_and(|v| v.boolean_value(scope)) {
+        let global = scope.get_current_context().global(scope);
+        if let Some(s) = call_global(scope, global, "_selectionFor", &[this.into()]) {
+            rv.set(s);
+            return;
+        }
+    }
+    rv.set_null();
+}
+
+// DOMImplementation methods: 0=createHTMLDocument, 1=createDocument,
+// 2=createDocumentType, 3=hasFeature
+pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let mode = cfg
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let owner_doc = cfg
+        .get_index(scope, 1)
+        .and_then(|sv| read_patch_slot(scope, sv));
+    let global = scope.get_current_context().global(scope);
+    match mode {
+        0 => {
+            let Some(dp) = get_prop(scope, global, "DOMParser")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[]))
+            else {
+                return;
+            };
+            let emp = v8_str(scope, "");
+            let mt = v8_str(scope, "text/html");
+            let Some(doc) = call_method(scope, dp, "parseFromString", &[emp.into(), mt.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let Some(main_doc) = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let Some(root) = get_prop(scope, doc, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let hk = v8_str(scope, "head");
+            let tk = v8_str(scope, "title");
+            let bk = v8_str(scope, "body");
+            if let (Some(head), Some(tel), Some(body)) = (
+                call_method(scope, main_doc, "createElement", &[hk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                call_method(scope, main_doc, "createElement", &[tk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                call_method(scope, main_doc, "createElement", &[bk.into()]),
+            ) {
+                if !args.get(0).is_null_or_undefined() {
+                    let Some(ts) = args.get(0).to_string(scope) else {
+                        return;
+                    };
+                    set_prop(scope, tel, "textContent", ts.into());
+                }
+                let _ = call_method(scope, head, "appendChild", &[tel.into()]);
+                let _ = call_method(scope, root, "appendChild", &[head.into()]);
+                let _ = call_method(scope, root, "appendChild", &[body]);
+            }
+            rv.set(doc.into());
+        }
+        1 => {
+            let qn = args.get(1);
+            let has_qn = qn.boolean_value(scope);
+            let name_s = if has_qn {
+                let Some(s) = qn.to_string(scope) else {
+                    return;
+                };
+                s.to_rust_string_lossy(scope)
+            } else {
+                "root".to_string()
+            };
+            let safe: String = name_s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            let xml = if has_qn {
+                format!("<{safe}></{safe}>")
+            } else {
+                String::new()
+            };
+            let Some(dp) = get_prop(scope, global, "DOMParser")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[]))
+            else {
+                return;
+            };
+            let xv = v8_str(scope, &xml);
+            let mt = v8_str(scope, "application/xml");
+            if let Some(doc) = call_method(scope, dp, "parseFromString", &[xv.into(), mt.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let dt = args.get(2);
+                if dt.boolean_value(scope) {
+                    def_own_hidden(scope, doc, "_docType", dt);
+                }
+                rv.set(doc.into());
+            }
+        }
+        2 => {
+            let Some(ns_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let name = ns_js.to_rust_string_lossy(scope);
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ' | '>'))
+            {
+                svg_throw_dom(
+                    scope,
+                    &format!("The qualified name '{name}' contains an invalid character"),
+                    "InvalidCharacterError",
+                );
+                return;
+            }
+            let pub_s = if args.get(1).is_undefined() {
+                v8_str(scope, "")
+            } else {
+                let Some(s) = args.get(1).to_string(scope) else {
+                    return;
+                };
+                s
+            };
+            let sys_s = if args.get(2).is_undefined() {
+                v8_str(scope, "")
+            } else {
+                let Some(s) = args.get(2).to_string(scope) else {
+                    return;
+                };
+                s
+            };
+            if let (Some(ops), Some(dt_ctor)) = (
+                ops_obj(scope, global),
+                get_prop(scope, global, "__diting_dtCtorSlot")
+                    .and_then(|sv| read_patch_slot(scope, sv))
+                    .or_else(|| get_prop(scope, global, "DocumentType"))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                let emp = v8_str(scope, "");
+                if let Some(cnid) = call_method(scope, ops, "op_create_comment_node", &[emp.into()])
+                {
+                    if let Some(dt) = dt_ctor
+                        .new_instance(scope, &[cnid, ns_js.into(), pub_s.into(), sys_s.into()])
+                    {
+                        if let Some(od) = owner_doc {
+                            def_own_hidden(scope, dt, "_ownerDocument", od);
+                        }
+                        rv.set(dt.into());
+                    }
+                }
+            }
+        }
+        _ => rv.set_bool(true),
+    }
+}
+
+pub(crate) fn install_document<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node_ctor: Local<'_, v8::Function>,
+) -> Option<(Local<'s, v8::Function>, Local<'s, v8::Object>)> {
+    let (doc_ctor, dp) =
+        build_elem_sub_ctor(scope, global, "Document", node_ctor, cb_document_ctor, None)?;
+
+    let ro = |scope: &mut v8::PinScope<'_, '_>, name: &str, code: i32| {
+        let iv = v8::Integer::new(scope, code);
+        svg_dacc(scope, dp, name, cb_doc_get, None, Some(iv.into()));
+    };
+    ro(scope, "documentElement", 0);
+    ro(scope, "children", 1);
+    ro(scope, "firstElementChild", 2);
+    ro(scope, "lastElementChild", 3);
+    ro(scope, "childElementCount", 4);
+    ro(scope, "head", 5);
+    ro(scope, "body", 6);
+    svg_dmth(scope, dp, "cloneNode", 0, cb_doc_clone_node, None);
+    ro(scope, "doctype", 7);
+
+    // rw: title (get=8, set=0)
+    {
+        let g8 = v8::Integer::new(scope, 8);
+        let s0 = v8::Integer::new(scope, 0);
+        let gf = make_native_fn(scope, cb_doc_get, "get title", 0, Some(g8.into())).unwrap();
+        let sf = make_native_fn(scope, cb_doc_set, "set title", 1, Some(s0.into())).unwrap();
+        let mut d = PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let k: Local<Name> = v8_str(scope, "title").into();
+        let _ = dp.define_property(scope, k, &d);
+    }
+    ro(scope, "URL", 9);
+    ro(scope, "documentURI", 10);
+    {
+        let g11 = v8::Integer::new(scope, 11);
+        let s1 = v8::Integer::new(scope, 1);
+        let gf = make_native_fn(scope, cb_doc_get, "get dir", 0, Some(g11.into())).unwrap();
+        let sf = make_native_fn(scope, cb_doc_set, "set dir", 1, Some(s1.into())).unwrap();
+        let mut d = PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let k: Local<Name> = v8_str(scope, "dir").into();
+        let _ = dp.define_property(scope, k, &d);
+    }
+    ro(scope, "referrer", 12);
+    {
+        let g13 = v8::Integer::new(scope, 13);
+        let s2 = v8::Integer::new(scope, 2);
+        let gf = make_native_fn(scope, cb_doc_get, "get domain", 0, Some(g13.into())).unwrap();
+        let sf = make_native_fn(scope, cb_doc_set, "set domain", 1, Some(s2.into())).unwrap();
+        let mut d = PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let k: Local<Name> = v8_str(scope, "domain").into();
+        let _ = dp.define_property(scope, k, &d);
+    }
+
+    // location -> stash __diting_docLocDesc & delete from Document.prototype
+    svg_dacc(
+        scope,
+        dp,
+        "location",
+        cb_doc_loc_get,
+        Some(cb_doc_loc_set),
+        None,
+    );
+    let lk: Local<Name> = v8_str(scope, "location").into();
+    if let Some(ldesc) = dp.get_own_property_descriptor(scope, lk) {
+        install_hidden_val(scope, global, "__diting_docLocDesc", ldesc);
+        push_hide_list(scope, global, "__diting_docLocDesc");
+    }
+    let _ = dp.delete(scope, lk.into());
+
+    ro(scope, "defaultView", 14);
+    ro(scope, "nodeType", 15);
+    ro(scope, "nodeName", 16);
+    ro(scope, "ownerDocument", 17);
+    ro(scope, "compatMode", 18);
+    ro(scope, "characterSet", 19);
+    ro(scope, "charset", 19);
+    ro(scope, "inputEncoding", 19);
+    ro(scope, "contentType", 20);
+    ro(scope, "readyState", 21);
+    ro(scope, "currentScript", 22);
+    ro(scope, "hidden", 23);
+    ro(scope, "visibilityState", 24);
+
+    for (m, arity, code) in [
+        ("getElementById", 1, 0),
+        ("querySelector", 1, 1),
+        ("querySelectorAll", 1, 2),
+        ("getElementsByName", 1, 3),
+    ] {
+        let iv = v8::Integer::new(scope, code);
+        svg_dmth(scope, dp, m, arity, cb_doc_query_mth, Some(iv.into()));
+    }
+    svg_dmth(
+        scope,
+        dp,
+        "getElementsByTagName",
+        1,
+        cb_el_by_tag_name,
+        None,
+    );
+    svg_dmth(
+        scope,
+        dp,
+        "getElementsByTagNameNS",
+        2,
+        cb_el_by_tag_name_ns,
+        None,
+    );
+    svg_dmth(
+        scope,
+        dp,
+        "getElementsByClassName",
+        1,
+        cb_el_by_class_name,
+        None,
+    );
+    svg_dmth(scope, dp, "createElement", 1, cb_doc_create_elem, None);
+    svg_dmth(scope, dp, "createElementNS", 2, cb_doc_create_elem_ns, None);
+
+    for (m, arity, code) in [
+        ("createTextNode", 1, 0),
+        ("createComment", 1, 1),
+        ("createCDATASection", 1, 2),
+        ("createProcessingInstruction", 2, 3),
+        ("createDocumentFragment", 0, 4),
+    ] {
+        let a = v8::Array::new(scope, 1);
+        let mv = v8::Integer::new(scope, code);
+        a.set_index(scope, 0, mv.into());
+        let s = alloc_patch_slot(scope, global, a.into());
+        svg_dmth(scope, dp, m, arity, cb_doc_create_leaf, Some(s));
+    }
+    svg_dmth(scope, dp, "createEvent", 1, cb_doc_create_event, None);
+    svg_dmth(scope, dp, "createRange", 0, cb_doc_create_range, None);
+    svg_dmth(scope, dp, "getSelection", 0, cb_doc_get_selection, None);
+
+    ro(scope, "activeElement", 25);
+    ro(scope, "scrollingElement", 26);
+    ro(scope, "implementation", 27);
+    ro(scope, "styleSheets", 28);
+    ro(scope, "forms", 29);
+    ro(scope, "images", 30);
+    ro(scope, "links", 31);
+    ro(scope, "scripts", 32);
+    {
+        let g33 = v8::Integer::new(scope, 33);
+        let s3 = v8::Integer::new(scope, 3);
+        let gf = make_native_fn(scope, cb_doc_get, "get cookie", 0, Some(g33.into())).unwrap();
+        let sf = make_native_fn(scope, cb_doc_set, "set cookie", 1, Some(s3.into())).unwrap();
+        let mut d = PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let k: Local<Name> = v8_str(scope, "cookie").into();
+        let _ = dp.define_property(scope, k, &d);
+    }
+
+    install_document_ops(scope, dp);
+    set_prop(scope, global, "Document", doc_ctor.into());
+    Some((doc_ctor, dp))
+}
