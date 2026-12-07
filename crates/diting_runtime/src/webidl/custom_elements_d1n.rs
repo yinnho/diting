@@ -219,6 +219,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
         }
         1 => {
             let name_v = args.get(0);
+            let want_name = name_v.to_rust_string_lossy(scope);
             let cls = args.get(1);
             if let Some(reg) = get_prop(scope, this, "_registry")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -230,15 +231,42 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 if let Some(doc) = get_prop(tc, global, "document")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    if let Some(matches) = call_method(tc, doc, "querySelectorAll", &[name_v]) {
-                        if let Ok(mobj) = Local::<v8::Object>::try_from(matches) {
-                            let len = get_prop(tc, mobj, "length")
-                                .and_then(|v| v.uint32_value(tc))
-                                .unwrap_or(0);
-                            for i in 0..len {
-                                if let Some(el) = mobj.get_index(tc, i) {
-                                    let _ = call_method(tc, this, "_upgradeElement", &[el, cls]);
-                                }
+                    let doc_nid =
+                        get_prop(tc, doc, "_nid").unwrap_or_else(|| v8_str(tc, "").into());
+                    let cmd = v8_str(tc, "shadow_including_elements");
+                    if let Some(nids_arr) =
+                        call_global(tc, global, "_domParse", &[cmd.into(), doc_nid])
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        for i in 0..nids_arr.length() {
+                            let Some(nv) = nids_arr.get_index(tc, i) else {
+                                continue;
+                            };
+                            let Some(el) = call_global(tc, global, "_wrapEl", &[nv])
+                                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            else {
+                                continue;
+                            };
+                            let ns_ok = get_prop(tc, el, "namespaceURI")
+                                .map(|v| {
+                                    v.to_rust_string_lossy(tc) == "http://www.w3.org/1999/xhtml"
+                                })
+                                .unwrap_or(false);
+                            if !ns_ok {
+                                continue;
+                            }
+                            let ln_ok = get_prop(tc, el, "localName")
+                                .map(|v| v.to_rust_string_lossy(tc) == want_name)
+                                .unwrap_or(false);
+                            if !ln_ok {
+                                continue;
+                            }
+                            let reg_ok = get_prop(tc, el, "customElementRegistry")
+                                .map(|v| v.strict_equals(this.into()))
+                                .unwrap_or(true);
+                            if reg_ok {
+                                let _ = call_method(tc, this, "_upgradeElement", &[el.into(), cls]);
                             }
                         }
                     }
@@ -349,57 +377,60 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             }
         }
         6 => {
-            let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let root_v = args.get(0);
+            let root_obj = Local::<v8::Object>::try_from(root_v)
+                .ok()
+                .filter(|o| get_prop(scope, *o, "nodeType").is_some_and(|v| v.is_number()));
+            let Some(root) = root_obj else {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.",
+                );
                 return;
             };
-            if !get_prop(scope, root, "querySelectorAll")
-                .map(|v| v.is_function())
-                .unwrap_or(false)
-            {
-                return;
-            }
             let Some(reg) = get_prop(scope, this, "_registry")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             else {
                 return;
             };
-            let Some(arr_ctor) = get_prop(scope, global, "Array")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let Some(root_nid) = get_prop(scope, root, "_nid").filter(|v| v.is_number()) else {
+                return;
+            };
+            let cmd = v8_str(scope, "shadow_including_elements");
+            let Some(nids_arr) = call_global(scope, global, "_domParse", &[cmd.into(), root_nid])
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             else {
                 return;
             };
-            let Some(entries_v) = call_method(scope, reg, "entries", &[]) else {
-                return;
-            };
-            let Some(arr_v) = call_method(scope, arr_ctor, "from", &[entries_v]) else {
-                return;
-            };
-            let Ok(entries) = Local::<v8::Array>::try_from(arr_v) else {
-                return;
-            };
-            for i in 0..entries.length() {
-                let Some(pair) = entries
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            for i in 0..nids_arr.length() {
+                let Some(nv) = nids_arr.get_index(scope, i) else {
+                    continue;
+                };
+                let Some(el) = call_global(scope, global, "_wrapEl", &[nv])
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 else {
                     continue;
                 };
-                let (Some(name_v), Some(cls)) =
-                    (pair.get_index(scope, 0), pair.get_index(scope, 1))
+                let ns_ok = get_prop(scope, el, "namespaceURI")
+                    .map(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml")
+                    .unwrap_or(false);
+                if !ns_ok {
+                    continue;
+                }
+                let Some(ln_v) = get_prop(scope, el, "localName").filter(|v| v.is_string()) else {
+                    continue;
+                };
+                let Some(cls) = call_method(scope, reg, "get", &[ln_v])
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 else {
                     continue;
                 };
-                if let Some(matches) = call_method(scope, root, "querySelectorAll", &[name_v]) {
-                    if let Ok(mobj) = Local::<v8::Object>::try_from(matches) {
-                        let len = get_prop(scope, mobj, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
-                        for j in 0..len {
-                            if let Some(el) = mobj.get_index(scope, j) {
-                                let _ = call_method(scope, this, "_upgradeElement", &[el, cls]);
-                            }
-                        }
-                    }
+                let reg_ok = get_prop(scope, el, "customElementRegistry")
+                    .map(|v| v.strict_equals(this.into()))
+                    .unwrap_or(true);
+                if reg_ok {
+                    let _ = call_method(scope, this, "_upgradeElement", &[el.into(), cls]);
                 }
             }
         }

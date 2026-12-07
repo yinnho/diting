@@ -54,7 +54,7 @@ pub(crate) fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
 /// (therefore before its light children). The general-purpose `e` scan stays
 /// light-tree-only for named access and animation bookkeeping; CE reactions
 /// are the one consumer whose spec traversal crosses host edges.
-fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
+pub(crate) fn shadow_including_elements(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
@@ -159,6 +159,84 @@ pub(crate) struct ScanPayload {
     pub ce: Vec<(i32, u8)>,
     pub dce: Vec<i32>,
     pub nd: Vec<String>,
+    pub sc: Vec<i32>,
+}
+
+pub(crate) type SlotSnapshot = Vec<(NodeId, Vec<(NodeId, Vec<NodeId>)>)>;
+
+pub(crate) fn snapshot_affected_shadow_slots(dom: &DomTree, nodes: &[NodeId]) -> SlotSnapshot {
+    if !dom.read_view().has_shadow_roots() {
+        return Vec::new();
+    }
+    let mut roots: Vec<NodeId> = Vec::new();
+    for &n in nodes {
+        if let Some(sr) = dom.shadow_root(n) {
+            if !roots.contains(&sr) {
+                roots.push(sr);
+            }
+        }
+        if let Some(sr) = dom.containing_shadow_root(n) {
+            if !roots.contains(&sr) {
+                roots.push(sr);
+            }
+        }
+    }
+    roots
+        .into_iter()
+        .map(|sr| {
+            let slots = dom
+                .slots_in_shadow_root(sr)
+                .into_iter()
+                .map(|s| (s, dom.assigned_nodes(s).unwrap_or_default()))
+                .collect();
+            (sr, slots)
+        })
+        .collect()
+}
+
+pub(crate) fn diff_shadow_slots(
+    dom: &DomTree,
+    before: SlotSnapshot,
+    post_nodes: &[NodeId],
+) -> Vec<i32> {
+    if before.is_empty() && !dom.read_view().has_shadow_roots() {
+        return Vec::new();
+    }
+    let mut all_roots = before;
+    for &n in post_nodes {
+        for sr in [dom.shadow_root(n), dom.containing_shadow_root(n)]
+            .into_iter()
+            .flatten()
+        {
+            if !all_roots.iter().any(|(r, _)| *r == sr) {
+                all_roots.push((sr, Vec::new()));
+            }
+        }
+    }
+    let mut signaled: Vec<i32> = Vec::new();
+    for (sr, prev_slots) in all_roots {
+        let cur_slots = dom.slots_in_shadow_root(sr);
+        for &s in &cur_slots {
+            let now = dom.assigned_nodes(s).unwrap_or_default();
+            let changed = match prev_slots.iter().find(|(ps, _)| *ps == s) {
+                Some((_, prev)) => *prev != now,
+                None => !now.is_empty(),
+            };
+            let raw = s.raw() as i32;
+            if changed && !signaled.contains(&raw) {
+                signaled.push(raw);
+            }
+        }
+        for (ps, prev) in prev_slots {
+            if !cur_slots.contains(&ps) && !prev.is_empty() {
+                let raw = ps.raw() as i32;
+                if !signaled.contains(&raw) {
+                    signaled.push(raw);
+                }
+            }
+        }
+    }
+    signaled
 }
 
 pub(crate) fn scan_families(
@@ -224,6 +302,7 @@ pub(crate) fn scan_families(
         ce,
         dce,
         nd: nd.touched.clone(),
+        sc: Vec::new(),
     }
 }
 

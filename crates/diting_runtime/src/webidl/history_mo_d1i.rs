@@ -687,6 +687,10 @@ fn mo_build_records_impl<'s>(
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .unwrap_or_else(|| v8::null(scope).into());
             set_prop(scope, init, "attributeName", attr_v);
+            let ns_v = get_prop(scope, p, "ns")
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                .unwrap_or_else(|| v8::null(scope).into());
+            set_prop(scope, init, "attributeNamespace", ns_v);
             let old_out = if old_v.is_undefined() {
                 v8::null(scope).into()
             } else {
@@ -778,18 +782,30 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     let raw_attrs = opt_prop(scope, opts, "attributes");
     let raw_aov = opt_prop(scope, opts, "attributeOldValue");
     let raw_af = opt_prop(scope, opts, "attributeFilter");
-    let af_arr = Local::<v8::Array>::try_from(raw_af).ok();
+    let has_af = !raw_af.is_undefined();
+    let af_arr = if has_af {
+        let Ok(arr) = Local::<v8::Array>::try_from(raw_af) else {
+            throw_type_error(
+                scope,
+                "Failed to execute 'observe' on 'MutationObserver': 'attributeFilter' must be a sequence.",
+            );
+            return;
+        };
+        Some(arr)
+    } else {
+        None
+    };
     let eff_attrs = if !raw_attrs.is_undefined() {
         raw_attrs.boolean_value(scope)
     } else {
-        raw_aov.boolean_value(scope) || af_arr.is_some()
+        !raw_aov.is_undefined() || has_af
     };
     let raw_cd = opt_prop(scope, opts, "characterData");
     let raw_cdov = opt_prop(scope, opts, "characterDataOldValue");
     let eff_cd = if !raw_cd.is_undefined() {
         raw_cd.boolean_value(scope)
     } else {
-        raw_cdov.boolean_value(scope)
+        !raw_cdov.is_undefined()
     };
     let child_list = opt_prop(scope, opts, "childList").boolean_value(scope);
     if !child_list && !eff_attrs && !eff_cd {
@@ -799,9 +815,30 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let subtree = opt_prop(scope, opts, "subtree").boolean_value(scope);
     let aov = raw_aov.boolean_value(scope);
     let cdov = raw_cdov.boolean_value(scope);
+    if aov && !eff_attrs {
+        throw_type_error(
+            scope,
+            "Failed to execute 'observe' on 'MutationObserver': The options object may only set 'attributeOldValue' to true when 'attributes' is true or not present.",
+        );
+        return;
+    }
+    if has_af && !eff_attrs {
+        throw_type_error(
+            scope,
+            "Failed to execute 'observe' on 'MutationObserver': The options object may only set 'attributeFilter' when 'attributes' is true or not present.",
+        );
+        return;
+    }
+    if cdov && !eff_cd {
+        throw_type_error(
+            scope,
+            "Failed to execute 'observe' on 'MutationObserver': The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.",
+        );
+        return;
+    }
+    let subtree = opt_prop(scope, opts, "subtree").boolean_value(scope);
     let filter_str = match af_arr {
         Some(arr) => {
             let mut parts_s: Vec<String> = Vec::with_capacity(arr.length() as usize);
@@ -810,7 +847,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
                     parts_s.push(el.to_rust_string_lossy(scope));
                 }
             }
-            parts_s.join(",")
+            format!("\x01{}", parts_s.join("\0"))
         }
         None => String::new(),
     };
@@ -1000,15 +1037,10 @@ unsafe extern "C" fn cb_mo_arm(info: *const FunctionCallbackInfo) {
     if !armed {
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, global, "__moFlushArmed", tr.into());
-        if let (Some(prom_ctor), Some(flush_fn)) = (
-            get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, global, "__moFlush"),
-        ) {
-            if let Some(p) = call_method(scope, prom_ctor, "resolve", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, p, "then", &[flush_fn]);
-            }
+        if let Some(flush_fn) = get_prop(scope, global, "__moFlush")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            scope.enqueue_microtask(flush_fn);
         }
     }
 }

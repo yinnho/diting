@@ -363,12 +363,14 @@ impl DomTree {
         // relationship.
         for &id in &nodes_to_remove {
             if let Some(root) = inner.shadow_roots.remove(&id) {
+                inner.shadow_root_flags.remove(&id);
                 if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
                     inner.shadow_roots_by_host.remove(&root.host);
                 }
             }
             if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
                 inner.shadow_roots.remove(&root_id);
+                inner.shadow_root_flags.remove(&root_id);
             }
         }
 
@@ -394,6 +396,11 @@ impl DomTree {
                 inner.scroll_offsets.remove(&id);
                 inner.open_popovers.remove(&id);
                 inner.defined_custom_elements.remove(&id);
+                inner.shadow_root_flags.remove(&id);
+                inner.manual_slot_assignments.remove(&id);
+                for assigned in inner.manual_slot_assignments.values_mut() {
+                    assigned.retain(|&n| n != id);
+                }
             }
         }
     }

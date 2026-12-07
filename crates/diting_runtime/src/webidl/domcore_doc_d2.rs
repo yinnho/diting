@@ -627,7 +627,8 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
-    let src = if deep {
+    let has_de = get_prop(tc, this, "documentElement").is_some_and(|v| v.is_object());
+    let src = if deep && has_de {
         get_prop(tc, this, "documentElement")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|de| get_prop(tc, de, "outerHTML"))
@@ -649,6 +650,13 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
         tc.reset();
         rv.set_null();
     } else if let Some(d) = res {
+        if !deep || !has_de {
+            if let Ok(doc_o) = Local::<v8::Object>::try_from(d) {
+                if let Some(de) = get_prop(tc, doc_o, "documentElement").filter(|v| v.is_object()) {
+                    let _ = call_method(tc, doc_o, "removeChild", &[de]);
+                }
+            }
+        }
         rv.set(d);
     } else {
         rv.set_null();

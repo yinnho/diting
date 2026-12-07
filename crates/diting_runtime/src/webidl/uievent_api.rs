@@ -335,7 +335,12 @@ unsafe extern "C" fn cb_uievent_slot_getter(info: *const FunctionCallbackInfo) {
         return;
     };
     if let Some(v) = s.get(scope, fk) {
-        ReturnValue::from_function_callback_info(info).set(v);
+        let out = if fk.to_rust_string_lossy(scope) == "relatedTarget" {
+            super::event_hooks_d1j::retarget_value_for_event(scope, args.this(), v)
+        } else {
+            v
+        };
+        ReturnValue::from_function_callback_info(info).set(out);
     }
 }
 

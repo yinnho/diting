@@ -291,12 +291,19 @@ impl DomTree {
                     }
                 }
                 NodeData::Text { contents } => {
+                    let scripting_enabled = self.is_scripting_enabled();
                     let parent_is_raw = node
                         .parent
                         .and_then(|pid| {
                             self.with_node(pid, |p| {
                                 p.as_element()
-                                    .map(|name| is_raw_text_element(name.local.as_str()))
+                                    .map(|name| {
+                                        name.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                                            && is_raw_text_element(
+                                                name.local.as_str(),
+                                                scripting_enabled,
+                                            )
+                                    })
                                     .unwrap_or(false)
                             })
                         })
@@ -407,6 +414,7 @@ fn escape_text(s: &str, buf: &mut String) {
             '&' => buf.push_str("&amp;"),
             '<' => buf.push_str("&lt;"),
             '>' => buf.push_str("&gt;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
             _ => buf.push(c),
         }
     }
@@ -417,6 +425,7 @@ fn escape_attr(s: &str, buf: &mut String) {
         match c {
             '&' => buf.push_str("&amp;"),
             '"' => buf.push_str("&quot;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
             _ => buf.push(c),
         }
     }
@@ -446,8 +455,11 @@ fn is_void_element(tag: &str) -> bool {
     )
 }
 
-fn is_raw_text_element(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "textarea" | "title")
+fn is_raw_text_element(tag: &str, scripting_enabled: bool) -> bool {
+    matches!(
+        tag,
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+    ) || (tag == "noscript" && scripting_enabled)
 }
 
 #[cfg(test)]

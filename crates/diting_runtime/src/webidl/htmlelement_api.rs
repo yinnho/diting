@@ -198,7 +198,7 @@ unsafe extern "C" fn cb_on_set(info: *const FunctionCallbackInfo) {
     store.set(scope, name_v, val);
 }
 
-// Constant getters: 0=null, 1=0, 2=1
+// Constant getters: 0=null, 1=0, 2=1, 3=Element.assignedSlot
 pub(super) unsafe extern "C" fn cb_const_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -208,6 +208,34 @@ pub(super) unsafe extern "C" fn cb_const_get(info: *const FunctionCallbackInfo) 
     let v: Local<v8::Value> = match tag {
         1 => v8::Integer::new(scope, 0).into(),
         2 => v8::Integer::new(scope, 1).into(),
+        3 => {
+            let global = scope.get_current_context().global(scope);
+            if !is_instance_of_global(scope, global, args.this().into(), "Element") {
+                super::convert::illegal_invocation(scope);
+                return;
+            }
+            super::domcore_node_d2::nid_i32(scope, args.this())
+                .and_then(|nid| {
+                    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
+                    let cmd = super::blob_form_d1e::v8_str(scope, "assigned_slot_open");
+                    let ns = super::blob_form_d1e::v8_str(scope, &nid.to_string());
+                    let emp = super::blob_form_d1e::v8_str(scope, "");
+                    let raw = super::blob_form_d1e::call_method(
+                        scope,
+                        ops,
+                        "op_dom",
+                        &[cmd.into(), ns.into(), emp.into()],
+                    )?;
+                    let slot_nid = raw.to_rust_string_lossy(scope).parse::<i32>().ok()?;
+                    if slot_nid < 0 {
+                        return None;
+                    }
+                    let sv = v8::Integer::new(scope, slot_nid);
+                    let w = super::domcore_node_d2::wrap_node(scope, global, sv.into());
+                    (!w.is_null_or_undefined() && w.boolean_value(scope)).then_some(w)
+                })
+                .unwrap_or_else(|| v8::null(scope).into())
+        }
         _ => v8::null(scope).into(),
     };
     ReturnValue::from_function_callback_info(info).set(v);

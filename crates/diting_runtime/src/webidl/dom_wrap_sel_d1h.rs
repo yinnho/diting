@@ -251,6 +251,76 @@ fn wrap_impl<'s>(
                 .and_then(|c| c.new_instance(scope, &[mint, nid, nm]))
                 .map(Into::into)
         }
+        11 => {
+            let host_s = ops
+                .and_then(|o| {
+                    let cmd = v8_str(scope, "shadow_host_of");
+                    let ns = nid.to_string(scope).unwrap_or_else(|| v8_str(scope, "-1"));
+                    let emp = v8_str(scope, "");
+                    call_method(scope, o, "op_dom", &[cmd.into(), ns.into(), emp.into()])
+                })
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "-1".to_string());
+            if let Some(host_nid) = host_s.parse::<i32>().ok().filter(|&n| n >= 0) {
+                let host_v = v8::Integer::new(scope, host_nid);
+                let host_obj = wrap_impl(scope, global, state, host_v.into());
+                let info_s = ops
+                    .and_then(|o| {
+                        let cmd = v8_str(scope, "shadow_root_of");
+                        let hs = v8_str(scope, &host_nid.to_string());
+                        let emp = v8_str(scope, "");
+                        call_method(scope, o, "op_dom", &[cmd.into(), hs.into(), emp.into()])
+                    })
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let mut fields = info_s.split('|');
+                let _ = fields.next();
+                let mode_str = fields.next().unwrap_or("open");
+                let del_f = fields.next() == Some("1");
+                let clon = fields.next() == Some("1");
+                let ser = fields.next() == Some("1");
+                let slot_a = fields.next().unwrap_or("named");
+                let sr_ctor = get_prop(
+                    scope,
+                    global,
+                    super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY,
+                )
+                .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
+                .or_else(|| get_prop(scope, global, "ShadowRoot"))
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                sr_ctor.and_then(|ctor| {
+                    let opts = v8::Object::new(scope);
+                    let mv = v8_str(scope, mode_str);
+                    let sv = v8_str(scope, slot_a);
+                    let df = v8::Boolean::new(scope, del_f);
+                    let cl = v8::Boolean::new(scope, clon);
+                    let sr = v8::Boolean::new(scope, ser);
+                    set_prop(scope, opts, "mode", mv.into());
+                    set_prop(scope, opts, "slotAssignment", sv.into());
+                    set_prop(scope, opts, "delegatesFocus", df.into());
+                    set_prop(scope, opts, "clonable", cl.into());
+                    set_prop(scope, opts, "serializable", sr.into());
+                    let sr_obj = ctor.new_instance(scope, &[nid, host_obj, opts.into()])?;
+                    if let Ok(ho) = Local::<v8::Object>::try_from(host_obj) {
+                        super::htmlelem_core_d2::def_own_hidden(
+                            scope,
+                            ho,
+                            "_shadowRoot",
+                            sr_obj.into(),
+                        );
+                    }
+                    Some(sr_obj.into())
+                })
+            } else {
+                let mint = get_prop(scope, global, "__diting_ctorMint")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                intrinsic_dom_ctor(scope, global, 1, "DocumentFragment")
+                    .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                    .map(Into::into)
+            }
+        }
         _ => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());

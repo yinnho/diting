@@ -30,9 +30,11 @@ pub(crate) struct MoOptions {
     attribute_filter: Option<Vec<String>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct MoTarget {
     nid: NodeId,
     options: MoOptions,
+    transient: bool,
 }
 
 /// One queued mutation as one observer sees it: the mutation facts plus
@@ -45,6 +47,7 @@ pub(crate) struct MoRecord {
     added: Vec<NodeId>,
     removed: Vec<NodeId>,
     attr_name: Option<String>,
+    attr_ns: Option<String>,
     eff_old: Option<String>,
     prev: Option<NodeId>,
     next: Option<NodeId>,
@@ -80,30 +83,21 @@ fn parse_csv_nids(csv: &str) -> Vec<NodeId> {
 }
 
 fn record_json(r: &MoRecord) -> String {
-    let nids = |v: &[NodeId]| {
-        v.iter()
-            .map(|n| n.raw().to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    format!(
-        "{{\"seq\":{},\"type\":\"{}\",\"target\":{},\"added\":[{}],\"removed\":[{}],\"attr\":{},\"old\":{},\"prev\":{},\"next\":{}}}",
-        r.seq,
-        r.kind,
-        r.target.raw(),
-        nids(&r.added),
-        nids(&r.removed),
-        r.attr_name
-            .as_ref()
-            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
-            .unwrap_or_else(|| "null".into()),
-        r.eff_old
-            .as_ref()
-            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
-            .unwrap_or_else(|| "null".into()),
-        r.prev.map(|n| n.raw().to_string()).unwrap_or_else(|| "null".into()),
-        r.next.map(|n| n.raw().to_string()).unwrap_or_else(|| "null".into()),
-    )
+    let added: Vec<u32> = r.added.iter().map(|n| n.raw()).collect();
+    let removed: Vec<u32> = r.removed.iter().map(|n| n.raw()).collect();
+    serde_json::to_string(&serde_json::json!({
+        "seq": r.seq,
+        "type": r.kind,
+        "target": r.target.raw(),
+        "added": added,
+        "removed": removed,
+        "attr": r.attr_name,
+        "ns": r.attr_ns,
+        "old": r.eff_old,
+        "prev": r.prev.map(|n| n.raw()),
+        "next": r.next.map(|n| n.raw()),
+    }))
+    .unwrap_or_else(|_| "null".into())
 }
 
 #[diting_op]
@@ -137,6 +131,17 @@ pub(super) fn op_mo_observe(
     let shared = state.borrow::<SharedState>().clone();
     let st = shared.borrow();
     let mut reg = st.mo_registry.borrow_mut();
+    let attribute_filter = if let Some(rest) = filter.strip_prefix('\x01') {
+        if rest.is_empty() {
+            Some(Vec::new())
+        } else {
+            Some(rest.split('\0').map(|s| s.to_string()).collect())
+        }
+    } else if filter.is_empty() {
+        None
+    } else {
+        Some(filter.split(',').map(|s| s.to_string()).collect())
+    };
     let options = MoOptions {
         child_list,
         attributes,
@@ -144,11 +149,7 @@ pub(super) fn op_mo_observe(
         subtree,
         attribute_old_value: attr_old,
         character_data_old_value: cd_old,
-        attribute_filter: if filter.is_empty() {
-            None
-        } else {
-            Some(filter.split(',').map(|s| s.to_string()).collect())
-        },
+        attribute_filter,
     };
     let entry = reg
         .observers
@@ -170,7 +171,11 @@ pub(super) fn op_mo_observe(
     };
     let nid = NodeId::new(target);
     obs.targets.retain(|t| t.nid != nid);
-    obs.targets.push(MoTarget { nid, options });
+    obs.targets.push(MoTarget {
+        nid,
+        options,
+        transient: false,
+    });
     reg.observers.len() as i32
 }
 
@@ -256,33 +261,48 @@ pub(crate) fn mo_emit(
     prev: Option<NodeId>,
     next: Option<NodeId>,
 ) -> bool {
+    mo_emit_with_ns(
+        st,
+        dom,
+        kind_static,
+        target,
+        added,
+        removed,
+        attr_name,
+        None,
+        old,
+        prev,
+        next,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mo_emit_with_ns(
+    st: &super::JsState,
+    dom: &diting_dom::DomTree,
+    kind_static: &'static str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    attr_name: Option<&str>,
+    attr_ns: Option<&str>,
+    old: Option<String>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+) -> bool {
     let mut reg = st.mo_registry.borrow_mut();
     if reg.observers.is_empty() {
         return false;
     }
-    // Ancestor nids of the mutation target, collected at most once and
-    // shared by every subtree root — one parent walk per mutation.
+    let norm_ns = attr_ns.filter(|s| !s.is_empty());
     let mut chain: Option<Vec<NodeId>> = None;
     let mut matched_any = false;
     let seq = reg.seq.get();
     for (_, obs) in reg.observers.iter_mut() {
-        let mut eff_old: Option<Option<String>> = None;
+        let mut matched_obs = false;
+        let mut wants_old = false;
+        let mut new_transients: Vec<MoTarget> = Vec::new();
         for t in &obs.targets {
-            let wants = match kind_static {
-                "attributes" => {
-                    t.options.attributes
-                        && match (&t.options.attribute_filter, attr_name) {
-                            (Some(f), Some(a)) => f.iter().any(|x| x == a),
-                            (Some(_), None) => false,
-                            (None, _) => true,
-                        }
-                }
-                "characterData" => t.options.character_data,
-                _ => t.options.child_list,
-            };
-            if !wants {
-                continue;
-            }
             let direct = t.nid == target;
             let in_subtree = if !direct && t.options.subtree {
                 if chain.is_none() {
@@ -298,16 +318,46 @@ pub(crate) fn mo_emit(
             } else {
                 false
             };
-            if direct || in_subtree {
-                eff_old = Some(match kind_static {
-                    "attributes" if t.options.attribute_old_value => old.clone(),
-                    "characterData" if t.options.character_data_old_value => old.clone(),
-                    _ => None,
-                });
-                break;
+            if !direct && !in_subtree {
+                continue;
+            }
+            if kind_static == "childList" && !removed.is_empty() && t.options.subtree {
+                for &rem in removed {
+                    if !obs.targets.iter().any(|et| et.nid == rem)
+                        && !new_transients.iter().any(|nt| nt.nid == rem)
+                    {
+                        new_transients.push(MoTarget {
+                            nid: rem,
+                            options: t.options.clone(),
+                            transient: true,
+                        });
+                    }
+                }
+            }
+            let wants = match kind_static {
+                "attributes" => {
+                    t.options.attributes
+                        && match (&t.options.attribute_filter, attr_name) {
+                            (Some(f), Some(a)) => norm_ns.is_none() && f.iter().any(|x| x == a),
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        }
+                }
+                "characterData" => t.options.character_data,
+                _ => t.options.child_list,
+            };
+            if !wants {
+                continue;
+            }
+            matched_obs = true;
+            match kind_static {
+                "attributes" if t.options.attribute_old_value => wants_old = true,
+                "characterData" if t.options.character_data_old_value => wants_old = true,
+                _ => {}
             }
         }
-        if let Some(eff) = eff_old {
+        obs.targets.extend(new_transients);
+        if matched_obs {
             matched_any = true;
             obs.queue.push(MoRecord {
                 seq,
@@ -316,7 +366,8 @@ pub(crate) fn mo_emit(
                 added: added.to_vec(),
                 removed: removed.to_vec(),
                 attr_name: attr_name.map(|a| a.to_string()),
-                eff_old: eff,
+                attr_ns: norm_ns.map(|s| s.to_string()),
+                eff_old: if wants_old { old.clone() } else { None },
                 prev,
                 next,
             });
@@ -340,6 +391,7 @@ pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
     let mut out = String::from("[");
     let mut first = true;
     for (id, obs) in reg.observers.iter_mut() {
+        obs.targets.retain(|t| !t.transient);
         if obs.queue.is_empty() {
             continue;
         }

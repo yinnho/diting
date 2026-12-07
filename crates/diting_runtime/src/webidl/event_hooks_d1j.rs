@@ -189,6 +189,212 @@ unsafe extern "C" fn cb_eh_report(info: *const FunctionCallbackInfo) {
     let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
 }
 
+fn shadow_host_of_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if super::domcore_node_d2::is_native_shadow_root(scope, global, obj.into()) {
+        if let Some(h) =
+            get_prop(scope, obj, "_host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return Some(h);
+        }
+    }
+    let nid = super::domcore_node_d2::nid_i32(scope, obj)?;
+    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
+    let cmd = v8_str(scope, "shadow_host_of");
+    let ns = v8_str(scope, &nid.to_string());
+    let emp = v8_str(scope, "");
+    let host_nid = call_method(scope, ops, "op_dom", &[cmd.into(), ns.into(), emp.into()])?
+        .to_rust_string_lossy(scope)
+        .parse::<i32>()
+        .ok()?;
+    if host_nid < 0 {
+        return None;
+    }
+    let hv = v8::Integer::new(scope, host_nid);
+    Local::<v8::Object>::try_from(super::domcore_node_d2::wrap_node(scope, global, hv.into())).ok()
+}
+
+fn tree_scope_root_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if node.strict_equals(global.into()) {
+        if let Some(doc) =
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return doc;
+        }
+        return node;
+    }
+    let mut cur = node;
+    for _ in 0..4096 {
+        if shadow_host_of_obj(scope, global, cur).is_some() {
+            return cur;
+        }
+        let Some(pn) = get_prop(scope, cur, "parentNode")
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return cur;
+        };
+        cur = pn;
+    }
+    cur
+}
+
+fn can_access_shadow_root<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    current_target: Local<'s, v8::Object>,
+    shadow_root: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur_root = tree_scope_root_obj(scope, global, current_target);
+    for _ in 0..256 {
+        if cur_root.strict_equals(shadow_root.into()) {
+            return true;
+        }
+        let Some(host) = shadow_host_of_obj(scope, global, cur_root) else {
+            return false;
+        };
+        cur_root = tree_scope_root_obj(scope, global, host);
+    }
+    false
+}
+
+pub(crate) fn path_has_shadow_root(
+    scope: &mut v8::PinScope<'_, '_>,
+    path: &[Local<'_, v8::Object>],
+) -> bool {
+    let global = scope.get_current_context().global(scope);
+    path.iter()
+        .any(|o| shadow_host_of_obj(scope, global, *o).is_some())
+}
+
+pub(crate) fn retarget_for_current<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    orig_target: Local<'s, v8::Object>,
+    current_target: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    let global = scope.get_current_context().global(scope);
+    let mut candidate = orig_target;
+    for _ in 0..256 {
+        let root = tree_scope_root_obj(scope, global, candidate);
+        let Some(host) = shadow_host_of_obj(scope, global, root) else {
+            return candidate;
+        };
+        if can_access_shadow_root(scope, global, current_target, root) {
+            return candidate;
+        }
+        candidate = host;
+    }
+    candidate
+}
+
+pub(crate) fn retarget_value_for_event<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ev_obj: Local<'_, v8::Object>,
+    val: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Ok(vo) = Local::<v8::Object>::try_from(val) else {
+        return val;
+    };
+    if val.is_null() {
+        return val;
+    }
+    let anchor = get_prop(scope, ev_obj, "currentTarget")
+        .filter(|v| !v.is_null_or_undefined())
+        .or_else(|| get_prop(scope, ev_obj, "target").filter(|v| !v.is_null_or_undefined()));
+    let Some(ct) = anchor.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+        return val;
+    };
+    retarget_for_current(scope, vo, ct).into()
+}
+
+pub(crate) fn should_suppress_related_target_at<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ev_obj: Local<'_, v8::Object>,
+    orig_target: Local<'s, v8::Object>,
+    current_target: Local<'s, v8::Object>,
+) -> bool {
+    let Some(rel_obj) = get_prop(scope, ev_obj, "relatedTarget")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    if orig_target.strict_equals(rel_obj.into()) {
+        return false;
+    }
+    let rt_t = retarget_for_current(scope, orig_target, current_target);
+    let rt_r = retarget_for_current(scope, rel_obj, current_target);
+    rt_t.strict_equals(rt_r.into())
+}
+
+pub(crate) fn visible_composed_path_for_current<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    path: &[Local<'s, v8::Object>],
+    current_target: Local<'s, v8::Object>,
+) -> Local<'s, v8::Array> {
+    let global = scope.get_current_context().global(scope);
+    let mut hidden_closed_roots: Vec<Local<'s, v8::Object>> = Vec::new();
+    for &entry in path {
+        if shadow_host_of_obj(scope, global, entry).is_some() {
+            let is_closed = get_prop(scope, entry, "_mode")
+                .map(|v| v.to_rust_string_lossy(scope) == "closed")
+                .unwrap_or(false);
+            if is_closed && !can_access_shadow_root(scope, global, current_target, entry) {
+                hidden_closed_roots.push(entry);
+            }
+        }
+    }
+    if hidden_closed_roots.is_empty() {
+        let elems: Vec<Local<v8::Value>> = path.iter().map(|o| (*o).into()).collect();
+        return v8::Array::new_with_elements(scope, &elems);
+    }
+    let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(path.len());
+    'outer: for &entry in path {
+        let mut r = tree_scope_root_obj(scope, global, entry);
+        for _ in 0..256 {
+            if hidden_closed_roots
+                .iter()
+                .any(|cr| r.strict_equals((*cr).into()))
+            {
+                continue 'outer;
+            }
+            let Some(host) = shadow_host_of_obj(scope, global, r) else {
+                break;
+            };
+            r = tree_scope_root_obj(scope, global, host);
+        }
+        elems.push(entry.into());
+    }
+    v8::Array::new_with_elements(scope, &elems)
+}
+
+fn light_tree_contains(
+    scope: &mut v8::PinScope<'_, '_>,
+    ancestor: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let Some(c) = cur else {
+            return false;
+        };
+        if c.strict_equals(ancestor.into()) {
+            return true;
+        }
+        cur = get_prop(scope, c, "parentNode")
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    false
+}
+
 unsafe extern "C" fn cb_eh_parent(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -199,6 +405,7 @@ unsafe extern "C" fn cb_eh_parent(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let target = args.get(0);
     let ev = args.get(1);
+    let orig_target = args.get(2);
 
     if let Some(hop) = get_prop(scope, global, "__diting_etParents")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -229,11 +436,59 @@ unsafe extern "C" fn cb_eh_parent(info: *const FunctionCallbackInfo) {
         rv.set(v8::null(scope).into());
         return;
     };
+    // 1. Slottable routing: if `tobj` is assigned to a `<slot>` (open or closed
+    // shadow root), route through `<slot>` before walking `parentNode` (WHATWG
+    // DOM §2.9 & Moli `build_propagation_path`).
+    if let Some(nid) = super::domcore_node_d2::nid_i32(scope, tobj) {
+        let nt = get_prop(scope, tobj, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt == 1 || nt == 3 {
+            if let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) {
+                let cmd = v8_str(scope, "assigned_slot");
+                let ns = v8_str(scope, &nid.to_string());
+                let emp = v8_str(scope, "");
+                if let Some(slot_nid) =
+                    call_method(scope, ops, "op_dom", &[cmd.into(), ns.into(), emp.into()])
+                        .and_then(|v| v.to_rust_string_lossy(scope).parse::<i32>().ok())
+                        .filter(|&id| id >= 0)
+                {
+                    let sv = v8::Integer::new(scope, slot_nid);
+                    let slot_obj = super::domcore_node_d2::wrap_node(scope, global, sv.into());
+                    if !slot_obj.is_null_or_undefined() && slot_obj.boolean_value(scope) {
+                        rv.set(slot_obj);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    // 2. Ordinary tree parent.
     if let Some(pn) = get_prop(scope, tobj, "parentNode") {
         if pn.boolean_value(scope) {
             rv.set(pn);
             return;
         }
+    }
+    // 3. ShadowRoot -> host crossing gated by `event.composed` or light-tree
+    // containment of `orig_target` (slotted light child exiting back to host).
+    if let Some(host) = shadow_host_of_obj(scope, global, tobj) {
+        let composed = Local::<v8::Object>::try_from(ev)
+            .ok()
+            .and_then(|e| get_prop(scope, e, "composed"))
+            .is_some_and(|v| v.boolean_value(scope));
+        if composed {
+            rv.set(host.into());
+            return;
+        }
+        if let Ok(orig_obj) = Local::<v8::Object>::try_from(orig_target) {
+            if light_tree_contains(scope, host, orig_obj) {
+                rv.set(host.into());
+                return;
+            }
+        }
+        rv.set(v8::null(scope).into());
+        return;
     }
     let is_load = Local::<v8::Object>::try_from(ev)
         .ok()

@@ -7,9 +7,14 @@ pub mod tree_sink;
 pub use export::{
     DomExportOptions, EmbeddedDoc, EmbeddedDocProvider, ExportResult, FrameInlineMode,
 };
-pub use tree::{AttachShadowError, DomReadView, DomTree, NodeData, NodeId, ShadowRootMode};
+pub use tree::{
+    is_valid_custom_element_name, is_valid_shadow_host_local_name, AttachShadowError, DomReadView,
+    DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode,
+};
 pub use tree_sink::{
-    parse_fragment, parse_fragment_with_context, parse_html, parse_template_fragment,
+    parse_fragment, parse_fragment_with_context, parse_fragment_with_options,
+    parse_fragment_without_dsd, parse_fragment_without_dsd_with_context, parse_html,
+    parse_html_with_options, parse_template_fragment, parse_template_fragment_without_dsd,
 };
 
 #[cfg(test)]

@@ -91,10 +91,7 @@ pub(super) fn get_state<'s>(
     get_slot(scope, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
 }
 
-pub(super) fn is_valid_ce_name(name: &str) -> bool {
-    if CE_RESERVED.contains(&name) {
-        return false;
-    }
+pub(crate) fn is_valid_ce_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -104,21 +101,17 @@ pub(super) fn is_valid_ce_name(name: &str) -> bool {
     }
     let mut saw_hyphen = false;
     for c in chars {
-        if c == '-' {
-            saw_hyphen = true;
-            continue;
-        }
-        let ok = c.is_ascii_lowercase()
-            || c.is_ascii_digit()
-            || c == '.'
-            || c == '_'
-            || c == '\u{00B7}'
-            || ('\u{00C0}'..='\u{FFFF}').contains(&c);
-        if !ok {
+        if c.is_ascii_uppercase() {
             return false;
         }
+        if matches!(c, '\0' | '\t' | '\n' | '\u{000C}' | '\r' | ' ' | '/' | '>') {
+            return false;
+        }
+        if c == '-' {
+            saw_hyphen = true;
+        }
     }
-    saw_hyphen
+    saw_hyphen && !CE_RESERVED.contains(&name)
 }
 
 pub(super) fn is_constructor_ce(
@@ -398,11 +391,14 @@ pub(super) fn upgrade_element(
     let nid = get_prop(scope, el, "_nid")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0) as i64;
-    if ce_get(scope, global, nid).0 {
+    if ce_get(scope, global, nid).0
+        || get_prop(scope, el, "_ceFailed").is_some_and(|v| v.boolean_value(scope))
+    {
         return;
     }
     ce_set_upgraded(scope, global, slot, el, Some(reg));
     v8::tc_scope!(let tc, scope);
+    let orig_proto = el.get_prototype(tc);
     if let Ok(cls_obj) = Local::<v8::Object>::try_from(cls) {
         if let Some(proto) = get_prop(tc, cls_obj, "prototype") {
             let _ = el.set_prototype(tc, proto);
@@ -414,6 +410,7 @@ pub(super) fn upgrade_element(
     if let Some(st) = get_state(tc, slot) {
         st.set_index(tc, ST_UPGRADE_TARGET, el.into());
     }
+    let mut ctor_err: Option<Local<v8::Value>> = None;
     {
         v8::tc_scope!(let inner_tc, tc);
         if let Some(refl) = get_prop(inner_tc, global, "Reflect")
@@ -423,11 +420,25 @@ pub(super) fn upgrade_element(
             let _ = call_method(inner_tc, refl, "construct", &[cls, empty.into()]);
         }
         if inner_tc.has_caught() {
+            ctor_err = inner_tc.exception();
             inner_tc.reset();
         }
     }
     if let Some(st) = get_state(tc, slot) {
         st.set_index(tc, ST_UPGRADE_TARGET, prev);
+    }
+    if let Some(ex) = ctor_err {
+        ce_set(tc, global, nid, false, false, None);
+        if let Some(op) = orig_proto {
+            let _ = el.set_prototype(tc, op);
+        }
+        let bt = v8::Boolean::new(tc, true);
+        super::htmlelem_core_d2::def_own_hidden(tc, el, "_ceFailed", bt.into());
+        let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
     }
 
     let cmd = v8_str(tc, "ce_upgrade_attrs");

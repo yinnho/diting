@@ -429,12 +429,91 @@ unsafe extern "C" fn cb_sr_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_sr_inner_html_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let val = args.get(0);
+fn flush_slotchange_cb(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let global = scope.get_current_context().global(scope);
+    let bf = v8::Boolean::new(scope, false);
+    let arm_k: Local<Name> = v8_str(scope, "__diting_slotChangeArmed").into();
+    let _ = global.set(scope, arm_k.into(), bf.into());
+    let Some(set_obj) = get_prop(scope, global, "__diting_pendingSlotChange")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    else {
+        return;
+    };
+    let arr = set_obj.as_array(scope);
+    set_obj.clear();
+    let Some(ev_ctor) =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let ty = v8_str(scope, "slotchange");
+    for i in 0..arr.length() {
+        let Some(nid_v) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Some(slot_obj) = call_global(scope, global, "_wrap", &[nid_v])
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let init = v8::Object::new(scope);
+        let bt = v8::Boolean::new(scope, true);
+        let bk: Local<Name> = v8_str(scope, "bubbles").into();
+        let _ = init.set(scope, bk.into(), bt.into());
+        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into(), init.into()]) {
+            let _ = call_method(scope, slot_obj, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+pub(crate) fn enqueue_slotchange_nids(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sc_val: Local<'_, v8::Value>,
+) {
+    let Ok(sc_arr) = Local::<v8::Array>::try_from(sc_val) else {
+        return;
+    };
+    if sc_arr.length() == 0 {
+        return;
+    }
+    let set_obj = match get_prop(scope, global, "__diting_pendingSlotChange")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        Some(s) => s,
+        None => {
+            let s = v8::Set::new(scope);
+            def_own_hidden(scope, global, "__diting_pendingSlotChange", s.into());
+            s
+        }
+    };
+    for i in 0..sc_arr.length() {
+        if let Some(v) = sc_arr.get_index(scope, i) {
+            let _ = set_obj.add(scope, v);
+        }
+    }
+    let armed =
+        get_prop(scope, global, "__diting_slotChangeArmed").is_some_and(|v| v.boolean_value(scope));
+    if !armed {
+        let bt = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, global, "__diting_slotChangeArmed", bt.into());
+        if let Some(cb) = v8::Function::new(scope, flush_slotchange_cb) {
+            scope.enqueue_microtask(cb);
+        }
+    }
+}
+
+fn set_sr_html_and_notify(
+    scope: &mut v8::PinScope<'_, '_>,
+    cmd_name: &str,
+    this: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
     let sv = if val.is_null_or_undefined() {
         v8_str(scope, "")
     } else {
@@ -444,8 +523,24 @@ unsafe extern "C" fn cb_sr_inner_html_set(info: *const FunctionCallbackInfo) {
         s
     };
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
-    let _ = dom_checked(scope, global, "set_inner_html", nid, Some(sv.into()));
+    let nid = nid_val(scope, this);
+    let cmd = v8_str(scope, cmd_name);
+    if let Some(ndr_v) = call_global(scope, global, "_domParse", &[cmd.into(), nid, sv.into()]) {
+        if let Ok(ndr) = Local::<v8::Object>::try_from(ndr_v) {
+            if let Some(sc) = get_prop(scope, ndr, "sc").filter(|v| v.is_array()) {
+                enqueue_slotchange_nids(scope, global, sc);
+            }
+        }
+    }
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
+}
+
+unsafe extern "C" fn cb_sr_inner_html_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    set_sr_html_and_notify(scope, "set_inner_html", args.this(), args.get(0));
 }
 
 unsafe extern "C" fn cb_sr_clone_node(info: *const FunctionCallbackInfo) {
@@ -463,17 +558,7 @@ unsafe extern "C" fn cb_sr_set_html_unsafe(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let val = args.get(0);
-    let sv = if val.is_null_or_undefined() {
-        v8_str(scope, "")
-    } else {
-        let Some(s) = val.to_string(scope) else {
-            return;
-        };
-        s
-    };
-    let ik: Local<Name> = v8_str(scope, "innerHTML").into();
-    let _ = args.this().set(scope, ik.into(), sv.into());
+    set_sr_html_and_notify(scope, "set_html_unsafe", args.this(), args.get(0));
 }
 
 unsafe extern "C" fn cb_sr_get_html(info: *const FunctionCallbackInfo) {
@@ -482,7 +567,13 @@ unsafe extern "C" fn cb_sr_get_html(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(v) = get_prop(scope, args.this(), "innerHTML") {
+    let global = scope.get_current_context().global(scope);
+    if let Some(v) = super::domcore_elem_d2::get_node_html_with_options_native(
+        scope,
+        global,
+        args.this(),
+        args.get(0),
+    ) {
         rv.set(v);
     }
 }

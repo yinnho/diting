@@ -25,6 +25,77 @@ pub struct ShadowRoot {
     pub mode: ShadowRootMode,
 }
 
+/// Initialization flags recorded on a native shadow root (`attachShadow` /
+/// declarative `<template shadowrootmode>`), mirroring Moli's `ShadowRootInit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShadowRootFlags {
+    pub delegates_focus: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    pub manual_slots: bool,
+}
+
+const RESERVED_CUSTOM_ELEMENT_NAMES: &[&str] = &[
+    "annotation-xml",
+    "color-profile",
+    "font-face",
+    "font-face-src",
+    "font-face-uri",
+    "font-face-format",
+    "font-face-name",
+    "missing-glyph",
+];
+
+/// WHATWG HTML "valid custom element name" (refreshed 2022 production,
+/// aligned with Moli's `moli_dom::custom_elements::is_valid_custom_element_name`).
+pub fn is_valid_custom_element_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let mut has_hyphen = false;
+    for ch in chars {
+        if ch.is_ascii_uppercase() {
+            return false;
+        }
+        if matches!(ch, '\0' | '\t' | '\n' | '\u{000C}' | '\r' | ' ' | '/' | '>') {
+            return false;
+        }
+        if ch == '-' {
+            has_hyphen = true;
+        }
+    }
+    has_hyphen && !RESERVED_CUSTOM_ELEMENT_NAMES.contains(&name)
+}
+
+/// WHATWG DOM §4.8 `attachShadow` / HTML §13.2.6.4.7 declarative shadow host allowlist.
+pub fn is_valid_shadow_host_local_name(local: &str) -> bool {
+    matches!(
+        local,
+        "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "div"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "main"
+            | "nav"
+            | "p"
+            | "section"
+            | "span"
+    ) || is_valid_custom_element_name(local)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachShadowError {
     HostIsNotElement,
@@ -144,6 +215,40 @@ impl DomTree {
 
     pub fn shadow_root_info(&self, root: NodeId) -> Option<ShadowRoot> {
         self.inner.borrow().shadow_roots.get(&root).copied()
+    }
+
+    pub fn shadow_root_flags(&self, root: NodeId) -> ShadowRootFlags {
+        self.inner
+            .borrow()
+            .shadow_root_flags
+            .get(&root)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn set_shadow_root_flags(&self, root: NodeId, flags: ShadowRootFlags) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.shadow_roots.contains_key(&root) {
+            inner.shadow_root_flags.insert(root, flags);
+        }
+    }
+
+    pub fn is_scripting_enabled(&self) -> bool {
+        self.inner.borrow().scripting_enabled
+    }
+
+    pub fn set_scripting_enabled(&self, enabled: bool) {
+        self.inner.borrow_mut().scripting_enabled = enabled;
+    }
+
+    pub fn is_valid_shadow_host_element(&self, host: NodeId) -> bool {
+        self.with_node(host, |n| {
+            n.as_element().is_some_and(|name| {
+                name.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                    && is_valid_shadow_host_local_name(name.local.as_str())
+            })
+        })
+        .unwrap_or(false)
     }
 
     pub fn is_shadow_root(&self, node: NodeId) -> bool {

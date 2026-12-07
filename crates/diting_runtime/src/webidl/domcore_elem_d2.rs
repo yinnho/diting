@@ -211,6 +211,81 @@ pub(crate) fn get_element_inner_html_native<'s>(
     }
 }
 
+pub(crate) fn get_node_html_with_options_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    opts_val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let nid = nid_val(scope, this);
+    if !nid.is_number() {
+        super::convert::illegal_invocation(scope);
+        return None;
+    }
+    let mut serializable = false;
+    let mut explicit_nids = Vec::new();
+    if !opts_val.is_null_or_undefined() {
+        let Ok(opts_obj) = Local::<v8::Object>::try_from(opts_val) else {
+            super::convert::throw_type_error(
+                scope,
+                "Failed to execute 'getHTML': parameter 1 is not of type 'GetHTMLOptions'.",
+            );
+            return None;
+        };
+        serializable = get_prop(scope, opts_obj, "serializableShadowRoots")
+            .is_some_and(|v| v.boolean_value(scope));
+        if let Some(sr_list_v) =
+            get_prop(scope, opts_obj, "shadowRoots").filter(|v| !v.is_null_or_undefined())
+        {
+            let Ok(sr_arr) = Local::<v8::Array>::try_from(sr_list_v) else {
+                super::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'getHTML': 'shadowRoots' must be a sequence of ShadowRoot objects.",
+                );
+                return None;
+            };
+            let sr_ctor = get_prop(scope, global, "ShadowRoot")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            for i in 0..sr_arr.length() {
+                let Some(item) = sr_arr.get_index(scope, i) else {
+                    continue;
+                };
+                let is_sr = sr_ctor
+                    .is_some_and(|c| super::event_hooks_d1j::is_instance_of_ctor(scope, item, c))
+                    || Local::<v8::Object>::try_from(item)
+                        .ok()
+                        .and_then(|o| get_prop(scope, o, "_host"))
+                        .is_some_and(|v| !v.is_null_or_undefined());
+                if !is_sr {
+                    super::convert::throw_type_error(
+                        scope,
+                        "Failed to execute 'getHTML': 'shadowRoots' member is not a ShadowRoot.",
+                    );
+                    return None;
+                }
+                if let Some(rn) = Local::<v8::Object>::try_from(item)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "_nid"))
+                    .and_then(|v| v.uint32_value(scope))
+                {
+                    explicit_nids.push(rn.to_string());
+                }
+            }
+        }
+    }
+    let cmd = v8_str(scope, "get_html");
+    let arg2 = v8_str(
+        scope,
+        &format!("{}|{}", u8::from(serializable), explicit_nids.join(",")),
+    );
+    let res = call_global(scope, global, "_domParse", &[cmd.into(), nid, arg2.into()])?;
+    if res.is_null_or_undefined() {
+        Some(v8_str(scope, "").into())
+    } else {
+        Some(res)
+    }
+}
+
 unsafe extern "C" fn cb_el_inner_html_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -229,6 +304,16 @@ pub(crate) fn set_element_inner_html_native(
     this: Local<'_, v8::Object>,
     html_s: Local<'_, v8::String>,
 ) {
+    set_element_html_native_with_cmd(scope, global, this, html_s, "set_inner_html");
+}
+
+pub(crate) fn set_element_html_native_with_cmd(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    html_s: Local<'_, v8::String>,
+    cmd_name: &str,
+) {
     let nid = nid_val(scope, this);
     if !nid.is_number() {
         super::convert::illegal_invocation(scope);
@@ -245,7 +330,7 @@ pub(crate) fn set_element_inner_html_native(
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let cnid = nid_val(scope, cnt);
-            let cmd = v8_str(scope, "set_inner_html");
+            let cmd = v8_str(scope, cmd_name);
             let _ = call_global(scope, global, "_dom", &[cmd.into(), cnid, html_s.into()]);
         }
         return;
@@ -273,7 +358,7 @@ pub(crate) fn set_element_inner_html_native(
         None
     };
 
-    let cmd = v8_str(scope, "set_inner_html");
+    let cmd = v8_str(scope, cmd_name);
     let Some(ndr_v) = call_global(
         scope,
         global,
@@ -285,6 +370,9 @@ pub(crate) fn set_element_inner_html_native(
     if let Ok(ndr) = Local::<v8::Object>::try_from(ndr_v) {
         if let Some(nd) = get_prop(scope, ndr, "nd").filter(|v| v.is_array()) {
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
+        }
+        if let Some(sc) = get_prop(scope, ndr, "sc").filter(|v| v.is_array()) {
+            super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc);
         }
     }
     if let Some(ps) = pre_scan {
@@ -866,6 +954,9 @@ fn handle_attr_op_result(
     }
     if get_prop(scope, ar, "mo").is_some_and(|v| v.boolean_value(scope)) {
         let _ = call_global(scope, global, "__moArm", &[]);
+    }
+    if let Some(sc) = get_prop(scope, ar, "sc").filter(|v| v.is_array()) {
+        super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc);
     }
     None
 }

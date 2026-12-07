@@ -483,10 +483,25 @@ impl ToV8Object for SetAttrOutcome {
         // object+keystring construction measured SLOWER than the legacy
         // string round trip it replaced (0.7 vs 0.38µs). v8 null crosses
         // free and the JS guards already read it as the legacy "true" case.
-        if w.nd.is_none() && w.ce.is_none() && !w.sh && !w.mo {
+        if w.nd.is_none() && w.ce.is_none() && !w.sh && !w.mo && w.sc.is_none() {
             return Ok(v8::null(scope).into());
         }
         let obj = v8::Object::new(scope);
+        let scv: v8::Local<v8::Value> = match &w.sc {
+            Some(ids) => {
+                let arr = v8::Array::new(scope, ids.len() as i32);
+                for (i, id) in ids.iter().enumerate() {
+                    let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *id).into();
+                    arr.set_index(scope, i as u32, nv)
+                        .ok_or(EncodeError("array set"))?;
+                }
+                arr.into()
+            }
+            None => v8::null(scope).into(),
+        };
+        let sc_k = v8::String::new(scope, "sc").ok_or(EncodeError("key alloc"))?;
+        obj.set(scope, sc_k.into(), scv)
+            .ok_or(EncodeError("field set"))?;
         // nd: array of touched names or v8 null — JS gates on Array.isArray.
         let ndv: v8::Local<v8::Value> = match &w.nd {
             Some(names) => {
@@ -1164,7 +1179,7 @@ pub(super) fn set_attr_layout_triage(
 
 #[cfg(feature = "screenshot")]
 pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, _arg2: &str) {
-    if cmd == "set_inner_html" {
+    if matches!(cmd, "set_inner_html" | "set_html_unsafe") {
         let gs = state.borrow::<SharedState>().clone();
         let gsr = gs.borrow();
         let connected = arg1

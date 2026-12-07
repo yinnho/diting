@@ -385,7 +385,14 @@ fn parse_html_nodes<'s>(
         return Vec::new();
     };
     if let Some(cnid) = get_prop(scope, content, "_nid") {
-        let sih = v8_str(scope, "set_inner_html");
+        let sih = v8_str(
+            scope,
+            if safe {
+                "set_inner_html"
+            } else {
+                "set_html_unsafe"
+            },
+        );
         let hv = v8_str(scope, html);
         let _ = call_global(scope, global, "_dom", &[sih.into(), cnid, hv.into()]);
     }

@@ -1191,6 +1191,12 @@ pub(crate) fn run_scan_op<'s>(
             2 => wrap_demote_scan(scope, global, scan_obj),
             _ => {}
         }
+        if kind != 3 {
+            let sc_k = istr_lt(scope, b"sc");
+            if let Some(sc_v) = scan_obj.get(scope, sc_k.into()).filter(|v| v.is_array()) {
+                super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc_v);
+            }
+        }
     }
     Some(scan_val)
 }

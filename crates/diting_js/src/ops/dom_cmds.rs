@@ -19,6 +19,7 @@ pub(crate) struct SetAttrWrite {
     pub ce: Option<CeAttrRecord>,
     pub sh: bool,
     pub mo: bool,
+    pub sc: Option<Vec<i32>>,
 }
 
 pub(crate) struct CeAttrRecord {
@@ -48,10 +49,32 @@ pub(crate) fn set_attribute_impl(
     // those. A namespaced write stores the namespace on the attribute
     // itself — it is DOM state the tree owns (clones, serialization and
     // custom-element upgrade enumeration all read it back).
+    let track_slots =
+        ns.is_none() && (name == "slot" || name == "name") && dom.read_view().has_shadow_roots();
+    let slot_roots = if track_slots {
+        let mut r = vec![node_id];
+        if let Some(p) = dom.with_node(node_id, |n| n.parent).flatten() {
+            r.push(p);
+        }
+        r
+    } else {
+        Vec::new()
+    };
+    let slot_before = if track_slots {
+        super::dom_scan::snapshot_affected_shadow_slots(dom, &slot_roots)
+    } else {
+        Vec::new()
+    };
     let old = match ns {
         Some(ns) => dom.set_attribute_ns_noted(node_id, ns, name, value),
         None => dom.set_attribute_noted(node_id, name, value),
     };
+    if track_slots {
+        let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &slot_roots);
+        if !sc.is_empty() {
+            out.sc = Some(sc);
+        }
+    }
     if name == "id" {
         dom.update_id_index(node_id, old.as_deref(), Some(value));
     }
@@ -59,14 +82,21 @@ pub(crate) fn set_attribute_impl(
     // MutationObserver: every setAttribute write is a record, value-changed
     // or not (the attribute write itself is the mutation). The old value is
     // the same capture the CE reaction above already paid for.
-    out.mo = super::mo::mo_emit(
+    let mo_ns = ns.filter(|s| !s.is_empty());
+    let mo_local = if mo_ns.is_some() {
+        name.split_once(':').map(|(_, l)| l).unwrap_or(name)
+    } else {
+        name
+    };
+    out.mo = super::mo::mo_emit_with_ns(
         gs,
         dom,
         "attributes",
         node_id,
         &[],
         &[],
-        Some(name),
+        Some(mo_local),
+        mo_ns,
         old.clone(),
         None,
         None,
@@ -295,10 +325,41 @@ pub(crate) fn dom_cmd_tree(
                         Some(ShadowRootMode::Closed) => "closed",
                         _ => "open",
                     };
-                    format!("{}|{}", root.raw(), mode)
+                    let flags = dom.shadow_root_flags(root);
+                    format!(
+                        "{}|{}|{}|{}|{}|{}",
+                        root.raw(),
+                        mode,
+                        u8::from(flags.delegates_focus),
+                        u8::from(flags.clonable),
+                        u8::from(flags.serializable),
+                        if flags.manual_slots {
+                            "manual"
+                        } else {
+                            "named"
+                        }
+                    )
                 }
                 None => "-1".into(),
             }
+        }
+        "shadow_host_of" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            dom.shadow_root_info(NodeId::new(nid))
+                .map(|i| i.host.raw().to_string())
+                .unwrap_or("-1".into())
+        }
+        "set_shadow_flags" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let mut parts = arg2.split('|');
+            let flags = diting_dom::ShadowRootFlags {
+                delegates_focus: parts.next() == Some("1"),
+                clonable: parts.next() == Some("1"),
+                serializable: parts.next() == Some("1"),
+                manual_slots: parts.next() == Some("1"),
+            };
+            dom.set_shadow_root_flags(NodeId::new(nid), flags);
+            "true".into()
         }
         // Every shadow root in the tree as JSON [[host, root, mode], ...].
         // #95's hit-test pierce consumes the whole table in one call — the
@@ -320,25 +381,71 @@ pub(crate) fn dom_cmd_tree(
             hosts.sort();
             serde_json::to_string(&hosts).unwrap_or_else(|_| "[]".to_string())
         }
+        "shadow_including_elements" => {
+            let root = arg1
+                .parse::<u32>()
+                .ok()
+                .map(NodeId::new)
+                .unwrap_or_else(|| dom.document());
+            let elems: Vec<u32> = super::dom_scan::shadow_including_elements(dom, root)
+                .into_iter()
+                .map(|id| id.raw())
+                .collect();
+            serde_json::to_string(&elems).unwrap_or_else(|_| "[]".to_string())
+        }
         "assigned_slot" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.assigned_slot(NodeId::new(nid))
                 .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }
+        "assigned_slot_open" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            dom.assigned_slot_open(NodeId::new(nid))
+                .map(|id| id.raw().to_string())
+                .unwrap_or("-1".into())
+        }
         "assigned_nodes" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
-            // "null" vs "[]": a slot outside any shadow tree has no
-            // assignment AND no fallback; a slot inside one that nothing is
-            // assigned to serves its fallback children (the JS side reads
-            // the distinction).
             match dom.assigned_nodes(NodeId::new(nid)) {
                 Some(ids) => {
-                    serde_json::to_string(&ids.iter().map(|id| id.index()).collect::<Vec<_>>())
+                    serde_json::to_string(&ids.iter().map(|id| id.raw()).collect::<Vec<_>>())
                         .unwrap_or("[]".into())
                 }
                 None => "null".into(),
             }
+        }
+        "assign_manual_slot" => {
+            let slot_nid = arg1.parse::<u32>().unwrap_or(0);
+            let nodes: Vec<NodeId> = arg2
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .map(NodeId::new)
+                .collect();
+            let changed = dom.assign_manual_slot(NodeId::new(slot_nid), &nodes);
+            serde_json::to_string(&changed.into_iter().map(|id| id.raw()).collect::<Vec<_>>())
+                .unwrap_or("[]".into())
+        }
+        "slots_of_host" => {
+            let host_nid = arg1.parse::<u32>().unwrap_or(0);
+            let rows: Vec<(u32, Vec<u32>)> = dom
+                .shadow_root(NodeId::new(host_nid))
+                .map(|sr| {
+                    dom.slots_in_shadow_root(sr)
+                        .into_iter()
+                        .map(|s| {
+                            let assigned = dom
+                                .assigned_nodes(s)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|id| id.raw())
+                                .collect();
+                            (s.raw(), assigned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::to_string(&rows).unwrap_or("[]".into())
         }
         // True per-node namespace from the tree (parsed SVG children inherit
         // theirs from the html5ever foreign-content parse; create_element
@@ -531,6 +638,18 @@ pub(crate) fn dom_cmd_mutate(
             let nid = arg1.parse::<u32>().unwrap_or(0);
             serde_json::to_string(&dom.inner_html(NodeId::new(nid))).unwrap_or("\"\"".into())
         }
+        "get_html" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let (ser_s, roots_s) = arg2.split_once('|').unwrap_or((&arg2, ""));
+            let serializable = ser_s == "1";
+            let explicit: Vec<NodeId> = roots_s
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .map(NodeId::new)
+                .collect();
+            serde_json::to_string(&dom.get_html(NodeId::new(nid), serializable, &explicit))
+                .unwrap_or("\"\"".into())
+        }
         "outer_html" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             serde_json::to_string(&dom.outer_html(NodeId::new(nid))).unwrap_or("\"\"".into())
@@ -552,14 +671,13 @@ pub(crate) fn dom_cmd_mutate(
         // a single getAttribute round-trip. The subtree's internal edges
         // survive detachment, so scanning after the remove sees the same
         // shape the legacy pre-removal walk did.
-        "set_inner_html" => {
+        "set_inner_html" | "set_html_unsafe" => {
+            let allow_dsd = cmd == "set_html_unsafe";
             let target = match parse_nid(&arg1) {
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
             let children = dom.children(target);
-            // Named registry: strip every wiped child's subtree membership.
-            // The host keeps its own bearers — only descendants leave.
             let mut nd = {
                 let mut reg = gs.named_reg.borrow_mut();
                 reg.ensure_primed(dom);
@@ -569,6 +687,7 @@ pub(crate) fn dom_cmd_mutate(
                 }
                 d
             };
+            let slot_before = super::dom_scan::snapshot_affected_shadow_slots(dom, &[target]);
             for child in children {
                 dom.detach(child);
             }
@@ -579,35 +698,90 @@ pub(crate) fn dom_cmd_mutate(
                     NodeData::DocumentFragment => Some(Err(())),
                     _ => None,
                 });
-                let fragment = match target_context.flatten() {
-                    Some(Ok(name)) => diting_dom::parse_fragment_with_context(&arg2, name),
-                    Some(Err(())) => diting_dom::parse_template_fragment(&arg2),
-                    None => diting_dom::parse_fragment(&arg2),
+                let fragment = match (target_context.flatten(), allow_dsd) {
+                    (Some(Ok(name)), true) => diting_dom::parse_fragment_with_context(&arg2, name),
+                    (Some(Ok(name)), false) => {
+                        diting_dom::parse_fragment_without_dsd_with_context(&arg2, name)
+                    }
+                    (Some(Err(())), true) => diting_dom::parse_template_fragment(&arg2),
+                    (Some(Err(())), false) => {
+                        diting_dom::parse_template_fragment_without_dsd(&arg2)
+                    }
+                    (None, true) => diting_dom::parse_fragment(&arg2),
+                    (None, false) => diting_dom::parse_fragment_without_dsd(&arg2),
                 };
                 let import_root = fragment.fragment_root();
                 dom.import_children_from(target, &fragment, import_root);
-                // innerHTML-created scripts are inert per spec — mark them
-                // started so a later move/clone never executes them.
-                for child in dom.children(target) {
-                    mark_script_subtree_started(gs, child);
+                if !allow_dsd {
+                    // innerHTML-created scripts are inert per spec — mark them
+                    // started so a later move/clone never executes them.
+                    for child in dom.children(target) {
+                        mark_script_subtree_started(gs, child);
+                    }
                 }
             }
-            // Re-evaluate membership for whatever children the target holds
-            // now — replacement content registers, an empty write does not.
             {
                 let mut reg = gs.named_reg.borrow_mut();
                 for child in dom.children(target) {
                     nd.merge(reg.register_subtree(dom, child));
                 }
             }
-            if nd.is_empty() {
+            let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &[target]);
+            if nd.is_empty() && sc.is_empty() {
                 "true".into()
             } else {
                 serde_json::to_string(&serde_json::json!({
-                    "nd": nd.touched
+                    "nd": nd.touched,
+                    "sc": sc,
                 }))
                 .unwrap_or_else(|_| "true".into())
             }
+        }
+        "parse_detached_html" | "parse_detached_html_unsafe" => {
+            let target = match parse_nid(&arg1) {
+                Some(id) => id,
+                None => return Ok("null".into()),
+            };
+            let allow_dsd = cmd == "parse_detached_html_unsafe";
+            for child in dom.children(target) {
+                dom.detach(child);
+            }
+            let parsed = diting_dom::parse_html_with_options(&arg2, false, allow_dsd);
+            let mut doctype_info: Option<[String; 3]> = None;
+            let mut parsed_html: Option<NodeId> = None;
+            for child in parsed.children(parsed.document()) {
+                parsed.with_node(child, |n| match &n.data {
+                    NodeData::Doctype {
+                        name,
+                        public_id,
+                        system_id,
+                    } if doctype_info.is_none() => {
+                        doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
+                    }
+                    NodeData::Element { name, .. }
+                        if parsed_html.is_none()
+                            && name.local.as_str().eq_ignore_ascii_case("html") =>
+                    {
+                        parsed_html = Some(child);
+                    }
+                    _ => {}
+                });
+            }
+            if let Some(src_html) = parsed_html {
+                let src_attrs = parsed
+                    .with_node(src_html, |n| match &n.data {
+                        NodeData::Element { attrs, .. } => attrs.clone(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                dom.with_node_mut(target, |n| {
+                    if let NodeData::Element { attrs, .. } = &mut n.data {
+                        *attrs = src_attrs;
+                    }
+                });
+                dom.import_children_from(target, &parsed, src_html);
+            }
+            serde_json::to_string(&doctype_info).unwrap_or("null".into())
         }
         // document.write() feeds the document's input stream, so the calls
         // share one parser and one tokenizer state. Returns the nodes that
@@ -667,6 +841,22 @@ pub(crate) fn remove_attribute_impl(
             n.get_attribute(name).map(|s| s.to_string())
         }
     });
+    let track_slots =
+        !has_ns && (name == "slot" || name == "name") && dom.read_view().has_shadow_roots();
+    let slot_roots = if track_slots {
+        let mut r = vec![nid];
+        if let Some(p) = dom.with_node(nid, |n| n.parent).flatten() {
+            r.push(p);
+        }
+        r
+    } else {
+        Vec::new()
+    };
+    let slot_before = if track_slots {
+        super::dom_scan::snapshot_affected_shadow_slots(dom, &slot_roots)
+    } else {
+        Vec::new()
+    };
     dom.with_node_mut(nid, |n| {
         if let NodeData::Element { attrs, .. } = &mut n.data {
             if has_ns {
@@ -677,6 +867,12 @@ pub(crate) fn remove_attribute_impl(
             }
         }
     });
+    let sc_out = if track_slots {
+        let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &slot_roots);
+        (!sc.is_empty()).then_some(sc)
+    } else {
+        None
+    };
     // `Some("")` stands in for a present attribute whose value the
     // qualified-name read missed (namespaced): presence changed.
     dom.note_attr_change(nid, name, Some(old.as_deref().unwrap_or("")), None);
@@ -686,8 +882,13 @@ pub(crate) fn remove_attribute_impl(
         .flatten();
     // Chrome fires nothing when removing an absent attribute — the presence
     // capture doubles as the emission gate.
+    let mo_ns = if has_ns {
+        ns.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let mo = old.is_some()
-        && super::mo::mo_emit(
+        && super::mo::mo_emit_with_ns(
             gs,
             dom,
             "attributes",
@@ -695,6 +896,7 @@ pub(crate) fn remove_attribute_impl(
             &[],
             &[],
             Some(name),
+            mo_ns,
             old.clone(),
             None,
             None,
@@ -713,6 +915,7 @@ pub(crate) fn remove_attribute_impl(
         ce,
         sh: false,
         mo,
+        sc: sc_out,
     }
 }
 
@@ -954,9 +1157,7 @@ pub(crate) fn dom_cmd_create(
                 let up = parts.next() == Some("1");
                 let conn = parts.next() == Some("1");
                 let rid = parts.next().and_then(|v| v.parse::<u32>().ok());
-                if up {
-                    dom.set_custom_element_defined(nid, true);
-                }
+                dom.set_custom_element_defined(nid, up);
                 let mut states = gs.ce_state.borrow_mut();
                 if !up && !conn {
                     states.remove(&nid);

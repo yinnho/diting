@@ -111,7 +111,28 @@ unsafe extern "C" fn cb_dom_mixin_get(info: *const FunctionCallbackInfo) {
                 illegal(scope);
                 return;
             }
-            rv.set(v8::null(scope).into());
+            let out = super::domcore_node_d2::nid_i32(scope, this)
+                .and_then(|nid| {
+                    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
+                    let cmd = super::blob_form_d1e::v8_str(scope, "assigned_slot_open");
+                    let ns = super::blob_form_d1e::v8_str(scope, &nid.to_string());
+                    let emp = super::blob_form_d1e::v8_str(scope, "");
+                    let raw = super::blob_form_d1e::call_method(
+                        scope,
+                        ops,
+                        "op_dom",
+                        &[cmd.into(), ns.into(), emp.into()],
+                    )?;
+                    let slot_nid = raw.to_rust_string_lossy(scope).parse::<i32>().ok()?;
+                    if slot_nid < 0 {
+                        return None;
+                    }
+                    let sv = v8::Integer::new(scope, slot_nid);
+                    let w = super::domcore_node_d2::wrap_node(scope, global, sv.into());
+                    (!w.is_null_or_undefined() && w.boolean_value(scope)).then_some(w)
+                })
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(out);
         }
         3 => {
             if !is_instance_of_global(scope, global, this.into(), "ProcessingInstruction") {

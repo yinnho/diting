@@ -500,13 +500,22 @@ unsafe extern "C" fn cb_html_unsafe(info: *const FunctionCallbackInfo) {
                 };
                 js_s
             };
-            super::domcore_elem_d2::set_element_inner_html_native(scope, global, args.this(), s);
+            super::domcore_elem_d2::set_element_html_native_with_cmd(
+                scope,
+                global,
+                args.this(),
+                s,
+                "set_html_unsafe",
+            );
         }
         1 => {
-            // Element.prototype.getHTML()
-            if let Some(v) =
-                super::domcore_elem_d2::get_element_inner_html_native(scope, global, args.this())
-            {
+            // Element.prototype.getHTML(options)
+            if let Some(v) = super::domcore_elem_d2::get_node_html_with_options_native(
+                scope,
+                global,
+                args.this(),
+                args.get(0),
+            ) {
                 rv.set(v);
             }
         }
@@ -514,19 +523,24 @@ unsafe extern "C" fn cb_html_unsafe(info: *const FunctionCallbackInfo) {
             // Document.parseHTMLUnsafe(html)
             let a0 = args.get(0);
             let s = if a0.is_null_or_undefined() {
-                String::new()
+                v8_str(scope, "")
             } else {
-                a0.to_rust_string_lossy(scope)
+                let Some(js_s) = a0.to_string(scope) else {
+                    return;
+                };
+                js_s
             };
             if let Some(dp_ctor) = get_prop(scope, global, "DOMParser")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 if let Some(dp) = dp_ctor.new_instance(scope, &[]) {
-                    let hv = v8_str(scope, &s);
+                    let bt = v8::Boolean::new(scope, true);
+                    set_prop(scope, global, "__diting_parseHtmlUnsafe", bt.into());
                     let mime = v8_str(scope, "text/html");
-                    if let Some(doc) =
-                        call_method(scope, dp, "parseFromString", &[hv.into(), mime.into()])
-                    {
+                    let doc = call_method(scope, dp, "parseFromString", &[s.into(), mime.into()]);
+                    let bf = v8::Boolean::new(scope, false);
+                    set_prop(scope, global, "__diting_parseHtmlUnsafe", bf.into());
+                    if let Some(doc) = doc {
                         rv.set(doc);
                     }
                 }

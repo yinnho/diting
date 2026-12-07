@@ -10,7 +10,10 @@ use diting_dom::{DomTree, NodeData, NodeId};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
-use super::dom_scan::{scan_families, scan_insertion, scan_removal, shadow_conn, ScanPayload};
+use super::dom_scan::{
+    diff_shadow_slots, scan_families, scan_insertion, scan_removal, shadow_conn,
+    snapshot_affected_shadow_slots, ScanPayload,
+};
 use super::{JsState, SharedState};
 use diting_runtime::op_glue::{EncodeError, ToV8Object};
 
@@ -213,6 +216,11 @@ impl ToV8Object for ScanPayload {
                 };
                 (sv, lv, yv, fv, ev, av, ce_v, dce_v, nd_v)
             };
+        let sc_v = if self.sc.is_empty() {
+            empty
+        } else {
+            nid_array(scope, &self.sc, empty)?
+        };
         let names = [
             ikey(scope, b"k")?,
             ikey(scope, b"c")?,
@@ -227,8 +235,11 @@ impl ToV8Object for ScanPayload {
             ikey(scope, b"ce")?,
             ikey(scope, b"dce")?,
             ikey(scope, b"nd")?,
+            ikey(scope, b"sc")?,
         ];
-        let vals = [kv, cv, mcv, mov, sv, lv, yv, fv, ev, av, ce_v, dce_v, nd_v];
+        let vals = [
+            kv, cv, mcv, mov, sv, lv, yv, fv, ev, av, ce_v, dce_v, nd_v, sc_v,
+        ];
         let null_p: v8::Local<v8::Value> = v8::null(scope).into();
         Ok(v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into())
     }
@@ -275,7 +286,13 @@ fn append_scan_impl(
             super::named_reg::NamedDelta::default()
         }
     };
+    let mut slot_roots = vec![parent, child];
+    if let Some((old_p, _, _)) = mv {
+        slot_roots.push(old_p);
+    }
+    let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
     dom.append_child(parent, child);
+    let sc = diff_shadow_slots(dom, slot_before, &[parent, child]);
     super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
@@ -287,6 +304,7 @@ fn append_scan_impl(
         detached_scan_payload(moved_conn, &nd)
     };
     payload.mo = mo;
+    payload.sc = sc;
     payload
 }
 
@@ -314,7 +332,13 @@ fn insert_before_scan_impl(
             super::named_reg::NamedDelta::default()
         }
     };
+    let mut slot_roots = vec![parent, new_node];
+    if let Some((old_p, _, _)) = mv {
+        slot_roots.push(old_p);
+    }
+    let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
     dom.insert_before(ref_node, new_node);
+    let sc = diff_shadow_slots(dom, slot_before, &[parent, new_node]);
     super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, new_node));
@@ -333,6 +357,7 @@ fn insert_before_scan_impl(
         detached_scan_payload(moved_conn, &nd)
     };
     payload.mo = mo;
+    payload.sc = sc;
     payload
 }
 
@@ -351,7 +376,13 @@ fn remove_scan_impl(gs: &JsState, dom: &DomTree, child: NodeId, batch: bool) -> 
         reg.ensure_primed(dom);
     }
     let parent_before = dom.with_node(child, |n| n.parent).flatten();
+    let mut slot_roots = vec![child];
+    if let Some(p) = parent_before {
+        slot_roots.push(p);
+    }
+    let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
     dom.remove_child(child);
+    let sc = diff_shadow_slots(dom, slot_before, &slot_roots);
     if let Some(p) = parent_before {
         super::dom_cmds::invalidate_style_elem_cssom(gs, dom, p);
     }
@@ -378,6 +409,7 @@ fn remove_scan_impl(gs: &JsState, dom: &DomTree, child: NodeId, batch: bool) -> 
     let nd = gs.named_reg.borrow_mut().unregister_subtree(dom, child);
     let mut payload = scan_removal(dom, child, &nd, &gs.ce_state.borrow());
     payload.mo = mo;
+    payload.sc = sc;
     payload
 }
 

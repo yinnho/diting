@@ -290,10 +290,13 @@ pub(crate) struct DomTreeInner {
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
     pub(crate) shadow_roots: HashMap<NodeId, ShadowRoot>,
+    pub(crate) shadow_root_flags: HashMap<NodeId, ShadowRootFlags>,
+    pub(crate) manual_slot_assignments: HashMap<NodeId, Vec<NodeId>>,
     shadow_roots_by_host: HashMap<NodeId, NodeId>,
     // Whether the document was parsed in (full) quirks mode; quirks makes CSS
     // class/id selectors ASCII-case-insensitive.
     pub(crate) quirks: bool,
+    pub(crate) scripting_enabled: bool,
     /// The document's focused element — see [`DomTree::focused_node`].
     focused_node: Option<NodeId>,
     /// The element under the pointer — see [`DomTree::hovered_node`] (#152).
@@ -374,7 +377,10 @@ mod mutate;
 mod shadow;
 mod text;
 mod walk;
-pub use shadow::{AttachShadowError, ShadowRoot, ShadowRootMode};
+pub use shadow::{
+    is_valid_custom_element_name, is_valid_shadow_host_local_name, AttachShadowError, ShadowRoot,
+    ShadowRootFlags, ShadowRootMode,
+};
 
 impl DomTree {
     pub fn new() -> Self {
@@ -395,8 +401,11 @@ impl DomTree {
                 document: NodeId(0),
                 id_index: HashMap::new(),
                 shadow_roots: HashMap::new(),
+                shadow_root_flags: HashMap::new(),
+                manual_slot_assignments: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
                 quirks: false,
+                scripting_enabled: true,
                 focused_node: None,
                 hovered_node: None,
                 active_node: None,

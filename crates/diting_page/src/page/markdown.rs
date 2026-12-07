@@ -47,24 +47,25 @@ impl Page {
             .as_ref()
             .and_then(|js| js.export_markdown_styles_with_frames(&frame_roots));
         self.with_dom(|dom| {
-            let sel_roots = selector
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|sel| dom.query_selector_all(sel).ok())
-                .filter(|roots| !roots.is_empty());
-
+            let trimmed_sel = selector.map(str::trim).filter(|s| !s.is_empty());
             let doc_el = dom.query_selector("html").ok().flatten();
             let body_el = dom.query_selector("body").ok().flatten();
             let view = dom.read_view();
             let base_url = Url::parse(&base_url_str).ok();
-            let roots =
-                sel_roots.unwrap_or_else(|| vec![body_el.unwrap_or_else(|| view.document())]);
+            let roots = if let Some(sel) = trimmed_sel {
+                match dom.query_selector_all(sel) {
+                    Ok(matched) if !matched.is_empty() => matched,
+                    _ => return String::new(),
+                }
+            } else {
+                vec![body_el.unwrap_or_else(|| view.document())]
+            };
             let live = LiveDom::new(&view, &frame_map, base_url.as_ref(), &roots)
                 .with_computed_styles(styles.is_some());
 
             let md_opts = Options {
                 default_code_language: Some("text".to_owned()),
-                emit_anchors: false,
+                emit_anchors: true,
                 ..Options::default()
             };
             let mut parts = Vec::new();
@@ -1148,6 +1149,31 @@ mod tests {
             "HTML document export must inline Shadow DOM, nested, and <frame> subdocuments: inlined={}, html={}",
             exported.inlined_frames,
             exported.html
+        );
+    }
+
+    #[tokio::test]
+    async fn round18_empty_selector_returns_empty_and_emits_fragment_anchors() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><body>\
+            <nav><a href='%23target-sec'>Jump</a></nav>\
+            <section id='target-sec'><h2>Section Body</h2></section>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+
+        let empty_md = page.export_rendered_markdown(Some("#does-not-exist"));
+        assert!(
+            empty_md.is_empty(),
+            "non-matching selector must return empty markdown instead of falling back to <body>, got: {empty_md:?}"
+        );
+
+        let full_md = page.export_rendered_markdown(None);
+        assert!(
+            full_md.contains("[Jump](#target-sec)")
+                && full_md.contains("<span id=\"target-sec\"></span>"),
+            "in-page fragment target anchor must be emitted in live markdown: {full_md}"
         );
     }
 }

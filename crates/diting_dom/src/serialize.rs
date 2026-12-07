@@ -1,4 +1,9 @@
-use crate::tree::{DomTree, NodeData, NodeId};
+use crate::tree::{DomTree, NodeData, NodeId, ShadowRootMode};
+
+struct ShadowSerializeOpts<'a> {
+    serializable: bool,
+    explicit: &'a [NodeId],
+}
 
 // A unit of pending serialization work. Held on an explicit heap stack instead
 // of the call stack so a deeply nested tree cannot overflow the thread stack and
@@ -7,6 +12,8 @@ use crate::tree::{DomTree, NodeData, NodeId};
 enum SerializeWork {
     // Serialize this node; `include_self` mirrors the old recursive param.
     Node(NodeId, bool),
+    // Emit a declarative `<template shadowrootmode=...>` opening tag for `root`.
+    OpenShadowTemplate(NodeId),
     // Emit a previously-opened element's closing tag, after its children.
     CloseTag(String),
 }
@@ -14,14 +21,54 @@ enum SerializeWork {
 impl DomTree {
     pub fn outer_html(&self, node_id: NodeId) -> String {
         let mut buf = String::new();
-        self.serialize_worklist(vec![SerializeWork::Node(node_id, true)], &mut buf);
+        self.serialize_worklist(vec![SerializeWork::Node(node_id, true)], None, &mut buf);
         buf
     }
 
     pub fn inner_html(&self, node_id: NodeId) -> String {
         let mut buf = String::new();
-        self.serialize_worklist(self.child_work(self.content_source(node_id)), &mut buf);
+        self.serialize_worklist(
+            self.child_work(self.content_source(node_id)),
+            None,
+            &mut buf,
+        );
         buf
+    }
+
+    /// WHATWG HTML `Element.prototype.getHTML` / `ShadowRoot.prototype.getHTML`
+    /// serialization, mirroring Moli's `HtmlEscapingWriter::shadow_template_start`.
+    pub fn get_html(
+        &self,
+        node_id: NodeId,
+        serializable_shadow_roots: bool,
+        explicit_shadow_roots: &[NodeId],
+    ) -> String {
+        let mut buf = String::new();
+        let opts = ShadowSerializeOpts {
+            serializable: serializable_shadow_roots,
+            explicit: explicit_shadow_roots,
+        };
+        let mut initial = self.child_work(self.content_source(node_id));
+        if !self.is_shadow_root(node_id) {
+            if let Some(sr) = self.shadow_root_to_serialize(node_id, Some(&opts)) {
+                initial.push(SerializeWork::CloseTag("template".to_string()));
+                initial.extend(self.child_work(sr));
+                initial.push(SerializeWork::OpenShadowTemplate(sr));
+            }
+        }
+        self.serialize_worklist(initial, Some(&opts), &mut buf);
+        buf
+    }
+
+    fn shadow_root_to_serialize(
+        &self,
+        host: NodeId,
+        opts: Option<&ShadowSerializeOpts<'_>>,
+    ) -> Option<NodeId> {
+        let opts = opts?;
+        let sr = self.shadow_root(host)?;
+        let flags = self.shadow_root_flags(sr);
+        ((opts.serializable && flags.serializable) || opts.explicit.contains(&sr)).then_some(sr)
     }
 
     // The node whose children represent `node_id`'s markup. For a <template>
@@ -49,11 +96,14 @@ impl DomTree {
             .collect()
     }
 
-    fn serialize_worklist(&self, mut stack: Vec<SerializeWork>, buf: &mut String) {
-        // Defense in depth, mirroring descendants(): a well-formed subtree emits
-        // at most one Node plus one CloseTag per node, so 2*slots bound a valid
-        // walk. Exceeding it means the graph is cyclic; stop rather than spin.
-        let max_steps = self.node_slot_count().saturating_mul(2).saturating_add(16);
+    fn serialize_worklist(
+        &self,
+        mut stack: Vec<SerializeWork>,
+        shadow_opts: Option<&ShadowSerializeOpts<'_>>,
+        buf: &mut String,
+    ) {
+        let scripting_enabled = self.is_scripting_enabled();
+        let max_steps = self.node_slot_count().saturating_mul(3).saturating_add(16);
         let mut steps = 0usize;
 
         while let Some(work) = stack.pop() {
@@ -68,6 +118,32 @@ impl DomTree {
                     buf.push_str("</");
                     buf.push_str(&tag);
                     buf.push('>');
+                    continue;
+                }
+                SerializeWork::OpenShadowTemplate(sr) => {
+                    if let Some(info) = self.shadow_root_info(sr) {
+                        let flags = self.shadow_root_flags(sr);
+                        let mode_s = match info.mode {
+                            ShadowRootMode::Open => "open",
+                            ShadowRootMode::Closed => "closed",
+                        };
+                        buf.push_str("<template shadowrootmode=\"");
+                        buf.push_str(mode_s);
+                        buf.push('"');
+                        if flags.delegates_focus {
+                            buf.push_str(" shadowrootdelegatesfocus=\"\"");
+                        }
+                        if flags.serializable {
+                            buf.push_str(" shadowrootserializable=\"\"");
+                        }
+                        if flags.manual_slots {
+                            buf.push_str(" shadowrootslotassignment=\"manual\"");
+                        }
+                        if flags.clonable {
+                            buf.push_str(" shadowrootclonable=\"\"");
+                        }
+                        buf.push('>');
+                    }
                     continue;
                 }
                 SerializeWork::Node(node_id, include_self) => (node_id, include_self),
@@ -134,6 +210,13 @@ impl DomTree {
                         for w in self.child_work(source) {
                             stack.push(w);
                         }
+                        if let Some(sr) = self.shadow_root_to_serialize(node_id, shadow_opts) {
+                            stack.push(SerializeWork::CloseTag("template".to_string()));
+                            for w in self.child_work(sr) {
+                                stack.push(w);
+                            }
+                            stack.push(SerializeWork::OpenShadowTemplate(sr));
+                        }
                     }
                 }
                 NodeData::Text { contents } => {
@@ -142,7 +225,13 @@ impl DomTree {
                         .and_then(|pid| {
                             self.with_node(pid, |p| {
                                 p.as_element()
-                                    .map(|name| is_raw_text_element(name.local.as_str()))
+                                    .map(|name| {
+                                        name.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                                            && is_raw_text_element(
+                                                name.local.as_str(),
+                                                scripting_enabled,
+                                            )
+                                    })
                                     .unwrap_or(false)
                             })
                         })
@@ -190,6 +279,7 @@ fn escape_text(s: &str, buf: &mut String) {
             '&' => buf.push_str("&amp;"),
             '<' => buf.push_str("&lt;"),
             '>' => buf.push_str("&gt;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
             _ => buf.push(c),
         }
     }
@@ -200,6 +290,7 @@ fn escape_attr(s: &str, buf: &mut String) {
         match c {
             '&' => buf.push_str("&amp;"),
             '"' => buf.push_str("&quot;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
             _ => buf.push(c),
         }
     }
@@ -210,12 +301,16 @@ fn is_void_element(tag: &str) -> bool {
         tag,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"
@@ -225,8 +320,11 @@ fn is_void_element(tag: &str) -> bool {
     )
 }
 
-fn is_raw_text_element(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "textarea" | "title")
+fn is_raw_text_element(tag: &str, scripting_enabled: bool) -> bool {
+    matches!(
+        tag,
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+    ) || (tag == "noscript" && scripting_enabled)
 }
 
 #[cfg(test)]
@@ -371,5 +469,63 @@ mod tests {
         assert_eq!(tree.inner_html(t), "<span>inside</span>");
         let outer = tree.outer_html(t);
         assert!(outer.contains("<span>inside</span>"), "outer = {outer}");
+    }
+
+    #[test]
+    fn round18_textarea_title_escaped_noscript_literal_and_get_html_shadow_roots() {
+        let tree = parse_html(
+            "<!doctype html><html><head><title>a &amp; &lt;b&gt;</title></head>\
+             <body>\
+               <textarea id=\"ta\">&lt;/textarea&gt;&lt;img src=x&gt;\u{00A0}z</textarea>\
+               <noscript id=\"ns\"><div>raw</div></noscript>\
+               <button id=\"bad\"><template shadowrootmode=\"open\"><b>nope</b></template></button>\
+               <div id=\"good\">\
+                 <template shadowrootmode=\"open\" shadowrootserializable shadowrootclonable>\
+                   <span>shadow &amp; text</span>\
+                 </template>\
+                 <em>light</em>\
+               </div>\
+             </body></html>",
+        );
+        let title = tree.query_selector("title").unwrap().unwrap();
+        assert_eq!(tree.inner_html(title), "a &amp; &lt;b&gt;");
+
+        let ta = tree.get_element_by_id("ta").unwrap();
+        let ta_outer = tree.outer_html(ta);
+        assert_eq!(
+            ta_outer,
+            "<textarea id=\"ta\">&lt;/textarea&gt;&lt;img src=x&gt;&nbsp;z</textarea>"
+        );
+        let reparsed = parse_html(&ta_outer);
+        assert!(reparsed.query_selector("img").unwrap().is_none());
+
+        let ns = tree.get_element_by_id("ns").unwrap();
+        assert_eq!(tree.inner_html(ns), "<div>raw</div>");
+
+        let ns_disabled = crate::tree_sink::parse_html_with_options(
+            "<body><noscript id=\"ns\"><p id=\"p\">parsed</p></noscript></body>",
+            false,
+            false,
+        );
+        assert!(ns_disabled.get_element_by_id("p").is_some());
+
+        // <button> is not a valid shadow host: declarative template stays inert.
+        let bad = tree.get_element_by_id("bad").unwrap();
+        assert!(tree.shadow_root(bad).is_none());
+        assert_eq!(tree.children(bad).len(), 1);
+
+        // Serializable + clonable declarative shadow root round-trips through get_html and clone_node.
+        let good = tree.get_element_by_id("good").unwrap();
+        assert_eq!(tree.inner_html(good), "<em>light</em>");
+        let serialized_dsd = tree.get_html(good, true, &[]);
+        assert_eq!(
+            serialized_dsd,
+            "<template shadowrootmode=\"open\" shadowrootserializable=\"\" shadowrootclonable=\"\"><span>shadow &amp; text</span></template><em>light</em>"
+        );
+        let cloned = tree.clone_node(good, true).unwrap();
+        let cloned_sr = tree
+            .shadow_root(cloned)
+            .expect("clonable shadow root cloned");
+        assert_eq!(tree.text_content(cloned_sr), "shadow & text");
     }
 }

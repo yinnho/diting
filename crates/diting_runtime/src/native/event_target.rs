@@ -951,7 +951,7 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             let mut cur = target;
             for _ in 0..4096 {
                 let u = v8::undefined(scope);
-                let next = pf.call(scope, u.into(), &[cur.into(), evo.into()]);
+                let next = pf.call(scope, u.into(), &[cur.into(), evo.into(), target.into()]);
                 match next.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
                     Some(n) => {
                         path.push(n);
@@ -961,6 +961,7 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                 }
             }
         }
+        let has_shadow = crate::webidl::event_hooks_d1j::path_has_shadow_root(scope, &path);
         // the path is the event's composedPath() for the duration of the dispatch
         let path_arr: Local<v8::Value> = {
             let elems: Vec<Local<v8::Value>> = path.iter().map(|o| (*o).into()).collect();
@@ -978,27 +979,98 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             })
             .filter(|v| !v.is_undefined() && !v.is_null());
 
-        // capture phase: root first
-        for i in (1..path.len()).rev() {
-            if ev.truthy(scope, S_STOPPED) {
-                break;
-            }
-            invoke(scope, h, &ev, path[i], ty, 1, true);
-        }
-        // target: capture listeners, then bubble listeners
-        if !ev.truthy(scope, S_STOPPED) {
-            invoke(scope, h, &ev, path[0], ty, 2, true);
-        }
-        if !ev.truthy(scope, S_STOPPED) {
-            invoke(scope, h, &ev, path[0], ty, 2, false);
-        }
-        // bubble phase
-        if ev.truthy(scope, S_BUBBLES) {
-            for &target in &path[1..] {
+        if !has_shadow {
+            // capture phase: root first
+            for i in (1..path.len()).rev() {
                 if ev.truthy(scope, S_STOPPED) {
                     break;
                 }
-                invoke(scope, h, &ev, target, ty, 3, false);
+                invoke(scope, h, &ev, path[i], ty, 1, true);
+            }
+            // target: capture listeners, then bubble listeners
+            if !ev.truthy(scope, S_STOPPED) {
+                invoke(scope, h, &ev, path[0], ty, 2, true);
+            }
+            if !ev.truthy(scope, S_STOPPED) {
+                invoke(scope, h, &ev, path[0], ty, 2, false);
+            }
+            // bubble phase
+            if ev.truthy(scope, S_BUBBLES) {
+                for &cur in &path[1..] {
+                    if ev.truthy(scope, S_STOPPED) {
+                        break;
+                    }
+                    invoke(scope, h, &ev, cur, ty, 3, false);
+                }
+            }
+        } else {
+            let bubbles = ev.truthy(scope, S_BUBBLES);
+            // capture phase: root down to path[1], with per-target retargeting
+            for i in (1..path.len()).rev() {
+                if ev.truthy(scope, S_STOPPED) {
+                    break;
+                }
+                let cur = path[i];
+                if crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
+                    scope, evo, target, cur,
+                ) {
+                    continue;
+                }
+                let rt = crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, cur);
+                let vis = crate::webidl::event_hooks_d1j::visible_composed_path_for_current(
+                    scope, &path, cur,
+                );
+                ev.set(scope, S_TARGET, rt.into());
+                ev.set(scope, S_PATH, vis.into());
+                let at_host_target = rt.strict_equals(cur.into());
+                let phase = if at_host_target { 2 } else { 1 };
+                invoke(scope, h, &ev, cur, ty, phase, true);
+                if at_host_target && !bubbles && !ev.truthy(scope, S_STOPPED) {
+                    invoke(scope, h, &ev, cur, ty, 2, false);
+                }
+            }
+            // target: path[0]
+            if !ev.truthy(scope, S_STOPPED)
+                && !crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
+                    scope, evo, target, path[0],
+                )
+            {
+                let vis = crate::webidl::event_hooks_d1j::visible_composed_path_for_current(
+                    scope, &path, path[0],
+                );
+                ev.set(scope, S_TARGET, target.into());
+                ev.set(scope, S_PATH, vis.into());
+                invoke(scope, h, &ev, path[0], ty, 2, true);
+                if !ev.truthy(scope, S_STOPPED) {
+                    invoke(scope, h, &ev, path[0], ty, 2, false);
+                }
+            }
+            // bubble phase
+            if bubbles {
+                for &cur in &path[1..] {
+                    if ev.truthy(scope, S_STOPPED) {
+                        break;
+                    }
+                    if crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
+                        scope, evo, target, cur,
+                    ) {
+                        continue;
+                    }
+                    let rt =
+                        crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, cur);
+                    let vis = crate::webidl::event_hooks_d1j::visible_composed_path_for_current(
+                        scope, &path, cur,
+                    );
+                    ev.set(scope, S_TARGET, rt.into());
+                    ev.set(scope, S_PATH, vis.into());
+                    let phase = if rt.strict_equals(cur.into()) { 2 } else { 3 };
+                    invoke(scope, h, &ev, cur, ty, phase, false);
+                }
+            }
+            if let Some(&root_item) = path.last() {
+                let final_rt =
+                    crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, root_item);
+                ev.set(scope, S_TARGET, final_rt.into());
             }
         }
         // #335: pop the window.event stack — the last listener has run, so

@@ -557,12 +557,17 @@ unsafe extern "C" fn cb_mutrec_make(info: *const FunctionCallbackInfo) {
     let src = Local::<v8::Object>::try_from(args.get(0)).ok();
     let vals = v8::Array::new(scope, MUTATION_RECORD_FIELDS.len() as i32);
     for (i, &field) in MUTATION_RECORD_FIELDS.iter().enumerate() {
-        let val: Local<v8::Value> = if field == "attributeNamespace" {
-            v8::null(scope).into()
-        } else if let Some(s) = src {
+        let val: Local<v8::Value> = if let Some(s) = src {
             let k = v8::String::new(scope, field).unwrap();
-            s.get(scope, k.into())
-                .unwrap_or_else(|| v8::undefined(scope).into())
+            let got = s.get(scope, k.into());
+            if field == "attributeNamespace" {
+                got.filter(|v| !v.is_undefined())
+                    .unwrap_or_else(|| v8::null(scope).into())
+            } else {
+                got.unwrap_or_else(|| v8::undefined(scope).into())
+            }
+        } else if field == "attributeNamespace" {
+            v8::null(scope).into()
         } else {
             v8::undefined(scope).into()
         };

@@ -28,16 +28,29 @@ impl DomTree {
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
         let node_ref = self.get_node(node)?;
         let parent = node_ref.parent?;
+        let is_slottable = node_ref.is_element() || node_ref.text_content_of_text_node().is_some();
+        if !is_slottable {
+            return None;
+        }
         let name = if node_ref.is_element() {
             node_ref.get_attribute("slot").unwrap_or("").to_owned()
-        } else if node_ref.text_content_of_text_node().is_some() {
-            String::new()
         } else {
-            return None;
+            String::new()
         };
         drop(node_ref);
 
         let root = self.shadow_root(parent)?;
+        if self.shadow_root_flags(root).manual_slots {
+            return self.descendants(root).into_iter().find(|candidate| {
+                self.is_html_slot_element(*candidate)
+                    && self
+                        .inner
+                        .borrow()
+                        .manual_slot_assignments
+                        .get(candidate)
+                        .is_some_and(|list| list.contains(&node))
+            });
+        }
         self.descendants(root).into_iter().find(|candidate| {
             self.is_html_slot_element(*candidate)
                 && self
@@ -46,6 +59,15 @@ impl DomTree {
                     .unwrap_or_default()
                     == name
         })
+    }
+
+    /// WHATWG DOM §4.2.9 `find a slot` with `open` flag set (`Element.assignedSlot`
+    /// and `Text.assignedSlot`): returns `None` when the containing shadow root is
+    /// `closed`.
+    pub fn assigned_slot_open(&self, node: NodeId) -> Option<NodeId> {
+        let slot = self.assigned_slot(node)?;
+        let root = self.containing_shadow_root(slot)?;
+        (self.shadow_root_info(root)?.mode == ShadowRootMode::Open).then_some(slot)
     }
 
     /// Nodes directly assigned to an HTML slot. The first same-name slot wins;
@@ -57,6 +79,27 @@ impl DomTree {
         }
         let root = self.containing_shadow_root(slot)?;
         let host = self.shadow_root_info(root)?.host;
+        if self.shadow_root_flags(root).manual_slots {
+            let manual = self
+                .inner
+                .borrow()
+                .manual_slot_assignments
+                .get(&slot)
+                .cloned()
+                .unwrap_or_default();
+            let host_children = self.children(host);
+            return Some(
+                manual
+                    .into_iter()
+                    .filter(|candidate| {
+                        host_children.contains(candidate)
+                            && self.get_node(*candidate).is_some_and(|n| {
+                                n.is_element() || n.text_content_of_text_node().is_some()
+                            })
+                    })
+                    .collect(),
+            );
+        }
         let name = self
             .get_node(slot)
             .and_then(|slot| slot.get_attribute("name").map(str::to_owned))
@@ -95,6 +138,73 @@ impl DomTree {
                 })
                 .collect(),
         )
+    }
+
+    /// All HTML `<slot>` elements in `root` in tree order.
+    pub fn slots_in_shadow_root(&self, root: NodeId) -> Vec<NodeId> {
+        self.descendants(root)
+            .into_iter()
+            .filter(|&id| self.is_html_slot_element(id))
+            .collect()
+    }
+
+    /// WHATWG HTML §4.11.4 `HTMLSlotElement.prototype.assign(...nodes)`.
+    /// Updates manual slot assignments when `slot` is inside a manual-slot
+    /// `ShadowRoot` and returns every `<slot>` in that shadow root whose
+    /// effective `assigned_nodes` list changed (in tree order, for `slotchange`).
+    pub fn assign_manual_slot(&self, slot: NodeId, nodes: &[NodeId]) -> Vec<NodeId> {
+        if !self.is_html_slot_element(slot) {
+            return Vec::new();
+        }
+        let Some(root) = self.containing_shadow_root(slot) else {
+            return Vec::new();
+        };
+        if !self.shadow_root_flags(root).manual_slots {
+            return Vec::new();
+        }
+        let Some(host) = self.shadow_root_info(root).map(|i| i.host) else {
+            return Vec::new();
+        };
+        let all_slots = self.slots_in_shadow_root(root);
+        let before: Vec<(NodeId, Vec<NodeId>)> = all_slots
+            .iter()
+            .map(|&s| (s, self.assigned_nodes(s).unwrap_or_default()))
+            .collect();
+
+        let host_children = self.children(host);
+        let mut deduped = Vec::new();
+        for &n in nodes {
+            if host_children.contains(&n)
+                && self
+                    .get_node(n)
+                    .is_some_and(|nd| nd.is_element() || nd.text_content_of_text_node().is_some())
+                && !deduped.contains(&n)
+            {
+                deduped.push(n);
+            }
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            for &other_slot in &all_slots {
+                if other_slot != slot {
+                    if let Some(list) = inner.manual_slot_assignments.get_mut(&other_slot) {
+                        list.retain(|n| !deduped.contains(n));
+                    }
+                }
+            }
+            inner.manual_slot_assignments.insert(slot, deduped);
+            if Self::is_connected_inner(&inner, host) {
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+        }
+
+        before
+            .into_iter()
+            .filter_map(|(s, prev)| {
+                let now = self.assigned_nodes(s).unwrap_or_default();
+                (prev != now).then_some(s)
+            })
+            .collect()
     }
 
     /// Returns the node after `current` in document order, without leaving the

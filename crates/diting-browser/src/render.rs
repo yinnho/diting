@@ -736,12 +736,12 @@ fn extract_selector_html(html: &str, selector: &str) -> String {
     use crate::htmlq::{Html, Selector};
     let doc = Html::parse_document(html);
     let Ok(sel) = Selector::parse(selector) else {
-        return html.to_string();
-    };
-    let Some(elem) = doc.select(&sel).next() else {
         return String::new();
     };
-    elem.html()
+    doc.select(&sel)
+        .map(|elem| elem.html())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Hosts that serve a plausible-looking bot-stub to plain HTTP clients —

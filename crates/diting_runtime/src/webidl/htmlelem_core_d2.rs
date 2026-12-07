@@ -947,19 +947,21 @@ fn slot_walk<'s>(
                             kid_nids.push(kv);
                         }
                     }
-                } else if let Some(cn) = get_prop(scope, el, "childNodes")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
-                    let len = get_prop(scope, cn, "length")
-                        .and_then(|x| x.uint32_value(scope))
-                        .unwrap_or(0);
-                    for i in 0..len {
-                        if let Some(co) = cn
-                            .get_index(scope, i)
-                            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                        {
-                            if let Some(kn) = get_prop(scope, co, "_nid") {
-                                kid_nids.push(kn);
+                } else if flatten {
+                    if let Some(cn) = get_prop(scope, el, "childNodes")
+                        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                    {
+                        let len = get_prop(scope, cn, "length")
+                            .and_then(|x| x.uint32_value(scope))
+                            .unwrap_or(0);
+                        for i in 0..len {
+                            if let Some(co) = cn
+                                .get_index(scope, i)
+                                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                            {
+                                if let Some(kn) = get_prop(scope, co, "_nid") {
+                                    kid_nids.push(kn);
+                                }
                             }
                         }
                     }
@@ -1015,6 +1017,52 @@ unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionCallbackInfo
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.data().int32_value(scope) == Some(1) {
+        // HTMLSlotElement.prototype.assign(...nodes)
+        let global = scope.get_current_context().global(scope);
+        let this = args.this();
+        let is_slot = get_prop(scope, this, "localName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == "slot");
+        if !is_slot {
+            svg_throw_type(scope, "Illegal invocation");
+            return;
+        }
+        let mut nids = Vec::with_capacity(args.length() as usize);
+        for i in 0..args.length() {
+            let arg = args.get(i);
+            let valid_nid = Local::<v8::Object>::try_from(arg).ok().and_then(|o| {
+                let nt = get_prop(scope, o, "nodeType").and_then(|v| v.int32_value(scope))?;
+                if nt == 1 || nt == 3 {
+                    get_prop(scope, o, "_nid").and_then(|v| v.uint32_value(scope))
+                } else {
+                    None
+                }
+            });
+            let Some(nid) = valid_nid else {
+                svg_throw_type(
+                    scope,
+                    "Failed to execute 'assign' on 'HTMLSlotElement': parameter is not of type '(Element or Text)'.",
+                );
+                return;
+            };
+            nids.push(nid.to_string());
+        }
+        let Some(slot_nid) = get_prop(scope, this, "_nid") else {
+            return;
+        };
+        let cmd = v8_str(scope, "assign_manual_slot");
+        let csv = v8_str(scope, &nids.join(","));
+        if let Some(changed) = call_global(
+            scope,
+            global,
+            "_domParse",
+            &[cmd.into(), slot_nid, csv.into()],
+        ) {
+            super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, changed);
+        }
+        return;
+    }
     let Some(nodes) = call_method(scope, args.this(), "assignedNodes", &[args.get(0)])
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -1350,9 +1398,18 @@ pub(crate) fn install_htmlelem_core(
             scope,
             sl_proto,
             "assignedElements",
-            1,
+            0,
             cb_slot_assigned_elements,
             None,
+        );
+        let assign_tag = v8::Integer::new(scope, 1);
+        svg_dmth(
+            scope,
+            sl_proto,
+            "assign",
+            0,
+            cb_slot_assigned_elements,
+            Some(assign_tag.into()),
         );
     }
 

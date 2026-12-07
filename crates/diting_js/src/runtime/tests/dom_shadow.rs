@@ -229,19 +229,19 @@ fn slot_assignment_serves_light_children_through_the_shadow() {
                    named.assignedNodes()[0] === sa, \
                    named.assignedElements().length, \
                    typeof sa.assignedSlots, \
-                   sa.assignedSlot === null, \
+                   sa.assignedSlot === named, \
                    def.assignedNodes().length, \
                    def.assignedNodes()[0] === anon, \
                    def.assignedElements().length, \
                    ghost.assignedNodes().length, \
-                   ghost.assignedNodes()[0].textContent, \
+                   ghost.assignedNodes({ flatten: true })[0].textContent, \
                    ghost.assignedElements().length \
                  ].join('|')",
             )
             .unwrap();
     assert_eq!(
         out,
-        serde_json::json!("1|true|1|undefined|true|1|true|1|1|fallback|0")
+        serde_json::json!("1|true|1|undefined|true|1|true|1|0|fallback|0")
     );
 }
 
@@ -1140,5 +1140,195 @@ fn new_document_tree_getters_do_not_throw_expected_i32() {
     assert_eq!(
         out,
         serde_json::json!("0|true|true|true|true|true|true|false")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round18_shadow_composed_events_slots_dsd_unsafe_mo_newlines_and_ce_upgrade() {
+    let mut rt = setup_runtime("<html><body><div id=\"root\"></div></body></html>");
+    rt.evaluate(
+        r#"
+            (async () => {
+              const root = document.getElementById('root');
+
+              // 1. Composed & non-composed Shadow DOM events, <slot> routing, retargeting, & closed composedPath()
+              const host = document.createElement('div');
+              root.appendChild(host);
+              const lightBtn = document.createElement('span');
+              lightBtn.slot = 'act';
+              host.appendChild(lightBtn);
+              const closedSr = host.attachShadow({ mode: 'closed' });
+              closedSr.innerHTML = '<div id="wrap"><slot name="act"></slot><button id="inBtn"></button><i id="inOther"></i></div>';
+              const inBtn = closedSr.querySelector('#inBtn');
+              const inOther = closedSr.querySelector('#inOther');
+              const sl = closedSr.querySelector('slot');
+
+              const evLog = [];
+              window.addEventListener('ping', (e) => evLog.push('win:' + (e.target === host) + ':' + e.composedPath().includes(closedSr)));
+              host.addEventListener('ping', (e) => evLog.push('host:' + e.eventPhase + ':' + (e.target === host)));
+              closedSr.addEventListener('ping', (e) => evLog.push('sr:' + (e.target === inBtn) + ':' + e.composedPath().includes(closedSr)));
+              inBtn.dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: true }));
+              inBtn.dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: false }));
+
+              const slotRoute = [];
+              sl.addEventListener('slotted-ev', (e) => slotRoute.push('slot:' + (e.target === lightBtn)));
+              host.addEventListener('slotted-ev', (e) => slotRoute.push('host:' + (e.target === lightBtn)));
+              lightBtn.dispatchEvent(new CustomEvent('slotted-ev', { bubbles: true, composed: false }));
+
+              // Shadow-internal relatedTarget suppression + outer relatedTarget retargeting
+              let outerOver = 0;
+              let outerRelEqHost = false;
+              host.addEventListener('mouseover', () => { outerOver++; });
+              inBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true, relatedTarget: inOther }));
+              root.addEventListener('mouseover', (e) => { outerRelEqHost = (e.relatedTarget === host && e.target === root); });
+              root.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true, relatedTarget: inBtn }));
+
+              // 2. Manual slot.assign() + slotchange microtask + assignedSlot open vs closed
+              const mHost = document.createElement('div');
+              root.appendChild(mHost);
+              const mChild = document.createElement('b');
+              mHost.appendChild(mChild);
+              const mSr = mHost.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+              mSr.innerHTML = '<slot id="ms">fb</slot>';
+              const ms = mSr.querySelector('#ms');
+              let slotChanges = 0;
+              ms.addEventListener('slotchange', () => { slotChanges++; });
+              const beforeAssign = ms.assignedNodes().length + ':' + ms.assignedNodes({ flatten: true }).length;
+              ms.assign(mChild);
+              await Promise.resolve();
+              const afterAssign = ms.assignedNodes().length + ':' + (mChild.assignedSlot === ms) + ':' + (lightBtn.assignedSlot === null) + ':' + slotChanges;
+
+              // 3. setHTMLUnsafe / parseHTMLUnsafe / getHTML / clonable vs innerHTML / DOMParser <noscript>
+              const dsdBox = document.createElement('div');
+              dsdBox.innerHTML = '<section><template shadowrootmode="open"><i>nope</i></template></section>';
+              const innerKeptTemplate = dsdBox.querySelector('template') !== null && dsdBox.firstChild.shadowRoot === null;
+              dsdBox.setHTMLUnsafe('<section id="sh"><template shadowrootmode="open" shadowrootserializable shadowrootclonable><i> unsafe-ok </i></template><p>L</p></section>');
+              const sh = dsdBox.querySelector('#sh');
+              const unsafeUpgraded = sh.shadowRoot !== null && sh.shadowRoot.textContent.trim() === 'unsafe-ok';
+              const gotHtml = sh.getHTML({ serializableShadowRoots: true });
+              const shClone = sh.cloneNode(true);
+              const cloneOk = shClone.shadowRoot !== null && shClone.shadowRoot.textContent.trim() === 'unsafe-ok';
+
+              const dpDoc = new DOMParser().parseFromString('<html lang="zh"><body><noscript><em id="nsEm">NS</em></noscript><div id="dpH"><template shadowrootmode="open"><b>t</b></template></div></body></html>', 'text/html');
+              const dpOk = dpDoc.querySelector('html') === dpDoc.documentElement
+                && dpDoc.documentElement.getAttribute('lang') === 'zh'
+                && dpDoc.getElementById('nsEm') !== null
+                && dpDoc.getElementById('dpH').shadowRoot === null;
+              const unsafeDoc = Document.parseHTMLUnsafe('<!DOCTYPE html><html><body><div id="uh"><template shadowrootmode="open"><b>u</b></template></div></body></html>');
+              const unsafeDocOk = unsafeDoc.doctype !== null && unsafeDoc.getElementById('uh').shadowRoot !== null;
+
+              // 4. MutationObserver newline oldValue, attributeFilter: [], attributeNamespace, TypeError, & transient observer
+              const moTarget = document.createElement('div');
+              const moKid = document.createElement('span');
+              moTarget.appendChild(moKid);
+              moTarget.setAttribute('data-ml', 'line1\nline2\t"q"');
+              let moRecs = [];
+              const mo = new MutationObserver((recs) => { moRecs.push(...recs); });
+              mo.observe(moTarget, { attributes: true, attributeOldValue: true, childList: true, subtree: true });
+              moTarget.setAttribute('data-ml', 'next');
+              moTarget.setAttributeNS('urn:test', 'p:nsattr', 'v');
+              moTarget.removeChild(moKid);
+              moKid.setAttribute('data-transient', 'after-detach');
+
+              let emptyFilterHits = 0;
+              const moEmpty = new MutationObserver((recs) => { emptyFilterHits += recs.length; });
+              moEmpty.observe(moTarget, { attributeFilter: [] });
+              moTarget.setAttribute('data-ignored', '1');
+
+              let moBadOpt = false;
+              try {
+                moEmpty.observe(moTarget, { attributes: false, attributeOldValue: true });
+              } catch (e) {
+                moBadOpt = e instanceof TypeError;
+              }
+              await Promise.resolve();
+              const mlRec = moRecs.find((r) => r.attributeName === 'data-ml');
+              const nsRec = moRecs.find((r) => r.attributeName === 'nsattr');
+              const trRec = moRecs.find((r) => r.attributeName === 'data-transient');
+              const moOk = !!mlRec && mlRec.oldValue === 'line1\nline2\t"q"'
+                && !!nsRec && nsRec.attributeNamespace === 'urn:test'
+                && !!trRec && trRec.target === moKid
+                && emptyFilterHits === 0
+                && moBadOpt;
+
+              // 5. Custom Elements: Shadow DOM define/upgrade, upgrade(self), astral name, & constructor failure
+              const ceHost = document.createElement('div');
+              root.appendChild(ceHost);
+              const ceSr = ceHost.attachShadow({ mode: 'closed' });
+              ceSr.innerHTML = '<x-in-closed></x-in-closed>';
+              customElements.define('x-in-closed', class extends HTMLElement {
+                connectedCallback() { this.dataset.up = '1'; }
+              });
+              const shadowCeOk = ceSr.firstChild.dataset.up === '1';
+
+              class SelfUp extends HTMLElement {
+                constructor() { super(); this.upgradedSelf = true; }
+              }
+              const rawSelf = document.createElement('x-self-🚀');
+              customElements.define('x-self-🚀', SelfUp);
+              const beforeSelfUp = rawSelf.upgradedSelf === undefined;
+              customElements.upgrade(rawSelf);
+              const selfUpOk = beforeSelfUp && rawSelf.upgradedSelf === true;
+
+              let errReported = false;
+              let failConnRan = false;
+              const onErr = (ev) => {
+                if (ev && ev.error && ev.error.message === 'boom-ce') {
+                  errReported = true;
+                  ev.preventDefault();
+                }
+              };
+              window.addEventListener('error', onErr);
+              const failEl = document.createElement('x-fail-ce');
+              root.appendChild(failEl);
+              customElements.define('x-fail-ce', class extends HTMLElement {
+                constructor() { super(); throw new Error('boom-ce'); }
+                connectedCallback() { failConnRan = true; }
+              });
+              window.removeEventListener('error', onErr);
+              const failCeOk = errReported && !failConnRan && !failEl.matches(':defined');
+
+              globalThis.__r18 = {
+                ev: evLog.join(','),
+                slotRoute: slotRoute.join(','),
+                rel: outerOver === 0 && outerRelEqHost,
+                beforeAssign,
+                afterAssign,
+                innerKeptTemplate,
+                unsafeUpgraded,
+                gotHtmlHasDsd: gotHtml.includes('<template shadowrootmode="open"'),
+                cloneOk,
+                dpOk,
+                unsafeDocOk,
+                moOk,
+                shadowCeOk,
+                selfUpOk,
+                failCeOk,
+              };
+            })()
+            "#,
+    )
+    .unwrap();
+    rt.run_event_loop().await.unwrap();
+    let out = rt.evaluate("globalThis.__r18").unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "ev": "sr:true:true,host:2:true,win:true:false,sr:true:true",
+            "slotRoute": "slot:true,host:true",
+            "rel": true,
+            "beforeAssign": "0:1",
+            "afterAssign": "1:true:true:1",
+            "innerKeptTemplate": true,
+            "unsafeUpgraded": true,
+            "gotHtmlHasDsd": true,
+            "cloneOk": true,
+            "dpOk": true,
+            "unsafeDocOk": true,
+            "moOk": true,
+            "shadowCeOk": true,
+            "selfUpOk": true,
+            "failCeOk": true,
+        })
     );
 }

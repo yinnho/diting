@@ -8,7 +8,7 @@ use diting_html5ever::{
     local_name, ns, Attribute as HtmlAttribute, LocalName, Namespace, QualName,
 };
 
-use crate::tree::{Attribute, DomTree, NodeData, NodeId, ShadowRootMode};
+use crate::tree::{Attribute, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode};
 
 pub struct DitingElemName<'a> {
     _ref: Ref<'a, ()>,
@@ -275,20 +275,42 @@ impl TreeSink for DomTree {
 }
 
 pub fn parse_html(html: &str) -> DomTree {
+    parse_html_with_options(html, true, true)
+}
+
+pub fn parse_html_with_options(
+    html: &str,
+    scripting_enabled: bool,
+    allow_declarative_shadow_roots: bool,
+) -> DomTree {
     use diting_html5ever::tendril::TendrilSink;
+    use diting_html5ever::tree_builder::TreeBuilderOpts;
     use diting_html5ever::{parse_document, ParseOpts};
 
     let tree = DomTree::new();
-    let tree = parse_document(tree, ParseOpts::default())
-        .from_utf8()
-        .one(html.as_bytes());
-    upgrade_declarative_shadow_roots(&tree, tree.document());
+    tree.set_scripting_enabled(scripting_enabled);
+    let opts = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tree = parse_document(tree, opts).from_utf8().one(html.as_bytes());
+    if allow_declarative_shadow_roots {
+        upgrade_declarative_shadow_roots(&tree, tree.document());
+    }
     tree
 }
 
 pub fn parse_fragment(html: &str) -> DomTree {
     let context_name = QualName::new(None, ns!(html), local_name!("body"));
     parse_fragment_with_context(html, context_name)
+}
+
+pub fn parse_fragment_without_dsd(html: &str) -> DomTree {
+    let context_name = QualName::new(None, ns!(html), local_name!("body"));
+    parse_fragment_with_options(html, context_name, true, false)
 }
 
 /// Parse an HTML fragment in the `<template>` insertion mode (HTML §13.2.6.4.18)
@@ -299,36 +321,59 @@ pub fn parse_template_fragment(html: &str) -> DomTree {
     parse_fragment_with_context(html, context_name)
 }
 
+pub fn parse_template_fragment_without_dsd(html: &str) -> DomTree {
+    let context_name = QualName::new(None, ns!(html), local_name!("template"));
+    parse_fragment_with_options(html, context_name, true, false)
+}
+
 /// Parse a fragment using the actual insertion element as html5ever's
 /// context. Table/select content (`<tr>`, `<td>`, `<option>`…) only survives
 /// parsing inside its proper ancestor context; a fixed `<body>` context drops
 /// it. Parsing in an `<html>` context runs the "before head" insertion mode
 /// and synthesizes both `<head>` and `<body>` (see `DomTree::fragment_root`).
 pub fn parse_fragment_with_context(html: &str, context_name: QualName) -> DomTree {
+    parse_fragment_with_options(html, context_name, true, true)
+}
+
+pub fn parse_fragment_without_dsd_with_context(html: &str, context_name: QualName) -> DomTree {
+    parse_fragment_with_options(html, context_name, true, false)
+}
+
+pub fn parse_fragment_with_options(
+    html: &str,
+    context_name: QualName,
+    scripting_enabled: bool,
+    allow_declarative_shadow_roots: bool,
+) -> DomTree {
     use diting_html5ever::tendril::TendrilSink;
+    use diting_html5ever::tree_builder::TreeBuilderOpts;
     use diting_html5ever::{parse_fragment, ParseOpts};
 
     let tree = DomTree::new();
-    let tree = parse_fragment(tree, ParseOpts::default(), context_name, vec![], true)
+    tree.set_scripting_enabled(scripting_enabled);
+    let opts = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tree = parse_fragment(tree, opts, context_name, vec![], true)
         .from_utf8()
         .one(html.as_bytes());
-    upgrade_declarative_shadow_roots(&tree, tree.document());
+    if allow_declarative_shadow_roots {
+        upgrade_declarative_shadow_roots(&tree, tree.document());
+    }
     tree
 }
 
 /// Upgrade `<template shadowrootmode>` declarations into native shadow
-/// roots (#87, the blitz#923 class). Runs after every parse: for each
-/// template whose `shadowrootmode` names a real mode, attach its
-/// `template_contents` fragment to the parent element as a shadow root
-/// and drop the now-empty template shell — the template never exists in
-/// the finished tree, exactly like the platform's parse-time behavior.
-/// Failure cases mirror the spec: an invalid mode value or a host that
-/// already has a shadow root leaves the template inert, and inert
-/// template content is never itself walked.
+/// roots (#87, the blitz#923 class). Runs after every parse that permits
+/// declarative shadow roots: for each template whose `shadowrootmode` names
+/// a real mode on a valid shadow host element, attach its `template_contents`
+/// fragment to the parent element as a shadow root and drop the now-empty
+/// template shell.
 fn upgrade_declarative_shadow_roots(tree: &DomTree, scope: NodeId) {
-    // Iterative on purpose: a recursive walk overflows on the 20k-deep
-    // nesting the parser accepts — the same trap text_content/outer_html
-    // once hit (see tree's test_deep_nesting_does_not_overflow).
     let mut stack = vec![scope];
     while let Some(node) = stack.pop() {
         for child in tree.children(node) {
@@ -342,32 +387,56 @@ fn upgrade_declarative_shadow_roots(tree: &DomTree, scope: NodeId) {
                 else {
                     return None;
                 };
-                if name.local != local_name!("template") {
+                if name.ns != ns!(html) || name.local != local_name!("template") {
                     return None;
                 }
-                let mode = attrs
+                let mode_val = attrs
                     .iter()
                     .find(|a| a.name.local == local_name!("shadowrootmode"))?
                     .value
-                    .trim();
-                if mode.eq_ignore_ascii_case("open") {
-                    Some((ShadowRootMode::Open, n.parent, *template_contents))
-                } else if mode.eq_ignore_ascii_case("closed") {
-                    Some((ShadowRootMode::Closed, n.parent, *template_contents))
+                    .as_str();
+                let mode = if mode_val.eq_ignore_ascii_case("open") {
+                    ShadowRootMode::Open
+                } else if mode_val.eq_ignore_ascii_case("closed") {
+                    ShadowRootMode::Closed
                 } else {
-                    None
-                }
+                    return None;
+                };
+                let flags = ShadowRootFlags {
+                    delegates_focus: attrs.iter().any(|a| {
+                        a.name
+                            .local
+                            .as_str()
+                            .eq_ignore_ascii_case("shadowrootdelegatesfocus")
+                    }),
+                    clonable: attrs.iter().any(|a| {
+                        a.name
+                            .local
+                            .as_str()
+                            .eq_ignore_ascii_case("shadowrootclonable")
+                    }),
+                    serializable: attrs.iter().any(|a| {
+                        a.name
+                            .local
+                            .as_str()
+                            .eq_ignore_ascii_case("shadowrootserializable")
+                    }),
+                    manual_slots: attrs.iter().any(|a| {
+                        a.name
+                            .local
+                            .as_str()
+                            .eq_ignore_ascii_case("shadowrootslotassignment")
+                            && a.value.eq_ignore_ascii_case("manual")
+                    }),
+                };
+                Some((mode, flags, n.parent, *template_contents))
             });
-            if let Some((mode, Some(host), Some(contents))) = declarative.flatten() {
-                let host_is_element = tree.with_node(host, |n| n.is_element()).unwrap_or(false);
-                if host_is_element && tree.attach_shadow_root_node(host, contents, mode).is_ok() {
-                    // The contents fragment is now a registered shadow root,
-                    // so removing the shell cannot free it
-                    // (inclusive_owned_subtrees only follows light children
-                    // and registered host edges).
+            if let Some((mode, flags, Some(host), Some(contents))) = declarative.flatten() {
+                if tree.is_valid_shadow_host_element(host)
+                    && tree.attach_shadow_root_node(host, contents, mode).is_ok()
+                {
+                    tree.set_shadow_root_flags(contents, flags);
                     tree.remove(child);
-                    // Shadow content can carry its own declarative
-                    // templates.
                     stack.push(contents);
                     continue;
                 }

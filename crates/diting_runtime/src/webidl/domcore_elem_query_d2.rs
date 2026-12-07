@@ -891,17 +891,21 @@ unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackInfo) {
     }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    let ns_ok = get_prop(scope, this, "namespaceURI")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
     let ln = get_prop(scope, this, "localName")
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let ln_v = v8_str(scope, &ln);
-    let allowed = get_prop(scope, global, "__diting_shadowHostNames")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        .and_then(|s| s.has(scope, ln_v.into()))
-        .unwrap_or(false)
-        || ln.contains('-');
+    let allowed = ns_ok
+        && (get_prop(scope, global, "__diting_shadowHostNames")
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            .and_then(|s| s.has(scope, ln_v.into()))
+            .unwrap_or(false)
+            || super::custom_elements_core_d1n::is_valid_ce_name(&ln));
     if !allowed {
         svg_throw_dom(
             scope,
@@ -953,6 +957,40 @@ unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackInfo) {
     let Some(shadow) = sr_ctor.new_instance(scope, &[rn_v, this.into(), opts_v]) else {
         return;
     };
+    {
+        let opts_obj = Local::<v8::Object>::try_from(opts_v).ok();
+        let del_f = opts_obj
+            .and_then(|o| get_prop(scope, o, "delegatesFocus"))
+            .is_some_and(|v| v.boolean_value(scope));
+        let clon = opts_obj
+            .and_then(|o| get_prop(scope, o, "clonable"))
+            .is_some_and(|v| v.boolean_value(scope));
+        let ser = opts_obj
+            .and_then(|o| get_prop(scope, o, "serializable"))
+            .is_some_and(|v| v.boolean_value(scope));
+        let man = opts_obj
+            .and_then(|o| get_prop(scope, o, "slotAssignment"))
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == "manual");
+        let cmd = v8_str(scope, "set_shadow_flags");
+        let rn_s = v8_str(scope, &rn.to_string());
+        let fl_s = v8_str(
+            scope,
+            &format!(
+                "{}|{}|{}|{}",
+                u8::from(del_f),
+                u8::from(clon),
+                u8::from(ser),
+                u8::from(man)
+            ),
+        );
+        let _ = call_method(
+            scope,
+            ops,
+            "op_dom",
+            &[cmd.into(), rn_s.into(), fl_s.into()],
+        );
+    }
     if let Some(cache) =
         get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
     {
@@ -991,7 +1029,12 @@ unsafe extern "C" fn cb_shadow_root_get(info: *const FunctionCallbackInfo) {
             rv.set_null();
             return;
         }
-        if let Some((rn_str, mode_str)) = got.split_once('|') {
+        let mut fields = got.split('|');
+        if let (Some(rn_str), Some(mode_str)) = (fields.next(), fields.next()) {
+            let del_f = fields.next() == Some("1");
+            let clon = fields.next() == Some("1");
+            let ser = fields.next() == Some("1");
+            let slot_a = fields.next().unwrap_or("named");
             if let Ok(rn_num) = rn_str.parse::<f64>() {
                 if let Some(sr_ctor) = get_prop(scope, global, SR_CTOR_SLOT_KEY)
                     .and_then(|sv| read_patch_slot(scope, sv))
@@ -1001,6 +1044,16 @@ unsafe extern "C" fn cb_shadow_root_get(info: *const FunctionCallbackInfo) {
                     let rnv = v8::Number::new(scope, rn_num);
                     let opts = v8::Object::new(scope);
                     set_str(scope, opts, "mode", mode_str);
+                    set_str(scope, opts, "slotAssignment", slot_a);
+                    let df_v = v8::Boolean::new(scope, del_f);
+                    let cl_v = v8::Boolean::new(scope, clon);
+                    let sr_v = v8::Boolean::new(scope, ser);
+                    let df_k: Local<Name> = v8_str(scope, "delegatesFocus").into();
+                    let cl_k: Local<Name> = v8_str(scope, "clonable").into();
+                    let sr_k: Local<Name> = v8_str(scope, "serializable").into();
+                    let _ = opts.set(scope, df_k.into(), df_v.into());
+                    let _ = opts.set(scope, cl_k.into(), cl_v.into());
+                    let _ = opts.set(scope, sr_k.into(), sr_v.into());
                     if let Some(sr) =
                         sr_ctor.new_instance(scope, &[rnv.into(), this.into(), opts.into()])
                     {
