@@ -64,7 +64,7 @@ fn fetch_input_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     input: Local<'_, v8::Value>,
-) -> String {
+) -> Option<String> {
     let mut url = if input.is_string() {
         input.to_rust_string_lossy(scope)
     } else {
@@ -87,20 +87,16 @@ fn fetch_input_url(
                     .and_then(|o| get_prop(scope, o, "href"))
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default()
-            } else if let Ok(o) = Local::<v8::Object>::try_from(input) {
-                get_prop(scope, o, "url")
-                    .filter(|v| v.boolean_value(scope))
-                    .or_else(|| get_prop(scope, o, "href").filter(|v| v.boolean_value(scope)))
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| input.to_rust_string_lossy(scope))
-            } else if input.boolean_value(scope) {
-                input.to_rust_string_lossy(scope)
             } else {
-                String::new()
+                input.to_string(scope)?.to_rust_string_lossy(scope)
             }
         }
     };
-    if !url.starts_with("data:") && !url.starts_with("blob:") {
+    let low = url.trim_start();
+    let is_local_scheme = low
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"));
+    if !is_local_scheme {
         let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
         let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
         v8::tc_scope!(let tc, scope);
@@ -116,7 +112,7 @@ fn fetch_input_url(
             }
         }
     }
-    url
+    Some(url)
 }
 
 fn has_header_ci(
@@ -191,14 +187,27 @@ fn continue_network_fetch<'s>(
         .filter(|v| !v.is_undefined())
         .or_else(|| req_obj.and_then(|r| get_prop(scope, r, "headers")));
     let hdr_obj = v8::Object::new(scope);
-    if let Some(hs) = hsrc.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+    if let Some(hs) = hsrc.filter(|v| !v.is_undefined()) {
         let hdrs_ctor = get_prop(scope, global, "Headers")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-        let is_hdrs = hdrs_ctor.is_some_and(|c| is_instance_of_ctor(scope, hs.into(), c.into()));
-        let norm_hdrs = if is_hdrs {
-            Some(hs)
+        let is_hdrs = hdrs_ctor.is_some_and(|c| is_instance_of_ctor(scope, hs, c.into()));
+        let norm_res = if is_hdrs {
+            Ok(Local::<v8::Object>::try_from(hs).ok())
         } else {
-            hdrs_ctor.and_then(|c| c.new_instance(scope, &[hs.into()]))
+            v8::tc_scope!(let tc, scope);
+            let inst = hdrs_ctor.and_then(|c| c.new_instance(tc, &[hs]));
+            if tc.has_caught() {
+                let ex = tc.exception();
+                tc.reset();
+                Err(ex)
+            } else {
+                Ok(inst)
+            }
+        };
+        let norm_hdrs = match norm_res {
+            Ok(nh) => nh,
+            Err(Some(ex)) => return p_reject(scope, global, ex),
+            Err(None) => None,
         };
         if let Some(nh) = norm_hdrs {
             if let Some(it) = call_method(scope, nh, "entries", &[])
@@ -918,12 +927,61 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
+    if args.length() < 1 {
+        let m = v8_str(
+            scope,
+            "Failed to execute 'fetch': 1 argument required, but only 0 present.",
+        );
+        let err = v8::Exception::type_error(scope, m);
+        if let Some(p) = p_reject(scope, global, err) {
+            rv.set(p);
+        }
+        return;
+    }
     let input = args.get(0);
+    if args.length() >= 2 && !args.get(1).is_null_or_undefined() && !args.get(1).is_object() {
+        let m = v8_str(
+            scope,
+            "Failed to execute 'fetch': parameter 2 ('init') is not an object.",
+        );
+        let err = v8::Exception::type_error(scope, m);
+        if let Some(p) = p_reject(scope, global, err) {
+            rv.set(p);
+        }
+        return;
+    }
     let init =
         Local::<v8::Object>::try_from(args.get(1)).unwrap_or_else(|_| v8::Object::new(scope));
 
-    // Synchronous URL validation gate (Chrome face)
-    let url = fetch_input_url(scope, global, input);
+    // URL resolution & validation gate — rejects returned Promise per Fetch §5.5
+    let url_res = {
+        v8::tc_scope!(let tc, scope);
+        let u = fetch_input_url(tc, global, input);
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            Err(ex)
+        } else {
+            Ok(u)
+        }
+    };
+    let url = match url_res {
+        Ok(Some(u)) => u,
+        Err(Some(ex)) => {
+            if let Some(p) = p_reject(scope, global, ex) {
+                rv.set(p);
+            }
+            return;
+        }
+        _ => {
+            let m = v8_str(scope, "Failed to parse URL");
+            let err = v8::Exception::type_error(scope, m);
+            if let Some(p) = p_reject(scope, global, err) {
+                rv.set(p);
+            }
+            return;
+        }
+    };
     {
         let valid = {
             v8::tc_scope!(let tc, scope);
@@ -935,7 +993,11 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
                 && !tc.has_caught()
         };
         if !valid {
-            throw_type_error(scope, &format!("Failed to parse URL from {url}"));
+            let m = v8_str(scope, &format!("Failed to parse URL from {url}"));
+            let err = v8::Exception::type_error(scope, m);
+            if let Some(p) = p_reject(scope, global, err) {
+                rv.set(p);
+            }
             return;
         }
     }

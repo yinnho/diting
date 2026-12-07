@@ -5,7 +5,7 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::clone_worker_d1h::structured_clone_value;
+use super::clone_worker_d1h::structured_clone_with_transfer;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
@@ -631,9 +631,19 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
         return;
     };
     match kind {
-        // 0: postMessage(data)
+        // 0: postMessage(data, transferOrOptions)
         0 => {
-            let Some(cloned) = structured_clone_value(scope, global, args.get(0)) else {
+            if args.length() < 1 {
+                super::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let tx_opt = (args.length() >= 2).then(|| args.get(1));
+            let Some(cloned) =
+                structured_clone_with_transfer(scope, global, args.get(0), tx_opt, true)
+            else {
                 return;
             };
             if rec

@@ -1427,3 +1427,143 @@ async fn round10_streams_anim_cssom_xslt_audio_regressions() {
     assert_eq!(v["bacThrew"], true, "{v}");
     assert_eq!(v["oacOk"], true, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round12_worker_fetch_xhr_and_detached_document_contracts() {
+    let mut rt =
+        setup_runtime("<!doctype html><html><body><div id='main-only'>live</div></body></html>");
+    rt.set_url("https://example.test/app/index.html");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. data: URL Worker + multiple addEventListener('message') + removeEventListener + transfer
+                const wSrc = `
+                    let logs = [];
+                    function dropped(e) { logs.push('drop:' + e.data.v); }
+                    self.addEventListener('message', dropped);
+                    self.removeEventListener('message', dropped);
+                    self.onmessage = e => { logs.push('on:' + e.data.v); };
+                    self.addEventListener('message', e => {
+                        logs.push('l1:' + e.data.v);
+                        e.data.v = 999;
+                    });
+                    self.addEventListener('message', e => {
+                        const bytes = e.data.buf ? Array.from(new Uint8Array(e.data.buf)) : [];
+                        postMessage({ logs: logs.slice(), mutated: e.data.v, bytes });
+                    });
+                `;
+                const w = new Worker('data:text/javascript,' + encodeURIComponent(wSrc));
+                const replies = [];
+                w.addEventListener('message', e => replies.push(e.data));
+                const senderObj = { v: 7 };
+                const txBuf = new ArrayBuffer(3);
+                new Uint8Array(txBuf).set([4, 5, 6]);
+                senderObj.buf = txBuf;
+                w.postMessage(senderObj, [txBuf]);
+                const txDetached = txBuf.byteLength === 0;
+                senderObj.v = 123;
+                await new Promise(r => setTimeout(r, 30));
+                w.terminate();
+
+                // 2. structuredClone rejects DOM Nodes & 0 args
+                let cloneZeroThrew = false;
+                try { structuredClone(); } catch (e) { cloneZeroThrew = e instanceof TypeError; }
+                let cloneNodeThrew = false;
+                try { structuredClone(document.body); } catch (e) { cloneNodeThrew = e && e.name === 'DataCloneError'; }
+
+                // 3. fetch() rejects returned Promise asynchronously instead of throwing synchronously
+                let fetchZeroSyncThrew = false, fetchZeroRejected = false;
+                try {
+                    await fetch();
+                } catch (e) {
+                    fetchZeroRejected = e instanceof TypeError;
+                }
+                let fetchBadUrlRejected = false;
+                try {
+                    await fetch('http://[::1');
+                } catch (e) {
+                    fetchBadUrlRejected = e instanceof TypeError;
+                }
+                let fetchBadHdrRejected = false;
+                try {
+                    await fetch('https://example.test/ok', { headers: [['bad header', '1']] });
+                } catch (e) {
+                    fetchBadHdrRejected = e instanceof TypeError;
+                }
+
+                // 4. XMLHttpRequest state & header validation + case-insensitive combining
+                const xhr = new XMLHttpRequest();
+                let xhrSendUnsentError = '';
+                try { xhr.send(); } catch (e) { xhrSendUnsentError = e && e.name; }
+                let xhrTraceError = '';
+                try { xhr.open('trace', '/x'); } catch (e) { xhrTraceError = e && e.name; }
+                xhr.open('GET', '/x');
+                xhr.setRequestHeader('X-Test', ' alpha ');
+                xhr.setRequestHeader('x-test', 'beta');
+                let xhrBadHdrError = '';
+                try { xhr.setRequestHeader('bad name', '1'); } catch (e) { xhrBadHdrError = e && e.name; }
+
+                // 5. new Document() creates an isolated detached XML Document
+                const d = new Document();
+                const detachedInitialNull =
+                    d instanceof Document &&
+                    d.contentType === 'application/xml' &&
+                    d.URL === 'about:blank' &&
+                    d.defaultView === null &&
+                    d.documentElement === null &&
+                    d.body === null &&
+                    d.getElementById('main-only') === null;
+                const root = d.createElement('catalog');
+                const item = d.createElement('item');
+                item.setAttribute('id', 'it-1');
+                root.appendChild(item);
+                d.appendChild(root);
+                const detachedPopulatedOk =
+                    d.documentElement === root &&
+                    d.getElementById('it-1') === item &&
+                    document.getElementById('it-1') === null;
+
+                return JSON.stringify({
+                    replies,
+                    txDetached,
+                    senderUnmutated: senderObj.v === 123,
+                    cloneZeroThrew,
+                    cloneNodeThrew,
+                    fetchZeroSyncThrew,
+                    fetchZeroRejected,
+                    fetchBadUrlRejected,
+                    fetchBadHdrRejected,
+                    xhrSendUnsentError,
+                    xhrTraceError,
+                    xhrBadHdrError,
+                    detachedInitialNull,
+                    detachedPopulatedOk,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["txDetached"], true, "{v}");
+    assert_eq!(v["senderUnmutated"], true, "{v}");
+    assert_eq!(
+        v["replies"],
+        serde_json::json!([{ "logs": ["on:7", "l1:7"], "mutated": 999, "bytes": [4, 5, 6] }]),
+        "{v}"
+    );
+    assert_eq!(v["cloneZeroThrew"], true, "{v}");
+    assert_eq!(v["cloneNodeThrew"], true, "{v}");
+    assert_eq!(v["fetchZeroRejected"], true, "{v}");
+    assert_eq!(v["fetchBadUrlRejected"], true, "{v}");
+    assert_eq!(v["fetchBadHdrRejected"], true, "{v}");
+    assert_eq!(v["xhrSendUnsentError"], "InvalidStateError", "{v}");
+    assert_eq!(v["xhrTraceError"], "SecurityError", "{v}");
+    assert_eq!(v["xhrBadHdrError"], "SyntaxError", "{v}");
+    assert_eq!(v["detachedInitialNull"], true, "{v}");
+    assert_eq!(v["detachedPopulatedOk"], true, "{v}");
+}

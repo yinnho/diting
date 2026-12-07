@@ -22,6 +22,9 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 
+mod interpret;
+use interpret::{font_map_for, interpret_content, FontMap};
+
 /// Extract text from a PDF, or `None` when nothing parseable came out.
 pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
     if !bytes.starts_with(b"%PDF") {
@@ -120,36 +123,36 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
 // ---------------------------------------------------------------- objects
 
 #[derive(Default, Debug)]
-struct PdfObj {
-    dict: Option<PdfDict>,
+pub(super) struct PdfObj {
+    pub(super) dict: Option<PdfDict>,
     /// Non-dict object body — `/Widths 17 0 R` points at a bare `[ … ]`.
-    value: Option<Value>,
+    pub(super) value: Option<Value>,
     /// Stream bytes, already decompressed when the filter was FlateDecode.
-    stream: Option<Vec<u8>>,
+    pub(super) stream: Option<Vec<u8>>,
 }
 
 #[derive(Default, Debug, Clone)]
-struct PdfDict {
+pub(super) struct PdfDict {
     entries: HashMap<String, Value>,
 }
 
 impl PdfDict {
-    fn get(&self, key: &str) -> Option<&Value> {
+    pub(super) fn get(&self, key: &str) -> Option<&Value> {
         self.entries.get(key)
     }
-    fn name(&self, key: &str) -> Option<&str> {
+    pub(super) fn name(&self, key: &str) -> Option<&str> {
         match self.get(key) {
             Some(Value::Name(n)) => Some(n.as_str()),
             _ => None,
         }
     }
-    fn num(&self, key: &str) -> Option<f64> {
+    pub(super) fn num(&self, key: &str) -> Option<f64> {
         match self.get(key) {
             Some(Value::Num(n)) => Some(*n),
             _ => None,
         }
     }
-    fn ref_of(&self, key: &str) -> Option<(u32, u32)> {
+    pub(super) fn ref_of(&self, key: &str) -> Option<(u32, u32)> {
         match self.get(key) {
             Some(Value::Ref(n, g)) => Some((*n, *g)),
             _ => None,
@@ -158,7 +161,7 @@ impl PdfDict {
 }
 
 #[derive(Debug, Clone)]
-enum Value {
+pub(super) enum Value {
     Name(String),
     Str(Vec<u8>),
     Num(f64),
@@ -381,13 +384,13 @@ fn expand_object_streams(objects: &mut HashMap<u32, PdfObj>) {
 
 // ------------------------------------------------------------------ lexer
 
-struct Lexer<'a> {
-    b: &'a [u8],
-    pos: usize,
+pub(super) struct Lexer<'a> {
+    pub(super) b: &'a [u8],
+    pub(super) pos: usize,
 }
 
 impl<'a> Lexer<'a> {
-    fn skip_ws(&mut self) {
+    pub(super) fn skip_ws(&mut self) {
         while self.pos < self.b.len() {
             let c = self.b[self.pos];
             if c == b'%' {
@@ -406,7 +409,7 @@ impl<'a> Lexer<'a> {
         self.b[self.pos..].starts_with(kw)
     }
 
-    fn parse_value(&mut self) -> Option<Value> {
+    pub(super) fn parse_value(&mut self) -> Option<Value> {
         self.skip_ws();
         let c = *self.b.get(self.pos)?;
         match c {
@@ -728,694 +731,12 @@ fn collect_pages(
 /// Resolve a dict value, following one indirect-reference hop — `/Resources
 /// 5835 0 R` and `/Font 5836 0 R` are usually indirect, and the referenced
 /// object may itself have come out of an object stream.
-fn resolve_dict_obj(v: &Value, objects: &HashMap<u32, PdfObj>) -> Option<PdfDict> {
+pub(super) fn resolve_dict_obj(v: &Value, objects: &HashMap<u32, PdfObj>) -> Option<PdfDict> {
     match v {
         Value::Dict(d) => Some(d.clone()),
         Value::Ref(n, _) => objects.get(n).and_then(|o| o.dict.clone()),
         _ => None,
     }
-}
-
-// ------------------------------------------------------------------- fonts
-
-struct FontMap {
-    code_len: usize,
-    map: HashMap<u32, String>,
-    /// `/Widths` per-code advances in em units (glyph-space thousandths /
-    /// 1000) — when present they replace the class estimate, whose error
-    /// over a word can swallow a real word gap ("languages.The").
-    widths: HashMap<u32, f64>,
-    /// `/MissingWidth`-style fallback for codes the Widths array skips.
-    default_width: f64,
-    /// `/Encoding /MacRomanEncoding` — macOS Quartz output. The high half
-    /// differs from WinAnsi; most famously 0xDE/0xDF are the fi/fl
-    /// ligatures, which a cp1252 read turns into Þ/þ ("PDF Þle").
-    mac_roman: bool,
-}
-
-impl FontMap {
-    fn decode(&self, bytes: &[u8]) -> String {
-        let mut out = String::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            let take = self.code_len.min(bytes.len() - i).max(1);
-            let mut code: u32 = 0;
-            for k in 0..take {
-                code = (code << 8) | bytes[i + k] as u32;
-            }
-            if take == self.code_len {
-                if let Some(s) = self.map.get(&code) {
-                    out.push_str(s);
-                    i += take;
-                    continue;
-                }
-            }
-            if self.mac_roman {
-                let s = mac_roman(bytes[i]);
-                if !s.is_empty() {
-                    out.push_str(s);
-                    i += 1;
-                    continue;
-                }
-            }
-            // Unknown code (or short tail): cp1252 per byte.
-            out.push(cp1252(bytes[i]));
-            i += 1;
-        }
-        out
-    }
-    /// Exact advance of a show-string's bytes in em units: `/Widths` where
-    /// the font declares them, the class estimate where it does not (the
-    /// `plain` cp1252 fallback has no width table at all).
-    fn em_width(&self, bytes: &[u8]) -> f64 {
-        if self.widths.is_empty() {
-            let s = self.decode(bytes);
-            return est_em_width(&s);
-        }
-        let mut out = 0.0;
-        let mut i = 0;
-        while i < bytes.len() {
-            let take = self.code_len.min(bytes.len() - i).max(1);
-            let mut code: u32 = 0;
-            for k in 0..take {
-                code = (code << 8) | bytes[i + k] as u32;
-            }
-            out += match self.widths.get(&code) {
-                Some(w) => *w,
-                None if self.code_len > 1 => self.default_width,
-                None => est_em_width(&cp1252(bytes[i]).to_string()),
-            };
-            i += take;
-        }
-        out
-    }
-}
-
-/// MacRoman's high half — only the codes that actually surface in
-/// benchmark text are mapped; everything else falls back to cp1252.
-fn mac_roman(b: u8) -> &'static str {
-    match b {
-        0xDE => "fi",
-        0xDF => "fl",
-        0x80 => "Ä",
-        0x81 => "Å",
-        0x82 => "Ç",
-        0x83 => "É",
-        0x84 => "Ñ",
-        0x85 => "Ö",
-        0x86 => "Ü",
-        0x87 => "á",
-        0x88 => "à",
-        0x89 => "â",
-        0x8A => "ä",
-        0x8B => "ã",
-        0x8C => "å",
-        0x8D => "ç",
-        0x8E => "é",
-        0x8F => "è",
-        0x90 => "ê",
-        0x91 => "ë",
-        0x92 => "í",
-        0x93 => "ì",
-        0x94 => "î",
-        0x95 => "ï",
-        0x96 => "ó",
-        0x97 => "ò",
-        0x98 => "ô",
-        0x99 => "ö",
-        0x9A => "õ",
-        0x9B => "û",
-        0x9C => "ù",
-        0x9D => "ÿ",
-        0x9E => "Ô",
-        0x9F => "Ò",
-        0xA7 => "Á",
-        0xAB => "Ø",
-        0xAC => "œ",
-        0xAD => "Œ",
-        _ => "",
-    }
-}
-
-/// Parse a ToUnicode CMap stream into a byte/CID → text table.
-fn parse_cmap(stream: &[u8]) -> FontMap {
-    let mut code_len = 1usize;
-    let mut map: HashMap<u32, String> = HashMap::new();
-    let text = String::from_utf8_lossy(stream);
-    // codespacerange fixes the code width (Identity-H → 2 bytes).
-    if let (Some(a), Some(b)) = (
-        find_str(&text, "begincodespacerange"),
-        text[b_end(&text, "begincodespacerange")..]
-            .find("endcodespacerange")
-            .map(|p| p + b_end(&text, "begincodespacerange")),
-    ) {
-        let seg = &text[a..b];
-        if let (Some(h1), Some(h2)) = (seg.find('<'), seg.find('>')) {
-            let _ = h2;
-            let digits = seg[h1 + 1..].chars().take_while(|c| *c != '>').count();
-            if digits % 4 == 0 {
-                code_len = digits / 2;
-            }
-        }
-    }
-    let _ = &text;
-    for section in ["bfchar", "bfrange"] {
-        let open = format!("begin{section}");
-        let close = format!("end{section}");
-        let mut from = 0usize;
-        while let Some(rel) = text[from..].find(&open) {
-            let start = from + rel + open.len();
-            let end = match text[start..].find(&close) {
-                Some(r) => start + r,
-                None => break,
-            };
-            let seg = &text[start..end];
-            if section == "bfchar" {
-                let mut it = hex_strings(seg);
-                while let (Some(src), Some(dst)) = (it.next(), it.next()) {
-                    if let Some(code) = hex_to_u32(&src) {
-                        map.insert(code, utf16_hex_to_string(&dst));
-                    }
-                }
-            } else {
-                let mut it = hex_strings(seg);
-                while let (Some(lo), Some(hi), Some(third)) = (it.next(), it.next(), it.next()) {
-                    let Some(lo) = hex_to_u32(&lo) else { continue };
-                    let Some(hi) = hex_to_u32(&hi) else {
-                        continue;
-                    };
-                    if third.starts_with('[') {
-                        // array form: one destination per code
-                        let items: Vec<&str> = third
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .split_whitespace()
-                            .collect();
-                        for (k, item) in items.iter().enumerate() {
-                            if let Some(c) = lo.checked_add(k as u32) {
-                                if c > hi {
-                                    break;
-                                }
-                                map.insert(c, utf16_hex_to_string(item));
-                            }
-                        }
-                    } else if let Some(base) = hex_to_u32(&third) {
-                        for c in lo..=hi.min(lo.saturating_add(65535)) {
-                            map.insert(c, char_from_u32(base + (c - lo)));
-                        }
-                    }
-                }
-            }
-            from = end + close.len();
-        }
-    }
-    FontMap {
-        code_len,
-        map,
-        widths: HashMap::new(),
-        default_width: 0.5,
-        mac_roman: false,
-    }
-}
-
-fn b_end(text: &str, kw: &str) -> usize {
-    text.find(kw).map(|p| p + kw.len()).unwrap_or(0)
-}
-
-fn find_str(text: &str, kw: &str) -> Option<usize> {
-    text.find(kw)
-}
-
-/// Yield `<...>` hex strings in order.
-fn hex_strings(seg: &str) -> impl Iterator<Item = String> + '_ {
-    let mut rest = seg;
-    std::iter::from_fn(move || {
-        let start = rest.find('<')? + 1;
-        let end = rest[start..].find('>')? + start;
-        let s = rest[start..end].to_string();
-        rest = &rest[end + 1..];
-        Some(s)
-    })
-}
-
-fn hex_to_u32(s: &str) -> Option<u32> {
-    u32::from_str_radix(s.trim(), 16).ok()
-}
-
-/// UTF-16BE hex → String, joining surrogate pairs.
-fn utf16_hex_to_string(hex: &str) -> String {
-    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    let units: Vec<u16> = (0..clean.len() / 4)
-        .filter_map(|i| u16::from_str_radix(&clean[i * 4..i * 4 + 4], 16).ok())
-        .collect();
-    char::decode_utf16(units)
-        .map(|r| r.unwrap_or('\u{FFFD}'))
-        .collect()
-}
-
-fn char_from_u32(v: u32) -> String {
-    match char::from_u32(v) {
-        Some(c) => c.to_string(),
-        None => '\u{FFFD}'.to_string(),
-    }
-}
-
-/// cp1252, with the 0x80–0x9F block the reference extractors also map.
-fn cp1252(b: u8) -> char {
-    match b {
-        0x80 => '€',
-        0x82 => '‚',
-        0x83 => 'ƒ',
-        0x84 => '„',
-        0x85 => '…',
-        0x86 => '†',
-        0x87 => '‡',
-        0x88 => 'ˆ',
-        0x89 => '‰',
-        0x8A => 'Š',
-        0x8B => '‹',
-        0x8C => 'Œ',
-        0x8E => 'Ž',
-        0x91 => '‘',
-        0x92 => '’',
-        0x93 => '“',
-        0x94 => '”',
-        0x95 => '•',
-        0x96 => '–',
-        0x97 => '—',
-        0x98 => '˜',
-        0x99 => '™',
-        0x9A => 'š',
-        0x9B => '›',
-        0x9C => 'œ',
-        0x9E => 'ž',
-        0x9F => 'Ÿ',
-        _ => b as char,
-    }
-}
-
-// ------------------------------------------------------- content playback
-
-// ---------------------------------------------------------- text layout
-
-/// Rough per-character advance widths (em units — a Times/CM blend). No font
-/// ships a width table we trust at salvage depth; a class-based estimate is
-/// enough to tell an inter-word move from a kern adjustment.
-fn est_em_width(s: &str) -> f64 {
-    s.chars()
-        .map(|c| match c {
-            'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '(' | ')' | '.' | ',' | ';' | ':' | '\''
-            | '!' => 0.30,
-            'm' | 'w' => 0.78,
-            'M' | 'W' => 0.90,
-            c if c.is_uppercase() => 0.70,
-            c if c.is_ascii_digit() => 0.50,
-            ' ' => 0.28,
-            _ => 0.52,
-        })
-        .sum()
-}
-
-/// Word-gap and line-break reconstruction. Positions are text-space x/y;
-/// every comparison happens in em units (divided by the active font size) so
-/// one set of thresholds survives 8pt footnotes and 24pt titles.
-struct TextCursor {
-    size: f64,
-    /// x of the current line origin — last `Tm` e, or accumulated `Td` tx.
-    line_x: f64,
-    line_y: f64,
-    /// x where the previous show's estimated advance ended.
-    pen_x: f64,
-    /// a `Tm`/`Td` moved the line origin since the last show (vs. a plain
-    /// continuation, which resumes at `pen_x`).
-    at_line_origin: bool,
-    /// any deliberate repositioning since the last show — lowers the
-    /// word-space floor, because positioning ops are authored gaps while
-    /// residuals between bare shows are width-estimate noise.
-    repositioned: bool,
-    last_y: Option<f64>,
-    last_line_x: Option<f64>,
-}
-
-impl TextCursor {
-    fn new() -> Self {
-        TextCursor {
-            size: 10.0,
-            line_x: 0.0,
-            line_y: 0.0,
-            pen_x: 0.0,
-            at_line_origin: false,
-            repositioned: false,
-            last_y: None,
-            last_line_x: None,
-        }
-    }
-
-    fn push_space(out: &mut String) {
-        if out.chars().last().is_some_and(|c| !c.is_whitespace()) {
-            out.push(' ');
-        }
-    }
-
-    fn push_newline(out: &mut String) {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-
-    /// Emit the separator implied by moving from the previous show to one
-    /// starting at `start_x` on the current line: word space, paragraph
-    /// join, or line break.
-    fn separator(&mut self, start_x: f64, out: &mut String) {
-        if let Some(last_y) = self.last_y {
-            let dy = (self.line_y - last_y) / self.size;
-            if dy < -0.5 || dy > 0.5 {
-                // A different line. Snapping back to the same column start
-                // is a wrapped paragraph line — join with a space, because
-                // verbatim sentences span the wrap. A hyphen at the break
-                // already separates; joining compounds ("encoder-decoder")
-                // needs it kept, not doubled.
-                let col_dx = (self.line_x - self.last_line_x.unwrap_or(self.line_x)) / self.size;
-                if col_dx.abs() < 3.0 {
-                    if !out.ends_with('-') {
-                        Self::push_space(out);
-                    }
-                } else {
-                    Self::push_newline(out);
-                }
-                self.last_line_x = Some(self.line_x);
-            } else {
-                // Same line: the distance between where the previous text
-                // (estimated) ended and where this one starts decides.
-                let gap = (start_x - self.pen_x) / self.size;
-                let floor = if self.repositioned { 0.2 } else { 0.45 };
-                if gap >= 1.8 {
-                    Self::push_newline(out);
-                } else if gap >= floor {
-                    Self::push_space(out);
-                }
-            }
-        } else {
-            self.last_line_x = Some(self.line_x);
-        }
-        self.last_y = Some(self.line_y);
-    }
-
-    /// Show one decoded string. `width_em` is the exact advance when the
-    /// font declares `/Widths`; `move_em` folds in a `TJ` number cluster
-    /// (thousandths of an em) that repositioned since the previous fragment.
-    fn show(&mut self, text: &str, width_em: Option<f64>, move_em: f64, out: &mut String) {
-        if text.is_empty() {
-            return;
-        }
-        let mut start_x = if self.at_line_origin {
-            self.line_x
-        } else {
-            self.pen_x
-        };
-        if move_em != 0.0 {
-            start_x += move_em * self.size;
-            self.repositioned = true;
-        }
-        self.separator(start_x, out);
-        out.push_str(text);
-        let w = width_em.unwrap_or_else(|| est_em_width(text));
-        self.pen_x = start_x + w * self.size;
-        self.at_line_origin = false;
-        self.repositioned = false;
-    }
-
-    /// A trailing `TJ` number cluster after the last string advances the pen
-    /// for whatever show comes next.
-    fn trailing_move(&mut self, move_em: f64) {
-        if move_em != 0.0 {
-            self.pen_x += move_em * self.size;
-            self.repositioned = true;
-        }
-    }
-}
-
-fn interpret_content(
-    content: &[u8],
-    font_names: &HashMap<String, u32>,
-    fonts: &mut HashMap<u32, FontMap>,
-    out: &mut String,
-) {
-    let mut lex = Lexer { b: content, pos: 0 };
-    let mut operands: Vec<Value> = Vec::new();
-    let mut font: Option<u32> = None;
-    // Fonts without ToUnicode still need a code width: decode via cp1252.
-    let plain = FontMap {
-        code_len: 1,
-        map: HashMap::new(),
-        widths: HashMap::new(),
-        default_width: 0.5,
-        mac_roman: false,
-    };
-    let mut cur = TextCursor::new();
-    loop {
-        lex.skip_ws();
-        if lex.pos >= content.len() {
-            break;
-        }
-        // Operands: name / string ( [ < + - . digit — parsed as values and
-        // stacked for the next operator. Anything else starts an operator
-        // keyword (Tf Tj TJ q Q …).
-        match content[lex.pos] {
-            b'/' | b'(' | b'[' | b'<' | b'+' | b'-' | b'.' | b'0'..=b'9' => {
-                match lex.parse_value() {
-                    Some(v) => operands.push(v),
-                    None => lex.pos += 1,
-                }
-                continue;
-            }
-            _ => {}
-        }
-        let kw_start = lex.pos;
-        while lex.pos < content.len()
-            && (content[lex.pos].is_ascii_alphabetic()
-                || content[lex.pos] == b'*'
-                || content[lex.pos] == b'\''
-                || content[lex.pos] == b'"')
-        {
-            lex.pos += 1;
-        }
-        if lex.pos == kw_start {
-            lex.pos += 1;
-            continue;
-        }
-        let kw = &content[kw_start..lex.pos];
-        match kw {
-            b"BI" => {
-                // inline image: skip binary through EI
-                if let Some(ei) = find(content, lex.pos, b"EI") {
-                    lex.pos = ei + 2;
-                } else {
-                    break;
-                }
-            }
-            b"Tf" => {
-                if let Some(Value::Name(n)) = operands.first() {
-                    font = font_names.get(n).copied();
-                }
-                if let Some(Value::Num(s)) = operands.get(1) {
-                    if *s != 0.0 {
-                        cur.size = s.abs();
-                    }
-                }
-            }
-            b"Tm" => {
-                if let (Some(Value::Num(e)), Some(Value::Num(f))) =
-                    (operands.get(4), operands.get(5))
-                {
-                    cur.line_x = *e;
-                    cur.line_y = *f;
-                    cur.at_line_origin = true;
-                    cur.repositioned = true;
-                }
-            }
-            b"Td" | b"TD" => {
-                if let (Some(Value::Num(tx)), Some(Value::Num(ty))) = (
-                    operands.get(operands.len().saturating_sub(2)),
-                    operands.last(),
-                ) {
-                    // A `0 0 Td` no-op is common between shows of one line —
-                    // treating it as a move snaps the next fragment back to
-                    // the line origin and glues words together.
-                    if *tx != 0.0 || *ty != 0.0 {
-                        cur.line_x += tx;
-                        cur.line_y += ty;
-                        cur.at_line_origin = true;
-                        cur.repositioned = true;
-                    }
-                }
-            }
-            b"T*" => {
-                cur.line_y -= 1.2 * cur.size;
-                cur.at_line_origin = true;
-                cur.repositioned = true;
-            }
-            b"Tj" | b"'" | b"\"" => {
-                // ' and " move to the next line before showing.
-                if kw != b"Tj" {
-                    cur.line_y -= 1.2 * cur.size;
-                    cur.at_line_origin = true;
-                    cur.repositioned = true;
-                }
-                if let Some(Value::Str(bytes)) = operands.last() {
-                    match font.and_then(|f| fonts.get(&f)) {
-                        Some(fm) => cur.show(&fm.decode(bytes), Some(fm.em_width(bytes)), 0.0, out),
-                        None => cur.show(&plain.decode(bytes), None, 0.0, out),
-                    }
-                }
-            }
-            b"TJ" => {
-                if let Some(Value::Array(items)) = operands.last() {
-                    let fm = font.and_then(|f| fonts.get(&f));
-                    let mut move_em = 0.0f64;
-                    for it in items {
-                        match it {
-                            Value::Num(n) => move_em += -n / 1000.0,
-                            Value::Str(bytes) => {
-                                let text = match fm {
-                                    Some(f) => f.decode(bytes),
-                                    None => plain.decode(bytes),
-                                };
-                                if !text.is_empty() {
-                                    let w = fm.map(|f| f.em_width(bytes));
-                                    cur.show(&text, w, move_em, out);
-                                    move_em = 0.0;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    cur.trailing_move(move_em);
-                }
-            }
-            _ => {}
-        }
-        operands.clear();
-    }
-}
-
-/// AGL subset: what `/Differences` arrays actually carry in benchmark PDFs —
-/// ligatures, digits, punctuation; single-letter glyph names name
-/// themselves. Ligatures map to their plain letters ("fi", not U+FB01):
-/// verbatim sentence matching normalizes nothing.
-fn glyph_unicode(name: &str) -> Option<String> {
-    let s = match name {
-        "fi" => "fi",
-        "fl" => "fl",
-        "ff" => "ff",
-        "ffi" => "ffi",
-        "ffl" => "ffl",
-        "space" => " ",
-        "period" => ".",
-        "comma" => ",",
-        "hyphen" => "-",
-        "colon" => ":",
-        "semicolon" => ";",
-        "slash" => "/",
-        "backslash" => "\\",
-        "parenleft" => "(",
-        "parenright" => ")",
-        "bracketleft" => "[",
-        "bracketright" => "]",
-        "quotedbl" => "\"",
-        "quotesingle" => "'",
-        "endash" => "\u{2013}",
-        "emdash" => "\u{2014}",
-        "bullet" => "\u{2022}",
-        "zero" => "0",
-        "one" => "1",
-        "two" => "2",
-        "three" => "3",
-        "four" => "4",
-        "five" => "5",
-        "six" => "6",
-        "seven" => "7",
-        "eight" => "8",
-        "nine" => "9",
-        _ => {
-            let mut cs = name.chars();
-            return match (cs.next(), cs.next()) {
-                (Some(c), None) if c.is_ascii_alphanumeric() => Some(c.to_string()),
-                _ => None,
-            };
-        }
-    };
-    Some(s.to_string())
-}
-
-/// Resolve a page's fonts lazily on first use.
-fn font_map_for(font_obj: u32, objects: &HashMap<u32, PdfObj>, cache: &mut HashMap<u32, FontMap>) {
-    if cache.contains_key(&font_obj) {
-        return;
-    }
-    let empty = || FontMap {
-        code_len: 1,
-        map: HashMap::new(),
-        widths: HashMap::new(),
-        default_width: 0.5,
-        mac_roman: false,
-    };
-    let dict = objects.get(&font_obj).and_then(|o| o.dict.as_ref());
-    // Quartz output declares /Encoding /MacRomanEncoding by NAME — the dict
-    // form with /Differences is handled below.
-    let mac = matches!(
-        dict.and_then(|d| d.name("Encoding")),
-        Some("MacRomanEncoding")
-    );
-    let mut map = dict
-        .and_then(|d| d.ref_of("ToUnicode"))
-        .and_then(|(n, _)| objects.get(&n))
-        .and_then(|o| o.stream.clone())
-        .map(|s| parse_cmap(&s))
-        .unwrap_or_else(empty);
-    // ToUnicode stays authoritative where it mapped a code; Differences
-    // rebuilds the rest — fonts without a CMap (Word, older TeX) put their
-    // ligatures there, and the cp1252 fallback alone turns "file" into "Þle".
-    if let Some(d) = dict {
-        if let Some(enc) = d.get("Encoding").and_then(|v| resolve_dict_obj(v, objects)) {
-            if let Some(Value::Array(items)) = enc.get("Differences") {
-                let mut code: Option<u32> = None;
-                for it in items {
-                    match it {
-                        Value::Num(n) => code = Some(*n as u32),
-                        Value::Name(g) => {
-                            if let Some(c) = code {
-                                if let Some(txt) = glyph_unicode(g) {
-                                    map.map.entry(c).or_insert(txt);
-                                }
-                                code = Some(c + 1);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    // /Widths: exact per-code advances (glyph-space thousandths), inline or
-    // behind an indirect ref. Without them the class estimate's error over a
-    // word can swallow a real inter-word gap.
-    if let Some(d) = dict {
-        let widths_val = d.get("Widths").and_then(|v| match v {
-            Value::Array(_) => Some(v.clone()),
-            Value::Ref(n, _) => objects.get(n).and_then(|o| o.value.clone()),
-            _ => None,
-        });
-        if let (Some(first), Some(Value::Array(items))) = (d.num("FirstChar"), widths_val) {
-            for (i, it) in items.iter().enumerate() {
-                if let Value::Num(w) = it {
-                    map.widths.insert(first as u32 + i as u32, w / 1000.0);
-                }
-            }
-        }
-    }
-    map.mac_roman = mac;
-    cache.insert(font_obj, map);
 }
 
 // Whitespace/control squash shared with the DOCX salvage family.

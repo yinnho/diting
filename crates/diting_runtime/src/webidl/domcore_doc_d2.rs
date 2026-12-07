@@ -50,9 +50,42 @@ unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let undef = v8::undefined(scope);
-    def_own_hidden(scope, this, "_nid", undef.into());
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let is_minted = args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number();
+    if is_minted {
+        def_own_hidden(scope, this, "_nid", args.get(1));
+        hide_own_underscore_props(scope, this);
+        return;
+    }
+    let emp = v8_str(scope, "");
+    let Some(ns) = dom_checked(scope, global, "create_document", emp.into(), None) else {
+        return;
+    };
+    let n = ns.number_value(scope).unwrap_or(f64::NAN);
+    let nv = v8::Number::new(scope, n);
+    if let Some(cache) =
+        get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        let _ = cache.set(scope, nv.into(), this.into());
+    }
+    let xml_ct = v8_str(scope, "application/xml");
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_nid", nv.into());
+    def_own_hidden(scope, this, "_contentType", xml_ct.into());
+    def_own_hidden(scope, this, "_detachedDoc", bt.into());
+    if get_prop(scope, global, "__diting_ceBind").is_some_and(|v| v.is_function()) {
+        let nv_null = v8::null(scope);
+        let _ = call_global(
+            scope,
+            global,
+            "__diting_ceBind",
+            &[this.into(), nv_null.into()],
+        );
+    }
     hide_own_underscore_props(scope, this);
 }
 
@@ -158,8 +191,33 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    let is_detached = get_prop(scope, this, "_detachedDoc").is_some_and(|v| v.boolean_value(scope));
     match args.data().int32_value(scope).unwrap_or(0) {
         0 => {
+            if is_detached {
+                if let Some(kids) = get_prop(scope, this, "childNodes")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(scope, kids, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(ch) = kids
+                            .get_index(scope, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            if get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
+                                == Some(1)
+                            {
+                                rv.set(ch.into());
+                                return;
+                            }
+                        }
+                    }
+                }
+                rv.set_null();
+                return;
+            }
             let emp = v8_str(scope, "");
             let Some(s) = dom_checked(scope, global, "document_element", emp.into(), None) else {
                 return;
@@ -201,6 +259,18 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             }
         }
         6 => {
+            if is_detached {
+                let ct = doc_content_type_str(scope, global, this);
+                if ct == "text/html" || ct == "application/xhtml+xml" {
+                    let bk = v8_str(scope, "body, frameset");
+                    if let Some(v) = call_method(scope, this, "querySelector", &[bk.into()]) {
+                        rv.set(v);
+                        return;
+                    }
+                }
+                rv.set_null();
+                return;
+            }
             if let Some(ops) = ops_obj(scope, global) {
                 if let Some(bn) = call_method(scope, ops, "op_document_body", &[]) {
                     rv.set(wrap_node(scope, global, bn));
@@ -212,6 +282,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
         7 => {
             if let Some(dt) = get_prop(scope, this, "_doctype").filter(|v| !v.is_undefined()) {
                 rv.set(dt);
+                return;
+            }
+            if is_detached {
+                rv.set_null();
                 return;
             }
             let cmd = v8_str(scope, "document_doctype");
@@ -244,6 +318,16 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(built);
         }
         8 => {
+            if is_detached {
+                let tk = v8_str(scope, "title");
+                let t = call_method(scope, this, "querySelector", &[tk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|el| get_prop(scope, el, "textContent"))
+                    .filter(|v| v.is_string())
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                rv.set(t);
+                return;
+            }
             let cmd = v8_str(scope, "document_title");
             let v = call_global(scope, global, "_domParse", &[cmd.into()])
                 .filter(|x| !x.is_null_or_undefined())
@@ -251,6 +335,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(v);
         }
         9 => {
+            if is_detached {
+                rv.set(v8_str(scope, "about:blank").into());
+                return;
+            }
             let v = ops_obj(scope, global)
                 .and_then(|ops| call_method(scope, ops, "op_document_url_typed", &[]))
                 .filter(|x| !x.is_null_or_undefined())
@@ -272,6 +360,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             }
         }
         12 => {
+            if is_detached {
+                rv.set(v8_str(scope, "").into());
+                return;
+            }
             let cmd = v8_str(scope, "document_referrer");
             let v = call_global(scope, global, "_domParse", &[cmd.into()])
                 .filter(|x| !x.is_null_or_undefined())
@@ -284,6 +376,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set(ov);
                 return;
             }
+            if is_detached {
+                rv.set(v8_str(scope, "").into());
+                return;
+            }
             let host = get_prop(scope, global, "location")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .and_then(|loc| get_prop(scope, loc, "hostname"))
@@ -291,7 +387,13 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 .unwrap_or_else(|| v8_str(scope, "").into());
             rv.set(host);
         }
-        14 => rv.set(global.into()),
+        14 => {
+            if is_detached {
+                rv.set_null();
+            } else {
+                rv.set(global.into());
+            }
+        }
         15 => rv.set(v8::Integer::new(scope, 9).into()),
         16 => rv.set(v8_str(scope, "#document").into()),
         17 => rv.set_null(),
@@ -308,12 +410,20 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(v8_str(scope, &ct).into());
         }
         21 => {
+            if is_detached {
+                rv.set(v8_str(scope, "complete").into());
+                return;
+            }
             let rs = get_prop(scope, global, "__documentReadyState__")
                 .filter(|v| v.boolean_value(scope))
                 .unwrap_or_else(|| v8_str(scope, "complete").into());
             rv.set(rs);
         }
         22 => {
+            if is_detached {
+                rv.set_null();
+                return;
+            }
             let nid_opt = ops_obj(scope, global)
                 .and_then(|ops| call_method(scope, ops, "op_current_script_get", &[]))
                 .filter(|v| v.boolean_value(scope))
@@ -328,6 +438,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
         23 => rv.set_bool(false),
         24 => rv.set(v8_str(scope, "visible").into()),
         25 => {
+            if is_detached {
+                rv.set_null();
+                return;
+            }
             let ae = get_prop(scope, global, "__diting_focused")
                 .filter(|v| v.boolean_value(scope))
                 .or_else(|| get_prop(scope, this, "body"))
@@ -551,6 +665,12 @@ unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    let is_detached = get_prop(scope, this, "_detachedDoc").is_some_and(|v| v.boolean_value(scope));
+    let scope_nid = if is_detached {
+        nid_val(scope, this)
+    } else {
+        v8::Integer::new(scope, -1).into()
+    };
     match args.data().int32_value(scope).unwrap_or(0) {
         0 => {
             let Some(ns) = args.get(0).to_string(scope) else {
@@ -558,6 +678,17 @@ unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackInfo) {
             };
             if ns.length() == 0 {
                 rv.set_null();
+                return;
+            }
+            if is_detached {
+                let escaped = ns
+                    .to_rust_string_lossy(scope)
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                let sel = v8_str(scope, &format!("[id=\"{escaped}\"]"));
+                if let Some(r) = query_selector_on(scope, global, this, scope_nid, sel.into()) {
+                    rv.set(r);
+                }
                 return;
             }
             if let Some(ops) = ops_obj(scope, global) {
@@ -569,14 +700,12 @@ unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackInfo) {
             rv.set_null();
         }
         1 => {
-            let m1 = v8::Integer::new(scope, -1);
-            if let Some(r) = query_selector_on(scope, global, this, m1.into(), args.get(0)) {
+            if let Some(r) = query_selector_on(scope, global, this, scope_nid, args.get(0)) {
                 rv.set(r);
             }
         }
         2 => {
-            let m1 = v8::Integer::new(scope, -1);
-            if let Some(r) = query_selector_all_on(scope, global, m1.into(), args.get(0)) {
+            if let Some(r) = query_selector_all_on(scope, global, scope_nid, args.get(0)) {
                 rv.set(r);
             }
         }

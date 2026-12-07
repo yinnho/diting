@@ -696,19 +696,53 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
     match op {
         0 => {
             // open(method, url, async_)
-            let m_raw = args.get(0).to_rust_string_lossy(scope);
+            if args.length() < 2 {
+                super::convert::throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'open' on 'XMLHttpRequest': 2 arguments required, but only {} present.",
+                        args.length()
+                    ),
+                );
+                return;
+            }
+            let Some(m_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let m_raw = m_js.to_rust_string_lossy(scope);
+            if !super::headers_api::is_http_token(&m_raw) {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    &format!("Failed to execute 'open' on 'XMLHttpRequest': '{m_raw}' is not a valid HTTP method."),
+                    "SyntaxError",
+                );
+                return;
+            }
             let up = m_raw.to_ascii_uppercase();
+            if matches!(up.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    &format!("Failed to execute 'open' on 'XMLHttpRequest': '{m_raw}' HTTP method is insecure."),
+                    "SecurityError",
+                );
+                return;
+            }
             let norm = if matches!(
                 up.as_str(),
-                "CONNECT" | "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "TRACE"
+                "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT"
             ) {
                 up
             } else {
                 m_raw
             };
+            let Some(u_js) = args.get(1).to_string(scope) else {
+                return;
+            };
+            let url_s = u_js.to_rust_string_lossy(scope);
             let mv = v8_str(scope, &norm);
             set_prop(scope, bag, "method", mv.into());
-            let url_s = args.get(1).to_rust_string_lossy(scope);
             let enc_url = xhr_query_in_doc_charset(scope, global, &url_s);
             let uv = v8_str(scope, &enc_url);
             set_prop(scope, bag, "url", uv.into());
@@ -725,6 +759,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, bag, "headers", h1.into());
             set_prop(scope, bag, "responseHeaders", h2.into());
             set_prop(scope, bag, "aborted", f.into());
+            set_prop(scope, bag, "sent", f.into());
             if let Some(inc) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
                 set_prop(scope, bag, "incumbentWin", inc.into());
             }
@@ -741,14 +776,80 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         1 => {
             // setRequestHeader(name, value)
+            if args.length() < 2 {
+                super::convert::throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': 2 arguments required, but only {} present.",
+                        args.length()
+                    ),
+                );
+                return;
+            }
+            let rs = get_prop(scope, this, "readyState")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            let sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
+            if rs != 1 || sent {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.",
+                    "InvalidStateError",
+                );
+                return;
+            }
+            let Some(k_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let Some(v_js) = args.get(1).to_string(scope) else {
+                return;
+            };
+            let ks = k_js.to_rust_string_lossy(scope);
+            let vs_raw = v_js.to_rust_string_lossy(scope);
+            let vs = super::headers_api::normalize_header_value(&vs_raw);
+            if !super::headers_api::is_http_token(&ks)
+                || ks.chars().any(|c| (c as u32) > 255)
+                || vs
+                    .chars()
+                    .any(|c| (c as u32) > 255 || matches!(c, '\0' | '\r' | '\n'))
+            {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': Invalid header name or value.",
+                    "SyntaxError",
+                );
+                return;
+            }
             if let Some(hdrs) =
                 get_prop(scope, bag, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let ks = args.get(0).to_rust_string_lossy(scope);
-                let vs = args.get(1).to_rust_string_lossy(scope);
-                let kv = v8_str(scope, &ks);
-                let vv = v8_str(scope, &vs);
-                let _ = hdrs.set(scope, kv.into(), vv.into());
+                let mut existing_key: Option<Local<v8::Value>> = None;
+                let mut existing_val = String::new();
+                if let Some(keys) = hdrs.get_own_property_names(scope, Default::default()) {
+                    for i in 0..keys.length() {
+                        if let Some(k) = keys.get_index(scope, i) {
+                            if k.to_rust_string_lossy(scope).eq_ignore_ascii_case(&ks) {
+                                existing_val = hdrs
+                                    .get(scope, k)
+                                    .map(|v| v.to_rust_string_lossy(scope))
+                                    .unwrap_or_default();
+                                existing_key = Some(k);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(ek) = existing_key {
+                    let combined = format!("{existing_val}, {vs}");
+                    let vv = v8_str(scope, &combined);
+                    let _ = hdrs.set(scope, ek, vv.into());
+                } else {
+                    let kv = v8_str(scope, &ks);
+                    let vv = v8_str(scope, vs);
+                    let _ = hdrs.set(scope, kv.into(), vv.into());
+                }
             }
         }
         2 => {
@@ -794,12 +895,21 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let rs = get_prop(scope, this, "readyState")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
-            if rs != 1 {
+            let sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
+            if rs != 1 || sent {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.",
+                    "InvalidStateError",
+                );
                 return;
             }
             if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
                 return;
             }
+            let t_sent = v8::Boolean::new(scope, true);
+            set_prop(scope, bag, "sent", t_sent.into());
             let Some(xs) = lift_slot(scope, global, this) else {
                 return;
             };
@@ -984,12 +1094,15 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         6 => {
             // abort()
             let t = v8::Boolean::new(scope, true);
+            let f = v8::Boolean::new(scope, false);
+            let was_sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
             set_prop(scope, bag, "aborted", t.into());
+            set_prop(scope, bag, "sent", f.into());
             clear_timeout_timer(scope, global, bag);
             let rs = get_prop(scope, this, "readyState")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
-            if rs > 0 && rs < 4 {
+            if (rs == 1 && was_sent) || rs == 2 || rs == 3 {
                 set_ready_state(scope, global, this, 4);
                 fire_xhr_event(scope, global, this, "abort");
                 fire_xhr_event(scope, global, this, "loadend");

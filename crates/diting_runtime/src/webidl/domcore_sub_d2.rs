@@ -76,7 +76,7 @@ unsafe extern "C" fn cb_doc_frag_ctor(info: *const FunctionCallbackInfo) {
     let mint = get_prop(scope, global, "__diting_ctorMint");
     let is_minted = args.length() >= 2
         && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).number_value(scope).is_some_and(|n| !n.is_nan());
+        && args.get(1).is_number();
     let nid_v: Local<v8::Value> = if is_minted {
         args.get(1)
     } else {

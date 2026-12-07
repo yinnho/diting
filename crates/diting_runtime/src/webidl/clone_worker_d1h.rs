@@ -54,8 +54,140 @@ pub(crate) fn structured_clone_value<'s>(
     global: Local<'_, v8::Object>,
     value: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    structured_clone_with_transfer(scope, global, value, None, false)
+}
+
+#[derive(Default)]
+struct TransferSet<'s> {
+    abs: Vec<Local<'s, v8::ArrayBuffer>>,
+    ports: Vec<Local<'s, v8::Object>>,
+}
+
+fn collect_transfer_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    raw_opt: Option<Local<'s, v8::Value>>,
+    allow_seq: bool,
+) -> Option<TransferSet<'s>> {
+    let Some(raw) = raw_opt.filter(|v| !v.is_undefined()) else {
+        return Some(TransferSet::default());
+    };
+    if raw.is_null() && !allow_seq {
+        return Some(TransferSet::default());
+    }
+    let Ok(obj) = Local::<v8::Object>::try_from(raw) else {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'structuredClone': Second argument is not an object.",
+        );
+        return None;
+    };
+    let iter_sym = v8::Symbol::get_iterator(scope);
+    let seq_val: Local<v8::Value> = if allow_seq
+        && obj
+            .get(scope, iter_sym.into())
+            .is_some_and(|m| m.is_function())
+    {
+        obj.into()
+    } else {
+        let tk = v8_str(scope, "transfer");
+        let tv = obj.get(scope, tk.into())?;
+        if tv.is_undefined() {
+            return Some(TransferSet::default());
+        }
+        tv
+    };
+    let Ok(seq_obj) = Local::<v8::Object>::try_from(seq_val) else {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'structuredClone': transfer list is not iterable.",
+        );
+        return None;
+    };
+    let Some(iter_fn) = seq_obj
+        .get(scope, iter_sym.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'structuredClone': transfer list is not iterable.",
+        );
+        return None;
+    };
+    let iter_obj = iter_fn
+        .call(scope, seq_obj.into(), &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let mp_ctor = get_prop(scope, global, "MessagePort")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let seen_tx = v8::Set::new(scope);
+    let mut abs = Vec::new();
+    let mut ports = Vec::new();
+    loop {
+        let step = call_method(scope, iter_obj, "next", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
+            break;
+        }
+        let item = get_prop(scope, step, "value")?;
+        if seen_tx.has(scope, item).unwrap_or(false) {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'structuredClone': Transfer list contains duplicate transferable.",
+                "DataCloneError",
+            );
+            return None;
+        }
+        let _ = seen_tx.add(scope, item);
+        if !item.is_shared_array_buffer() {
+            if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(item) {
+                if ab.was_detached() {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to execute 'structuredClone': ArrayBuffer in transfer list is already detached.",
+                        "DataCloneError",
+                    );
+                    return None;
+                }
+                abs.push(ab);
+                continue;
+            }
+        }
+        if let Some(mpc) = mp_ctor {
+            if item.instance_of(scope, mpc.into()).unwrap_or(false) {
+                if let Ok(po) = Local::<v8::Object>::try_from(item) {
+                    ports.push(po);
+                    continue;
+                }
+            }
+        }
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'structuredClone': Value in transfer list is not transferable.",
+            "DataCloneError",
+        );
+        return None;
+    }
+    Some(TransferSet { abs, ports })
+}
+
+pub(crate) fn structured_clone_with_transfer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    value: Local<'s, v8::Value>,
+    transfer_or_opts: Option<Local<'s, v8::Value>>,
+    allow_seq: bool,
+) -> Option<Local<'s, v8::Value>> {
+    let tx = collect_transfer_list(scope, global, transfer_or_opts, allow_seq)?;
     let seen = v8::Map::new(scope);
-    structured_clone_rec(scope, global, value, seen)
+    for port in &tx.ports {
+        let pv: Local<v8::Value> = (*port).into();
+        let _ = seen.set(scope, pv, pv);
+    }
+    let cloned = structured_clone_rec(scope, global, value, seen)?;
+    for ab in tx.abs {
+        let _ = ab.detach(None);
+    }
+    Some(cloned)
 }
 
 fn structured_clone_rec<'s>(
@@ -178,6 +310,7 @@ fn structured_clone_rec<'s>(
     if let Ok(dt) = Local::<v8::Date>::try_from(value) {
         let ms = dt.value_of();
         let copy = v8::Date::new(scope, ms)?;
+        let _ = seen.set(scope, value, copy.into());
         return Some(copy.into());
     }
 
@@ -188,7 +321,26 @@ fn structured_clone_rec<'s>(
         let src = get_prop(scope, obj, "source").unwrap_or_else(|| v8_str(scope, "").into());
         let fl = get_prop(scope, obj, "flags").unwrap_or_else(|| v8_str(scope, "").into());
         let copy = re_ctor.new_instance(scope, &[src, fl])?;
+        let _ = seen.set(scope, value, copy.into());
         return Some(copy.into());
+    }
+
+    // Reject DOM Nodes, Window objects, and un-transferred MessagePorts per HTML StructuredSerialize
+    if obj.strict_equals(global.into())
+        || get_prop(scope, obj, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, global, "Node")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|nc| value.instance_of(scope, nc).unwrap_or(false))
+        || get_prop(scope, global, "MessagePort")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|mc| value.instance_of(scope, mc).unwrap_or(false))
+    {
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'structuredClone': object could not be cloned.",
+            "DataCloneError",
+        );
+        return None;
     }
 
     // Map
@@ -314,8 +466,16 @@ unsafe extern "C" fn cb_structured_clone(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to execute 'structuredClone': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    if let Some(res) = structured_clone_value(scope, global, args.get(0)) {
+    let opts = (args.length() >= 2).then(|| args.get(1));
+    if let Some(res) = structured_clone_with_transfer(scope, global, args.get(0), opts, false) {
         ReturnValue::from_function_callback_info(info).set(res);
     }
 }
