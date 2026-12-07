@@ -1260,6 +1260,19 @@ unsafe extern "C" fn cb_prepare_initial_stylesheets(info: *const FunctionCallbac
         .unwrap_or(empty_l);
     prepare_styles_in(scope, global, root.into(), true, y_list);
     prepare_stylesheet_links_in(scope, global, root.into(), true, l_list);
+    if let Some(sc) = scan {
+        if get_prop(scope, sc, "f")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .is_some_and(|a| a.length() > 0)
+        {
+            let _ = call_global(
+                scope,
+                global,
+                "_registerIframesIn",
+                &[root.into(), sc.into()],
+            );
+        }
+    }
 }
 
 unsafe extern "C" fn cb_fire_parser_script_event(info: *const FunctionCallbackInfo) {

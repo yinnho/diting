@@ -1238,3 +1238,68 @@ async fn test_cross_origin_iframe_post_message_handle_event_and_same_origin_xhr(
     );
     assert_eq!(v["sourceMatchesContentWin"], serde_json::json!(true), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_lifecycle_ready_state_dcl_onload_and_root_body_attrs() {
+    let mut rt = setup_runtime("<html><body><div id='slot'></div></body></html>");
+    let script = r##"async () => {
+        const outerLog = [];
+        const f = document.createElement('iframe');
+        f.setAttribute(
+            'srcdoc',
+            '<html lang="fr" class="frame-root">' +
+            '<body id="frame-body" class="dark-theme" onload="window.__events.push(\'body-onload:\' + document.readyState)">' +
+            '<script>' +
+            '  window.__events = ["script:" + document.readyState];' +
+            '  document.addEventListener("readystatechange", () => window.__events.push("rs:" + document.readyState));' +
+            '  document.addEventListener("DOMContentLoaded", () => window.__events.push("doc-dcl:" + document.readyState));' +
+            '  window.addEventListener("DOMContentLoaded", () => window.__events.push("win-dcl:" + document.readyState));' +
+            '  window.addEventListener("load", () => window.__events.push("win-load:" + document.readyState));' +
+            '</script>' +
+            '</body></html>'
+        );
+        f.addEventListener('load', () => {
+            outerLog.push('iframe-load:' + f.contentDocument.readyState);
+        });
+        document.getElementById('slot').appendChild(f);
+        await new Promise(r => setTimeout(r, 60));
+        const doc = f.contentDocument;
+        return {
+            events: f.contentWindow.__events,
+            outerLog,
+            htmlLang: doc.documentElement.getAttribute('lang'),
+            htmlClass: doc.documentElement.className,
+            bodyId: doc.body.id,
+            bodyClass: doc.body.className,
+            hasProtoGetter: typeof Object.getOwnPropertyDescriptor(Object.getPrototypeOf(doc), 'readyState').get === 'function',
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(
+        v["events"],
+        serde_json::json!([
+            "script:loading",
+            "rs:interactive",
+            "doc-dcl:interactive",
+            "win-dcl:interactive",
+            "rs:complete",
+            "body-onload:complete",
+            "win-load:complete",
+        ]),
+        "{v}"
+    );
+    assert_eq!(
+        v["outerLog"],
+        serde_json::json!(["iframe-load:complete"]),
+        "{v}"
+    );
+    assert_eq!(v["htmlLang"], serde_json::json!("fr"), "{v}");
+    assert_eq!(v["htmlClass"], serde_json::json!("frame-root"), "{v}");
+    assert_eq!(v["bodyId"], serde_json::json!("frame-body"), "{v}");
+    assert_eq!(v["bodyClass"], serde_json::json!("dark-theme"), "{v}");
+    assert_eq!(v["hasProtoGetter"], serde_json::json!(true), "{v}");
+}

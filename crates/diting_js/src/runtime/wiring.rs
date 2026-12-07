@@ -558,14 +558,15 @@ impl MarkdownStyle {
         let overflow_clips = overflow_x_clips && overflow_y_clips;
         let zero_box_clipped =
             (is_zero(s.width) && overflow_x_clips) || (is_zero(s.height) && overflow_y_clips);
+        let min_margin_px = if display == Display::Inline { 3.0 } else { 1.0 };
         let pos_len = |len: Option<Length>| match len {
-            Some(Length::Px(px)) => px >= 1.0,
+            Some(Length::Px(px)) => px >= min_margin_px,
             Some(Length::Percent(pct)) => pct > 0.0,
-            Some(Length::Calc { percent, px }) => percent > 0.0 || px >= 1.0,
+            Some(Length::Calc { percent, px }) => percent > 0.0 || px >= min_margin_px,
             _ => false,
         };
-        let margin_inline_start = pos_len(s.margin.left);
-        let margin_inline_end = pos_len(s.margin.right);
+        let margin_inline_start = !s.display_contents && pos_len(s.margin.left);
+        let margin_inline_end = !s.display_contents && pos_len(s.margin.right);
         let has_horiz_margin = margin_inline_start || margin_inline_end;
         let inline_block_has_box_spacing =
             display == Display::InlineBlock && (s.width.is_some() || has_horiz_margin);
@@ -587,8 +588,9 @@ impl MarkdownStyle {
         Self {
             display_none: display == Display::None,
             display_contents: s.display_contents,
-            display_inline: (display == Display::Inline && !s.display_inline_list_item)
-                || s.display_contents,
+            display_inline: display == Display::Inline
+                && !s.display_inline_list_item
+                && !s.display_contents,
             display_inline_block: display == Display::InlineBlock,
             display_inline_container,
             display_inline_list_item: s.display_inline_list_item,

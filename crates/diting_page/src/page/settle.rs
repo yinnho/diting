@@ -95,10 +95,8 @@ impl Page {
                 break;
             }
             let import_pending = js.has_pending_dynamic_imports();
-            if now >= deadline
-                && !import_pending
-                && (now >= dynamic_deadline || !js.has_pending_module_load())
-            {
+            let pending_subwork = js.has_pending_module_load() || js.has_pending_iframe_loads();
+            if now >= deadline && !import_pending && (now >= dynamic_deadline || !pending_subwork) {
                 break;
             }
             let slice_ms = ceiling
@@ -119,7 +117,8 @@ impl Page {
                 import_stall_since = None;
             }
             if idle {
-                if self.http_client.active_requests() == 0 && !js.has_pending_module_load() {
+                let subwork_done = !js.has_pending_module_load() && !js.has_pending_iframe_loads();
+                if self.http_client.active_requests() == 0 && subwork_done {
                     idle_count += 1;
                     if idle_count >= 2 {
                         break;
@@ -133,7 +132,8 @@ impl Page {
             } else {
                 idle_count = 0;
                 idle_sleep_ms = 1;
-                if self.http_client.active_requests() == 0 && !js.has_pending_module_load() {
+                let subwork_done = !js.has_pending_module_load() && !js.has_pending_iframe_loads();
+                if self.http_client.active_requests() == 0 && subwork_done {
                     let left = deadline
                         .saturating_duration_since(tokio::time::Instant::now())
                         .as_millis() as u64;
@@ -195,7 +195,7 @@ impl Page {
             .await;
     }
 
-    fn is_settle_busy(&mut self, active_fetch_max_age_ms: u64) -> bool {
+    fn is_settle_busy(&mut self, active_fetch_max_age_ms: u64, elapsed_ms: u64) -> bool {
         const DEEP_MACROTASK_BACKLOG: u64 = 20;
         let now_ms = diting_net::client::epoch_ms();
         self.scripted_in_flight()
@@ -204,6 +204,7 @@ impl Page {
             || self.js.as_mut().is_some_and(|js| {
                 js.has_pending_module_load()
                     || js.has_pending_dynamic_scripts()
+                    || (elapsed_ms < active_fetch_max_age_ms && js.has_pending_iframe_loads())
                     || js.realm_macrotask_backlog() > DEEP_MACROTASK_BACKLOG
             })
     }
@@ -245,7 +246,8 @@ impl Page {
         let runtime_window_ms = mode.runtime_window_ms();
         let slice_ms = mode.poll_slice_ms();
         let fetch_age = mode.active_fetch_max_age_ms();
-        let mut saw_runtime_work = self.is_settle_busy(fetch_age)
+        let mut saw_runtime_work = self
+            .is_settle_busy(fetch_age, started.elapsed().as_millis() as u64)
             || self
                 .js
                 .as_mut()
@@ -271,7 +273,7 @@ impl Page {
             };
             if can_probe_quiet
                 && !self.has_pending_navigation()
-                && !self.is_settle_busy(fetch_age)
+                && !self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64)
                 && self
                     .js
                     .as_mut()
@@ -295,7 +297,7 @@ impl Page {
                 quiet_since = None;
                 continue;
             }
-            let busy = self.is_settle_busy(fetch_age);
+            let busy = self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64);
             let sample = self.stability_sample(mode).await;
             let now = tokio::time::Instant::now();
             if sample != last || busy {

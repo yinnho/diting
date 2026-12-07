@@ -14,6 +14,7 @@
 //!   `HttpClient`, etc.) directly without JS round-trips or closure captures.
 
 pub mod abort_sse_d1f;
+pub mod adopted_sheets_d1h;
 pub mod anim_api;
 pub mod anim_effect;
 pub mod anim_lifecycle_d1n;
@@ -182,6 +183,7 @@ pub mod svg_elements_d1q;
 pub mod svg_geom_d1q;
 pub mod svg_lists_d1q;
 pub mod svg_point_list_d1q;
+pub mod svg_root_elem_d1q;
 pub mod svg_values_d1q;
 pub mod tail_canvas_range;
 pub mod tail_chrome157;

@@ -348,11 +348,22 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     inline_boundaries.insert(node);
                 }
             } else if has_style && !out_of_flow && !values.display_none {
-                if values.display_inline {
-                    // Plain `display: inline` runs stay contiguous in text flow
-                    // (e.g. `<small>$</small><b style="margin-left:5px">10</b><span>.90</span>`).
-                } else if values.display_inline_container {
-                    if values.margin_inline_start {
+                if values.display_contents {
+                    // CSS Display 3 §2.3: `display: contents` generates no box;
+                    // margins do not apply.
+                } else if values.display_inline || values.display_inline_container {
+                    if values.margin_inline_start
+                        && !(values.display_inline
+                            && parent.is_some_and(|p| {
+                                inline_margin_attaches_to_currency_prefix(
+                                    dom,
+                                    styles,
+                                    &suppressed,
+                                    p,
+                                    node,
+                                )
+                            }))
+                    {
                         leading_boundaries.insert(node);
                     }
                     if values.margin_inline_end {
@@ -591,6 +602,53 @@ fn has_role(value: &str, expected: &str) -> bool {
     value
         .split_ascii_whitespace()
         .any(|token| token.eq_ignore_ascii_case(expected))
+}
+
+/// True when `node` starts with an ASCII digit and its immediately preceding
+/// visible inline content inside `parent` is a standalone currency/sign prefix
+/// (e.g. `<small>$</small><b style="margin-left:5px">10</b><span>.90</span>`),
+/// keeping compound numeric scalars contiguous while preserving word boundaries
+/// on general spaced inline runs (`<span>or 9 x</span><b style="margin-left:5px">$1.21</b>`).
+fn inline_margin_attaches_to_currency_prefix<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    suppressed: &HashSet<NodeId>,
+    parent: NodeId,
+    node: NodeId,
+) -> bool {
+    let Some(self_text) =
+        collect_normalized_visible_text(dom, styles, suppressed, node, None, true)
+    else {
+        return false;
+    };
+    if !self_text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut prev_vis: Option<String> = None;
+    for sib in dom.children(parent) {
+        if sib == node {
+            break;
+        }
+        if suppressed.contains(&sib) {
+            continue;
+        }
+        let s = match dom.node_kind(sib) {
+            NodeKind::Text(t) => Some(t.trim().to_string()),
+            NodeKind::Element(_) => {
+                collect_normalized_visible_text(dom, styles, suppressed, sib, None, true)
+            }
+            _ => None,
+        };
+        if let Some(txt) = s.filter(|t| !t.is_empty()) {
+            prev_vis = Some(txt);
+        }
+    }
+    prev_vis.is_some_and(|p| {
+        matches!(
+            p.trim(),
+            "$" | "£" | "€" | "¥" | "₹" | "₩" | "₽" | "+" | "-" | "−"
+        )
+    })
 }
 
 /// True when `clipped_node` (already proven to be 0/1px visually clipped via CSS

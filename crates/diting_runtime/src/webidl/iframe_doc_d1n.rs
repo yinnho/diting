@@ -54,6 +54,108 @@ fn extract_head_inner(html: &str) -> Option<String> {
     None
 }
 
+fn decode_basic_attr_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_open_tag_attrs(html: &str, tag_lower: &str) -> Vec<(String, String)> {
+    let needle = format!("<{tag_lower}");
+    let mut pos = 0;
+    while let Some(s) = find_tag_ci(html, &needle, pos) {
+        let after = s + needle.len();
+        let next = html.as_bytes().get(after).copied();
+        if next.is_some_and(|b| b != b'>' && b != b'/' && !b.is_ascii_whitespace()) {
+            pos = after;
+            continue;
+        }
+        let bytes = html.as_bytes();
+        let mut i = after;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if b == q {
+                    in_quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Vec::new();
+        }
+        let mut raw = &html[after..i];
+        if let Some(stripped) = raw.strip_suffix('/') {
+            raw = stripped;
+        }
+        let mut out = Vec::new();
+        let ab = raw.as_bytes();
+        let mut k = 0;
+        while k < ab.len() {
+            while k < ab.len() && ab[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= ab.len() {
+                break;
+            }
+            let ns = k;
+            while k < ab.len() && !ab[k].is_ascii_whitespace() && ab[k] != b'=' {
+                k += 1;
+            }
+            let name = &raw[ns..k];
+            while k < ab.len() && ab[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let mut val = String::new();
+            if k < ab.len() && ab[k] == b'=' {
+                k += 1;
+                while k < ab.len() && ab[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < ab.len() && (ab[k] == b'"' || ab[k] == b'\'') {
+                    let q = ab[k];
+                    k += 1;
+                    let vs = k;
+                    while k < ab.len() && ab[k] != q {
+                        k += 1;
+                    }
+                    val = decode_basic_attr_entities(&raw[vs..k]);
+                    if k < ab.len() {
+                        k += 1;
+                    }
+                } else {
+                    let vs = k;
+                    while k < ab.len() && !ab[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    val = decode_basic_attr_entities(&raw[vs..k]);
+                }
+            }
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            {
+                out.push((name.to_ascii_lowercase(), val));
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
 fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
     let open_pat = format!("<{tag_lower}");
     let close_pat = format!("</{tag_lower}");
@@ -150,7 +252,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     let null_v = v8::null(scope);
     def_own_val(scope, global, this, "nodeType", v9.into());
     def_own_val(scope, global, this, "nodeName", doc_name.into());
-    def_own_val(scope, global, this, "readyState", complete.into());
+    set_prop(scope, this, "_readyState", complete.into());
     def_own_val(scope, global, this, "characterSet", utf8.into());
     def_own_val(scope, global, this, "contentType", ctype.into());
     def_own_val(scope, global, this, "visibilityState", vis.into());
@@ -178,6 +280,17 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
             let tr = v8::Boolean::new(scope, true);
             set_prop(scope, root, "_isIframeDocRoot", tr.into());
             set_prop(scope, root, "_ownerDoc", this.into());
+
+            for (attr_k, attr_v) in parse_open_tag_attrs(&html, "html") {
+                let k = v8_str(scope, &attr_k);
+                let v = v8_str(scope, &attr_v);
+                let _ = call_method(scope, root, "setAttribute", &[k.into(), v.into()]);
+            }
+            for (attr_k, attr_v) in parse_open_tag_attrs(&html, "body") {
+                let k = v8_str(scope, &attr_k);
+                let v = v8_str(scope, &attr_v);
+                let _ = call_method(scope, body, "setAttribute", &[k.into(), v.into()]);
+            }
 
             let cnt = get_prop(scope, global, "__diting_iframeDocCount")
                 .and_then(|v| v.int32_value(scope))
@@ -358,6 +471,12 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
             let cs =
                 get_prop(scope, this, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
             rv.set(cs);
+        }
+        19 => {
+            let rs = get_prop(scope, this, "_readyState")
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "complete").into());
+            rv.set(rs);
         }
         _ => {}
     }
@@ -572,7 +691,7 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
     let obj_ctor =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if let Some(oc) = obj_ctor {
-        let accs: [(&str, i32, Option<i32>); 17] = [
+        let accs: [(&str, i32, Option<i32>); 18] = [
             ("documentElement", 0, None),
             ("parentNode", 1, None),
             ("head", 2, None),
@@ -582,6 +701,7 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
             ("documentURI", 7, None),
             ("baseURI", 17, None),
             ("currentScript", 18, None),
+            ("readyState", 19, None),
             ("location", 8, None),
             ("defaultView", 9, None),
             ("ownerDocument", 10, None),

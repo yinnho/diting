@@ -104,6 +104,11 @@ pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
             if tag == "table" {
                 continue;
             }
+            if tag == "tr"
+                && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, depth, limit, false)
+            {
+                continue;
+            }
             if matches!(tag, "th" | "thead" | "caption") {
                 return true;
             }

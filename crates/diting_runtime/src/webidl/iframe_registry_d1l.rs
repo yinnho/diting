@@ -560,6 +560,25 @@ fn dispatch_script_event(
     }
 }
 
+fn dispatch_frame_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    ev_ctor: Local<'_, v8::Function>,
+    target: Local<'_, v8::Object>,
+    ev_type: &str,
+    bubbles: bool,
+) {
+    let ty = v8_str(scope, ev_type);
+    let init = v8::Object::new(scope);
+    let b = v8::Boolean::new(scope, bubbles);
+    let c = v8::Boolean::new(scope, false);
+    set_prop(scope, init, "bubbles", b.into());
+    set_prop(scope, init, "cancelable", c.into());
+    v8::tc_scope!(let tc, scope);
+    if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+        let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+    }
+}
+
 fn finish_srcdoc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -569,18 +588,51 @@ fn finish_srcdoc(
     if !is_seq_live(scope, el, seq) {
         return;
     }
+    let ev_ctor =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let doc = get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let win = get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let (Some(doc), Some(win), Some(ev_ctor)) = (doc, win, ev_ctor) {
+        let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());
+        let inter = v8_str(scope, "interactive");
+        set_prop(scope, doc, "_readyState", inter.into());
+        dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
+        if is_seq_live(scope, el, seq) {
+            dispatch_frame_event(scope, ev_ctor, doc, "DOMContentLoaded", true);
+        }
+        if is_seq_live(scope, el, seq) {
+            let comp = v8_str(scope, "complete");
+            set_prop(scope, doc, "_readyState", comp.into());
+            dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
+            if get_prop(scope, win, "onload").is_none_or(|v| v.is_null_or_undefined()) {
+                let onload_k = v8_str(scope, "onload");
+                if let Some(code) = get_prop(scope, doc, "body")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|b| call_method(scope, b, "getAttribute", &[onload_k.into()]))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let nl = v8::null(scope);
+                    eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code);
+                }
+            }
+            if is_seq_live(scope, el, seq) {
+                dispatch_frame_event(scope, ev_ctor, win, "load", false);
+            }
+        }
+        super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved_inc);
+    }
+    if !is_seq_live(scope, el, seq) {
+        return;
+    }
     if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
         let nk = v8_str(scope, "navigated");
         v8::tc_scope!(let tc, scope);
         let _ = call_global(tc, global, "__diting_frameEvent", &[nk.into(), el.into()]);
     }
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let lt = v8_str(scope, "load");
-        if let Some(ev) = ev_ctor.new_instance(scope, &[lt.into()]) {
-            let _ = call_method(scope, el, "dispatchEvent", &[ev.into()]);
-        }
+    if let Some(ev_ctor) = ev_ctor {
+        dispatch_frame_event(scope, ev_ctor, el, "load", false);
     }
 }
 
@@ -842,6 +894,8 @@ unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
             }
             return;
         };
+        let loading_s = v8_str(scope, "loading");
+        set_prop(scope, doc, "_readyState", loading_s.into());
         let base = get_prop(scope, doc, "baseURI")
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))

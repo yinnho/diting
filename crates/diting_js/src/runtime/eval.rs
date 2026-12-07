@@ -25,6 +25,14 @@ impl super::JsRuntime {
             .unwrap_or(false)
     }
 
+    /// Whether any `<iframe>` subdocument navigation or script phase is still
+    /// in flight (`__diting_inflightIframes > 0`).
+    pub fn has_pending_iframe_loads(&mut self) -> bool {
+        self.evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
+            .map(|v| v == serde_json::Value::Bool(true))
+            .unwrap_or(false)
+    }
+
     /// Collect all JS-realm readiness signals in a single evaluation:
     /// pending dynamic `<script>` / `import()` loads, timer/macrotask
     /// quiescence within `soon_window_ms`, small delayed one-shot `setTimeout`

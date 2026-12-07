@@ -839,4 +839,45 @@ mod tests {
             "select.add(new Option(..., true)) must select and mirror added option: {md}"
         );
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn parser_iframe_dcl_onload_and_inline_margin_boundaries() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .gap { margin-left: 5px; }\
+            .contents-wrap { display: contents; margin-left: 8px; }\
+            .kern { margin-left: 1px; }\
+            </style></head><body>\
+            <p><small>$</small><b class='gap'>10</b><span>.90</span></p>\
+            <p><span>or 9 x</span><b class='gap'>$1.21</b></p>\
+            <p><span>pre</span><span class='contents-wrap'>fix</span></p>\
+            <p><span>ker</span><span class='kern'>ning</span></p>\
+            <iframe srcdoc=\"<html><body onload='document.getElementById(&quot;out&quot;).textContent=&quot;Frame Onload Ready&quot;'><div id='out'>Pending</div><script>document.addEventListener('DOMContentLoaded',function(){var p=document.createElement('p');p.textContent='Frame DCL Item';document.body.appendChild(p);});</script></body></html>\"></iframe>\
+            <table><tbody><tr aria-hidden='true'><td colspan='2'></td></tr><tr><td>AlphaCard</td><td>BetaCard</td></tr></tbody></table>\
+            </body></html>";
+        let url = format!("data:text/html,{html}");
+        page.navigate(&url).await.unwrap();
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("\\$**10**.90") || md.contains("$**10**.90"),
+            "currency prefix before inline margin digit must remain contiguous: {md}"
+        );
+        assert!(
+            md.contains("or 9 x **\\$1.21**") || md.contains("or 9 x **$1.21**"),
+            "plain display:inline margin-left >= 3px must separate words and allow native bold: {md}"
+        );
+        assert!(
+            md.contains("prefix") && md.contains("kerning"),
+            "display:contents and 1px optical kerning must not split words: {md}"
+        );
+        assert!(
+            md.contains("Frame Onload Ready") && md.contains("Frame DCL Item") && !md.contains("Pending"),
+            "initial parser-built iframe must auto-register and run DCL + onload before Page::navigate finishes: {md}"
+        );
+        assert!(
+            md.contains("AlphaCard") && md.contains("BetaCard") && !md.contains("<table"),
+            "headerless layout table with empty aria-hidden colspan spacer must not fall back to raw HTML table: {md}"
+        );
+    }
 }
