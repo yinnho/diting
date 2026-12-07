@@ -44,9 +44,8 @@ fn suffix_list() -> &'static SuffixList {
     })
 }
 
-/// Index into `labels` where the public suffix begins (PSL algorithm). IPs
-/// never get here — see [`registrable_domain`].
-fn suffix_start(labels: &[&str]) -> usize {
+/// Result of matching `labels` against `public_suffix_list.dat`: `(start_index, matched_explicit_rule)`.
+fn suffix_match(labels: &[&str]) -> (usize, bool) {
     let list = suffix_list();
     let mut best: Option<usize> = None; // start index of the longest matching rule
     let mut exception: Option<usize> = None;
@@ -70,9 +69,40 @@ fn suffix_start(labels: &[&str]) -> usize {
     // An exception rule wins: the public suffix is the rule minus its
     // leftmost label. No match at all → the default `*` rule: last label.
     match exception {
-        Some(start) => start + 1,
-        None => best.unwrap_or(labels.len() - 1),
+        Some(start) => (start + 1, true),
+        None => match best {
+            Some(start) => (start, true),
+            None => (labels.len() - 1, false),
+        },
     }
+}
+
+/// Index into `labels` where the public suffix begins (PSL algorithm). IPs
+/// never get here — see [`registrable_domain`].
+fn suffix_start(labels: &[&str]) -> usize {
+    suffix_match(labels).0
+}
+
+/// True when `host` itself is a known public suffix in `public_suffix_list.dat`
+/// (e.g. `com`, `co.uk`, `github.io`, or wildcard `b.ck` under `*.ck`, while
+/// exception `www.ck` under `!www.ck` and unlisted single-label names like
+/// `localhost` return `false`). Used by RFC 6265 §5.3 step 5 cookie `Domain`
+/// supercookie rejection.
+pub fn is_known_public_suffix(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_lowercase();
+    if h.is_empty() || h.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    let (start, is_known) = suffix_match(&labels);
+    is_known && start == 0
 }
 
 /// Registrable domain (eTLD+1) of a bare host. Hosts with no registrable
@@ -225,5 +255,19 @@ mod tests {
     #[test]
     fn no_initiator_is_none() {
         assert_eq!(sec_fetch_site(None, &u("https://taobao.com/")), "none");
+    }
+
+    #[test]
+    fn known_public_suffix_distinguishes_listed_rules_from_unlisted_hosts() {
+        assert!(is_known_public_suffix("com"));
+        assert!(is_known_public_suffix("co.uk"));
+        assert!(is_known_public_suffix("com.cn"));
+        assert!(is_known_public_suffix("github.io"));
+        assert!(is_known_public_suffix("b.ck"));
+        assert!(!is_known_public_suffix("www.ck"));
+        assert!(!is_known_public_suffix("example.com"));
+        assert!(!is_known_public_suffix("localhost"));
+        assert!(!is_known_public_suffix("intranet"));
+        assert!(!is_known_public_suffix("127.0.0.1"));
     }
 }

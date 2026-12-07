@@ -104,11 +104,24 @@ impl HttpClient {
         let eff_body: Option<&[u8]> = body_override.as_deref().or(body);
         let is_cacheable_get = method == Method::GET
             && eff_body.is_none()
-            && header_override.is_none()
             && callbacks.and_then(|c| c.intercept_tx()).is_none();
+        let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
-            if let Some(cached) = self.http_cache.get(current_url.as_str()) {
-                return Ok(cached);
+            match self
+                .http_cache
+                .lookup(current_url.as_str(), header_override.as_ref())
+            {
+                super::cache::CacheLookup::Fresh(cached) => return Ok(cached),
+                super::cache::CacheLookup::Revalidate { cached, validators } => {
+                    let hdrs = header_override.get_or_insert_with(HashMap::new);
+                    for (v_name, v_val) in validators {
+                        if !hdrs.keys().any(|k| k.eq_ignore_ascii_case(v_name)) {
+                            hdrs.insert(v_name.to_string(), v_val);
+                        }
+                    }
+                    revalidate_cached = Some(cached);
+                }
+                super::cache::CacheLookup::Miss => {}
             }
         }
         // Mirror the plain path's default for a POST with a body.
@@ -132,9 +145,24 @@ impl HttpClient {
             )
             .await;
         drop(in_flight);
-        let resp = resp?;
-        if is_cacheable_get {
-            self.http_cache.maybe_store(current_url.as_str(), &resp);
+        let mut resp = resp?;
+        if resp.status == 304 {
+            if let Some(cached) = revalidate_cached.take() {
+                let wire_req = resp.request_headers.clone();
+                resp = self.http_cache.fulfill_not_modified(
+                    current_url.as_str(),
+                    Some(&resp.request_headers),
+                    cached,
+                    &resp.headers,
+                    wire_req,
+                );
+            }
+        } else if is_cacheable_get {
+            self.http_cache.maybe_store_with_req(
+                current_url.as_str(),
+                Some(&resp.request_headers),
+                &resp,
+            );
         }
         if let Some(cbs) = callbacks {
             if cbs.has_request_callbacks().await || cbs.has_response_callbacks().await {
@@ -237,15 +265,28 @@ impl HttpClient {
             // gate error surfaces keep their shape.
             return None;
         }
-        let is_cacheable_get =
-            *method == Method::GET && body.is_none() && !request_bypasses_cache(request_headers);
+        let is_cacheable_get = *method == Method::GET && body.is_none();
+        let mut conditional_headers: Option<HashMap<String, String>> = None;
+        let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
-            if let Some(cached) = self.http_cache.get(url.as_str()) {
-                return Some(Ok(cached));
+            match self.http_cache.lookup(url.as_str(), request_headers) {
+                super::cache::CacheLookup::Fresh(cached) => return Some(Ok(cached)),
+                super::cache::CacheLookup::Revalidate { cached, validators } => {
+                    let mut merged = request_headers.cloned().unwrap_or_default();
+                    for (v_name, v_val) in validators {
+                        if !merged.keys().any(|k| k.eq_ignore_ascii_case(v_name)) {
+                            merged.insert(v_name.to_string(), v_val);
+                        }
+                    }
+                    conditional_headers = Some(merged);
+                    revalidate_cached = Some(cached);
+                }
+                super::cache::CacheLookup::Miss => {}
             }
         }
+        let eff_req_headers = conditional_headers.as_ref().or(request_headers);
         let stealth = self.synced_stealth_transport().await;
-        let res = stealth
+        let mut res = stealth
             .fetch_with_body_and_initiator(
                 url,
                 None,
@@ -253,13 +294,29 @@ impl HttpClient {
                 method.as_str(),
                 body,
                 content_type,
-                request_headers,
+                eff_req_headers,
                 include_cookies,
             )
             .await;
-        if is_cacheable_get {
-            if let Ok(ref resp) = res {
-                self.http_cache.maybe_store(url.as_str(), resp);
+        if let Ok(resp) = &mut res {
+            if resp.status == 304 {
+                if let Some(cached) = revalidate_cached.take() {
+                    let wire_req = resp.request_headers.clone();
+                    let lookup_req = eff_req_headers.unwrap_or(&resp.request_headers);
+                    *resp = self.http_cache.fulfill_not_modified(
+                        url.as_str(),
+                        Some(lookup_req),
+                        cached,
+                        &resp.headers,
+                        wire_req,
+                    );
+                }
+            } else if is_cacheable_get {
+                self.http_cache.maybe_store_with_req(
+                    url.as_str(),
+                    eff_req_headers.or(Some(&resp.request_headers)),
+                    resp,
+                );
             }
         }
         Some(res)
@@ -294,29 +351,4 @@ impl HttpClient {
             })
             .await
     }
-}
-
-/// True when caller-supplied request headers carry auth, range, or explicit
-/// cache-bypass directives so scripted GETs never serve stale/private cached
-/// responses.
-fn request_bypasses_cache(headers: Option<&HashMap<String, String>>) -> bool {
-    let Some(headers) = headers else {
-        return false;
-    };
-    for (k, v) in headers {
-        let key = k.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "authorization" | "range" | "if-none-match" | "if-modified-since"
-        ) {
-            return true;
-        }
-        if key == "cache-control" || key == "pragma" {
-            let val = v.to_ascii_lowercase();
-            if val.contains("no-cache") || val.contains("no-store") || val.contains("max-age=0") {
-                return true;
-            }
-        }
-    }
-    false
 }

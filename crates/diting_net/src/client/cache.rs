@@ -1,30 +1,53 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::Response;
 
 const MAX_ENTRIES: usize = 256;
+const MAX_VARIANTS_PER_URL: usize = 4;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TTL_SECS: u64 = 86_400;
 
 struct CachedEntry {
     response: Response,
-    expires_at: Instant,
+    expires_at: Option<Instant>,
     body_len: usize,
+    /// Normalized lowercase `Vary` header names paired with the outbound request's
+    /// header value (if present) that produced this representation.
+    vary_snapshot: Vec<(String, Option<String>)>,
 }
 
-/// Bounded in-memory HTTP GET response cache respecting `Cache-Control: max-age`.
-///
-/// Only caches 200 OK non-redirected GET responses that explicitly advertise a
-/// positive `max-age` without `no-store` or `no-cache`. Honored by
-/// `Network.setCacheDisabled`.
+pub(crate) enum CacheLookup {
+    Miss,
+    Fresh(Response),
+    Revalidate {
+        cached: Response,
+        validators: Vec<(&'static str, String)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedCachePolicy {
+    store: bool,
+    requires_validation: bool,
+    max_age_secs: Option<u64>,
+    expires_secs: Option<u64>,
+    date_secs: Option<u64>,
+    age_secs: u64,
+}
+
+/// Bounded in-memory HTTP GET response cache supporting `Cache-Control`,
+/// `Pragma: no-cache`, `Set-Cookie` exclusion, `Expires`/`Date`/`Age` freshness,
+/// `Vary` header matching (`Vary: *` rejection), and `ETag`/`Last-Modified`
+/// conditional `304 Not Modified` revalidation.
 pub(crate) struct HttpCache {
     disabled: AtomicBool,
     total_bytes: AtomicUsize,
-    entries: Mutex<HashMap<String, CachedEntry>>,
+    entry_count: AtomicUsize,
+    entries: Mutex<HashMap<String, Vec<CachedEntry>>>,
 }
 
 impl HttpCache {
@@ -32,6 +55,7 @@ impl HttpCache {
         Self {
             disabled: AtomicBool::new(false),
             total_bytes: AtomicUsize::new(0),
+            entry_count: AtomicUsize::new(0),
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -41,104 +65,659 @@ impl HttpCache {
     }
 
     pub(crate) fn get(&self, url: &str) -> Option<Response> {
-        if self.disabled.load(Ordering::Relaxed) {
-            return None;
+        match self.lookup(url, None) {
+            CacheLookup::Fresh(resp) => Some(resp),
+            _ => None,
         }
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+    ) -> CacheLookup {
+        if self.disabled.load(Ordering::Relaxed) || request_forbids_cache_lookup(req_headers) {
+            return CacheLookup::Miss;
+        }
+        let force_validate = request_requires_validation(req_headers);
         let mut map = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
-        if let Some(entry) = map.get(url) {
-            if now < entry.expires_at {
-                let mut resp = entry.response.clone();
-                resp.from_cache = true;
-                return Some(resp);
-            }
+        let Some(variants) = map.get_mut(url) else {
+            return CacheLookup::Miss;
+        };
+        let Some(idx) = variants
+            .iter()
+            .position(|entry| vary_matches(&entry.vary_snapshot, req_headers))
+        else {
+            return CacheLookup::Miss;
+        };
+        if !force_validate && variants[idx].expires_at.is_some_and(|exp| now < exp) {
+            let mut resp = variants[idx].response.clone();
+            resp.from_cache = true;
+            return CacheLookup::Fresh(resp);
         }
-        if let Some(expired) = map.remove(url) {
-            self.total_bytes
-                .fetch_sub(expired.body_len, Ordering::Relaxed);
+        let validators = extract_validators(&variants[idx].response.headers);
+        if !validators.is_empty() {
+            return CacheLookup::Revalidate {
+                cached: variants[idx].response.clone(),
+                validators,
+            };
         }
-        None
+        let removed = variants.remove(idx);
+        self.total_bytes
+            .fetch_sub(removed.body_len, Ordering::Relaxed);
+        self.entry_count.fetch_sub(1, Ordering::Relaxed);
+        if variants.is_empty() {
+            map.remove(url);
+        }
+        CacheLookup::Miss
     }
 
-    pub(crate) fn maybe_store(&self, url: &str, response: &Response) {
-        if self.disabled.load(Ordering::Relaxed) {
+    pub(crate) fn maybe_store_with_req(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+        response: &Response,
+    ) {
+        if self.disabled.load(Ordering::Relaxed) || request_forbids_cache_storage(req_headers) {
             return;
         }
-        if response.status != 200
+        if !(200..300).contains(&response.status)
             || !response.redirected_from.is_empty()
             || response.body.len() > MAX_ENTRY_BYTES
+            || get_header_ci(&response.headers, "set-cookie").is_some()
         {
             return;
         }
-        let Some(ttl) = cacheable_ttl(&response.headers) else {
+        let Some(vary_names) = parse_vary_header_names(&response.headers) else {
             return;
         };
-        let expires_at = Instant::now() + ttl;
+        let policy = parse_response_cache_policy(&response.headers);
+        if !policy.store {
+            return;
+        }
+        let now_unix = unix_now_secs();
+        let expires_at = compute_expires_at(&policy, now_unix);
+        let has_validators = !extract_validators(&response.headers).is_empty();
+        if expires_at.is_none() && !has_validators {
+            return;
+        }
+
+        let eff_req = req_headers.or({
+            if response.request_headers.is_empty() {
+                None
+            } else {
+                Some(&response.request_headers)
+            }
+        });
+        // If Vary names headers but we have no request header snapshot to key on,
+        // skip storing rather than poisoning mismatched future requests.
+        if !vary_names.is_empty() && eff_req.is_none() {
+            return;
+        }
+        let vary_snapshot: Vec<(String, Option<String>)> = vary_names
+            .into_iter()
+            .map(|name| {
+                let val = eff_req.and_then(|h| get_header_ci(h, &name).map(str::to_string));
+                (name, val)
+            })
+            .collect();
+
         let body_len = response.body.len();
         let mut map = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prev) = map.remove(url) {
-            self.total_bytes.fetch_sub(prev.body_len, Ordering::Relaxed);
+
+        if let Some(variants) = map.get_mut(url) {
+            if let Some(pos) = variants
+                .iter()
+                .position(|e| e.vary_snapshot == vary_snapshot)
+            {
+                let prev = variants.remove(pos);
+                self.total_bytes.fetch_sub(prev.body_len, Ordering::Relaxed);
+                self.entry_count.fetch_sub(1, Ordering::Relaxed);
+            } else if variants.len() >= MAX_VARIANTS_PER_URL {
+                let evicted = variants.remove(0);
+                self.total_bytes
+                    .fetch_sub(evicted.body_len, Ordering::Relaxed);
+                self.entry_count.fetch_sub(1, Ordering::Relaxed);
+            }
         }
-        if map.len() >= MAX_ENTRIES
+
+        if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
             || self.total_bytes.load(Ordering::Relaxed) + body_len > MAX_TOTAL_BYTES
         {
-            // Evict expired entries first; if still over cap, clear to keep
-            // memory strictly bounded without O(n log n) bookkeeping.
             let now = Instant::now();
-            map.retain(|_, v| {
-                let keep = now < v.expires_at;
-                if !keep {
-                    self.total_bytes.fetch_sub(v.body_len, Ordering::Relaxed);
-                }
-                keep
+            map.retain(|_, variants| {
+                variants.retain(|v| {
+                    let keep = v.expires_at.is_some_and(|exp| now < exp);
+                    if !keep {
+                        self.total_bytes.fetch_sub(v.body_len, Ordering::Relaxed);
+                        self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    keep
+                });
+                !variants.is_empty()
             });
-            if map.len() >= MAX_ENTRIES
+            if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
                 || self.total_bytes.load(Ordering::Relaxed) + body_len > MAX_TOTAL_BYTES
             {
                 map.clear();
                 self.total_bytes.store(0, Ordering::Relaxed);
+                self.entry_count.store(0, Ordering::Relaxed);
             }
         }
+
         let mut stored = response.clone();
         stored.from_cache = false;
-        map.insert(
-            url.to_string(),
-            CachedEntry {
-                response: stored,
-                expires_at,
-                body_len,
-            },
-        );
+        map.entry(url.to_string()).or_default().push(CachedEntry {
+            response: stored,
+            expires_at,
+            body_len,
+            vary_snapshot,
+        });
         self.total_bytes.fetch_add(body_len, Ordering::Relaxed);
+        self.entry_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn fulfill_not_modified(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+        mut cached: Response,
+        not_modified_headers: &HashMap<String, String>,
+        wire_request_headers: HashMap<String, String>,
+    ) -> Response {
+        cached.headers = merge_not_modified_headers(&cached.headers, not_modified_headers);
+        if !wire_request_headers.is_empty() {
+            cached.request_headers = wire_request_headers;
+        }
+        self.maybe_store_with_req(url, req_headers, &cached);
+        cached.from_cache = true;
+        cached
     }
 }
 
-fn cacheable_ttl(headers: &HashMap<String, String>) -> Option<Duration> {
-    let cc = headers
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn get_header_ci<'a>(headers: &'a HashMap<String, String>, target: &str) -> Option<&'a str> {
+    headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
-        .map(|(_, v)| v.as_str())?;
-    let mut max_age: Option<u64> = None;
-    for raw in cc.split(',') {
-        let dir = raw.trim().to_ascii_lowercase();
-        if dir == "no-store" || dir == "no-cache" {
-            return None;
+        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.as_str())
+}
+
+fn split_outside_quotes(value: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
         }
-        if let Some(val) = dir.strip_prefix("max-age=") {
-            if let Ok(secs) = val.trim_matches('"').parse::<u64>() {
-                max_age = Some(secs);
+        if in_quotes && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && ch == sep {
+            out.push(&value[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    out.push(&value[start..]);
+    out
+}
+
+fn unquote_param(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('"') {
+        let inner = rest.strip_suffix('"')?;
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                out.push(chars.next()?);
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn parse_response_cache_policy(headers: &HashMap<String, String>) -> ParsedCachePolicy {
+    let mut store = true;
+    let mut requires_validation = false;
+    let mut max_age_secs = None;
+    let mut expires_secs = None;
+    let mut date_secs = None;
+    let mut age_secs = 0u64;
+
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("cache-control") {
+            for directive in split_outside_quotes(value, ',').into_iter().map(str::trim) {
+                if directive.is_empty() {
+                    continue;
+                }
+                let (d_name, d_val) = match directive.split_once('=') {
+                    Some((n, v)) => (n.trim(), Some(v.trim())),
+                    None => (directive, None),
+                };
+                if d_name.eq_ignore_ascii_case("no-store") || d_name.eq_ignore_ascii_case("private")
+                {
+                    store = false;
+                } else if d_name.eq_ignore_ascii_case("no-cache") {
+                    requires_validation = true;
+                } else if d_name.eq_ignore_ascii_case("max-age") {
+                    if let Some(raw) = d_val {
+                        match unquote_param(raw).and_then(|u| u.parse::<u64>().ok()) {
+                            Some(secs) => max_age_secs = Some(secs),
+                            None => max_age_secs = Some(0),
+                        }
+                    }
+                }
+            }
+        } else if name.eq_ignore_ascii_case("pragma") {
+            if split_outside_quotes(value, ',')
+                .into_iter()
+                .map(str::trim)
+                .any(|d| d.eq_ignore_ascii_case("no-cache"))
+            {
+                store = false;
+            }
+        } else if name.eq_ignore_ascii_case("expires") {
+            expires_secs = Some(crate::cookies::parse_http_date(value.trim()).unwrap_or(0));
+        } else if name.eq_ignore_ascii_case("date") {
+            if let Ok(ts) = crate::cookies::parse_http_date(value.trim()) {
+                date_secs = Some(ts);
+            }
+        } else if name.eq_ignore_ascii_case("age") {
+            if let Ok(secs) = value.trim().parse::<u64>() {
+                age_secs = secs;
             }
         }
     }
-    let secs = max_age?;
-    if secs == 0 {
+
+    ParsedCachePolicy {
+        store,
+        requires_validation,
+        max_age_secs,
+        expires_secs,
+        date_secs,
+        age_secs,
+    }
+}
+
+fn compute_expires_at(policy: &ParsedCachePolicy, now_unix: u64) -> Option<Instant> {
+    if policy.requires_validation {
         return None;
     }
-    Some(Duration::from_secs(secs.min(MAX_TTL_SECS)))
+    if let Some(max_age) = policy.max_age_secs {
+        let apparent_age = policy
+            .date_secs
+            .map(|d| now_unix.saturating_sub(d))
+            .unwrap_or(0);
+        let resp_age = apparent_age.max(policy.age_secs);
+        let fresh_secs = max_age.saturating_sub(resp_age);
+        if fresh_secs == 0 {
+            return None;
+        }
+        return Some(Instant::now() + Duration::from_secs(fresh_secs.min(MAX_TTL_SECS)));
+    }
+    if let Some(exp_secs) = policy.expires_secs {
+        let base_secs = policy.date_secs.unwrap_or(now_unix);
+        if exp_secs <= base_secs {
+            return None;
+        }
+        let lifetime = exp_secs - base_secs;
+        let fresh_secs = lifetime.saturating_sub(policy.age_secs);
+        if fresh_secs == 0 {
+            return None;
+        }
+        return Some(Instant::now() + Duration::from_secs(fresh_secs.min(MAX_TTL_SECS)));
+    }
+    None
+}
+
+fn parse_vary_header_names(headers: &HashMap<String, String>) -> Option<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("vary") {
+            continue;
+        }
+        for raw in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if raw == "*" {
+                return None;
+            }
+            let lower = raw.to_ascii_lowercase();
+            if seen.insert(lower.clone()) {
+                out.push(lower);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn vary_matches(
+    snapshot: &[(String, Option<String>)],
+    req_headers: Option<&HashMap<String, String>>,
+) -> bool {
+    snapshot.iter().all(|(name, expected)| {
+        let actual = req_headers.and_then(|h| get_header_ci(h, name));
+        expected.as_deref().map(str::trim) == actual.map(str::trim)
+    })
+}
+
+fn extract_validators(headers: &HashMap<String, String>) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(etag) = get_header_ci(headers, "etag")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(("if-none-match", etag.to_string()));
+    }
+    if let Some(lm) = get_header_ci(headers, "last-modified")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(("if-modified-since", lm.to_string()));
+    }
+    out
+}
+
+fn request_forbids_cache_lookup(req_headers: Option<&HashMap<String, String>>) -> bool {
+    let Some(headers) = req_headers else {
+        return false;
+    };
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("range")
+            || k.eq_ignore_ascii_case("if-none-match")
+            || k.eq_ignore_ascii_case("if-modified-since")
+        {
+            return true;
+        }
+        if k.eq_ignore_ascii_case("cache-control") && request_cc_forbids_storage(v) {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_forbids_cache_storage(req_headers: Option<&HashMap<String, String>>) -> bool {
+    let Some(headers) = req_headers else {
+        return false;
+    };
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("range") {
+            return true;
+        }
+        if k.eq_ignore_ascii_case("cache-control") && request_cc_forbids_storage(v) {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_cc_forbids_storage(value: &str) -> bool {
+    split_outside_quotes(value, ',')
+        .into_iter()
+        .map(str::trim)
+        .any(|d| {
+            d.split_once('=')
+                .map(|(n, _)| n.trim())
+                .unwrap_or(d)
+                .eq_ignore_ascii_case("no-store")
+        })
+}
+
+fn request_requires_validation(req_headers: Option<&HashMap<String, String>>) -> bool {
+    let Some(headers) = req_headers else {
+        return false;
+    };
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("cache-control") {
+            let needs = split_outside_quotes(v, ',')
+                .into_iter()
+                .map(str::trim)
+                .any(|d| {
+                    let (n, val) = match d.split_once('=') {
+                        Some((n, val)) => (n.trim(), unquote_param(val)),
+                        None => (d, None),
+                    };
+                    n.eq_ignore_ascii_case("no-cache")
+                        || (n.eq_ignore_ascii_case("max-age") && val.as_deref() == Some("0"))
+                });
+            if needs {
+                return true;
+            }
+        } else if k.eq_ignore_ascii_case("pragma")
+            && split_outside_quotes(v, ',')
+                .into_iter()
+                .map(str::trim)
+                .any(|d| d.eq_ignore_ascii_case("no-cache"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn merge_not_modified_headers(
+    cached_headers: &HashMap<String, String>,
+    not_modified_headers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = cached_headers.clone();
+    let nominated: HashSet<String> = not_modified_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for (name, value) in not_modified_headers {
+        let lower = name.to_ascii_lowercase();
+        if nominated.contains(&lower)
+            || matches!(
+                lower.as_str(),
+                "content-length"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "set-cookie"
+            )
+        {
+            continue;
+        }
+        if let Some((existing_key, _)) = merged
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+        {
+            merged.insert(existing_key, value.clone());
+        } else {
+            merged.insert(lower, value.clone());
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use url::Url;
+
+    fn make_resp(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
+        let mut h = HashMap::new();
+        for (k, v) in headers {
+            h.insert(k.to_ascii_lowercase(), (*v).to_string());
+        }
+        Response {
+            url: Url::parse(url).unwrap(),
+            status: 200,
+            headers: h,
+            body: body.to_vec(),
+            redirected_from: Vec::new(),
+            redirect_hops: Vec::new(),
+            request_headers: HashMap::new(),
+            from_cache: false,
+        }
+    }
+
+    #[test]
+    fn round21_cache_set_cookie_pragma_private_vary_expires_and_304_merge() {
+        let cache = HttpCache::new();
+        let u = "https://cdn.example.com/asset.js";
+
+        // 1. Set-Cookie, Cache-Control: private / no-store, Pragma: no-cache, Vary: * never store.
+        for bad_hdrs in [
+            &[("cache-control", "max-age=600"), ("set-cookie", "sid=1")][..],
+            &[(
+                "cache-control",
+                "max-age=600, private=\"Set-Cookie, X-Auth\"",
+            )][..],
+            &[("cache-control", "max-age=600"), ("pragma", "no-cache")][..],
+            &[("cache-control", "max-age=600"), ("vary", "*")][..],
+        ] {
+            cache.maybe_store_with_req(u, None, &make_resp(u, bad_hdrs, b"secret"));
+            assert!(matches!(cache.lookup(u, None), CacheLookup::Miss));
+        }
+
+        // Quoted extension containing "no-store" does NOT block caching.
+        cache.maybe_store_with_req(
+            u,
+            None,
+            &make_resp(
+                u,
+                &[("cache-control", "max-age=600, ext=\"x, no-store, y\"")],
+                b"quoted-ok",
+            ),
+        );
+        assert!(matches!(cache.lookup(u, None), CacheLookup::Fresh(r) if r.body == b"quoted-ok"));
+
+        // 2. Expires + Date + Age fallback when max-age is absent.
+        let u_exp = "https://cdn.example.com/expires.js";
+        cache.maybe_store_with_req(
+            u_exp,
+            None,
+            &make_resp(
+                u_exp,
+                &[
+                    ("date", "Wed, 01 Jan 2025 00:00:00 GMT"),
+                    ("expires", "Wed, 01 Jan 2025 01:00:00 GMT"),
+                    ("age", "60"),
+                ],
+                b"from-expires",
+            ),
+        );
+        assert!(
+            matches!(cache.lookup(u_exp, None), CacheLookup::Fresh(r) if r.body == b"from-expires")
+        );
+
+        // 3. Vary matching separates representations by outbound request headers.
+        let u_vary = "https://cdn.example.com/i18n.json";
+        let mut req_en = HashMap::new();
+        req_en.insert("accept-language".to_string(), "en-US".to_string());
+        let mut req_zh = HashMap::new();
+        req_zh.insert("accept-language".to_string(), "zh-CN".to_string());
+        cache.maybe_store_with_req(
+            u_vary,
+            Some(&req_en),
+            &make_resp(
+                u_vary,
+                &[
+                    ("cache-control", "max-age=600"),
+                    ("vary", "Accept-Language"),
+                ],
+                b"hello",
+            ),
+        );
+        cache.maybe_store_with_req(
+            u_vary,
+            Some(&req_zh),
+            &make_resp(
+                u_vary,
+                &[
+                    ("cache-control", "max-age=600"),
+                    ("vary", "Accept-Language"),
+                ],
+                b"nihao",
+            ),
+        );
+        assert!(
+            matches!(cache.lookup(u_vary, Some(&req_en)), CacheLookup::Fresh(r) if r.body == b"hello")
+        );
+        assert!(
+            matches!(cache.lookup(u_vary, Some(&req_zh)), CacheLookup::Fresh(r) if r.body == b"nihao")
+        );
+
+        // 4. Cache-Control: no-cache + ETag/Last-Modified triggers Revalidate, then 304 merges.
+        let u_reval = "https://cdn.example.com/data.json";
+        cache.maybe_store_with_req(
+            u_reval,
+            Some(&req_en),
+            &make_resp(
+                u_reval,
+                &[
+                    ("cache-control", "no-cache"),
+                    ("etag", "\"v1\""),
+                    ("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT"),
+                    ("content-type", "application/json"),
+                ],
+                b"{\"v\":1}",
+            ),
+        );
+        let CacheLookup::Revalidate { cached, validators } = cache.lookup(u_reval, Some(&req_en))
+        else {
+            panic!("expected Revalidate lookup");
+        };
+        assert!(validators.contains(&("if-none-match", "\"v1\"".to_string())));
+        assert!(validators.contains(&(
+            "if-modified-since",
+            "Wed, 01 Jan 2025 00:00:00 GMT".to_string()
+        )));
+
+        let mut nm_hdrs = HashMap::new();
+        nm_hdrs.insert("cache-control".to_string(), "max-age=300".to_string());
+        nm_hdrs.insert("etag".to_string(), "\"v2\"".to_string());
+        nm_hdrs.insert("connection".to_string(), "x-hop-temp".to_string());
+        nm_hdrs.insert("x-hop-temp".to_string(), "drop-me".to_string());
+        let merged =
+            cache.fulfill_not_modified(u_reval, Some(&req_en), cached, &nm_hdrs, req_en.clone());
+        assert!(merged.from_cache);
+        assert_eq!(merged.body, b"{\"v\":1}");
+        assert_eq!(
+            merged.headers.get("etag").map(String::as_str),
+            Some("\"v2\"")
+        );
+        assert!(!merged.headers.contains_key("x-hop-temp"));
+        // Subsequent lookup is now Fresh thanks to the 304's max-age=300!
+        assert!(
+            matches!(cache.lookup(u_reval, Some(&req_en)), CacheLookup::Fresh(r) if r.body == b"{\"v\":1}")
+        );
+    }
 }

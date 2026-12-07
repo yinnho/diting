@@ -900,3 +900,198 @@ pub fn install_fetch_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
 
     do_install_wasm_streaming_fallback(scope, global, wslot);
 }
+
+// =========================================================================
+// Shared FormData multipart serializer & Fetch/CORS response-header filter
+// =========================================================================
+
+pub(super) enum MultipartPartVal {
+    Text(Vec<u8>),
+    Blob {
+        escaped_filename: Vec<u8>,
+        content_type: String,
+        bytes: Vec<u8>,
+    },
+}
+
+pub(super) struct MultipartPart {
+    pub(super) escaped_name: Vec<u8>,
+    pub(super) value: MultipartPartVal,
+}
+
+pub(super) fn normalize_multipart_newlines(s: &str) -> String {
+    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                out.push_str("\r\n");
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+            }
+            '\n' => out.push_str("\r\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn escape_multipart_name(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\n' => out.extend_from_slice(b"%0A"),
+            b'\r' => out.extend_from_slice(b"%0D"),
+            b'"' => out.extend_from_slice(b"%22"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn multipart_boundary_collides(parts: &[MultipartPart], boundary: &str) -> bool {
+    let needle = boundary.as_bytes();
+    parts.iter().any(|p| {
+        contains_subslice(&p.escaped_name, needle)
+            || match &p.value {
+                MultipartPartVal::Text(v) => contains_subslice(v, needle),
+                MultipartPartVal::Blob {
+                    escaped_filename,
+                    content_type,
+                    bytes,
+                } => {
+                    contains_subslice(escaped_filename, needle)
+                        || content_type.contains(boundary)
+                        || contains_subslice(bytes, needle)
+                }
+            }
+    })
+}
+
+pub(super) fn serialize_multipart_parts(
+    parts: &[MultipartPart],
+    base_boundary: &str,
+) -> (Vec<u8>, String) {
+    let mut salt = 0u64;
+    let boundary = loop {
+        let cand = if salt == 0 {
+            base_boundary.to_string()
+        } else {
+            format!("{base_boundary}_{salt:x}")
+        };
+        if !multipart_boundary_collides(parts, &cand) {
+            break cand;
+        }
+        salt = salt.wrapping_add(1);
+    };
+    let mut raw: Vec<u8> = Vec::new();
+    for p in parts {
+        raw.extend_from_slice(b"--");
+        raw.extend_from_slice(boundary.as_bytes());
+        raw.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        raw.extend_from_slice(&p.escaped_name);
+        raw.push(b'"');
+        match &p.value {
+            MultipartPartVal::Text(val_bytes) => {
+                raw.extend_from_slice(b"\r\n\r\n");
+                raw.extend_from_slice(val_bytes);
+                raw.extend_from_slice(b"\r\n");
+            }
+            MultipartPartVal::Blob {
+                escaped_filename,
+                content_type,
+                bytes,
+            } => {
+                raw.extend_from_slice(b"; filename=\"");
+                raw.extend_from_slice(escaped_filename);
+                raw.extend_from_slice(b"\"\r\nContent-Type: ");
+                raw.extend_from_slice(content_type.as_bytes());
+                raw.extend_from_slice(b"\r\n\r\n");
+                raw.extend_from_slice(bytes);
+                raw.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    raw.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (raw, boundary)
+}
+
+const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
+    "cache-control",
+    "content-language",
+    "content-length",
+    "content-type",
+    "expires",
+    "last-modified",
+    "pragma",
+];
+
+/// Filter wire response headers per Fetch §4.1.2 (`basic`) / §4.1.3 (`cors`):
+/// always strips `Set-Cookie` / `Set-Cookie2`, and for `cors` responses keeps
+/// only CORS-safelisted response headers plus headers named by
+/// `Access-Control-Expose-Headers` (honoring `*` wildcard only when
+/// `!credentials_include`).
+pub(super) fn filter_fetch_response_headers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw_hdrs: Local<'_, v8::Object>,
+    cors_tainted: bool,
+    credentials_include: bool,
+) -> Local<'s, v8::Object> {
+    let out = v8::Object::new(scope);
+    let Some(keys) = raw_hdrs.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+    else {
+        return out;
+    };
+    let mut entries: Vec<(String, String, Local<'s, v8::Value>)> = Vec::new();
+    let mut exposed_extra: Vec<String> = Vec::new();
+    let mut wildcard = false;
+    for i in 0..keys.length() {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let Some(val) = raw_hdrs.get(scope, k) else {
+            continue;
+        };
+        let key_str = k.to_rust_string_lossy(scope);
+        let lower = key_str.to_ascii_lowercase();
+        if cors_tainted && lower == "access-control-expose-headers" {
+            let expose_val = val.to_rust_string_lossy(scope);
+            for tok in expose_val.split(',') {
+                let name = tok.trim_matches([' ', '\t']).to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                if name == "*" && !credentials_include {
+                    wildcard = true;
+                } else if !exposed_extra.contains(&name) {
+                    exposed_extra.push(name);
+                }
+            }
+        }
+        entries.push((key_str, lower, val));
+    }
+    for (orig_key, lower, val) in entries {
+        if matches!(lower.as_str(), "set-cookie" | "set-cookie2") {
+            continue;
+        }
+        if cors_tainted
+            && !wildcard
+            && !CORS_SAFELISTED_RESPONSE_HEADERS.contains(&lower.as_str())
+            && !exposed_extra.contains(&lower)
+        {
+            continue;
+        }
+        set_prop(scope, out, &orig_key, val);
+    }
+    out
+}

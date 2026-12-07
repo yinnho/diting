@@ -11,8 +11,9 @@ use diting_net::cookies::CookieJar;
 use diting_net::HttpClient;
 
 use super::cors::{
-    cors_response_allows, cors_unsafe_request_header_names, is_cors_safelisted_method,
-    parse_cors_header_list, preflight_allows_header, preflight_allows_method, request_origin,
+    combined_cors_header_value, cors_response_allows, cors_unsafe_request_header_names,
+    is_cors_safelisted_method, parse_cors_header_list, preflight_allows_header,
+    preflight_allows_method, request_origin,
 };
 use super::fetch_body_byte_limit;
 use super::fetch_gate::validate_fetch_url;
@@ -87,6 +88,7 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) body_bytes: Vec<u8>,
     pub(crate) page_origin: String,
     pub(crate) mode: String,
+    pub(crate) redirect_mode: String,
     pub(crate) credentials: FetchCredentials,
     pub(crate) cookie_jar: Option<Arc<CookieJar>>,
     pub(crate) in_flight: Option<Arc<std::sync::atomic::AtomicU32>>,
@@ -251,16 +253,8 @@ async fn cors_preflight(
         None => match preflight_request.send().await {
             Ok(p) => (
                 p.headers().clone(),
-                p.headers()
-                    .get("access-control-allow-origin")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string(),
-                p.headers()
-                    .get("access-control-allow-credentials")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string(),
+                combined_cors_header_value(p.headers(), "access-control-allow-origin"),
+                combined_cors_header_value(p.headers(), "access-control-allow-credentials"),
                 p.status().as_u16(),
             ),
             Err(e) => {
@@ -366,6 +360,11 @@ pub(crate) async fn fetch_url_walk(
     let url = deps.url.clone();
     let method = deps.method.clone();
     let mode = deps.mode.clone();
+    let redirect_mode = if deps.redirect_mode.is_empty() {
+        "follow".to_string()
+    } else {
+        deps.redirect_mode.clone()
+    };
     let page_origin = deps.page_origin.clone();
     let document_url = deps.document_url.clone();
     // The fetch's initiator for site classification: the document, else the
@@ -408,6 +407,36 @@ pub(crate) async fn fetch_url_walk(
     let is_cross_origin = request_origin(&url)
         .map(|initial| !page_origin.is_empty() && initial != page_origin)
         .unwrap_or(false);
+
+    // Fetch §4.1 main fetch: `mode: "same-origin"` rejects cross-origin requests
+    // with a network error before any network traffic or preflight goes out.
+    if mode == "same-origin" && is_cross_origin {
+        let error = format!(
+            "Same-origin mode error: cannot fetch cross-origin URL '{}' from origin '{}'",
+            url, page_origin
+        );
+        deps.failures.push(FetchFailure {
+            url: url.clone(),
+            method: method.clone(),
+            reason: error.clone(),
+            kind: diting_net::NetFailure::Other,
+            final_url: url.clone(),
+            redirects: Vec::new(),
+            started: deps.started_unix,
+        });
+        return Ok(FetchWalkOutcome {
+            json: serde_json::json!({
+                "status": 0,
+                "body": "",
+                "url": url,
+                "headers": {},
+                "blocked": true,
+                "error": error,
+            })
+            .to_string(),
+            network: None,
+        });
+    }
 
     let unsafe_header_names = if is_cross_origin && mode == "cors" {
         cors_unsafe_request_header_names(&custom_headers)
@@ -462,8 +491,13 @@ pub(crate) async fn fetch_url_walk(
     // including the intermediate redirect responses (obscura#973 same hole:
     // only the terminal response used to be checked).
     let mut cors_tainted = request_origin(&url)
-        .map(|o| o != page_origin)
+        .map(|o| !page_origin.is_empty() && o != page_origin)
         .unwrap_or(false);
+    // Fetch §4.4 step 10 tainted-origin flag: a cross-origin hop that redirects
+    // to ANOTHER distinct origin serializes `Origin: null` for all subsequent
+    // hops and CORS checks.
+    let mut tainted_origin = false;
+    let mut manual_redirect_hit = false;
     // #97: the header set of the hop that produced the final response —
     // rebuilt every iteration alongside `hop_headers` (assigned before any
     // hop can break or continue), so after the loop it holds the LAST hop's
@@ -560,10 +594,15 @@ pub(crate) async fn fetch_url_walk(
 
         // Build the hop's complete browser-default header set ONCE so both the
         // stealth-first hop and the plain wire request send identical headers.
+        let effective_origin: &str = if tainted_origin {
+            "null"
+        } else {
+            page_origin.as_str()
+        };
         if (method_needs_origin || current_is_cross_origin)
             && !header_present(&hop_headers, "origin")
         {
-            hop_headers.insert("Origin".into(), page_origin.clone());
+            hop_headers.insert("Origin".into(), effective_origin.to_string());
         }
         const DEFAULT_UA: &str = diting_env::chrome_target::UA_DEFAULT;
         let ua_override = hop_headers
@@ -671,24 +710,30 @@ pub(crate) async fn fetch_url_walk(
         // Some(Err) means the stealth stack fired and failed — fall
         // through to plain. None (plain context) keeps the plain path
         // exactly as it was.
-        let stealth_hop = match http_client.as_ref() {
-            Some(hc) => match url::Url::parse(&current_url) {
-                Ok(u) => {
-                    let doc_init = (!document_url.is_empty()).then_some(document_url.as_str());
-                    hc.scripted_stealth_hop_with_initiator(
-                        &current_method,
-                        &u,
-                        doc_init,
-                        (!current_body.is_empty()).then_some(current_body.as_slice()),
-                        hop_ctype.as_deref(),
-                        Some(&hop_headers),
-                        credentials_allowed,
-                    )
-                    .await
-                }
-                Err(_) => None,
-            },
-            None => None,
+        let stealth_hop = if redirect_mode != "follow" {
+            // Non-follow redirect modes (`manual`, `error`) must inspect the
+            // first 3xx response rather than auto-following inside StealthHttpClient.
+            None
+        } else {
+            match http_client.as_ref() {
+                Some(hc) => match url::Url::parse(&current_url) {
+                    Ok(u) => {
+                        let doc_init = (!document_url.is_empty()).then_some(document_url.as_str());
+                        hc.scripted_stealth_hop_with_initiator(
+                            &current_method,
+                            &u,
+                            doc_init,
+                            (!current_body.is_empty()).then_some(current_body.as_slice()),
+                            hop_ctype.as_deref(),
+                            Some(&hop_headers),
+                            credentials_allowed,
+                        )
+                        .await
+                    }
+                    Err(_) => None,
+                },
+                None => None,
+            }
         };
         if let Some(Ok(buffered)) = stealth_hop {
             drop(_in_flight);
@@ -696,6 +741,42 @@ pub(crate) async fn fetch_url_walk(
             // client — adopt the trail (target+status hops and the
             // url-only chain) so the network face reports the wander
             // on the stealth build too, not just the final URL.
+            for hop in &buffered.redirect_hops {
+                if request_origin(&hop.url)
+                    .is_some_and(|o| !page_origin.is_empty() && o != page_origin)
+                {
+                    cors_tainted = true;
+                    if mode == "same-origin" {
+                        let error = format!(
+                            "Same-origin mode error: redirect to cross-origin URL '{}' blocked",
+                            hop.url
+                        );
+                        deps.failures.push(FetchFailure {
+                            url: url.clone(),
+                            method: current_method.as_str().to_string(),
+                            reason: error.clone(),
+                            kind: diting_net::NetFailure::Other,
+                            final_url: hop.url.clone(),
+                            redirects: redirect_hops.clone(),
+                            started: deps.started_unix,
+                        });
+                        return Ok(FetchWalkOutcome {
+                            json: serde_json::json!({
+                                "status": 0,
+                                "body": "",
+                                "url": url,
+                                "headers": {},
+                                "blocked": true,
+                                "error": error,
+                                "redirect_chain": redirect_chain,
+                            })
+                            .to_string(),
+                            network: None,
+                        });
+                    }
+                }
+            }
+            redirects_followed += buffered.redirect_hops.len();
             redirect_hops.extend(buffered.redirect_hops.iter().cloned());
             redirect_chain.extend(buffered.redirect_hops.iter().map(|h| h.url.clone()));
             break OpFetchOutcome::Buffered(buffered);
@@ -756,8 +837,46 @@ pub(crate) async fn fetch_url_walk(
             }
         }
 
-        if !resp.status().is_redirection() {
+        let is_fetch_redirect_status =
+            matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308);
+        if !is_fetch_redirect_status {
             break OpFetchOutcome::Live(resp);
+        }
+
+        // Fetch §4.2 step 6: `redirect: "manual"` returns an opaque-redirect
+        // filtered response without following Location; `redirect: "error"`
+        // rejects any redirect status with a network error.
+        if redirect_mode == "manual" {
+            manual_redirect_hit = true;
+            break OpFetchOutcome::Live(resp);
+        }
+        if redirect_mode == "error" {
+            let error = format!(
+                "Redirect blocked by RequestRedirect 'error' (HTTP {})",
+                resp.status().as_u16()
+            );
+            deps.failures.push(FetchFailure {
+                url: url.clone(),
+                method: current_method.as_str().to_string(),
+                reason: error.clone(),
+                kind: diting_net::NetFailure::Other,
+                final_url: current_url.clone(),
+                redirects: redirect_hops.clone(),
+                started: deps.started_unix,
+            });
+            return Ok(FetchWalkOutcome {
+                json: serde_json::json!({
+                    "status": 0,
+                    "body": "",
+                    "url": url,
+                    "headers": {},
+                    "blocked": true,
+                    "error": error,
+                    "redirect_chain": redirect_chain,
+                })
+                .to_string(),
+                network: None,
+            });
         }
 
         let location_header = resp
@@ -842,20 +961,13 @@ pub(crate) async fn fetch_url_walk(
         // responses included: a cross-origin server must authorize the
         // redirect itself before the follow happens.
         if mode == "cors" && cors_tainted {
-            let allowed = resp
-                .headers()
-                .get("access-control-allow-origin")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let allow_credentials = resp
-                .headers()
-                .get("access-control-allow-credentials")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !cors_response_allows(credentials, &page_origin, allowed, allow_credentials) {
+            let allowed = combined_cors_header_value(resp.headers(), "access-control-allow-origin");
+            let allow_credentials =
+                combined_cors_header_value(resp.headers(), "access-control-allow-credentials");
+            if !cors_response_allows(credentials, effective_origin, &allowed, &allow_credentials) {
                 let error = format!(
                     "CORS error: redirect to '{}' blocked: Origin '{}' not in Access-Control-Allow-Origin '{}'",
-                    next_url, page_origin, allowed
+                    next_url, effective_origin, allowed
                 );
                 deps.failures.push(FetchFailure {
                     url: url.clone(),
@@ -881,10 +993,45 @@ pub(crate) async fn fetch_url_walk(
                 });
             }
         }
-        cors_tainted = cors_tainted
-            || request_origin(next_url.as_str())
-                .map(|o| o != page_origin)
-                .unwrap_or(false);
+        let next_is_cross_origin = request_origin(next_url.as_str())
+            .map(|o| !page_origin.is_empty() && o != page_origin)
+            .unwrap_or(false);
+        if mode == "same-origin" && next_is_cross_origin {
+            let error = format!(
+                "Same-origin mode error: redirect to cross-origin URL '{}' blocked",
+                next_url
+            );
+            deps.failures.push(FetchFailure {
+                url: url.clone(),
+                method: current_method.as_str().to_string(),
+                reason: error.clone(),
+                kind: diting_net::NetFailure::Other,
+                final_url: next_url.to_string(),
+                redirects: redirect_hops.clone(),
+                started: deps.started_unix,
+            });
+            return Ok(FetchWalkOutcome {
+                json: serde_json::json!({
+                    "status": 0,
+                    "body": "",
+                    "url": url,
+                    "headers": {},
+                    "blocked": true,
+                    "error": error,
+                    "redirect_chain": redirect_chain,
+                })
+                .to_string(),
+                network: None,
+            });
+        }
+        // Fetch §4.4 step 10: if current URL's origin != location URL's origin
+        // AND request's origin != current URL's origin, set tainted-origin flag.
+        if request_origin(next_url.as_str()) != request_origin(&current_url)
+            && current_is_cross_origin
+        {
+            tainted_origin = true;
+        }
+        cors_tainted = cors_tainted || next_is_cross_origin;
 
         // Browser semantics: 301/302/303 downgrade to GET with no body (303
         // unconditionally; 301/302 only when the method actually changes —
@@ -966,9 +1113,15 @@ pub(crate) async fn fetch_url_walk(
     }
 
     let final_is_cross_origin = request_origin(&current_url)
-        .map(|o| o != page_origin)
+        .map(|o| !page_origin.is_empty() && o != page_origin)
         .unwrap_or(false);
-    if final_is_cross_origin && mode == "cors" {
+    let response_is_cors_tainted = cors_tainted || final_is_cross_origin;
+    if !manual_redirect_hit && response_is_cors_tainted && mode == "cors" {
+        let expected_origin: &str = if tainted_origin {
+            "null"
+        } else {
+            page_origin.as_str()
+        };
         let allowed = resp_headers
             .get("access-control-allow-origin")
             .map(|s| s.as_str())
@@ -978,7 +1131,7 @@ pub(crate) async fn fetch_url_walk(
             .map(|s| s.as_str())
             .unwrap_or("");
 
-        if !cors_response_allows(credentials, &page_origin, allowed, allow_credentials) {
+        if !cors_response_allows(credentials, expected_origin, allowed, allow_credentials) {
             // #163 diagnosability: when the response arrived from a different
             // URL than the one the script asked for, say so — a same-origin
             // request that the server bounced to a cross-origin host reads
@@ -995,7 +1148,7 @@ pub(crate) async fn fetch_url_walk(
                 (
                     format!(
                         "CORS error: credentialed request requires Access-Control-Allow-Origin '{}' and Access-Control-Allow-Credentials 'true'{}",
-                        page_origin, redirect_note
+                        expected_origin, redirect_note
                     ),
                     diting_net::NetFailure::Other,
                 )
@@ -1003,7 +1156,7 @@ pub(crate) async fn fetch_url_walk(
                 (
                     format!(
                         "CORS error: Origin '{}' not in Access-Control-Allow-Origin '{}'{}",
-                        page_origin, allowed, redirect_note
+                        expected_origin, allowed, redirect_note
                     ),
                     diting_net::NetFailure::cors_allow_origin(allowed),
                 )
@@ -1161,6 +1314,25 @@ pub(crate) async fn fetch_url_walk(
         }
     }
 
+    if manual_redirect_hit {
+        return Ok(FetchWalkOutcome {
+            json: serde_json::json!({
+                "status": 0,
+                "body": "",
+                "bodyBase64": "",
+                "url": current_url,
+                "final_url": current_url,
+                "redirected": false,
+                "redirect_chain": redirect_chain,
+                "headers": {},
+                "responseType": "opaqueredirect",
+                "corsTainted": response_is_cors_tainted,
+            })
+            .to_string(),
+            network: Some(network),
+        });
+    }
+
     Ok(FetchWalkOutcome {
         json: serde_json::json!({
             "status": status,
@@ -1171,6 +1343,7 @@ pub(crate) async fn fetch_url_walk(
             "redirected": redirects_followed > 0,
             "redirect_chain": redirect_chain,
             "headers": resp_headers,
+            "corsTainted": response_is_cors_tainted,
         })
         .to_string(),
         network: Some(network),

@@ -11,19 +11,36 @@ pub(crate) fn request_origin(request_url: &str) -> Option<String> {
         .map(|url| url.origin().ascii_serialization())
 }
 
+/// Combine all occurrences of a response header field with `", "` per Fetch
+/// header-list combination rules so duplicate `Access-Control-Allow-Origin` or
+/// `Access-Control-Allow-Credentials` lines cannot smuggle past single-header
+/// `.get()` lookups.
+pub(crate) fn combined_cors_header_value(
+    headers: &diting_net::wire::header::HeaderMap,
+    name: &'static str,
+) -> String {
+    let mut vals = Vec::new();
+    for val in headers.get_all(name).iter() {
+        vals.push(val.to_str().unwrap_or(""));
+    }
+    vals.join(", ")
+}
+
 /// A CORS response (or preflight) must match the credentials mode:
 /// credentialed requests require the exact origin plus
 /// Access-Control-Allow-Credentials: true.
 pub(crate) fn cors_response_allows(
     credentials: FetchCredentials,
-    page_origin: &str,
+    expected_origin: &str,
     allowed_origin: &str,
     allow_credentials: &str,
 ) -> bool {
+    let allowed_origin = allowed_origin.trim_matches([' ', '\t']);
+    let allow_credentials = allow_credentials.trim_matches([' ', '\t']);
     if credentials == FetchCredentials::Include {
-        allowed_origin == page_origin && allow_credentials == "true"
+        allowed_origin == expected_origin && allow_credentials == "true"
     } else {
-        allowed_origin == "*" || allowed_origin == page_origin
+        allowed_origin == "*" || allowed_origin == expected_origin
     }
 }
 

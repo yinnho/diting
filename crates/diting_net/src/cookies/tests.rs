@@ -1014,3 +1014,66 @@ fn jar_survives_a_panic_under_its_write_locks() {
     jar.clear();
     assert!(jar.get_cookie_header(&url).is_empty());
 }
+
+#[test]
+fn round21_psl_supercookie_rejection_max_age_precedence_path_fallback_and_ordering() {
+    let jar = CookieJar::new();
+    let gh_alice = Url::parse("https://alice.github.io/repo/index.html").unwrap();
+    let gh_bob = Url::parse("https://bob.github.io/repo/index.html").unwrap();
+
+    // 1. Public-suffix Domain supercookies (github.io, co.uk, com) are rejected outright.
+    jar.set_cookie("super1=evil; Domain=github.io; Path=/", &gh_alice);
+    jar.set_cookie("super2=evil; Domain=.io; Path=/", &gh_alice);
+    jar.set_cookie_from_js("super3=evil; Domain=github.io; Path=/", &gh_alice);
+    assert!(jar.get_cookie_header(&gh_alice).is_empty());
+    assert!(jar.get_cookie_header(&gh_bob).is_empty());
+
+    // Exact public-suffix origin ignores Domain and stores host-only.
+    let gh_apex = Url::parse("https://github.io/").unwrap();
+    jar.set_cookie("apex=ok; Domain=github.io; Path=/", &gh_apex);
+    assert_eq!(jar.get_cookie_header(&gh_apex), "apex=ok");
+    assert!(jar.get_cookie_header(&gh_alice).is_empty());
+
+    // 2. Max-Age takes strict precedence over Expires even when Expires comes AFTER Max-Age.
+    let app_url = Url::parse("https://app.example.com/dir/sub/page").unwrap();
+    jar.set_cookie(
+        "keep_alive=1; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+        &app_url,
+    );
+    assert!(jar.get_cookie_header(&app_url).contains("keep_alive=1"));
+
+    // Conversely, Max-Age=0 before a far-future Expires still deletes immediately.
+    jar.set_cookie(
+        "keep_alive=1; Max-Age=0; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/",
+        &app_url,
+    );
+    assert!(!jar.get_cookie_header(&app_url).contains("keep_alive="));
+
+    // 3. Empty or non-'/' Path falls back to default_cookie_path ("/dir/sub").
+    jar.set_cookie("rel_path=v1; Path=relative", &app_url);
+    jar.set_cookie("empty_path=v2; Path=", &app_url);
+    let sibling_in_dir = Url::parse("https://app.example.com/dir/sub/other").unwrap();
+    let parent_dir = Url::parse("https://app.example.com/dir/other").unwrap();
+    let sub_hdr = jar.get_cookie_header(&sibling_in_dir);
+    assert!(sub_hdr.contains("rel_path=v1") && sub_hdr.contains("empty_path=v2"));
+    assert!(jar.get_cookie_header(&parent_dir).is_empty());
+
+    // 4. RFC 6265 §5.4 ordering: longer path DESC, then creation_seq ASC (preserved across updates).
+    let ord_jar = CookieJar::new();
+    let deep = Url::parse("https://example.com/a/b/c").unwrap();
+    ord_jar.set_cookie("root_first=1; Path=/", &deep);
+    ord_jar.set_cookie("root_second=2; Path=/", &deep);
+    ord_jar.set_cookie("mid=3; Path=/a", &deep);
+    ord_jar.set_cookie("deep=4; Path=/a/b", &deep);
+    // Overwriting root_first must preserve its earlier creation sequence before root_second.
+    ord_jar.set_cookie("root_first=updated; Path=/", &deep);
+
+    assert_eq!(
+        ord_jar.get_cookie_header(&deep),
+        "deep=4; mid=3; root_first=updated; root_second=2"
+    );
+    assert_eq!(
+        ord_jar.get_js_visible_cookies(&deep),
+        "deep=4; mid=3; root_first=updated; root_second=2"
+    );
+}

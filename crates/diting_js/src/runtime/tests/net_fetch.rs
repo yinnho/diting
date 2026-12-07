@@ -2191,3 +2191,292 @@ async fn a_body_that_ends_short_leaves_a_failed_row_with_its_kind() {
         Some(diting_net::NetFailure::ContentLengthMismatch)
     );
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn round21_fetch_cors_redirect_modes_response_types_expose_headers_and_multipart() {
+    use std::io::{Read, Write};
+
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+    // Origin A (page origin), Origin B (first cross-origin), Origin C (second cross-origin)
+    let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let port_c = listener_c.local_addr().unwrap().port();
+
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+    let origin_b = format!("http://127.0.0.1:{port_b}");
+    let origin_c = format!("http://127.0.0.1:{port_c}");
+
+    fn read_http_req(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                    content_len = Some(
+                        hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0),
+                    );
+                }
+            }
+            if let (Some(he), Some(cl)) = (header_end, content_len) {
+                if buf.len() >= he + cl {
+                    break;
+                }
+            }
+        }
+        buf
+    }
+
+    let oa_for_a = origin_a.clone();
+    let ob_for_a = origin_b.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener_a.accept() {
+            let req = read_http_req(&mut stream);
+            let head = String::from_utf8_lossy(&req);
+            let first = head.lines().next().unwrap_or("");
+            if first.contains(" /stop ") {
+                break;
+            } else if first.contains(" /basic ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: hidden=1\r\nX-Internal: vis\r\nContent-Length: 2\r\n\r\nok",
+                );
+            } else if first.contains(" /redir-same ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {oa_for_a}/basic\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first.contains(" /redir-cross ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {ob_for_a}/open\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first.contains(" /upload ") {
+                let split = req
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(req.len());
+                let body = &req[split..];
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        }
+    });
+
+    let oa_for_b = origin_a.clone();
+    let oc_for_b = origin_c.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener_b.accept() {
+            let req = read_http_req(&mut stream);
+            let head = String::from_utf8_lossy(&req);
+            let first = head.lines().next().unwrap_or("");
+            if first.contains(" /stop ") {
+                break;
+            } else if first.contains(" /open ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {oa_for_b}\r\nAccess-Control-Expose-Headers: X-Exposed\r\nContent-Type: text/plain\r\nX-Exposed: yes\r\nX-Secret: nope\r\nSet-Cookie: s=1\r\nContent-Length: 4\r\n\r\ncors"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first.contains(" /dup-acao ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {oa_for_b}\r\nAccess-Control-Allow-Origin: {oa_for_b}\r\nContent-Length: 3\r\n\r\ndup"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first.contains(" /bounce-to-c ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: {oa_for_b}\r\nLocation: {oc_for_b}/check-origin\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first.contains(" /bounce-to-c-strict ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: {oa_for_b}\r\nLocation: {oc_for_b}/only-origin-a\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let oa_for_c = origin_a.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener_c.accept() {
+            let req = read_http_req(&mut stream);
+            let head = String::from_utf8_lossy(&req);
+            let first = head.lines().next().unwrap_or("");
+            if first.contains(" /stop ") {
+                break;
+            }
+            let sent_origin = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("origin")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            if first.contains(" /check-origin ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                    sent_origin.len(),
+                    sent_origin
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first.contains(" /only-origin-a ") {
+                // Rejects tainted `Origin: null` because ACAO only names Origin A!
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {oa_for_c}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                    sent_origin.len(),
+                    sent_origin
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("{origin_a}/app"));
+
+    let script = format!(
+        r#"async () => {{
+            const A = {origin_a:?};
+            const B = {origin_b:?};
+            const out = {{}};
+
+            // 1. Invalid mode ('navigate' / 'bogus') and invalid redirect reject with TypeError.
+            out.navMode = await fetch(A + '/basic', {{ mode: 'navigate' }}).then(() => 'ok', e => e.name);
+            out.badRedir = await fetch(A + '/basic', {{ redirect: 'bogus' }}).then(() => 'ok', e => e.name);
+            out.noCorsPut = await fetch(A + '/basic', {{ mode: 'no-cors', method: 'PUT' }}).then(() => 'ok', e => e.name);
+
+            // 2. mode: 'same-origin' allows same-origin, rejects cross-origin & cross-origin redirect.
+            const soOk = await fetch(A + '/basic', {{ mode: 'same-origin' }});
+            out.soBasic = [soOk.type, soOk.status, soOk.headers.get('x-internal'), soOk.headers.get('set-cookie')];
+            out.soCross = await fetch(B + '/open', {{ mode: 'same-origin' }}).then(() => 'ok', e => e.name);
+            out.soRedirCross = await fetch(A + '/redir-cross', {{ mode: 'same-origin' }}).then(() => 'ok', e => e.name);
+
+            // 3. Same-origin mode: 'no-cors' returns 'basic' (NOT 'opaque'), while cross-origin 'no-cors' returns 'opaque'.
+            const ncSame = await fetch(A + '/basic', {{ mode: 'no-cors' }});
+            out.ncSame = [ncSame.type, ncSame.status, await ncSame.text()];
+            const ncCross = await fetch(B + '/open', {{ mode: 'no-cors' }});
+            out.ncCross = [ncCross.type, ncCross.status, ncCross.url, ncCross.body === null, await ncCross.text()];
+
+            // 4. Cross-origin mode: 'cors' returns 'cors' and filters headers via Access-Control-Expose-Headers.
+            const corsOk = await fetch(B + '/open', {{ mode: 'cors' }});
+            out.corsResp = [
+                corsOk.type,
+                corsOk.status,
+                corsOk.headers.get('content-type'),
+                corsOk.headers.get('x-exposed'),
+                corsOk.headers.get('x-secret'),
+                corsOk.headers.get('set-cookie'),
+            ];
+
+            // 5. Duplicate Access-Control-Allow-Origin headers fail CORS validation.
+            out.dupAcao = await fetch(B + '/dup-acao', {{ mode: 'cors' }}).then(() => 'ok', e => e.name);
+
+            // 6. Cross-origin B -> Cross-origin C redirect taints Origin to 'null'.
+            const taintedWild = await fetch(B + '/bounce-to-c', {{ mode: 'cors' }});
+            out.taintedOriginSent = await taintedWild.text();
+            out.taintedStrictBlocked = await fetch(B + '/bounce-to-c-strict', {{ mode: 'cors' }}).then(() => 'ok', e => e.name);
+
+            // 7. redirect: 'manual' -> opaqueredirect; redirect: 'error' -> TypeError.
+            const man = await fetch(A + '/redir-same#frag', {{ redirect: 'manual' }});
+            out.manual = [man.type, man.status, man.ok, man.redirected, man.url === A + '/redir-same', man.body === null, [...man.headers.keys()].length];
+            out.redirErr = await fetch(A + '/redir-same', {{ redirect: 'error' }}).then(() => 'ok', e => e.name);
+
+            // 8. FormData multipart newline normalization, quote/%0A/%0D escaping, & boundary collision avoidance.
+            const origRandom = Math.random;
+            const origNow = Date.now;
+            Math.random = () => 0.5;
+            Date.now = () => 0x1234;
+            try {{
+                const predicted = '----ditingFormBoundary' + (0.5).toString(16).slice(2) + (0x1234).toString(16);
+                const fd = new FormData();
+                fd.append('field\n"1"', 'line1\nline2 with ' + predicted);
+                fd.append('fileField', new File(['payload'], 'bad"name\n.txt', {{ type: 'text/plain' }}));
+                const up = await fetch(A + '/upload', {{ method: 'POST', body: fd }});
+                const echoed = await up.text();
+                out.multipartAvoidedCollision = !echoed.startsWith('--' + predicted + '\r\n');
+                out.multipartEscapedName = echoed.includes('name="field%0D%0A%221%22"');
+                out.multipartEscapedFilename = echoed.includes('filename="bad%22name%0A.txt"');
+                out.multipartCrlfValue = echoed.includes('\r\n\r\nline1\r\nline2 with ' + predicted + '\r\n');
+            }} finally {{
+                Math.random = origRandom;
+                Date.now = origNow;
+            }}
+
+            return JSON.stringify(out);
+        }}"#
+    );
+
+    let result = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap();
+    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+
+    for port in [port_a, port_b, port_c] {
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.write_all(b"GET /stop HTTP/1.1\r\n\r\n");
+        }
+    }
+
+    let got: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(got["navMode"], "TypeError");
+    assert_eq!(got["badRedir"], "TypeError");
+    assert_eq!(got["noCorsPut"], "TypeError");
+    assert_eq!(
+        got["soBasic"],
+        serde_json::json!(["basic", 200, "vis", serde_json::Value::Null])
+    );
+    assert_eq!(got["soCross"], "TypeError");
+    assert_eq!(got["soRedirCross"], "TypeError");
+    assert_eq!(got["ncSame"], serde_json::json!(["basic", 200, "ok"]));
+    assert_eq!(
+        got["ncCross"],
+        serde_json::json!(["opaque", 0, "", true, ""])
+    );
+    assert_eq!(
+        got["corsResp"],
+        serde_json::json!(["cors", 200, "text/plain", "yes", null, null])
+    );
+    assert_eq!(got["dupAcao"], "TypeError");
+    assert_eq!(got["taintedOriginSent"], "null");
+    assert_eq!(got["taintedStrictBlocked"], "TypeError");
+    assert_eq!(
+        got["manual"],
+        serde_json::json!(["opaqueredirect", 0, false, false, true, true, 0])
+    );
+    assert_eq!(got["redirErr"], "TypeError");
+    assert_eq!(got["multipartAvoidedCollision"], true);
+    assert_eq!(got["multipartEscapedName"], true);
+    assert_eq!(got["multipartEscapedFilename"], true);
+    assert_eq!(got["multipartCrlfValue"], true);
+}

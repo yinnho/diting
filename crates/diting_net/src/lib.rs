@@ -28,7 +28,7 @@ pub use encoding::{
     decode_with_label, label_name, url_encode_query,
 };
 pub use failure::{classify_transport, NetFailure};
-pub use site::{is_same_site, registrable_domain, sec_fetch_site};
+pub use site::{is_known_public_suffix, is_same_site, registrable_domain, sec_fetch_site};
 
 /// Fold a response's headers into the JS/CDP-visible map WITHOUT the naive
 /// `HashMap::from_iter` collapse, which keeps only the LAST value of a

@@ -12,7 +12,11 @@ use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::fetch_helpers_d1j::{encode_base64, read_bytes_from_val};
+use super::fetch_helpers_d1j::{
+    encode_base64, escape_multipart_name, filter_fetch_response_headers,
+    normalize_multipart_newlines, read_bytes_from_val, serialize_multipart_parts, MultipartPart,
+    MultipartPartVal,
+};
 use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
@@ -254,8 +258,8 @@ fn continue_network_fetch<'s>(
                 .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, bv, c));
 
         if is_fd {
-            let boundary = make_boundary(scope, global);
-            let mut raw: Vec<u8> = Vec::new();
+            let base_boundary = make_boundary(scope, global);
+            let mut parts: Vec<MultipartPart> = Vec::new();
             if let Ok(fd_obj) = Local::<v8::Object>::try_from(bv) {
                 if let Some(it) = call_method(scope, fd_obj, "entries", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -271,11 +275,12 @@ fn continue_network_fetch<'s>(
                         else {
                             continue;
                         };
-                        let k = pair
+                        let raw_k = pair
                             .get_index(scope, 0)
                             .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default()
-                            .replace('"', "%22");
+                            .unwrap_or_default();
+                        let norm_k = normalize_multipart_newlines(&raw_k);
+                        let escaped_name = escape_multipart_name(norm_k.as_bytes());
                         let v = pair
                             .get_index(scope, 1)
                             .unwrap_or_else(|| v8::undefined(scope).into());
@@ -286,32 +291,39 @@ fn continue_network_fetch<'s>(
                             .map(|b| read_bytes_from_val(scope, b));
                         if let Some(bb) = blob_bytes {
                             let vo = Local::<v8::Object>::try_from(v).unwrap();
+                            // Per HTML multipart serialization (and moli-multipart),
+                            // filenames are percent-escaped (%0A/%0D/%22) without
+                            // normalizing bare \n or \r to \r\n first.
                             let fname = get_prop(scope, vo, "name")
-                                .filter(|x| x.boolean_value(scope))
+                                .filter(|x| !x.is_null_or_undefined())
                                 .map(|x| x.to_rust_string_lossy(scope))
-                                .unwrap_or_else(|| "blob".to_string())
-                                .replace('"', "%22");
+                                .unwrap_or_else(|| "blob".to_string());
+                            let escaped_filename = escape_multipart_name(fname.as_bytes());
                             let ftype = get_prop(scope, vo, "type")
                                 .filter(|x| x.boolean_value(scope))
                                 .map(|x| x.to_rust_string_lossy(scope))
+                                .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "application/octet-stream".to_string());
-                            let head = format!(
-                                "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"; filename=\"{fname}\"\r\nContent-Type: {ftype}\r\n\r\n"
-                            );
-                            raw.extend_from_slice(head.as_bytes());
-                            raw.extend_from_slice(&bb);
-                            raw.extend_from_slice(b"\r\n");
+                            parts.push(MultipartPart {
+                                escaped_name,
+                                value: MultipartPartVal::Blob {
+                                    escaped_filename,
+                                    content_type: ftype,
+                                    bytes: bb,
+                                },
+                            });
                         } else {
                             let vs = v.to_rust_string_lossy(scope);
-                            let part = format!(
-                                "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{vs}\r\n"
-                            );
-                            raw.extend_from_slice(part.as_bytes());
+                            let norm_v = normalize_multipart_newlines(&vs);
+                            parts.push(MultipartPart {
+                                escaped_name,
+                                value: MultipartPartVal::Text(norm_v.into_bytes()),
+                            });
                         }
                     }
                 }
             }
-            raw.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            let (raw, boundary) = serialize_multipart_parts(&parts, &base_boundary);
             body_str = encode_base64(&raw);
             body_is_b64 = true;
             if !has_header_ci(scope, hdr_obj, "content-type") {
@@ -362,15 +374,65 @@ fn continue_network_fetch<'s>(
     let hdrs_json =
         v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
 
-    let fetch_mode = get_prop(scope, init, "mode")
-        .filter(|v| v.boolean_value(scope))
+    let init_mode_opt = get_prop(scope, init, "mode")
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_rust_string_lossy(scope));
+    if init_mode_opt.as_deref() == Some("navigate") {
+        let m = v8_str(
+            scope,
+            "Failed to execute 'fetch': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.",
+        );
+        let err = v8::Exception::type_error(scope, m);
+        return p_reject(scope, global, err);
+    }
+    let fetch_mode = init_mode_opt
         .or_else(|| {
             req_obj
                 .and_then(|r| get_prop(scope, r, "mode"))
-                .filter(|v| v.boolean_value(scope))
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
         })
-        .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "cors".to_string());
+    if !matches!(
+        fetch_mode.as_str(),
+        "same-origin" | "no-cors" | "cors" | "navigate"
+    ) {
+        let m = v8_str(
+            scope,
+            &format!("Failed to execute 'fetch': '{fetch_mode}' is not a valid RequestMode value"),
+        );
+        let err = v8::Exception::type_error(scope, m);
+        return p_reject(scope, global, err);
+    }
+    if fetch_mode == "no-cors" && !matches!(method, "GET" | "HEAD" | "POST") {
+        let m = v8_str(
+            scope,
+            &format!("Failed to execute 'fetch': '{method}' is unsupported in no-cors mode."),
+        );
+        let err = v8::Exception::type_error(scope, m);
+        return p_reject(scope, global, err);
+    }
+
+    let fetch_redirect = get_prop(scope, init, "redirect")
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            req_obj
+                .and_then(|r| get_prop(scope, r, "redirect"))
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_else(|| "follow".to_string());
+    if !matches!(fetch_redirect.as_str(), "follow" | "error" | "manual") {
+        let m = v8_str(
+            scope,
+            &format!(
+                "Failed to execute 'fetch': '{fetch_redirect}' is not a valid RequestRedirect value"
+            ),
+        );
+        let err = v8::Exception::type_error(scope, m);
+        return p_reject(scope, global, err);
+    }
 
     let fetch_creds = get_prop(scope, init, "credentials")
         .filter(|v| !v.is_undefined())
@@ -444,7 +506,10 @@ fn continue_network_fetch<'s>(
     let ov = v8_str(scope, &page_origin);
     let modv = v8_str(scope, &fetch_mode);
     let crv = v8_str(scope, &fetch_creds);
-    let ref_pack = v8_str(scope, &format!("{fetch_ref_pol}\0{fetch_ref}\0{fk_s}"));
+    let ref_pack = v8_str(
+        scope,
+        &format!("{fetch_ref_pol}\0{fetch_ref}\0{fk_s}\0{fetch_redirect}"),
+    );
 
     let op_call = call_method(
         scope,
@@ -521,7 +586,7 @@ fn continue_network_fetch<'s>(
         outer
     };
 
-    let res_ctx = v8::Array::new(scope, 6);
+    let res_ctx = v8::Array::new(scope, 7);
     let k4 = v8::Integer::new(scope, 4);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
@@ -531,6 +596,7 @@ fn continue_network_fetch<'s>(
     res_ctx.set_index(scope, 3, uv.into());
     res_ctx.set_index(scope, 4, init_v.into());
     res_ctx.set_index(scope, 5, modv.into());
+    res_ctx.set_index(scope, 6, crv.into());
     let on_res = mk_fn(scope, cb_fetch_step, "", 1, res_ctx.into());
 
     let thr_ctx = v8::Array::new(scope, 5);
@@ -781,7 +847,7 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
         }
         // 4: outer resolved(raw) -> build Response
         4 => {
-            // [0: 4, 1: fk, 2: t0, 3: url, 4: rtInit, 5: fetchMode]
+            // [0: 4, 1: fk, 2: t0, 3: url, 4: rtInit, 5: fetchMode, 6: fetchCreds]
             let (Some(fk), Some(t0), Some(uv), Some(init_v), Some(mod_v)) = (
                 ctx.get_index(scope, 1),
                 ctx.get_index(scope, 2),
@@ -791,6 +857,9 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
+            let creds_include = ctx
+                .get_index(scope, 6)
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "include");
             let sr = v8_str(scope, "resume");
             let _ = call_global(scope, global, "_fetchStage", &[sr.into(), fk]);
             let Some(raw_s) = args.get(0).to_string(scope) else {
@@ -813,16 +882,28 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 throw_type_error(scope, "Failed to fetch");
                 return;
             }
-            let status = get_prop(scope, parsed, "status")
+            let raw_status = get_prop(scope, parsed, "status")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
             let fmode = mod_v.to_rust_string_lossy(scope);
-            let resp_type = if status == 0 || fmode == "no-cors" {
+            let explicit_type = get_prop(scope, parsed, "responseType")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let cors_tainted =
+                get_prop(scope, parsed, "corsTainted").is_some_and(|v| v.boolean_value(scope));
+            let resp_type = if explicit_type == "opaqueredirect" {
+                "opaqueredirect"
+            } else if (cors_tainted && fmode == "no-cors") || raw_status == 0 {
                 "opaque"
+            } else if cors_tainted && fmode == "cors" {
+                "cors"
             } else {
                 "basic"
             };
-            let resp_body = if matches!(status, 101 | 204 | 205 | 304) || resp_type == "opaque" {
+            let is_null_filtered = matches!(resp_type, "opaque" | "opaqueredirect");
+            let status = if is_null_filtered { 0 } else { raw_status };
+            let resp_body = if matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
                 v8::null(scope).into()
             } else if let Some(b64) =
                 get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
@@ -838,19 +919,40 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
             let _ = call_global(scope, global, "_fetchStage", &[sresp.into(), fk]);
 
             let opts = v8::Object::new(scope);
-            let st_v = get_prop(scope, parsed, "status")
-                .unwrap_or_else(|| v8::Integer::new(scope, status).into());
+            let st_v: Local<v8::Value> = v8::Integer::new(scope, status).into();
             let empty_s = v8_str(scope, "");
-            let hdrs = get_prop(scope, parsed, "headers")
-                .filter(|v| v.boolean_value(scope))
-                .unwrap_or_else(|| v8::Object::new(scope).into());
+            let hdrs: Local<v8::Value> = if is_null_filtered {
+                v8::Object::new(scope).into()
+            } else {
+                let raw_hdrs = get_prop(scope, parsed, "headers")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or_else(|| v8::Object::new(scope));
+                filter_fetch_response_headers(scope, raw_hdrs, resp_type == "cors", creds_include)
+                    .into()
+            };
             let rtv = v8_str(scope, resp_type);
-            let final_url = get_prop(scope, parsed, "final_url")
-                .filter(|v| v.boolean_value(scope))
-                .or_else(|| get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope)))
-                .unwrap_or(uv);
-            let is_redir =
-                get_prop(scope, parsed, "redirected").is_some_and(|v| v.boolean_value(scope));
+            let final_url: Local<v8::Value> = if resp_type == "opaque" {
+                empty_s.into()
+            } else {
+                let raw_u = if resp_type == "opaqueredirect" {
+                    get_prop(scope, parsed, "url")
+                        .filter(|v| v.boolean_value(scope))
+                        .unwrap_or(uv)
+                        .to_rust_string_lossy(scope)
+                } else {
+                    get_prop(scope, parsed, "final_url")
+                        .filter(|v| v.boolean_value(scope))
+                        .or_else(|| {
+                            get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope))
+                        })
+                        .unwrap_or(uv)
+                        .to_rust_string_lossy(scope)
+                };
+                let no_frag = raw_u.split('#').next().unwrap_or(&raw_u);
+                v8_str(scope, no_frag).into()
+            };
+            let is_redir = !is_null_filtered
+                && get_prop(scope, parsed, "redirected").is_some_and(|v| v.boolean_value(scope));
             let redir = v8::Boolean::new(scope, is_redir);
             set_prop(scope, opts, "status", st_v);
             set_prop(scope, opts, "statusText", empty_s.into());

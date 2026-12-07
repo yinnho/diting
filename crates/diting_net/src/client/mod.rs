@@ -856,11 +856,7 @@ impl HttpClient {
         let mut method = initial_method;
         let mut body = initial_body;
         let is_plain_get = method == Method::GET && body.is_none();
-        if is_plain_get && callbacks.and_then(|c| c.intercept_tx()).is_none() {
-            if let Some(cached) = self.http_cache.get(url.as_str()) {
-                return Ok(cached);
-            }
-        }
+        let can_use_cache = is_plain_get && callbacks.and_then(|c| c.intercept_tx()).is_none();
         if let Some(resp) =
             crate::pipeline::maybe_block_tracker(self.block_trackers, url, resource_type)
         {
@@ -1068,6 +1064,26 @@ impl HttpClient {
                 }
             }
 
+            let mut revalidate_state: Option<(Response, HashMap<String, String>)> = None;
+            if can_use_cache && _redirect_count == 0 {
+                let lookup_hdrs = crate::pipeline::snapshot_wire_headers(&headers);
+                match self.http_cache.lookup(url.as_str(), Some(&lookup_hdrs)) {
+                    cache::CacheLookup::Fresh(cached) => return Ok(cached),
+                    cache::CacheLookup::Revalidate { cached, validators } => {
+                        for (v_name, v_val) in validators {
+                            let h_name = HeaderName::from_static(v_name);
+                            if !headers.contains_key(&h_name) {
+                                if let Ok(hv) = HeaderValue::from_str(&v_val) {
+                                    headers.insert(h_name, hv);
+                                }
+                            }
+                        }
+                        revalidate_state = Some((cached, lookup_hdrs));
+                    }
+                    cache::CacheLookup::Miss => {}
+                }
+            }
+
             // POST bodies carry a default content-type (the fetch()/XHR
             // callers pass their own through extra/req-local headers). It
             // rides the HeaderMap like everything else so the #97 wire
@@ -1263,6 +1279,30 @@ impl HttpClient {
 
             let response_headers = crate::collect_response_headers(resp.headers());
 
+            if status.as_u16() == 304 {
+                if let Some((cached, req_hdrs)) = revalidate_state.take() {
+                    let response = self.http_cache.fulfill_not_modified(
+                        url.as_str(),
+                        Some(&req_hdrs),
+                        cached,
+                        &response_headers,
+                        wire_headers,
+                    );
+                    if let Some(cbs) = callbacks {
+                        if cbs.has_response_callbacks().await {
+                            let info = RequestInfo {
+                                url: response.url.clone(),
+                                method: method.as_str().to_string(),
+                                headers: response.headers.clone(),
+                                resource_type,
+                            };
+                            cbs.fire_response(&info, &response).await;
+                        }
+                    }
+                    return Ok(response);
+                }
+            }
+
             if let Some(redirect) = crate::pipeline::resolve_redirect(
                 status,
                 resp.headers(),
@@ -1309,7 +1349,11 @@ impl HttpClient {
                 from_cache: false,
             };
             if is_plain_get {
-                self.http_cache.maybe_store(url.as_str(), &response);
+                self.http_cache.maybe_store_with_req(
+                    url.as_str(),
+                    Some(&response.request_headers),
+                    &response,
+                );
             }
 
             // Passive on_response observers: fired with the completed final

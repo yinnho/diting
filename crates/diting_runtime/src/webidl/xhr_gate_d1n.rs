@@ -721,17 +721,26 @@ pub(super) fn send_sync_xhr(
                 }
                 let emp = v8_str(tc, "");
                 set_prop(tc, xs, "statusText", emp.into());
-                let rh = get_prop(tc, p, "headers")
+                let raw_rh = get_prop(tc, p, "headers")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .unwrap_or_else(|| v8::Object::new(tc));
+                let cors_tainted =
+                    get_prop(tc, p, "corsTainted").is_some_and(|v| v.boolean_value(tc));
+                let rh = super::fetch_helpers_d1j::filter_fetch_response_headers(
+                    tc,
+                    raw_rh,
+                    cors_tainted,
+                    creds == "include",
+                );
                 set_prop(tc, bag, "responseHeaders", rh.into());
+                // Decode body using the raw Content-Type even if unexposed, matching XHR spec.
+                let ct = header_ci(tc, raw_rh, "content-type").unwrap_or_default();
                 let b64 = get_prop(tc, p, "bodyBase64")
                     .filter(|v| v.boolean_value(tc))
                     .unwrap_or_else(|| emp.into());
                 let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                 if let Some(bo) = bytes.filter(|_| !tc.has_caught()) {
-                    let ct = header_ci(tc, rh, "content-type").unwrap_or_default();
                     let text = decode_body_with_charset(tc, global, bo.into(), &ct);
                     set_prop(tc, xs, "responseText", text.into());
                     let buf = call_method(tc, bo, "slice", &[])

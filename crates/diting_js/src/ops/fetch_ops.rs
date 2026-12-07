@@ -412,11 +412,15 @@ pub(crate) async fn op_fetch_url_body(
     referrer: String,
 ) -> Result<String, deno_error::JsErrorBox> {
     // deno_core async op codegen caps explicit args; the Referer pair rides one slot
-    // (and, third segment, the #226 settlement key — see FetchSettlements).
+    // (3rd segment: #226 settlement key; 4th segment: RequestRedirect mode).
     let mut referrer_segs = referrer.split('\u{0}');
     let referrer_policy = referrer_segs.next().unwrap_or("").to_string();
     let referrer_init = referrer_segs.next().unwrap_or("about:client").to_string();
     let settle_key = referrer_segs.next().unwrap_or("").to_string();
+    let redirect_mode = match referrer_segs.next().unwrap_or("follow") {
+        "" => "follow".to_string(),
+        other => other.to_string(),
+    };
     // "" = the caller carried no explicit policy (fetch init unset, loaders,
     // XHR): fall back to the document's own policy (Referrer-Policy header or
     // <meta name=referrer>), else fetch_referer applies the spec default.
@@ -624,6 +628,7 @@ pub(crate) async fn op_fetch_url_body(
         body_bytes,
         page_origin,
         mode,
+        redirect_mode,
         credentials: FetchCredentials::parse(&credentials),
         cookie_jar,
         in_flight,
@@ -1031,6 +1036,7 @@ pub(super) fn op_fetch_url_sync(
         body_bytes,
         page_origin,
         mode,
+        redirect_mode: "follow".to_string(),
         credentials: FetchCredentials::parse(&credentials),
         cookie_jar,
         in_flight,
