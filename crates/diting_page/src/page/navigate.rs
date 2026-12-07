@@ -204,6 +204,23 @@ impl Page {
         }
     }
 
+    fn take_pending_navigation_with_mode(&mut self) -> Option<(String, String, String)> {
+        let (url, mut method, body) = self.take_pending_navigation()?;
+        if method == "GET" {
+            if let Some(js) = self.js.as_mut() {
+                let is_replace = js
+                    .evaluate("(function(){var r=!!globalThis.__diting_nav_replace;globalThis.__diting_nav_replace=false;return r;})()")
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_replace {
+                    method = "GET_REPLACE".to_string();
+                }
+            }
+        }
+        Some((url, method, body))
+    }
+
     /// Non-consuming peek: does the page have a JS-initiated navigation
     /// (location/form) queued and undrained? Settle loops ask this before
     /// paying for the drain attempt.
@@ -264,7 +281,13 @@ impl Page {
             // the jump MOVES the session history instead of appending.
             self.history_index = t;
             let result = self
-                .navigate_with_wait_post_ref(&url, crate::lifecycle::WaitUntil::Load, "GET", "", "")
+                .navigate_with_wait_post_ref(
+                    &url,
+                    crate::lifecycle::WaitUntil::Load,
+                    "GET_TRAVERSE",
+                    "",
+                    "",
+                )
                 .await;
             if result.is_err() {
                 // The outgoing document is still live (obscura#920 failed-nav
@@ -273,7 +296,7 @@ impl Page {
             }
             return result.map(|_| true);
         }
-        if let Some((url, method, body)) = self.take_pending_navigation() {
+        if let Some((url, method, body)) = self.take_pending_navigation_with_mode() {
             // A navigation the page asked for itself is document-initiated:
             // the first hop carries a referrer per
             // strict-origin-when-cross-origin, unlike direct automation
@@ -441,9 +464,6 @@ impl Page {
             // document stays the one the realm shows.
             self.pending_document = None;
         }
-        if result.is_ok() {
-            self.push_history(self.url_string());
-        }
         result
     }
 
@@ -482,7 +502,7 @@ impl Page {
             )
             .await?;
             visited_client_urls.insert(self.url_string());
-            let mut next_hop = self.take_pending_navigation();
+            let mut next_hop = self.take_pending_navigation_with_mode();
             if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
                 if let Some((delay_secs, meta_target)) = self.pending_meta_refresh_redirect() {
                     if !visited_client_urls.contains(&meta_target) {
@@ -491,10 +511,11 @@ impl Page {
                             if wait_ms > 0 {
                                 self.settle(wait_ms).await;
                             }
-                            next_hop = self.take_pending_navigation();
+                            next_hop = self.take_pending_navigation_with_mode();
                         }
                         if next_hop.is_none() {
-                            next_hop = Some((meta_target, "GET".to_string(), String::new()));
+                            next_hop =
+                                Some((meta_target, "GET_REPLACE".to_string(), String::new()));
                         }
                     }
                 }
@@ -533,7 +554,14 @@ impl Page {
                 self.draft().set_referrer(&referrer);
                 visited_client_urls.insert(next_url.clone());
                 current_url = next_url;
-                current_method = next_method;
+                // WHATWG HTML §7.4.2: a client navigation triggered before the
+                // outgoing document finished loading replaces its entry rather
+                // than trapping Back in a redirect loop.
+                current_method = if next_method == "GET" {
+                    "GET_REPLACE".to_string()
+                } else {
+                    next_method
+                };
                 current_body = next_body;
                 if chain + 1 == chain_limit {
                     // Hit the cap and the page still wants to keep
@@ -590,18 +618,7 @@ impl Page {
         if url.scheme() == "about" {
             self.redirect_chain.clear();
             self.navigate_blank();
-            // Lazy blank realm: about:blank has no scripts of its own, so
-            // its realm is pure cost until something touches JS — and the
-            // dominant shape (puppeteer's `newPage()` → immediate `goto()`)
-            // would build the blank realm and throw it away within
-            // milliseconds. Mark the deferral instead; the first eval-side
-            // operation materializes realm + preloads through
-            // `materialize_deferred_realm` (the exact wiring an eager
-            // blank used to get, preloads included — exposeFunction on a
-            // fresh page must still exist before the caller's first
-            // evaluate). A real navigation's init_js clears the flag, so
-            // a deferred blank that is navigated away never builds
-            // anything at all.
+            self.commit_navigation_history(method);
             self.deferred_blank_realm = true;
             return Ok(());
         }
@@ -675,6 +692,16 @@ impl Page {
                     doc_referrer.as_deref(),
                 )
                 .await
+        } else if matches!(method, "GET" | "GET_REPLACE" | "GET_TRAVERSE")
+            && self.prefetched_document.as_ref().is_some_and(|(u, _)| {
+                u == url.as_str() || Url::parse(u).ok().as_ref() == Some(&url)
+            })
+        {
+            let (_, prefetched) = self.prefetched_document.take().unwrap();
+            self.subresource_transport()
+                .notify_observers(&url, diting_net::ResourceType::Document, &prefetched)
+                .await;
+            Ok(prefetched)
         } else {
             self.fetch_document(&url).await
         }
@@ -682,6 +709,8 @@ impl Page {
             self.lifecycle = LifecycleState::Failed;
             let log_method = if method.starts_with("POST_MULTIPART:") {
                 "POST"
+            } else if matches!(method, "GET_REPLACE" | "GET_TRAVERSE") {
+                "GET"
             } else {
                 method
             };
@@ -701,7 +730,9 @@ impl Page {
 
         let log_method = if method.starts_with("POST_MULTIPART:") {
             "POST"
-        } else if method.starts_with("DOWNLOAD:") {
+        } else if method.starts_with("DOWNLOAD:")
+            || matches!(method, "GET_REPLACE" | "GET_TRAVERSE")
+        {
             "GET"
         } else {
             method
@@ -1020,32 +1051,43 @@ impl Page {
             subresource_sem,
         );
 
-        // Commit the parsed document and swap the JS realm immediately (while
-        // CSS and script prefetches are already in flight), matching WHATWG
-        // HTML §7.4.2 and moli's document replacement invariant: the outgoing
-        // document stays untouched until here, and once parsed, a navigation
-        // deadline during stylesheet download keeps the committed DOM alive.
+        let is_quirks_doc = dom.is_quirks();
+        let inline_style_imports: Vec<(u32, String)> = dom
+            .query_selector_all("style")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|nid| {
+                let raw = dom.text_content(nid);
+                raw.as_bytes()
+                    .windows(7)
+                    .any(|w| w.eq_ignore_ascii_case(b"@import"))
+                    .then_some((nid.raw(), raw))
+            })
+            .collect();
+
         let t_realm = std::time::Instant::now();
         self.redirect_chain = response
             .redirected_from
             .iter()
             .map(|u| u.to_string())
             .collect();
+        let doc_url_for_css = response.url.clone();
         self.url = Some(response.url.clone());
         self.dom = Some(dom);
+        self.commit_navigation_history(method);
         self.init_js();
         let realm_ms = t_realm.elapsed().as_micros();
 
+        let css_transport = self.subresource_transport();
+        let blocked_snapshot = self.blocked_urls.clone();
         let mut css_results = Vec::with_capacity(css_handles.len());
         for handle in css_handles {
             css_results.push(handle.await.ok().flatten());
         }
         let mut css_sources: Vec<(String, String)> = Vec::new();
+        let mut rejected_css_urls: Vec<String> = Vec::new();
         let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
         for (url_str, resp, rt_start_ms, dur_ms) in css_results.into_iter().flatten() {
-            // CSS bodies: honor the Content-Type charset; CSS @charset is
-            // out of scope for the current scrape-focused pipeline.
-            let css = diting_net::decode_non_html(&resp.body, resp.content_type());
             self.record_network_event_with_body(
                 &url_str,
                 "GET",
@@ -1062,25 +1104,82 @@ impl Page {
                 duration_ms: dur_ms,
                 status: resp.status,
                 body_size: resp.body.len(),
-                // Stylesheets always block first render in this pipeline.
                 render_blocking: true,
             });
+            if !super::load::should_accept_stylesheet_response(
+                &resp,
+                &doc_url_for_css,
+                is_quirks_doc,
+            ) {
+                tracing::debug!(
+                    "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
+                    url_str,
+                    resp.status,
+                    resp.content_type()
+                );
+                rejected_css_urls.push(url_str);
+                continue;
+            }
+            let (raw_css, sheet_enc) = diting_net::decode_css_stylesheet(
+                &resp.body,
+                resp.content_type(),
+                Some(encoding_name),
+            );
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(url_str.clone());
+            visited.insert(resp.url.to_string());
+            let css = super::load::expand_css_imports(
+                &raw_css,
+                &resp.url,
+                sheet_enc,
+                &doc_url_for_css,
+                is_quirks_doc,
+                &css_transport,
+                sheet_budget_ms,
+                0,
+                &mut visited,
+                &blocked_snapshot,
+            )
+            .await;
             css_sources.push((url_str, css));
+        }
+
+        let mut inline_expanded_sheets: Vec<(String, String)> = Vec::new();
+        for (style_nid, raw_inline_css) in inline_style_imports {
+            let mut visited = std::collections::HashSet::new();
+            let expanded = super::load::expand_css_imports(
+                &raw_inline_css,
+                &sheet_base,
+                encoding_name,
+                &doc_url_for_css,
+                is_quirks_doc,
+                &css_transport,
+                sheet_budget_ms,
+                0,
+                &mut visited,
+                &blocked_snapshot,
+            )
+            .await;
+            if expanded != raw_inline_css {
+                inline_expanded_sheets.push((
+                    format!("\u{0}style:{style_nid}"),
+                    format!("\u{2}{expanded}"),
+                ));
+            }
         }
 
         let css_ms = t_css.elapsed().as_micros();
         let t_scripts = std::time::Instant::now();
 
-        // Hand the fetched sheet bodies to the JS state natively: the
-        // layout run joins them into the cascade (getComputedStyle /
-        // getBoundingClientRect / elementFromPoint see authored styles, not
-        // initial values) and document.styleSheets builds real rule lists
-        // from them. Has to happen before scripts run, regardless of
-        // waitUntil, so handlers that read geometry or cssRules mid-boot
-        // see the styled document.
         if let Some(js) = &mut self.js {
-            let sheets: std::collections::HashMap<String, String> =
+            let mut sheets: std::collections::HashMap<String, String> =
                 css_sources.iter().cloned().collect();
+            for (k, v) in inline_expanded_sheets {
+                sheets.insert(k, v);
+            }
+            for u in rejected_css_urls {
+                sheets.insert(format!("\u{0}rejected_sheet:{u}"), "1".to_string());
+            }
             js.set_ext_sheets(sheets);
             // #126: hand the real fetch timings over with the sheet bodies.
             js.push_resource_timings(css_timings);

@@ -43,7 +43,7 @@ pub use browser::{
 };
 pub(crate) use browser::{
     cookie_list_from_json, inject_cookies, normalize_cookie_entry, run_on_local_runtime,
-    v8_stack_size,
+    shared_cookie_jar, v8_stack_size,
 };
 // cookie_store_path: diting doctor reports the jar's location (#65).
 pub(crate) use browser::cookie_store_path;
@@ -51,7 +51,7 @@ pub(crate) use browser::cookie_store_path;
 pub(crate) use browser::shared_cookie_jar_for_tests;
 
 pub(crate) use challenge::maybe_bypass_challenge;
-pub use fetch::{do_click, do_eval, do_fetch, FetchWaitUntil};
+pub use fetch::{do_click, do_eval, do_fetch, do_fetch_with_prefetch, FetchWaitUntil};
 #[cfg(feature = "screenshot")]
 #[allow(unused_imports)]
 pub(crate) use fetch_facts::resource_facts;

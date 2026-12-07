@@ -27,7 +27,55 @@ use std::rc::Rc;
 use std::task::Waker;
 
 use super::load::RecursiveLoad;
-use super::{ModuleId, ModuleLoadId, ModuleLoader, ModuleLoaderError};
+use super::{ModuleId, ModuleLoadId, ModuleLoader, ModuleLoaderError, RequestedModuleType};
+
+/// Parse V8 import attributes FixedArray (`has_positions = true` for static
+/// imports where V8 emits `[key, value, offset, ...]`, `false` for dynamic
+/// `import()` where V8 emits `[key, value, ...]`).
+pub(crate) fn parse_import_attributes(
+    scope: &v8::PinScope<'_, '_>,
+    attrs: v8::Local<'_, v8::FixedArray>,
+    has_positions: bool,
+) -> Result<RequestedModuleType, ModuleLoaderError> {
+    let stride = if has_positions { 3 } else { 2 };
+    let len = attrs.length();
+    let mut i = 0;
+    let mut module_type = RequestedModuleType::JavaScript;
+    while i + 1 < len {
+        let Some(k_data) = attrs.get(scope, i) else {
+            break;
+        };
+        let Some(v_data) = attrs.get(scope, i + 1) else {
+            break;
+        };
+        let Ok(k_str) = v8::Local::<v8::String>::try_from(k_data) else {
+            i += stride;
+            continue;
+        };
+        let Ok(v_str) = v8::Local::<v8::String>::try_from(v_data) else {
+            i += stride;
+            continue;
+        };
+        let key = k_str.to_rust_string_lossy(scope);
+        let val = v_str.to_rust_string_lossy(scope);
+        if key != "type" {
+            return Err(ModuleLoaderError::generic(format!(
+                "Import attribute \"{key}\" is not supported"
+            )));
+        }
+        module_type = match val.as_str() {
+            "json" => RequestedModuleType::Json,
+            "css" => RequestedModuleType::Css,
+            other => {
+                return Err(ModuleLoaderError::generic(format!(
+                    "\"{other}\" is not a valid module type"
+                )));
+            }
+        };
+        i += stride;
+    }
+    Ok(module_type)
+}
 
 /// One pre-resolved import edge, captured at compile time.
 #[derive(Debug, Clone)]
@@ -35,6 +83,8 @@ pub(crate) struct PreResolvedRequest {
     /// The specifier EXACTLY as written in the source (the lookup key V8
     /// hands back at instantiation).
     pub(crate) specifier_key: String,
+    /// Module type requested via `with { type: "..." }`.
+    pub(crate) module_type: RequestedModuleType,
     /// The URL that specifier resolved to through the loader.
     pub(crate) resolved: url::Url,
 }
@@ -52,9 +102,8 @@ struct ModuleMapData {
     /// Inverted index: module handle → its id.
     handles_inverted: HashMap<v8::Global<v8::Module>, usize>,
     info: Vec<ModuleInfo>,
-    /// Registered name → id. Upstream keeps a SymbolicModule alias chain
-    /// here for redirects; without aliasing a plain map is the truth.
-    by_name: HashMap<String, ModuleId>,
+    /// `(URL, module_type)` → id, including post-redirect requested-URL aliases.
+    by_name: HashMap<(String, RequestedModuleType), ModuleId>,
     main_module_id: Option<ModuleId>,
 }
 
@@ -62,6 +111,7 @@ impl ModuleMapData {
     fn create_module_info(
         &mut self,
         name: String,
+        module_type: RequestedModuleType,
         handle: v8::Global<v8::Module>,
         main: bool,
         requests: Vec<PreResolvedRequest>,
@@ -73,7 +123,7 @@ impl ModuleMapData {
             name: name.clone(),
             requests,
         });
-        self.by_name.insert(name, id);
+        self.by_name.insert((name, module_type), id);
         if main {
             self.main_module_id = Some(id);
         }
@@ -159,9 +209,29 @@ impl ModuleMap {
         id
     }
 
-    /// Module id by registered name (the map is the graph's registry).
-    pub(crate) fn get_id(&self, name: &str) -> Option<ModuleId> {
-        self.data.borrow().by_name.get(name).copied()
+    /// Module id by registered `(name, module_type)` (the map is the graph's registry).
+    pub(crate) fn get_id_typed(
+        &self,
+        name: &str,
+        module_type: RequestedModuleType,
+    ) -> Option<ModuleId> {
+        self.data
+            .borrow()
+            .by_name
+            .get(&(name.to_string(), module_type))
+            .copied()
+    }
+
+    pub(crate) fn register_alias(
+        &self,
+        alias: &str,
+        module_type: RequestedModuleType,
+        id: ModuleId,
+    ) {
+        self.data
+            .borrow_mut()
+            .by_name
+            .insert((alias.to_string(), module_type), id);
     }
 
     pub(crate) fn get_handle(&self, id: ModuleId) -> Option<v8::Global<v8::Module>> {
@@ -191,24 +261,18 @@ impl ModuleMap {
     /// loader NOW, and the resolved URL is what the recursive loader
     /// fetches and what the instantiate callback answers with.
     ///
-    /// A name that already has a module returns its id unchanged (the
-    /// in-flight dedup law — the second fetch of a concurrent import
+    /// A `(name, module_type)` that already has a module returns its id unchanged
+    /// (the in-flight dedup law — the second fetch of a concurrent import
     /// collapses into the first's registration).
     pub(crate) fn new_module_from_js_source(
         &self,
         scope: &mut v8::PinScope,
         main: bool,
         name: &str,
+        module_type: RequestedModuleType,
         code: &str,
     ) -> Result<ModuleId, super::ModuleError> {
-        // Dedup is UNCONDITIONAL, main included. Upstream errors on a
-        // second main load (MainModuleAlreadyExists — an embedder-bug
-        // tripwire in a load-once world); our side-load face is
-        // idempotent instead: the same name re-claims the same module
-        // and re-points main_module_id, never double-registers. Source
-        // drift on re-load is the caller's contract — upstream's non-main
-        // dedup doesn't compare source either.
-        if let Some(id) = self.get_id(name) {
+        if let Some(id) = self.get_id_typed(name, module_type) {
             if main {
                 self.data.borrow_mut().main_module_id = Some(id);
             }
@@ -250,38 +314,39 @@ impl ModuleMap {
         }
         let module = maybe_module.expect("compile succeeded with no module");
 
-        // Pre-resolve every import edge. NOTE: import attributes are
-        // available on each ModuleRequest and deliberately ignored — a
-        // `with { type: ... }` import rides the same JavaScript path (our
-        // loader MIME-gates at fetch, which is where a browser rejects a
-        // wrong type anyway).
         let requests_fixed = module.get_module_requests();
-        let mut requests = Vec::with_capacity(requests_fixed.length() as usize);
+        let mut requests = Vec::with_capacity(requests_fixed.length());
         for i in 0..requests_fixed.length() {
             let module_request =
                 v8::Local::<v8::ModuleRequest>::try_from(requests_fixed.get(tc, i).unwrap())
                     .unwrap();
             let specifier_key = module_request.get_specifier().to_rust_string_lossy(tc);
+            let req_type =
+                match parse_import_attributes(tc, module_request.get_import_attributes(), true) {
+                    Ok(t) => t,
+                    Err(e) => return Err(super::ModuleError::Loader(e)),
+                };
             let resolved = match self.loader.resolve(&specifier_key, name) {
                 Ok(u) => u,
                 Err(e) => {
-                    // Leave no pending exception behind for a resolution
-                    // failure (there is none — resolve is pure Rust), and
-                    // surface as a message-shaped error.
                     return Err(super::ModuleError::Loader(e));
                 }
             };
             requests.push(PreResolvedRequest {
                 specifier_key,
+                module_type: req_type,
                 resolved,
             });
         }
 
         let handle = v8::Global::new(tc, module);
-        let id =
-            self.data
-                .borrow_mut()
-                .create_module_info(name.to_string(), handle, main, requests);
+        let id = self.data.borrow_mut().create_module_info(
+            name.to_string(),
+            module_type,
+            handle,
+            main,
+            requests,
+        );
         Ok(id)
     }
 
@@ -332,7 +397,7 @@ impl ModuleMap {
     fn module_resolve_callback<'s>(
         context: v8::Local<'s, v8::Context>,
         specifier: v8::Local<'s, v8::String>,
-        _import_attributes: v8::Local<'s, v8::FixedArray>,
+        import_attributes: v8::Local<'s, v8::FixedArray>,
         referrer: v8::Local<'s, v8::Module>,
     ) -> Option<v8::Local<'s, v8::Module>> {
         // SAFETY: CallbackScope can be safely constructed from Local<Context>
@@ -341,6 +406,8 @@ impl ModuleMap {
 
         let referrer_global = v8::Global::new(scope, referrer);
         let specifier_str = specifier.to_rust_string_lossy(scope);
+        let req_type = parse_import_attributes(scope, import_attributes, true)
+            .unwrap_or(RequestedModuleType::JavaScript);
 
         let referrer_name = module_map
             .as_ref()
@@ -358,9 +425,12 @@ impl ModuleMap {
             let request = info
                 .requests
                 .iter()
-                .find(|r| r.specifier_key == specifier_str)?;
-            let id = module_map.get_id(request.resolved.as_str())?;
-            module_map.get_handle(id)
+                .find(|r| r.specifier_key == specifier_str && r.module_type == req_type)?;
+            let id = data
+                .by_name
+                .get(&(request.resolved.to_string(), request.module_type))
+                .copied()?;
+            data.handles.get(id).cloned()
         });
 
         let Some(module) = module else {
@@ -416,9 +486,48 @@ pub(crate) fn module_map_from_scope(scope: &v8::PinScope) -> Option<Rc<ModuleMap
     scope.get_slot::<ModuleSlot>().cloned()
 }
 
-/// `import.meta` initialization: url + main, the browser's face. Upstream
-/// adds a wasm-instantiation hook (no wasm face here) and node:vm
-/// delegation (no vm here). Called once per module, on first access.
+fn import_meta_resolve_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue,
+) {
+    if args.length() < 1 {
+        let msg = v8::String::new(
+            scope,
+            "Failed to execute 'resolve' on 'ImportMeta': 1 argument required, but only 0 present.",
+        )
+        .unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    }
+    let Some(spec_val) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let specifier = spec_val.to_rust_string_lossy(scope);
+    let referrer = args.data().to_rust_string_lossy(scope);
+    let Some(module_map) = module_map_from_scope(scope) else {
+        let msg = v8::String::new(scope, "Module resolution is unavailable").unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    };
+    match module_map.resolve(&specifier, &referrer) {
+        Ok(url) => {
+            if let Some(s) = v8::String::new(scope, url.as_str()) {
+                rv.set(s.into());
+            }
+        }
+        Err(e) => {
+            let msg = v8::String::new(scope, e.message()).unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+        }
+    }
+}
+
+/// `import.meta` initialization: `url`, `main`, and `resolve(specifier)` per
+/// WHATWG HTML §8.1.3.8.2. Called once per module, on first access.
 pub extern "C" fn initialize_import_meta_object_callback(
     context: v8::Local<v8::Context>,
     module: v8::Local<v8::Module>,
@@ -433,12 +542,10 @@ pub extern "C" fn initialize_import_meta_object_callback(
     let Some(name) = module_map.get_name_by_module(&module_global) else {
         return;
     };
-    let main = module_map
-        .data
-        .borrow()
-        .main_module_id
-        .map(|id| module_map.get_name_by_id(id) == Some(name.clone()))
-        .unwrap_or(false);
+    let main = {
+        let main_id = module_map.data.borrow().main_module_id;
+        main_id.is_some_and(|id| module_map.get_name_by_id(id).as_deref() == Some(name.as_str()))
+    };
 
     let url_key = v8::String::new(scope, "url").unwrap();
     let url_val = v8::String::new(scope, &name).unwrap();
@@ -447,4 +554,15 @@ pub extern "C" fn initialize_import_meta_object_callback(
     let main_key = v8::String::new(scope, "main").unwrap();
     let main_val = v8::Boolean::new(scope, main);
     meta.create_data_property(scope, main_key.into(), main_val.into());
+
+    if let Some(resolve_fn) = v8::Function::builder(import_meta_resolve_callback)
+        .data(url_val.into())
+        .length(1)
+        .build(scope)
+    {
+        if let Some(fn_name) = v8::String::new(scope, "resolve") {
+            resolve_fn.set_name(fn_name);
+            meta.create_data_property(scope, fn_name.into(), resolve_fn.into());
+        }
+    }
 }

@@ -247,11 +247,15 @@ async fn navigate_with_recovery(
     req: &FetchRequest,
     proxy_configured: bool,
     started: std::time::Instant,
+    prefetched: Option<diting::diting_net::Response>,
 ) -> Result<(Page, Browser, bool)> {
     let mut direct_leg = navigation_uses_direct(&req.url, req.use_proxy, proxy_configured);
     let mut browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
     inject_cookies(&browser, &req.cookies, &req.url);
     let mut page = browser.new_page().await?;
+    if let Some(resp) = prefetched {
+        page.inner.set_prefetched_document(req.url.clone(), resp);
+    }
 
     let cn_direct_host = diting::route_table::host_of(&req.url)
         .is_some_and(|h| diting::routing::is_cn_direct_host(&h));
@@ -380,12 +384,21 @@ async fn navigate_with_recovery(
 
 /// Fetch a page and return content in the requested format.
 pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
+    do_fetch_with_prefetch(req, None)
+}
+
+/// Fetch a page, optionally consuming a Tier-1 HTTP document `Response` so the
+/// browser tier parses the already-downloaded HTML without a duplicate GET.
+pub fn do_fetch_with_prefetch(
+    req: FetchRequest,
+    prefetched: Option<diting::diting_net::Response>,
+) -> Result<FetchResponse> {
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
             let started = std::time::Instant::now();
             let proxy_configured = crate::config::proxy_from_env().is_some();
             let (mut page, browser, direct_leg) =
-                navigate_with_recovery(&req, proxy_configured, started).await?;
+                navigate_with_recovery(&req, proxy_configured, started, prefetched).await?;
 
             // Non-text documents (PDF/DOCX/…) must not reach the renderer:
             // the HTML parser accepts the binary and every text face then

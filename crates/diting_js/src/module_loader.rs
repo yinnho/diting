@@ -10,19 +10,27 @@ use diting_runtime::modules::ModuleLoadResponse;
 use diting_runtime::modules::ModuleLoader;
 use diting_runtime::modules::ModuleLoaderError;
 use diting_runtime::modules::ModuleSource;
+use diting_runtime::modules::RequestedModuleType;
 use url::Url as ModuleSpecifier;
 
 use crate::import_map::ImportMap;
 
+#[derive(Clone, Debug)]
+pub struct CachedModuleEntry {
+    pub code: String,
+    pub final_url: String,
+    pub content_type: String,
+}
+
 #[derive(Default)]
 struct ModuleCache {
-    /// Completed module bodies keyed by canonical URL string for the current
+    /// Completed module responses keyed by requested URL string for the current
     /// document (seeded by `<link rel="modulepreload">` / `<script type=module>`
-    /// prefetch and populated by every successful `load()`).
-    ready: HashMap<String, String>,
+    /// prefetch and populated by every successful `load_with_type()`).
+    ready: HashMap<String, CachedModuleEntry>,
     /// Singleflight waiters subscribed to an in-flight network fetch for the
     /// same URL so concurrent dynamic `import()` graphs share one HTTP request.
-    inflight: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<String, String>>>>,
+    inflight: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<CachedModuleEntry, String>>>>,
 }
 
 struct InflightGuard {
@@ -32,12 +40,12 @@ struct InflightGuard {
 }
 
 impl InflightGuard {
-    fn finish(mut self, result: &Result<String, String>) {
+    fn finish(mut self, result: &Result<CachedModuleEntry, String>) {
         self.finished = true;
         let waiters = {
             let mut cache = self.cache.borrow_mut();
-            if let Ok(code) = result {
-                cache.ready.insert(self.url.clone(), code.clone());
+            if let Ok(entry) = result {
+                cache.ready.insert(self.url.clone(), entry.clone());
             }
             cache.inflight.remove(&self.url).unwrap_or_default()
         };
@@ -118,7 +126,19 @@ impl DitingModuleLoader {
     }
 
     pub(crate) fn seed_cache(&self, url: String, code: String) {
-        self.cache.borrow_mut().ready.insert(url, code);
+        let final_url = url.clone();
+        self.cache.borrow_mut().ready.insert(
+            url,
+            CachedModuleEntry {
+                code,
+                final_url,
+                content_type: "application/javascript".to_string(),
+            },
+        );
+    }
+
+    pub(crate) fn seed_cache_entry(&self, url: String, entry: CachedModuleEntry) {
+        self.cache.borrow_mut().ready.insert(url, entry);
     }
 
     pub(crate) fn clear_cache(&self) {
@@ -133,16 +153,189 @@ fn io_err(msg: String) -> ModuleLoaderError {
     ModuleLoaderError::generic(msg)
 }
 
-/// The MIME essences HTML calls "JavaScript MIME type". Chromium enforces
-/// this allowlist for module scripts (`import()`, `<script type=module>`);
-/// an empty essence reads as text/plain and is refused the same way.
-/// Classic scripts have no such gate (their network path never checked a
-/// content-type either).
-fn module_mime_allowed(mime: &str) -> bool {
+fn trim_html_ascii_whitespace(value: &str) -> &str {
+    value.trim_matches(|ch: char| matches!(ch, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+}
+
+/// Extract lowercase MIME essence (stripping `;parameters` and HTML ASCII whitespace).
+pub fn mime_essence(raw: &str) -> String {
+    trim_html_ascii_whitespace(raw.split(';').next().unwrap_or("")).to_ascii_lowercase()
+}
+
+/// All 16 WHATWG MIME Sniffing §4.2 JavaScript MIME essences.
+pub fn is_javascript_mime_essence(raw: &str) -> bool {
     matches!(
-        mime.trim().to_ascii_lowercase().as_str(),
-        "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript"
+        mime_essence(raw).as_str(),
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
     )
+}
+
+fn is_exact_javascript_mime_essence(raw: &str) -> bool {
+    !raw.contains(';') && is_javascript_mime_essence(raw)
+}
+
+pub fn is_json_mime_essence(raw: &str) -> bool {
+    let e = mime_essence(raw);
+    e == "application/json" || e == "text/json" || e.ends_with("+json")
+}
+
+pub fn is_css_mime_essence(raw: &str) -> bool {
+    mime_essence(raw) == "text/css"
+}
+
+/// Classify a `<script>` element per WHATWG HTML §4.12.1.1 steps 8-19.
+/// Returns `"classic"`, `"module"`, `"importmap"`, or `"datablock"`.
+pub fn classify_script_attributes(
+    type_attr: Option<&str>,
+    language_attr: Option<&str>,
+    for_attr: Option<&str>,
+    event_attr: Option<&str>,
+) -> &'static str {
+    let kind = if let Some(raw_type) = type_attr {
+        if raw_type.is_empty() {
+            "classic"
+        } else {
+            let trimmed = trim_html_ascii_whitespace(raw_type);
+            if trimmed.is_empty() {
+                "datablock"
+            } else if is_exact_javascript_mime_essence(trimmed) {
+                "classic"
+            } else if trimmed.eq_ignore_ascii_case("module") {
+                "module"
+            } else if trimmed.eq_ignore_ascii_case("importmap") {
+                "importmap"
+            } else {
+                "datablock"
+            }
+        }
+    } else if let Some(lang) = language_attr {
+        if lang.is_empty() {
+            "classic"
+        } else {
+            let candidate = format!("text/{lang}");
+            if !candidate.contains(';')
+                && candidate
+                    .trim_matches(|ch: char| matches!(ch, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                    == candidate
+                && is_exact_javascript_mime_essence(&candidate)
+            {
+                "classic"
+            } else {
+                "datablock"
+            }
+        }
+    } else {
+        "classic"
+    };
+
+    if kind == "classic" {
+        if let (Some(for_val), Some(ev_val)) = (for_attr, event_attr) {
+            let for_trimmed = trim_html_ascii_whitespace(for_val);
+            let ev_trimmed = trim_html_ascii_whitespace(ev_val).to_ascii_lowercase();
+            if !for_trimmed.eq_ignore_ascii_case("window")
+                || !matches!(ev_trimmed.as_str(), "onload" | "onload()")
+            {
+                return "datablock";
+            }
+        }
+    }
+    kind
+}
+
+fn validate_and_synthesize_module_source(
+    requested_url: &str,
+    entry: CachedModuleEntry,
+    module_type: RequestedModuleType,
+) -> Result<ModuleSource, ModuleLoaderError> {
+    let raw_mime = entry.content_type.trim();
+    let display_mime = if raw_mime.is_empty() {
+        "text/plain"
+    } else {
+        raw_mime
+    };
+    let module_url_found = (entry.final_url != requested_url)
+        .then(|| ModuleSpecifier::parse(&entry.final_url).ok())
+        .flatten();
+
+    match module_type {
+        RequestedModuleType::JavaScript => {
+            if !is_javascript_mime_essence(raw_mime) {
+                return Err(io_err(format!(
+                    "Refused to execute module from {}: MIME type ({}) is not a JavaScript MIME type",
+                    entry.final_url, display_mime
+                )));
+            }
+            Ok(format_module_source(
+                &entry.final_url,
+                entry.code,
+                module_url_found,
+            ))
+        }
+        RequestedModuleType::Json => {
+            if !is_json_mime_essence(raw_mime) {
+                return Err(io_err(format!(
+                    "Refused to load JSON module from {}: MIME type ({}) is not a JSON MIME type",
+                    entry.final_url, display_mime
+                )));
+            }
+            let stripped = entry.code.strip_prefix('\u{FEFF}').unwrap_or(&entry.code);
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(stripped) {
+                return Err(io_err(format!(
+                    "Failed to parse JSON module {}: {}",
+                    entry.final_url, e
+                )));
+            }
+            let escaped = serde_json::to_string(stripped).map_err(|e| {
+                io_err(format!(
+                    "Failed to serialize JSON module {}: {}",
+                    entry.final_url, e
+                ))
+            })?;
+            let code = format!(
+                "const __diting_json = JSON.parse({escaped});\nexport default __diting_json;\n"
+            );
+            Ok(ModuleSource {
+                code,
+                module_url_found,
+            })
+        }
+        RequestedModuleType::Css => {
+            if !is_css_mime_essence(raw_mime) {
+                return Err(io_err(format!(
+                    "Refused to load CSS module from {}: MIME type ({}) is not text/css",
+                    entry.final_url, display_mime
+                )));
+            }
+            let escaped = serde_json::to_string(&entry.code).map_err(|e| {
+                io_err(format!(
+                    "Failed to serialize CSS module {}: {}",
+                    entry.final_url, e
+                ))
+            })?;
+            let code = format!(
+                "const __diting_sheet = new CSSStyleSheet();\n__diting_sheet.replaceSync({escaped});\nexport default __diting_sheet;\n"
+            );
+            Ok(ModuleSource {
+                code,
+                module_url_found,
+            })
+        }
+    }
 }
 
 /// WHATWG percent-decoding with browser leniency: an invalid `%xx` escape
@@ -208,6 +401,7 @@ fn decode_base64_payload(payload: &str) -> Result<Vec<u8>, ModuleLoaderError> {
 fn data_module_source(
     _module_specifier: &ModuleSpecifier,
     url: &str,
+    module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
     let comma = url
         .find(',')
@@ -223,13 +417,6 @@ fn data_module_source(
     };
     let mime = meta.split(';').next().unwrap_or("");
     let base64 = meta.split(';').any(|p| p.eq_ignore_ascii_case("base64"));
-    if !module_mime_allowed(mime) {
-        return Err(io_err(format!(
-            "Refused to execute module from {}: MIME type ({}) is not a JavaScript MIME type",
-            url,
-            if mime.is_empty() { "text/plain" } else { mime }
-        )));
-    }
     let bytes = if base64 {
         decode_base64_payload(payload)?
     } else {
@@ -245,17 +432,26 @@ fn data_module_source(
         )));
     }
     let code = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(ModuleSource { code })
+    validate_and_synthesize_module_source(
+        url,
+        CachedModuleEntry {
+            code,
+            final_url: url.to_string(),
+            content_type: mime.to_string(),
+        },
+        module_type,
+    )
 }
 
 /// Resolve a `blob:` module from the Rust-side mirror of
 /// `URL.createObjectURL`. Same MIME gate as data: (Chrome refuses blob
-/// modules whose type is not a JavaScript MIME), and a revoked or unknown
-/// URL is a catchable rejection.
+/// modules whose type does not match the requested module type), and a
+/// revoked or unknown URL is a catchable rejection.
 fn blob_module_source(
     _module_specifier: &ModuleSpecifier,
     url: &str,
     blob_store: &RefCell<HashMap<String, (Vec<u8>, String)>>,
+    module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
     let entry = blob_store.borrow().get(url).cloned();
     let (bytes, mime) = entry.ok_or_else(|| {
@@ -264,15 +460,16 @@ fn blob_module_source(
             url
         ))
     })?;
-    if !module_mime_allowed(&mime) {
-        return Err(io_err(format!(
-            "Refused to execute module from {}: MIME type ({}) is not a JavaScript MIME type",
-            url,
-            if mime.is_empty() { "text/plain" } else { &mime }
-        )));
-    }
     let code = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(ModuleSource { code })
+    validate_and_synthesize_module_source(
+        url,
+        CachedModuleEntry {
+            code,
+            final_url: url.to_string(),
+            content_type: mime,
+        },
+        module_type,
+    )
 }
 
 impl ModuleLoader for DitingModuleLoader {
@@ -320,33 +517,50 @@ impl ModuleLoader for DitingModuleLoader {
     fn load(
         &self,
         module_specifier: &ModuleSpecifier,
+        maybe_referrer: Option<&str>,
+    ) -> ModuleLoadResponse {
+        self.load_with_type(
+            module_specifier,
+            maybe_referrer,
+            RequestedModuleType::JavaScript,
+        )
+    }
+
+    fn load_with_type(
+        &self,
+        module_specifier: &ModuleSpecifier,
         _maybe_referrer: Option<&str>,
+        module_type: RequestedModuleType,
     ) -> ModuleLoadResponse {
         let url = module_specifier.to_string();
-        // data:/blob: resolve locally — no HTTP client can fetch either
-        // scheme. fetch()/XHR and classic scripts already handle both on the
-        // JS side (b12405d, f841205); the module path (import() and
-        // `<script type=module>`) used to die in validate_fetch_url/the client.
-        // Both are synchronous: no network, and the blob mirror is a
-        // same-thread Rc (load() runs on the JS thread).
         match module_specifier.scheme() {
             "data" => {
-                return ModuleLoadResponse::Sync(data_module_source(module_specifier, &url));
+                return ModuleLoadResponse::Sync(data_module_source(
+                    module_specifier,
+                    &url,
+                    module_type,
+                ));
             }
             "blob" => {
                 return ModuleLoadResponse::Sync(blob_module_source(
                     module_specifier,
                     &url,
                     &self.blob_store,
+                    module_type,
                 ));
             }
             _ => {}
         }
         // 1. Per-document cache hit (e.g. from <link rel=modulepreload> or an
-        //    earlier import of the same chunk): return synchronously, 0 RTT.
+        //    earlier import of the same chunk): return synchronously, 0 RTT,
+        //    still validating MIME against the requested module_type.
         let cached = self.cache.borrow().ready.get(&url).cloned();
-        if let Some(code) = cached {
-            return ModuleLoadResponse::Sync(Ok(format_module_source(&url, code)));
+        if let Some(entry) = cached {
+            return ModuleLoadResponse::Sync(validate_and_synthesize_module_source(
+                &url,
+                entry,
+                module_type,
+            ));
         }
 
         // 2. Singleflight dedup: if another concurrent import() is already
@@ -366,7 +580,9 @@ impl ModuleLoader for DitingModuleLoader {
         if let Some(rx) = waiter_rx {
             return ModuleLoadResponse::Async(Pin::from(Box::new(async move {
                 match rx.await {
-                    Ok(Ok(code)) => Ok(format_module_source(&url, code)),
+                    Ok(Ok(entry)) => {
+                        validate_and_synthesize_module_source(&url, entry, module_type)
+                    }
                     Ok(Err(e)) => Err(io_err(e)),
                     Err(_) => Err(io_err(format!("Module fetch cancelled for {}", url))),
                 }
@@ -389,7 +605,7 @@ impl ModuleLoader for DitingModuleLoader {
                 fetch_module_code(&url, &referrer, proxy_url.as_deref(), http_client).await;
             guard.finish(&result);
             match result {
-                Ok(code) => Ok(format_module_source(&url, code)),
+                Ok(entry) => validate_and_synthesize_module_source(&url, entry, module_type),
                 Err(e) => Err(io_err(e)),
             }
         })))
@@ -401,7 +617,7 @@ async fn fetch_module_code(
     referrer: &str,
     proxy_url: Option<&str>,
     http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
-) -> Result<String, String> {
+) -> Result<CachedModuleEntry, String> {
     // Same page-reachable policy as fetch()/XHR (obscura #849):
     // dynamic import() must not reach file:// or private/internal
     // hosts just because it took the module-loader path.
@@ -431,7 +647,13 @@ async fn fetch_module_code(
                 crate::ops::fetch_body_byte_limit()
             ));
         }
-        return Ok(diting_net::decode_non_html(&resp.body, resp.content_type()));
+        let content_type = resp.content_type().unwrap_or("").to_string();
+        let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+        return Ok(CachedModuleEntry {
+            code,
+            final_url: resp.url.to_string(),
+            content_type,
+        });
     }
 
     // Reuse the process-wide cached client (same one op_fetch_url uses).
@@ -453,6 +675,14 @@ async fn fetch_module_code(
     if !resp.status().is_success() {
         return Err(format!("Module {} returned HTTP {}", url, resp.status()));
     }
+
+    let final_url = resp.uri().to_string();
+    let content_type = resp
+        .headers()
+        .get(diting_net::wire::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
 
     let body_limit = crate::ops::fetch_body_byte_limit();
     if let Some(len) = resp
@@ -482,17 +712,32 @@ async fn fetch_module_code(
             ));
         }
     }
-    Ok(String::from_utf8_lossy(&code_bytes).into_owned())
+    let code = diting_net::decode_non_html(
+        &code_bytes,
+        (!content_type.is_empty()).then_some(content_type.as_str()),
+    );
+    Ok(CachedModuleEntry {
+        code,
+        final_url,
+        content_type,
+    })
 }
 
 /// MODULE_TRACE bracketing + ModuleSource build.
-fn format_module_source(url: &str, code: String) -> ModuleSource {
+fn format_module_source(
+    url: &str,
+    code: String,
+    module_url_found: Option<ModuleSpecifier>,
+) -> ModuleSource {
     let code = if std::env::var("DITING_MODULE_TRACE").is_ok() {
         format!("console.log(\"MODULE_ENTER:{url}\");\n{code}\nconsole.log(\"MODULE_EXIT:{url}\");")
     } else {
         code
     };
-    ModuleSource { code }
+    ModuleSource {
+        code,
+        module_url_found,
+    }
 }
 
 #[cfg(test)]
@@ -533,5 +778,83 @@ mod tests {
         }
         loader.clear_cache();
         assert!(loader.cache.borrow().ready.is_empty());
+    }
+
+    #[test]
+    fn round20_script_classification_16_mimes_language_for_event_and_json_css_modules() {
+        let all_16 = [
+            "application/ecmascript",
+            "application/javascript",
+            "application/x-ecmascript",
+            "application/x-javascript",
+            "text/ecmascript",
+            "text/javascript",
+            "text/javascript1.0",
+            "text/javascript1.1",
+            "text/javascript1.2",
+            "text/javascript1.3",
+            "text/javascript1.4",
+            "text/javascript1.5",
+            "text/jscript",
+            "text/livescript",
+            "text/x-ecmascript",
+            "text/x-javascript",
+        ];
+        for mime in all_16 {
+            assert!(is_javascript_mime_essence(mime), "mime={mime}");
+            assert_eq!(
+                classify_script_attributes(Some(mime), None, None, None),
+                "classic",
+                "type={mime}"
+            );
+        }
+        assert_eq!(
+            classify_script_attributes(Some(""), None, None, None),
+            "classic"
+        );
+        assert_eq!(
+            classify_script_attributes(Some("   "), None, None, None),
+            "datablock"
+        );
+        assert_eq!(
+            classify_script_attributes(None, Some("javascript1.3"), None, None),
+            "classic"
+        );
+        assert_eq!(
+            classify_script_attributes(None, Some("vbscript"), None, None),
+            "datablock"
+        );
+        assert_eq!(
+            classify_script_attributes(None, Some("   "), None, None),
+            "datablock"
+        );
+        assert_eq!(
+            classify_script_attributes(None, None, Some("window"), Some("onload()")),
+            "classic"
+        );
+        assert_eq!(
+            classify_script_attributes(None, None, Some("btn"), Some("onclick")),
+            "datablock"
+        );
+
+        let loader = DitingModuleLoader::new("https://example.com/");
+        let json_spec = ModuleSpecifier::parse("data:application/json,%7B%22k%22%3A7%7D").unwrap();
+        match loader.load_with_type(&json_spec, None, RequestedModuleType::Json) {
+            ModuleLoadResponse::Sync(Ok(src)) => {
+                assert!(src.code.contains("JSON.parse"));
+            }
+            _ => panic!("expected synthesized JSON module"),
+        }
+        match loader.load_with_type(&json_spec, None, RequestedModuleType::JavaScript) {
+            ModuleLoadResponse::Sync(Err(_)) => {}
+            _ => panic!("JSON MIME without type:json must fail JS MIME gate"),
+        }
+        let css_spec = ModuleSpecifier::parse("data:text/css,%23box%7Bcolor%3Ared%7D").unwrap();
+        match loader.load_with_type(&css_spec, None, RequestedModuleType::Css) {
+            ModuleLoadResponse::Sync(Ok(src)) => {
+                assert!(src.code.contains("new CSSStyleSheet()"));
+            }
+            _ => panic!("expected synthesized CSS module"),
+        }
     }
 }

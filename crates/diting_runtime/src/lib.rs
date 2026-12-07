@@ -70,6 +70,7 @@ pub mod webidl;
 pub use driver::{AfterTicks, OpDriver};
 pub use modules::{
     ModuleEvalError, ModuleId, ModuleLoadResponse, ModuleLoader, ModuleLoaderError, ModuleSource,
+    RequestedModuleType,
 };
 pub use settle::{SettleQueue, Stats};
 pub use snapshot::{SnapshotError, SIDECAR_VERSION};

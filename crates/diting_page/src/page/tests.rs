@@ -5300,3 +5300,339 @@ async fn module_script_transitive_graphs_preload_concurrently_and_dedup_shared_d
         "concurrent module graph preload took {elapsed:?} (expected < 1200ms)"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round20_stylesheet_status_mime_charset_and_import_cascade() {
+    let _net = net_test_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, extra_hdr, ctype, body): (&str, &str, &str, Vec<u8>) = match path
+                    .as_str()
+                {
+                    "/missing.css" => (
+                        "404 Not Found",
+                        "",
+                        "text/css",
+                        b"#probe { display: none !important; }".to_vec(),
+                    ),
+                    "/nosniff.css" => (
+                        "200 OK",
+                        "x-content-type-options: nosniff\r\n",
+                        "text/plain",
+                        b"#probe { display: none !important; }".to_vec(),
+                    ),
+                    "/soft404.css" => (
+                        "200 OK",
+                        "",
+                        "text/html",
+                        b"#probe { display: none !important; }".to_vec(),
+                    ),
+                    "/main.css" => {
+                        let mut bytes =
+                            b"@charset \"gbk\";\n@import \"./sub/child.css\" screen;\n".to_vec();
+                        bytes.extend_from_slice(b"#probe { font-family: \"\xCB\xCE\xCC\xE5\"; }");
+                        ("200 OK", "", "text/css", bytes)
+                    }
+                    "/sub/child.css" => (
+                        "200 OK",
+                        "",
+                        "text/css",
+                        b"#probe { color: rgb(12, 34, 56); }".to_vec(),
+                    ),
+                    _ => (
+                        "200 OK",
+                        "",
+                        "text/html; charset=utf-8",
+                        b"<!DOCTYPE html><html><head>\
+                              <link rel='stylesheet' href='/missing.css'>\
+                              <link rel='stylesheet' href='/nosniff.css'>\
+                              <link rel='stylesheet' href='/soft404.css'>\
+                              <link rel='stylesheet' href='/main.css'>\
+                              </head><body><p id='probe'>Visible</p></body></html>"
+                            .to_vec(),
+                    ),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}content-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let res = p.evaluate(
+        "(() => {\
+            const cs = getComputedStyle(document.getElementById('probe'));\
+            return { display: cs.display, color: cs.color, family: cs.fontFamily };\
+        })()",
+    );
+    assert_eq!(res["display"], serde_json::json!("block"));
+    assert_eq!(res["color"], serde_json::json!("rgb(12, 34, 56)"));
+    assert!(
+        res["family"].as_str().unwrap_or("").contains("宋体"),
+        "expected GBK @charset font-family, got: {res:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round20_interleaved_defer_and_module_import_meta_resolve_json_css_and_redirect_url() {
+    let _net = net_test_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                if path == "/redir-mod.js" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/real-dir/mod.js\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+                let (ctype, body) = match path.as_str() {
+                    "/d1.js" => ("application/javascript", "globalThis.__order.push('d1');".to_string()),
+                    "/d2.js" => ("application/javascript", "globalThis.__order.push('d2');".to_string()),
+                    "/mapped-target.js" => ("text/javascript", "export const ok = true;".to_string()),
+                    "/cfg.json" => ("application/json", r#"{"version":20,"tag":"ok"}"#.to_string()),
+                    "/box.css" => ("text/css", "#box { color: rgb(7, 8, 9); }".to_string()),
+                    "/real-dir/mod.js" => (
+                        "text/javascript",
+                        "import { sub } from './sub.js';\nexport const metaUrl = import.meta.url;\nexport const resolvedSub = import.meta.resolve('./sub.js');\nexport const childVal = sub;\n".to_string(),
+                    ),
+                    "/real-dir/sub.js" => (
+                        "text/javascript",
+                        "export const sub = 'from-real-dir';".to_string(),
+                    ),
+                    _ => (
+                        "text/html",
+                        r#"<!DOCTYPE html><html><head>
+                        <script type="importmap">{"imports":{"mapped-pkg":"/mapped-target.js"}}</script>
+                        <script>globalThis.__order = [];</script>
+                        <script defer>globalThis.__order.push('inline-defer-is-sync');</script>
+                        <script type="application/x-javascript">globalThis.__order.push('x-js');</script>
+                        <script language="javascript1.5">globalThis.__order.push('lang-js15');</script>
+                        <script type="   ">globalThis.__order.push('BAD-WS-TYPE');</script>
+                        <script language="vbscript">globalThis.__order.push('BAD-VBS');</script>
+                        <script for="btn" event="onclick">globalThis.__order.push('BAD-FOR-EVENT');</script>
+                        <script for="window" event="onload()">globalThis.__order.push('win-onload');</script>
+                        <script defer src="/d1.js"></script>
+                        <script type="module">
+                            import cfg from "/cfg.json" with { type: "json" };
+                            import sheet from "/box.css" with { type: "css" };
+                            import { metaUrl, resolvedSub, childVal } from "/redir-mod.js";
+                            document.adoptedStyleSheets = [sheet];
+                            globalThis.__order.push('mod1');
+                            globalThis.__modFacts = {
+                                resolvedPkg: import.meta.resolve("mapped-pkg"),
+                                cfg: cfg,
+                                metaUrl: metaUrl,
+                                resolvedSub: resolvedSub,
+                                childVal: childVal,
+                            };
+                        </script>
+                        <script defer src="/d2.js"></script>
+                        <script>globalThis.__order.push('sync-last');</script>
+                        </head><body><div id="box">Box</div></body></html>"#
+                            .to_string(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.evaluate("globalThis.__order"),
+        serde_json::json!([
+            "inline-defer-is-sync",
+            "x-js",
+            "lang-js15",
+            "win-onload",
+            "sync-last",
+            "d1",
+            "mod1",
+            "d2"
+        ])
+    );
+    let facts = p.evaluate("globalThis.__modFacts");
+    assert_eq!(
+        facts["resolvedPkg"],
+        serde_json::json!(format!("http://127.0.0.1:{port}/mapped-target.js"))
+    );
+    assert_eq!(facts["cfg"]["version"], serde_json::json!(20));
+    assert_eq!(facts["cfg"]["tag"], serde_json::json!("ok"));
+    assert_eq!(
+        facts["metaUrl"],
+        serde_json::json!(format!("http://127.0.0.1:{port}/real-dir/mod.js"))
+    );
+    assert_eq!(
+        facts["resolvedSub"],
+        serde_json::json!(format!("http://127.0.0.1:{port}/real-dir/sub.js"))
+    );
+    assert_eq!(facts["childVal"], serde_json::json!("from-real-dir"));
+    assert_eq!(
+        p.evaluate("getComputedStyle(document.getElementById('box')).color"),
+        serde_json::json!("rgb(7, 8, 9)")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round20_history_replace_state_structured_clone_location_replace_meta_refresh_and_prefetch_reuse(
+) {
+    let _g = net_test_guard();
+    let doc_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let doc_hits_srv = doc_hits.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let hits = doc_hits_srv.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                if path == "/prefetched" {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = match path.as_str() {
+                    "/a" => "<html><body>Doc A</body></html>",
+                    "/b" => "<html><body>Doc B</body></html>",
+                    "/c" => "<html><body>Doc C</body></html>",
+                    "/meta" => "<html><head><meta http-equiv='refresh' content='0; url=/meta-dest'></head><body></body></html>",
+                    "/meta-dest" => "<html><body>Meta Dest</body></html>",
+                    _ => "<html><body>Other</body></html>",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/a"))
+        .await
+        .unwrap();
+
+    // 1. Structured clone on pushState + DataCloneError on non-cloneable function
+    let clone_check = p.evaluate(
+        "(() => {\
+            const src = { a: 1, nested: [2] };\
+            history.pushState(src, '', '/step1');\
+            src.a = 999;\
+            src.nested.push(3);\
+            let cloneErr = '';\
+            try { history.pushState(() => {}, '', '/bad'); } catch (e) { cloneErr = e.name; }\
+            return { stateA: history.state.a, nestedLen: history.state.nested.length, cloneErr };\
+        })()",
+    );
+    assert_eq!(clone_check["stateA"], serde_json::json!(1));
+    assert_eq!(clone_check["nestedLen"], serde_json::json!(1));
+    assert_eq!(clone_check["cloneErr"], serde_json::json!("DataCloneError"));
+    assert!(p.sync_virtual_url());
+    assert_eq!(p.history.len(), 2);
+
+    // 2. replaceState replaces active session-history entry instead of appending
+    p.evaluate("history.replaceState({ a: 2 }, '', '/step2')");
+    assert!(p.sync_virtual_url());
+    assert_eq!(p.history.len(), 2);
+    assert!(p.history[1].ends_with("/step2"));
+
+    // 3. location.replace replaces active cross-document history entry
+    p.evaluate("location.replace('/c')");
+    assert!(p.process_pending_navigation().await.unwrap());
+    assert!(p.url_string().ends_with("/c"));
+    assert_eq!(p.history.len(), 2);
+    assert_eq!(p.evaluate("history.length"), serde_json::json!(2.0));
+
+    // 4. <meta http-equiv="refresh"> replaces rather than pushing a redirect stub entry
+    p.navigate(&format!("http://127.0.0.1:{port}/meta"))
+        .await
+        .unwrap();
+    assert!(p.url_string().ends_with("/meta-dest"));
+    assert_eq!(p.history.len(), 3);
+    assert!(p.history[2].ends_with("/meta-dest"));
+
+    // 5. Tier-1 -> Tier-2 prefetched document reuse performs 0 network GETs
+    let pref_url = format!("http://127.0.0.1:{port}/prefetched");
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    );
+    p.set_prefetched_document(
+        pref_url.clone(),
+        diting_net::Response {
+            url: url::Url::parse(&pref_url).unwrap(),
+            status: 200,
+            headers,
+            body: b"<!DOCTYPE html><html><body><script>document.body.dataset.hydrated='yes';</script></body></html>".to_vec(),
+            redirected_from: Vec::new(),
+            redirect_hops: Vec::new(),
+            request_headers: std::collections::HashMap::new(),
+            from_cache: false,
+        },
+    );
+    p.navigate(&pref_url).await.unwrap();
+    assert_eq!(
+        doc_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "prefetched Tier-1 response must be consumed without a second GET"
+    );
+    assert_eq!(
+        p.evaluate("document.body.dataset.hydrated"),
+        serde_json::json!("yes")
+    );
+}

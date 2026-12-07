@@ -24,8 +24,8 @@ pub use client::{
 };
 pub use cookies::CookieJar;
 pub use encoding::{
-    decode_devtools_body, decode_non_html, decode_response_with_name, decode_with_label,
-    label_name, url_encode_query,
+    decode_css_stylesheet, decode_devtools_body, decode_non_html, decode_response_with_name,
+    decode_with_label, label_name, url_encode_query,
 };
 pub use failure::{classify_transport, NetFailure};
 pub use site::{is_same_site, registrable_domain, sec_fetch_site};

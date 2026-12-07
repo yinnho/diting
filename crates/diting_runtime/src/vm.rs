@@ -650,14 +650,14 @@ impl Vm {
                     Poll::Ready(Some(Err(e))) => {
                         return Poll::Ready(Err(ModuleEvalError::Threw(e.message().to_string())));
                     }
-                    Poll::Ready(Some(Ok((url, code)))) => {
+                    Poll::Ready(Some(Ok(item))) => {
                         // Enter/exit per registration — see eval_string;
                         // awaits between passes mean the TLS slot cannot be
                         // held across the whole drive.
                         unsafe { isolate.enter() };
                         let r = {
                             v8::scope_with_context!(cs, isolate, context);
-                            load.register(cs, &url, &code)
+                            load.register(cs, &item)
                         };
                         let err = r.err().map(|e| module_error_to_eval(isolate, context, e));
                         unsafe { isolate.exit() };

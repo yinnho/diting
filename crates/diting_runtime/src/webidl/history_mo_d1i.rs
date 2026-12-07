@@ -119,11 +119,26 @@ fn hist_ensure_seed(
     let mut out_idx = 0u32;
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+    let seed_cur = hist_current_url(scope, global);
+    let seed_url_v: Local<v8::Value> = if seed_cur.is_empty() {
+        undef_v
+    } else {
+        v8_str(scope, &seed_cur).into()
+    };
     for i in 0..t {
         let entry: Local<v8::Value> = if i == p {
-            pre.first()
-                .copied()
-                .unwrap_or_else(|| hist_make_entry(scope, null_v, undef_v, false).into())
+            if let Some(first) = pre.first().copied() {
+                if let Ok(eo) = Local::<v8::Object>::try_from(first) {
+                    let has_url =
+                        get_prop(scope, eo, "url").is_some_and(|v| !v.is_null_or_undefined());
+                    if !has_url && !seed_cur.is_empty() {
+                        set_prop(scope, eo, "url", seed_url_v);
+                    }
+                }
+                first
+            } else {
+                hist_make_entry(scope, null_v, seed_url_v, false).into()
+            }
         } else {
             hist_make_entry(scope, null_v, undef_v, true).into()
         };
@@ -364,11 +379,25 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if args.length() < 2 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute 'pushState' on 'History': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(hst) = read_slot_obj(scope, global, slot) else {
         return;
     };
     hist_ensure_seed(scope, global, hst);
+    let Some(state_v) = super::clone_worker_d1h::structured_clone_value(scope, global, args.get(0))
+    else {
+        return;
+    };
     let Some(resolved) = hist_resolve_state_url(scope, global, args.get(2)) else {
         return;
     };
@@ -382,11 +411,6 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
         .unwrap_or(0);
     let trunc_len = v8::Integer::new_from_unsigned(scope, idx + 1);
     set_prop(scope, stack.into(), "length", trunc_len.into());
-    let state_v = if args.get(0).is_null_or_undefined() {
-        v8::null(scope).into()
-    } else {
-        args.get(0)
-    };
     let rv = v8_str(scope, &resolved);
     let entry = hist_make_entry(scope, state_v, rv.into(), false);
     stack.set_index(scope, idx + 1, entry.into());
@@ -404,11 +428,25 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if args.length() < 2 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute 'replaceState' on 'History': 2 arguments required, but only {} present.",
+                args.length()
+            ),
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(hst) = read_slot_obj(scope, global, slot) else {
         return;
     };
     hist_ensure_seed(scope, global, hst);
+    let Some(state_v) = super::clone_worker_d1h::structured_clone_value(scope, global, args.get(0))
+    else {
+        return;
+    };
     let Some(resolved) = hist_resolve_state_url(scope, global, args.get(2)) else {
         return;
     };
@@ -420,11 +458,6 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     let idx = get_prop(scope, hst, "idx")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let state_v = if args.get(0).is_null_or_undefined() {
-        v8::null(scope).into()
-    } else {
-        args.get(0)
-    };
     let rv = v8_str(scope, &resolved);
     let entry = hist_make_entry(scope, state_v, rv.into(), false);
     stack.set_index(scope, idx, entry.into());

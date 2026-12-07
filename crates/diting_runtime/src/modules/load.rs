@@ -19,14 +19,18 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use super::map::{ModuleMap, PreResolvedRequest};
-use super::{ModuleError, ModuleId, ModuleLoaderError, ModuleSpecifier};
+use super::{ModuleError, ModuleId, ModuleLoaderError, ModuleSpecifier, RequestedModuleType};
 
 type ModuleLoadFuture = Pin<Box<dyn Future<Output = Result<ModuleSourceItem, ModuleLoaderError>>>>;
 
-/// What a load future yields: the resolved URL it fetched, and its body.
-/// (Upstream's future yields `Option` — `None` marks an already-visited
-/// redirect; without aliasing there is no `None` case.)
-pub(crate) type ModuleSourceItem = (ModuleSpecifier, String);
+/// What a load future yields: the requested URL, post-redirect actual URL,
+/// requested module type, and synthesized/raw module source code.
+pub(crate) struct ModuleSourceItem {
+    pub(crate) requested_url: ModuleSpecifier,
+    pub(crate) actual_url: ModuleSpecifier,
+    pub(crate) module_type: RequestedModuleType,
+    pub(crate) code: String,
+}
 
 #[derive(Debug, PartialEq)]
 enum LoadState {
@@ -42,6 +46,7 @@ pub(crate) struct RecursiveLoad {
     /// `is_dynamic` law — `import.meta.main` is the document's own module).
     is_dynamic: bool,
     root_module_id: Option<ModuleId>,
+    root_module_type: RequestedModuleType,
     resolved_specifier: Option<Result<ModuleSpecifier, ModuleLoaderError>>,
     /// The root module's source, when the embedder supplied it inline
     /// (side loads). Root fetch is skipped; imports fetch normally.
@@ -51,7 +56,7 @@ pub(crate) struct RecursiveLoad {
     map: std::rc::Rc<ModuleMap>,
     pending: Vec<ModuleLoadFuture>,
     ready: VecDeque<Result<ModuleSourceItem, ModuleLoaderError>>,
-    visited: HashSet<ModuleSpecifier>,
+    visited: HashSet<(ModuleSpecifier, RequestedModuleType)>,
 }
 
 impl RecursiveLoad {
@@ -64,7 +69,7 @@ impl RecursiveLoad {
         root_code: Option<String>,
     ) -> Self {
         let resolved = map.resolve(specifier, ".");
-        Self::with_resolved(map, resolved, root_code)
+        Self::with_resolved(map, resolved, RequestedModuleType::JavaScript, root_code)
     }
 
     /// A dynamic import: root resolved against the importing module's URL.
@@ -73,8 +78,9 @@ impl RecursiveLoad {
         _specifier: &str,
         _referrer: &str,
         resolved: Result<ModuleSpecifier, ModuleLoaderError>,
+        module_type: RequestedModuleType,
     ) -> Self {
-        let mut load = Self::with_resolved(map, resolved, None);
+        let mut load = Self::with_resolved(map, resolved, module_type, None);
         load.is_dynamic = true;
         load
     }
@@ -82,17 +88,19 @@ impl RecursiveLoad {
     fn with_resolved(
         map: std::rc::Rc<ModuleMap>,
         resolved: Result<ModuleSpecifier, ModuleLoaderError>,
+        root_module_type: RequestedModuleType,
         root_code: Option<String>,
     ) -> Self {
         let loader = map.loader().clone();
         let root_module_id = resolved
             .as_ref()
             .ok()
-            .and_then(|spec| map.get_id(spec.as_str()));
+            .and_then(|spec| map.get_id_typed(spec.as_str(), root_module_type));
         Self {
             id: map.next_load_id(),
             is_dynamic: false,
             root_module_id,
+            root_module_type,
             resolved_specifier: Some(resolved),
             root_code,
             state: LoadState::Init,
@@ -112,27 +120,29 @@ impl RecursiveLoad {
         self.root_module_id
     }
 
-    /// Compile a fetched source into the map (dedup: a name that already
-    /// has a module returns its id — concurrent duplicate fetches collapse
-    /// into the first registration), then recurse the module's imports:
-    /// registered deps recurse synchronously deeper, unregistered ones
-    /// spawn load futures. Ensures the whole graph is in the map before
-    /// `Done`.
+    /// Compile a fetched source into the map (dedup: a `(name, module_type)`
+    /// that already has a module returns its id — concurrent duplicate fetches
+    /// or redirect targets collapse into the first registration), alias any
+    /// redirected requested URL, then recurse the module's imports.
     pub(crate) fn register(
         &mut self,
         scope: &mut v8::PinScope,
-        specifier: &ModuleSpecifier,
-        code: &str,
+        item: &ModuleSourceItem,
     ) -> Result<ModuleId, ModuleError> {
         let is_root = self.state == LoadState::LoadingRoot;
+        self.visited
+            .insert((item.actual_url.clone(), item.module_type));
         let module_id = self.map.new_module_from_js_source(
             scope,
-            // The load's root IS the main module — for side loads. A
-            // dynamic import's root is just an import target.
             is_root && !self.is_dynamic,
-            specifier.as_str(),
-            code,
+            item.actual_url.as_str(),
+            item.module_type,
+            &item.code,
         )?;
+        if item.actual_url != item.requested_url {
+            self.map
+                .register_alias(item.requested_url.as_str(), item.module_type, module_id);
+        }
         if is_root {
             self.root_module_id = Some(module_id);
             self.state = LoadState::LoadingImports;
@@ -150,27 +160,39 @@ impl RecursiveLoad {
         let mut queue = VecDeque::new();
         queue.push_back(root_id);
         while let Some(module_id) = queue.pop_front() {
-            // The registered module's canonical name is the referrer its
-            // imports already resolved against at compile time; here we
-            // only need the resolved URLs to fetch.
+            let referrer = self.map.get_name_by_id(module_id);
             let requests: Vec<PreResolvedRequest> =
                 self.map.get_requests(module_id).unwrap_or_default();
             for request in requests {
-                if self.visited.contains(&request.resolved) {
+                let key = (request.resolved.clone(), request.module_type);
+                if !self.visited.insert(key) {
                     continue;
                 }
-                self.visited.insert(request.resolved.clone());
-                match self.map.get_id(request.resolved.as_str()) {
+                match self
+                    .map
+                    .get_id_typed(request.resolved.as_str(), request.module_type)
+                {
                     Some(dep_id) => queue.push_back(dep_id),
                     None => {
                         let loader = self.loader.clone();
                         let resolved = request.resolved.clone();
+                        let module_type = request.module_type;
+                        let referrer_clone = referrer.clone();
                         let fut = async move {
-                            match loader.load(&resolved, None) {
+                            match loader.load_with_type(
+                                &resolved,
+                                referrer_clone.as_deref(),
+                                module_type,
+                            ) {
                                 super::ModuleLoadResponse::Sync(result) => result,
                                 super::ModuleLoadResponse::Async(fut) => fut.await,
                             }
-                            .map(|source| (resolved.clone(), source.code))
+                            .map(|source| ModuleSourceItem {
+                                requested_url: resolved.clone(),
+                                actual_url: source.module_url_found.unwrap_or(resolved),
+                                module_type,
+                                code: source.code,
+                            })
                         };
                         self.pending.push(Box::pin(fut));
                     }
@@ -197,16 +219,18 @@ impl RecursiveLoad {
                     Ok(s) => s,
                     Err(e) => return Poll::Ready(Some(Err(e))),
                 };
-                self.visited.insert(spec.clone());
+                let module_type = self.root_module_type;
+                self.visited.insert((spec.clone(), module_type));
                 if let Some(code) = self.root_code.take() {
-                    // Inline root: yield it straight to the driver for
-                    // registration — no fetch.
                     self.state = LoadState::LoadingRoot;
-                    return Poll::Ready(Some(Ok((spec, code))));
+                    return Poll::Ready(Some(Ok(ModuleSourceItem {
+                        requested_url: spec.clone(),
+                        actual_url: spec,
+                        module_type,
+                        code,
+                    })));
                 }
-                if let Some(id) = self.map.get_id(spec.as_str()) {
-                    // Root already registered (an earlier load of the same
-                    // graph): recurse its imports and keep going.
+                if let Some(id) = self.map.get_id_typed(spec.as_str(), module_type) {
                     self.root_module_id = Some(id);
                     self.state = LoadState::LoadingImports;
                     self.recurse_imports(id);
@@ -218,11 +242,16 @@ impl RecursiveLoad {
                 let loader = self.loader.clone();
                 let root = spec.clone();
                 let fut = async move {
-                    match loader.load(&root, None) {
+                    match loader.load_with_type(&root, None, module_type) {
                         super::ModuleLoadResponse::Sync(result) => result,
                         super::ModuleLoadResponse::Async(fut) => fut.await,
                     }
-                    .map(|source| (root.clone(), source.code))
+                    .map(|source| ModuleSourceItem {
+                        requested_url: root.clone(),
+                        actual_url: source.module_url_found.unwrap_or(root),
+                        module_type,
+                        code: source.code,
+                    })
                 };
                 self.pending.push(Box::pin(fut));
                 self.state = LoadState::LoadingRoot;

@@ -62,15 +62,23 @@ impl std::fmt::Display for ModuleLoaderError {
 
 impl std::error::Error for ModuleLoaderError {}
 
-/// A loaded module's body. deno's `ModuleSource` also carries
-/// `module_url_found` (redirect aliasing), a module type, and a code-cache
-/// slot; our HTTP loader keys everything under the SPECIFIED url (the client
-/// follows redirects transparently and the module runs under the URL the
-/// page asked for — the same posture the current diting loader has), only
-/// ever produces JavaScript, and caches nothing. One field, no lies.
+/// Module type requested by import attributes (`with { type: "json" | "css" }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RequestedModuleType {
+    #[default]
+    JavaScript,
+    Json,
+    Css,
+}
+
+/// A loaded module's body and optional post-redirect canonical URL.
 #[derive(Debug, Clone)]
 pub struct ModuleSource {
     pub code: String,
+    /// Post-redirect URL when the transport followed HTTP 3xx redirects so
+    /// `import.meta.url`, `import.meta.resolve`, and relative child imports
+    /// resolve against the final response URL per WHATWG HTML.
+    pub module_url_found: Option<ModuleSpecifier>,
 }
 
 /// What a loader's `load` hands back: bytes now, or a future that produces
@@ -83,15 +91,8 @@ pub enum ModuleLoadResponse {
 
 /// The embedder's module face. Two calls, both sync to enter:
 /// `resolve` maps a specifier + referrer to a URL (import-map and base-url
-/// territory — runs at compile time for every import edge), `load` fetches
-/// a resolved URL's body.
-///
-/// Dropped from deno's face, deliberately: `prepare_load` (node resolution
-/// machinery — our loader implements none), import attributes (parsed and
-/// ignored — see the compile path), `get_host_defined_options` (ext/node
-/// tagging), code-cache hooks, `finish_load` bookkeeping, and the
-/// `resolve_with_scope` variant (the scope was only used to build class-y
-/// JS errors, which our error face doesn't have).
+/// territory — runs at compile time for every import edge), `load_with_type`
+/// fetches a resolved URL's body and synthesizes JSON/CSS modules when asked.
 pub trait ModuleLoader {
     /// Resolve `specifier` as imported from `referrer`.
     ///
@@ -104,11 +105,29 @@ pub trait ModuleLoader {
         referrer: &str,
     ) -> Result<ModuleSpecifier, ModuleLoaderError>;
 
-    /// Fetch a resolved module's source. `maybe_referrer` is the importing
-    /// module's URL when one is known (graph loads pass it; root loads
-    /// don't) — for diagnostics; policy gates key off the specifier.
+    /// Fetch a resolved module's source as JavaScript.
     fn load(&self, specifier: &ModuleSpecifier, maybe_referrer: Option<&str>)
         -> ModuleLoadResponse;
+
+    /// Fetch a resolved module's source for a specific [`RequestedModuleType`].
+    /// Default implementation accepts JavaScript and rejects non-JS attributes
+    /// unless overridden by an embedder supporting JSON/CSS module scripts.
+    fn load_with_type(
+        &self,
+        specifier: &ModuleSpecifier,
+        maybe_referrer: Option<&str>,
+        module_type: RequestedModuleType,
+    ) -> ModuleLoadResponse {
+        match module_type {
+            RequestedModuleType::JavaScript => self.load(specifier, maybe_referrer),
+            RequestedModuleType::Json => ModuleLoadResponse::Sync(Err(ModuleLoaderError::generic(
+                format!("JSON modules are not supported by this loader ({specifier})"),
+            ))),
+            RequestedModuleType::Css => ModuleLoadResponse::Sync(Err(ModuleLoaderError::generic(
+                format!("CSS modules are not supported by this loader ({specifier})"),
+            ))),
+        }
+    }
 }
 
 /// Why a module op failed. `Exception` carries a live V8 exception

@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use super::load::RecursiveLoad;
-use super::map::{module_map_from_scope, DynImportEvaluation, ModuleMap};
+use super::map::{module_map_from_scope, parse_import_attributes, DynImportEvaluation, ModuleMap};
 use super::{ModuleError, ModuleEvalError, ModuleId, ModuleLoaderError};
 
 /// The host callback V8 invokes for `import(specifier)`.
@@ -42,7 +42,7 @@ pub fn import_module_dynamically<'s, 'i>(
     _host_defined_options: v8::Local<'s, v8::Data>,
     resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
-    _import_attributes: v8::Local<'s, v8::FixedArray>,
+    import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let Some(map) = module_map_from_scope(scope) else {
         let resolver = v8::PromiseResolver::new(scope)?;
@@ -59,6 +59,17 @@ pub fn import_module_dynamically<'s, 'i>(
 
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
+
+    let module_type = match parse_import_attributes(scope, import_attributes, false) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = v8::String::new(scope, e.message()).unwrap();
+            resolver
+                .reject(scope, v8::Exception::type_error(scope, msg))
+                .unwrap();
+            return Some(promise);
+        }
+    };
 
     let resolved = map.loader().resolve(&specifier_str, &referrer);
     let resolved_spec = match resolved {
@@ -77,7 +88,7 @@ pub fn import_module_dynamically<'s, 'i>(
     // Fast path: the module is already loaded and fully evaluated — settle
     // synchronously, no async machinery. A module still under TLA
     // evaluation parks the resolver as a waiter instead.
-    if let Some(id) = map.get_id(resolved_spec.as_str()) {
+    if let Some(id) = map.get_id_typed(resolved_spec.as_str(), module_type) {
         let module = map
             .get_handle(id)
             .map(|h| v8::Local::new(scope, h))
@@ -102,8 +113,13 @@ pub fn import_module_dynamically<'s, 'i>(
         }
     }
 
-    let load =
-        RecursiveLoad::new_dynamic(map.clone(), &specifier_str, &referrer, Ok(resolved_spec));
+    let load = RecursiveLoad::new_dynamic(
+        map.clone(),
+        &specifier_str,
+        &referrer,
+        Ok(resolved_spec),
+        module_type,
+    );
     map.dynamic_import_map
         .borrow_mut()
         .insert(load.id(), v8::Global::new(scope, resolver));
@@ -163,9 +179,9 @@ impl ModuleMap {
                 let mut load = loads.remove(0);
                 match load.poll_next(cx) {
                     Poll::Pending => keep.push(load),
-                    Poll::Ready(Some(Ok((url, code)))) => {
+                    Poll::Ready(Some(Ok(item))) => {
                         v8::tc_scope!(let tc, scope);
-                        match load.register(tc, &url, &code) {
+                        match load.register(tc, &item) {
                             Ok(_) => keep.push(load),
                             Err(ModuleError::Exception(exception)) => {
                                 let exception = v8::Local::new(tc, exception);

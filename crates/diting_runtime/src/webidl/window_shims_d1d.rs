@@ -590,6 +590,9 @@ fn loc_go_raw(
             }
         }
     }
+    let nrk = v8::String::new(scope, "__diting_nav_replace").unwrap();
+    let nrv = v8::Boolean::new(scope, replace);
+    global.set(scope, nrk.into(), nrv.into());
     if let Some(ops) = ops {
         let nk = v8::String::new(scope, "op_navigate").unwrap();
         if let Some(nf) = ops

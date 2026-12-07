@@ -128,7 +128,7 @@ impl Page {
             } else if dedupe_hit {
                 (self.history_index, self.history.len())
             } else {
-                (self.history_index + 1, self.history.len() + 1)
+                (self.history_index + 1, self.history_index + 2)
             };
             doc.set_history(pos as i32, total as i32);
         }

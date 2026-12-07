@@ -140,18 +140,25 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         dom.with_node(node_id, |n| n.get_attribute(name).map(|s| s.to_string()))
             .flatten()
     };
-    let script_type = attr("type").unwrap_or_default().trim().to_lowercase();
+    let type_attr = attr("type");
+    let lang_attr = attr("language");
+    let for_attr = attr("for");
+    let event_attr = attr("event");
     let src_attr = attr("src").filter(|s| !s.is_empty());
     let code = if src_attr.is_some() {
         String::new()
     } else {
         dom.text_content(node_id)
     };
-    let is_importmap = script_type == "importmap";
-    let is_module = script_type == "module";
-    let is_classic = script_type.is_empty()
-        || script_type == "text/javascript"
-        || script_type == "application/javascript";
+    let classified = crate::module_loader::classify_script_attributes(
+        type_attr.as_deref(),
+        lang_attr.as_deref(),
+        for_attr.as_deref(),
+        event_attr.as_deref(),
+    );
+    let is_importmap = classified == "importmap";
+    let is_module = classified == "module";
+    let is_classic = classified == "classic";
     if is_classic && attr("nomodule").is_some() {
         return r#"{"kind":"inert"}"#.into();
     }
@@ -182,11 +189,7 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         })
         .to_string();
     }
-    let flavor = if script_type == "module" {
-        "module"
-    } else {
-        "classic"
-    };
+    let flavor = if is_module { "module" } else { "classic" };
     let shape = if src_attr.is_some() { "src" } else { "inline" };
     // In-order execution (the async=false lazy-loader idiom): classic
     // scripts with no async content attribute whose force-async flag the

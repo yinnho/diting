@@ -41,6 +41,23 @@ impl JsRuntime {
         self.module_loader.seed_cache(url, code);
     }
 
+    pub fn seed_module_cache_entry(
+        &self,
+        url: String,
+        final_url: String,
+        content_type: String,
+        code: String,
+    ) {
+        self.module_loader.seed_cache_entry(
+            url,
+            crate::module_loader::CachedModuleEntry {
+                code,
+                final_url,
+                content_type,
+            },
+        );
+    }
+
     pub fn set_dom(&self, dom: DomTree) {
         self.module_loader.clear_cache();
         let mut st = self.state.borrow_mut();

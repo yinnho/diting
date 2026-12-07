@@ -53,11 +53,11 @@ pub(super) async fn drive_side_es_modules_batch(
                         loads[idx] = None;
                         progressed = true;
                     }
-                    Poll::Ready(Some(Ok((url, code)))) => {
+                    Poll::Ready(Some(Ok(item))) => {
                         unsafe { isolate.enter() };
                         let r = {
                             v8::scope_with_context!(cs, isolate, context);
-                            load.register(cs, &url, &code)
+                            load.register(cs, &item)
                         };
                         let err = r.err().map(|e| module_error_to_eval(isolate, context, e));
                         unsafe { isolate.exit() };

@@ -590,13 +590,24 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         .unwrap_or(-1);
     match op {
         0 | 1 => {
-            let Some(next_url) = hist_resolve_url(scope, global, win, args.get(2)) else {
+            if args.length() < 2 {
+                super::convert::throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute '{}' on 'History': 2 arguments required, but only {} present.",
+                        if op == 0 { "pushState" } else { "replaceState" },
+                        args.length()
+                    ),
+                );
+                return;
+            }
+            let Some(st_val) =
+                super::clone_worker_d1h::structured_clone_value(scope, global, args.get(0))
+            else {
                 return;
             };
-            let st_val = if args.get(0).is_undefined() {
-                v8::null(scope).into()
-            } else {
-                args.get(0)
+            let Some(next_url) = hist_resolve_url(scope, global, win, args.get(2)) else {
+                return;
             };
             let entry = v8::Object::new(scope);
             let uv = v8_str(scope, &next_url);

@@ -46,7 +46,13 @@ impl Page {
         let prev_index = self.history_index;
         self.history_index = target;
         let result = self
-            .navigate_with_wait_post_ref(&url, crate::lifecycle::WaitUntil::Load, "GET", "", "")
+            .navigate_with_wait_post_ref(
+                &url,
+                crate::lifecycle::WaitUntil::Load,
+                "GET_TRAVERSE",
+                "",
+                "",
+            )
             .await;
         if result.is_err() {
             self.history_index = prev_index;
@@ -112,6 +118,80 @@ impl Page {
         }
         self.history.push(url);
         self.history_index = self.history.len() - 1;
+    }
+
+    /// Replace the active session-history entry in place (`history.replaceState`,
+    /// `location.replace`, `<meta http-equiv="refresh">`, or a load-time redirect
+    /// before the outgoing document finished loading per WHATWG HTML §7.4.2).
+    pub fn replace_history(&mut self, url: String) {
+        if url.is_empty() {
+            return;
+        }
+        if self.history.is_empty() {
+            self.history.push(url);
+            self.history_index = 0;
+        } else {
+            let idx = self.history_index.min(self.history.len() - 1);
+            self.history_index = idx;
+            self.history[idx] = url;
+        }
+    }
+
+    /// Update the active cursor slot on a back/forward traversal without
+    /// truncating forward entries.
+    pub(super) fn traverse_history(&mut self, url: String) {
+        if url.is_empty() {
+            return;
+        }
+        if self.history.is_empty() {
+            self.history.push(url);
+            self.history_index = 0;
+        } else if let Some(slot) = self.history.get_mut(self.history_index) {
+            *slot = url;
+        }
+    }
+
+    pub(super) fn commit_navigation_history(&mut self, method: &str) {
+        let url = self.url_string();
+        match method {
+            "GET_REPLACE" => self.replace_history(url),
+            "GET_TRAVERSE" => self.traverse_history(url),
+            _ => self.push_history(url),
+        }
+    }
+
+    /// Reconcile `self.history` and `self.history_index` with the live realm's
+    /// `__diting_history()` stack (`None` entries represent cross-document
+    /// seeded slots whose URLs live in `self.history`).
+    pub(crate) fn sync_history_from_js_entries(
+        &mut self,
+        entries: Vec<Option<String>>,
+        idx: usize,
+        fallback_current_url: &str,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut rebuilt = Vec::with_capacity(entries.len());
+        for (i, item) in entries.into_iter().enumerate() {
+            match item {
+                Some(u) if !u.is_empty() => rebuilt.push(u),
+                _ => {
+                    let preserved = self
+                        .history
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_current_url.to_string());
+                    if !preserved.is_empty() {
+                        rebuilt.push(preserved);
+                    }
+                }
+            }
+        }
+        if !rebuilt.is_empty() {
+            self.history_index = idx.min(rebuilt.len() - 1);
+            self.history = rebuilt;
+        }
     }
 
     /// Move the history cursor without re-navigating; used by

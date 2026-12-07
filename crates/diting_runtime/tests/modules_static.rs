@@ -53,7 +53,10 @@ impl ModuleLoader for TestLoader {
             .get(url.as_str())
             .cloned()
             .ok_or_else(|| ModuleLoaderError::generic(format!("module not found {url}")));
-        ModuleLoadResponse::Sync(code.map(|code| ModuleSource { code }))
+        ModuleLoadResponse::Sync(code.map(|code| ModuleSource {
+            code,
+            module_url_found: None,
+        }))
     }
 }
 

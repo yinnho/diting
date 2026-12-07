@@ -46,7 +46,10 @@ impl ModuleLoader for TestLoader {
             .get(url.as_str())
             .cloned()
             .ok_or_else(|| ModuleLoaderError::generic(format!("module not found {url}")));
-        ModuleLoadResponse::Sync(code.map(|code| ModuleSource { code }))
+        ModuleLoadResponse::Sync(code.map(|code| ModuleSource {
+            code,
+            module_url_found: None,
+        }))
     }
 }
 
@@ -254,6 +257,7 @@ impl Future for GatedLoad {
         if self.gate.get() {
             Poll::Ready(Ok(ModuleSource {
                 code: self.code.clone(),
+                module_url_found: None,
             }))
         } else {
             Poll::Pending

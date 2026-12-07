@@ -399,6 +399,10 @@ pub struct Page {
     /// during `navigate_single` (Chrome preload-scanner pattern), consumed by
     /// `execute_scripts` so CSS and JS never download serially.
     preloaded_scripts: std::collections::HashMap<String, load::PreloadedScript>,
+    /// One-shot Tier-1 HTTP document response handed to Tier-2 on SPA/WAF
+    /// upgrade so `navigate_single` parses the already-downloaded response
+    /// without issuing a duplicate GET.
+    prefetched_document: Option<(String, diting_net::Response)>,
 }
 
 impl Page {
@@ -470,7 +474,18 @@ impl Page {
             throttled_burst_mark: None,
             nav_progress: std::sync::Arc::new(NavProgress::default()),
             preloaded_scripts: std::collections::HashMap::new(),
+            prefetched_document: None,
         }
+    }
+
+    /// Stage an already-fetched Tier-1 HTTP `Response` so the next `GET`
+    /// navigation to `requested_url` reuses it once without a second GET.
+    pub fn set_prefetched_document(
+        &mut self,
+        requested_url: String,
+        response: diting_net::Response,
+    ) {
+        self.prefetched_document = Some((requested_url, response));
     }
 
     /// Share the navigation progress cell with an observer while a

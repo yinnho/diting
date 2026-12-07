@@ -196,7 +196,13 @@ fn structured_clone_rec<'s>(
     value: Local<'s, v8::Value>,
     seen: Local<'_, v8::Map>,
 ) -> Option<Local<'s, v8::Value>> {
-    if value.is_function() || value.is_symbol() {
+    if value.is_function()
+        || value.is_symbol()
+        || value.is_proxy()
+        || value.is_promise()
+        || value.is_weak_map()
+        || value.is_weak_set()
+    {
         throw_dom_exception(
             scope,
             "Failed to execute 'structuredClone': value could not be cloned.",

@@ -136,6 +136,12 @@ pub fn build_browser_for_account(
     Ok(builder.build()?)
 }
 
+/// Shared handle on the process-global cookie jar so Tier-1 HTTP probes and
+/// Tier-2 browser sessions share cookies without double-fetching.
+pub(crate) fn shared_cookie_jar() -> std::sync::Arc<CookieJar> {
+    SHARED_COOKIE_JAR.clone()
+}
+
 /// Test-only handle on the process-global jar — the multi-account isolation
 /// tests assert account jars never leak into it.
 #[cfg(test)]

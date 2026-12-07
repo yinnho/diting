@@ -545,6 +545,11 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
     finalize_media(urls)
 }
 
+enum Tier1Outcome {
+    Served(FetchResponse),
+    Upgrade(Option<diting::diting_net::Response>),
+}
+
 /// Tier 1: fetch via plain HTTP and return if the content is sufficient.
 ///
 /// Returns `None` when the page needs JS rendering (Tier 2). On hard network
@@ -553,6 +558,7 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
 ///
 /// `proxy_url`: the `DITING_PROXY` value, applied when `use_proxy` is set or
 /// the domain is known-blocked (mirrors `build_browser` in `server/browser.rs`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // mirrors build_browser in server/browser.rs — a params struct would split the public API
 pub async fn http_fetch(
     url: &str,
@@ -564,6 +570,28 @@ pub async fn http_fetch(
     max_chars: usize,
     sanitize: bool,
 ) -> Result<Option<FetchResponse>, String> {
+    match http_fetch_inner(
+        url, use_proxy, proxy_url, format, selector, cookies, max_chars, sanitize, false,
+    )
+    .await?
+    {
+        Tier1Outcome::Served(resp) => Ok(Some(resp)),
+        Tier1Outcome::Upgrade(_) => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn http_fetch_inner(
+    url: &str,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+    format: OutputFormat,
+    selector: Option<&str>,
+    cookies: &[String],
+    max_chars: usize,
+    sanitize: bool,
+    share_jar: bool,
+) -> Result<Tier1Outcome, String> {
     let parsed = match url::Url::parse(url) {
         Ok(u) => u,
         Err(e) => return Err(format!("invalid url: {e}")),
@@ -573,9 +601,13 @@ pub async fn http_fetch(
     let use_proxy = use_proxy || crate::config::should_auto_proxy(url);
     let proxy = if use_proxy { proxy_url } else { None };
 
-    let jar = Arc::new(CookieJar::new());
+    let jar = if share_jar {
+        crate::server::shared_cookie_jar()
+    } else {
+        Arc::new(CookieJar::new())
+    };
     // Inject request cookies into the jar (same logic as server::inject_cookies,
-    // but on the standalone jar rather than a Browser).
+    // but on the jar used for Tier 1).
     for c in cookies {
         let (full, anchor) = crate::server::normalize_cookie_entry(c, url);
         if let Ok(anchor_url) = url::Url::parse(&anchor) {
@@ -594,7 +626,7 @@ pub async fn http_fetch(
             resp.status,
             url
         );
-        return Ok(None);
+        return Ok(Tier1Outcome::Upgrade(None));
     }
 
     // Non-HTML → Tier 1 can't render; defer.
@@ -603,7 +635,7 @@ pub async fn http_fetch(
             "http_fetch: non-HTML content-type for {}, deferring to Tier 2",
             url
         );
-        return Ok(None);
+        return Ok(Tier1Outcome::Upgrade(None));
     }
 
     // Antispider redirect → defer (Tier 2 has the challenge-bypass logic).
@@ -617,28 +649,28 @@ pub async fn http_fetch(
             "http_fetch: antispider redirect for {}, deferring to Tier 2",
             url
         );
-        return Ok(None);
+        return Ok(Tier1Outcome::Upgrade(None));
     }
 
     let html = resp.text();
 
-    // Bytedance WAF JS challenge stub → defer (Tier 2 rides out the PoW).
+    // Bytedance WAF JS challenge stub → defer (Tier 2 rides out the PoW on the same response).
     if is_byte_waf_challenge_html(&html) {
         tracing::debug!(
             "http_fetch: byte-WAF challenge stub for {}, deferring to Tier 2",
             url
         );
-        return Ok(None);
+        return Ok(Tier1Outcome::Upgrade(Some(resp)));
     }
 
-    // Insufficient (SPA shell / too short) → defer to JS rendering.
+    // Insufficient (SPA shell / too short) → defer to JS rendering without re-GETting.
     if !is_content_sufficient(&html) {
         tracing::debug!(
             "http_fetch: content insufficient (len={}) for {}, deferring to Tier 2",
             html.len(),
             url
         );
-        return Ok(None);
+        return Ok(Tier1Outcome::Upgrade(Some(resp)));
     }
 
     let title = extract_title(&html);
@@ -679,7 +711,7 @@ pub async fn http_fetch(
             "http_fetch: converted content empty for {}, deferring to Tier 2",
             url
         );
-        return Ok(None);
+        return Ok(Tier1Outcome::Upgrade(Some(resp)));
     }
 
     let (content, truncated) = if max_chars > 0 && content.chars().count() > max_chars {
@@ -707,7 +739,7 @@ pub async fn http_fetch(
         (clean, report)
     };
 
-    Ok(Some(FetchResponse {
+    Ok(Tier1Outcome::Served(FetchResponse {
         url: resp.url.to_string(),
         title,
         content,
@@ -786,6 +818,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
     // tiers (and before the caller's response cache, whose hits never count:
     // a repeat the target never sees costs it nothing).
     crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
+    let mut prefetched_doc: Option<diting::diting_net::Response> = None;
     // Tier 1: HTTP direct (only when not forced to the browser).
     if tier1_eligible(&req) {
         let proxy_url = crate::config::proxy_from_env();
@@ -799,7 +832,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         let t0 = std::time::Instant::now();
         let tier1_res = match tokio::time::timeout(
             std::time::Duration::from_millis(tier1_budget_ms),
-            http_fetch(
+            http_fetch_inner(
                 &req.url,
                 req.use_proxy,
                 proxy_url.as_deref(),
@@ -808,6 +841,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
                 &req.cookies,
                 req.max_chars,
                 req.sanitize,
+                true,
             ),
         )
         .await
@@ -831,27 +865,25 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         }
 
         match tier1_res {
-            Ok(Some(resp)) => {
+            Ok(Tier1Outcome::Served(resp)) => {
                 tracing::info!("smart_fetch: Tier 1 (HTTP) succeeded for {}", req.url);
-                // Redirect hops (#175): robots is decided per fetched URL, so
-                // the walk's final URL (and every observable hop) must pass
-                // the same gate the requested URL passed at the handler — a
-                // redirect from an allowed host onto a disallowed one used
-                // to hand the disallowed content back with a 200.
                 crate::robots::assert_allowed_walk(&resp.url, &resp.redirected_from)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 return Ok(resp);
             }
-            Ok(None) => {
-                tracing::info!("smart_fetch: Tier 1 deferred {} to Tier 2", req.url);
+            Ok(Tier1Outcome::Upgrade(upgraded_resp)) => {
+                prefetched_doc = upgraded_resp;
+                tracing::info!(
+                    "smart_fetch: Tier 1 deferred {} to Tier 2 (reuse_doc={})",
+                    req.url,
+                    prefetched_doc.is_some()
+                );
             }
             Err(e) => {
                 if req.render_tier == RenderTier::Http {
                     return Err(anyhow::Error::msg(e));
                 }
-                // Tier 1 network error — fall through to Tier 2, which may
-                // succeed with different fetch settings (stealth, proxy, etc.).
                 tracing::warn!(
                     "smart_fetch: Tier 1 error for {}: {}, trying Tier 2",
                     req.url,
@@ -865,9 +897,6 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         }
     }
 
-    // render_tier:http is a promise to the caller — pure HTTP, no V8. When
-    // Tier 1 declines, report that instead of silently paying for the
-    // browser tier the caller explicitly opted out of.
     if req.render_tier == RenderTier::Http {
         return Err(anyhow::anyhow!(
             "render_tier=http: {} is not servable over plain HTTP (SPA shell, challenge page, or non-200). Retry with render_tier=auto for JS rendering.",
@@ -875,11 +904,12 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         ));
     }
 
-    // Tier 2: diting browser (existing do_fetch logic, runs on a dedicated
-    // current-thread runtime via spawn_blocking because V8 is !Send — calling
-    // run_on_local_runtime directly from an async context panics).
     tracing::info!("smart_fetch: Tier 2 (browser) for {}", req.url);
-    match tokio::task::spawn_blocking(move || crate::server::do_fetch(req)).await {
+    match tokio::task::spawn_blocking(move || {
+        crate::server::do_fetch_with_prefetch(req, prefetched_doc)
+    })
+    .await
+    {
         // Same redirect-hop re-check as Tier 1 (#175). The browser tier
         // reports no hops, but `resp.url` is the post-redirect effective URL,
         // which is where the content came from.

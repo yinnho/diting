@@ -766,6 +766,71 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
     }
 
     if cache_as_sheet {
+        if let Some(hdrs) =
+            get_prop(scope, parsed, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let ct_raw = get_prop(scope, hdrs, "content-type")
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let essence = ct_raw
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let nosniff = get_prop(scope, hdrs, "x-content-type-options")
+                .filter(|v| !v.is_null_or_undefined())
+                .is_some_and(|v| {
+                    v.to_rust_string_lossy(scope)
+                        .trim()
+                        .eq_ignore_ascii_case("nosniff")
+                });
+            let is_quirks = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|d| {
+                    get_prop(scope, d, "doctype").is_none_or(|dt| dt.is_null_or_undefined())
+                        || get_prop(scope, d, "compatMode")
+                            .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat")
+                });
+            let same_origin = {
+                let final_u = get_prop(scope, parsed, "final_url")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| abs.clone());
+                let loc_u = get_prop(scope, global, "location")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|l| get_prop(scope, l, "href"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                match (url::Url::parse(&final_u), url::Url::parse(&loc_u)) {
+                    (Ok(a), Ok(b)) => a.origin() == b.origin(),
+                    _ => false,
+                }
+            };
+            let mime_ok = if nosniff {
+                essence == "text/css"
+            } else if essence.is_empty()
+                || essence == "text/css"
+                || essence == "application/unknown"
+                || essence == "unknown/unknown"
+            {
+                true
+            } else {
+                is_quirks && same_origin
+            };
+            if !mime_ok {
+                report_sheet_error(
+                    scope,
+                    global,
+                    link,
+                    &abs,
+                    &format!("Refused to apply stylesheet from {abs}: MIME type ({ct_raw}) is not text/css"),
+                );
+                return;
+            }
+        }
         if let Some(body) = get_prop(scope, parsed, "body").filter(|v| !v.is_null_or_undefined()) {
             let cmd = v8_str(scope, "ext_sheet_put");
             let _ = call_global(scope, global, "_domRaw", &[cmd.into(), abs_v.into(), body]);
@@ -899,6 +964,14 @@ fn prepare_stylesheet_link(
             .is_some_and(|v| !v.is_null_or_undefined())
         {
             schedule_link_event(scope, global, link, "load");
+            return;
+        }
+        let rk = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
+        if bodies
+            .get(scope, rk.into())
+            .is_some_and(|v| !v.is_null_or_undefined())
+        {
+            schedule_link_event(scope, global, link, "error");
             return;
         }
     }
