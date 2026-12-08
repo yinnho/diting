@@ -401,6 +401,10 @@ pub struct Page {
     /// `execute_scripts` so CSS and JS never download serially.
     preloaded_scripts:
         std::collections::HashMap<(String, diting_net::ResourceType), load::PreloadedScript>,
+    /// Speculative transitive ES module dependencies discovered as preloaded
+    /// root modules arrive alongside CSS, seeded into the JS module cache
+    /// right before `preload_module_graphs`.
+    preloaded_module_graph: Option<load::PreloadedModuleGraph>,
     /// One-shot Tier-1 HTTP document response handed to Tier-2 on SPA/WAF
     /// upgrade so `navigate_single` parses the already-downloaded response
     /// without issuing a duplicate GET.
@@ -476,6 +480,7 @@ impl Page {
             throttled_burst_mark: None,
             nav_progress: std::sync::Arc::new(NavProgress::default()),
             preloaded_scripts: std::collections::HashMap::new(),
+            preloaded_module_graph: None,
             prefetched_document: None,
         }
     }

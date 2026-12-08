@@ -1526,3 +1526,98 @@ async fn worker_scope_exposes_real_cache_storage() {
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn service_worker_registration_exposes_push_preload_and_sync_managers() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.test/app/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                globalThis.fetch = async () => ({
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => 'application/javascript' },
+                    text: async () => "self.addEventListener('install', () => {});",
+                });
+                const reg = await navigator.serviceWorker.register('/sw.js');
+                const pmIsInstance = reg.pushManager instanceof PushManager;
+                const sub = await reg.pushManager.getSubscription();
+                const perm = await reg.pushManager.permissionState();
+                let subErr = null;
+                try {
+                    await reg.pushManager.subscribe({ userVisibleOnly: true });
+                } catch (e) {
+                    subErr = e.name;
+                }
+
+                const npIsInstance = reg.navigationPreload instanceof NavigationPreloadManager;
+                const npBefore = await reg.navigationPreload.getState();
+                await reg.navigationPreload.enable();
+                await reg.navigationPreload.setHeaderValue('custom-val');
+                const npAfter = await reg.navigationPreload.getState();
+                await reg.navigationPreload.disable();
+                const npDisabled = await reg.navigationPreload.getState();
+
+                const syncIsInstance = reg.sync instanceof SyncManager;
+                await reg.sync.register('sync-orders');
+                const syncTags = await reg.sync.getTags();
+
+                const psyncIsInstance = reg.periodicSync instanceof PeriodicSyncManager;
+                await reg.periodicSync.register('refresh-feed', { minInterval: 60000 });
+                const psyncBefore = await reg.periodicSync.getTags();
+                await reg.periodicSync.unregister('refresh-feed');
+                const psyncAfter = await reg.periodicSync.getTags();
+
+                const notifs = await reg.getNotifications();
+                let notifErr = null;
+                try {
+                    await reg.showNotification('Hi');
+                } catch (e) {
+                    notifErr = e.name;
+                }
+
+                return {
+                    pmIsInstance,
+                    sub,
+                    perm,
+                    subErr,
+                    npIsInstance,
+                    npBefore,
+                    npAfter,
+                    npDisabled,
+                    syncIsInstance,
+                    syncTags,
+                    psyncIsInstance,
+                    psyncBefore,
+                    psyncAfter,
+                    notifsLen: notifs.length,
+                    notifErr,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "pmIsInstance": true,
+            "sub": null,
+            "perm": "prompt",
+            "subErr": "NotAllowedError",
+            "npIsInstance": true,
+            "npBefore": { "enabled": false, "headerValue": "true" },
+            "npAfter": { "enabled": true, "headerValue": "custom-val" },
+            "npDisabled": { "enabled": false, "headerValue": "custom-val" },
+            "syncIsInstance": true,
+            "syncTags": ["sync-orders"],
+            "psyncIsInstance": true,
+            "psyncBefore": ["refresh-feed"],
+            "psyncAfter": [],
+            "notifsLen": 0,
+            "notifErr": "TypeError",
+        })
+    );
+}

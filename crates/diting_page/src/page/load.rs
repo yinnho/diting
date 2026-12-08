@@ -293,6 +293,40 @@ pub(super) fn collect_preload_script_urls(
     out
 }
 
+/// Parse and merge all inline `<script type="importmap">` declarations in the
+/// document (HTML §4.12.1.1) so both inline-module preload hints and recursive
+/// background ES module preloading can resolve bare specifiers before V8 runs.
+pub(super) fn extract_document_import_map(
+    dom: &DomTree,
+    doc_base: Option<&Url>,
+) -> Arc<diting_js::ImportMap> {
+    let mut import_map = diting_js::ImportMap::default();
+    let Some(base_str) = doc_base.map(Url::as_str) else {
+        return Arc::new(import_map);
+    };
+    for nid in dom.query_selector_all("script").unwrap_or_default() {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        if node.get_attribute("src").is_some() {
+            continue;
+        }
+        let classified = diting_js::module_loader::classify_script_attributes(
+            node.get_attribute("type"),
+            node.get_attribute("language"),
+            node.get_attribute("for"),
+            node.get_attribute("event"),
+        );
+        if classified == "importmap" {
+            let raw = dom.text_content(nid);
+            if let Ok(parsed) = diting_js::ImportMap::parse(&raw, base_str) {
+                import_map.merge(parsed);
+            }
+        }
+    }
+    Arc::new(import_map)
+}
+
 /// Collect resolved HTTP(S) URLs for top-level static `import`/`export ... from`
 /// specifiers inside inline `<script type="module">` blocks, resolving bare
 /// specifiers through the document's `<script type="importmap">` declarations.
@@ -306,35 +340,27 @@ pub(super) fn collect_inline_module_import_urls(
     let Some(base) = doc_base.or(page_url) else {
         return Vec::new();
     };
-    let base_str = base.as_str();
+    let import_map = extract_document_import_map(dom, Some(base));
     let scripts = dom.query_selector_all("script").unwrap_or_default();
-    let mut import_map = diting_js::ImportMap::default();
     let mut inline_modules: Vec<(String, Option<String>)> = Vec::new();
     for nid in scripts {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
+        if node.get_attribute("src").is_some() {
+            continue;
+        }
         let classified = diting_js::module_loader::classify_script_attributes(
             node.get_attribute("type"),
             node.get_attribute("language"),
             node.get_attribute("for"),
             node.get_attribute("event"),
         );
-        match classified {
-            "importmap" if node.get_attribute("src").is_none() => {
-                let raw = dom.text_content(nid);
-                if let Ok(parsed) = diting_js::ImportMap::parse(&raw, base_str) {
-                    import_map.merge(parsed);
-                }
+        if classified == "module" {
+            let raw = dom.text_content(nid);
+            if !raw.trim().is_empty() {
+                inline_modules.push((raw, node.get_attribute("crossorigin").map(str::to_string)));
             }
-            "module" if node.get_attribute("src").is_none() => {
-                let raw = dom.text_content(nid);
-                if !raw.trim().is_empty() {
-                    inline_modules
-                        .push((raw, node.get_attribute("crossorigin").map(str::to_string)));
-                }
-            }
-            _ => {}
         }
     }
     if inline_modules.is_empty() {
@@ -448,7 +474,7 @@ fn skip_js_template_literal(src: &[u8], start: usize) -> usize {
 /// module specifiers inside inline `<script type="module">` blocks. Skips comments,
 /// string literals, template literals, dynamic `import(...)`, and `import.meta`.
 pub(super) fn extract_static_module_specifiers(source: &str) -> Vec<String> {
-    const MAX_SPECS: usize = 32;
+    const MAX_SPECS: usize = 128;
     let b = source.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -501,7 +527,7 @@ pub(super) fn extract_static_module_specifiers(source: &str) -> Vec<String> {
                         // Scan `import <bindings> from "spec"` or `export <bindings> from "spec"`.
                         let mut brace_depth = 0usize;
                         let mut scanned = 0usize;
-                        while cur < b.len() && scanned < 256 {
+                        while cur < b.len() && scanned < 1024 {
                             cur = skip_js_ws_and_comments(b, cur);
                             if cur >= b.len() {
                                 break;
@@ -621,6 +647,190 @@ impl Drop for PreloadedScript {
     }
 }
 
+/// A speculatively preloaded transitive ES module ready to seed into
+/// `JsRuntime`'s module source cache before `preload_module_graphs`.
+pub(super) struct PreloadedModuleEntry {
+    pub(super) final_url: String,
+    pub(super) content_type: String,
+    pub(super) code: String,
+}
+
+struct PreloadedModuleGraphInner {
+    page_url: Option<Url>,
+    import_map: Arc<diting_js::ImportMap>,
+    blocked_patterns: Arc<Vec<String>>,
+    transport: SubresourceTransport,
+    budget_ms: u64,
+    sem: Arc<tokio::sync::Semaphore>,
+    seen: std::sync::Mutex<HashSet<String>>,
+    completed: std::sync::Mutex<HashMap<String, PreloadedModuleEntry>>,
+    handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    aborted: std::sync::atomic::AtomicBool,
+}
+
+/// Bounded speculative background fetcher for transitive static ES module
+/// imports discovered as root modules finish downloading alongside CSS.
+/// Aborts all spawned tasks on drop or drain so cancelled navigations never
+/// leak tasks or race with `preload_module_graphs`.
+pub(super) struct PreloadedModuleGraph {
+    inner: Arc<PreloadedModuleGraphInner>,
+}
+
+impl PreloadedModuleGraph {
+    pub(super) fn new(
+        page_url: Option<Url>,
+        import_map: Arc<diting_js::ImportMap>,
+        blocked_patterns: Vec<String>,
+        transport: SubresourceTransport,
+        budget_ms: u64,
+        sem: Arc<tokio::sync::Semaphore>,
+        initial_urls: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let seen: HashSet<String> = initial_urls.into_iter().collect();
+        Self {
+            inner: Arc::new(PreloadedModuleGraphInner {
+                page_url,
+                import_map,
+                blocked_patterns: Arc::new(blocked_patterns),
+                transport,
+                budget_ms,
+                sem,
+                seen: std::sync::Mutex::new(seen),
+                completed: std::sync::Mutex::new(HashMap::new()),
+                handles: std::sync::Mutex::new(Vec::new()),
+                aborted: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub(super) fn drain_completed(&self) -> HashMap<String, PreloadedModuleEntry> {
+        self.abort_all();
+        self.inner
+            .completed
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map))
+            .unwrap_or_default()
+    }
+
+    fn abort_all(&self) {
+        self.inner
+            .aborted
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut handles) = self.inner.handles.lock() {
+            for h in handles.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+impl Drop for PreloadedModuleGraph {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+fn spawn_transitive_module_deps(
+    inner: &Arc<PreloadedModuleGraphInner>,
+    base_url: &Url,
+    source: &str,
+    depth: usize,
+) {
+    const MAX_DEPTH: usize = 8;
+    const MAX_TRANSITIVE_MODULES: usize = 128;
+    if depth >= MAX_DEPTH || inner.aborted.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let referrer = base_url.to_string();
+    for spec in extract_static_module_specifiers(source) {
+        let Ok(resolved) = inner.import_map.resolve_readonly(&spec, base_url) else {
+            continue;
+        };
+        if !matches!(resolved.scheme(), "http" | "https") {
+            continue;
+        }
+        let full_url = resolved.to_string();
+        if !subresource_allowed(inner.page_url.as_ref(), &full_url)
+            || inner
+                .blocked_patterns
+                .iter()
+                .any(|p| diting_net::url_pattern_matches(p, &full_url))
+        {
+            continue;
+        }
+        let allowed_new = inner
+            .seen
+            .lock()
+            .map(|mut s| s.len() < MAX_TRANSITIVE_MODULES && s.insert(full_url.clone()))
+            .unwrap_or(false);
+        if !allowed_new {
+            continue;
+        }
+        let inner_bg = inner.clone();
+        let ref_bg = referrer.clone();
+        let handle = tokio::spawn(async move {
+            let Ok(_permit) = inner_bg.sem.clone().acquire_owned().await else {
+                return;
+            };
+            if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let fetched = tokio::time::timeout(
+                tokio::time::Duration::from_millis(inner_bg.budget_ms),
+                inner_bg.transport.fetch(
+                    &resolved,
+                    ResourceType::ModuleScript,
+                    Some(&ref_bg),
+                    false,
+                ),
+            )
+            .await;
+            let Ok(Ok(resp)) = fetched else {
+                return;
+            };
+            if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire)
+                || !(200..=299).contains(&resp.status)
+            {
+                return;
+            }
+            let content_type = resp.content_type().unwrap_or("").to_string();
+            if !diting_js::module_loader::is_javascript_mime_essence(&content_type) {
+                return;
+            }
+            let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+            let final_url = resp.url.to_string();
+            if let Ok(mut done) = inner_bg.completed.lock() {
+                done.insert(
+                    full_url,
+                    PreloadedModuleEntry {
+                        final_url: final_url.clone(),
+                        content_type: content_type.clone(),
+                        code: code.clone(),
+                    },
+                );
+                if final_url != resolved.as_str() {
+                    done.entry(final_url.clone())
+                        .or_insert(PreloadedModuleEntry {
+                            final_url,
+                            content_type,
+                            code: code.clone(),
+                        });
+                }
+            }
+            spawn_transitive_module_deps(&inner_bg, &resp.url, &code, depth + 1);
+        });
+        if let Ok(mut handles) = inner.handles.lock() {
+            if inner.aborted.load(std::sync::atomic::Ordering::Acquire) {
+                handle.abort();
+            } else {
+                handles.push(handle);
+            }
+        } else {
+            handle.abort();
+        }
+    }
+}
+
 /// Spawn background prefetches for external `<script src>` bodies in parallel
 /// with stylesheet fetches, without blocking document commit. Shares `sem` with
 /// render-blocking stylesheet fetches (which pre-claim permits first) so cold
@@ -633,6 +843,7 @@ pub(super) fn spawn_script_prefetches(
     doc_referrer: Option<String>,
     budget_ms: u64,
     sem: Arc<tokio::sync::Semaphore>,
+    module_graph: Option<&PreloadedModuleGraph>,
 ) -> HashMap<(String, ResourceType), PreloadedScript> {
     if urls.is_empty() || transport.callbacks.intercept_tx().is_some() {
         return HashMap::new();
@@ -643,6 +854,11 @@ pub(super) fn spawn_script_prefetches(
         let doc_referrer = doc_referrer.clone();
         let pre_permit = sem.clone().try_acquire_owned().ok();
         let sem = sem.clone();
+        let graph_bg = if resource_type == ResourceType::ModuleScript {
+            module_graph.map(|g| g.inner.clone())
+        } else {
+            None
+        };
         let key = (url_str.clone(), resource_type);
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_bg = started.clone();
@@ -675,6 +891,16 @@ pub(super) fn spawn_script_prefetches(
                     } else {
                         rt_t0.elapsed().as_secs_f64() * 1000.0
                     };
+                    if let Some(graph) = graph_bg {
+                        if (200..=299).contains(&resp.status)
+                            && diting_js::module_loader::is_javascript_mime_essence(
+                                resp.content_type().unwrap_or(""),
+                            )
+                        {
+                            let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                            spawn_transitive_module_deps(&graph, &resp.url, &code, 0);
+                        }
+                    }
                     PreloadOutcome::Ok(Box::new(resp), dur_ms)
                 }
                 Ok(Err(e)) => PreloadOutcome::Failed(e.to_string()),
@@ -1258,6 +1484,7 @@ body { margin: 0; }"#;
             None,
             2_000,
             sem,
+            None,
         );
         let handle = map
             .remove(&(dead_url, ResourceType::Script))
@@ -1267,5 +1494,112 @@ body { margin: 0; }"#;
             matches!(outcome, PreloadOutcome::Failed(_)),
             "expected PreloadOutcome::Failed so execute_scripts skips duplicate fetch"
         );
+    }
+
+    #[test]
+    fn round37_preloaded_module_graph_recursively_prefetches_static_imports_via_importmap() {
+        let _env_guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body = match path {
+                            "/app.js" => "import 'lib';",
+                            "/lib-v1.js" => "export { helper } from './util.js';",
+                            "/util.js" => "export const helper = 42;",
+                            _ => "",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/javascript\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let page_url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+            let html = r#"<!doctype html><html><head>
+                <script type="importmap">{"imports":{"lib":"/lib-v1.js"}}</script>
+                <script type="module" src="/app.js"></script>
+            </head><body></body></html>"#;
+            let dom = diting_dom::parse_html(html);
+            let import_map = extract_document_import_map(&dom, Some(&page_url));
+            let urls =
+                collect_preload_script_urls(&dom, Some(&page_url), Some(&page_url), |_| false);
+            let transport = SubresourceTransport {
+                client: Arc::new(diting_net::HttpClient::new()),
+                callbacks: Arc::new(diting_net::CallbackRegistry::new()),
+            };
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let graph = PreloadedModuleGraph::new(
+                Some(page_url.clone()),
+                import_map,
+                Vec::new(),
+                transport.clone(),
+                5_000,
+                sem.clone(),
+                urls.iter().map(|(u, _)| u.clone()),
+            );
+            let mut map = spawn_script_prefetches(
+                urls,
+                transport,
+                Some(page_url.to_string()),
+                5_000,
+                sem,
+                Some(&graph),
+            );
+            let app_url = format!("http://127.0.0.1:{port}/app.js");
+            let lib_url = format!("http://127.0.0.1:{port}/lib-v1.js");
+            let util_url = format!("http://127.0.0.1:{port}/util.js");
+            let root_out = map
+                .remove(&(app_url, ResourceType::ModuleScript))
+                .expect("root handle")
+                .finish()
+                .await;
+            assert!(matches!(root_out, PreloadOutcome::Ok(_, _)));
+            let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(3);
+            let completed = loop {
+                let ready = {
+                    let done = graph.inner.completed.lock().unwrap();
+                    done.contains_key(&lib_url) && done.contains_key(&util_url)
+                };
+                if ready {
+                    break graph.drain_completed();
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for recursive module preload"
+                );
+                tokio::time::sleep(tokio::time::Duration::from_millis(15)).await;
+            };
+            assert!(completed[&lib_url].code.contains("./util.js"));
+            assert!(completed[&util_url].code.contains("42"));
+            server.abort();
+        });
+        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
     }
 }

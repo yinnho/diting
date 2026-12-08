@@ -545,6 +545,98 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
     finalize_media(urls)
 }
 
+fn iframe_elem_hidden(el: &crate::htmlq::Element) -> bool {
+    if el.attr("hidden").is_some() {
+        return true;
+    }
+    if el
+        .attr("aria-hidden")
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if ["width", "height"].into_iter().any(|attr| {
+        el.attr(attr)
+            .map(str::trim)
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("0px"))
+    }) {
+        return true;
+    }
+    if let Some(style) = el.attr("style") {
+        for decl in style.split(';') {
+            let Some((prop, val)) = decl.split_once(':') else {
+                continue;
+            };
+            let prop = prop.trim();
+            let val = val
+                .trim()
+                .trim_end_matches("!important")
+                .trim()
+                .to_ascii_lowercase();
+            if (prop.eq_ignore_ascii_case("display") && val == "none")
+                || (prop.eq_ignore_ascii_case("visibility")
+                    && matches!(val.as_str(), "hidden" | "collapse"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when `html` contains a visible `<iframe>` whose content belongs to this
+/// document (same-origin `src` or non-empty `srcdoc`) and cannot be fetched or
+/// rendered by plain-HTTP Tier 1. Cross-origin ad/video/tracker iframes and
+/// hidden/0x0 iframes remain eligible for Tier 1.
+pub(crate) fn has_embedded_same_origin_iframe(html: &str, page_url: &url::Url) -> bool {
+    if !html
+        .as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"<iframe"))
+    {
+        return false;
+    }
+    let doc = crate::htmlq::Html::parse_document(html);
+    let Ok(sel) = crate::htmlq::Selector::parse("iframe") else {
+        return false;
+    };
+    let base = crate::html_md::effective_document_base(&doc, Some(page_url))
+        .unwrap_or_else(|| page_url.clone());
+    let page_origin = page_url.origin();
+    for el in doc.select(&sel) {
+        let v = el.value();
+        if iframe_elem_hidden(v) {
+            continue;
+        }
+        if el.ancestors().any(|anc| {
+            anc.value().as_element().is_some_and(|ae| {
+                matches!(ae.name(), "noscript" | "template") || iframe_elem_hidden(ae)
+            })
+        }) {
+            continue;
+        }
+        if v.attr("srcdoc").is_some_and(|s| !s.trim().is_empty()) {
+            return true;
+        }
+        if let Some(raw_src) = v.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_src.eq_ignore_ascii_case("about:blank")
+                || raw_src
+                    .get(..11)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
+            {
+                continue;
+            }
+            if let Ok(resolved) = base.join(raw_src) {
+                if matches!(resolved.scheme(), "http" | "https") && resolved.origin() == page_origin
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 enum Tier1Outcome {
     Served(FetchResponse),
     Upgrade(Option<diting::diting_net::Response>),
@@ -571,7 +663,7 @@ pub async fn http_fetch(
     sanitize: bool,
 ) -> Result<Option<FetchResponse>, String> {
     match http_fetch_inner(
-        url, use_proxy, proxy_url, format, selector, cookies, max_chars, sanitize, false,
+        url, use_proxy, proxy_url, format, selector, cookies, max_chars, sanitize, false, true,
     )
     .await?
     {
@@ -591,6 +683,7 @@ async fn http_fetch_inner(
     max_chars: usize,
     sanitize: bool,
     share_jar: bool,
+    defer_for_iframes: bool,
 ) -> Result<Tier1Outcome, String> {
     let parsed = match url::Url::parse(url) {
         Ok(u) => u,
@@ -668,6 +761,16 @@ async fn http_fetch_inner(
         tracing::debug!(
             "http_fetch: content insufficient (len={}) for {}, deferring to Tier 2",
             html.len(),
+            url
+        );
+        return Ok(Tier1Outcome::Upgrade(Some(resp)));
+    }
+
+    // Embedded same-origin / srcdoc iframe → Tier 1 never fetches subframes;
+    // hand the prefetched document to Tier 2 without a duplicate main GET.
+    if defer_for_iframes && has_embedded_same_origin_iframe(&html, &resp.url) {
+        tracing::debug!(
+            "http_fetch: same-origin/srcdoc iframe in {}, deferring to Tier 2",
             url
         );
         return Ok(Tier1Outcome::Upgrade(Some(resp)));
@@ -842,6 +945,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
                 req.max_chars,
                 req.sanitize,
                 true,
+                req.render_tier != RenderTier::Http,
             ),
         )
         .await
@@ -1051,6 +1155,30 @@ mod tests {
         // Very little visible text — looks like a challenge stub.
         let html = "<html><body>ok</body></html>";
         assert!(!is_content_sufficient(html));
+    }
+
+    #[test]
+    fn round37_same_origin_and_srcdoc_iframes_defer_tier1() {
+        let base = url::Url::parse("https://docs.example.test/pages/iframes/").unwrap();
+        assert!(has_embedded_same_origin_iframe(
+            r#"<html><body><iframe src="frames/list.html"></iframe></body></html>"#,
+            &base,
+        ));
+        assert!(has_embedded_same_origin_iframe(
+            r#"<html><body><iframe srcdoc="<p>embedded</p>"></iframe></body></html>"#,
+            &base,
+        ));
+        // Cross-origin embeds (YouTube, GTM, ads) and hidden/0x0 iframes stay on Tier 1.
+        assert!(!has_embedded_same_origin_iframe(
+            r#"<html><body>
+                <iframe src="https://www.youtube.com/embed/abc"></iframe>
+                <noscript><iframe src="/pixel.html"></iframe></noscript>
+                <iframe src="/zero.html" width="0" height="0"></iframe>
+                <iframe src="/hidden.html" style="display: none !important"></iframe>
+                <iframe src="about:blank"></iframe>
+            </body></html>"#,
+            &base,
+        ));
     }
 
     // ---- is_antispider_url ----

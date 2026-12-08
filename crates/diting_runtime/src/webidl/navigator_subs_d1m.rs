@@ -123,6 +123,8 @@ pub(super) fn make_sw_registration<'s>(
     set_prop(scope, obj, "addEventListener", f_add.into());
     set_prop(scope, obj, "removeEventListener", f_rem.into());
     set_prop(scope, obj, "dispatchEvent", f_dis.into());
+    let global = scope.get_current_context().global(scope);
+    super::service_worker_fetch_d2::attach_sw_reg_managers(scope, global, obj);
     obj
 }
 

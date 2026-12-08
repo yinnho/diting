@@ -9,7 +9,7 @@ use super::convert::throw_type_error;
 use super::domcore_node_d2::ops_obj;
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize_window::{make_native_fn, RawCb};
-use super::navigator_subs_d1m::new_dom_exception;
+use super::navigator_subs_d1m::{new_dom_exception, promise_reject, promise_resolve};
 use super::service_worker_d2::{
     clear_inflight_register, create_reg_and_sw_objects, def_own_val, dispatch_wself_event,
     ensure_sw_state, make_extendable_event, peek_sw_state, set_sw_state_prop,
@@ -17,7 +17,7 @@ use super::service_worker_d2::{
     RE_WSELF, ST_CONTROLLER, ST_INFLIGHT, ST_INTERNAL_DEPTH, ST_REGS,
 };
 
-pub(crate) fn service_worker_fetch_d2_external_refs() -> [RawCb; 9] {
+pub(crate) fn service_worker_fetch_d2_external_refs() -> [RawCb; 10] {
     [
         cb_sw_body_ok,
         cb_sw_body_err,
@@ -28,6 +28,7 @@ pub(crate) fn service_worker_fetch_d2_external_refs() -> [RawCb; 9] {
         cb_sw_respond_with,
         cb_sw_fetch_ok,
         cb_sw_fetch_err,
+        cb_sw_mgr_method,
     ]
 }
 
@@ -540,4 +541,305 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         }
     }
     Some(chained)
+}
+
+fn iface_proto_or_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    iface: &str,
+) -> Local<'s, v8::Value> {
+    get_prop(scope, global, iface)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            get_prop(scope, global, "Object")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+        })
+        .unwrap_or_else(|| v8::null(scope).into())
+}
+
+fn mk_mgr_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    arity: i32,
+    kind: i32,
+    state: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Function>> {
+    let ctx = v8::Array::new(scope, 2);
+    let kv = v8::Integer::new(scope, kind);
+    ctx.set_index(scope, 0, kv.into());
+    ctx.set_index(scope, 1, state);
+    make_native_fn(scope, cb_sw_mgr_method, name, arity, Some(ctx.into()))
+}
+
+fn reject_type_err<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    msg: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let mv = v8_str(scope, msg);
+    let err: Local<v8::Value> = get_prop(scope, global, "TypeError")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|c| c.new_instance(scope, &[mv.into()]))
+        .map(Into::into)
+        .unwrap_or_else(|| v8::Exception::type_error(scope, mv));
+    promise_reject(scope, global, err)
+}
+
+fn read_notif_perm<'s>(scope: &mut v8::PinScope<'s, '_>, global: Local<'s, v8::Object>) -> String {
+    get_prop(scope, global, "Notification")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|n| get_prop(scope, n, "permission"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "default".to_string())
+}
+
+unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let kind = ctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let state = ctx
+        .get_index(scope, 1)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+
+    let out = match kind {
+        // PushManager.prototype.getSubscription()
+        0 => {
+            let nv = v8::null(scope);
+            promise_resolve(scope, global, nv.into())
+        }
+        // PushManager.prototype.permissionState(options?)
+        1 => {
+            let st_s = match read_notif_perm(scope, global).as_str() {
+                "granted" => "granted",
+                "denied" => "denied",
+                _ => "prompt",
+            };
+            let sv = v8_str(scope, st_s);
+            promise_resolve(scope, global, sv.into())
+        }
+        // PushManager.prototype.subscribe(options?)
+        2 => {
+            let err = new_dom_exception(
+                scope,
+                global,
+                "Registration failed - permission denied",
+                Some("NotAllowedError"),
+            );
+            promise_reject(scope, global, err)
+        }
+        // NavigationPreloadManager.prototype.enable() / disable()
+        3 | 4 => {
+            if let Ok(arr) = Local::<v8::Array>::try_from(state) {
+                let bv = v8::Boolean::new(scope, kind == 3);
+                arr.set_index(scope, 0, bv.into());
+            }
+            let u = v8::undefined(scope);
+            promise_resolve(scope, global, u.into())
+        }
+        // NavigationPreloadManager.prototype.setHeaderValue(value)
+        5 => {
+            if args.length() < 1 {
+                reject_type_err(
+                    scope,
+                    global,
+                    "Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': 1 argument required, but only 0 present.",
+                )
+            } else {
+                let val = args.get(0).to_rust_string_lossy(scope);
+                if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+                    reject_type_err(
+                        scope,
+                        global,
+                        "Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': Invalid header value.",
+                    )
+                } else {
+                    if let Ok(arr) = Local::<v8::Array>::try_from(state) {
+                        let sv = v8_str(scope, &val);
+                        arr.set_index(scope, 1, sv.into());
+                    }
+                    let u = v8::undefined(scope);
+                    promise_resolve(scope, global, u.into())
+                }
+            }
+        }
+        // NavigationPreloadManager.prototype.getState()
+        6 => {
+            let res = v8::Object::new(scope);
+            let (en, hv) = match Local::<v8::Array>::try_from(state) {
+                Ok(arr) => {
+                    let en = arr
+                        .get_index(scope, 0)
+                        .map(|v| v.boolean_value(scope))
+                        .unwrap_or(false);
+                    let hv = arr
+                        .get_index(scope, 1)
+                        .filter(|v| v.is_string())
+                        .unwrap_or_else(|| v8_str(scope, "true").into());
+                    (en, hv)
+                }
+                Err(_) => (false, v8_str(scope, "true").into()),
+            };
+            let bv = v8::Boolean::new(scope, en);
+            set_prop(scope, res, "enabled", bv.into());
+            set_prop(scope, res, "headerValue", hv);
+            promise_resolve(scope, global, res.into())
+        }
+        // SyncManager.register(tag) / PeriodicSyncManager.register(tag, options?)
+        7 => {
+            if args.length() < 1 {
+                reject_type_err(
+                    scope,
+                    global,
+                    "Failed to execute 'register': 1 argument required, but only 0 present.",
+                )
+            } else {
+                let tag = args.get(0).to_rust_string_lossy(scope);
+                if let Ok(set) = Local::<v8::Set>::try_from(state) {
+                    let tv = v8_str(scope, &tag);
+                    let _ = set.add(scope, tv.into());
+                }
+                let u = v8::undefined(scope);
+                promise_resolve(scope, global, u.into())
+            }
+        }
+        // SyncManager.getTags() / PeriodicSyncManager.getTags()
+        8 => {
+            let arr = match Local::<v8::Set>::try_from(state) {
+                Ok(set) => set.as_array(scope),
+                Err(_) => v8::Array::new(scope, 0),
+            };
+            promise_resolve(scope, global, arr.into())
+        }
+        // PeriodicSyncManager.unregister(tag)
+        9 => {
+            if args.length() < 1 {
+                reject_type_err(
+                    scope,
+                    global,
+                    "Failed to execute 'unregister' on 'PeriodicSyncManager': 1 argument required, but only 0 present.",
+                )
+            } else {
+                let tag = args.get(0).to_rust_string_lossy(scope);
+                if let Ok(set) = Local::<v8::Set>::try_from(state) {
+                    let tv = v8_str(scope, &tag);
+                    let _ = set.delete(scope, tv.into());
+                }
+                let u = v8::undefined(scope);
+                promise_resolve(scope, global, u.into())
+            }
+        }
+        // ServiceWorkerRegistration.prototype.getNotifications(filter?)
+        10 => {
+            let arr = v8::Array::new(scope, 0);
+            promise_resolve(scope, global, arr.into())
+        }
+        // ServiceWorkerRegistration.prototype.showNotification(title, options?)
+        11 => {
+            if args.length() < 1 {
+                reject_type_err(
+                    scope,
+                    global,
+                    "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present.",
+                )
+            } else if read_notif_perm(scope, global) == "granted" {
+                let u = v8::undefined(scope);
+                promise_resolve(scope, global, u.into())
+            } else {
+                reject_type_err(
+                    scope,
+                    global,
+                    "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin.",
+                )
+            }
+        }
+        _ => None,
+    };
+    if let Some(p) = out {
+        rv.set(p);
+    }
+}
+
+/// Wire standard W3C sub-managers (`pushManager`, `navigationPreload`, `sync`,
+/// `periodicSync`) and notification methods (`getNotifications`,
+/// `showNotification`) onto a `ServiceWorkerRegistration` instance so Push/FCM/
+/// Workbox/CleverTap/OneSignal SDKs never crash on `undefined` stub getters.
+pub(super) fn attach_sw_reg_managers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    reg_obj: Local<'s, v8::Object>,
+) {
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+
+    let pm_proto = iface_proto_or_obj(scope, global, "PushManager");
+    let pm = v8::Object::with_prototype_and_properties(scope, pm_proto, &[], &[]);
+    for (name, arity, kind) in [
+        ("getSubscription", 0, 0),
+        ("permissionState", 0, 1),
+        ("subscribe", 0, 2),
+    ] {
+        if let Some(f) = mk_mgr_fn(scope, name, arity, kind, undef) {
+            def_own_val(scope, pm, name, f.into(), true);
+        }
+    }
+    def_own_val(scope, reg_obj, "pushManager", pm.into(), true);
+
+    let np_state = v8::Array::new(scope, 2);
+    let fv = v8::Boolean::new(scope, false);
+    let tv = v8_str(scope, "true");
+    np_state.set_index(scope, 0, fv.into());
+    np_state.set_index(scope, 1, tv.into());
+    let np_proto = iface_proto_or_obj(scope, global, "NavigationPreloadManager");
+    let np = v8::Object::with_prototype_and_properties(scope, np_proto, &[], &[]);
+    for (name, arity, kind) in [
+        ("enable", 0, 3),
+        ("disable", 0, 4),
+        ("setHeaderValue", 1, 5),
+        ("getState", 0, 6),
+    ] {
+        if let Some(f) = mk_mgr_fn(scope, name, arity, kind, np_state.into()) {
+            def_own_val(scope, np, name, f.into(), true);
+        }
+    }
+    def_own_val(scope, reg_obj, "navigationPreload", np.into(), true);
+
+    let sync_set = v8::Set::new(scope);
+    let sync_proto = iface_proto_or_obj(scope, global, "SyncManager");
+    let sync_obj = v8::Object::with_prototype_and_properties(scope, sync_proto, &[], &[]);
+    for (name, arity, kind) in [("register", 1, 7), ("getTags", 0, 8)] {
+        if let Some(f) = mk_mgr_fn(scope, name, arity, kind, sync_set.into()) {
+            def_own_val(scope, sync_obj, name, f.into(), true);
+        }
+    }
+    def_own_val(scope, reg_obj, "sync", sync_obj.into(), true);
+
+    let psync_set = v8::Set::new(scope);
+    let psync_proto = iface_proto_or_obj(scope, global, "PeriodicSyncManager");
+    let psync_obj = v8::Object::with_prototype_and_properties(scope, psync_proto, &[], &[]);
+    for (name, arity, kind) in [("register", 1, 7), ("getTags", 0, 8), ("unregister", 1, 9)] {
+        if let Some(f) = mk_mgr_fn(scope, name, arity, kind, psync_set.into()) {
+            def_own_val(scope, psync_obj, name, f.into(), true);
+        }
+    }
+    def_own_val(scope, reg_obj, "periodicSync", psync_obj.into(), true);
+
+    if let Some(f) = mk_mgr_fn(scope, "getNotifications", 0, 10, undef) {
+        def_own_val(scope, reg_obj, "getNotifications", f.into(), true);
+    }
+    if let Some(f) = mk_mgr_fn(scope, "showNotification", 1, 11, undef) {
+        def_own_val(scope, reg_obj, "showNotification", f.into(), true);
+    }
 }

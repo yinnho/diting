@@ -1051,6 +1051,20 @@ impl Page {
                     );
                 }
             }
+            if let Some(graph) = self.preloaded_module_graph.take() {
+                for (url, entry) in graph.drain_completed() {
+                    if !module_sources.contains_key(&url) {
+                        js.seed_module_cache_entry(
+                            url,
+                            entry.final_url,
+                            entry.content_type,
+                            entry.code,
+                        );
+                    }
+                }
+            }
+        } else {
+            self.preloaded_module_graph = None;
         }
         enum PlannedModuleScript {
             External { full_url: String, nid: u32 },

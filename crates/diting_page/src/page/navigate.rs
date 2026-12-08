@@ -1071,13 +1071,32 @@ impl Page {
             }));
         }
 
+        let has_module_preloads = preload_script_urls
+            .iter()
+            .any(|(_, rt)| *rt == diting_net::ResourceType::ModuleScript);
+        let module_graph = if has_module_preloads && transport.callbacks.intercept_tx().is_none() {
+            let import_map = super::load::extract_document_import_map(&dom, Some(&sheet_base));
+            Some(super::load::PreloadedModuleGraph::new(
+                Some(response.url.clone()),
+                import_map,
+                self.blocked_urls.clone(),
+                transport.clone(),
+                30_000,
+                subresource_sem.clone(),
+                preload_script_urls.iter().map(|(u, _)| u.clone()),
+            ))
+        } else {
+            None
+        };
         self.preloaded_scripts = super::load::spawn_script_prefetches(
             preload_script_urls,
             transport,
             doc_referrer,
             30_000,
             subresource_sem,
+            module_graph.as_ref(),
         );
+        self.preloaded_module_graph = module_graph;
 
         let is_quirks_doc = dom.is_quirks();
         let inline_style_imports: Vec<(u32, String)> = dom

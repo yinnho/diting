@@ -1325,6 +1325,7 @@ pub(super) fn create_reg_and_sw_objects<'s>(
     let f_pm = mk_ctx_fn(scope, cb_sw_reg_method, "postMessage", 1, 2, entry.into());
     def_own_val(scope, reg_obj, "update", f_upd.into(), true);
     def_own_val(scope, reg_obj, "unregister", f_unr.into(), true);
+    super::service_worker_fetch_d2::attach_sw_reg_managers(scope, global, reg_obj);
     def_own_val(scope, sw_obj, "postMessage", f_pm.into(), true);
 
     boot_service_worker(scope, global, entry, code)?;
