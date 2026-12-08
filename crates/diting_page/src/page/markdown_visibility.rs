@@ -391,6 +391,20 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             if let Some(block) = item_block {
                 if block {
                     blocks.insert(node);
+                } else if has_style
+                    && !out_of_flow
+                    && !values.display_none
+                    && !values.display_contents
+                    && !values.display_inline
+                    && !values.display_inline_block
+                    && !values.display_inline_container
+                    && !values.display_inline_list_item
+                {
+                    // CSS Display 3 §2.2: a flex-row / inline-grid child whose own
+                    // outer display is block-level (`block`, `flex`, `grid`,
+                    // `table`, `list-item`) remains a distinct block box rather
+                    // than collapsing onto the same line as an adjacent CTA/card.
+                    blocks.insert(node);
                 } else {
                     inline_boundaries.insert(node);
                 }

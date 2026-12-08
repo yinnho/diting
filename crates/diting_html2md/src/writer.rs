@@ -65,6 +65,8 @@ pub(crate) struct Writer<'a> {
     math_end: Option<usize>,
     line_digits: Option<usize>,
     heading: bool,
+    link_card: bool,
+    pending_card_break: bool,
     last_link: usize,
     pending_table_header: Option<crate::table::PendingTableHeader>,
     // Block events in this output buffer, used when finalizing a list item.
@@ -83,6 +85,13 @@ impl<'a> Writer<'a> {
         }
     }
 
+    pub(crate) fn new_link_card() -> Self {
+        Self {
+            link_card: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn merge_child(&mut self, child: &Self) {
         self.last_link = self.last_link.max(child.last_link);
         self.content.merge(&child.content);
@@ -90,6 +99,48 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn heading(&mut self) {
         self.heading = true;
+    }
+
+    pub(crate) fn is_heading(&self) -> bool {
+        self.heading
+    }
+
+    pub(crate) fn is_link_card(&self) -> bool {
+        self.link_card
+    }
+
+    pub(crate) fn has_enclosing_styles(&self) -> bool {
+        !self.desired.is_empty()
+    }
+
+    pub(crate) fn emit_link_card(
+        &mut self,
+        serial: usize,
+        label: &str,
+        href: &str,
+        title: Option<&str>,
+    ) {
+        if label.is_empty() {
+            if !self.heading && !href.trim().starts_with('#') {
+                self.last_link = self.last_link.max(serial);
+                let mut out = String::with_capacity(href.len() + 6);
+                out.push_str("[](");
+                destination(&mut out, href, title);
+                out.push(')');
+                self.block(out.into(), 2, 2);
+            } else {
+                self.boundary(2);
+            }
+            return;
+        }
+        self.last_link = self.last_link.max(serial);
+        let mut out = String::with_capacity(label.len() + href.len() + 8);
+        out.push('[');
+        out.push_str(label);
+        out.push_str("](");
+        destination(&mut out, href, title);
+        out.push(')');
+        self.block(out.into(), 2, 2);
     }
 
     pub(crate) fn in_link(&self) -> bool {
@@ -267,7 +318,7 @@ impl<'a> Writer<'a> {
             if ch.is_ascii_digit() && self.math_end == Some(self.output.len()) {
                 self.output.push_str("<!-- -->");
             }
-            let line_start = self.is_empty() || self.last_char() == Some('\n');
+            let line_start = !self.link_card && (self.is_empty() || self.last_char() == Some('\n'));
             if line_start {
                 self.line_digits = Some(0);
             }
@@ -405,6 +456,17 @@ impl<'a> Writer<'a> {
 
     fn request_boundary(&mut self, lines: usize, structural: bool) {
         self.flush_pending_text();
+        if self.link_card {
+            self.flush_code();
+            self.close_to(0, None);
+            self.flush_spaces(false);
+            self.space = false;
+            self.preserved_spaces.clear();
+            if !self.is_empty() {
+                self.pending_card_break = true;
+            }
+            return;
+        }
         self.has_blocks |= structural && lines > 1;
         self.flush_code();
         self.close_to(0, None);
@@ -417,6 +479,16 @@ impl<'a> Writer<'a> {
         self.content.object();
         self.flush_pending_text();
         self.flush_code();
+        if self.link_card {
+            self.close_to(0, None);
+            self.flush_spaces(false);
+            self.space = false;
+            self.preserved_spaces.clear();
+            if !self.is_empty() {
+                self.pending_card_break = true;
+            }
+            return;
+        }
         self.flush_pending_table_header();
         self.close_to(0, None);
         self.flush_spaces(false);
@@ -511,6 +583,14 @@ impl<'a> Writer<'a> {
     fn prepare_inline(&mut self, next: char) {
         self.flush_pending_table_header();
         self.flush_breaks();
+        if self.pending_card_break {
+            self.pending_card_break = false;
+            self.space = false;
+            self.preserved_spaces.clear();
+            self.close_to(0, Some('<'));
+            self.output.push_str("<br>");
+            self.line_digits = None;
+        }
         let common = self
             .emitted
             .iter()

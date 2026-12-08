@@ -17,6 +17,11 @@ enum Task<'a, Id, Children> {
     Fallback(String, usize),
     PopStyle,
     EndLink(usize),
+    EndLinkCard {
+        serial: usize,
+        href: &'a str,
+        title: Option<&'a str>,
+    },
     EndQuote,
     EndHeading(usize),
     EndList(usize),
@@ -114,6 +119,14 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 }
                 Task::PopStyle => self.writer().pop_style(),
                 Task::EndLink(serial) => self.writer().end_link(serial),
+                Task::EndLinkCard {
+                    serial,
+                    href,
+                    title,
+                } => {
+                    let label = self.take_writer().into_string();
+                    self.writer().emit_link_card(serial, &label, href, title);
+                }
                 Task::EndQuote => {
                     let content = self.take_writer().into_string();
                     let mut quote = String::new();
@@ -403,15 +416,38 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
             "a" => {
                 if let Some(href) = crate::media::link_href(self.dom, node) {
-                    self.serial += 1;
-                    let serial = self.serial;
-                    let style = Style::Link {
-                        serial,
-                        href,
-                        title: self.dom.attribute(node, "title"),
-                    };
-                    if self.writer().push_style(style) {
-                        self.tasks.push(Task::EndLink(serial));
+                    let remaining = self.options.max_depth - depth;
+                    if !self.writer().in_link()
+                        && !self.writer().is_link_card()
+                        && !self.writer().is_heading()
+                        && !self.writer().has_enclosing_styles()
+                        && subtree_is_block_card_link(
+                            self.dom,
+                            node,
+                            remaining,
+                            &self.anchor_targets,
+                        )
+                    {
+                        self.serial += 1;
+                        let serial = self.serial;
+                        let title = self.dom.attribute(node, "title");
+                        self.writers.push(Writer::new_link_card());
+                        self.tasks.push(Task::EndLinkCard {
+                            serial,
+                            href,
+                            title,
+                        });
+                    } else {
+                        self.serial += 1;
+                        let serial = self.serial;
+                        let style = Style::Link {
+                            serial,
+                            href,
+                            title: self.dom.attribute(node, "title"),
+                        };
+                        if self.writer().push_style(style) {
+                            self.tasks.push(Task::EndLink(serial));
+                        }
                     }
                 }
             }
@@ -482,22 +518,27 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 return;
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                let remaining = self.options.max_depth - depth;
-                if subtree_has_nested_heading(self.dom, node, remaining) {
+                if self.writer().is_link_card() {
                     self.writer().boundary(2);
-                    self.emit_own_targets(node);
                     self.tasks.push(Task::Boundary);
-                    self.children(node, depth + 1);
-                    return;
+                } else {
+                    let remaining = self.options.max_depth - depth;
+                    if subtree_has_nested_heading(self.dom, node, remaining) {
+                        self.writer().boundary(2);
+                        self.emit_own_targets(node);
+                        self.tasks.push(Task::Boundary);
+                        self.children(node, depth + 1);
+                        return;
+                    }
+                    if subtree_has_block(self.dom, node, remaining) {
+                        self.html(node, depth, true);
+                        return;
+                    }
+                    self.capture();
+                    self.writer().heading();
+                    self.tasks
+                        .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
                 }
-                if subtree_has_block(self.dom, node, remaining) {
-                    self.html(node, depth, true);
-                    return;
-                }
-                self.capture();
-                self.writer().heading();
-                self.tasks
-                    .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
             }
             "blockquote" => {
                 self.capture();
@@ -897,4 +938,117 @@ fn subtree_has_block<D: Dom + ?Sized>(dom: &D, root: D::NodeId, limit: usize) ->
         pending.push((dom.children(node), depth + 1));
     }
     false
+}
+
+/// HTML5 §4.5.1 allows `<a>` to wrap flow/block content (cards containing
+/// images, headings, badges, and paragraphs). Returns `true` when `root`
+/// wraps at least two block-delimited visible segments without nested complex
+/// containers (`table`, lists, `pre`, `blockquote`, forms, nested links, or
+/// referenced anchor targets), so the converter emits a single CommonMark
+/// `[...<br>...](href)` link instead of exploding one `<a>` into N duplicates.
+fn subtree_is_block_card_link<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    limit: usize,
+    anchor_targets: &crate::anchors::Targets,
+) -> bool {
+    if !anchor_targets.is_empty() && crate::anchors::contains(dom, root, limit, anchor_targets) {
+        return false;
+    }
+    enum Frame<Children> {
+        Children(Children, usize),
+        ExitBlock,
+    }
+    const MAX_VISITS: usize = 512;
+    let mut stack = vec![Frame::Children(dom.children(root), 1)];
+    let mut visits = 0usize;
+    let mut has_block = false;
+    let mut content_segments = 0usize;
+    let mut in_segment = false;
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::ExitBlock => {
+                in_segment = false;
+            }
+            Frame::Children(mut children, depth) => {
+                if depth >= limit {
+                    continue;
+                }
+                let Some(node) = children.next() else {
+                    continue;
+                };
+                stack.push(Frame::Children(children, depth));
+                visits += 1;
+                if visits > MAX_VISITS {
+                    return false;
+                }
+                match dom.node_kind(node) {
+                    NodeKind::Text(text) => {
+                        if text.chars().any(|ch| !crate::writer::is_space(ch)) && !in_segment {
+                            content_segments += 1;
+                            in_segment = true;
+                        }
+                    }
+                    NodeKind::Element(tag) => {
+                        if matches!(
+                            tag,
+                            "head" | "script" | "style" | "noscript" | "template" | "title"
+                        ) || nonrendered_serialized_state(dom, node)
+                        {
+                            continue;
+                        }
+                        if matches!(
+                            tag,
+                            "a" | "table"
+                                | "ul"
+                                | "ol"
+                                | "dl"
+                                | "blockquote"
+                                | "pre"
+                                | "hr"
+                                | "form"
+                                | "details"
+                                | "fieldset"
+                                | "iframe"
+                                | "video"
+                                | "audio"
+                                | "select"
+                                | "textarea"
+                                | "input"
+                                | "button"
+                                | "canvas"
+                                | "math"
+                        ) {
+                            return false;
+                        }
+                        if tag == "br" {
+                            has_block = true;
+                            in_segment = false;
+                            continue;
+                        }
+                        let is_blk = is_block(tag) || dom.has_block_layout(node);
+                        if is_blk {
+                            has_block = true;
+                            in_segment = false;
+                            stack.push(Frame::ExitBlock);
+                        }
+                        if tag == "img" {
+                            if !in_segment {
+                                content_segments += 1;
+                                in_segment = true;
+                            }
+                            continue;
+                        }
+                        stack.push(Frame::Children(dom.children(node), depth + 1));
+                    }
+                    NodeKind::Document => {
+                        stack.push(Frame::Children(dom.children(node), depth + 1));
+                    }
+                    NodeKind::Other => {}
+                }
+            }
+        }
+    }
+    has_block && content_segments >= 2
 }

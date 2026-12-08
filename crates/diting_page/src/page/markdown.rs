@@ -1282,4 +1282,51 @@ mod tests {
             assert!(!md.contains(forbid), "must suppress {forbid:?} in: {md}");
         }
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round27_flex_row_block_outer_children_and_block_card_links() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .cta-row { display: flex; flex-direction: row; gap: 12px; }\
+            .cta-btn { display: flex; align-items: center; }\
+            .chip-row { display: flex; flex-direction: row; gap: 6px; }\
+            .chip-inline { display: inline-flex; }\
+            </style></head><body>\
+            <main>\
+                <div class='cta-row'>\
+                    <a class='cta-btn' href='https://ex.test/products/'>Explore products</a>\
+                    <a class='cta-btn' href='https://ex.test/pricing'>Find your plan</a>\
+                </div>\
+                <div class='chip-row'>\
+                    <span>Alpha</span><span>Beta</span>\
+                    <a class='chip-inline' href='https://ex.test/x'>X</a>\
+                    <a class='chip-inline' href='https://ex.test/y'>Y</a>\
+                </div>\
+                <a href='https://ex.test/shows/demo'>\
+                    <div>16</div>\
+                    <h3>Demo Show</h3>\
+                    <p>Full episode overview.</p>\
+                </a>\
+            </main>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains(
+                "[Explore products](https://ex.test/products/)\n\n[Find your plan](https://ex.test/pricing)"
+            ),
+            "display:flex children in flex-row must preserve block boundaries: {md}"
+        );
+        assert!(
+            md.contains("Alpha Beta [X](https://ex.test/x) [Y](https://ex.test/y)"),
+            "inline / inline-flex children in flex-row must stay inline space-separated: {md}"
+        );
+        assert!(
+            md.contains("[16<br>Demo Show<br>Full episode overview.](https://ex.test/shows/demo)"),
+            "HTML5 block card link must emit one CommonMark link with <br>: {md}"
+        );
+    }
 }

@@ -304,3 +304,42 @@ fn pending_table_header_flushes_before_intervening_sections_and_empty_blocks() {
         "| Col1 | Col2 |\n| --- | --- |\n\n|  |  |\n| --- | --- |\n| left | right |"
     );
 }
+
+#[test]
+fn html5_block_card_links_stay_single_link_with_br_separators() {
+    let card = md("<a href='https://ex.test/show/1'>\
+            <div>12</div>\
+            <div><img src='https://ex.test/poster.webp' alt='Poster'></div>\
+            <h3>The Voice</h3>\
+            <p>A <strong>great</strong> show.</p>\
+            <div><img src='https://ex.test/play.svg' alt=''></div>\
+         </a>\
+         <a href='https://ex.test/show/2' title='Second'>\
+            <h3>Second Show</h3>\
+            <p>More details</p>\
+         </a>");
+    assert_eq!(
+        card,
+        "[12<br>![Poster](https://ex.test/poster.webp)<br>The Voice<br>A **great** show.<br>![](https://ex.test/play.svg)](https://ex.test/show/1)\n\n\
+         [Second Show<br>More details](https://ex.test/show/2 \"Second\")"
+    );
+
+    // Single-heading wrapper keeps ATX heading syntax instead of flattening.
+    assert_eq!(
+        md("<a href='/post'><div><h2>Standalone Heading</h2></div></a>"),
+        "## [Standalone Heading](/post)"
+    );
+
+    // Inline phrasing links remain untouched.
+    assert_eq!(
+        md("<p><a href='/inline'><b>Bold</b> and <i>Italic</i></a></p>"),
+        "[**Bold** and *Italic*](/inline)"
+    );
+
+    // Complex nested block structures (lists/tables) inside `<a>` do not flatten into `<br>`.
+    let with_list = md("<a href='/list'><ul><li>One</li><li>Two</li></ul></a>");
+    assert!(
+        with_list.contains("- [One](/list)") && with_list.contains("- [Two](/list)"),
+        "list inside <a> must preserve list structure: {with_list}"
+    );
+}
