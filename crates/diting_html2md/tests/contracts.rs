@@ -343,3 +343,30 @@ fn html5_block_card_links_stay_single_link_with_br_separators() {
         "list inside <a> must preserve list structure: {with_list}"
     );
 }
+
+#[test]
+fn round33_split_text_heading_and_aria_hidden_carousel_link_fallback() {
+    assert_eq!(
+        md("<h1 aria-label='Software still starts  with you'>\
+                <span aria-hidden='true'>Sof</span>\
+                <span aria-hidden='true'>twa</span>\
+                <span aria-hidden='true'>re</span>\
+            </h1>"),
+        "# Software still starts with you"
+    );
+    // Heading with real non-aria-hidden text preserves authored children.
+    assert_eq!(
+        md("<h2 aria-label='Custom Label'><span aria-hidden='true'>★</span> Visible Title</h2>"),
+        "## ★ Visible Title"
+    );
+    // Non-aria-hidden `<a href>` inside an `aria-hidden="true"` carousel slide
+    // falls back to its own `aria-label` instead of emitting `[](url)`.
+    assert_eq!(
+        md("<div class='slide' aria-hidden='true'>\
+                <a href='https://shop.test/item/1' aria-label='Camera Film'></a>\
+                <a href='https://shop.test/item/2' aria-hidden='true' aria-label='SelfHidden'></a>\
+                <button aria-label='IgnoredBtn'></button>\
+            </div>"),
+        "[Camera Film](https://shop.test/item/1) [](https://shop.test/item/2)"
+    );
+}

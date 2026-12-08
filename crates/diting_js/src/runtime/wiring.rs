@@ -524,6 +524,11 @@ pub struct MarkdownStyle {
     pub inline_block_has_box_spacing: bool,
     pub margin_inline_start: bool,
     pub margin_inline_end: bool,
+    /// True when an in-flow `::before` / `::after` pseudo-element generates a
+    /// visible box (width/margin/padding/border) or separator token, separating
+    /// adjacent inline runs (e.g. dot/pipe separators `<span class="sep"></span>`).
+    pub pseudo_before_separator: bool,
+    pub pseudo_after_separator: bool,
     pub is_sup: bool,
     pub is_sub: bool,
     /// True when an active stylesheet rule explicitly reveals this element
@@ -689,6 +694,42 @@ impl MarkdownStyle {
                     | Display::TableRow
                     | Display::TableCaption
             );
+        let pseudo_separates = |ps: &diting_css::ComputedStyle| -> bool {
+            if matches!(ps.display, Some(Display::None))
+                || matches!(
+                    ps.position,
+                    Some(PositionMode::Absolute | PositionMode::Fixed)
+                )
+            {
+                return false;
+            }
+            if has_positive_len(ps.width)
+                || has_positive_len(ps.margin.left)
+                || has_positive_len(ps.margin.right)
+                || has_positive_len(ps.padding.left)
+                || has_positive_len(ps.padding.right)
+                || has_positive_len(ps.border_width.left)
+                || has_positive_len(ps.border_width.right)
+            {
+                return true;
+            }
+            ps.content_resolved.as_deref().is_some_and(|c| {
+                c.chars().any(|ch| {
+                    ch.is_whitespace()
+                        || matches!(ch, '•' | '·' | '|' | '/' | '—' | '–' | '›' | '»' | '→')
+                })
+            })
+        };
+        let pseudo_before_separator = s
+            .pseudos
+            .as_ref()
+            .and_then(|p| p.before.as_ref())
+            .is_some_and(pseudo_separates);
+        let pseudo_after_separator = s
+            .pseudos
+            .as_ref()
+            .and_then(|p| p.after.as_ref())
+            .is_some_and(pseudo_separates);
         Self {
             display_none: display == Display::None,
             display_contents: s.display_contents,
@@ -726,6 +767,8 @@ impl MarkdownStyle {
             inline_block_has_box_spacing,
             margin_inline_start,
             margin_inline_end,
+            pseudo_before_separator,
+            pseudo_after_separator,
             is_sup: s.vertical_align == Some(VerticalAlign::Super),
             is_sub: s.vertical_align == Some(VerticalAlign::Sub),
             hover_revealed,

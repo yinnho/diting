@@ -232,6 +232,7 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
         let mut hidden_contents = HashSet::new();
         let mut aria_hidden_nodes = HashSet::new();
         let mut in_table_cell = HashSet::new();
+        let mut in_svg = HashSet::new();
 
         for &node in &order {
             let style_entry = styles.get(&node).copied();
@@ -251,10 +252,11 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let in_source = parent.is_some_and(|p| source_regions.contains(&p));
             let disclosure_root = disclosure_roots.contains(&node);
             let disclosure_path = disclosure_paths.contains(&node);
-            let is_aria_hidden = dom
+            let own_aria_hidden = dom
                 .attribute(node, "aria-hidden")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-                || parent.is_some_and(|p| aria_hidden_nodes.contains(&p));
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            let is_aria_hidden =
+                own_aria_hidden || parent.is_some_and(|p| aria_hidden_nodes.contains(&p));
             if is_aria_hidden {
                 aria_hidden_nodes.insert(node);
             }
@@ -268,6 +270,12 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 && !matches!(dom.node_kind(node), NodeKind::Element("table"));
             if is_cell_self || inside_cell {
                 in_table_cell.insert(node);
+            }
+            let is_svg_root = matches!(dom.node_kind(node), NodeKind::Element("svg"));
+            let inside_svg = parent.is_some_and(|p| in_svg.contains(&p))
+                && !matches!(dom.node_kind(node), NodeKind::Element("foreignobject"));
+            if is_svg_root || inside_svg {
+                in_svg.insert(node);
             }
 
             let hides_contents =
@@ -332,8 +340,17 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     dom.node_kind(node),
                     NodeKind::Element("tr" | "thead" | "tbody" | "tfoot")
                 );
+            let aria_hidden_clips = is_aria_hidden
+                && (own_aria_hidden
+                    || !visually_clipped_sole_link_label(
+                        dom,
+                        &parent_map,
+                        styles,
+                        &suppressed,
+                        node,
+                    ));
             let aria_and_visually_hidden = (values.visually_clipped
-                && (is_aria_hidden
+                && (aria_hidden_clips
                     || inside_cell
                     || parent.is_some_and(|p| {
                         visually_clipped_duplicates_parent_visible_text(
@@ -344,7 +361,17 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                             node,
                         )
                     })))
-                || (values.opacity_zero && is_aria_hidden);
+                || (values.opacity_zero && is_aria_hidden)
+                || (own_aria_hidden
+                    && parent.is_some_and(|p| {
+                        aria_hidden_duplicates_parent_visible_text(
+                            dom,
+                            styles,
+                            &suppressed,
+                            p,
+                            node,
+                        )
+                    }));
             if collapsed_table_part
                 || ((values.display_none
                     || aria_and_visually_hidden
@@ -400,69 +427,79 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             } else {
                 parent_item_block
             };
-            if let Some(block) = item_block {
-                if block {
-                    blocks.insert(node);
-                } else if has_style
-                    && !out_of_flow
-                    && !values.display_none
-                    && !values.display_contents
-                    && !values.display_inline
-                    && !values.display_inline_block
-                    && !values.display_inline_container
-                    && !values.display_inline_list_item
-                {
-                    // CSS Display 3 §2.2: a flex-row / inline-grid child whose own
-                    // outer display is block-level (`block`, `flex`, `grid`,
-                    // `table`, `list-item`) remains a distinct block box rather
-                    // than collapsing onto the same line as an adjacent CTA/card.
-                    blocks.insert(node);
-                } else {
-                    inline_boundaries.insert(node);
-                }
-            } else if has_style && !out_of_flow && !values.display_none {
-                if values.display_contents {
-                    // CSS Display 3 §2.3: `display: contents` generates no box;
-                    // margins do not apply.
-                } else if values.display_inline || values.display_inline_container {
-                    if values.margin_inline_start
-                        && !(values.display_inline
-                            && parent.is_some_and(|p| {
-                                inline_margin_attaches_to_currency_prefix(
-                                    dom,
-                                    styles,
-                                    &suppressed,
-                                    p,
-                                    node,
-                                )
-                            }))
+            if !inside_svg {
+                if let Some(block) = item_block {
+                    if block {
+                        blocks.insert(node);
+                    } else if has_style
+                        && !out_of_flow
+                        && !values.display_none
+                        && !values.display_contents
+                        && !values.display_inline
+                        && !values.display_inline_block
+                        && !values.display_inline_container
+                        && !values.display_inline_list_item
                     {
-                        leading_boundaries.insert(node);
-                    }
-                    if values.margin_inline_end {
-                        trailing_boundaries.insert(node);
-                    }
-                } else if values.display_inline_list_item {
-                    inline_boundaries.insert(node);
-                } else if values.display_inline_block {
-                    if matches!(
-                        dom.node_kind(node),
-                        NodeKind::Element("input" | "textarea" | "select" | "button")
-                    ) || (values.inline_block_has_box_spacing
-                        && !values.margin_inline_start
-                        && !values.margin_inline_end)
-                    {
-                        inline_boundaries.insert(node);
+                        // CSS Display 3 §2.2: a flex-row / inline-grid child whose own
+                        // outer display is block-level (`block`, `flex`, `grid`,
+                        // `table`, `list-item`) remains a distinct block box rather
+                        // than collapsing onto the same line as an adjacent CTA/card.
+                        blocks.insert(node);
                     } else {
-                        if values.margin_inline_start {
+                        inline_boundaries.insert(node);
+                    }
+                } else if has_style && !out_of_flow && !values.display_none {
+                    if values.display_contents {
+                        // CSS Display 3 §2.3: `display: contents` generates no box;
+                        // margins do not apply.
+                    } else if values.display_inline || values.display_inline_container {
+                        if (values.margin_inline_start
+                            && !(values.display_inline
+                                && parent.is_some_and(|p| {
+                                    inline_margin_attaches_to_currency_prefix(
+                                        dom,
+                                        styles,
+                                        &suppressed,
+                                        p,
+                                        node,
+                                    )
+                                })))
+                            || values.pseudo_before_separator
+                        {
                             leading_boundaries.insert(node);
                         }
-                        if values.margin_inline_end {
+                        if values.margin_inline_end || values.pseudo_after_separator {
                             trailing_boundaries.insert(node);
                         }
+                    } else if values.display_inline_list_item {
+                        inline_boundaries.insert(node);
+                    } else if values.display_inline_block {
+                        if matches!(
+                            dom.node_kind(node),
+                            NodeKind::Element("input" | "textarea" | "select" | "button")
+                        ) || (values.inline_block_has_box_spacing
+                            && !values.margin_inline_start
+                            && !values.margin_inline_end)
+                        {
+                            inline_boundaries.insert(node);
+                        } else {
+                            if values.margin_inline_start || values.pseudo_before_separator {
+                                leading_boundaries.insert(node);
+                            }
+                            if values.margin_inline_end || values.pseudo_after_separator {
+                                trailing_boundaries.insert(node);
+                            }
+                        }
+                    } else {
+                        blocks.insert(node);
                     }
-                } else {
-                    blocks.insert(node);
+                }
+                if values.visually_clipped
+                    && !suppressed.contains(&node)
+                    && !values.display_none
+                    && matches!(dom.node_kind(node), NodeKind::Element(_))
+                {
+                    inline_boundaries.insert(node);
                 }
             }
 
@@ -1048,6 +1085,129 @@ fn visually_clipped_duplicates_parent_visible_text<D: Dom<NodeId = NodeId>>(
     !visible_text.is_empty() && visible_text.eq_ignore_ascii_case(&clipped_text)
 }
 
+/// True when `clipped_node` (which does NOT carry `aria-hidden="true"` on
+/// itself) is the sole accessible text label inside a non-suppressed,
+/// non-`aria-hidden` `<a href>` (e.g. a stretched card link inside an inactive
+/// carousel slide `<div class="slick-slide" aria-hidden="true"><a href="..."><span class="sr-only">Title</span></a></div>`).
+/// Suppressing such a span leaves a broken empty `[](url)` in Markdown.
+fn visually_clipped_sole_link_label<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    parent_map: &HashMap<NodeId, NodeId>,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    suppressed: &HashSet<NodeId>,
+    clipped_node: NodeId,
+) -> bool {
+    let mut cur = parent_map.get(&clipped_node).copied();
+    let mut anchor = None;
+    for _ in 0..6 {
+        let Some(p) = cur else {
+            break;
+        };
+        if suppressed.contains(&p)
+            || dom
+                .attribute(p, "aria-hidden")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            return false;
+        }
+        if dom.node_kind(p) == NodeKind::Element("a") {
+            let valid_href = dom.attribute(p, "href").is_some_and(|h| {
+                let h = h.trim();
+                !h.is_empty()
+                    && !h.starts_with('#')
+                    && !h.to_ascii_lowercase().starts_with("javascript:")
+            });
+            if valid_href {
+                anchor = Some(p);
+            }
+            break;
+        }
+        cur = parent_map.get(&p).copied();
+    }
+    let Some(anchor) = anchor else {
+        return false;
+    };
+    collect_normalized_visible_text(dom, styles, suppressed, anchor, Some(clipped_node), true)
+        .is_some_and(|t| t.is_empty())
+}
+
+/// True when an explicitly `aria-hidden="true"` visual copy (`<span>225M+</span><span aria-hidden="true">225M+</span>`)
+/// repeats verbatim the non-`aria-hidden` visible text already present in its
+/// parent, while containing no links or table structure of its own.
+fn aria_hidden_duplicates_parent_visible_text<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    suppressed: &HashSet<NodeId>,
+    parent: NodeId,
+    ah_node: NodeId,
+) -> bool {
+    if matches!(
+        dom.node_kind(ah_node),
+        NodeKind::Element("table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "a")
+    ) {
+        return false;
+    }
+    const MAX_STEPS: usize = 64;
+    const MAX_BYTES: usize = 256;
+    let mut stack: Vec<NodeId> = dom.children(ah_node).collect();
+    stack.reverse();
+    let mut ah_text = String::new();
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > MAX_STEPS {
+            return false;
+        }
+        if suppressed.contains(&cur) {
+            continue;
+        }
+        match dom.node_kind(cur) {
+            NodeKind::Text(t) => {
+                for word in t.split_whitespace() {
+                    if !ah_text.is_empty() {
+                        ah_text.push(' ');
+                    }
+                    ah_text.push_str(word);
+                    if ah_text.len() > MAX_BYTES {
+                        return false;
+                    }
+                }
+            }
+            NodeKind::Element(tag) => {
+                if matches!(tag, "script" | "style" | "template" | "noscript" | "svg") {
+                    continue;
+                }
+                if tag == "a" && dom.attribute(cur, "href").is_some() {
+                    return false;
+                }
+                if let Some(st) = styles.get(&cur) {
+                    if st.display_none
+                        || st.hides_contents
+                        || st.visibility_hidden
+                        || st.visibility_collapse
+                    {
+                        continue;
+                    }
+                }
+                let kids: Vec<NodeId> = dom.children(cur).collect();
+                for kid in kids.into_iter().rev() {
+                    stack.push(kid);
+                }
+            }
+            _ => {}
+        }
+    }
+    if ah_text.is_empty() {
+        return false;
+    }
+    let Some(visible_text) =
+        collect_normalized_visible_text(dom, styles, suppressed, parent, Some(ah_node), true)
+    else {
+        return false;
+    };
+    !visible_text.is_empty() && visible_text.eq_ignore_ascii_case(&ah_text)
+}
+
 fn collect_normalized_visible_text<D: Dom<NodeId = NodeId>>(
     dom: &D,
     styles: &HashMap<NodeId, MarkdownStyle>,
@@ -1206,5 +1366,58 @@ impl<D: Dom<NodeId = NodeId>> Dom for MarkdownDom<'_, D> {
 
     fn may_have_fragment_links(&self) -> bool {
         self.fragment_links
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    #[tokio::test]
+    async fn round33_carousel_sr_only_links_svg_icons_pseudo_sep_and_aria_hidden_dup() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }\
+            .sep::before { content: ''; display: inline-block; width: 4px; height: 4px; margin: 0 4px; }\
+            .dot::before { content: ''; display: inline-block; width: 3px; margin: 0 3px; }\
+            svg { display: inline-block; }\
+            path { display: block; }\
+            </style></head><body>\
+            <div class='slide' aria-hidden='true'>\
+                <a href='https://shop.test/p/1' aria-label='Green Tea'><span class='vh'>Green Tea</span></a>\
+                <a href='https://shop.test/p/2' aria-label='Red Tea'><span class='vh' aria-hidden='true'>SelfHidden</span></a>\
+            </div>\
+            <a href='https://tickets.test/ev/1'><span>Find Tickets</span><svg aria-hidden='true'><path d='M0 0L1 1'/></svg><span class='vh'>Concert Night</span></a>\
+            <div>Arena Name<span class='sep'></span>Detroit, MI</div>\
+            <div><span>Tue</span><span class='dot'><span>Dec 08</span></span><span class='dot'><span>7:30 PM</span></span></div>\
+            <div><span><span>225M+</span><span aria-hidden='true'>225M+</span></span> developers</div>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("[Green Tea](https://shop.test/p/1)"),
+            "carousel slide sole .vh link label must be preserved: {md}"
+        );
+        assert!(
+            md.contains("[Red Tea](https://shop.test/p/2)") && !md.contains("SelfHidden"),
+            "self aria-hidden .vh span stays suppressed while non-aria-hidden <a> falls back to aria-label: {md}"
+        );
+        assert!(
+            md.contains("[Find Tickets Concert Night](https://tickets.test/ev/1)"),
+            "inline <a> with <svg><path> and .vh span must stay single-line without <br> and with space: {md}"
+        );
+        assert!(
+            md.contains("Arena Name Detroit, MI"),
+            "inline ::before separator box must prevent word fusion: {md}"
+        );
+        assert!(
+            md.contains("Tue Dec 08 7:30 PM"),
+            "chained ::before dot separators must separate inline date tokens: {md}"
+        );
+        assert_eq!(
+            md.matches("225M+").count(),
+            1,
+            "duplicate aria-hidden sibling repeating visible text must be deduplicated: {md}"
+        );
     }
 }

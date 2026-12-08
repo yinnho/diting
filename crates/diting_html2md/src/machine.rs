@@ -523,6 +523,22 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.tasks.push(Task::Boundary);
                 } else {
                     let remaining = self.options.max_depth - depth;
+                    if self.aria_hidden_depth == 0 {
+                        if let Some(label) = accessible_label_for_aria_hidden_heading(
+                            self.dom,
+                            node,
+                            remaining,
+                            &self.anchor_targets,
+                        ) {
+                            self.capture();
+                            self.writer().heading();
+                            self.emit_own_targets(node);
+                            self.writer().text(&label);
+                            self.tasks
+                                .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
+                            return;
+                        }
+                    }
                     if subtree_has_nested_heading(self.dom, node, remaining) {
                         self.writer().boundary(2);
                         self.emit_own_targets(node);
@@ -620,7 +636,10 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             ));
             return;
         }
-        if self.aria_hidden_depth == 0 {
+        let allow_link_fallback = tag == "a"
+            && crate::media::link_href(self.dom, node)
+                .is_some_and(|href| !href.trim().starts_with('#'));
+        if self.aria_hidden_depth == 0 || allow_link_fallback {
             if let Some(label) =
                 crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
             {
@@ -993,7 +1012,7 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                     NodeKind::Element(tag) => {
                         if matches!(
                             tag,
-                            "head" | "script" | "style" | "noscript" | "template" | "title"
+                            "head" | "script" | "style" | "noscript" | "template" | "title" | "svg"
                         ) || nonrendered_serialized_state(dom, node)
                         {
                             continue;
@@ -1051,4 +1070,91 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
         }
     }
     has_block && content_segments >= 2
+}
+
+/// WAI-ARIA AccName 1.2 pattern used by kinetic-typography / SplitText headings:
+/// `<h1 aria-label="Full Title"><span aria-hidden="true">Fu</span><span aria-hidden="true">ll</span>...</h1>`.
+/// When a heading carries an explicit `aria-label` (and is not itself hidden or
+/// presentational) while 100% of its descendant text lives inside `aria-hidden="true"`
+/// spans with no links, non-empty images, or referenced anchor targets inside,
+/// return the canonical `aria-label` instead of the fragmented visual animation spans.
+fn accessible_label_for_aria_hidden_heading<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    limit: usize,
+    anchor_targets: &crate::anchors::Targets,
+) -> Option<String> {
+    if dom
+        .attribute(root, "aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        || dom.attribute(root, "hidden").is_some()
+        || dom.attribute(root, "role").is_some_and(|r| {
+            r.split_ascii_whitespace().next().is_some_and(|tok| {
+                tok.eq_ignore_ascii_case("none") || tok.eq_ignore_ascii_case("presentation")
+            })
+        })
+    {
+        return None;
+    }
+    let label = dom
+        .attribute(root, "aria-label")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    if !anchor_targets.is_empty() && crate::anchors::contains(dom, root, limit, anchor_targets) {
+        return None;
+    }
+
+    const MAX_VISITS: usize = 512;
+    let mut stack = vec![(dom.children(root), 1usize, false)];
+    let mut visits = 0usize;
+    let mut saw_aria_hidden_text = false;
+    while let Some((mut children, depth, in_aria_hidden)) = stack.pop() {
+        if depth >= limit {
+            continue;
+        }
+        let Some(node) = children.next() else {
+            continue;
+        };
+        stack.push((children, depth, in_aria_hidden));
+        visits += 1;
+        if visits > MAX_VISITS {
+            return None;
+        }
+        match dom.node_kind(node) {
+            NodeKind::Text(text) => {
+                if text.chars().any(|ch| !ch.is_whitespace()) {
+                    if in_aria_hidden {
+                        saw_aria_hidden_text = true;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            NodeKind::Element(tag) => {
+                if matches!(
+                    tag,
+                    "head" | "script" | "style" | "noscript" | "template" | "title"
+                ) || nonrendered_serialized_state(dom, node)
+                {
+                    continue;
+                }
+                if tag == "a" && crate::media::link_href(dom, node).is_some() {
+                    return None;
+                }
+                if tag == "img" && !crate::content::image_label(dom, node).is_empty() {
+                    return None;
+                }
+                let next_ah = in_aria_hidden
+                    || dom
+                        .attribute(node, "aria-hidden")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                stack.push((dom.children(node), depth + 1, next_ah));
+            }
+            NodeKind::Document => {
+                stack.push((dom.children(node), depth + 1, in_aria_hidden));
+            }
+            NodeKind::Other => {}
+        }
+    }
+    saw_aria_hidden_text.then(|| label.to_owned())
 }
