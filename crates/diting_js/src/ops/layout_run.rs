@@ -285,20 +285,46 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         let mut all_kf = keyframes.clone();
         let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> =
             Vec::with_capacity(shadow_groups.len());
+        let env_sig = format!(
+            "{:?}|{:?}|{:?}",
+            gs.viewport, gs.media_type, gs.media_overrides
+        );
         for (sheet_text, roots) in &shadow_groups {
-            let (s_rules, s_kf, _) = diting_css::parse_stylesheet_full(
-                sheet_text,
-                (viewport_width, viewport_height),
-                gs.media_type,
-                &gs.media_overrides,
-            );
+            let skey = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                sheet_text.hash(&mut h);
+                env_sig.hash(&mut h);
+                h.finish()
+            };
+            let parsed_shadow = {
+                let hit = gs.shadow_sheet_parse_cache.borrow().get(&skey).cloned();
+                match hit {
+                    Some(cached) => cached,
+                    None => {
+                        let (s_rules, s_kf, _) = diting_css::parse_stylesheet_full(
+                            sheet_text,
+                            (viewport_width, viewport_height),
+                            gs.media_type,
+                            &gs.media_overrides,
+                        );
+                        let arc = std::sync::Arc::new((s_rules, s_kf));
+                        let mut cache = gs.shadow_sheet_parse_cache.borrow_mut();
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                        cache.insert(skey, arc.clone());
+                        arc
+                    }
+                }
+            };
             let start = all_rules.len();
-            all_rules.extend(s_rules);
+            all_rules.extend(parsed_shadow.0.iter().cloned());
             let end = all_rules.len();
             if start < end {
                 shadow_ranges.push((start, end, roots.clone()));
             }
-            all_kf.extend(s_kf);
+            all_kf.extend(parsed_shadow.1.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let out = diting_layout::compute_styles_shadow_scoped(
             dom,

@@ -1425,4 +1425,48 @@ mod tests {
             assert!(!md.contains(forbid), "must suppress {forbid:?} in: {md}");
         }
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round30_nested_nav_submenu_preserves_intermediate_links() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .submenu-wrapper { display: none; }\
+            </style></head><body>\
+            <header><nav><ul>\
+              <li><a href='#'>More Sports</a>\
+                <div class='submenu-wrapper'>\
+                  <ul>\
+                    <li><a href='https://ex.test/mlb'>MLB</a>\
+                      <div class='submenu-wrapper'>\
+                        <ul><li><a href='https://ex.test/mlb/scores'>MLB Scores</a></li></ul>\
+                      </div>\
+                    </li>\
+                    <li><a href='https://ex.test/soccer'>Soccer</a>\
+                      <div class='submenu-wrapper'>\
+                        <ul><li><a href='https://ex.test/soccer/scores'>Soccer Scores</a></li></ul>\
+                      </div>\
+                    </li>\
+                    <li><a href='https://ex.test/tennis'>Tennis</a></li>\
+                  </ul>\
+                </div>\
+              </li>\
+            </ul></nav></header>\
+            <main><p>Headline</p></main>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        for want in [
+            "[MLB](https://ex.test/mlb)",
+            "[MLB Scores](https://ex.test/mlb/scores)",
+            "[Soccer](https://ex.test/soccer)",
+            "[Soccer Scores](https://ex.test/soccer/scores)",
+            "[Tennis](https://ex.test/tennis)",
+            "Headline",
+        ] {
+            assert!(md.contains(want), "expected {want:?} in: {md}");
+        }
+    }
 }

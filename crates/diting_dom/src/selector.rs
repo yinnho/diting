@@ -1148,13 +1148,14 @@ fn parse_selector_uncached(selector: &str) -> Result<SelectorList<DitingSelector
         .map_err(|e| format!("Failed to parse selector '{}': {:?}", selector, e))
 }
 
-pub fn parse_selector(selector: &str) -> Result<SelectorList<DitingSelector>, String> {
-    // Hot path: cached. Cold path: parse + insert.
+pub(crate) fn parse_selector_arc(
+    selector: &str,
+) -> Result<std::sync::Arc<SelectorList<DitingSelector>>, String> {
+    // Hot path: Arc bump only, no deep clone of the parsed SelectorList.
     if let Some(cached) = SELECTOR_CACHE.with(|c| c.borrow().get(selector).cloned()) {
-        return Ok((*cached).clone());
+        return Ok(cached);
     }
-    let parsed = parse_selector_uncached(selector)?;
-    let cached = std::sync::Arc::new(parsed.clone());
+    let cached = std::sync::Arc::new(parse_selector_uncached(selector)?);
     SELECTOR_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         // Crude eviction: if at cap, dump the whole table. A real LRU
@@ -1163,9 +1164,13 @@ pub fn parse_selector(selector: &str) -> Result<SelectorList<DitingSelector>, St
         if cache.len() >= SELECTOR_CACHE_CAP {
             cache.clear();
         }
-        cache.insert(selector.to_string(), cached);
+        cache.insert(selector.to_string(), cached.clone());
     });
-    Ok(parsed)
+    Ok(cached)
+}
+
+pub fn parse_selector(selector: &str) -> Result<SelectorList<DitingSelector>, String> {
+    Ok((*parse_selector_arc(selector)?).clone())
 }
 
 impl DomTree {

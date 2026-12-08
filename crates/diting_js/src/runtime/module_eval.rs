@@ -151,23 +151,42 @@ impl JsRuntime {
         };
         tokio::pin!(result);
 
+        // HTML §8.1.6.5: synchronous (non-TLA) ES modules settle during
+        // `mod_evaluate`'s microtask checkpoint. Check readiness immediately
+        // before pumping the host event loop so back-to-back deferred
+        // `<script type="module">` tags do not interleave full timer/macrotask
+        // turns between every synchronous module.
+        let immediate = {
+            use std::future::Future;
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match result.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(r) => Some(r.map_err(|err| err.to_string())),
+                std::task::Poll::Pending => None,
+            }
+        };
+
         // The event-loop arm is polled first (biased): a ready loop error
         // must surface instead of being discarded while awaiting the result.
         // #50: Self::run_event_loop clears a stale watchdog termination at
         // every poll; both arms map to String so the match below is unchanged.
-        let outcome = tokio::time::timeout(budget, async {
-            let event_loop = self.run_event_loop();
-            tokio::pin!(event_loop);
-            tokio::select! {
-                biased;
-                e = &mut event_loop => {
-                    e?;
-                    (&mut result).await.map_err(|err| err.to_string())
-                }
-                r = &mut result => r.map_err(|err| err.to_string()),
+        let outcome = match immediate {
+            Some(r) => Ok(r),
+            None => {
+                tokio::time::timeout(budget, async {
+                    let event_loop = self.run_event_loop();
+                    tokio::pin!(event_loop);
+                    tokio::select! {
+                        biased;
+                        e = &mut event_loop => {
+                            e?;
+                            (&mut result).await.map_err(|err| err.to_string())
+                        }
+                        r = &mut result => r.map_err(|err| err.to_string()),
+                    }
+                })
+                .await
             }
-        })
-        .await;
+        };
         let wd_fired = self.disarm_watchdog(eval_wd);
         if wd_fired {
             tracing::warn!(

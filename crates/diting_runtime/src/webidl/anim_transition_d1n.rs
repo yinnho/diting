@@ -714,7 +714,7 @@ pub(super) fn animation_css_gate(
 
 fn collect_rule_selectors(
     scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
+    probe_el: Local<'_, v8::Object>,
     rules: Local<'_, v8::Object>,
     sels: &mut Vec<String>,
     tsels: &mut Vec<String>,
@@ -751,10 +751,12 @@ fn collect_rule_selectors(
                     if t.is_empty() || has_pseudo_element_selector(t) {
                         continue;
                     }
+                    // Validate selector syntax in O(1) on a detached probe element
+                    // instead of scanning the full DOM with `doc.querySelector(t)`.
                     let ok = {
                         v8::tc_scope!(let tc, scope);
                         let q = v8_str(tc, t);
-                        let _ = call_method(tc, doc, "querySelector", &[q.into()]);
+                        let _ = call_method(tc, probe_el, "matches", &[q.into()]);
                         !tc.has_caught()
                     };
                     if !ok {
@@ -771,7 +773,7 @@ fn collect_rule_selectors(
         } else if let Some(sub) =
             get_prop(scope, r, "cssRules").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            collect_rule_selectors(scope, doc, sub, sels, tsels);
+            collect_rule_selectors(scope, probe_el, sub, sels, tsels);
         }
     }
 }
@@ -891,9 +893,13 @@ fn anim_candidate_selector(
     let mut tsels: Vec<String> = Vec::new();
     let sheets_ok = {
         v8::tc_scope!(let tc, scope);
-        if let Some(sheets) =
-            get_prop(tc, doc, "styleSheets").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        let div_tag = v8_str(tc, "div");
+        let probe_el = call_method(tc, doc, "createElement", &[div_tag.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let (Some(probe_el), Some(sheets)) = (
+            probe_el,
+            get_prop(tc, doc, "styleSheets").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) {
             let slen = get_prop(tc, sheets, "length")
                 .and_then(|v| v.uint32_value(tc))
                 .unwrap_or(0);
@@ -919,7 +925,7 @@ fn anim_candidate_selector(
                     break;
                 };
                 if let Some(rules) = r_inner.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-                    collect_rule_selectors(tc, doc, rules, &mut sels, &mut tsels);
+                    collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
                 }
             }
             if ok {
@@ -939,7 +945,7 @@ fn anim_candidate_selector(
                         if let Some(rules) = get_prop(tc, sh, "cssRules")
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         {
-                            collect_rule_selectors(tc, doc, rules, &mut sels, &mut tsels);
+                            collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
                         }
                     }
                 }

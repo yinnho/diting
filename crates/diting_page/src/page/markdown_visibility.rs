@@ -204,6 +204,13 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
             let mut chain = Vec::new();
             let mut current = parent_map.get(&target).copied();
             while let Some(node) = current {
+                // Stop at an enclosing disclosure root: it already unveils its
+                // subtree, so ancestors below it must not be marked as opaque
+                // disclosure paths (which would suppress visible sibling links
+                // inside nested submenus).
+                if disclosure_roots.contains(&node) {
+                    break;
+                }
                 chain.push(node);
                 current = parent_map.get(&node).copied();
             }

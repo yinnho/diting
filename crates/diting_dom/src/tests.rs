@@ -903,6 +903,23 @@ mod tree_tests {
         }
 
         #[test]
+        fn round30_matches_selector_tag_fast_path_respects_namespaces_and_errors() {
+            let tree = parse_html(
+                "<html><body><store-button id='b'>Go</store-button><svg><linearGradient id='g'></linearGradient></svg></body></html>",
+            );
+            let btn = tree.get_element_by_id("b").expect("store-button");
+            let grad = tree.get_element_by_id("g").expect("linearGradient");
+            assert!(tree.matches_selector(btn, "store-button").unwrap());
+            assert!(tree.matches_selector(btn, "  STORE-BUTTON  ").unwrap());
+            assert!(!tree.matches_selector(btn, "button").unwrap());
+            // Foreign SVG element keeps case-sensitive local-name matching.
+            assert!(tree.matches_selector(grad, "linearGradient").unwrap());
+            assert!(!tree.matches_selector(grad, "lineargradient").unwrap());
+            // Invalid selector syntax still returns Err.
+            assert!(tree.matches_selector(btn, "div[").is_err());
+        }
+
+        #[test]
         fn test_query_selector_class() {
             let tree =
                 parse_html(r#"<div class="foo bar">Content</div><div class="baz">Other</div>"#);

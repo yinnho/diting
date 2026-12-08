@@ -98,6 +98,13 @@ pub(crate) type ParsedSheets = std::sync::Arc<(
     diting_css::props::RegistrySnapshot,
 )>;
 
+/// Arc-shared parsed shadow-root stylesheet pair (rules, keyframes) cached per
+/// unique shadow sheet text + media/viewport key so multi-shadow-root pages
+/// do not re-parse identical component stylesheets on every cascade.
+#[cfg(feature = "screenshot")]
+pub(crate) type ParsedShadowSheet =
+    std::sync::Arc<(Vec<diting_css::ParsedRule>, diting_css::KeyframesMap)>;
+
 pub(crate) type RegisteredPropEntry = (String, String, bool, Option<String>);
 
 #[derive(Debug, Clone)]
@@ -361,6 +368,9 @@ pub struct JsState {
     /// so a cache hit costs a Vec copy, not a re-parse.
     #[cfg(feature = "screenshot")]
     pub(super) sheet_parse_cache: std::cell::RefCell<Option<(u64, ParsedSheets)>>,
+    #[cfg(feature = "screenshot")]
+    pub(super) shadow_sheet_parse_cache:
+        std::cell::RefCell<std::collections::HashMap<u64, ParsedShadowSheet>>,
     /// Real per-request timings backing
     /// `performance.getEntriesByType('resource')` (#126). Populated by the
     /// navigation pipeline (stylesheet + script fetches); the JS fetch/XHR
@@ -780,6 +790,8 @@ impl JsState {
             registered_props: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]
             sheet_parse_cache: std::cell::RefCell::new(None),
+            #[cfg(feature = "screenshot")]
+            shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             resource_timings: std::cell::RefCell::new(Vec::new()),
         }
     }

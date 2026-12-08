@@ -1969,3 +1969,68 @@ fn round29_mock_layout_flex_bar_items_and_css_width() {
         "fixed width:100% bar stays wide: {res}"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn round30_mock_layout_floated_and_table_cell_shrink_to_fit() {
+    let mut rt = setup_runtime(
+        "<html><head><style>\
+         .nav > div { float: left; }\
+         .nav > div.right { float: right; }\
+         .nav > div.explicit { float: left; width: 180px; }\
+         .cell { display: table-cell; }\
+         </style></head><body>\
+         <div class='nav'>\
+           <div id='nfl'><a href='/nfl'>NFL</a></div>\
+           <div id='mlb'><a href='/mlb'>MLB</a></div>\
+           <div id='r' class='right'><a href='/fantasy'>Fantasy</a></div>\
+           <div id='exp' class='explicit'><a href='/exp'>Exp</a></div>\
+         </div>\
+         <aside id='flaside' style='float:left'><span>Sidebar</span></aside>\
+         <div id='cell' class='cell'><span>Cell</span></div>\
+         <div id='anim' style='animation: fade 1s'><span>Anim</span></div>\
+         </body></html>",
+    );
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => ({
+                nflW: document.getElementById('nfl').offsetWidth,
+                mlbW: document.getElementById('mlb').offsetWidth,
+                rightW: document.getElementById('r').offsetWidth,
+                expW: document.getElementById('exp').offsetWidth,
+                asideW: document.getElementById('flaside').offsetWidth,
+                cellW: document.getElementById('cell').offsetWidth,
+            }))()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        res["nflW"],
+        serde_json::json!(100),
+        "float:left li shrinks: {res}"
+    );
+    assert_eq!(
+        res["mlbW"],
+        serde_json::json!(100),
+        "float:left li shrinks: {res}"
+    );
+    assert_eq!(
+        res["rightW"],
+        serde_json::json!(100),
+        "float:right li shrinks: {res}"
+    );
+    assert_eq!(
+        res["expW"],
+        serde_json::json!(180),
+        "explicit px float width honored: {res}"
+    );
+    assert!(
+        res["asideW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "floated landmark aside stays wide: {res}"
+    );
+    assert_eq!(
+        res["cellW"],
+        serde_json::json!(100),
+        "table-cell auto width shrinks: {res}"
+    );
+}

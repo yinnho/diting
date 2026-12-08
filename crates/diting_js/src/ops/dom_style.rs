@@ -1337,7 +1337,12 @@ fn classify_mock_box_width_inline(
         let width_auto = matches!(clean("width").as_deref(), None | Some("" | "auto"));
         let left_auto = matches!(clean("left").as_deref(), None | Some("" | "auto"));
         let right_auto = matches!(clean("right").as_deref(), None | Some("" | "auto"));
-        if is_oof && width_auto && (left_auto || right_auto) && !is_mock_landmark_tag(dom, nid) {
+        let is_float = matches!(clean("float").as_deref(), Some("left" | "right"));
+        let is_table_cell = clean("display").as_deref() == Some("table-cell");
+        if width_auto
+            && ((is_oof && (left_auto || right_auto)) || is_float || is_table_cell)
+            && !is_mock_landmark_tag(dom, nid)
+        {
             return "shrink".into();
         }
     }
@@ -1353,7 +1358,7 @@ fn classify_mock_box_width(
     styles: &HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
     nid: diting_dom::NodeId,
 ) -> String {
-    use diting_css::{Display, Length, PositionMode};
+    use diting_css::{Display, FloatSide, Length, PositionMode};
     let Some(style) = styles.get(&nid) else {
         return classify_mock_box_width_inline(dom, styles, nid);
     };
@@ -1366,24 +1371,30 @@ fn classify_mock_box_width(
             return format!("{px}");
         }
     }
-    // CSS 2.1 §10.3.7: absolutely/fixed positioned elements with `width: auto`
-    // shrink-to-fit unless both `left` and `right` insets stretch them across
-    // the containing block (or they are a page-level landmark).
+    // CSS 2.1 §10.3.5 (floats), §10.3.7 (absolutely/fixed positioned without
+    // opposing left+right insets), and §17.5.2 (table-cell) all shrink-to-fit
+    // when `width: auto` (excluding page-level landmarks).
     let width_is_auto = matches!(style.width, None | Some(Length::Auto));
     let left_is_auto = matches!(style.left, None | Some(Length::Auto));
     let right_is_auto = matches!(style.right, None | Some(Length::Auto));
+    let not_landmark = !is_mock_landmark_tag(dom, nid);
     let oof_shrink_to_fit = matches!(
         style.position,
         Some(PositionMode::Absolute | PositionMode::Fixed)
     ) && width_is_auto
         && (left_is_auto || right_is_auto)
-        && !is_mock_landmark_tag(dom, nid);
+        && not_landmark;
+    let float_or_cell_shrink = width_is_auto
+        && not_landmark
+        && (matches!(style.float_side, Some(FloatSide::Left | FloatSide::Right))
+            || style.display == Some(Display::TableCell));
     if style.display == Some(Display::InlineBlock)
         || style.display_inline_flex
         || style.display_inline_grid
         || style.display_inline_table
         || style.display_inline_list_item
         || oof_shrink_to_fit
+        || float_or_cell_shrink
         || is_horizontal_flex_bar_item(dom, styles, nid)
     {
         return "shrink".into();

@@ -9,8 +9,27 @@ use diting_selectors::matching::{
 };
 use diting_selectors::Element;
 
-use super::{parse_selector, DitingSelector, DomElement};
+use super::{parse_selector_arc, DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
+use diting_html5ever::ns;
+
+/// True when `selector` is a single bare ASCII type selector (e.g. `div`,
+/// `store-button`, `h1`) with no combinators, namespaces, escapes, or pseudos.
+fn simple_tag_selector(selector: &str) -> Option<&str> {
+    let tag = selector.trim();
+    let first = tag.as_bytes().first().copied()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if tag
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(tag)
+    } else {
+        None
+    }
+}
 
 /// If `selector` is a bare ASCII id selector like `#main`, return the id (without
 /// the `#`). Conservative: escapes, combinators, commas, whitespace, non-ASCII, or
@@ -67,7 +86,7 @@ impl DomTree {
                 }
             }
         }
-        let selector_list = parse_selector(selector)?;
+        let selector_list = parse_selector_arc(selector)?;
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -124,7 +143,7 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
-        let selector_list = parse_selector(selector)?;
+        let selector_list = parse_selector_arc(selector)?;
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -157,13 +176,27 @@ impl DomTree {
     /// detached from the document (query_selector only walks the tree, so a
     /// detached subject was untestable before this entry point).
     pub fn matches_selector(&self, nid: NodeId, selector: &str) -> Result<bool, String> {
+        if let Some(tag) = simple_tag_selector(selector) {
+            return Ok(self
+                .with_node(nid, |node| {
+                    node.as_element().is_some_and(|name| {
+                        let local: &str = name.local.as_ref();
+                        if name.ns == ns!(html) {
+                            local.eq_ignore_ascii_case(tag)
+                        } else {
+                            local == tag
+                        }
+                    })
+                })
+                .unwrap_or(false));
+        }
         if !self
             .with_node(nid, |node| node.is_element())
             .unwrap_or(false)
         {
             return Ok(false);
         }
-        let selector_list = parse_selector(selector)?;
+        let selector_list = parse_selector_arc(selector)?;
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -191,7 +224,7 @@ impl DomTree {
     /// `:has()` (`el.closest(':has(> :scope)')` must find the receiver's
     /// parent chain).
     pub fn closest_selector(&self, nid: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
-        let selector_list = parse_selector(selector)?;
+        let selector_list = parse_selector_arc(selector)?;
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
