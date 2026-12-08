@@ -406,9 +406,6 @@ fn start_fetch_attempt(
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let m = v8_str(scope, "GET");
-    let h = v8_str(scope, "{}");
-    let b = v8_str(scope, "");
     let (mode_s, cred_s) = if co_attr == "use-credentials" {
         ("cors", "include")
     } else if co_attr == "anonymous" {
@@ -416,11 +413,36 @@ fn start_fetch_attempt(
     } else {
         ("no-cors", "include")
     };
-    let mode = v8_str(scope, mode_s);
-    let cred = v8_str(scope, cred_s);
-    let refp = v8_str(scope, "\0about:client");
 
-    let op_p = {
+    // W3C Preload §3: consume a matching `<link rel="preload" as="script">`
+    // in-flight or resolved Promise on the initial attempt instead of opening
+    // a duplicate wire fetch for the same URL + CORS/credentials pair.
+    let preloaded_p = if attempt == 0 {
+        get_prop(scope, global, "__diting_scriptPreloads")
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .and_then(|map| {
+                let key = format!("{full_url}\0{mode_s}\0{cred_s}");
+                let kv = v8_str(scope, &key);
+                let hit = map.get(scope, kv.into()).filter(|v| v.is_object());
+                if hit.is_some() {
+                    let _ = map.delete(scope, kv.into());
+                }
+                hit
+            })
+    } else {
+        None
+    };
+
+    let op_p = if let Some(p) = preloaded_p {
+        Ok(Some(p))
+    } else {
+        let m = v8_str(scope, "GET");
+        let h = v8_str(scope, r#"{"__diting_preload_dest":"script"}"#);
+        let b = v8_str(scope, "");
+        let mode = v8_str(scope, mode_s);
+        let cred = v8_str(scope, cred_s);
+        let refp = v8_str(scope, "\0about:client");
+
         v8::tc_scope!(let tc, scope);
         let res = call_method(
             tc,

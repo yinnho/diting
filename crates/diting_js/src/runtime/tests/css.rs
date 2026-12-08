@@ -2002,3 +2002,109 @@ async fn test_adopted_stylesheets_incremental_updates_and_unadopted_noop() {
         ])
     );
 }
+
+#[test]
+fn round38_css_decl_canonicalizes_numeric_values_and_important_priority() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              // Exact jQuery 1.x support.opacity feature detection (Amazon/Alibaba).
+              const div = document.createElement('div');
+              div.innerHTML = "<a href='/a' style='color:red;float:left;opacity:.55;'>a</a>";
+              const a = div.getElementsByTagName('a')[0];
+              const jqOpacity = a.style.opacity;
+              const jqMatches = /^0.55$/.test(a.style.opacity);
+              const jqCssText = a.style.cssText;
+
+              // Canonical <number>, <percentage>, <integer>, invalid rejection.
+              const el = document.createElement('div');
+              el.setAttribute('style', 'color: red !important; opacity: .5 ! important; z-index: +12; flex-grow: .25; order: -3;');
+              const parsed = {
+                color: el.style.color,
+                colorPrio: el.style.getPropertyPriority('color'),
+                opacity: el.style.opacity,
+                opacityPrio: el.style.getPropertyPriority('opacity'),
+                zIndex: el.style.zIndex,
+                flexGrow: el.style.flexGrow,
+                order: el.style.order,
+                cssText: el.style.cssText,
+              };
+
+              // setProperty priority & invalid value/priority rejection.
+              el.style.opacity = 'bogus';
+              const afterInvalidOpacity = el.style.opacity;
+              el.style.setProperty('opacity', '1.00', 'IMPORTANT');
+              const afterImp = [el.style.opacity, el.style.getPropertyPriority('opacity')];
+              el.style.setProperty('opacity', '0.5', 'not-valid');
+              const afterBadPrio = [el.style.opacity, el.style.getPropertyPriority('opacity')];
+              el.style.setProperty('opacity', '0.5 !important');
+              const afterInlineBang = [el.style.opacity, el.style.getPropertyPriority('opacity')];
+              el.style.opacity = '-0';
+              const afterNegZero = [el.style.opacity, el.style.getPropertyPriority('opacity')];
+              el.style.opacity = '.5%';
+              const pctOpacity = el.style.opacity;
+              el.style.flexGrow = '-1';
+              const afterNegFlex = el.style.flexGrow;
+              el.style.zIndex = '1.5';
+              const afterFloatZ = el.style.zIndex;
+              el.style.setProperty('color', 'blue', 'important');
+              const blueImp = [el.style.color, el.style.getPropertyPriority('color'), el.getAttribute('style').includes('color: blue !important')];
+              el.style.removeProperty('color');
+              const afterRemoveColor = [el.style.color, el.style.getPropertyPriority('color')];
+
+              return {
+                jqOpacity,
+                jqMatches,
+                jqCssText,
+                parsed,
+                afterInvalidOpacity,
+                afterImp,
+                afterBadPrio,
+                afterInlineBang,
+                afterNegZero,
+                pctOpacity,
+                afterNegFlex,
+                afterFloatZ,
+                blueImp,
+                afterRemoveColor,
+              };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(got["jqOpacity"], serde_json::json!("0.55"));
+    assert_eq!(got["jqMatches"], serde_json::json!(true));
+    assert_eq!(
+        got["jqCssText"],
+        serde_json::json!("color: red; float: left; opacity: 0.55;")
+    );
+    assert_eq!(got["parsed"]["color"], serde_json::json!("red"));
+    assert_eq!(got["parsed"]["colorPrio"], serde_json::json!("important"));
+    assert_eq!(got["parsed"]["opacity"], serde_json::json!("0.5"));
+    assert_eq!(got["parsed"]["opacityPrio"], serde_json::json!("important"));
+    assert_eq!(got["parsed"]["zIndex"], serde_json::json!("12"));
+    assert_eq!(got["parsed"]["flexGrow"], serde_json::json!("0.25"));
+    assert_eq!(got["parsed"]["order"], serde_json::json!("-3"));
+    assert_eq!(
+        got["parsed"]["cssText"],
+        serde_json::json!(
+            "color: red !important; opacity: 0.5 !important; z-index: 12; flex-grow: 0.25; order: -3;"
+        )
+    );
+    assert_eq!(got["afterInvalidOpacity"], serde_json::json!("0.5"));
+    assert_eq!(got["afterImp"], serde_json::json!(["1", "important"]));
+    assert_eq!(got["afterBadPrio"], serde_json::json!(["1", "important"]));
+    assert_eq!(
+        got["afterInlineBang"],
+        serde_json::json!(["1", "important"])
+    );
+    assert_eq!(got["afterNegZero"], serde_json::json!(["0", ""]));
+    assert_eq!(got["pctOpacity"], serde_json::json!("0.5%"));
+    assert_eq!(got["afterNegFlex"], serde_json::json!("0.25"));
+    assert_eq!(got["afterFloatZ"], serde_json::json!("12"));
+    assert_eq!(
+        got["blueImp"],
+        serde_json::json!(["blue", "important", true])
+    );
+    assert_eq!(got["afterRemoveColor"], serde_json::json!(["", ""]));
+}

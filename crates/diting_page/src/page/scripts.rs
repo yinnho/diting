@@ -401,230 +401,103 @@ impl Page {
             }
         }
 
+        // Snapshot `<link rel="preload" as="script">` handles from the t=0
+        // preload map BEFORE `<script src>` removes its entries so both shared
+        // URLs (`<script src="X">` + `<link rel="preload" as="script" href="X">`)
+        // and preload-only dynamic bundles (`<link rel="preload" as="script" href="Y">`)
+        // can be handed into `JsRuntime` before `__prepareInitialStylesheets()`.
+        let doc_script_preloads: std::collections::HashMap<
+            (String, diting_net::ResourceType),
+            diting_js::ops::DocumentScriptPreload,
+        > = if !self.preloaded_scripts.is_empty() {
+            let page_url_opt = self.url.as_ref();
+            let keys = self
+                .js
+                .as_ref()
+                .and_then(|js| {
+                    js.with_dom(|dom| {
+                        super::preload::collect_preload_as_script_keys(
+                            dom,
+                            page_url_opt,
+                            document_base.as_ref(),
+                            |u| self.url_blocked(u),
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            let mut map = std::collections::HashMap::with_capacity(keys.len());
+            for key in keys {
+                if let Some(p) = self.preloaded_scripts.get(&key) {
+                    map.insert(key, p.document_preload_handle());
+                }
+            }
+            map
+        } else {
+            std::collections::HashMap::new()
+        };
+
         let transport = self.subresource_transport();
         let doc_referrer = self.url.as_ref().map(|u| u.to_string());
-        let mut started: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> =
-            Vec::with_capacity(dedup_tasks.len());
-        let fetch_futures: Vec<_> = dedup_tasks
-            .iter()
-            .map(|(indices, url, script_rt)| {
-                let transport = transport.clone();
-                let url = url.clone();
-                let indices = indices.clone();
-                let script_rt = *script_rt;
-                let doc_referrer = doc_referrer.clone();
-                let preloaded = self.preloaded_scripts.remove(&(url.clone(), script_rt));
-                started.push(
-                    preloaded
-                        .as_ref()
-                        .map(|p| p.started_flag())
-                        .unwrap_or_else(|| {
-                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-                        }),
-                );
-                async move {
-                    let parsed =
-                        Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                    if let Some(handle) = preloaded {
-                        match handle.finish().await {
-                            super::load::PreloadOutcome::Ok(resp, dur_ms) => {
-                                let resp = *resp;
-                                transport.notify_observers(&parsed, script_rt, &resp).await;
-                                let rt_start_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs_f64() * 1000.0)
-                                    .unwrap_or(0.0);
-                                return Some((
-                                    indices,
-                                    url,
-                                    resp,
-                                    Some((rt_start_ms, dur_ms)),
-                                    None,
-                                ));
-                            }
-                            super::load::PreloadOutcome::Failed(reason) => {
-                                tracing::warn!(
-                                    "Failed to fetch script {} (preload): {}",
-                                    url,
-                                    reason
-                                );
-                                return None;
-                            }
-                            super::load::PreloadOutcome::Aborted => {}
-                        }
-                    }
-                    if parsed.scheme() == "data" {
-                        // data: URIs are inline; decode locally, no network fetch.
-                        // Instagram and other Meta properties serve their bootstrap
-                        // as <script src="data:application/x-javascript;base64,...">.
-                        let body = decode_data_uri(&url).unwrap_or_default();
-                        let content_type = url
-                            .strip_prefix("data:")
-                            .and_then(|s| s.split(',').next())
-                            .unwrap_or("application/javascript")
-                            .split(';')
-                            .next()
-                            .unwrap_or("application/javascript")
-                            .to_string();
-                        let mut headers = std::collections::HashMap::new();
-                        headers.insert("content-type".to_string(), content_type);
-                        let resp = diting_net::Response {
-                            url: parsed,
-                            status: 200,
-                            headers,
-                            body,
-                            redirected_from: Vec::new(),
-                            redirect_hops: Vec::new(),
-                            request_headers: std::collections::HashMap::new(),
-                            from_cache: false,
-                        };
-                        return Some((indices, url, resp, None, None));
-                    }
-                    let rt_t0 = std::time::Instant::now();
-                    let (fetched, intercept_row_id) = transport
-                        .fetch_script_with_intercept(&parsed, script_rt, doc_referrer.as_deref())
-                        .await;
-                    match fetched {
-                        Ok(resp) => {
-                            let rt_start_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64() * 1000.0)
-                                .unwrap_or(0.0);
-                            let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
-                            Some((
-                                indices,
-                                url,
-                                resp,
-                                Some((rt_start_ms, dur_ms)),
-                                intercept_row_id,
-                            ))
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to fetch script {}: {}", url, e);
-                            None
-                        }
-                    }
-                }
-            })
-            .collect();
-
-        // Bound concurrency: HTTP/2 CDNs multiplex up to ~100 streams over a
-        // single socket, so modern Next.js/Vite pages with 100-160 chunks
-        // finish in 2-3 waves at 48 instead of 10 serial waves at 16 (which
-        // exceeded the 10s fetch deadline on heavy apps like grok.com).
-        use futures::StreamExt as _;
-        let external_total = fetch_futures.len();
-        // Per fetch: does it block parsing (classic sync / defer — Chrome
-        // waits for these however long the network takes) or is it a same-site
-        // `<script async>` app bundle (Gatsby/Webpack/Grommet ship the entire
-        // SPA as same-origin `<script async>` — cutting those at 400ms kills
-        // app boot)? Only cross-site `<script async>` trackers/widgets fall
-        // under ASYNC_ONLY_GRACE.
-        let blocking: Vec<bool> = dedup_tasks
-            .iter()
-            .map(|(indices, url, _)| {
+        let external_total = dedup_tasks.len();
+        // Split classic external fetches into two HTML §4.12.1.1 waves:
+        // - Wave 1 (`sync_defer_tasks`): parse-blocking sync-classic and defer
+        //   scripts. Executed immediately once landed, never stalled behind
+        //   slow `<script async>` chunks or cross-site async trackers.
+        // - Wave 2 (`async_only_tasks`): `<script async>` scripts (whose t=0
+        //   preloads keep running in the background while sync, module, and
+        //   defer phases execute). Same-site async bundles keep full blocking
+        //   protection (Gatsby/Webpack/Grommet); cross-site async trackers use
+        //   ASYNC_ONLY_GRACE once same-site async entries settle.
+        let mut sync_defer_tasks = Vec::new();
+        let mut async_only_tasks = Vec::new();
+        for (indices, url, script_rt) in dedup_tasks {
+            let preloaded = self.preloaded_scripts.remove(&(url.clone(), script_rt));
+            let is_non_async = indices.iter().any(|&idx| {
+                let s = &all_to_execute[idx];
+                !(s.src.is_some() && s.is_async)
+            });
+            if is_non_async {
+                sync_defer_tasks.push(super::preload::ClassicFetchTask {
+                    indices,
+                    url,
+                    script_rt,
+                    preloaded,
+                    blocking: true,
+                });
+            } else {
                 let same_site = self.url.as_ref().is_some_and(|doc_url| {
-                    url::Url::parse(url)
+                    url::Url::parse(&url)
                         .ok()
                         .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
                 });
-                indices.iter().any(|&idx| {
-                    let s = &all_to_execute[idx];
-                    !(s.src.is_some() && s.is_async) || same_site
-                })
-            })
-            .collect();
-        let fetch_futures: Vec<_> = fetch_futures
-            .into_iter()
-            .enumerate()
-            .map(|(k, f)| {
-                let flag = started[k].clone();
-                async move { (k, diting_net::progress::track_response_start(flag, f).await) }
-            })
-            .collect();
-        let mut settled = vec![false; external_total];
-        // #79: count arrivals so a fetch-phase overrun can say how much of
-        // the page's script surface landed before the deadline — the item-
-        // wise loop below keeps those bodies, and the warn names the count.
-        // The count lives on the page's shared `NavProgress` cell, not a
-        // local: the /fetch starvation checkpoint polls it while this
-        // phase's futures are still in flight, and a local counter would
-        // be invisible (and dead the moment the navigation future is
-        // dropped).
-        self.nav_progress.note_script_phase(external_total);
-        let arrivals_counter = std::sync::Arc::clone(&self.nav_progress);
-        let fetch_stream = futures::stream::iter(fetch_futures)
-            .buffer_unordered(48)
-            .inspect(move |(_, result)| {
-                if result.is_some() {
-                    arrivals_counter.note_script_arrival();
-                }
-            });
-        // #79: drive the stream item-wise instead of collect() — collect is
-        // all-or-nothing, so one hanging URL used to discard the bodies that
-        // had already landed. On deadline we keep whatever arrived; the
-        // execution phase below runs those bodies plus every inline script
-        // on a fresh budget.
-        //
-        // The deadline cuts DEAD fetches, not slow ones: past it we keep
-        // waiting while some parse-blocking script's response has started
-        // (its body is still flowing — the transport's own read-stall
-        // timeout ends it if it stops), and give up on the rest: fetches
-        // with no response yet (the hung server #79 pinned) and async
-        // scripts (Chrome doesn't block on them). x.com behind a slow proxy
-        // was the case: its vendor bundle was live at 10s, got dropped, main
-        // ran without it and the app reported /i/script-load-failure.
-        // SCRIPT_FETCH_BACKSTOP bounds a body that trickles forever.
+                async_only_tasks.push(super::preload::ClassicFetchTask {
+                    indices,
+                    url,
+                    script_rt,
+                    preloaded,
+                    blocking: same_site,
+                });
+            }
+        }
+
         const SCRIPT_FETCH_BACKSTOP: tokio::time::Duration = tokio::time::Duration::from_secs(120);
-        // Once every parse-blocking/defer script has landed, give remaining
-        // `<script async>` scripts a brief grace window so fast CDN/local async
-        // scripts still land while slow third-party async trackers/widgets
-        // cannot hold the whole page up to the 10s script deadline.
         const ASYNC_ONLY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(400);
         let fetch_backstop = (script_deadline
             + SCRIPT_FETCH_BACKSTOP
                 .saturating_sub(tokio::time::Duration::from_millis(script_deadline_ms)))
         .min(nav_fetch_ceiling);
-        let mut fetch_stream = std::pin::pin!(fetch_stream);
-        let mut fetch_results: Vec<_> = Vec::with_capacity(external_total);
-        let mut cut = false;
-        let mut async_only_since: Option<tokio::time::Instant> = None;
-        loop {
-            let now = tokio::time::Instant::now();
-            let any_blocking_pending = (0..external_total).any(|k| blocking[k] && !settled[k]);
-            if !any_blocking_pending {
-                let since = *async_only_since.get_or_insert(now);
-                if now.duration_since(since) >= ASYNC_ONLY_GRACE {
-                    cut = true;
-                    break;
-                }
-            }
-            if now >= script_deadline {
-                let live = (0..external_total).any(|k| {
-                    blocking[k]
-                        && !settled[k]
-                        && started[k].load(std::sync::atomic::Ordering::Relaxed)
-                });
-                if !live || now >= fetch_backstop {
-                    cut = true;
-                    break;
-                }
-            }
-            match tokio::time::timeout(tokio::time::Duration::from_millis(50), fetch_stream.next())
-                .await
-            {
-                Ok(Some((k, item))) => {
-                    settled[k] = true;
-                    fetch_results.push(item);
-                }
-                // Stream drained: every fetch future settled or errored out.
-                Ok(None) => break,
-                // Slice elapsed with work still in flight — re-check the
-                // deadline at the top of the loop.
-                Err(_) => {}
-            }
-        }
-        if cut {
+        self.nav_progress.note_script_phase(external_total);
+        let (wave1_results, wave1_cut) = super::preload::fetch_classic_script_wave(
+            sync_defer_tasks,
+            transport.clone(),
+            doc_referrer.clone(),
+            script_deadline,
+            fetch_backstop,
+            ASYNC_ONLY_GRACE,
+            std::sync::Arc::clone(&self.nav_progress),
+        )
+        .await;
+        if wave1_cut {
             tracing::warn!(
                 "execute_scripts: fetch deadline reached after {}/{} script bodies \
                  arrived; the {} arrived bodies and all inline scripts still execute \
@@ -639,47 +512,55 @@ impl Page {
             std::collections::HashMap::new();
         let mut intercept_ids: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
-        let mut script_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
-        for (indices, url, resp, rt, intercept_id) in fetch_results.into_iter().flatten() {
-            // Script bodies: only the HTTP Content-Type charset matters
-            // (no in-band meta-charset for JS).
-            let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-            let total_refs = indices.len();
-            for (pos, idx) in indices.into_iter().enumerate() {
-                if let Some(ref iid) = intercept_id {
-                    intercept_ids.insert(idx, iid.clone());
+        let decode_wave = |entries: Vec<super::preload::ClassicFetchEntry>,
+                           fetched: &mut std::collections::HashMap<
+            usize,
+            (String, String, diting_net::Response),
+        >,
+                           intercept_ids: &mut std::collections::HashMap<usize, String>|
+         -> Vec<diting_js::ops::ResourceTimingRecord> {
+            let mut script_timings = Vec::new();
+            for (indices, url, resp, rt, intercept_id) in entries {
+                let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                let total_refs = indices.len();
+                for (pos, idx) in indices.into_iter().enumerate() {
+                    if let Some(ref iid) = intercept_id {
+                        intercept_ids.insert(idx, iid.clone());
+                    }
+                    if let Some((start_ms, dur_ms)) = rt {
+                        let s = all_to_execute.get(idx);
+                        script_timings.push(diting_js::ops::ResourceTimingRecord {
+                            name: url.clone(),
+                            initiator: "script",
+                            start_epoch_ms: start_ms,
+                            duration_ms: dur_ms,
+                            status: resp.status,
+                            body_size: resp.body.len(),
+                            render_blocking: !s
+                                .is_some_and(|s| s.src.is_some() && (s.is_defer || s.is_async)),
+                        });
+                    }
+                    if pos + 1 == total_refs {
+                        fetched.insert(idx, (url, code, resp));
+                        break;
+                    }
+                    fetched.insert(idx, (url.clone(), code.clone(), resp.clone()));
                 }
-                // #126: real per-script timing — only wire fetches carry a
-                // sample, and the blocking posture comes from the element
-                // itself (defer/async scripts don't block the parser).
-                if let Some((start_ms, dur_ms)) = rt {
-                    let s = all_to_execute.get(idx);
-                    script_timings.push(diting_js::ops::ResourceTimingRecord {
-                        name: url.clone(),
-                        initiator: "script",
-                        start_epoch_ms: start_ms,
-                        duration_ms: dur_ms,
-                        status: resp.status,
-                        body_size: resp.body.len(),
-                        render_blocking: !s
-                            .is_some_and(|s| s.src.is_some() && (s.is_defer || s.is_async)),
-                    });
-                }
-                if pos + 1 == total_refs {
-                    fetched.insert(idx, (url, code, resp));
-                    break;
-                }
-                fetched.insert(idx, (url.clone(), code.clone(), resp.clone()));
             }
-        }
+            script_timings
+        };
+        let wave1_timings = decode_wave(wave1_results, &mut fetched, &mut intercept_ids);
         if let Some(js) = &mut self.js {
-            js.push_resource_timings(script_timings);
+            js.push_resource_timings(wave1_timings);
         }
 
         // Spec: readyState is "loading" while parser-discovered scripts execute.
         // Scripts that check readyState === 'loading' will register DOMContentLoaded
         // listeners instead of calling their callback immediately.
         if let Some(js) = &mut self.js {
+            if !doc_script_preloads.is_empty() {
+                js.set_document_script_preloads(doc_script_preloads);
+            }
             let _ = js.execute_script(
                 "<ready-state>",
                 "globalThis.__documentReadyState__ = 'loading';",
@@ -963,7 +844,7 @@ impl Page {
                 .as_ref()
                 .and_then(|js| {
                     js.with_dom(|dom| {
-                        super::load::collect_inline_module_import_urls(
+                        super::preload::collect_inline_module_import_urls(
                             dom,
                             page_url_opt,
                             doc_base_url.as_ref(),
@@ -1009,7 +890,7 @@ impl Page {
         .await;
         for (u, res) in preloaded_mod_res {
             match res {
-                Ok(super::load::PreloadOutcome::Ok(resp, _dur)) => {
+                Ok(super::preload::PreloadOutcome::Ok(resp, _dur)) => {
                     let resp = *resp;
                     if (200..=299).contains(&resp.status) {
                         let code = diting_net::decode_non_html(&resp.body, resp.content_type());
@@ -1030,13 +911,13 @@ impl Page {
                         );
                     }
                 }
-                Ok(super::load::PreloadOutcome::Failed(reason)) => {
+                Ok(super::preload::PreloadOutcome::Failed(reason)) => {
                     module_sources.insert(
                         u.clone(),
                         Err(format!("Failed to preload module {u}: {reason}")),
                     );
                 }
-                Ok(super::load::PreloadOutcome::Aborted) | Err(_) => {}
+                Ok(super::preload::PreloadOutcome::Aborted) | Err(_) => {}
             }
         }
         module_sources.extend(fetched_mod_res);
@@ -1197,117 +1078,152 @@ impl Page {
 
         // Execute deferred scripts (interleaved classic `defer` + non-`async`
         // `<script type="module">` in exact document order per HTML §4.12.1.1),
-        // followed by arrived `async` classic/module scripts before DCL.
+        // then collect Wave 2 (`<script async>` classic bodies that continued
+        // downloading in the background) and execute arrived `async` scripts.
         let post_parse_phase_ms = script_deadline_ms.min(rem_before(350).max(50));
         let post_parse_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(post_parse_phase_ms);
         let mut evaluated_modules: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
-        for item in deferred_queue.into_iter().chain(async_queue) {
-            if tokio::time::Instant::now() >= post_parse_deadline {
-                tracing::warn!(
-                    "execute_scripts: post-parse script deadline reached, skipping remaining deferred/async scripts"
-                );
-                break;
-            }
-            match item {
-                PostParseItem::Classic(c_idx) => {
-                    let script = &all_to_execute[c_idx];
-                    self.run_classic_script_item(
-                        c_idx,
-                        script.src.is_some(),
-                        &script.inline,
-                        script.nid,
-                        -1,
-                        script_deadline_ms,
-                        ClassicScriptSecurity {
-                            nonce: script.nonce.as_deref(),
-                            integrity: script.integrity.as_deref(),
-                            crossorigin: script.crossorigin.as_deref(),
-                        },
-                        &mut fetched,
-                        &intercept_ids,
-                    );
-                }
-                PostParseItem::Module(m_idx) => {
-                    let Some(Some((batch_idx_opt, plan))) =
-                        planned_by_mod.get_mut(m_idx).map(Option::take)
-                    else {
-                        continue;
-                    };
-                    if let PlannedModuleScript::FailedExternal { nid } = plan {
-                        self.fire_parser_script_event(nid, "error");
-                        continue;
+        let mut async_only_tasks_opt = Some(async_only_tasks);
+        'post_parse: for (wave_idx, queue) in [deferred_queue, async_queue].into_iter().enumerate()
+        {
+            if wave_idx == 1 {
+                if let Some(async_tasks) = async_only_tasks_opt.take() {
+                    if !async_tasks.is_empty() {
+                        let (wave2_results, wave2_cut) = super::preload::fetch_classic_script_wave(
+                            async_tasks,
+                            transport.clone(),
+                            doc_referrer.clone(),
+                            script_deadline,
+                            fetch_backstop,
+                            ASYNC_ONLY_GRACE,
+                            std::sync::Arc::clone(&self.nav_progress),
+                        )
+                        .await;
+                        if wave2_cut {
+                            tracing::warn!(
+                                "execute_scripts: async fetch deadline reached after {}/{} script bodies \
+                                 arrived; arrived async scripts still execute — raise via DITING_SCRIPT_DEADLINE_MS",
+                                self.nav_progress.script_arrivals(),
+                                external_total,
+                            );
+                        }
+                        let wave2_timings =
+                            decode_wave(wave2_results, &mut fetched, &mut intercept_ids);
+                        if let Some(js) = &mut self.js {
+                            js.push_resource_timings(wave2_timings);
+                        }
                     }
-                    let Some(batch_idx) = batch_idx_opt else {
-                        continue;
-                    };
-                    let Some(graph_res) = loaded_graphs.get(batch_idx) else {
-                        continue;
-                    };
-                    let per_mod_budget_ms = module_eval_budget_ms().min(rem_before(300).max(50));
-                    match (plan, graph_res) {
-                        (PlannedModuleScript::External { full_url, nid }, Ok(module_id)) => {
-                            if !evaluated_modules.insert(batch_idx) {
-                                // ES modules evaluate at most once per realm; duplicate
-                                // `<script type="module">` tags still fire their `load` event.
-                                self.fire_parser_script_event(nid, "load");
-                                continue;
-                            }
-                            let eval_res = match self.js.as_mut() {
-                                Some(js) => {
-                                    js.evaluate_loaded_module(
-                                        *module_id,
-                                        per_mod_budget_ms,
-                                        &format!("Module {}", full_url),
-                                    )
-                                    .await
-                                }
-                                None => continue,
-                            };
-                            match eval_res {
-                                Ok(()) => {
-                                    tracing::info!("ES module loaded: {}", full_url);
-                                    self.record_network_event(
-                                        &full_url,
-                                        "GET",
-                                        "Script",
-                                        200,
-                                        &std::collections::HashMap::new(),
-                                        &std::collections::HashMap::new(),
-                                        0,
-                                    );
-                                    self.fire_parser_script_event(nid, "load");
-                                }
-                                Err(e) => {
-                                    tracing::warn!("ES module error ({}): {}", full_url, e);
-                                    self.fire_parser_script_event(nid, "load");
-                                }
-                            }
-                        }
-                        (PlannedModuleScript::External { full_url, nid }, Err(e)) => {
-                            tracing::warn!("ES module error ({}): {}", full_url, e);
+                }
+            }
+            for item in queue {
+                if tokio::time::Instant::now() >= post_parse_deadline {
+                    tracing::warn!(
+                        "execute_scripts: post-parse script deadline reached, skipping remaining deferred/async scripts"
+                    );
+                    break 'post_parse;
+                }
+                match item {
+                    PostParseItem::Classic(c_idx) => {
+                        let script = &all_to_execute[c_idx];
+                        self.run_classic_script_item(
+                            c_idx,
+                            script.src.is_some(),
+                            &script.inline,
+                            script.nid,
+                            -1,
+                            script_deadline_ms,
+                            ClassicScriptSecurity {
+                                nonce: script.nonce.as_deref(),
+                                integrity: script.integrity.as_deref(),
+                                crossorigin: script.crossorigin.as_deref(),
+                            },
+                            &mut fetched,
+                            &intercept_ids,
+                        );
+                    }
+                    PostParseItem::Module(m_idx) => {
+                        let Some(Some((batch_idx_opt, plan))) =
+                            planned_by_mod.get_mut(m_idx).map(Option::take)
+                        else {
+                            continue;
+                        };
+                        if let PlannedModuleScript::FailedExternal { nid } = plan {
                             self.fire_parser_script_event(nid, "error");
+                            continue;
                         }
-                        (PlannedModuleScript::Inline, Ok(module_id)) => {
-                            if let Some(js) = self.js.as_mut() {
-                                if let Err(e) = js
-                                    .evaluate_loaded_module(
-                                        *module_id,
-                                        per_mod_budget_ms,
-                                        "Inline module",
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!("Inline ES module error: {}", e);
+                        let Some(batch_idx) = batch_idx_opt else {
+                            continue;
+                        };
+                        let Some(graph_res) = loaded_graphs.get(batch_idx) else {
+                            continue;
+                        };
+                        let per_mod_budget_ms =
+                            module_eval_budget_ms().min(rem_before(300).max(50));
+                        match (plan, graph_res) {
+                            (PlannedModuleScript::External { full_url, nid }, Ok(module_id)) => {
+                                if !evaluated_modules.insert(batch_idx) {
+                                    // ES modules evaluate at most once per realm; duplicate
+                                    // `<script type="module">` tags still fire their `load` event.
+                                    self.fire_parser_script_event(nid, "load");
+                                    continue;
+                                }
+                                let eval_res = match self.js.as_mut() {
+                                    Some(js) => {
+                                        js.evaluate_loaded_module(
+                                            *module_id,
+                                            per_mod_budget_ms,
+                                            &format!("Module {}", full_url),
+                                        )
+                                        .await
+                                    }
+                                    None => continue,
+                                };
+                                match eval_res {
+                                    Ok(()) => {
+                                        tracing::info!("ES module loaded: {}", full_url);
+                                        self.record_network_event(
+                                            &full_url,
+                                            "GET",
+                                            "Script",
+                                            200,
+                                            &std::collections::HashMap::new(),
+                                            &std::collections::HashMap::new(),
+                                            0,
+                                        );
+                                        self.fire_parser_script_event(nid, "load");
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("ES module error ({}): {}", full_url, e);
+                                        self.fire_parser_script_event(nid, "load");
+                                    }
                                 }
                             }
-                        }
-                        (PlannedModuleScript::Inline, Err(e)) => {
-                            tracing::warn!("Inline ES module error: {}", e);
-                        }
-                        (PlannedModuleScript::FailedExternal { nid }, _) => {
-                            self.fire_parser_script_event(nid, "error");
+                            (PlannedModuleScript::External { full_url, nid }, Err(e)) => {
+                                tracing::warn!("ES module error ({}): {}", full_url, e);
+                                self.fire_parser_script_event(nid, "error");
+                            }
+                            (PlannedModuleScript::Inline, Ok(module_id)) => {
+                                if let Some(js) = self.js.as_mut() {
+                                    if let Err(e) = js
+                                        .evaluate_loaded_module(
+                                            *module_id,
+                                            per_mod_budget_ms,
+                                            "Inline module",
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!("Inline ES module error: {}", e);
+                                    }
+                                }
+                            }
+                            (PlannedModuleScript::Inline, Err(e)) => {
+                                tracing::warn!("Inline ES module error: {}", e);
+                            }
+                            (PlannedModuleScript::FailedExternal { nid }, _) => {
+                                self.fire_parser_script_event(nid, "error");
+                            }
                         }
                     }
                 }

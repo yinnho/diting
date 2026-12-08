@@ -184,6 +184,36 @@ fn report_sheet_error(
     fire_link_event(scope, global, link, "error");
 }
 
+fn ensure_script_preload_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Map> {
+    if let Some(m) = get_prop(scope, global, "__diting_scriptPreloads")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        return m;
+    }
+    let m = v8::Map::new(scope);
+    super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_scriptPreloads", m.into());
+    m
+}
+
+fn evict_script_preload(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cache_key: &str,
+) {
+    if cache_key.is_empty() {
+        return;
+    }
+    if let Some(m) = get_prop(scope, global, "__diting_scriptPreloads")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        let kv = v8_str(scope, cache_key);
+        let _ = m.delete(scope, kv.into());
+    }
+}
+
 unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -203,6 +233,12 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    let preload_key = ctx
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    evict_script_preload(scope, global, &preload_key);
     let t0 = ctx
         .get_index(scope, 2)
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
@@ -219,6 +255,11 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
     let has_co = ctx
         .get_index(scope, 6)
         .is_some_and(|v| v.boolean_value(scope));
+    let preload_key = ctx
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
 
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -233,6 +274,7 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
         v8::json::parse(tc, rs).and_then(|v| Local::<v8::Object>::try_from(v).ok())
     };
     let Some(parsed) = parsed else {
+        evict_script_preload(scope, global, &preload_key);
         report_sheet_error(scope, global, link, &abs, "Invalid JSON response");
         return;
     };
@@ -256,6 +298,7 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
     if !(200.0..=299.0).contains(&status) {
+        evict_script_preload(scope, global, &preload_key);
         let why = get_prop(scope, parsed, "error")
             .filter(|v| v.boolean_value(scope))
             .or_else(|| get_prop(scope, parsed, "corsError").filter(|v| v.boolean_value(scope)))
@@ -413,6 +456,12 @@ unsafe extern "C" fn cb_sheet_fetch_rejected(info: *const FunctionCallbackInfo) 
         .get_index(scope, 1)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    let preload_key = ctx
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    evict_script_preload(scope, global, &preload_key);
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -465,6 +514,7 @@ fn prepare_stylesheet_link(
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let cache_as_sheet = is_sheet || as_dest == "style";
+    let cache_as_script = !is_sheet && as_dest == "script";
     let raw = get_prop(scope, prep, "href")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -636,24 +686,55 @@ fn prepare_stylesheet_link(
         String::new()
     };
     let (mode_str, cred_str) = if !has_co {
-        ("no-cors", "same-origin")
+        if cache_as_script {
+            ("no-cors", "include")
+        } else {
+            ("no-cors", "same-origin")
+        }
     } else if co_val == "use-credentials" {
         ("cors", "include")
     } else {
         ("cors", "same-origin")
     };
 
+    let preload_key = if cache_as_script {
+        format!("{abs}\0{mode_str}\0{cred_str}")
+    } else {
+        String::new()
+    };
+
     let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
     let abs_v = v8_str(scope, &abs);
-    let get_v = v8_str(scope, "GET");
-    let hdr_v = v8_str(scope, "{}");
-    let emp_v = v8_str(scope, "");
-    let po_v = v8_str(scope, &page_origin);
-    let nc_v = v8_str(scope, mode_str);
-    let so_v = v8_str(scope, cred_str);
-    let rf_v = v8_str(scope, "\u{0000}about:client");
 
-    let fetch_res = {
+    // W3C Preload §3: if an identical `<link rel="preload" as="script">` fetch
+    // is already cached/in-flight for this document, attach to its Promise
+    // instead of issuing a duplicate network request.
+    let reused_prom = if cache_as_script {
+        let map = ensure_script_preload_map(scope, global);
+        let kv = v8_str(scope, &preload_key);
+        map.get(scope, kv.into()).filter(|v| v.is_object())
+    } else {
+        None
+    };
+
+    let fetch_res = if let Some(p) = reused_prom {
+        Ok(Some(p))
+    } else {
+        let get_v = v8_str(scope, "GET");
+        let hdr_v = v8_str(
+            scope,
+            if cache_as_script {
+                r#"{"__diting_preload_dest":"script"}"#
+            } else {
+                "{}"
+            },
+        );
+        let emp_v = v8_str(scope, "");
+        let po_v = v8_str(scope, &page_origin);
+        let nc_v = v8_str(scope, mode_str);
+        let so_v = v8_str(scope, cred_str);
+        let rf_v = v8_str(scope, "\u{0000}about:client");
+
         v8::tc_scope!(let tc, scope);
         let r = call_method(
             tc,
@@ -690,35 +771,50 @@ fn prepare_stylesheet_link(
             report_sheet_error(scope, global, link, &abs, &msg);
         }
         Ok(Some(prom_val)) => {
-            let ctx = v8::Array::new(scope, 7);
-            ctx.set_index(scope, 0, link.into());
-            ctx.set_index(scope, 1, abs_v.into());
-            ctx.set_index(scope, 2, t0);
-            let bv = v8::Boolean::new(scope, is_sheet);
-            ctx.set_index(scope, 3, bv.into());
-            let cs = v8::Boolean::new(scope, cache_as_sheet);
-            ctx.set_index(scope, 4, cs.into());
-            let iv = v8_str(scope, &integrity_s);
-            ctx.set_index(scope, 5, iv.into());
-            let cov = v8::Boolean::new(scope, has_co);
-            ctx.set_index(scope, 6, cov.into());
-            let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
-            let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
-            if let Ok(po) = Local::<v8::Object>::try_from(prom_val) {
+            let prom_obj = if let Ok(po) = Local::<v8::Object>::try_from(prom_val) {
                 if get_prop(scope, po, "then").is_some_and(|v| v.is_function()) {
-                    let _ = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]);
-                    return;
+                    Some(po)
+                } else {
+                    get_prop(scope, global, "Promise")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|pctor| call_method(scope, pctor, "resolve", &[prom_val]))
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 }
-            }
-            if let Some(pctor) = get_prop(scope, global, "Promise")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(p) = call_method(scope, pctor, "resolve", &[prom_val])
+            } else {
+                get_prop(scope, global, "Promise")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = call_method(scope, p, "then", &[on_ok.into(), on_err.into()]);
+                    .and_then(|pctor| call_method(scope, pctor, "resolve", &[prom_val]))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            };
+            if let Some(po) = prom_obj {
+                if cache_as_script && reused_prom.is_none() {
+                    let map = ensure_script_preload_map(scope, global);
+                    if map.size() < 128 {
+                        let kv = v8_str(scope, &preload_key);
+                        let _ = map.set(scope, kv.into(), po.into());
+                    }
                 }
+                let ctx = v8::Array::new(scope, 8);
+                ctx.set_index(scope, 0, link.into());
+                ctx.set_index(scope, 1, abs_v.into());
+                ctx.set_index(scope, 2, t0);
+                let bv = v8::Boolean::new(scope, is_sheet);
+                ctx.set_index(scope, 3, bv.into());
+                let cs = v8::Boolean::new(scope, cache_as_sheet);
+                ctx.set_index(scope, 4, cs.into());
+                let iv = v8_str(scope, &integrity_s);
+                ctx.set_index(scope, 5, iv.into());
+                let cov = v8::Boolean::new(scope, has_co);
+                ctx.set_index(scope, 6, cov.into());
+                let pkv = v8_str(scope, &preload_key);
+                ctx.set_index(scope, 7, pkv.into());
+                let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
+                let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
+                let _ = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]);
+                return;
             }
+            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            report_sheet_error(scope, global, link, &abs, "Preload promise unavailable");
         }
         Ok(None) => {
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);

@@ -6347,3 +6347,140 @@ async fn round24_custom_elements_adopted_sheets_and_sw_extendable_message() {
     assert_eq!(facts["sr"]["fromSource"], serde_json::json!(true));
     assert_eq!(facts["sr"]["cmd"], serde_json::json!("ping"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round38_link_preload_as_script_dedups_wire_fetches_and_nonblocking_async_wave() {
+    let _net = net_test_guard();
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        usize,
+    >::new()));
+    let hits_srv = hits.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..32 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let hits_conn = hits_srv.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                *hits_conn.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                if path == "/slow-async.js" {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                } else if path == "/lazy.js" {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                let (ctype, body) = match path.as_str() {
+                    "/boot.js" => (
+                        "application/javascript",
+                        "globalThis.__log.push('boot:' + Math.round(performance.now()));\
+                         const s = document.createElement('script'); s.src = '/lazy.js';\
+                         document.head.appendChild(s);\
+                         const l2 = document.createElement('link'); l2.rel = 'preload'; l2.as = 'script'; l2.href = '/dyn.js';\
+                         document.head.appendChild(l2);\
+                         const s2 = document.createElement('script'); s2.src = '/dyn.js';\
+                         document.head.appendChild(s2);"
+                            .to_string(),
+                    ),
+                    "/lazy.js" => (
+                        "application/javascript",
+                        "globalThis.__log.push('lazy');".to_string(),
+                    ),
+                    "/dyn.js" => (
+                        "application/javascript",
+                        "globalThis.__log.push('dyn');".to_string(),
+                    ),
+                    "/defer.js" => (
+                        "application/javascript",
+                        "globalThis.__log.push('defer');".to_string(),
+                    ),
+                    "/slow-async.js" => (
+                        "application/javascript",
+                        "globalThis.__log.push('slow-async');".to_string(),
+                    ),
+                    _ => (
+                        "text/html",
+                        "<!doctype html><html><head>\
+                         <link rel=\"preload\" as=\"script\" href=\"/boot.js\">\
+                         <link rel=\"preload\" as=\"script\" href=\"/lazy.js\">\
+                         <script>globalThis.__log = ['inline'];</script>\
+                         <script src=\"/boot.js\"></script>\
+                         <script defer src=\"/defer.js\"></script>\
+                         <script async src=\"/slow-async.js\"></script>\
+                         </head><body></body></html>"
+                            .to_string(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let log = p.evaluate("globalThis.__log");
+    let entries: Vec<String> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(entries[0], "inline");
+    assert!(
+        entries[1].starts_with("boot:"),
+        "sync boot.js must run before defer/async, got {entries:?}"
+    );
+    let defer_pos = entries
+        .iter()
+        .position(|e| e == "defer")
+        .expect("defer ran");
+    let async_pos = entries
+        .iter()
+        .position(|e| e == "slow-async")
+        .expect("same-site slow-async ran");
+    assert!(
+        defer_pos < async_pos,
+        "defer script must run before slow async wave settles: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| e == "lazy"),
+        "preloaded lazy.js must execute: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| e == "dyn"),
+        "dynamically preloaded dyn.js must execute: {entries:?}"
+    );
+
+    let counts = hits.lock().unwrap();
+    assert_eq!(
+        counts.get("/boot.js").copied().unwrap_or(0),
+        1,
+        "boot.js declared as both <script src> and <link rel=preload as=script> must hit the wire once: {counts:?}"
+    );
+    assert_eq!(
+        counts.get("/lazy.js").copied().unwrap_or(0),
+        1,
+        "lazy.js declared as <link rel=preload as=script> then loaded dynamically must hit the wire once: {counts:?}"
+    );
+    assert_eq!(
+        counts.get("/dyn.js").copied().unwrap_or(0),
+        1,
+        "JS-inserted <link rel=preload as=script> followed by dynamic <script> must hit the wire once: {counts:?}"
+    );
+}

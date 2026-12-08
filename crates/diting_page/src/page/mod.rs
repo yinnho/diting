@@ -25,6 +25,7 @@ mod markdown_live_dom;
 mod markdown_visibility;
 mod navigate;
 mod net;
+mod preload;
 mod pump;
 mod readiness;
 mod realm;
@@ -400,11 +401,11 @@ pub struct Page {
     /// during `navigate_single` (Chrome preload-scanner pattern), consumed by
     /// `execute_scripts` so CSS and JS never download serially.
     preloaded_scripts:
-        std::collections::HashMap<(String, diting_net::ResourceType), load::PreloadedScript>,
+        std::collections::HashMap<(String, diting_net::ResourceType), preload::PreloadedScript>,
     /// Speculative transitive ES module dependencies discovered as preloaded
     /// root modules arrive alongside CSS, seeded into the JS module cache
     /// right before `preload_module_graphs`.
-    preloaded_module_graph: Option<load::PreloadedModuleGraph>,
+    preloaded_module_graph: Option<preload::PreloadedModuleGraph>,
     /// One-shot Tier-1 HTTP document response handed to Tier-2 on SPA/WAF
     /// upgrade so `navigate_single` parses the already-downloaded response
     /// without issuing a duplicate GET.

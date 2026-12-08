@@ -114,7 +114,238 @@ fn own_string_entries<'s>(
     out
 }
 
-fn serialize_css_props(scope: &mut v8::PinScope<'_, '_>, props: Local<'_, v8::Object>) -> String {
+/// Split a trailing CSS `!important` annotation (`! important`, ASCII
+/// case-insensitive, per CSS Syntax §8.2) from a declaration value.
+fn split_css_important(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return (trimmed, false);
+    }
+    let tail_start = trimmed.len() - 9;
+    if !trimmed.is_char_boundary(tail_start)
+        || !trimmed[tail_start..].eq_ignore_ascii_case("important")
+    {
+        return (trimmed, false);
+    }
+    let before_kw = trimmed[..tail_start].trim_end_matches(|c: char| c.is_ascii_whitespace());
+    if let Some(val) = before_kw.strip_suffix('!') {
+        (
+            val.trim_end_matches(|c: char| c.is_ascii_whitespace()),
+            true,
+        )
+    } else {
+        (trimmed, false)
+    }
+}
+
+fn is_css_wide_keyword(s: &str) -> bool {
+    s.eq_ignore_ascii_case("inherit")
+        || s.eq_ignore_ascii_case("initial")
+        || s.eq_ignore_ascii_case("unset")
+        || s.eq_ignore_ascii_case("revert")
+        || s.eq_ignore_ascii_case("revert-layer")
+}
+
+fn is_css_value_function(s: &str) -> bool {
+    let Some(open) = s.find('(') else {
+        return false;
+    };
+    if open == 0 || !s.ends_with(')') {
+        return false;
+    }
+    let name = &s[..open];
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    for b in s[open..].bytes() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn parse_css_number(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+        // CSS Syntax §4.3.3: a decimal point MUST be followed by at least one digit.
+        if i == frac_start {
+            return None;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let n = s.parse::<f64>().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn format_css_number(n: f64) -> String {
+    let norm = if n == 0.0 { 0.0 } else { n };
+    norm.to_string()
+}
+
+fn parse_css_integer(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let start = usize::from(bytes[0] == b'+' || bytes[0] == b'-');
+    if start >= bytes.len() || !bytes[start..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// CSSOM §6.7.2 specified-value validation and canonical `<number>` / `<integer>`
+/// serialization for numeric CSS properties.
+///
+/// Crucially, `opacity: .55` MUST serialize as `"0.55"` (canonical `<number>`):
+/// legacy jQuery 1.x capability-tests `/^0.55$/.test(a.style.opacity)` and falls
+/// back to IE8 `style.removeAttribute("filter")` when leading zero is omitted.
+fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<String> {
+    if prop.starts_with("--") {
+        return Some(raw.to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match prop {
+        "opacity"
+        | "fill-opacity"
+        | "stroke-opacity"
+        | "flood-opacity"
+        | "stop-opacity"
+        | "shape-image-threshold" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                let n = parse_css_number(pct)?;
+                return Some(format!("{}%", format_css_number(n)));
+            }
+            let n = parse_css_number(trimmed)?;
+            Some(format_css_number(n))
+        }
+        "flex-grow" | "flex-shrink" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let n = parse_css_number(trimmed)?;
+            if n < 0.0 {
+                return None;
+            }
+            Some(format_css_number(n))
+        }
+        "z-index" => {
+            if trimmed.eq_ignore_ascii_case("auto") || is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let n = parse_css_integer(trimmed)?;
+            Some(n.to_string())
+        }
+        "order" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let n = parse_css_integer(trimmed)?;
+            Some(n.to_string())
+        }
+        _ => Some(trimmed.to_string()),
+    }
+}
+
+fn ensure_priorities<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(p) =
+        get_prop(scope, raw, "_priorities").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return p;
+    }
+    let prios = v8::Object::new(scope);
+    let pk = v8_str(scope, "_priorities");
+    let mut pd = v8::PropertyDescriptor::new_from_value_writable(prios.into(), true);
+    pd.set_enumerable(false);
+    pd.set_configurable(true);
+    let _ = raw.define_property(scope, pk.into(), &pd);
+    prios
+}
+
+fn clear_own_props(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) {
+    if let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+        for i in 0..keys.length() {
+            if let Some(kv) = keys.get_index(scope, i) {
+                let _ = obj.delete(scope, kv);
+            }
+        }
+    }
+}
+
+fn serialize_css_props(
+    scope: &mut v8::PinScope<'_, '_>,
+    props: Local<'_, v8::Object>,
+    priorities: Option<Local<'_, v8::Object>>,
+) -> String {
     let entries = own_string_entries(scope, props);
     if entries.is_empty() {
         return String::new();
@@ -127,6 +358,15 @@ fn serialize_css_props(scope: &mut v8::PinScope<'_, '_>, props: Local<'_, v8::Ob
         out.push_str(k);
         out.push_str(": ");
         out.push_str(v);
+        if let Some(prios) = priorities {
+            let kv = v8_str(scope, k);
+            if prios
+                .get(scope, kv.into())
+                .is_some_and(|pv| pv.is_string() && pv.to_rust_string_lossy(scope) == "important")
+            {
+                out.push_str(" !important");
+            }
+        }
     }
     out.push(';');
     out
@@ -136,15 +376,11 @@ fn parse_css_into(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     props: Local<'_, v8::Object>,
+    priorities: Local<'_, v8::Object>,
     text_val: Local<'_, v8::Value>,
 ) {
-    if let Some(keys) = props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
-        for i in 0..keys.length() {
-            if let Some(kv) = keys.get_index(scope, i) {
-                let _ = props.delete(scope, kv);
-            }
-        }
-    }
+    clear_own_props(scope, props);
+    clear_own_props(scope, priorities);
     if text_val.is_null_or_undefined() || !text_val.boolean_value(scope) {
         return;
     }
@@ -153,8 +389,12 @@ fn parse_css_into(
         if let Some(colon) = decl.find(':') {
             if colon > 0 {
                 let raw_k = decl[..colon].trim();
-                let raw_v = decl[colon + 1..].trim();
-                if raw_k.is_empty() || raw_v.is_empty() {
+                let raw_v_full = decl[colon + 1..].trim();
+                if raw_k.is_empty() || raw_v_full.is_empty() {
+                    continue;
+                }
+                let (raw_v, is_important) = split_css_important(raw_v_full);
+                if raw_v.is_empty() {
                     continue;
                 }
                 let rk = v8_str(scope, raw_k);
@@ -166,14 +406,23 @@ fn parse_css_into(
                 if k_str.is_empty() {
                     continue;
                 }
+                let Some(canon_v) = canonicalize_css_decl_value(&k_str, raw_v) else {
+                    continue;
+                };
                 let kv = v8_str(scope, &k_str);
-                let vv = v8_str(scope, raw_v);
+                let vv = v8_str(scope, &canon_v);
                 let accepted =
                     call_global(scope, global, "_cssDeclAccepted", &[kv.into(), vv.into()])
                         .map(|v| v.boolean_value(scope))
                         .unwrap_or(false);
                 if accepted {
                     let _ = props.set(scope, kv.into(), vv.into());
+                    if is_important {
+                        let imp = v8_str(scope, "important");
+                        let _ = priorities.set(scope, kv.into(), imp.into());
+                    } else {
+                        let _ = priorities.delete(scope, kv.into());
+                    }
                 }
             }
         }
@@ -217,7 +466,8 @@ pub(super) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     if let Some(props) =
         get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        parse_css_into(scope, global, props, attr);
+        let priorities = ensure_priorities(scope, raw);
+        parse_css_into(scope, global, props, priorities, attr);
     }
     set_prop(scope, st, "last", attr);
 }
@@ -254,7 +504,9 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
     else {
         return;
     };
-    let text = serialize_css_props(scope, props);
+    let priorities =
+        get_prop(scope, raw, "_priorities").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let text = serialize_css_props(scope, props, priorities);
     let tv = v8_str(scope, &text);
     set_prop(scope, st, "last", tv.into());
     let sk = v8_str(scope, "style");
@@ -316,6 +568,12 @@ unsafe extern "C" fn cb_css_decl_ctor(info: *const FunctionCallbackInfo) {
     pd.set_enumerable(false);
     pd.set_configurable(true);
     let _ = this.define_property(scope, pk.into(), &pd);
+    let prios = v8::Object::new(scope);
+    let prk = v8_str(scope, "_priorities");
+    let mut prd = v8::PropertyDescriptor::new_from_value_writable(prios.into(), true);
+    prd.set_enumerable(false);
+    prd.set_configurable(true);
+    let _ = this.define_property(scope, prk.into(), &prd);
 
     if let Some(wm) = get_prop(scope, global, "__diting_cssDeclWm")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -374,6 +632,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
     else {
         return;
     };
+    let priorities = ensure_priorities(scope, raw);
     let name_raw = args.get(0).to_rust_string_lossy(scope);
     let name_s = v8_str(scope, &name_raw);
     let k_str = call_global(scope, global, "_cssCamelToKebab", &[name_s.into()])
@@ -384,9 +643,33 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
     if val.is_null_or_undefined() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty())
     {
         let _ = props.delete(scope, kv.into());
+        let _ = priorities.delete(scope, kv.into());
     } else {
+        // CSSOM §6.7.2: priority must be "" or ASCII case-insensitive "important",
+        // otherwise setProperty returns without modifying the declaration.
+        let prio_arg = args.get(2);
+        let is_important = if prio_arg.is_undefined() || prio_arg.is_null() {
+            false
+        } else {
+            let p_str = prio_arg.to_rust_string_lossy(scope);
+            if p_str.is_empty() {
+                false
+            } else if p_str.eq_ignore_ascii_case("important") {
+                true
+            } else {
+                return;
+            }
+        };
         let v_str = val.to_rust_string_lossy(scope);
-        let vv = v8_str(scope, &v_str);
+        // CSSOM §6.7.2: `!important` in the value argument of setProperty is invalid
+        // for standard properties and must be ignored.
+        if !k_str.starts_with("--") && split_css_important(&v_str).1 {
+            return;
+        }
+        let Some(canon_str) = canonicalize_css_decl_value(&k_str, &v_str) else {
+            return;
+        };
+        let vv = v8_str(scope, &canon_str);
         let c_val: Option<Local<v8::Value>> = if k_str == "font-family" {
             call_global(scope, global, "_cssFontFamilyCanon", &[vv.into()])
         } else {
@@ -400,6 +683,12 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                         .unwrap_or(false);
                 if accepted {
                     let _ = props.set(scope, kv.into(), cv);
+                    if is_important {
+                        let imp = v8_str(scope, "important");
+                        let _ = priorities.set(scope, kv.into(), imp.into());
+                    } else {
+                        let _ = priorities.delete(scope, kv.into());
+                    }
                 }
             }
         }
@@ -435,6 +724,11 @@ unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackIn
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8_str(scope, "").into());
     let _ = props.delete(scope, kv.into());
+    if let Some(prios) =
+        get_prop(scope, raw, "_priorities").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = prios.delete(scope, kv.into());
+    }
     css_decl_push(scope, raw);
     ReturnValue::from_function_callback_info(info).set(old);
 }
@@ -488,10 +782,26 @@ unsafe extern "C" fn cb_css_decl_get_property_priority(info: *const FunctionCall
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    if require_css_decl(scope, global, args.this()).is_none() {
+    let Some(raw) = require_css_decl(scope, global, args.this()) else {
         return;
-    }
-    let out = v8_str(scope, "");
+    };
+    css_decl_pull(scope, raw);
+    let out_str = get_prop(scope, raw, "_priorities")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|prios| {
+            let name_raw = args.get(0).to_rust_string_lossy(scope);
+            let name_s = v8_str(scope, &name_raw);
+            let k_str = call_global(scope, global, "_cssCamelToKebab", &[name_s.into()])
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let kv = v8_str(scope, &k_str);
+            prios
+                .get(scope, kv.into())
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_default();
+    let out = v8_str(scope, &out_str);
     ReturnValue::from_function_callback_info(info).set(out.into());
 }
 
@@ -506,9 +816,11 @@ unsafe extern "C" fn cb_css_decl_csstext_get(info: *const FunctionCallbackInfo) 
         return;
     };
     css_decl_pull(scope, raw);
+    let prios =
+        get_prop(scope, raw, "_priorities").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let text = get_prop(scope, raw, "_props")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|p| serialize_css_props(scope, p))
+        .map(|p| serialize_css_props(scope, p, prios))
         .unwrap_or_default();
     let out = v8_str(scope, &text);
     ReturnValue::from_function_callback_info(info).set(out.into());
@@ -527,7 +839,8 @@ unsafe extern "C" fn cb_css_decl_csstext_set(info: *const FunctionCallbackInfo) 
     if let Some(props) =
         get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        parse_css_into(scope, global, props, args.get(0));
+        let priorities = ensure_priorities(scope, raw);
+        parse_css_into(scope, global, props, priorities, args.get(0));
     }
     css_decl_push(scope, raw);
 }

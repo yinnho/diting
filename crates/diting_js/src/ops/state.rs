@@ -114,6 +114,34 @@ pub struct StoredSwRegistration {
     pub script_code: String,
 }
 
+/// Aborts a background tokio task when the last owning handle drops.
+#[derive(Debug)]
+pub struct AbortOnDrop(pub tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Shared result of a speculative `<link rel="preload" as="script">` or parser
+/// `<script src>` background fetch handed off into `JsState` so dynamic
+/// `<script>` and `<link rel="preload" as="script">` reuse the t=0 download
+/// without issuing duplicate wire requests (W3C Preload §3).
+#[derive(Debug, Clone)]
+pub enum DocumentPreloadOutcome {
+    Ok(Arc<diting_net::Response>, f64),
+    Failed(String),
+    Aborted,
+}
+
+/// Cloneable receiver for an in-flight or completed document-scoped script preload.
+#[derive(Debug, Clone)]
+pub struct DocumentScriptPreload {
+    pub rx: tokio::sync::watch::Receiver<Option<DocumentPreloadOutcome>>,
+    pub _abort_guard: Option<Arc<AbortOnDrop>>,
+}
+
 pub struct JsState {
     pub dom: Option<DomTree>,
     /// The document this realm is committed to. The page owns the `Rc` and
@@ -355,6 +383,13 @@ pub struct JsState {
     /// decoded CSS text). Joined into the cascade by [`layout_run_all`]
     /// and served to the JS side as `document.styleSheets` rule content.
     pub(crate) ext_sheets: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// Document-scoped script preloads (`<link rel="preload" as="script">` and
+    /// already-fetched parser `<script src>` responses) keyed by
+    /// `(absolute_url, ResourceType)` so `<link rel="preload" as="script">` and
+    /// dynamic `<script src>` reuse the t=0 download (W3C Preload §3).
+    pub(crate) document_script_preloads: std::cell::RefCell<
+        std::collections::HashMap<(String, diting_net::ResourceType), DocumentScriptPreload>,
+    >,
     /// Per-document `CSS.registerProperty` entries `(name, syntax, inherits, initial)`
     /// kept on the realm state so custom-property definitions never leak across
     /// navigations or concurrent realms through the thread-local cascade registry.
@@ -787,6 +822,7 @@ impl JsState {
             // getComputedStyle answers initial values and every rect-based
             // consumer (gBCR, elementFromPoint) sees unstyled geometry.
             ext_sheets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            document_script_preloads: std::cell::RefCell::new(std::collections::HashMap::new()),
             registered_props: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]
             sheet_parse_cache: std::cell::RefCell::new(None),

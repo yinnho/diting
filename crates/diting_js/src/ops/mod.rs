@@ -11,9 +11,9 @@ pub(crate) use layout_run::export_computed_styles_map;
 pub use layout_run::text_ink_extent;
 pub(crate) use state::{fetch_body_byte_limit, BlobStoreMap};
 pub use state::{
-    DialogPause, InterceptResolution, InterceptedRequest, JsNetworkEvent, JsState,
-    ResourceTimingRecord, SharedState, StoredNetworkResponseBody, StoredSwRegistration,
-    INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    AbortOnDrop, DialogPause, DocumentPreloadOutcome, DocumentScriptPreload, InterceptResolution,
+    InterceptedRequest, JsNetworkEvent, JsState, ResourceTimingRecord, SharedState,
+    StoredNetworkResponseBody, StoredSwRegistration, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 pub use storage::clear_storage_partition;
 pub use storage::flush_local_storage_now;

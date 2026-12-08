@@ -260,6 +260,23 @@ impl JsRuntime {
         *self.state.borrow_mut().ext_sheets.borrow_mut() = sheets;
     }
 
+    /// Hand off document-scoped `<link rel="preload" as="script">` and parser
+    /// script background fetches into the realm so `<link rel="preload">` and
+    /// dynamic `<script src>` reuse the t=0 download instead of re-fetching.
+    pub fn set_document_script_preloads(
+        &self,
+        preloads: std::collections::HashMap<
+            (String, diting_net::ResourceType),
+            crate::ops::DocumentScriptPreload,
+        >,
+    ) {
+        *self
+            .state
+            .borrow_mut()
+            .document_script_preloads
+            .borrow_mut() = preloads;
+    }
+
     /// Append real per-request fetch timings for the JS resource-timing
     /// buffer (#126). Called from the navigation pipeline as stylesheet
     /// and script fetches complete; the page's fetch/XHR shims record

@@ -989,7 +989,7 @@ impl Page {
         // Preload external `<script src>` and `<link rel="modulepreload">` in
         // the background while stylesheets download (Chrome HTML preload
         // scanner), sharing `subresource_sem` behind pre-claimed CSS permits.
-        let preload_script_urls = super::load::collect_preload_script_urls(
+        let preload_script_urls = super::preload::collect_preload_script_urls(
             &dom,
             Some(&response.url),
             Some(&sheet_base),
@@ -1075,8 +1075,8 @@ impl Page {
             .iter()
             .any(|(_, rt)| *rt == diting_net::ResourceType::ModuleScript);
         let module_graph = if has_module_preloads && transport.callbacks.intercept_tx().is_none() {
-            let import_map = super::load::extract_document_import_map(&dom, Some(&sheet_base));
-            Some(super::load::PreloadedModuleGraph::new(
+            let import_map = super::preload::extract_document_import_map(&dom, Some(&sheet_base));
+            Some(super::preload::PreloadedModuleGraph::new(
                 Some(response.url.clone()),
                 import_map,
                 self.blocked_urls.clone(),
@@ -1088,7 +1088,7 @@ impl Page {
         } else {
             None
         };
-        self.preloaded_scripts = super::load::spawn_script_prefetches(
+        self.preloaded_scripts = super::preload::spawn_script_prefetches(
             preload_script_urls,
             transport,
             doc_referrer,
