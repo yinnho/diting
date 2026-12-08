@@ -127,6 +127,7 @@ pub(crate) struct ReadinessSignals {
     pub(crate) in_flight_network: bool,
     pub(crate) soon_work: bool,
     pub(crate) delayed_oneshot: bool,
+    pub(crate) output_grew: bool,
 }
 
 impl ReadinessSignals {
@@ -175,6 +176,9 @@ pub(crate) fn decide_readiness(signals: ReadinessSignals, elapsed: Duration) -> 
         && elapsed < Duration::from_millis(NON_SUCCESS_REPLACEMENT_WAIT_MS)
     {
         return ReadinessDecision::Wait("non_success_replacement");
+    }
+    if signals.output_grew && signals.soon_work {
+        return ReadinessDecision::Wait("output_grew");
     }
     if !signals.text_short {
         return ReadinessDecision::Ready;
@@ -608,6 +612,7 @@ impl Page {
             in_flight_network,
             soon_work: rt_signals.pending_module || in_flight_network || !quiet_effective,
             delayed_oneshot: rt_signals.delayed_oneshot,
+            output_grew: false,
         }
     }
 
@@ -630,6 +635,9 @@ impl Page {
                 unchanged_slices = 0;
             }
             let output = extract(self);
+            let output_grew = prev_output
+                .as_deref()
+                .is_some_and(|prev| output.len() > prev.len());
             if !output.trim().is_empty() && prev_output.as_deref() == Some(output.as_str()) {
                 unchanged_slices = unchanged_slices.saturating_add(1);
             } else {
@@ -640,7 +648,8 @@ impl Page {
             if elapsed >= max_budget {
                 return output;
             }
-            let signals = self.probe_readiness_signals(&output, unchanged_slices >= 2);
+            let mut signals = self.probe_readiness_signals(&output, unchanged_slices >= 2);
+            signals.output_grew = output_grew;
             match decide_readiness(signals, elapsed) {
                 ReadinessDecision::Ready | ReadinessDecision::GraceExpired => return output,
                 ReadinessDecision::Wait(reason) => {
@@ -767,6 +776,7 @@ mod tests {
             in_flight_network: false,
             soon_work: false,
             delayed_oneshot: false,
+            output_grew: false,
         };
         assert_eq!(
             decide_readiness(base, Duration::ZERO),
@@ -897,6 +907,29 @@ mod tests {
         );
         assert_eq!(
             decide_readiness(inflight_long, Duration::from_millis(IN_FLIGHT_NET_GRACE_MS)),
+            ReadinessDecision::Ready
+        );
+
+        let growing_active = ReadinessSignals {
+            output_grew: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(growing_active, Duration::from_millis(500)),
+            ReadinessDecision::Wait("output_grew")
+        );
+        assert_eq!(
+            decide_readiness(growing_active, Duration::from_millis(EMPTY_TEXT_GRACE_MS)),
+            ReadinessDecision::GraceExpired
+        );
+        let growing_quiet = ReadinessSignals {
+            output_grew: true,
+            soon_work: false,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(growing_quiet, Duration::from_millis(500)),
             ReadinessDecision::Ready
         );
     }

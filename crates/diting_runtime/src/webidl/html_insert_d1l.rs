@@ -677,13 +677,96 @@ unsafe extern "C" fn cb_doc_parse_html(info: *const FunctionCallbackInfo) {
     rv.set(doc.into());
 }
 
+fn tt_val_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting.tt.val");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn tt_kind_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting.tt.kind");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn read_tt_kind(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
+    let kpriv = tt_kind_priv(scope);
+    let v = obj.get_private(scope, kpriv)?;
+    if !v.is_int32() {
+        return None;
+    }
+    v.int32_value(scope)
+}
+
+fn make_trusted_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    kind: i32,
+    val: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor_name = match kind {
+        0 => "TrustedHTML",
+        1 => "TrustedScript",
+        _ => "TrustedScriptURL",
+    };
+    let oc =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let c_proto = get_prop(scope, global, ctor_name)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))?;
+    let trusted = call_method(scope, oc, "create", &[c_proto])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let vpriv = tt_val_priv(scope);
+    let kpriv = tt_kind_priv(scope);
+    let kv = v8::Integer::new(scope, kind);
+    let _ = trusted.set_private(scope, vpriv, val);
+    let _ = trusted.set_private(scope, kpriv, kv.into());
+    Some(trusted)
+}
+
 unsafe extern "C" fn cb_tt_to_string(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    rv.set(args.data());
+    let d = args.data();
+    if d.is_string() {
+        rv.set(d);
+        return;
+    }
+    let want_kind = d.int32_value(scope).unwrap_or(-1);
+    let this = args.this();
+    if read_tt_kind(scope, this) != Some(want_kind) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let vpriv = tt_val_priv(scope);
+    let out = this
+        .get_private(scope, vpriv)
+        .filter(|v| !v.is_undefined())
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    rv.set(out);
+}
+
+fn check_tt_factory(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> bool {
+    let ok = get_prop(scope, global, "TrustedTypePolicyFactory")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, this.into(), c));
+    if !ok {
+        throw_type_error(scope, "Illegal invocation");
+    }
+    ok
+}
+
+fn is_html_or_default_ns(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
+    if v.is_undefined() || v.is_null() {
+        return true;
+    }
+    let s = v.to_rust_string_lossy(scope);
+    s.is_empty() || s == "http://www.w3.org/1999/xhtml"
 }
 
 unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
@@ -693,13 +776,152 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let kind = args.data().int32_value(scope).unwrap_or(0);
-    let (method, slot_k, ctor_name) = match kind {
-        0 => ("createHTML", "html", "TrustedHTML"),
-        1 => ("createScript", "script", "TrustedScript"),
-        _ => ("createScriptURL", "url", "TrustedScriptURL"),
-    };
     let global = scope.get_current_context().global(scope);
     let this = args.this();
+
+    // Kinds 10..=18 dispatch `TrustedTypePolicyFactory.prototype` getters & methods
+    // without adding new snapshot external_refs entries.
+    if kind >= 10 {
+        if !check_tt_factory(scope, global, this) {
+            return;
+        }
+        match kind {
+            10 | 11 => {
+                // emptyHTML (10) / emptyScript (11): cached singleton per realm.
+                let slot_name = if kind == 10 {
+                    "diting.tt.emptyHTML"
+                } else {
+                    "diting.tt.emptyScript"
+                };
+                let sk = v8_str(scope, slot_name);
+                let priv_k = v8::Private::for_api(scope, Some(sk));
+                if let Some(existing) = global.get_private(scope, priv_k).filter(|v| v.is_object())
+                {
+                    rv.set(existing);
+                    return;
+                }
+                let emp = v8_str(scope, "");
+                if let Some(obj) = make_trusted_value(scope, global, kind - 10, emp.into()) {
+                    let _ = global.set_private(scope, priv_k, obj.into());
+                    rv.set(obj.into());
+                }
+                return;
+            }
+            12 => {
+                // defaultPolicy
+                let sk = v8_str(scope, "diting.tt.defaultPolicy");
+                let priv_k = v8::Private::for_api(scope, Some(sk));
+                let out = this
+                    .get_private(scope, priv_k)
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| v8::null(scope).into());
+                rv.set(out);
+                return;
+            }
+            13..=15 => {
+                // isHTML (13) / isScript (14) / isScriptURL (15)
+                let want = kind - 13;
+                let ok = Local::<v8::Object>::try_from(args.get(0))
+                    .ok()
+                    .and_then(|o| read_tt_kind(scope, o))
+                    .is_some_and(|k| k == want);
+                rv.set_bool(ok);
+                return;
+            }
+            16 => {
+                // getAttributeType(tagName, attribute, elementNs, attrNs)
+                if args.length() < 2 {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'getAttributeType' on 'TrustedTypePolicyFactory': 2 arguments required.",
+                    );
+                    return;
+                }
+                let attr_ns_ok = args.length() < 4
+                    || args.get(3).is_undefined()
+                    || args.get(3).is_null()
+                    || args.get(3).to_rust_string_lossy(scope).is_empty();
+                let elem_ns_ok = args.length() < 3 || is_html_or_default_ns(scope, args.get(2));
+                if !elem_ns_ok || !attr_ns_ok {
+                    rv.set_null();
+                    return;
+                }
+                let tag = args.get(0).to_rust_string_lossy(scope).to_ascii_lowercase();
+                let attr = args.get(1).to_rust_string_lossy(scope).to_ascii_lowercase();
+                let ty = if attr.starts_with("on") {
+                    Some("TrustedScript")
+                } else if tag == "iframe" && attr == "srcdoc" {
+                    Some("TrustedHTML")
+                } else if (tag == "script" && attr == "src")
+                    || (tag == "embed" && attr == "src")
+                    || (tag == "object" && (attr == "data" || attr == "codebase"))
+                {
+                    Some("TrustedScriptURL")
+                } else {
+                    None
+                };
+                match ty {
+                    Some(s) => rv.set(v8_str(scope, s).into()),
+                    None => rv.set_null(),
+                }
+                return;
+            }
+            17 => {
+                // getPropertyType(tagName, property, elementNs)
+                if args.length() < 2 {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'getPropertyType' on 'TrustedTypePolicyFactory': 2 arguments required.",
+                    );
+                    return;
+                }
+                let elem_ns_ok = args.length() < 3 || is_html_or_default_ns(scope, args.get(2));
+                if !elem_ns_ok {
+                    rv.set_null();
+                    return;
+                }
+                let tag = args.get(0).to_rust_string_lossy(scope).to_ascii_lowercase();
+                let prop = args.get(1).to_rust_string_lossy(scope);
+                let ty = match prop.as_str() {
+                    "innerHTML" | "outerHTML" => Some("TrustedHTML"),
+                    "srcdoc" if tag == "iframe" => Some("TrustedHTML"),
+                    "text" | "textContent" | "innerText" if tag == "script" => {
+                        Some("TrustedScript")
+                    }
+                    "src" if tag == "script" || tag == "embed" => Some("TrustedScriptURL"),
+                    "data" | "codebase" if tag == "object" => Some("TrustedScriptURL"),
+                    _ => None,
+                };
+                match ty {
+                    Some(s) => rv.set(v8_str(scope, s).into()),
+                    None => rv.set_null(),
+                }
+                return;
+            }
+            18 => {
+                // getTypeMapping(ns)
+                let out = v8::Object::new(scope);
+                if args.length() == 0 || is_html_or_default_ns(scope, args.get(0)) {
+                    let star = v8::Object::new(scope);
+                    let star_props = v8::Object::new(scope);
+                    let th = v8_str(scope, "TrustedHTML");
+                    set_prop(scope, star_props, "innerHTML", th.into());
+                    set_prop(scope, star_props, "outerHTML", th.into());
+                    set_prop(scope, star, "properties", star_props.into());
+                    set_prop(scope, out, "*", star.into());
+                }
+                rv.set(out.into());
+                return;
+            }
+            _ => return,
+        }
+    }
+
+    let (method, slot_k) = match kind {
+        0 => ("createHTML", "html"),
+        1 => ("createScript", "script"),
+        _ => ("createScriptURL", "url"),
+    };
     let is_pol = get_prop(scope, global, "TrustedTypePolicy")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, this.into(), c));
@@ -737,11 +959,20 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
         };
         s.into()
     };
+    let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(args.length().max(1) as usize);
+    call_args.push(inp);
+    for i in 1..args.length() {
+        call_args.push(args.get(i));
+    }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let Some(out) = cb_fn.call(scope, undef, &[inp]) else {
+    let Some(raw_out) = cb_fn.call(scope, undef, &call_args) else {
         return;
     };
-    if !out.is_string() {
+    let out: Local<v8::Value> = if raw_out.is_null_or_undefined() {
+        v8_str(scope, "").into()
+    } else if raw_out.is_string() {
+        raw_out
+    } else {
         throw_type_error(
             scope,
             &format!(
@@ -749,36 +980,10 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
             ),
         );
         return;
+    };
+    if let Some(trusted) = make_trusted_value(scope, global, kind, out) {
+        rv.set(trusted.into());
     }
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(c_proto) = get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))
-    else {
-        return;
-    };
-    let Some(trusted) = call_method(scope, oc, "create", &[c_proto])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let ts_fn = mk_fn(scope, cb_tt_to_string, "", 0, out);
-    let desc = v8::Object::new(scope);
-    let tv = v8::Boolean::new(scope, true);
-    set_prop(scope, desc, "value", ts_fn.into());
-    set_prop(scope, desc, "configurable", tv.into());
-    let tsk = v8_str(scope, "toString");
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[trusted.into(), tsk.into(), desc.into()],
-    );
-    rv.set(trusted.into());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1016,6 +1221,128 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 oc,
                 "defineProperty",
                 &[pp.into(), ks.into(), desc.into()],
+            );
+        }
+    }
+
+    // Wire `TrustedHTML`/`TrustedScript`/`TrustedScriptURL` prototype `toString` & `toJSON`.
+    for (kind, ctor_name) in [
+        (0i32, "TrustedHTML"),
+        (1, "TrustedScript"),
+        (2, "TrustedScriptURL"),
+    ] {
+        let Some(tp) = proto_of(scope, global, ctor_name) else {
+            continue;
+        };
+        for mname in ["toString", "toJSON"] {
+            let ks = v8_str(scope, mname);
+            let Some(prev) = call_method(
+                scope,
+                oc,
+                "getOwnPropertyDescriptor",
+                &[tp.into(), ks.into()],
+            )
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                continue;
+            };
+            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+                continue;
+            }
+            let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
+            let f = mk_fn(scope, cb_tt_to_string, mname, 0, dv);
+            let _ = call_global(scope, global, "_markNative", &[f.into()]);
+            let desc = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            let ev = get_prop(scope, prev, "enumerable").unwrap_or_else(|| tv.into());
+            set_prop(scope, desc, "value", f.into());
+            set_prop(scope, desc, "writable", tv.into());
+            set_prop(scope, desc, "enumerable", ev);
+            set_prop(scope, desc, "configurable", tv.into());
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[tp.into(), ks.into(), desc.into()],
+            );
+        }
+    }
+
+    // Wire `TrustedTypePolicyFactory.prototype` getters (`emptyHTML`, `emptyScript`,
+    // `defaultPolicy`) and methods (`isHTML`, `isScript`, `isScriptURL`,
+    // `getAttributeType`, `getPropertyType`, `getTypeMapping`).
+    if let Some(fp) = proto_of(scope, global, "TrustedTypePolicyFactory") {
+        for (kind, name) in [
+            (10i32, "emptyHTML"),
+            (11, "emptyScript"),
+            (12, "defaultPolicy"),
+        ] {
+            let ks = v8_str(scope, name);
+            let Some(prev) = call_method(
+                scope,
+                oc,
+                "getOwnPropertyDescriptor",
+                &[fp.into(), ks.into()],
+            )
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                continue;
+            };
+            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+                continue;
+            }
+            let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
+            let gname = format!("get {name}");
+            let gf = mk_fn(scope, cb_tt_create, &gname, 0, dv);
+            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+            let desc = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            let ev = get_prop(scope, prev, "enumerable").unwrap_or_else(|| tv.into());
+            set_prop(scope, desc, "get", gf.into());
+            set_prop(scope, desc, "set", v8::undefined(scope).into());
+            set_prop(scope, desc, "enumerable", ev);
+            set_prop(scope, desc, "configurable", tv.into());
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[fp.into(), ks.into(), desc.into()],
+            );
+        }
+        for (kind, name, arity) in [
+            (13i32, "isHTML", 1),
+            (14, "isScript", 1),
+            (15, "isScriptURL", 1),
+            (16, "getAttributeType", 2),
+            (17, "getPropertyType", 2),
+            (18, "getTypeMapping", 0),
+        ] {
+            let ks = v8_str(scope, name);
+            let Some(prev) = call_method(
+                scope,
+                oc,
+                "getOwnPropertyDescriptor",
+                &[fp.into(), ks.into()],
+            )
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                continue;
+            };
+            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+                continue;
+            }
+            let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
+            let f = mk_fn(scope, cb_tt_create, name, arity, dv);
+            let _ = call_global(scope, global, "_markNative", &[f.into()]);
+            let desc = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            let ev = get_prop(scope, prev, "enumerable").unwrap_or_else(|| tv.into());
+            set_prop(scope, desc, "value", f.into());
+            set_prop(scope, desc, "writable", tv.into());
+            set_prop(scope, desc, "enumerable", ev);
+            set_prop(scope, desc, "configurable", tv.into());
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[fp.into(), ks.into(), desc.into()],
             );
         }
     }

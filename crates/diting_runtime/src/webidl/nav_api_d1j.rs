@@ -627,7 +627,8 @@ unsafe extern "C" fn cb_nav_hist_wrap(info: *const FunctionCallbackInfo) {
         .get_index(scope, 5)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    let from = if nl != 0 || nel != 0 {
+    let is_frame_recv = super::iframe_nav_d1n::frame_hist_state(scope, args.this()).is_some();
+    let from = if !is_frame_recv && (nl != 0 || nel != 0) {
         Some(nav_current_entry(scope, global, slot, state))
     } else {
         None
@@ -947,6 +948,7 @@ pub fn install_navigation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let d_rep: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
         let fr = def_method(scope, oc, tv, h, "replaceState", cb_nav_hist_wrap, 0, d_rep);
         let _ = call_global(scope, global, "_markNative", &[fr.into()]);
+        super::history_mo_d1i::update_main_hist_nav_hooks(scope, h, fp, fr);
     }
 
     let ic_g = mk_fn(scope, cb_nav_intercept_global, "", 2, slot_v);

@@ -331,11 +331,136 @@ unsafe extern "C" fn cb_hist_sync_css_target(info: *const FunctionCallbackInfo) 
     hist_sync_css_target(scope, global, &cur);
 }
 
+fn main_hist_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn is_main_history(
+    scope: &mut v8::PinScope<'_, '_>,
+    receiver: Local<'_, v8::Object>,
+) -> bool {
+    let pk = main_hist_priv_key(scope, "diting.mainHist.state");
+    receiver
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some()
+}
+
+pub(super) fn update_main_hist_nav_hooks(
+    scope: &mut v8::PinScope<'_, '_>,
+    history: Local<'_, v8::Object>,
+    push_fn: Local<'_, v8::Function>,
+    replace_fn: Local<'_, v8::Function>,
+) {
+    let pk_push = main_hist_priv_key(scope, "diting.mainHist.pushState");
+    let pk_rep = main_hist_priv_key(scope, "diting.mainHist.replaceState");
+    let _ = history.set_private(scope, pk_push, push_fn.into());
+    let _ = history.set_private(scope, pk_rep, replace_fn.into());
+}
+
+pub(super) fn exec_main_hist_acc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this_obj: Local<'_, v8::Object>,
+    op: i32,
+    args: &FunctionCallbackArguments<'_>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+) {
+    let pk = main_hist_priv_key(scope, "diting.mainHist.state");
+    let Some(hst) = this_obj
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    match op {
+        0 => {
+            hist_ensure_seed(scope, global, hst);
+            let len = get_prop(scope, hst, "stack")
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .map(|a| a.length())
+                .unwrap_or(0);
+            rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+        }
+        1 => {
+            hist_ensure_seed(scope, global, hst);
+            let idx = get_prop(scope, hst, "idx")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            let st = get_prop(scope, hst, "stack")
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(|a| a.get_index(scope, idx))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|e| get_prop(scope, e, "state"))
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(st);
+        }
+        2 => {
+            let sr = get_prop(scope, this_obj, "scrollRestoration")
+                .unwrap_or_else(|| v8_str(scope, "auto").into());
+            rv.set(sr);
+        }
+        3 => {
+            let s = args.get(0).to_rust_string_lossy(scope);
+            if s == "auto" || s == "manual" {
+                let sv = v8_str(scope, &s);
+                set_prop(scope, this_obj, "scrollRestoration", sv.into());
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn exec_main_hist_method(
+    scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+    this_obj: Local<'_, v8::Object>,
+    op: i32,
+    args: &FunctionCallbackArguments<'_>,
+) {
+    let key_name = match op {
+        0 => "diting.mainHist.pushState",
+        1 => "diting.mainHist.replaceState",
+        2..=4 => "diting.mainHist.go",
+        _ => return,
+    };
+    let pk = main_hist_priv_key(scope, key_name);
+    let Some(func) = this_obj
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    match op {
+        2 => {
+            let d = v8::Integer::new(scope, -1);
+            let _ = func.call(scope, this_obj.into(), &[d.into()]);
+        }
+        3 => {
+            let d = v8::Integer::new(scope, 1);
+            let _ = func.call(scope, this_obj.into(), &[d.into()]);
+        }
+        _ => {
+            let mut call_args = Vec::with_capacity(args.length() as usize);
+            for i in 0..args.length() {
+                call_args.push(args.get(i));
+            }
+            let _ = func.call(scope, this_obj.into(), &call_args);
+        }
+    }
+}
+
 unsafe extern "C" fn cb_hist_length_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
+        super::iframe_nav_d1n::exec_frame_hist_acc(scope, fh, 0, &args, &mut rv);
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(hst) = read_slot_obj(scope, global, slot) else {
@@ -346,15 +471,19 @@ unsafe extern "C" fn cb_hist_length_get(info: *const FunctionCallbackInfo) {
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .map(|a| a.length())
         .unwrap_or(0);
-    ReturnValue::from_function_callback_info(info)
-        .set(v8::Integer::new_from_unsigned(scope, len).into());
+    rv.set(v8::Integer::new_from_unsigned(scope, len).into());
 }
 
 unsafe extern "C" fn cb_hist_state_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
+        super::iframe_nav_d1n::exec_frame_hist_acc(scope, fh, 1, &args, &mut rv);
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(hst) = read_slot_obj(scope, global, slot) else {
@@ -370,7 +499,7 @@ unsafe extern "C" fn cb_hist_state_get(info: *const FunctionCallbackInfo) {
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(st);
+    rv.set(st);
 }
 
 unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
@@ -379,6 +508,10 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
+        super::iframe_nav_d1n::exec_frame_hist_method(scope, global, args.this(), fh, 0, &args);
+        return;
+    }
     if args.length() < 2 {
         throw_type_error(
             scope,
@@ -428,6 +561,10 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
+        super::iframe_nav_d1n::exec_frame_hist_method(scope, global, args.this(), fh, 1, &args);
+        return;
+    }
     if args.length() < 2 {
         throw_type_error(
             scope,
@@ -473,6 +610,10 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
+        super::iframe_nav_d1n::exec_frame_hist_method(scope, global, args.this(), fh, 4, &args);
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(hst) = read_slot_obj(scope, global, slot) else {
         return;
@@ -645,6 +786,18 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     define_method_on(scope, history, "go", cb_hist_go, 1, Some(slot_v));
     define_method_on(scope, history, "back", cb_hist_back, 0, None);
     define_method_on(scope, history, "forward", cb_hist_forward, 0, None);
+    let pk_st = main_hist_priv_key(scope, "diting.mainHist.state");
+    let _ = history.set_private(scope, pk_st, hst.into());
+    for (prop, priv_name) in [
+        ("pushState", "diting.mainHist.pushState"),
+        ("replaceState", "diting.mainHist.replaceState"),
+        ("go", "diting.mainHist.go"),
+    ] {
+        if let Some(f) = get_prop(scope, history, prop) {
+            let pk = main_hist_priv_key(scope, priv_name);
+            let _ = history.set_private(scope, pk, f);
+        }
+    }
     set_prop(scope, global, "history", history.into());
 
     // __diting_history

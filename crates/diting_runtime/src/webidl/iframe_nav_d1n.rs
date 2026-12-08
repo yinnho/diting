@@ -439,27 +439,28 @@ pub(super) fn make_frame_location<'s>(
 
 // History state object: { win, stack: [{state, url}], idx: 0, sr: 'auto' }
 // cb_frame_hist_acc data: [hst, op] (0=length, 1=state, 2=get sr, 3=set sr)
-unsafe extern "C" fn cb_frame_hist_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(hst) = cfg
-        .get_index(scope, 0)
+fn frame_hist_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting.frameHistoryState");
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn frame_hist_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pk = frame_hist_priv_key(scope);
+    receiver
+        .get_private(scope, pk)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+}
+
+pub(super) fn exec_frame_hist_acc(
+    scope: &mut v8::PinScope<'_, '_>,
+    hst: Local<'_, v8::Object>,
+    op: i32,
+    args: &FunctionCallbackArguments<'_>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+) {
     match op {
         0 => {
             let len = get_prop(scope, hst, "stack")
@@ -498,6 +499,34 @@ unsafe extern "C" fn cb_frame_hist_acc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
+}
+
+unsafe extern "C" fn cb_frame_hist_acc(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let op = cfg
+        .get_index(scope, 1)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let this_obj = args.this();
+    if let Some(hst) = frame_hist_state(scope, this_obj) {
+        exec_frame_hist_acc(scope, hst, op, &args, &mut rv);
+        return;
+    }
+    if super::history_mo_d1i::is_main_history(scope, this_obj) {
+        super::history_mo_d1i::exec_main_hist_acc(scope, global, this_obj, op, &args, &mut rv);
+        return;
+    }
+    super::convert::throw_type_error(scope, "Illegal invocation");
 }
 
 fn hist_resolve_url(
@@ -557,24 +586,14 @@ fn hist_sync_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>, u
     }
 }
 
-// cb_frame_hist_method data: [hst, op] (0=pushState, 1=replaceState, 2=back, 3=forward, 4=go)
-unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(hst) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
+pub(super) fn exec_frame_hist_method<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    this_obj: Local<'s, v8::Object>,
+    hst: Local<'s, v8::Object>,
+    op: i32,
+    args: &FunctionCallbackArguments<'s>,
+) {
     let Some(win) = get_prop(scope, hst, "win").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
@@ -584,10 +603,6 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
     match op {
         0 | 1 => {
             if args.length() < 2 {
@@ -630,11 +645,11 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         }
         2 => {
             let d = v8::Integer::new(scope, -1);
-            let _ = call_method(scope, args.this(), "go", &[d.into()]);
+            let _ = call_method(scope, this_obj, "go", &[d.into()]);
         }
         3 => {
             let d = v8::Integer::new(scope, 1);
-            let _ = call_method(scope, args.this(), "go", &[d.into()]);
+            let _ = call_method(scope, this_obj, "go", &[d.into()]);
         }
         4 => {
             let delta = args.get(0).int32_value(scope).unwrap_or(0);
@@ -659,6 +674,34 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
+}
+
+// cb_frame_hist_method data: [hst, op] (0=pushState, 1=replaceState, 2=back, 3=forward, 4=go)
+unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let op = cfg
+        .get_index(scope, 1)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let this_obj = args.this();
+    if let Some(hst) = frame_hist_state(scope, this_obj) {
+        exec_frame_hist_method(scope, global, this_obj, hst, op, &args);
+        return;
+    }
+    if super::history_mo_d1i::is_main_history(scope, this_obj) {
+        super::history_mo_d1i::exec_main_hist_method(scope, global, this_obj, op, &args);
+        return;
+    }
+    super::convert::throw_type_error(scope, "Illegal invocation");
 }
 
 fn mk_hist_cfg_slot<'s>(
@@ -703,6 +746,8 @@ pub(super) fn make_frame_history<'s>(
     let h = proto
         .and_then(|p| object_create(scope, p))
         .unwrap_or_else(|| v8::Object::new(scope));
+    let pk = frame_hist_priv_key(scope);
+    let _ = h.set_private(scope, pk, hst.into());
 
     let Some(obj_ctor) =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())

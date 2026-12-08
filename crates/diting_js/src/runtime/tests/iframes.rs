@@ -1303,3 +1303,102 @@ async fn test_iframe_lifecycle_ready_state_dcl_onload_and_root_body_attrs() {
     assert_eq!(v["bodyClass"], serde_json::json!("dark-theme"), "{v}");
     assert_eq!(v["hasProtoGetter"], serde_json::json!(true), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round25_cross_frame_history_receiver_dispatch() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/?hl=en&gl=US&persist_hl=1");
+    let script = r##"async () => {
+        // Pattern used by YouTube/Google history managers: borrow clean
+        // replaceState/pushState from a hidden about:blank iframe and bind
+        // to window.history even if window.history.replaceState was monkey-patched.
+        const f = document.createElement('iframe');
+        f.src = 'about:blank';
+        f.sandbox = 'allow-same-origin';
+        f.style.display = 'none';
+        document.body.appendChild(f);
+        await new Promise(r => setTimeout(r, 20));
+
+        let patchHits = 0;
+        const origReplace = window.history.replaceState;
+        window.history.replaceState = function() { patchHits++; };
+
+        const cleanReplace = f.contentWindow.history.replaceState.bind(window.history);
+        cleanReplace({ page: 'home' }, '', '/');
+        const afterReplaceHref = location.href;
+        const afterReplaceState = history.state;
+
+        const cleanPush = f.contentWindow.history.pushState.bind(window.history);
+        cleanPush({ page: 'watch' }, '', '/watch?v=1');
+        const afterPushHref = location.href;
+        const afterPushLen = history.length;
+
+        const stateGetter = Object.getOwnPropertyDescriptor(f.contentWindow.history, 'state').get;
+        const crossReadParentState = stateGetter.call(window.history);
+
+        // Reverse direction: History.prototype.replaceState applied to iframe history.
+        origReplace.call(f.contentWindow.history, { inFrame: true }, '', '#frame-hash');
+        const frameState = f.contentWindow.history.state;
+        const parentHrefUnchanged = location.href;
+
+        // Invalid receiver throws TypeError per WebIDL.
+        let invalidReceiverThrew = false;
+        try {
+            f.contentWindow.history.replaceState.call({}, null, '', '/');
+        } catch (e) {
+            invalidReceiverThrew = e instanceof TypeError;
+        }
+
+        return {
+            patchHits,
+            afterReplaceHref,
+            afterReplaceState,
+            afterPushHref,
+            afterPushLen,
+            crossReadParentState,
+            frameState,
+            parentHrefUnchanged,
+            invalidReceiverThrew,
+            frameHrefStayedBlank: f.contentWindow.location.href,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["patchHits"], serde_json::json!(0), "{v}");
+    assert_eq!(
+        v["afterReplaceHref"],
+        serde_json::json!("https://example.com/"),
+        "{v}"
+    );
+    assert_eq!(
+        v["afterReplaceState"],
+        serde_json::json!({"page": "home"}),
+        "{v}"
+    );
+    assert_eq!(
+        v["afterPushHref"],
+        serde_json::json!("https://example.com/watch?v=1"),
+        "{v}"
+    );
+    assert_eq!(v["afterPushLen"], serde_json::json!(2), "{v}");
+    assert_eq!(
+        v["crossReadParentState"],
+        serde_json::json!({"page": "watch"}),
+        "{v}"
+    );
+    assert_eq!(v["frameState"], serde_json::json!({"inFrame": true}), "{v}");
+    assert_eq!(
+        v["parentHrefUnchanged"],
+        serde_json::json!("https://example.com/watch?v=1"),
+        "{v}"
+    );
+    assert_eq!(v["invalidReceiverThrew"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["frameHrefStayedBlank"],
+        serde_json::json!("about:blank#frame-hash"),
+        "{v}"
+    );
+}

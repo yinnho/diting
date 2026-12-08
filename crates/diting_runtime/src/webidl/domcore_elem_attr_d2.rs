@@ -416,7 +416,7 @@ pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackI
         return;
     };
     let present = pres_v.boolean_value(scope);
-    let want = if args.length() < 2 {
+    let want = if args.length() < 2 || args.get(1).is_undefined() {
         !present
     } else {
         args.get(1).boolean_value(scope)

@@ -440,6 +440,11 @@ unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
     );
+    if name_s.to_rust_string_lossy(scope) == "default" {
+        let def_name = v8::String::new(scope, "diting.tt.defaultPolicy").unwrap();
+        let def_priv = v8::Private::for_api(scope, Some(def_name));
+        let _ = args.this().set_private(scope, def_priv, o.into());
+    }
     ReturnValue::from_function_callback_info(info).set(o.into());
 }
 

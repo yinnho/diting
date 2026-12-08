@@ -3701,3 +3701,137 @@ fn platform_proxies_preserve_brand_while_author_proxies_reject_without_traps() {
         })
     );
 }
+
+#[test]
+fn round25_trusted_types_full_surface_and_toggle_attribute_undefined() {
+    let mut rt = setup_runtime("<html><body><div id='host'></div></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const tt = window.trustedTypes;
+                const eh1 = tt.emptyHTML;
+                const eh2 = tt.emptyHTML;
+                const es1 = tt.emptyScript;
+                const es2 = tt.emptyScript;
+                const fakeHtml = Object.create(TrustedHTML.prototype);
+                const fakeScript = Object.create(TrustedScript.prototype);
+                const fakeUrl = Object.create(TrustedScriptURL.prototype);
+
+                const defaultBefore = tt.defaultPolicy;
+                const defPol = tt.createPolicy('default', {
+                    createHTML: (s, suffix) => s + (suffix || ''),
+                    createScript: () => null,
+                    createScriptURL: () => undefined,
+                });
+                const defaultAfterSame = tt.defaultPolicy === defPol;
+                const htmlVal = defPol.createHTML('<b>ok</b>', '!');
+                const scriptNull = defPol.createScript('x');
+                const urlUndef = defPol.createScriptURL('y');
+
+                // Polymer pattern: setAttribute('hidden', trustedTypes.emptyScript) must write "" not "undefined".
+                const host = document.getElementById('host');
+                host.setAttribute('hidden', tt.emptyScript);
+                const hiddenVal = host.getAttribute('hidden');
+
+                // DOM §4.9: toggleAttribute(name, undefined) omits force and toggles.
+                const t1 = host.toggleAttribute('data-flag', undefined);
+                const hasAfter1 = host.hasAttribute('data-flag');
+                const t2 = host.toggleAttribute('data-flag', undefined);
+                const hasAfter2 = host.hasAttribute('data-flag');
+                const t3 = host.toggleAttribute('data-flag', true);
+                const t4 = host.toggleAttribute('data-flag', false);
+
+                const attrTypes = {
+                    iframeSrcdoc: tt.getAttributeType('iframe', 'srcdoc'),
+                    scriptSrc: tt.getAttributeType('script', 'src'),
+                    divOnclick: tt.getAttributeType('div', 'onclick'),
+                    divId: tt.getAttributeType('div', 'id'),
+                };
+                const propTypes = {
+                    divInnerHTML: tt.getPropertyType('div', 'innerHTML'),
+                    scriptText: tt.getPropertyType('script', 'text'),
+                    scriptSrc: tt.getPropertyType('script', 'src'),
+                    divTitle: tt.getPropertyType('div', 'title'),
+                };
+                const typeMap = tt.getTypeMapping();
+
+                return {
+                    emptyHtmlSingleton: eh1 === eh2 && eh1 instanceof TrustedHTML && String(eh1) === '' && eh1.toJSON() === '',
+                    emptyScriptSingleton: es1 === es2 && es1 instanceof TrustedScript && String(es1) === '' && es1.toJSON() === '',
+                    isChecks: {
+                        eh: tt.isHTML(eh1),
+                        es: tt.isScript(es1),
+                        htmlVal: tt.isHTML(htmlVal),
+                        scriptNull: tt.isScript(scriptNull),
+                        urlUndef: tt.isScriptURL(urlUndef),
+                        fakeHtml: tt.isHTML(fakeHtml),
+                        fakeScript: tt.isScript(fakeScript),
+                        fakeUrl: tt.isScriptURL(fakeUrl),
+                        plainObj: tt.isHTML({}),
+                        plainStr: tt.isHTML('<b>x</b>'),
+                    },
+                    fakeToStringThrew: (() => {
+                        try { TrustedHTML.prototype.toString.call(fakeHtml); return false; }
+                        catch (e) { return e instanceof TypeError; }
+                    })(),
+                    protoToString: TrustedHTML.prototype.toString.call(htmlVal),
+                    protoToJson: TrustedHTML.prototype.toJSON.call(htmlVal),
+                    scriptNullStr: String(scriptNull),
+                    urlUndefStr: String(urlUndef),
+                    defaultBefore,
+                    defaultAfterSame,
+                    hiddenVal,
+                    toggle: [t1, hasAfter1, t2, hasAfter2, t3, t4, host.hasAttribute('data-flag')],
+                    attrTypes,
+                    propTypes,
+                    typeMapOk:
+                        typeMap &&
+                        typeMap['*'] &&
+                        typeMap['*'].properties &&
+                        typeMap['*'].properties.innerHTML === 'TrustedHTML',
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "emptyHtmlSingleton": true,
+            "emptyScriptSingleton": true,
+            "isChecks": {
+                "eh": true,
+                "es": true,
+                "htmlVal": true,
+                "scriptNull": true,
+                "urlUndef": true,
+                "fakeHtml": false,
+                "fakeScript": false,
+                "fakeUrl": false,
+                "plainObj": false,
+                "plainStr": false,
+            },
+            "fakeToStringThrew": true,
+            "protoToString": "<b>ok</b>!",
+            "protoToJson": "<b>ok</b>!",
+            "scriptNullStr": "",
+            "urlUndefStr": "",
+            "defaultBefore": null,
+            "defaultAfterSame": true,
+            "hiddenVal": "",
+            "toggle": [true, true, false, false, true, false, false],
+            "attrTypes": {
+                "iframeSrcdoc": "TrustedHTML",
+                "scriptSrc": "TrustedScriptURL",
+                "divOnclick": "TrustedScript",
+                "divId": null,
+            },
+            "propTypes": {
+                "divInnerHTML": "TrustedHTML",
+                "scriptText": "TrustedScript",
+                "scriptSrc": "TrustedScriptURL",
+                "divTitle": null,
+            },
+            "typeMapOk": true,
+        })
+    );
+}
