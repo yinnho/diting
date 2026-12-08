@@ -933,7 +933,8 @@ impl Page {
                 }
             }
             if let Some(graph) = self.preloaded_module_graph.take() {
-                for (url, entry) in graph.drain_completed() {
+                let (completed, inflight) = graph.into_handoff();
+                for (url, entry) in completed {
                     if !module_sources.contains_key(&url) {
                         js.seed_module_cache_entry(
                             url,
@@ -942,6 +943,9 @@ impl Page {
                             entry.code,
                         );
                     }
+                }
+                if !inflight.is_empty() {
+                    js.seed_module_preloads(inflight);
                 }
             }
         } else {

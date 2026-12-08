@@ -113,6 +113,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_text_content(),
         dom::op_child_nodes(),
         dom::op_element_children(),
+        dom::op_element_nav(),
         dom::op_ancestor_local_name(),
         dom::op_closest_selector(),
         dom::op_matches_selector(),

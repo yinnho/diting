@@ -22,12 +22,24 @@ pub struct CachedModuleEntry {
     pub content_type: String,
 }
 
+/// Handle to a speculatively preloaded transitive ES module spawned alongside
+/// stylesheet fetches (`PreloadedModuleGraph`). Handed into `DitingModuleLoader`
+/// so `load_with_type` awaits an already-in-flight HTTP/2 transfer instead of
+/// aborting and restarting it; dropping aborts any unconsumed background task.
+pub struct PreloadedModuleHandle {
+    pub rx: tokio::sync::watch::Receiver<Option<Result<CachedModuleEntry, String>>>,
+    pub _abort_guard: Option<std::sync::Arc<crate::ops::AbortOnDrop>>,
+}
+
 #[derive(Default)]
 struct ModuleCache {
     /// Completed module responses keyed by requested URL string for the current
     /// document (seeded by `<link rel="modulepreload">` / `<script type=module>`
     /// prefetch and populated by every successful `load_with_type()`).
     ready: HashMap<String, CachedModuleEntry>,
+    /// In-flight speculative transitive module prefetches handed off from
+    /// `PreloadedModuleGraph` without aborting their active HTTP/2 streams.
+    preloaded: HashMap<String, PreloadedModuleHandle>,
     /// Singleflight waiters subscribed to an in-flight network fetch for the
     /// same URL so concurrent dynamic `import()` graphs share one HTTP request.
     inflight: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<CachedModuleEntry, String>>>>,
@@ -46,6 +58,12 @@ impl InflightGuard {
             let mut cache = self.cache.borrow_mut();
             if let Ok(entry) = result {
                 cache.ready.insert(self.url.clone(), entry.clone());
+                if entry.final_url != self.url {
+                    cache
+                        .ready
+                        .entry(entry.final_url.clone())
+                        .or_insert_with(|| entry.clone());
+                }
             }
             cache.inflight.remove(&self.url).unwrap_or_default()
         };
@@ -138,12 +156,47 @@ impl DitingModuleLoader {
     }
 
     pub(crate) fn seed_cache_entry(&self, url: String, entry: CachedModuleEntry) {
-        self.cache.borrow_mut().ready.insert(url, entry);
+        let mut cache = self.cache.borrow_mut();
+        cache.preloaded.remove(&url);
+        if entry.final_url != url {
+            cache.preloaded.remove(&entry.final_url);
+            cache
+                .ready
+                .entry(entry.final_url.clone())
+                .or_insert_with(|| entry.clone());
+        }
+        cache.ready.insert(url, entry);
+    }
+
+    pub(crate) fn seed_preloaded_handles(&self, handles: HashMap<String, PreloadedModuleHandle>) {
+        let mut cache = self.cache.borrow_mut();
+        for (url, handle) in handles {
+            if cache.ready.contains_key(&url) {
+                continue;
+            }
+            let ready_entry = handle
+                .rx
+                .borrow()
+                .as_ref()
+                .and_then(|res| res.as_ref().ok().cloned());
+            if let Some(entry) = ready_entry {
+                if entry.final_url != url {
+                    cache
+                        .ready
+                        .entry(entry.final_url.clone())
+                        .or_insert_with(|| entry.clone());
+                }
+                cache.ready.insert(url, entry);
+            } else {
+                cache.preloaded.entry(url).or_insert(handle);
+            }
+        }
     }
 
     pub(crate) fn clear_cache(&self) {
         let mut cache = self.cache.borrow_mut();
         cache.ready.clear();
+        cache.preloaded.clear();
         cache.inflight.clear();
     }
 }
@@ -563,6 +616,37 @@ impl ModuleLoader for DitingModuleLoader {
             ));
         }
 
+        // 1b. Speculative background transitive preload handed off from
+        //     `PreloadedModuleGraph`: if it already landed, promote to `ready`
+        //     synchronously (0 RTT); if still in flight, take ownership so the
+        //     singleflight async task below awaits the existing HTTP/2 stream
+        //     instead of firing a duplicate wire request.
+        let preloaded_handle =
+            {
+                let mut cache = self.cache.borrow_mut();
+                if let Some(handle) = cache.preloaded.remove(&url) {
+                    let landed = handle.rx.borrow().clone();
+                    match landed {
+                        Some(Ok(entry)) => {
+                            if entry.final_url != url {
+                                cache
+                                    .ready
+                                    .entry(entry.final_url.clone())
+                                    .or_insert_with(|| entry.clone());
+                            }
+                            cache.ready.insert(url.clone(), entry.clone());
+                            return ModuleLoadResponse::Sync(
+                                validate_and_synthesize_module_source(&url, entry, module_type),
+                            );
+                        }
+                        Some(Err(_)) => None,
+                        None => Some(handle),
+                    }
+                } else {
+                    None
+                }
+            };
+
         // 2. Singleflight dedup: if another concurrent import() is already
         //    fetching this exact URL, attach a oneshot waiter instead of
         //    firing a duplicate HTTP request over the wire.
@@ -601,8 +685,18 @@ impl ModuleLoader for DitingModuleLoader {
         };
 
         ModuleLoadResponse::Async(Pin::from(Box::new(async move {
-            let result =
-                fetch_module_code(&url, &referrer, proxy_url.as_deref(), http_client).await;
+            let preloaded_ok = if let Some(mut handle) = preloaded_handle {
+                match handle.rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard_val) => guard_val.as_ref().and_then(|r| r.as_ref().ok().cloned()),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let result = match preloaded_ok {
+                Some(entry) => Ok(entry),
+                None => fetch_module_code(&url, &referrer, proxy_url.as_deref(), http_client).await,
+            };
             guard.finish(&result);
             match result {
                 Ok(entry) => validate_and_synthesize_module_source(&url, entry, module_type),

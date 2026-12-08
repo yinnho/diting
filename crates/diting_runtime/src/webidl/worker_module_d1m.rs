@@ -198,7 +198,7 @@ fn try_parse_static_import(src: &str, start: usize) -> Option<(String, String, u
     if bytes[i] == b'\'' || bytes[i] == b'"' {
         let (spec, end_s) = parse_string_lit(src, i)?;
         let spec_json = js_quote_str(&spec);
-        let end = consume_stmt_end(bytes, end_s);
+        let end = consume_stmt_end(bytes, skip_import_attributes(bytes, end_s));
         return Some((spec, format!("await __worker_import({spec_json});"), end));
     }
     // Scan until `from "..."` at top brace depth 0 before newline/; without `from`
@@ -234,7 +234,7 @@ fn try_parse_static_import(src: &str, start: usize) -> Option<(String, String, u
     let (clause_end, spec_pos) = from_pos?;
     let (spec, after_spec) = parse_string_lit(src, spec_pos)?;
     let spec_json = js_quote_str(&spec);
-    let end = consume_stmt_end(bytes, after_spec);
+    let end = consume_stmt_end(bytes, skip_import_attributes(bytes, after_spec));
     let clause = src[clause_start..clause_end].trim();
 
     if let Some(rest) = clause.strip_prefix('*') {
@@ -289,6 +289,117 @@ fn try_parse_static_import(src: &str, start: usize) -> Option<(String, String, u
     ))
 }
 
+fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
+    let trimmed = pat.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((id, end_id)) = parse_ident(trimmed, 0) {
+        if end_id == trimmed.len() {
+            names.push(id.to_string());
+            return;
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.first() == Some(&b'{') && bytes.last() == Some(&b'}') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        let ib = inner.as_bytes();
+        let mut i = 0usize;
+        while i <= ib.len() {
+            let at_end = i == ib.len();
+            if !at_end {
+                match ib[i] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                    b'\'' | b'"' => {
+                        if let Some((_, next)) = parse_string_lit(inner, i) {
+                            i = next;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (at_end || ib[i] == b',') && depth == 0 {
+                let mut seg = inner[start..i].trim();
+                if let Some(rest) = seg.strip_prefix("...") {
+                    seg = rest.trim();
+                }
+                // Drop default initializer `= expr` at depth 0
+                let seg = split_top_level_char(seg, b'=').0.trim();
+                let target = if let Some((_, rhs)) = split_top_level_char_opt(seg, b':') {
+                    rhs.trim()
+                } else {
+                    seg
+                };
+                extract_pattern_names(target, names);
+                start = i + 1;
+            }
+            i += 1;
+        }
+    } else if bytes.first() == Some(&b'[') && bytes.last() == Some(&b']') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        let ib = inner.as_bytes();
+        let mut i = 0usize;
+        while i <= ib.len() {
+            let at_end = i == ib.len();
+            if !at_end {
+                match ib[i] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                    b'\'' | b'"' => {
+                        if let Some((_, next)) = parse_string_lit(inner, i) {
+                            i = next;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (at_end || ib[i] == b',') && depth == 0 {
+                let mut seg = inner[start..i].trim();
+                if let Some(rest) = seg.strip_prefix("...") {
+                    seg = rest.trim();
+                }
+                let target = split_top_level_char(seg, b'=').0.trim();
+                extract_pattern_names(target, names);
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn split_top_level_char_opt(s: &str, needle: u8) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'\'' | b'"' => {
+                if let Some((_, next)) = parse_string_lit(s, i) {
+                    i = next;
+                    continue;
+                }
+            }
+            c if c == needle && depth == 0 => return Some((&s[..i], &s[i + 1..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_char(s: &str, needle: u8) -> (&str, &str) {
+    split_top_level_char_opt(s, needle).unwrap_or((s, ""))
+}
+
 fn extract_var_declarator_names(decl_list: &str) -> Vec<String> {
     let mut names = Vec::new();
     let bytes = decl_list.as_bytes();
@@ -313,17 +424,141 @@ fn extract_var_declarator_names(decl_list: &str) -> Vec<String> {
         }
         if (at_end || ch == b',') && depth == 0 {
             let seg = decl_list[seg_start..i].trim();
-            let lhs = seg.split('=').next().unwrap_or("").trim();
-            if let Some((id, end_id)) = parse_ident(lhs, 0) {
-                if end_id == lhs.len() {
-                    names.push(id.to_string());
-                }
-            }
+            let lhs = split_top_level_char(seg, b'=').0.trim();
+            extract_pattern_names(lhs, &mut names);
             seg_start = i + 1;
         }
         i += 1;
     }
     names
+}
+
+fn skip_import_attributes(bytes: &[u8], i: usize) -> usize {
+    let ws = skip_ws_and_comments(bytes, i);
+    let after_kw = match_kw(bytes, ws, b"with").or_else(|| match_kw(bytes, ws, b"assert"));
+    let Some(ak) = after_kw else {
+        return i;
+    };
+    let ob = skip_ws_and_comments(bytes, ak);
+    if ob >= bytes.len() || bytes[ob] != b'{' {
+        return i;
+    }
+    let mut depth = 0i32;
+    let mut cur = ob;
+    while cur < bytes.len() {
+        match bytes[cur] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return cur + 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let q = bytes[cur];
+                cur += 1;
+                while cur < bytes.len() {
+                    if bytes[cur] == b'\\' {
+                        cur = (cur + 2).min(bytes.len());
+                    } else if bytes[cur] == q {
+                        break;
+                    } else {
+                        cur += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur += 1;
+    }
+    i
+}
+
+fn can_precede_regex(prev_sig: u8, prev_ident: &str) -> bool {
+    if !prev_ident.is_empty() {
+        return matches!(
+            prev_ident,
+            "return"
+                | "throw"
+                | "case"
+                | "in"
+                | "of"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "yield"
+                | "await"
+                | "else"
+                | "do"
+                | "instanceof"
+        );
+    }
+    matches!(
+        prev_sig,
+        0 | b'('
+            | b'['
+            | b'{'
+            | b';'
+            | b','
+            | b':'
+            | b'='
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'<'
+            | b'>'
+            | b'\n'
+            | b'\r'
+    )
+}
+
+fn try_skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    if start + 1 < bytes.len() && (bytes[start + 1] == b'/' || bytes[start + 1] == b'*') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' && in_class {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && !in_class {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn find_stmt_terminator(src: &str, mut i: usize) -> usize {
@@ -362,8 +597,43 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
     let mut deferred_exports: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
     let mut at_stmt_start = true;
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut prev_sig: u8 = 0;
+    let mut prev_ident = String::new();
+    let mut template_braces: Vec<i32> = Vec::new();
+    let mut in_template_text = false;
 
     while i < bytes.len() {
+        if in_template_text {
+            let start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'`' {
+                    i += 1;
+                    in_template_text = false;
+                    prev_sig = b'`';
+                    prev_ident.clear();
+                    at_stmt_start = false;
+                    break;
+                } else if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+                    i += 2;
+                    template_braces.push(brace_depth);
+                    brace_depth += 1;
+                    in_template_text = false;
+                    prev_sig = b'{';
+                    prev_ident.clear();
+                    at_stmt_start = false;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
         let b = bytes[i];
         // Line comment
         if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
@@ -386,6 +656,17 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
             out.push_str(&src[start..i]);
             continue;
         }
+        // Regex literal (must run before strings/keywords so `/['"]/` or `/export/` never desyncs).
+        if b == b'/' && can_precede_regex(prev_sig, &prev_ident) {
+            if let Some(end_re) = try_skip_regex_literal(bytes, i) {
+                out.push_str(&src[i..end_re]);
+                i = end_re;
+                prev_sig = b')';
+                prev_ident.clear();
+                at_stmt_start = false;
+                continue;
+            }
+        }
         // Single/double string literal
         if b == b'\'' || b == b'"' {
             let q = b;
@@ -402,30 +683,23 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                 }
             }
             out.push_str(&src[start..i]);
+            prev_sig = q;
+            prev_ident.clear();
             at_stmt_start = false;
             continue;
         }
-        // Template literal (preserve verbatim; simple `${...}` pass-through)
+        // Template literal (descends into `${...}` so `import.meta` / `import()` inside
+        // interpolations transform properly).
         if b == b'`' {
-            let start = i;
+            out.push('`');
             i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'`' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
+            in_template_text = true;
             at_stmt_start = false;
             continue;
         }
 
         if b.is_ascii_whitespace() {
-            if b == b'\n' || b == b'\r' {
+            if (b == b'\n' || b == b'\r') && brace_depth == 0 && paren_depth == 0 {
                 at_stmt_start = true;
             }
             out.push(b as char);
@@ -433,8 +707,55 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
             continue;
         }
         if b == b';' {
-            at_stmt_start = true;
+            if brace_depth == 0 && paren_depth == 0 {
+                at_stmt_start = true;
+            }
             out.push(';');
+            prev_sig = b';';
+            prev_ident.clear();
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            out.push('{');
+            prev_sig = b'{';
+            prev_ident.clear();
+            at_stmt_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = (brace_depth - 1).max(0);
+            out.push('}');
+            i += 1;
+            if template_braces.last().copied() == Some(brace_depth) {
+                template_braces.pop();
+                in_template_text = true;
+                continue;
+            }
+            prev_sig = b'}';
+            prev_ident.clear();
+            // In minified bundles (`function f(){}export{f}`), a closing top-level
+            // brace immediately begins a new statement without `;` or `\n`.
+            at_stmt_start = brace_depth == 0 && paren_depth == 0;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            out.push('(');
+            prev_sig = b'(';
+            prev_ident.clear();
+            at_stmt_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = (paren_depth - 1).max(0);
+            out.push(')');
+            prev_sig = b')';
+            prev_ident.clear();
+            at_stmt_start = false;
             i += 1;
             continue;
         }
@@ -447,6 +768,8 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                 if let Some(("meta", after_meta)) = parse_ident(src, after_dot) {
                     out.push_str("__import_meta");
                     i = after_meta;
+                    prev_sig = b'a';
+                    prev_ident.clear();
                     at_stmt_start = false;
                     continue;
                 }
@@ -454,14 +777,18 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
             if ws < bytes.len() && bytes[ws] == b'(' {
                 out.push_str("__worker_import");
                 i = after_imp;
+                prev_sig = b'a';
+                prev_ident.clear();
                 at_stmt_start = false;
                 continue;
             }
-            if at_stmt_start {
+            if at_stmt_start && brace_depth == 0 && paren_depth == 0 {
                 if let Some((spec, rep, next_i)) = try_parse_static_import(src, i) {
                     specs.push(spec);
                     out.push_str(&rep);
                     i = next_i;
+                    prev_sig = b';';
+                    prev_ident.clear();
                     at_stmt_start = true;
                     continue;
                 }
@@ -469,7 +796,7 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
         }
 
         // Top-level `export ...`
-        if at_stmt_start {
+        if at_stmt_start && brace_depth == 0 && paren_depth == 0 {
             if let Some(after_exp) = match_kw(bytes, i, b"export") {
                 let ws = skip_ws_and_comments(bytes, after_exp);
                 // `export default ...`
@@ -490,12 +817,16 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                         if let Some((id, _)) = parse_ident(src, name_pos) {
                             deferred_exports.push((id.to_string(), "default".to_string()));
                             i = ws2;
+                            prev_sig = b';';
+                            prev_ident.clear();
                             at_stmt_start = false;
                             continue;
                         }
                     }
                     out.push_str("__exports[\"default\"] = ");
                     i = ws2;
+                    prev_sig = b'=';
+                    prev_ident.clear();
                     at_stmt_start = false;
                     continue;
                 }
@@ -525,7 +856,9 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                                     "{{ const __m = await __worker_import({spec_json}); for (const __k of Object.keys(__m)) {{ if (__k !== \"default\") __exports[__k] = __m[__k]; }} }}"
                                 ));
                             }
-                            i = consume_stmt_end(bytes, after_sp);
+                            i = consume_stmt_end(bytes, skip_import_attributes(bytes, after_sp));
+                            prev_sig = b';';
+                            prev_ident.clear();
                             at_stmt_start = true;
                             continue;
                         }
@@ -551,7 +884,12 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                                     out.push_str(&format!(" __exports[{dj}] = __m[{sj}];"));
                                 }
                                 out.push_str(" }");
-                                i = consume_stmt_end(bytes, after_sp);
+                                i = consume_stmt_end(
+                                    bytes,
+                                    skip_import_attributes(bytes, after_sp),
+                                );
+                                prev_sig = b';';
+                                prev_ident.clear();
                                 at_stmt_start = true;
                                 continue;
                             }
@@ -560,6 +898,8 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                             deferred_exports.push((loc_n, exp_n));
                         }
                         i = consume_stmt_end(bytes, close + 1);
+                        prev_sig = b';';
+                        prev_ident.clear();
                         at_stmt_start = true;
                         continue;
                     }
@@ -591,14 +931,34 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                     }
                 }
                 i = ws;
+                prev_sig = b';';
+                prev_ident.clear();
                 at_stmt_start = false;
                 continue;
             }
         }
 
+        // Identifiers (track keyword for regex vs division disambiguation).
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let ident = &src[start..i];
+            out.push_str(ident);
+            prev_sig = b'a';
+            prev_ident.clear();
+            prev_ident.push_str(ident);
+            at_stmt_start = false;
+            continue;
+        }
+
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+        prev_sig = b;
+        prev_ident.clear();
         at_stmt_start = false;
     }
 

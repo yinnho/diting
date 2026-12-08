@@ -35,6 +35,134 @@ impl DomTree {
         result
     }
 
+    /// Count direct element children without allocating a `Vec<NodeId>`.
+    pub fn child_element_count(&self, node_id: NodeId) -> usize {
+        let inner = self.inner.borrow();
+        let cap = inner.nodes.len();
+        let mut count = 0usize;
+        let mut steps = 0usize;
+        let mut current = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.first_child);
+        while let Some(child_id) = current {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(node) = inner.nodes.get(child_id.index()).and_then(|n| n.as_ref()) else {
+                break;
+            };
+            if node.is_element() {
+                count += 1;
+            }
+            current = node.next_sibling;
+        }
+        count
+    }
+
+    /// O(1) first direct element child (skips non-element children without allocating).
+    pub fn first_element_child(&self, node_id: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let cap = inner.nodes.len();
+        let mut steps = 0usize;
+        let mut current = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.first_child);
+        while let Some(child_id) = current {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let node = inner.nodes.get(child_id.index()).and_then(|n| n.as_ref())?;
+            if node.is_element() {
+                return Some(child_id);
+            }
+            current = node.next_sibling;
+        }
+        None
+    }
+
+    /// O(1) last direct element child (walks `last_child`/`prev_sibling` without allocating).
+    pub fn last_element_child(&self, node_id: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let cap = inner.nodes.len();
+        let mut steps = 0usize;
+        let mut current = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.last_child);
+        while let Some(child_id) = current {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let node = inner.nodes.get(child_id.index()).and_then(|n| n.as_ref())?;
+            if node.is_element() {
+                return Some(child_id);
+            }
+            current = node.prev_sibling;
+        }
+        None
+    }
+
+    /// True if `node_id` has at least one direct element child.
+    pub fn has_element_child(&self, node_id: NodeId) -> bool {
+        self.first_element_child(node_id).is_some()
+    }
+
+    /// Next element sibling (skips text/comment siblings in Rust without allocating).
+    pub fn next_element_sibling(&self, node_id: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let cap = inner.nodes.len();
+        let mut steps = 0usize;
+        let mut current = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.next_sibling);
+        while let Some(sib_id) = current {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let node = inner.nodes.get(sib_id.index()).and_then(|n| n.as_ref())?;
+            if node.is_element() {
+                return Some(sib_id);
+            }
+            current = node.next_sibling;
+        }
+        None
+    }
+
+    /// Previous element sibling (skips text/comment siblings in Rust without allocating).
+    pub fn prev_element_sibling(&self, node_id: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let cap = inner.nodes.len();
+        let mut steps = 0usize;
+        let mut current = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.prev_sibling);
+        while let Some(sib_id) = current {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let node = inner.nodes.get(sib_id.index()).and_then(|n| n.as_ref())?;
+            if node.is_element() {
+                return Some(sib_id);
+            }
+            current = node.prev_sibling;
+        }
+        None
+    }
+
     pub fn descendants(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
         let mut result = Vec::new();

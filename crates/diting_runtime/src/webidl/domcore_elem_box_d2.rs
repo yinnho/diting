@@ -16,6 +16,10 @@ pub(crate) use super::domcore_elem_mut_d2::{cb_el_append, cb_el_prepend, cb_el_r
 use super::domcore_elem_query_d2::{cb_refl_null_get, cb_refl_null_set};
 use super::domcore_node_d2::{nid_i32, nid_val, ops_obj};
 use super::finalize_window::{alloc_patch_slot, RawCb};
+use super::font_presence_d1l::{
+    display_none_rust, font_box_wh, has_element_child_fast, inline_px_rust, is_iframe_doc_fast,
+    parse_rect4_str,
+};
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{set_num, svg_dacc, svg_dmth};
 
@@ -99,9 +103,7 @@ pub(super) fn query_client_offset_geom(
     el: Local<'_, v8::Object>,
     need_offset_parent: bool,
 ) -> Option<[f64; 6]> {
-    if call_global(scope, global, "_ditingIframeDoc", &[el.into()])
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if is_iframe_doc_fast(scope, global, el) {
         return None;
     }
     let nid = nid_i32(scope, el)?;
@@ -238,26 +240,22 @@ fn query_mock_box_width(
     }
 }
 
-fn is_mock_block_container_tag(
+fn is_mock_block_container_tag_checked(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
+    already_connected: bool,
 ) -> bool {
-    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
-        return false;
-    }
-    let has_elem_child = get_prop(scope, el, "children")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "length"))
-        .and_then(|v| v.uint32_value(scope))
-        .is_some_and(|n| n > 0);
-    if !has_elem_child {
+    if !already_connected
+        && !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
+    {
         return false;
     }
     let tag = get_prop(scope, el, "tagName")
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    !matches!(
+    if matches!(
         tag.as_str(),
         "A" | "ABBR"
             | "B"
@@ -297,19 +295,37 @@ fn is_mock_block_container_tag(
             | "U"
             | "VAR"
             | "WBR"
-    )
+    ) {
+        return false;
+    }
+    has_element_child_fast(scope, global, el)
 }
 
-fn is_mock_block_container(
+fn query_layout_rect_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> bool {
-    is_mock_block_container_tag(scope, el)
-        && matches!(
-            query_mock_box_width(scope, global, el),
-            MockBoxWidth::Block | MockBoxWidth::Unknown
-        )
+    nid: i32,
+) -> Option<(f64, f64, f64, f64)> {
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "layout_rect");
+    let a1 = v8_str(tc, &nid.to_string());
+    let emp = v8_str(tc, "");
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])?;
+    if let Ok(s) = Local::<v8::String>::try_from(raw) {
+        return parse_rect4_str(&s.to_rust_string_lossy(tc));
+    }
+    let arr = Local::<v8::Array>::try_from(raw).ok()?;
+    if arr.length() != 4 {
+        return None;
+    }
+    let x = arr.get_index(tc, 0)?.number_value(tc)?;
+    if !x.is_finite() {
+        return None;
+    }
+    let y = arr.get_index(tc, 1)?.number_value(tc)?;
+    let w = arr.get_index(tc, 2)?.number_value(tc)?;
+    let h = arr.get_index(tc, 3)?.number_value(tc)?;
+    Some((x, y, w, h))
 }
 
 fn el_extent(
@@ -321,9 +337,7 @@ fn el_extent(
 ) -> f64 {
     let axis_k = if axis_w { "w" } else { "h" };
     if is_viewport_root(scope, el) {
-        if call_global(scope, global, "_ditingIframeDoc", &[el.into()])
-            .is_some_and(|v| v.boolean_value(scope))
-        {
+        if is_iframe_doc_fast(scope, global, el) {
             if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -334,28 +348,30 @@ fn el_extent(
         }
         return win_dim(scope, global, axis_w);
     }
-    if call_global(scope, global, "_ditingDisplayNone", &[el.into()])
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if display_none_rust(scope, global, el) {
         return 0.0;
     }
-    if let Some(fb) = call_global(scope, global, "_ditingFontBox", &[el.into()])
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(n) = get_prop(scope, fb, axis_k).and_then(|v| v.number_value(scope)) {
-            return n;
+    if let Some((fw, fh)) = font_box_wh(scope, global, el) {
+        return if axis_w { fw } else { fh };
+    }
+    if is_iframe_doc_fast(scope, global, el) {
+        if let Some(lb) = call_global(scope, global, "_ditingLayoutBox", &[el.into()])
+            .filter(|v| v.boolean_value(scope))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope)) {
+                return n.round();
+            }
+        }
+    } else if let Some(nid) = nid_i32(scope, el) {
+        if let Some((_, _, w, h)) = query_layout_rect_fast(scope, global, nid) {
+            return (if axis_w { w } else { h }).round();
         }
     }
-    if let Some(lb) = call_global(scope, global, "_ditingLayoutBox", &[el.into()])
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let eff_fallback = if axis_w
+        && fallback == 100.0
+        && is_mock_block_container_tag_checked(scope, global, el, false)
     {
-        if let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope)) {
-            return n.round();
-        }
-    }
-    let eff_fallback = if axis_w && fallback == 100.0 && is_mock_block_container_tag(scope, el) {
         match query_mock_box_width(scope, global, el) {
             MockBoxWidth::Explicit(px) => px,
             MockBoxWidth::Shrink => fallback,
@@ -366,16 +382,13 @@ fn el_extent(
     } else {
         fallback
     };
-    let pk = v8_str(scope, if axis_w { "width" } else { "height" });
-    let fv = v8::Number::new(scope, eff_fallback);
-    call_global(
+    inline_px_rust(
         scope,
         global,
-        "_ditingInlinePx",
-        &[el.into(), pk.into(), fv.into()],
+        el,
+        if axis_w { "width" } else { "height" },
+        eff_fallback,
     )
-    .and_then(|v| v.number_value(scope))
-    .unwrap_or(eff_fallback)
     .round()
 }
 
@@ -529,12 +542,8 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                 if let Some(g) = query_client_offset_geom(scope, global, this, false) {
                     let val = if axis_w { g[2] } else { g[3] };
                     if val > 0.0 {
-                        let axis_k = if axis_w { "w" } else { "h" };
-                        call_global(scope, global, "_ditingFontBox", &[this.into()])
-                            .filter(|v| v.boolean_value(scope))
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            .and_then(|fb| get_prop(scope, fb, axis_k))
-                            .and_then(|v| v.number_value(scope))
+                        font_box_wh(scope, global, this)
+                            .map(|(fw, fh)| if axis_w { fw } else { fh })
                             .unwrap_or(val)
                     } else {
                         0.0
@@ -677,10 +686,10 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     set_prop(scope, global, "__diting_click_target", this.into());
 
     // 1. Fabricated iframe documents measure in the iframe's own viewport.
-    if let Some(nid) = nid_i32(scope, this) {
-        if call_global(scope, global, "_ditingIframeDoc", &[this.into()])
-            .is_some_and(|v| v.boolean_value(scope))
-        {
+    let nid_opt = nid_i32(scope, this);
+    let is_iframe = nid_opt.is_some() && is_iframe_doc_fast(scope, global, this);
+    if is_iframe {
+        if let Some(nid) = nid_opt {
             if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[this.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -703,27 +712,8 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
                     let cmd = v8_str(tc, "iframe_layout_rect");
                     let a1 = v8_str(tc, &nid.to_string());
                     call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), ivp_arg])
-                        .and_then(|raw| {
-                            if let Ok(s) = Local::<v8::String>::try_from(raw) {
-                                v8::json::parse(tc, s)
-                            } else {
-                                Some(raw)
-                            }
-                        })
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        .and_then(|arr| {
-                            if arr.length() != 4 {
-                                return None;
-                            }
-                            let x = arr.get_index(tc, 0)?.number_value(tc)?;
-                            if !x.is_finite() {
-                                return None;
-                            }
-                            let y = arr.get_index(tc, 1)?.number_value(tc)?;
-                            let w = arr.get_index(tc, 2)?.number_value(tc)?;
-                            let h = arr.get_index(tc, 3)?.number_value(tc)?;
-                            Some((x, y, w, h))
-                        })
+                        .and_then(|raw| Local::<v8::String>::try_from(raw).ok())
+                        .and_then(|s| parse_rect4_str(&s.to_rust_string_lossy(tc)))
                 };
                 if let Some((x, y, w, h)) = rect_opt {
                     if let Some(r) = new_dom_rect(scope, global, x, y, w, h) {
@@ -749,36 +739,8 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
 
     // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll,
     // except for viewport-fixed subtrees which remain anchored to the viewport).
-    if let Some(nid) = nid_i32(scope, this) {
-        let rect_opt = {
-            v8::tc_scope!(let tc, scope);
-            let cmd = v8_str(tc, "layout_rect");
-            let a1 = v8_str(tc, &nid.to_string());
-            let emp = v8_str(tc, "");
-            call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
-                .and_then(|raw| {
-                    if let Ok(s) = Local::<v8::String>::try_from(raw) {
-                        v8::json::parse(tc, s)
-                    } else {
-                        Some(raw)
-                    }
-                })
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|arr| {
-                    if arr.length() != 4 {
-                        return None;
-                    }
-                    let x = arr.get_index(tc, 0)?.number_value(tc)?;
-                    if !x.is_finite() {
-                        return None;
-                    }
-                    let y = arr.get_index(tc, 1)?.number_value(tc)?;
-                    let w = arr.get_index(tc, 2)?.number_value(tc)?;
-                    let h = arr.get_index(tc, 3)?.number_value(tc)?;
-                    Some((x, y, w, h))
-                })
-        };
-        if let Some((mut x, mut y, w, h)) = rect_opt {
+    if let Some(nid) = nid_opt {
+        if let Some((mut x, mut y, w, h)) = query_layout_rect_fast(scope, global, nid) {
             if !is_node_viewport_fixed(scope, global, nid) {
                 let (sx, sy) = root_scroll_xy(scope, global);
                 x -= sx;
@@ -793,25 +755,52 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
 
     // 3. Synthetic deterministic cell fallback when layout data is unavailable.
     // CSSOM View §5: disconnected or display:none elements yield an all-zero DOMRect.
+    // Reuse the single `layout_rect`, `display_none`, `font_box_wh`, and
+    // `mock_box_width` probes instead of re-entering `el_extent` twice.
     let connected = get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope));
-    let disp_none = call_global(scope, global, "_ditingDisplayNone", &[this.into()])
-        .is_some_and(|v| v.boolean_value(scope));
-    if !connected || disp_none {
+    if !connected || display_none_rust(scope, global, this) {
         if let Some(r) = new_dom_rect(scope, global, 0.0, 0.0, 0.0, 0.0) {
             rv.set(r.into());
         }
         return;
     }
-    let cell = nid_i32(scope, this).unwrap_or(0);
+    let cell = nid_opt.unwrap_or(0);
     let vw = win_dim(scope, global, true);
+    let container_w = (vw - 20.0).max(100.0);
     let max_cols = (((vw - 20.0) / 110.0).floor() as i32).clamp(1, 12);
     const ROWS: u32 = (720 - 10) / 30;
     let col = cell.wrapping_mul(7).rem_euclid(max_cols);
     let row = ((cell.wrapping_mul(13)) as u32 % ROWS) as i32;
-    let w = el_extent(scope, global, this, true, 100.0);
-    let h = el_extent(scope, global, this, false, 20.0);
-    let container_w = (vw - 20.0).max(100.0);
-    let x = if w >= container_w - 1.0 && is_mock_block_container(scope, global, this) {
+    let (w, h, is_block) = if let Some((fw, fh)) = font_box_wh(scope, global, this) {
+        let blk = fw >= container_w - 1.0
+            && is_mock_block_container_tag_checked(scope, global, this, true)
+            && matches!(
+                query_mock_box_width(scope, global, this),
+                MockBoxWidth::Block | MockBoxWidth::Unknown
+            );
+        (fw, fh, blk)
+    } else {
+        let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
+        let mock_w = if block_tag {
+            query_mock_box_width(scope, global, this)
+        } else {
+            MockBoxWidth::Shrink
+        };
+        let eff_w_fallback = if block_tag {
+            match mock_w {
+                MockBoxWidth::Explicit(px) => px,
+                MockBoxWidth::Shrink => 100.0,
+                MockBoxWidth::Block | MockBoxWidth::Unknown => container_w,
+            }
+        } else {
+            100.0
+        };
+        let w = inline_px_rust(scope, global, this, "width", eff_w_fallback).round();
+        let h = inline_px_rust(scope, global, this, "height", 20.0).round();
+        let blk = block_tag && matches!(mock_w, MockBoxWidth::Block | MockBoxWidth::Unknown);
+        (w, h, blk)
+    };
+    let x = if w >= container_w - 1.0 && is_block {
         10.0
     } else {
         (10 + col * 110) as f64

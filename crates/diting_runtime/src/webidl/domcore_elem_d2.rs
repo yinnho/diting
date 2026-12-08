@@ -723,19 +723,41 @@ unsafe extern "C" fn cb_el_children_get(info: *const FunctionCallbackInfo) {
     }
 }
 
+pub(crate) fn elem_nav_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    mode: i32,
+) -> Option<i32> {
+    let nid = nid_val(scope, el);
+    if nid.is_null_or_undefined() {
+        return None;
+    }
+    let ops = ops_obj(scope, global)?;
+    let mv = v8::Integer::new(scope, mode);
+    call_method(scope, ops, "op_element_nav", &[nid, mv.into()])?.int32_value(scope)
+}
+
 unsafe extern "C" fn cb_el_child_elem_count_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if let Some(count) = elem_nav_op(scope, global, args.this(), 0) {
+        rv.set(v8::Integer::new(scope, count.max(0)).into());
+        return;
+    }
     if let Some(ch) =
         get_prop(scope, args.this(), "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         if let Some(l) = get_prop(scope, ch, "length") {
             rv.set(l);
+            return;
         }
     }
+    rv.set(v8::Integer::new(scope, 0).into());
 }
 
 // data: 0 = firstElementChild, 1 = lastElementChild
@@ -746,6 +768,20 @@ pub(crate) unsafe extern "C" fn cb_el_first_last_elem_get(info: *const FunctionC
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let last = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let global = scope.get_current_context().global(scope);
+    let mode = if last { 2 } else { 1 };
+    if let Some(child_id) = elem_nav_op(scope, global, args.this(), mode) {
+        if child_id >= 0 {
+            let id_v = v8::Integer::new(scope, child_id);
+            let w = wrap_elem(scope, global, id_v.into());
+            if w.boolean_value(scope) {
+                rv.set(w);
+                return;
+            }
+        }
+        rv.set_null();
+        return;
+    }
     let Some(ch) = get_prop(scope, args.this(), "children")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -779,7 +815,22 @@ unsafe extern "C" fn cb_el_sib_elem_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let step = if args.data().int32_value(scope).unwrap_or(0) == 0 {
+    let prev = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let global = scope.get_current_context().global(scope);
+    let mode = if prev { 5 } else { 4 };
+    if let Some(sib_id) = elem_nav_op(scope, global, args.this(), mode) {
+        if sib_id >= 0 {
+            let id_v = v8::Integer::new(scope, sib_id);
+            let w = wrap_elem(scope, global, id_v.into());
+            if w.boolean_value(scope) {
+                rv.set(w);
+                return;
+            }
+        }
+        rv.set_null();
+        return;
+    }
+    let step = if !prev {
         "nextSibling"
     } else {
         "previousSibling"

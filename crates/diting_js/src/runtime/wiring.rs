@@ -58,6 +58,13 @@ impl JsRuntime {
         );
     }
 
+    pub fn seed_module_preloads(
+        &self,
+        handles: std::collections::HashMap<String, crate::module_loader::PreloadedModuleHandle>,
+    ) {
+        self.module_loader.seed_preloaded_handles(handles);
+    }
+
     pub fn set_dom(&self, dom: DomTree) {
         self.module_loader.clear_cache();
         let mut st = self.state.borrow_mut();

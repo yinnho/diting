@@ -1402,3 +1402,110 @@ async fn round25_cross_frame_history_receiver_dispatch() {
         "{v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
+    let mut rt = setup_runtime(
+        r#"<html><body>
+            <div id="host">text<!--c--><span id="a">A</span>mid<em id="b">B</em>end</div>
+            <div id="plain" class="box"><span>child</span></div>
+            <span id="fontprobe" style="font-family: Arial, sans-serif; font-size: 20px;">Hello</span>
+            <div id="hidden" style="display:none">gone</div>
+            <div id="slot"></div>
+        </body></html>"#,
+    );
+    rt.set_url("https://parent.example.com/app/index.html");
+    let script = r##"async () => {
+        // 1. Fast zero-allocation element traversal + Mock box metrics without lazy _style creation.
+        const host = document.getElementById('host');
+        const plain = document.getElementById('plain');
+        const fp = document.getElementById('fontprobe');
+        const hidden = document.getElementById('hidden');
+        const plainRect = plain.getBoundingClientRect();
+        const fpRect = fp.getBoundingClientRect();
+        const hiddenRect = hidden.getBoundingClientRect();
+        const navCheck = {
+            count: host.childElementCount,
+            firstId: host.firstElementChild && host.firstElementChild.id,
+            lastId: host.lastElementChild && host.lastElementChild.id,
+            nextId: host.firstElementChild && host.firstElementChild.nextElementSibling && host.firstElementChild.nextElementSibling.id,
+            prevId: host.lastElementChild && host.lastElementChild.previousElementSibling && host.lastElementChild.previousElementSibling.id,
+            plainHasNoLazyStyle: Object.prototype.hasOwnProperty.call(plain, '_style') === false,
+            plainWidthGt100: plainRect.width > 100,
+            fpWidthPos: fpRect.width > 0 && fpRect.height > 0,
+            hiddenZero: hiddenRect.width === 0 && hiddenRect.height === 0,
+            opPresent: typeof _OPS !== 'undefined' && typeof _OPS.op_element_nav === 'function',
+        };
+
+        // 2. Real `<script type="module">` execution inside an iframe (export, minified `}`+export,
+        //    regex literals `/['"]export/`, template `${import.meta.url}`, static & dynamic import).
+        const errs = [];
+        window.addEventListener('error', e => errs.push(e.message || String(e)));
+        const depData = 'data:text/javascript,' + encodeURIComponent(
+            'const re=/[\'"export]/g;function calc(x){return x+re.source.length*0+1}export{calc as inc};export const tag="dep-ok";'
+        );
+        const f = document.createElement('iframe');
+        f.setAttribute(
+            'srcdoc',
+            '<head><base href="https://cdn.example.com/frame/"></head><body>' +
+            '<script>window.__classicSeed = 40;</script>' +
+            '<script type="module">' +
+            `import{inc,tag}from"${depData}";` +
+            'const r=/export \'foo\'/;function run(){return inc(__classicSeed) + (r.test("export")?0:1);}' +
+            'export{run};' +
+            'const metaUrl = `${import.meta.url}`;' +
+            'const resolved = import.meta.resolve("./chunk.js");' +
+            `const dyn = await import("${depData}");` +
+            'window.__modRes = { sum: run(), tag, dynTag: dyn.tag, metaUrl, resolved, thisUndef: this === undefined, csNull: document.currentScript === null };' +
+            '</script></body>'
+        );
+        document.getElementById('slot').appendChild(f);
+        await new Promise(r => setTimeout(r, 80));
+        return {
+            navCheck,
+            errs,
+            modRes: f.contentWindow.__modRes,
+            inflightAfter: window.__diting_inflightIframes || 0,
+        };
+    }"##;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["navCheck"]["count"], serde_json::json!(2), "{v}");
+    assert_eq!(v["navCheck"]["firstId"], serde_json::json!("a"), "{v}");
+    assert_eq!(v["navCheck"]["lastId"], serde_json::json!("b"), "{v}");
+    assert_eq!(v["navCheck"]["nextId"], serde_json::json!("b"), "{v}");
+    assert_eq!(v["navCheck"]["prevId"], serde_json::json!("a"), "{v}");
+    assert_eq!(
+        v["navCheck"]["plainHasNoLazyStyle"],
+        serde_json::json!(true),
+        "{v}"
+    );
+    assert_eq!(
+        v["navCheck"]["plainWidthGt100"],
+        serde_json::json!(true),
+        "{v}"
+    );
+    assert_eq!(v["navCheck"]["fpWidthPos"], serde_json::json!(true), "{v}");
+    assert_eq!(v["navCheck"]["hiddenZero"], serde_json::json!(true), "{v}");
+    assert_eq!(v["navCheck"]["opPresent"], serde_json::json!(true), "{v}");
+    assert_eq!(v["errs"], serde_json::json!([]), "{v}");
+    assert_eq!(v["modRes"]["sum"], serde_json::json!(42), "{v}");
+    assert_eq!(v["modRes"]["tag"], serde_json::json!("dep-ok"), "{v}");
+    assert_eq!(v["modRes"]["dynTag"], serde_json::json!("dep-ok"), "{v}");
+    assert_eq!(
+        v["modRes"]["metaUrl"],
+        serde_json::json!("https://cdn.example.com/frame/"),
+        "{v}"
+    );
+    assert_eq!(
+        v["modRes"]["resolved"],
+        serde_json::json!("https://cdn.example.com/frame/chunk.js"),
+        "{v}"
+    );
+    assert_eq!(v["modRes"]["thisUndef"], serde_json::json!(true), "{v}");
+    assert_eq!(v["modRes"]["csNull"], serde_json::json!(true), "{v}");
+    assert_eq!(v["inflightAfter"], serde_json::json!(0), "{v}");
+}

@@ -1025,6 +1025,33 @@ pub(super) fn op_element_children(
     Ok(child_id_list(state, nid, true))
 }
 
+/// Zero-allocation element child/sibling queries (`childElementCount`,
+/// `firstElementChild`, `lastElementChild`, `hasElementChild`,
+/// `nextElementSibling`, `previousElementSibling`).
+/// `mode`: 0=count, 1=first, 2=last, 3=has_any (0|1), 4=next_sib, 5=prev_sib.
+#[diting_op]
+pub(super) fn op_element_nav(state: &OpState, nid: i32, mode: i32) -> i32 {
+    let default = if matches!(mode, 0 | 3) { 0 } else { -1 };
+    if nid < 0 {
+        return default;
+    }
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return default;
+    };
+    let id = NodeId::new(nid as u32);
+    match mode {
+        0 => dom.child_element_count(id) as i32,
+        1 => dom.first_element_child(id).map_or(-1, |n| n.raw() as i32),
+        2 => dom.last_element_child(id).map_or(-1, |n| n.raw() as i32),
+        3 => i32::from(dom.has_element_child(id)),
+        4 => dom.next_element_sibling(id).map_or(-1, |n| n.raw() as i32),
+        5 => dom.prev_element_sibling(id).map_or(-1, |n| n.raw() as i32),
+        _ => default,
+    }
+}
+
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
 /// Returns the root's node id, or -2 when the host already has a shadow root
 /// (JS maps that to the spec's NotSupportedError) and -1 for any other failure

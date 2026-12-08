@@ -8,6 +8,8 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
+use super::domcore_elem_d2::elem_nav_op;
+use super::domcore_node_d2::ops_obj;
 use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
@@ -318,56 +320,114 @@ unsafe extern "C" fn cb_installed_font_factor(info: *const FunctionCallbackInfo)
     }
 }
 
-unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    v8::tc_scope!(let tc, scope);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        rv.set_null();
-        return;
-    };
-    let Some(props) = get_prop(tc, el, "style")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|st| get_prop(tc, st, "_props"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        rv.set_null();
-        return;
-    };
-    if get_prop(tc, props, "display").is_some_and(|v| v.to_rust_string_lossy(tc) == "none") {
-        let o = v8::Object::new(tc);
-        let z = v8::Integer::new(tc, 0);
-        set_prop(tc, o, "w", z.into());
-        set_prop(tc, o, "h", z.into());
-        rv.set(o.into());
-        return;
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return false;
     }
-    if get_prop(tc, el, "children")
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn raw_style_attr_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<String> {
+    if let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+        if let Some(ops) = ops_obj(scope, global) {
+            let sk = v8_str(scope, "style");
+            let v = call_method(scope, ops, "op_get_attribute", &[nid_v, sk.into()])?;
+            return if v.is_string() {
+                let s = v.to_rust_string_lossy(scope);
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+        }
+    }
+    if !get_prop(scope, el, "getAttribute").is_some_and(|v| v.is_function()) {
+        return None;
+    }
+    let sk = v8_str(scope, "style");
+    call_method(scope, el, "getAttribute", &[sk.into()])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+}
+
+pub(super) fn parse_rect4_str(raw: &str) -> Option<(f64, f64, f64, f64)> {
+    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split(',');
+    let a0 = parts.next()?.trim().parse::<f64>().ok()?;
+    let a1 = parts.next()?.trim().parse::<f64>().ok()?;
+    let a2 = parts.next()?.trim().parse::<f64>().ok()?;
+    let a3 = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some()
+        || !a0.is_finite()
+        || !a1.is_finite()
+        || !a2.is_finite()
+        || !a3.is_finite()
+    {
+        return None;
+    }
+    Some((a0, a1, a2, a3))
+}
+
+pub(super) fn has_element_child_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if let Some(has) = elem_nav_op(scope, global, el, 3) {
+        return has != 0;
+    }
+    get_prop(scope, el, "children")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(tc, c, "length"))
-        .and_then(|v| v.uint32_value(tc))
+        .and_then(|c| get_prop(scope, c, "length"))
+        .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0)
         > 0
-    {
-        rv.set_null();
-        return;
+}
+
+pub(super) fn font_box_wh(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<(f64, f64)> {
+    v8::tc_scope!(let tc, scope);
+    // Avoid invoking `el.style` getter (which lazily allocates a
+    // CSSStyleDeclaration + Proxy per element) unless `_style` already exists
+    // or the element's raw `style` attribute actually mentions `display` or
+    // `font`. On real pages 99%+ of elements have neither and exit in O(1).
+    let style_obj = match get_prop(tc, el, "_style").filter(|v| !v.is_undefined()) {
+        Some(v) => Local::<v8::Object>::try_from(v).ok()?,
+        None => {
+            if get_prop(tc, el, "_nid").is_some_and(|v| !v.is_null_or_undefined()) {
+                let raw = raw_style_attr_fast(tc, global, el)?;
+                if !contains_ascii_ci(&raw, "display") && !contains_ascii_ci(&raw, "font") {
+                    return None;
+                }
+            }
+            get_prop(tc, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())?
+        }
+    };
+    let props =
+        get_prop(tc, style_obj, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if get_prop(tc, props, "display").is_some_and(|v| v.to_rust_string_lossy(tc) == "none") {
+        return Some((0.0, 0.0));
     }
+    // Check `font-family` BEFORE checking child elements so non-font-probe
+    // containers never even query the DOM tree.
     let fam_v = get_prop(tc, props, "font-family")
         .filter(|v| v.boolean_value(tc))
-        .or_else(|| get_prop(tc, props, "fontFamily").filter(|v| v.boolean_value(tc)));
-    let Some(fam_v) = fam_v else {
-        rv.set_null();
-        return;
-    };
+        .or_else(|| get_prop(tc, props, "fontFamily").filter(|v| v.boolean_value(tc)))?;
     for k in ["width", "height", "min-width", "min-height"] {
         if get_prop(tc, props, k).is_some_and(|v| v.boolean_value(tc)) {
-            rv.set_null();
-            return;
+            return None;
         }
+    }
+    if has_element_child_fast(tc, global, el) {
+        return None;
     }
     let text = get_prop(tc, el, "textContent")
         .filter(|v| v.boolean_value(tc))
@@ -375,8 +435,7 @@ unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
         .unwrap_or_default();
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        rv.set_null();
-        return;
+        return None;
     }
     let fs_raw = get_prop(tc, props, "font-size")
         .filter(|v| v.boolean_value(tc))
@@ -439,12 +498,30 @@ unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
                 1.0
             },
     );
-    let out = v8::Object::new(tc);
-    let wv = v8::Number::new(tc, w);
-    let hv = v8::Number::new(tc, h);
-    set_prop(tc, out, "w", wv.into());
-    set_prop(tc, out, "h", hv.into());
-    rv.set(out.into());
+    Some((w, h))
+}
+
+unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_null();
+        return;
+    };
+    if let Some((w, h)) = font_box_wh(scope, global, el) {
+        let out = v8::Object::new(scope);
+        let wv = v8::Number::new(scope, w);
+        let hv = v8::Number::new(scope, h);
+        set_prop(scope, out, "w", wv.into());
+        set_prop(scope, out, "h", hv.into());
+        rv.set(out.into());
+    } else {
+        rv.set_null();
+    }
 }
 
 fn iframe_doc_impl<'s>(
@@ -754,35 +831,46 @@ unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let fallback = args.get(2);
-    let global = scope.get_current_context().global(scope);
-    v8::tc_scope!(let tc, scope);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        rv.set(fallback);
-        return;
-    };
-    if !get_prop(tc, el, "getAttribute").is_some_and(|v| v.is_function()) {
-        rv.set(fallback);
-        return;
+pub(super) fn is_iframe_doc_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if !get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
     }
-    let sk = v8_str(tc, "style");
-    let raw = call_method(tc, el, "getAttribute", &[sk.into()])
-        .filter(|v| v.boolean_value(tc))
-        .map(|v| v.to_rust_string_lossy(tc));
-    let Some(raw) = raw else {
-        rv.set(fallback);
-        return;
+    if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+        if let Some(ops) = ops_obj(scope, global) {
+            if call_method(scope, ops, "op_is_connected", &[nid])
+                .is_some_and(|v| v.boolean_value(scope))
+            {
+                return false;
+            }
+        }
+    }
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            return get_prop(scope, n, "_ownerDoc").is_some_and(|v| v.is_object() && !v.is_null());
+        }
+        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    false
+}
+
+pub(super) fn inline_px_rust(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    prop: &str,
+    fallback: f64,
+) -> f64 {
+    v8::tc_scope!(let tc, scope);
+    let Some(raw) = raw_style_attr_fast(tc, global, el) else {
+        return fallback;
     };
-    let prop = args.get(1).to_rust_string_lossy(tc);
-    if !raw.contains(&prop) {
-        rv.set(fallback);
-        return;
+    if !contains_ascii_ci(&raw, prop) {
+        return fallback;
     }
     let ih = get_prop(tc, global, "innerHeight")
         .and_then(|v| v.number_value(tc))
@@ -797,7 +885,7 @@ unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
         let Some((lhs, rhs)) = part.split_once(':') else {
             continue;
         };
-        if lhs.trim().to_ascii_lowercase() != prop {
+        if !lhs.trim().eq_ignore_ascii_case(prop) {
             continue;
         }
         let mut val = rhs.trim().to_ascii_lowercase();
@@ -821,20 +909,50 @@ unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
             found = Some(n);
         }
     }
-    match found {
-        Some(n) => rv.set(v8::Number::new(tc, n).into()),
-        None => rv.set(fallback),
+    found.unwrap_or(fallback)
+}
+
+unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let fallback = args.get(2);
+    let global = scope.get_current_context().global(scope);
+    v8::tc_scope!(let tc, scope);
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set(fallback);
+        return;
+    };
+    let prop = args.get(1).to_rust_string_lossy(tc);
+    let Some(raw) = raw_style_attr_fast(tc, global, el) else {
+        rv.set(fallback);
+        return;
+    };
+    if !raw.contains(&prop) {
+        rv.set(fallback);
+        return;
+    }
+    let res = inline_px_rust(tc, global, el, &prop, f64::NAN);
+    if res.is_finite() {
+        rv.set(v8::Number::new(tc, res).into());
+    } else {
+        rv.set(fallback);
     }
 }
 
-fn inline_style_display_is_none(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
-    let sk = v8_str(scope, "style");
-    let raw = call_method(scope, el, "getAttribute", &[sk.into()])
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope));
-    let Some(raw) = raw else {
+fn inline_style_display_is_none(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<v8::Object>,
+) -> bool {
+    let Some(raw) = raw_style_attr_fast(scope, global, el) else {
         return false;
     };
+    if !contains_ascii_ci(&raw, "display") {
+        return false;
+    }
     let mut is_none: Option<(bool, bool)> = None;
     for part in raw.split(';') {
         let Some((lhs, rhs)) = part.split_once(':') else {
@@ -853,6 +971,30 @@ fn inline_style_display_is_none(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::
     is_none.is_some_and(|(v, _)| v)
 }
 
+pub(super) fn display_none_rust(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let Some(nid_v) = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+        return false;
+    };
+    let nid = nid_v.int32_value(tc).unwrap_or(0);
+    // Use the lightweight 3-property `inner_text_style` read without V8 JSON
+    // parsing (Rust emits compact JSON `{"display":"...","white-space":...}` or `"null"`).
+    let op_s = v8_str(tc, "inner_text_style");
+    let s1 = v8_str(tc, &nid.to_string());
+    let s2 = v8_str(tc, "");
+    let raw = call_global(tc, global, "_domRaw", &[op_s.into(), s1.into(), s2.into()])
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .map(|s| s.to_rust_string_lossy(tc));
+    match raw.as_deref() {
+        Some(s) if !s.is_empty() && s != "null" => s.contains("\"display\":\"none\""),
+        _ => inline_style_display_is_none(tc, global, el),
+    }
+}
+
 unsafe extern "C" fn cb_display_none(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -860,24 +1002,12 @@ unsafe extern "C" fn cb_display_none(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    v8::tc_scope!(let tc, scope);
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        rv.set(v8::Boolean::new(tc, false).into());
+        rv.set(v8::Boolean::new(scope, false).into());
         return;
     };
-    let Some(nid_v) = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
-        rv.set(v8::Boolean::new(tc, false).into());
-        return;
-    };
-    let nid = nid_v.int32_value(tc).unwrap_or(0);
-    // Use the lightweight 3-property `inner_text_style` read rather than full
-    // 120-property `computed_style` so box-metric queries under Mock layout
-    // never force repeated full-document cascades on newly mounted nodes.
-    let is_none = match dom_raw_parse_obj(tc, global, "inner_text_style", &nid.to_string()) {
-        Some(s) => get_prop(tc, s, "display").is_some_and(|v| v.to_rust_string_lossy(tc) == "none"),
-        None => inline_style_display_is_none(tc, el),
-    };
-    rv.set(v8::Boolean::new(tc, is_none).into());
+    let is_none = display_none_rust(scope, global, el);
+    rv.set(v8::Boolean::new(scope, is_none).into());
 }
 
 unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
