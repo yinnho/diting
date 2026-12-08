@@ -2263,3 +2263,105 @@ fn round42_mock_layout_multi_item_inline_block_bar() {
         "inline-flex column must keep shrink width 100px: {res}"
     );
 }
+
+#[test]
+fn test_mock_float_left_right_horizontal_separation_and_es5_adapter_picture_wrapping() {
+    let mut rt = setup_runtime(
+        r##"<!doctype html><html><head><style>
+            #mw-head { position: absolute; top: 0; left: 0; right: 0; width: 100%; }
+            #left-navigation { float: left; margin-left: 160px; }
+            #right-navigation { float: right; }
+            #p-namespaces, #p-views, #p-search { float: left; }
+            #p-views ul li { float: left; }
+            #p-cactions { display: none; }
+            themed-picture:defined { visibility: hidden; }
+        </style></head><body>
+            <div id="mw-head">
+                <div id="left-navigation">
+                    <nav id="p-namespaces"><ul><li><a href="#main">Main</a></li><li><a href="#talk">Talk</a></li></ul></nav>
+                </div>
+                <div id="right-navigation">
+                    <nav id="p-views"><ul><li><a href="#read">Read</a></li><li><a href="#edit">View source</a></li><li><a href="#hist">View history</a></li></ul></nav>
+                    <nav id="p-cactions"><ul></ul></nav>
+                    <div id="p-search"><form><input type="search"></form></div>
+                </div>
+            </div>
+            <themed-picture id="tp"><picture><source media="(prefers-color-scheme: dark)" srcset="/dark.png"><img src="/light.png" alt="Logo"></picture></themed-picture>
+            <data id="dt" value="42">Forty-two</data>
+        </body></html>"##,
+    );
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                // 1. Verify CSS 2.1 §9.5 float:left vs float:right separation in Mock layout.
+                const ln = document.getElementById('left-navigation');
+                const rn = document.getElementById('right-navigation');
+                const pv = document.getElementById('p-views');
+                const lr = ln.getBoundingClientRect();
+                const rr = rn.getBoundingClientRect();
+                const pvr = pv.getBoundingClientRect();
+
+                // 2. Simulate @webcomponents/custom-elements-es5-adapter.js replacing window.HTMLElement.
+                const origHTMLElement = window.HTMLElement;
+                window.HTMLElement = ({ HTMLElement: function() {
+                    return Reflect.construct(origHTMLElement, [], this.constructor);
+                } }).HTMLElement;
+                window.HTMLElement.prototype = origHTMLElement.prototype;
+                window.HTMLElement.prototype.constructor = window.HTMLElement;
+                Object.setPrototypeOf(window.HTMLElement, origHTMLElement);
+
+                let ceErr = null;
+                let tpChildTag = null;
+                let dataVal = null;
+                try {
+                    class ThemedPicture extends window.HTMLElement {
+                        connectedCallback() {
+                            const pic = this.firstElementChild;
+                            tpChildTag = pic ? pic.tagName : null;
+                            if (pic) this.style.visibility = 'visible';
+                        }
+                    }
+                    customElements.define('themed-picture', ThemedPicture);
+                    dataVal = document.getElementById('dt').tagName;
+                } catch (e) {
+                    ceErr = String(e);
+                }
+                const tp = document.getElementById('tp');
+                return {
+                    innerW: window.innerWidth,
+                    leftX: lr.left, leftR: lr.right, leftW: lr.width,
+                    rightX: rr.left, rightR: rr.right, rightW: rr.width,
+                    rightOffL: rn.offsetLeft,
+                    pvW: pvr.width,
+                    gap: rr.left - lr.right,
+                    ceErr,
+                    tpChildTag,
+                    tpVis: getComputedStyle(tp).visibility,
+                    dataVal,
+                };
+            })()"#,
+        )
+        .unwrap();
+    let gap = res["gap"].as_f64().unwrap_or(-1.0);
+    assert!(
+        gap > 400.0,
+        "float:right container must sit well to the right of float:left container in Mock layout: {res}"
+    );
+    assert!(
+        res["rightOffL"].as_f64().unwrap_or(0.0) > 400.0,
+        "float:right offsetLeft must reflect right-edge placement in Mock layout: {res}"
+    );
+    assert!(
+        res["pvW"].as_f64().unwrap_or(9999.0) < 600.0,
+        "floated <nav> tab bar must shrink-to-fit rather than spanning full viewport: {res}"
+    );
+    assert_eq!(
+        res["ceErr"],
+        serde_json::Value::Null,
+        "ES5 adapter monkey-patching window.HTMLElement must not break HTMLPictureElement/HTMLDataElement wrapping: {res}"
+    );
+    assert_eq!(res["tpChildTag"], serde_json::json!("PICTURE"));
+    assert_eq!(res["tpVis"], serde_json::json!("visible"));
+    assert_eq!(res["dataVal"], serde_json::json!("DATA"));
+}

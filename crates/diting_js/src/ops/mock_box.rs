@@ -552,6 +552,13 @@ fn is_horizontal_flex_bar_item(
     false
 }
 
+fn is_mock_nav_tag(dom: &DomTree, nid: NodeId) -> bool {
+    dom.with_node(nid, |n| {
+        n.as_element().is_some_and(|e| e.local.as_str() == "nav")
+    })
+    .unwrap_or(false)
+}
+
 fn classify_mock_box_width_inline(
     dom: &DomTree,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
@@ -572,22 +579,30 @@ fn classify_mock_box_width_inline(
                     .to_string()
             })
         };
+        let float_suffix = match clean("float").as_deref() {
+            Some("left") => ":fl",
+            Some("right") => ":fr",
+            _ => "",
+        };
         if let Some(d) = clean("display") {
             if d.starts_with("inline") || d == "contents" || d == "none" {
-                return "shrink".into();
+                return format!("shrink{float_suffix}");
             }
         }
         let is_oof = matches!(clean("position").as_deref(), Some("absolute" | "fixed"));
         let width_auto = matches!(clean("width").as_deref(), None | Some("" | "auto"));
         let left_auto = matches!(clean("left").as_deref(), None | Some("" | "auto"));
         let right_auto = matches!(clean("right").as_deref(), None | Some("" | "auto"));
-        let is_float = matches!(clean("float").as_deref(), Some("left" | "right"));
+        let is_float = !float_suffix.is_empty();
         let is_table_cell = clean("display").as_deref() == Some("table-cell");
         if width_auto
             && ((is_oof && (left_auto || right_auto)) || is_float || is_table_cell)
-            && !is_mock_landmark_tag(dom, nid)
+            && (!is_mock_landmark_tag(dom, nid) || (is_float && is_mock_nav_tag(dom, nid)))
         {
-            return "shrink".into();
+            return format!("shrink{float_suffix}");
+        }
+        if is_float {
+            return format!("block{float_suffix}");
         }
     }
     if is_horizontal_flex_bar_item(dom, styles, nid, live_inline) {
@@ -666,40 +681,51 @@ fn classify_mock_box_width(
     let Some(style) = styles.get(&nid) else {
         return classify_mock_box_width_inline(dom, styles, nid, live_inline);
     };
+    let float_suffix = match style.float_side {
+        Some(FloatSide::Left) => ":fl",
+        Some(FloatSide::Right) => ":fr",
+        _ => "",
+    };
     let is_pure_inline = style.display == Some(Display::Inline) && !style.display_inline_list_item;
     if is_effectively_display_contents(dom, styles, nid, live_inline)
         || is_effectively_display_none(dom, styles, nid, live_inline)
         || is_pure_inline
     {
-        return "shrink".into();
+        return format!("shrink{float_suffix}");
     }
     if let Some(Length::Px(px)) = style.width {
         if px > 0.0 && px.is_finite() {
-            return format!("{px}");
+            return format!("{px}{float_suffix}");
         }
     }
     if should_size_flex_row_by_content(dom, styles, nid, style, live_inline) {
         let w = intrinsic_horizontal_flex_width(dom, styles, nid, live_inline, 0);
-        return format!("{w}");
+        return format!("{w}{float_suffix}");
     }
     // CSS 2.1 §10.3.5 (floats), §10.3.7 (absolutely/fixed positioned without
     // opposing left+right insets), and §17.5.2 (table-cell) all shrink-to-fit
-    // when `width: auto` (excluding page-level landmarks).
+    // when `width: auto` (excluding page-level landmarks other than floated
+    // `<nav>` tab bars).
     let width_is_auto = matches!(style.width, None | Some(Length::Auto));
     let left_is_auto = matches!(style.left, None | Some(Length::Auto));
     let right_is_auto = matches!(style.right, None | Some(Length::Auto));
     let not_landmark = !is_mock_landmark_tag(dom, nid);
-    // CSS 2.1 §10.3.9: a multi-item `display: inline-block` or `inline-flex`
-    // horizontal bar (such as `<ul class="scopes">` holding multiple inline
-    // `<li>` nav items) sizes to the sum of its visible horizontal children,
-    // not a single 100px leaf cell.
+    let is_floated = !float_suffix.is_empty();
+    let float_shrink_target = not_landmark || is_mock_nav_tag(dom, nid);
+    // CSS 2.1 §10.3.5 & §10.3.9: a multi-item floated bar (e.g. a split
+    // `float: left` / `float: right` header nav container) or `inline-block` /
+    // `inline-flex` horizontal bar sizes to the sum of its visible horizontal
+    // children rather than expanding to 100% or collapsing to 100px.
     if width_is_auto
-        && not_landmark
-        && (style.display == Some(Display::InlineBlock) || style.display_inline_flex)
-        && is_multi_item_inline_bar(dom, styles, nid, live_inline, style.display_inline_flex)
+        && ((not_landmark
+            && (style.display == Some(Display::InlineBlock) || style.display_inline_flex)
+            && is_multi_item_inline_bar(dom, styles, nid, live_inline, style.display_inline_flex))
+            || (is_floated
+                && float_shrink_target
+                && is_multi_item_inline_bar(dom, styles, nid, live_inline, false)))
     {
         let w = intrinsic_horizontal_flex_width(dom, styles, nid, live_inline, 0);
-        return format!("{w}");
+        return format!("{w}{float_suffix}");
     }
     let oof_shrink_to_fit = matches!(
         style.position,
@@ -708,9 +734,8 @@ fn classify_mock_box_width(
         && (left_is_auto || right_is_auto)
         && not_landmark;
     let float_or_cell_shrink = width_is_auto
-        && not_landmark
-        && (matches!(style.float_side, Some(FloatSide::Left | FloatSide::Right))
-            || style.display == Some(Display::TableCell));
+        && ((is_floated && float_shrink_target)
+            || (not_landmark && style.display == Some(Display::TableCell)));
     let inline_shrink = not_landmark
         && (style.display == Some(Display::InlineBlock)
             || style.display_inline_flex
@@ -722,9 +747,9 @@ fn classify_mock_box_width(
         || float_or_cell_shrink
         || is_horizontal_flex_bar_item(dom, styles, nid, live_inline)
     {
-        return "shrink".into();
+        return format!("shrink{float_suffix}");
     }
-    "block".into()
+    format!("block{float_suffix}")
 }
 
 pub(super) fn mock_box_width_hint(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {

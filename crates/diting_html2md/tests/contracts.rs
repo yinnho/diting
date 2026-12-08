@@ -401,3 +401,18 @@ fn round33_split_text_heading_and_aria_hidden_carousel_link_fallback() {
         "[Camera Film](https://shop.test/item/1) [](https://shop.test/item/2)"
     );
 }
+
+#[test]
+fn link_title_escapes_html_angle_brackets_per_commonmark() {
+    let out = md(
+        "<a href='https://ex.test/c/1' title='fix inline `<script>` &amp; <b>tags</b>'>commit</a>",
+    );
+    assert_eq!(
+        out,
+        "[commit](https://ex.test/c/1 \"fix inline &#96;&lt;script&gt;&#96; & &lt;b&gt;tags&lt;/b&gt;\")"
+    );
+    assert!(
+        !out.contains("<script>"),
+        "raw <script> must never leak into Markdown link title: {out}"
+    );
+}

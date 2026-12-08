@@ -258,17 +258,61 @@ unsafe extern "C" fn cb_tag_wrapper_ctor(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let mint_k = v8::String::new(scope, "__diting_ctorMint").unwrap();
+    let mint = global.get(scope, mint_k.into());
+    if args.is_construct_call()
+        && args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number()
+    {
+        // O(1) internal minted path (identical to `cb_html_sub_ctor` /
+        // `cb_svg_element_ctor`): immune to user-land `window.HTMLElement`
+        // monkey-patching (e.g. `@webcomponents/custom-elements-es5-adapter`)
+        // and avoids V8 derived-map WeakFixedArray growth.
+        let this = args.this();
+        super::htmlelem_core_d2::def_own_hidden(scope, this, "_nid", args.get(1));
+        return;
+    }
     let parent = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "SVGElement"
     } else {
         "HTMLElement"
     };
-    let global = scope.get_current_context().global(scope);
     let mut argv = Vec::with_capacity(args.length() as usize);
     for i in 0..args.length() {
         argv.push(args.get(i));
     }
     let nt = args.new_target();
+    let dn_k = v8::String::new(scope, "__diting_domNative").unwrap();
+    let pk = v8::String::new(scope, parent).unwrap();
+    let native_parent = global
+        .get(scope, dn_k.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|dn| dn.get(scope, pk.into()))
+        .filter(|v| v.is_function());
+    if let Some(target_fn) = native_parent {
+        let rk = v8::String::new(scope, "Reflect").unwrap();
+        let ck = v8::String::new(scope, "construct").unwrap();
+        if let Some(refl) = global
+            .get(scope, rk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(c_fn) = refl
+                .get(scope, ck.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let js_args = v8::Array::new(scope, argv.len() as i32);
+                for (i, v) in argv.iter().enumerate() {
+                    js_args.set_index(scope, i as u32, *v);
+                }
+                if let Some(el) = c_fn.call(scope, refl.into(), &[target_fn, js_args.into(), nt]) {
+                    ReturnValue::from_function_callback_info(info).set(el);
+                }
+                return;
+            }
+        }
+    }
     if let Some(el) = reflect_construct(scope, global, parent, &argv, nt) {
         ReturnValue::from_function_callback_info(info).set(el);
     }
@@ -280,6 +324,17 @@ unsafe extern "C" fn cb_math_el_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let mint_k = v8::String::new(scope, "__diting_ctorMint").unwrap();
+    let mint = global.get(scope, mint_k.into());
+    if args.is_construct_call()
+        && args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number()
+    {
+        let this = args.this();
+        super::htmlelem_core_d2::def_own_hidden(scope, this, "_nid", args.get(1));
+        return;
+    }
     let mut argv = Vec::with_capacity(args.length() as usize);
     for i in 0..args.length() {
         argv.push(args.get(i));

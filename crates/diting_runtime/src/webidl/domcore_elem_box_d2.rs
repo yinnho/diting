@@ -219,13 +219,29 @@ enum MockBoxWidth {
     Unknown,
 }
 
-fn query_mock_box_width(
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MockFloatAlign {
+    None,
+    Left,
+    Right,
+}
+
+struct MockBoxInfo {
+    width: MockBoxWidth,
+    float_align: MockFloatAlign,
+}
+
+fn query_mock_box_info(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-) -> MockBoxWidth {
+) -> MockBoxInfo {
+    let unknown = MockBoxInfo {
+        width: MockBoxWidth::Unknown,
+        float_align: MockFloatAlign::None,
+    };
     let Some(nid) = nid_i32(scope, el) else {
-        return MockBoxWidth::Unknown;
+        return unknown;
     };
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "mock_box_width");
@@ -236,17 +252,28 @@ fn query_mock_box_width(
         .map(|s| s.to_rust_string_lossy(tc));
     if tc.has_terminated() || !tc.can_continue() {
         tc.rethrow();
-        return MockBoxWidth::Unknown;
+        return unknown;
     }
-    match raw.as_deref() {
-        Some("shrink") => MockBoxWidth::Shrink,
-        Some("block") => MockBoxWidth::Block,
-        Some("null") | None => MockBoxWidth::Unknown,
-        Some(num) => match num.parse::<f64>() {
+    let Some(raw_s) = raw.as_deref() else {
+        return unknown;
+    };
+    let (base, float_align) = if let Some(b) = raw_s.strip_suffix(":fl") {
+        (b, MockFloatAlign::Left)
+    } else if let Some(b) = raw_s.strip_suffix(":fr") {
+        (b, MockFloatAlign::Right)
+    } else {
+        (raw_s, MockFloatAlign::None)
+    };
+    let width = match base {
+        "shrink" => MockBoxWidth::Shrink,
+        "block" => MockBoxWidth::Block,
+        "null" => MockBoxWidth::Unknown,
+        num => match num.parse::<f64>() {
             Ok(px) if px >= 0.0 && px.is_finite() => MockBoxWidth::Explicit(px),
             _ => MockBoxWidth::Unknown,
         },
-    }
+    };
+    MockBoxInfo { width, float_align }
 }
 
 fn is_mock_block_container_tag_checked(
@@ -386,7 +413,7 @@ fn el_extent(
         && fallback == 100.0
         && is_mock_block_container_tag_checked(scope, global, el, false)
     {
-        match query_mock_box_width(scope, global, el) {
+        match query_mock_box_info(scope, global, el).width {
             MockBoxWidth::Explicit(px) => px,
             MockBoxWidth::Shrink => fallback,
             MockBoxWidth::Block | MockBoxWidth::Unknown => {
@@ -538,13 +565,25 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                 }
             } else {
                 let k = if is_top { "y" } else { "x" };
-                call_global(scope, global, "_ditingLocalBox", &[this.into()])
+                let local_v = call_global(scope, global, "_ditingLocalBox", &[this.into()])
                     .filter(|v| v.boolean_value(scope))
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .and_then(|b| get_prop(scope, b, k))
                     .and_then(|v| v.number_value(scope))
-                    .map(|v| v.round())
-                    .unwrap_or(0.0)
+                    .map(|v| v.round());
+                if let Some(v) = local_v {
+                    v
+                } else if !is_top
+                    && !display_none_rust(scope, global, this)
+                    && is_mock_block_container_tag_checked(scope, global, this, false)
+                    && query_mock_box_info(scope, global, this).float_align == MockFloatAlign::Right
+                {
+                    let vw = win_dim(scope, global, true);
+                    let w = el_extent(scope, global, this, true, 100.0);
+                    (vw - w - 20.0).max(0.0).round()
+                } else {
+                    0.0
+                }
             };
             rv.set(v8::Number::new(scope, n).into());
         }
@@ -791,28 +830,34 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     const ROWS: u32 = (720 - 10) / 30;
     let col = cell.wrapping_mul(7).rem_euclid(max_cols);
     let row = ((cell.wrapping_mul(13)) as u32 % ROWS) as i32;
-    let (w, h, is_block, is_explicit_container) =
+    let (w, h, is_block, is_explicit_container, float_align) =
         if let Some((fw, fh)) = font_box_wh(scope, global, this) {
             let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
-            let mock_w = if block_tag {
-                query_mock_box_width(scope, global, this)
+            let mock_info = if block_tag {
+                query_mock_box_info(scope, global, this)
             } else {
-                MockBoxWidth::Shrink
+                MockBoxInfo {
+                    width: MockBoxWidth::Shrink,
+                    float_align: MockFloatAlign::None,
+                }
             };
             let blk = fw >= container_w - 1.0
                 && block_tag
-                && matches!(mock_w, MockBoxWidth::Block | MockBoxWidth::Unknown);
-            let exp = block_tag && matches!(mock_w, MockBoxWidth::Explicit(_));
-            (fw, fh, blk, exp)
+                && matches!(mock_info.width, MockBoxWidth::Block | MockBoxWidth::Unknown);
+            let exp = block_tag && matches!(mock_info.width, MockBoxWidth::Explicit(_));
+            (fw, fh, blk, exp, mock_info.float_align)
         } else {
             let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
-            let mock_w = if block_tag {
-                query_mock_box_width(scope, global, this)
+            let mock_info = if block_tag {
+                query_mock_box_info(scope, global, this)
             } else {
-                MockBoxWidth::Shrink
+                MockBoxInfo {
+                    width: MockBoxWidth::Shrink,
+                    float_align: MockFloatAlign::None,
+                }
             };
             let eff_w_fallback = if block_tag {
-                match mock_w {
+                match mock_info.width {
                     MockBoxWidth::Explicit(px) => px,
                     MockBoxWidth::Shrink => 100.0,
                     MockBoxWidth::Block | MockBoxWidth::Unknown => container_w,
@@ -822,14 +867,23 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
             };
             let w = inline_px_rust(scope, global, this, "width", eff_w_fallback).round();
             let h = inline_px_rust(scope, global, this, "height", 20.0).round();
-            let blk = block_tag && matches!(mock_w, MockBoxWidth::Block | MockBoxWidth::Unknown);
-            let exp = block_tag && matches!(mock_w, MockBoxWidth::Explicit(_));
-            (w, h, blk, exp)
+            let blk =
+                block_tag && matches!(mock_info.width, MockBoxWidth::Block | MockBoxWidth::Unknown);
+            let exp = block_tag && matches!(mock_info.width, MockBoxWidth::Explicit(_));
+            (w, h, blk, exp, mock_info.float_align)
         };
-    let x = if (w >= container_w - 1.0 && is_block) || is_explicit_container {
-        10.0
-    } else {
-        ((10 + col * 110) as f64).min((vw - w - 10.0).max(10.0))
+    // CSS 2.1 §9.5: floated boxes align to the left/right content edge of the
+    // containing block rather than landing in an arbitrary hashed cell.
+    let x = match float_align {
+        MockFloatAlign::Left => 10.0,
+        MockFloatAlign::Right => (vw - w - 10.0).max(10.0),
+        MockFloatAlign::None => {
+            if (w >= container_w - 1.0 && is_block) || is_explicit_container {
+                10.0
+            } else {
+                ((10 + col * 110) as f64).min((vw - w - 10.0).max(10.0))
+            }
+        }
     };
     if let Some(r) = new_dom_rect(scope, global, x, (10 + row * 30) as f64, w, h) {
         rv.set(r.into());

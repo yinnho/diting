@@ -901,6 +901,8 @@ fn destination(output: &mut String, href: &str, title: Option<&str>) {
         for (idx, ch) in title_clean.char_indices() {
             match ch {
                 '`' => output.push_str("&#96;"),
+                '<' => output.push_str("&lt;"),
+                '>' => output.push_str("&gt;"),
                 '\\' | '"' => {
                     output.push('\\');
                     output.push(ch);
