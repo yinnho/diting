@@ -336,6 +336,57 @@ fn mock_cascade_freeze_restamps_without_double_borrow() {
 
 #[cfg(feature = "screenshot")]
 #[test]
+fn round29_mock_cascade_burst_cooldown_prevents_rebuild_storm_on_new_nodes() {
+    use super::layout_run::ensure_layout_run_needed;
+    use super::state::JsState;
+    use diting_dom::NodeId;
+
+    let body: String = (0..700)
+        .map(|i| format!("<div class='c{}'>x</div>", i % 7))
+        .collect();
+    let dom = diting_dom::parse_html(&format!("<html><body>{body}</body></html>"));
+    assert!(dom.len() > 600);
+
+    let gs = JsState {
+        layout_policy: crate::LayoutPolicy::Mock,
+        dom: Some(dom),
+        ..Default::default()
+    };
+    let dom = gs.dom.as_ref().unwrap();
+
+    let missing_a = NodeId::new(99_991);
+    let missing_b = NodeId::new(99_992);
+    let missing_c = NodeId::new(99_993);
+
+    // 1st + 2nd rapid rebuilds arm the adaptive burst cooldown.
+    ensure_layout_run_needed(&gs, dom, 1, Some(missing_a));
+    ensure_layout_run_needed(&gs, dom, 2, Some(missing_b));
+    let cooldown = gs
+        .last_layout_solve_at
+        .get()
+        .map(|(_, cd, _)| cd)
+        .unwrap_or_default();
+    assert!(
+        cooldown >= std::time::Duration::from_millis(80),
+        "burst of 2 Mock cascades on >600 nodes must arm cooldown, got {cooldown:?}"
+    );
+    let before_ts = gs.last_layout_solve_at.get().unwrap().0;
+
+    // 3rd call during cooldown — even after `drop_layout()` (e.g. shadowRoot
+    // innerHTML / adoptedStyleSheets writes during Web Component upgrades) —
+    // re-stamps the cache without rebuilding the whole cascade.
+    gs.drop_layout();
+    assert_eq!(
+        gs.style_cache.borrow().as_ref().map(|(e, _)| *e),
+        Some(u64::MAX)
+    );
+    ensure_layout_run_needed(&gs, dom, 3, Some(missing_c));
+    assert_eq!(gs.last_layout_solve_at.get().unwrap().0, before_ts);
+    assert_eq!(gs.style_cache.borrow().as_ref().map(|(e, _)| *e), Some(3));
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
 fn on_demand_burst_borrowed_layout_resolves_fresh_after_cooldown_expires() {
     use super::layout_run::ensure_layout_run;
     use super::state::JsState;

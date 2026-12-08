@@ -805,6 +805,12 @@ pub(super) fn run_as_macrotask(
         .get_index(scope, SC_MT_ARMED)
         .is_some_and(|v| v.boolean_value(scope));
     if armed {
+        // A macrotask is actively executing inside `cb_tb_drain_step`; its
+        // tail will enqueue the next beat when it returns, so never bump
+        // `mtGen` and kill the active drain chain mid-task.
+        if sc_idx_i32(scope, sc, SC_MT_DEPTH) > 0 {
+            return;
+        }
         if (st_cnt & 63) != 1 {
             return;
         }
@@ -1082,6 +1088,8 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         if dt > sc_idx_f64(scope, sc, SC_MT_TASK_MAX) {
             sc_set_idx_f64(scope, sc, SC_MT_TASK_MAX, dt);
         }
+        let now_after = now_ms(scope, global);
+        sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now_after);
     }
     if dt > 500.0 {
         let tag = {
@@ -1150,6 +1158,29 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     {
         scope.enqueue_microtask(d1);
     }
+}
+
+/// True when the macrotask queue currently has pending items and is not stalled.
+/// Used by task sources such as `fetch()` settlement (HTML §8.1.7.3) so async
+/// op completions do not preempt already-queued MessageChannel/timer macrotasks.
+pub(super) fn mt_queue_pending(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let qlen = get_prop(scope, global, "__MT_STATE")
+        .filter(|v| v.is_function())
+        .and_then(|_| call_global(scope, global, "__MT_STATE", &[]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|o| get_prop(scope, o, "qlen"))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    if qlen <= 0.0 {
+        return false;
+    }
+    !get_prop(scope, global, "__diting_mt_stalled")
+        .filter(|v| v.is_function())
+        .and_then(|_| call_global(scope, global, "__diting_mt_stalled", &[]))
+        .is_some_and(|v| v.boolean_value(scope))
 }
 
 // Helper/global functions: data = [slot_v, op]

@@ -1154,3 +1154,52 @@ async fn test_realm_macrotask_backlog_reads_nonzero() {
         "witness must read a nonzero backlog, got {backlog}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round29_slow_macrotask_does_not_rearm_or_kill_active_drain() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"() => {
+        globalThis.__genBefore = 0;
+        globalThis.__genMid = 0;
+        globalThis.__ran = 0;
+        globalThis.__stalledMid = false;
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => { globalThis.__ran++; };
+        setTimeout(() => {
+            globalThis.__genBefore = globalThis.__MT_STATE().gen;
+            const t0 = Date.now();
+            while (Date.now() - t0 < 280) {}
+            for (let i = 0; i < 80; i++) ch.port2.postMessage(i);
+            globalThis.__genMid = globalThis.__MT_STATE().gen;
+            globalThis.__stalledMid = globalThis.__diting_mt_stalled();
+        }, 0);
+        return new Promise((resolve) => {
+            setTimeout(() => resolve({
+                genBefore: globalThis.__genBefore,
+                genMid: globalThis.__genMid,
+                ran: globalThis.__ran,
+                stalledMid: globalThis.__stalledMid,
+            }), 450);
+        });
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        res["genBefore"], res["genMid"],
+        "slow active macrotask must not bump mtGen mid-task when pushing queued tasks: {res}"
+    );
+    assert_eq!(
+        res["ran"].as_i64(),
+        Some(80),
+        "all 80 MessageChannel tasks must drain cleanly: {res}"
+    );
+    assert_eq!(
+        res["stalledMid"],
+        serde_json::json!(false),
+        "active macrotask must not look stalled mid-run: {res}"
+    );
+}

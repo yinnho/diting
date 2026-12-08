@@ -827,6 +827,32 @@ unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn inline_style_display_is_none(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
+    let sk = v8_str(scope, "style");
+    let raw = call_method(scope, el, "getAttribute", &[sk.into()])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    let Some(raw) = raw else {
+        return false;
+    };
+    let mut is_none: Option<(bool, bool)> = None;
+    for part in raw.split(';') {
+        let Some((lhs, rhs)) = part.split_once(':') else {
+            continue;
+        };
+        if !lhs.trim().eq_ignore_ascii_case("display") {
+            continue;
+        }
+        let lower = rhs.trim().to_ascii_lowercase();
+        let imp = lower.ends_with("!important");
+        let clean = lower.trim_end_matches("!important").trim();
+        if !is_none.is_some_and(|(_, prev_imp)| prev_imp && !imp) {
+            is_none = Some((clean == "none", imp));
+        }
+    }
+    is_none.is_some_and(|(v, _)| v)
+}
+
 unsafe extern "C" fn cb_display_none(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -844,9 +870,13 @@ unsafe extern "C" fn cb_display_none(info: *const FunctionCallbackInfo) {
         return;
     };
     let nid = nid_v.int32_value(tc).unwrap_or(0);
-    let is_none = dom_raw_parse_obj(tc, global, "computed_style", &nid.to_string())
-        .and_then(|s| get_prop(tc, s, "display"))
-        .is_some_and(|v| v.to_rust_string_lossy(tc) == "none");
+    // Use the lightweight 3-property `inner_text_style` read rather than full
+    // 120-property `computed_style` so box-metric queries under Mock layout
+    // never force repeated full-document cascades on newly mounted nodes.
+    let is_none = match dom_raw_parse_obj(tc, global, "inner_text_style", &nid.to_string()) {
+        Some(s) => get_prop(tc, s, "display").is_some_and(|v| v.to_rust_string_lossy(tc) == "none"),
+        None => inline_style_display_is_none(tc, el),
+    };
     rv.set(v8::Boolean::new(tc, is_none).into());
 }
 

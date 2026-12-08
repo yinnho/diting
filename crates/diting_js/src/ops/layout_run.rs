@@ -603,50 +603,65 @@ pub(crate) fn ensure_layout_run_needed(
     epoch: u64,
     needed_style: Option<NodeId>,
 ) {
+    const LAYOUT_BURST_FREEZE_NODES: usize = 600;
+    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const LAYOUT_BURST_THRESHOLD: u32 = 2;
+    const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
     if !gs.layout_policy.uses_real_layout() {
+        let prev = gs.last_layout_solve_at.get();
+        let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
+            && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
         let fresh = gs.style_cache.borrow().as_ref().is_some_and(|(e, styles)| {
-            *e == epoch && needed_style.is_none_or(|nid| styles.contains_key(&nid))
+            *e == epoch
+                && needed_style.is_none_or(|nid| styles.contains_key(&nid))
+                && !(gs.layout_burst_borrowed.get() && !in_cooldown)
         });
         if fresh {
             return;
         }
-        // Fetch pages stay Mock: scrollHeight is the synthetic grid, and
-        // there is no box tree to refresh. Angular's first CD still reads
-        // scrollHeight from ngAfterViewInit between node inserts and class
-        // writes. Each of those used to rebuild this cascade (a 4k-rule
-        // sheet, a few hundred milliseconds, dozens of times in one turn).
-        // The watchdog then killed the turn before the menu @for inserted.
-        // One cascade is enough to answer getComputedStyle for the tree
-        // that existed then. Past a modest size, later invalidations keep
-        // that map (or stay cold) instead of rebuilding. Small documents
-        // still rebuild, so a class change stays visible to getComputedStyle.
-        const MOCK_CASCADE_FREEZE: usize = 600;
-        if gs.mock_cascade_done.get() && dom.len() > MOCK_CASCADE_FREEZE {
-            // Take in its own statement. The `if let` scrutinee's `RefMut`
-            // temporary lives through the block (edition 2021), so
-            // re-stamping inside it borrowed a cell that was still
-            // borrowed. It fired once per page — the first epoch change
-            // after the page crossed the freeze line (six hits in the
-            // field, 2026-11-20/21) — and `take` had already emptied the
-            // cache, so later style reads on that page found nothing.
+        if gs.mock_cascade_done.get() && dom.len() > LAYOUT_BURST_FREEZE_NODES {
+            // Take in its own statement (edition 2021 borrow lifetimes).
             let taken = gs.style_cache.borrow_mut().take();
-            if let Some((_, styles)) = taken {
+            if let Some((cached_epoch, styles)) = taken {
                 let covers_needed = needed_style.is_none_or(|nid| styles.contains_key(&nid));
-                if covers_needed {
+                let was_dropped = cached_epoch == u64::MAX || gs.layout_burst_borrowed.get();
+                if in_cooldown || (!was_dropped && covers_needed) {
+                    if was_dropped {
+                        gs.layout_burst_borrowed.set(true);
+                    }
                     *gs.style_cache.borrow_mut() = Some((epoch, styles));
                     return;
                 }
             }
         }
+        let solve_start = std::time::Instant::now();
+        let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
         let run = layout_run_all(gs, dom, false);
+        let solve_elapsed = solve_start.elapsed();
+        let burst_count = match (prev, gap_since_prev) {
+            (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => {
+                count.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD
+            || (dom.len() > LAYOUT_BURST_FREEZE_NODES
+                && solve_elapsed >= HEAVY_SOLVE_COOLDOWN_FLOOR)
+        {
+            solve_elapsed.saturating_mul(8).clamp(
+                std::time::Duration::from_millis(80),
+                std::time::Duration::from_millis(1200),
+            )
+        } else {
+            std::time::Duration::ZERO
+        };
         gs.mock_cascade_done.set(true);
+        gs.layout_burst_borrowed.set(false);
         *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+        gs.last_layout_solve_at
+            .set(Some((std::time::Instant::now(), cooldown, burst_count)));
         return;
     }
-    const LAYOUT_BURST_FREEZE_NODES: usize = 600;
-    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
-    const LAYOUT_BURST_THRESHOLD: u32 = 2;
-    const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
     let prev = gs.last_layout_solve_at.get();
     let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
         && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);

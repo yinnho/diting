@@ -600,12 +600,16 @@ impl JsState {
                 *e = u64::MAX;
                 self.layout_burst_borrowed.set(true);
             }
+            if let Some((ref mut e, _)) = *self.style_cache.borrow_mut() {
+                *e = u64::MAX;
+                self.layout_burst_borrowed.set(true);
+            }
         } else {
             *self.layout_cache.borrow_mut() = None;
+            *self.style_cache.borrow_mut() = None;
             self.layout_burst_borrowed.set(false);
         }
         *self.geometry_cache.borrow_mut() = None;
-        *self.style_cache.borrow_mut() = None;
         // A style/class write inside a fabricated iframe document doesn't
         // bump the tree epoch, so the (epoch, root) key can't see it — the
         // shared drop points are the only reliable invalidation.

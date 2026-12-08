@@ -865,56 +865,28 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 let _ = res_f.call(scope, undef, &[resp]);
             }
         }
-        // 2: opCall resolved(raw)
-        2 => {
-            if let (Some(fk), Some(res_f)) = (
+        // 2: opCall resolved(raw), 3: opCall rejected(e)
+        2 | 3 => {
+            if let (Some(fk), Some(cb)) = (
                 ctx.get_index(scope, 1),
                 ctx.get_index(scope, 2)
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
             ) {
-                let st = v8_str(scope, "opok");
+                let st = v8_str(scope, if kind == 2 { "opok" } else { "operr" });
                 let _ = call_global(scope, global, "_fetchStage", &[st.into(), fk]);
                 if let Some(m) = get_prop(scope, global, "__inflightFetches")
                     .and_then(|v| Local::<v8::Map>::try_from(v).ok())
                 {
                     let _ = m.delete(scope, fk);
                 }
-                let saved = ctx
-                    .get_index(scope, 3)
-                    .filter(|v| v.is_object() && !v.is_null())
-                    .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                let _ = res_f.call(scope, undef, &[args.get(0)]);
-                if let Some(s) = saved {
-                    super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-                }
-            }
-        }
-        // 3: opCall rejected(e)
-        3 => {
-            if let (Some(fk), Some(rej_f)) = (
-                ctx.get_index(scope, 1),
-                ctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
-                let st = v8_str(scope, "operr");
-                let _ = call_global(scope, global, "_fetchStage", &[st.into(), fk]);
-                if let Some(m) = get_prop(scope, global, "__inflightFetches")
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                {
-                    let _ = m.delete(scope, fk);
-                }
-                let saved = ctx
-                    .get_index(scope, 3)
-                    .filter(|v| v.is_object() && !v.is_null())
-                    .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
-                let msg = v8_str(scope, "Failed to fetch");
-                let err = v8::Exception::type_error(scope, msg);
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                let _ = rej_f.call(scope, undef, &[err]);
-                if let Some(s) = saved {
-                    super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-                }
+                let val = if kind == 2 {
+                    args.get(0)
+                } else {
+                    let msg = v8_str(scope, "Failed to fetch");
+                    v8::Exception::type_error(scope, msg)
+                };
+                let inc = ctx.get_index(scope, 3);
+                settle_fetch_outer(scope, global, cb, val, inc);
             }
         }
         // 4: outer resolved(raw) -> build Response
@@ -1113,8 +1085,60 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 rv.set(p);
             }
         }
+        // 7: deferred fetch settlement queued behind pending macrotasks (HTML §8.1.7.3)
+        7 => {
+            if let (Some(cb), Some(val)) = (
+                ctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                ctx.get_index(scope, 2),
+            ) {
+                let inc = ctx.get_index(scope, 3);
+                call_with_incumbent(scope, global, cb, val, inc);
+            }
+        }
         _ => {}
     }
+}
+
+fn call_with_incumbent(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+    val: Local<'_, v8::Value>,
+    inc: Option<Local<'_, v8::Value>>,
+) {
+    let saved = inc
+        .filter(|v| v.is_object() && !v.is_null())
+        .map(|v| super::iframe_nav_d1n::swap_incumbent_window(scope, global, v));
+    let _ = cb.call(scope, v8::undefined(scope).into(), &[val]);
+    if let Some(s) = saved {
+        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
+    }
+}
+
+fn settle_fetch_outer(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+    val: Local<'_, v8::Value>,
+    inc: Option<Local<'_, v8::Value>>,
+) {
+    // HTML §8.1.7.3 / Fetch §4.5: queue fetch settlement behind pending macrotasks.
+    if super::timer_wheel_d1n::mt_queue_pending(scope, global)
+        && get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function())
+    {
+        let d_ctx = v8::Array::new(scope, 4);
+        d_ctx.set_index(scope, 0, v8::Integer::new(scope, 7).into());
+        d_ctx.set_index(scope, 1, cb.into());
+        d_ctx.set_index(scope, 2, val);
+        if let Some(inc_v) = inc {
+            d_ctx.set_index(scope, 3, inc_v);
+        }
+        let task = mk_fn(scope, cb_fetch_step, "", 0, d_ctx.into());
+        let _ = call_global(scope, global, "_runAsMacrotask", &[task.into()]);
+        return;
+    }
+    call_with_incumbent(scope, global, cb, val, inc);
 }
 
 unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {

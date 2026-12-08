@@ -1844,3 +1844,128 @@ fn round28_mock_layout_inline_display_boxes_do_not_expand_to_viewport() {
     );
     assert_eq!(res["p1RectW"], serde_json::json!(100), "{res}");
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn round29_mock_layout_flex_bar_items_and_css_width() {
+    let mut rt = setup_runtime(
+        "<html><head><style>\
+         .tabs { display: flex; }\
+         .tabs-col { display: flex; flex-direction: column; }\
+         .grow { flex-grow: 1; }\
+         .two-col { display: flex; }\
+         .hdr-split { display: flex; justify-content: space-between; }\
+         .sub-bar { display: flex; }\
+         .sized { width: 220px; }\
+         </style></head><body>\
+         <div id='tabs' class='tabs'>\
+           <div id='t1'><span>One</span></div>\
+           <div id='t2'><div id='t2w'><a href='/b'>Two</a></div></div>\
+           <div id='t3'><span>Three</span></div>\
+           <div id='tg' class='grow'><span>Grow</span></div>\
+         </div>\
+         <div class='hdr-split'>\
+           <div id='hdrLeft' class='sub-bar'><div><span>A</span></div><div><span>B</span></div></div>\
+           <div id='hdrRight' class='sub-bar'><div><span>More</span></div></div>\
+         </div>\
+         <div class='tabs'>\
+           <div id='logo'><span>Logo</span></div>\
+           <div id='navSub' class='sub-bar'><div id='n1'><span>N1</span></div><div id='n2'><span>N2</span></div></div>\
+           <div id='act'><span>Act</span></div>\
+         </div>\
+         <div class='tabs-col'>\
+           <div id='c1'><span>Col1</span></div>\
+           <div id='c2'><span>Col2</span></div>\
+           <div id='c3'><span>Col3</span></div>\
+         </div>\
+         <div class='two-col'>\
+           <div id='side'><span>Side</span></div>\
+           <div id='maincol'><span>Main</span></div>\
+         </div>\
+         <div id='sized' class='sized'><span>Fixed</span></div>\
+         <div id='measure' style='opacity:0;position:fixed;z-index:-1'><span>MeasureTab</span></div>\
+         <div id='overlay' style='position:fixed;left:0;right:0'><span>Overlay</span></div>\
+         <div id='fullfix' style='position:fixed;width:100%'><span>FullBar</span></div>\
+         </body></html>",
+    );
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => ({
+                tabsW: document.getElementById('tabs').offsetWidth,
+                t1W: document.getElementById('t1').offsetWidth,
+                t2W: document.getElementById('t2').offsetWidth,
+                t2wW: document.getElementById('t2w').offsetWidth,
+                tgW: document.getElementById('tg').offsetWidth,
+                hdrLeftW: document.getElementById('hdrLeft').offsetWidth,
+                hdrRightW: document.getElementById('hdrRight').offsetWidth,
+                navSubW: document.getElementById('navSub').offsetWidth,
+                c1W: document.getElementById('c1').offsetWidth,
+                maincolW: document.getElementById('maincol').offsetWidth,
+                sizedW: document.getElementById('sized').offsetWidth,
+                measureW: document.getElementById('measure').offsetWidth,
+                overlayW: document.getElementById('overlay').offsetWidth,
+                fullfixW: document.getElementById('fullfix').offsetWidth,
+            }))()"#,
+        )
+        .unwrap();
+    assert!(res["tabsW"].as_f64().unwrap_or(0.0) >= 1000.0, "{res}");
+    assert_eq!(
+        res["t1W"],
+        serde_json::json!(100),
+        "flex-row tab shrinks: {res}"
+    );
+    assert_eq!(
+        res["t2W"],
+        serde_json::json!(100),
+        "flex-row item shrinks: {res}"
+    );
+    assert_eq!(
+        res["t2wW"],
+        serde_json::json!(100),
+        "single-child wrapper inside flex-row item shrinks: {res}"
+    );
+    assert!(
+        res["tgW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "flex-grow item stays wide: {res}"
+    );
+    assert!(
+        res["hdrLeftW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "multi-child flex sub-bar in space-between header stays wide: {res}"
+    );
+    assert_eq!(
+        res["hdrRightW"],
+        serde_json::json!(100),
+        "single-child action slot in space-between header shrinks: {res}"
+    );
+    assert!(
+        res["navSubW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "nested multi-child flex sub-bar inside 3-slot header stays wide: {res}"
+    );
+    assert!(
+        res["c1W"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "flex-column item stays wide: {res}"
+    );
+    assert!(
+        res["maincolW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "2-column shell stays wide: {res}"
+    );
+    assert_eq!(
+        res["sizedW"],
+        serde_json::json!(220),
+        "stylesheet px width honored under Mock: {res}"
+    );
+    assert_eq!(
+        res["measureW"],
+        serde_json::json!(100),
+        "CSS 2.1 §10.3.7 fixed auto-width measurement clone shrinks: {res}"
+    );
+    assert!(
+        res["overlayW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "fixed left:0 right:0 overlay stays wide: {res}"
+    );
+    assert!(
+        res["fullfixW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "fixed width:100% bar stays wide: {res}"
+    );
+}
