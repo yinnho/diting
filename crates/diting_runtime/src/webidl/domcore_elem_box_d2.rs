@@ -791,39 +791,45 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     const ROWS: u32 = (720 - 10) / 30;
     let col = cell.wrapping_mul(7).rem_euclid(max_cols);
     let row = ((cell.wrapping_mul(13)) as u32 % ROWS) as i32;
-    let (w, h, is_block) = if let Some((fw, fh)) = font_box_wh(scope, global, this) {
-        let blk = fw >= container_w - 1.0
-            && is_mock_block_container_tag_checked(scope, global, this, true)
-            && matches!(
-                query_mock_box_width(scope, global, this),
-                MockBoxWidth::Block | MockBoxWidth::Unknown
-            );
-        (fw, fh, blk)
-    } else {
-        let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
-        let mock_w = if block_tag {
-            query_mock_box_width(scope, global, this)
+    let (w, h, is_block, is_explicit_container) =
+        if let Some((fw, fh)) = font_box_wh(scope, global, this) {
+            let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
+            let mock_w = if block_tag {
+                query_mock_box_width(scope, global, this)
+            } else {
+                MockBoxWidth::Shrink
+            };
+            let blk = fw >= container_w - 1.0
+                && block_tag
+                && matches!(mock_w, MockBoxWidth::Block | MockBoxWidth::Unknown);
+            let exp = block_tag && matches!(mock_w, MockBoxWidth::Explicit(_));
+            (fw, fh, blk, exp)
         } else {
-            MockBoxWidth::Shrink
+            let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
+            let mock_w = if block_tag {
+                query_mock_box_width(scope, global, this)
+            } else {
+                MockBoxWidth::Shrink
+            };
+            let eff_w_fallback = if block_tag {
+                match mock_w {
+                    MockBoxWidth::Explicit(px) => px,
+                    MockBoxWidth::Shrink => 100.0,
+                    MockBoxWidth::Block | MockBoxWidth::Unknown => container_w,
+                }
+            } else {
+                100.0
+            };
+            let w = inline_px_rust(scope, global, this, "width", eff_w_fallback).round();
+            let h = inline_px_rust(scope, global, this, "height", 20.0).round();
+            let blk = block_tag && matches!(mock_w, MockBoxWidth::Block | MockBoxWidth::Unknown);
+            let exp = block_tag && matches!(mock_w, MockBoxWidth::Explicit(_));
+            (w, h, blk, exp)
         };
-        let eff_w_fallback = if block_tag {
-            match mock_w {
-                MockBoxWidth::Explicit(px) => px,
-                MockBoxWidth::Shrink => 100.0,
-                MockBoxWidth::Block | MockBoxWidth::Unknown => container_w,
-            }
-        } else {
-            100.0
-        };
-        let w = inline_px_rust(scope, global, this, "width", eff_w_fallback).round();
-        let h = inline_px_rust(scope, global, this, "height", 20.0).round();
-        let blk = block_tag && matches!(mock_w, MockBoxWidth::Block | MockBoxWidth::Unknown);
-        (w, h, blk)
-    };
-    let x = if w >= container_w - 1.0 && is_block {
+    let x = if (w >= container_w - 1.0 && is_block) || is_explicit_container {
         10.0
     } else {
-        (10 + col * 110) as f64
+        ((10 + col * 110) as f64).min((vw - w - 10.0).max(10.0))
     };
     if let Some(r) = new_dom_rect(scope, global, x, (10 + row * 30) as f64, w, h) {
         rv.set(r.into());

@@ -500,7 +500,7 @@ fn is_horizontal_flex_bar_item(
         return false;
     }
     let mut cur = nid;
-    for depth in 0..2 {
+    for depth in 0..4 {
         if styles
             .get(&cur)
             .and_then(|s| s.flex_grow)
@@ -513,6 +513,9 @@ fn is_horizontal_flex_bar_item(
         };
         if is_horizontal_flex_container(styles, p) {
             let n_children = count_non_inert_element_children(dom, p);
+            // CSS Flexbox Level 1 §8.1 & §8.2: free space between two flex
+            // items is distributed either by `justify-content: space-*` or by
+            // an `auto` inline margin (`margin-left/right: auto`) on a flex item.
             let distributed = styles.get(&p).is_some_and(|ps| {
                 matches!(
                     ps.justify_content,
@@ -522,12 +525,22 @@ fn is_horizontal_flex_bar_item(
                             | JustifyMode::SpaceEvenly
                     )
                 )
+            }) || dom.children(p).into_iter().any(|sib| {
+                !is_inert_tag(dom, sib)
+                    && styles.get(&sib).is_some_and(|ss| {
+                        matches!(ss.margin.left, Some(diting_css::Length::Auto))
+                            || matches!(ss.margin.right, Some(diting_css::Length::Auto))
+                    })
             });
             if n_children >= 3 || (n_children == 2 && distributed) {
                 return true;
             }
         }
-        if depth == 0
+        let p_width_auto = styles
+            .get(&p)
+            .is_none_or(|ps| matches!(ps.width, None | Some(diting_css::Length::Auto)));
+        if depth < 3
+            && p_width_auto
             && !is_mock_landmark_tag(dom, p)
             && count_non_inert_element_children(dom, p) == 1
         {

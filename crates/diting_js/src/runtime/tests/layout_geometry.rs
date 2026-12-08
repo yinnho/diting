@@ -2178,7 +2178,7 @@ fn round42_mock_layout_multi_item_inline_block_bar() {
                     </ul>
                 </nav>
             </div>
-            <div id="idCont"><span>Rewards</span></div>
+            <div id="id_container"><div class="identity_wrapper"><div id="idCont"><span>Rewards</span></div></div></div>
         </header>
         <div id="pill" class="single-pill"><span>Only</span></div>
         <div id="vstack" class="vert-stack"><div>Row 1</div><div>Row 2</div></div>
@@ -2190,7 +2190,12 @@ fn round42_mock_layout_multi_item_inline_block_bar() {
     let res = rt
         .evaluate(
             r#"({
+                innerW: window.innerWidth,
+                hdrW: document.getElementById('hdr').offsetWidth,
                 headCont: document.getElementById('headCont').getBoundingClientRect().width,
+                headContLeft: document.getElementById('headCont').getBoundingClientRect().left,
+                headContRight: document.getElementById('headCont').getBoundingClientRect().right,
+                idContW: document.getElementById('idCont').offsetWidth,
                 nav: document.getElementById('nav').getBoundingClientRect().width,
                 scopes: document.getElementById('scopes').getBoundingClientRect().width,
                 pill: document.getElementById('pill').getBoundingClientRect().width,
@@ -2200,13 +2205,35 @@ fn round42_mock_layout_multi_item_inline_block_bar() {
             })"#,
         )
         .unwrap();
+    let inner_w = res["innerW"].as_f64().unwrap_or(1280.0);
+    let hdr_w = res["hdrW"].as_f64().unwrap_or(0.0);
     let head_cont_w = res["headCont"].as_f64().unwrap_or(0.0);
+    let head_cont_right = res["headContRight"].as_f64().unwrap_or(9999.0);
+    let id_cont_w = res["idContW"].as_f64().unwrap_or(9999.0);
     let nav_w = res["nav"].as_f64().unwrap_or(0.0);
     let scopes_w = res["scopes"].as_f64().unwrap_or(0.0);
     let ifrow_w = res["ifrow"].as_f64().unwrap_or(0.0);
     assert!(
         head_cont_w > scopes_w && head_cont_w < 1000.0,
         "margin-right:auto flex cluster must size to intrinsic content instead of full header width: {res}"
+    );
+    assert_eq!(
+        res["headContLeft"],
+        serde_json::json!(10),
+        "explicit-width flex cluster must anchor at left=10 instead of overflowing viewport: {res}"
+    );
+    assert!(
+        head_cont_right <= inner_w,
+        "explicit-width flex cluster right edge must stay within viewport: {res}"
+    );
+    assert_eq!(
+        res["idContW"],
+        serde_json::json!(100),
+        "sibling action container next to margin-right:auto flex cluster must shrink instead of expanding to full header width: {res}"
+    );
+    assert!(
+        hdr_w - id_cont_w - head_cont_w > 400.0,
+        "header free space (hdr - idCont - headCont) must stay strongly positive: {res}"
     );
     assert!(
         nav_w >= scopes_w && nav_w > 1000.0,
