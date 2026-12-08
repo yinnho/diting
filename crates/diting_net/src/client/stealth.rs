@@ -113,16 +113,17 @@ impl HttpClient {
                 &current_url,
             )
             .map(|(origin, _)| origin);
-            let mut lookup_hdrs: Option<HashMap<String, String>> = header_override.clone();
-            if let Some(origin) = cors_origin {
-                let hdrs = lookup_hdrs.get_or_insert_with(HashMap::new);
-                if !hdrs.keys().any(|k| k.eq_ignore_ascii_case("origin")) {
-                    hdrs.insert("origin".to_string(), origin);
-                }
-            }
+            let lookup_hdrs = self
+                .stealth_cache_lookup_headers(
+                    &current_url,
+                    header_override.as_ref(),
+                    resource_type,
+                    cors_origin,
+                )
+                .await;
             match self
                 .http_cache
-                .lookup(current_url.as_str(), lookup_hdrs.as_ref())
+                .lookup(current_url.as_str(), Some(&lookup_hdrs))
             {
                 super::cache::CacheLookup::Fresh(cached) => return Ok(cached),
                 super::cache::CacheLookup::Revalidate { cached, validators } => {
@@ -282,7 +283,10 @@ impl HttpClient {
         let mut conditional_headers: Option<HashMap<String, String>> = None;
         let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
-            match self.http_cache.lookup(url.as_str(), request_headers) {
+            let lookup_hdrs = self
+                .stealth_cache_lookup_headers(url, request_headers, ResourceType::Fetch, None)
+                .await;
+            match self.http_cache.lookup(url.as_str(), Some(&lookup_hdrs)) {
                 super::cache::CacheLookup::Fresh(cached) => return Some(Ok(cached)),
                 super::cache::CacheLookup::Revalidate { cached, validators } => {
                     let mut merged = request_headers.cloned().unwrap_or_default();
@@ -327,12 +331,71 @@ impl HttpClient {
             } else if is_cacheable_get {
                 self.http_cache.maybe_store_with_req(
                     url.as_str(),
-                    eff_req_headers.or(Some(&resp.request_headers)),
+                    Some(&resp.request_headers),
                     resp,
                 );
             }
         }
         Some(res)
+    }
+
+    /// Assemble the outbound headers that `wreq_client::fetch_inner` will send
+    /// for a cacheable GET so `Vary:` checks (`Accept-Encoding`, `Accept`,
+    /// `Accept-Language`, `User-Agent`, `Origin`, `extra_headers`) match the
+    /// wire snapshot recorded at store time.
+    async fn stealth_cache_lookup_headers(
+        &self,
+        url: &Url,
+        base: Option<&HashMap<String, String>>,
+        resource_type: ResourceType,
+        cors_origin: Option<String>,
+    ) -> HashMap<String, String> {
+        let mut hdrs = base.cloned().unwrap_or_default();
+        let has_ci = |map: &HashMap<String, String>, name: &str| {
+            map.keys().any(|k| k.eq_ignore_ascii_case(name))
+        };
+        if let Some(origin) = cors_origin {
+            if !has_ci(&hdrs, "origin") {
+                hdrs.insert("origin".to_string(), origin);
+            }
+        }
+        for (k, v) in self.extra_headers.read().await.iter() {
+            if !has_ci(&hdrs, k) {
+                hdrs.insert(k.clone(), v.clone());
+            }
+        }
+        if !has_ci(&hdrs, "user-agent") {
+            hdrs.insert(
+                "user-agent".to_string(),
+                self.user_agent.read().await.clone(),
+            );
+        }
+        if !has_ci(&hdrs, "accept-language") {
+            let via_proxy = self.proxy_url.is_some();
+            let lang = crate::pipeline::effective_accept_language(
+                url.as_str(),
+                via_proxy,
+                &self.lang_pinned,
+                &self.accept_language,
+            )
+            .await;
+            hdrs.insert("accept-language".to_string(), lang);
+        }
+        if !has_ci(&hdrs, "accept") {
+            hdrs.insert(
+                "accept".to_string(),
+                super::metadata::metadata_for(resource_type)
+                    .default_accept
+                    .to_string(),
+            );
+        }
+        if !has_ci(&hdrs, "accept-encoding") {
+            hdrs.insert(
+                "accept-encoding".to_string(),
+                crate::chrome_headers::ACCEPT_ENCODING.to_string(),
+            );
+        }
+        hdrs
     }
 
     /// Build the stealth transport on first need, mirroring this client's

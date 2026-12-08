@@ -17,7 +17,9 @@ use super::worker_scope_d1m::{
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-/// Pure-Rust scanner matching `/importScripts\s*\(([^)]*)\)/g` + `/(["'])([^"']*)\1/g`.
+/// Pure-Rust scanner extracting only standalone string-literal arguments of
+/// `importScripts(...)` so dynamic expressions like `importScripts(base + 'a.js')`
+/// are not spuriously preloaded as bogus relative URLs.
 pub(super) fn extract_import_urls(src: &str) -> Vec<String> {
     let mut urls = Vec::new();
     let needle = "importScripts";
@@ -27,27 +29,62 @@ pub(super) fn extract_import_urls(src: &str) -> Vec<String> {
         let rest = &src[after..];
         let trimmed = rest.trim_start();
         if let Some(in_paren) = trimmed.strip_prefix('(') {
-            if let Some(close) = in_paren.find(')') {
-                let args_str = &in_paren[..close];
-                let bytes = args_str.as_bytes();
-                let mut i = 0;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' || bytes[i] == b'\'' {
-                        let q = bytes[i];
-                        let start = i + 1;
-                        i += 1;
-                        while i < bytes.len() && bytes[i] != q {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            urls.push(args_str[start..i].to_string());
-                            i += 1;
-                        }
-                    } else {
-                        i += 1;
+            // Find matching closing ')' outside string literals.
+            let bytes = in_paren.as_bytes();
+            let mut i = 0;
+            let mut quote = 0u8;
+            let mut depth = 1i32;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if quote != 0 {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
                     }
                 }
-                pos = after + (rest.len() - trimmed.len()) + 1 + close + 1;
+                i += 1;
+            }
+            if depth == 0 {
+                let args_str = &in_paren[..i];
+                for arg in super::css_rules_parse_d1m::split_top(args_str, ',') {
+                    let t = arg.trim();
+                    if t.len() >= 2 {
+                        let first = t.as_bytes()[0];
+                        let last = t.as_bytes()[t.len() - 1];
+                        if (first == b'"' || first == b'\'') && last == first {
+                            let inner = &t[1..t.len() - 1];
+                            // Reject expressions like `'a' + 'b'` that start and end with quotes.
+                            let mut has_unescaped_quote = false;
+                            let mut esc = false;
+                            for b in inner.bytes() {
+                                if esc {
+                                    esc = false;
+                                } else if b == b'\\' {
+                                    esc = true;
+                                } else if b == first {
+                                    has_unescaped_quote = true;
+                                    break;
+                                }
+                            }
+                            if !has_unescaped_quote {
+                                urls.push(inner.to_string());
+                            }
+                        }
+                    }
+                }
+                pos = after + (rest.len() - trimmed.len()) + 1 + i + 1;
                 continue;
             }
         }
@@ -443,7 +480,22 @@ pub(super) unsafe extern "C" fn cb_worker_helper(info: *const FunctionCallbackIn
             }
         }
         2 => {
-            let surf = build_worker_surface(scope, global, args.get(0));
+            let kind_s = args
+                .get(1)
+                .is_string()
+                .then(|| args.get(1).to_rust_string_lossy(scope));
+            let url_s = args
+                .get(2)
+                .is_string()
+                .then(|| args.get(2).to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty());
+            let surf = build_worker_surface(
+                scope,
+                global,
+                args.get(0),
+                kind_s.as_deref().unwrap_or("dedicated"),
+                url_s.as_deref(),
+            );
             rv.set(surf.into());
         }
         3 => {

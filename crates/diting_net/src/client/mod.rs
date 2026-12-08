@@ -326,7 +326,7 @@ pub struct HttpClient {
     /// once on first need, sharing this client's cookie jar and proxy
     /// posture.
     stealth_transport: tokio::sync::OnceCell<Arc<crate::StealthHttpClient>>,
-    http_cache: cache::HttpCache,
+    http_cache: Arc<cache::HttpCache>,
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
@@ -373,7 +373,7 @@ impl HttpClient {
             tls_fingerprint: None,
             emulate_chrome: false,
             stealth_transport: tokio::sync::OnceCell::new(),
-            http_cache: cache::HttpCache::new(),
+            http_cache: Arc::new(cache::HttpCache::new()),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
             insecure_client: tokio::sync::OnceCell::new(),
@@ -422,7 +422,7 @@ impl HttpClient {
             tls_fingerprint: self.tls_fingerprint.clone(),
             emulate_chrome: self.emulate_chrome,
             stealth_transport: tokio::sync::OnceCell::new(),
-            http_cache: cache::HttpCache::new(),
+            http_cache: self.http_cache.clone(),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(
                 self.ignore_cert_errors
                     .load(std::sync::atomic::Ordering::Relaxed),

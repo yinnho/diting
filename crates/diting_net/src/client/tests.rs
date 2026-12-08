@@ -1269,3 +1269,74 @@ async fn cors_script_and_stylesheet_send_origin_and_respect_credentials() {
         server.abort();
     }
 }
+
+/// Stealth GET responses with `Vary: Accept-Encoding` must hit the HTTP cache
+/// on subsequent stealth fetches and across `clone_fresh_pool()` siblings
+/// (sync XHR / Web Worker `importScripts`).
+#[tokio::test]
+async fn stealth_http_cache_hits_vary_accept_encoding_and_clone_fresh_pool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits_c = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let n = hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = format!("self.__chunkHit = {n};");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/javascript\r\n\
+                     Cache-Control: public, max-age=3600\r\n\
+                     Vary: Accept-Encoding\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/assets/framework.chunk.js")).unwrap();
+    let mut client = HttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+    client.rides_stealth = true;
+
+    let first = client
+        .fetch_with_callbacks(&url, None, ResourceType::Script, None)
+        .await
+        .expect("initial script fetch");
+    assert!(!first.from_cache);
+    assert_eq!(first.body, b"self.__chunkHit = 1;");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let second = client
+        .fetch_with_callbacks(&url, None, ResourceType::Script, None)
+        .await
+        .expect("cached script fetch");
+    assert!(second.from_cache, "Vary: Accept-Encoding must hit cache");
+    assert_eq!(second.body, b"self.__chunkHit = 1;");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let sibling = client.clone_fresh_pool();
+    let from_sync_worker = sibling
+        .scripted_stealth_hop_with_initiator(&Method::GET, &url, None, None, None, None, true)
+        .await
+        .expect("stealth sibling returns Some")
+        .expect("cached scripted hop succeeds");
+    assert!(
+        from_sync_worker.from_cache,
+        "clone_fresh_pool must share parent HTTP cache"
+    );
+    assert_eq!(from_sync_worker.body, b"self.__chunkHit = 1;");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}

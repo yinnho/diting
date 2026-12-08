@@ -677,11 +677,16 @@ impl MarkdownStyle {
         let margin_inline_start = !s.display_contents && pos_len(s.margin.left);
         let margin_inline_end = !s.display_contents && pos_len(s.margin.right);
         let has_horiz_margin = margin_inline_start || margin_inline_end;
-        let inline_block_has_box_spacing =
-            display == Display::InlineBlock && (s.width.is_some() || has_horiz_margin);
         let display_inline_container = (display == Display::Flex && s.display_inline_flex)
             || (display == Display::Grid && s.display_inline_grid)
             || (display == Display::Table && s.display_inline_table);
+        let inline_block_has_box_spacing = (display == Display::InlineBlock
+            || display_inline_container)
+            && (s.width.is_some()
+                || has_positive_len(s.min_width)
+                || has_horiz_margin
+                || (display_inline_container
+                    && (pos_len(s.padding.left) || pos_len(s.padding.right))));
         // CSS Containment 2 §4: `content-visibility` does not apply to inline
         // flow boxes, `display: contents`, `display: none`, or table-outer/row
         // boxes (where size containment does not apply).

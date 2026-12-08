@@ -1025,9 +1025,18 @@ fn boot_service_worker<'s>(
     code: &str,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
     let noop_imp = mk_ctx_fn(scope, cb_sw_wself_fn, "importScripts", 0, 4, entry.into());
-    let wself = call_global(scope, global, "_workerSurfaceCommon", &[noop_imp.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| v8::Object::new(scope));
+    let kind_s = v8_str(scope, "service");
+    let su_v = entry
+        .get_index(scope, RE_SCRIPT_URL)
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    let wself = call_global(
+        scope,
+        global,
+        "_workerSurfaceCommon",
+        &[noop_imp.into(), kind_s.into(), su_v],
+    )
+    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    .unwrap_or_else(|| v8::Object::new(scope));
 
     let listeners = v8::Object::new(scope);
     def_own_val(scope, wself, "_swListeners", listeners.into(), false);

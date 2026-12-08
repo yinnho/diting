@@ -138,32 +138,63 @@ pub(super) fn promise_reject<'s>(
     call_method(scope, pc, "reject", &[err])
 }
 
+fn try_resolve_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    raw: &str,
+    base: &str,
+) -> Option<String> {
+    v8::tc_scope!(let tc, scope);
+    let rv = v8_str(tc, raw);
+    let bv = v8_str(tc, base);
+    get_prop(tc, global, "URL")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|u| u.new_instance(tc, &[rv.into(), bv.into()]))
+        .and_then(|u| get_prop(tc, u, "href"))
+        .map(|v| v.to_rust_string_lossy(tc))
+}
+
 pub(super) fn resolve_import_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     raw: &str,
     worker: Local<v8::Object>,
 ) -> String {
-    let base = get_prop(scope, worker, "_url")
+    let worker_url = get_prop(scope, worker, "_url")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    let page_href = get_prop(scope, global, "location")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
-        .or_else(|| {
-            get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|l| get_prop(scope, l, "href"))
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
         .unwrap_or_else(|| "https://example.com/".to_string());
-    v8::tc_scope!(let tc, scope);
-    let rv = v8_str(tc, raw);
-    let bv = v8_str(tc, &base);
-    get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|u| u.new_instance(tc, &[rv.into(), bv.into()]))
-        .and_then(|u| get_prop(tc, u, "href"))
-        .map(|v| v.to_rust_string_lossy(tc))
-        .unwrap_or_else(|| raw.to_string())
+
+    if let Some(ref wu) = worker_url {
+        let lower = wu.to_ascii_lowercase();
+        if !lower.starts_with("blob:") && !lower.starts_with("data:") {
+            if let Some(href) = try_resolve_url(scope, global, raw, wu) {
+                return href;
+            }
+        }
+    }
+    if let Some(href) = try_resolve_url(scope, global, raw, &page_href) {
+        return href;
+    }
+    if let Some(ref wu) = worker_url {
+        if let Some(rest) = wu
+            .strip_prefix("blob:")
+            .or_else(|| wu.strip_prefix("BLOB:"))
+        {
+            if let Ok(parsed) = url::Url::parse(rest) {
+                let origin_base = format!("{}/", parsed.origin().ascii_serialization());
+                if let Some(href) = try_resolve_url(scope, global, raw, &origin_base) {
+                    return href;
+                }
+            }
+        }
+    }
+    raw.to_string()
 }
 
 pub(super) fn fire_worker_error(
@@ -240,34 +271,13 @@ pub(super) fn boot_worker<'s>(
     } else {
         make_import_scripts_fn(scope, global, slot, worker.into()).into()
     };
-    let wself_raw = build_worker_surface(scope, global, imp_val);
-    let wname = get_prop(scope, worker, "_name").unwrap_or_else(|| v8_str(scope, "").into());
-    set_prop(scope, wself_raw, "name", wname);
-    if let Some(wurl_s) = get_prop(scope, worker, "_url")
+    let wurl_opt = get_prop(scope, worker, "_url")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(wloc) = get_prop(scope, wself_raw, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            v8::tc_scope!(let tc, scope);
-            let uv = v8_str(tc, &wurl_s);
-            if let Some(parsed) = get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|u| u.new_instance(tc, &[uv.into()]))
-            {
-                for k in [
-                    "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search",
-                    "hash",
-                ] {
-                    if let Some(fv) = get_prop(tc, parsed, k) {
-                        set_prop(tc, wloc, k, fv);
-                    }
-                }
-            }
-        }
-    }
+        .filter(|s| !s.is_empty());
+    let wself_raw = build_worker_surface(scope, global, imp_val, "dedicated", wurl_opt.as_deref());
+    let wname = get_prop(scope, worker, "_name").unwrap_or_else(|| v8_str(scope, "").into());
+    set_prop(scope, wself_raw, "name", wname);
     let null_v = v8::null(scope);
     set_prop(scope, wself_raw, "onmessage", null_v.into());
     set_prop(scope, wself_raw, "onmessageerror", null_v.into());

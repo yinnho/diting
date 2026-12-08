@@ -1381,3 +1381,103 @@ fn strict_mode_console_memory_setter_is_noop_and_does_not_throw() {
         })
     );
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn worker_global_scope_and_dynamic_import_scripts_in_classic_and_module_workers() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = b"self.__dynLoaded = 77;";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/javascript\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/app/page.html"));
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const mainHasWgs = typeof WorkerGlobalScope !== 'undefined';
+                const extracted = globalThis.__ditingWorkerImportUrls(
+                    "importScripts(p + 'chunk.js', 'static.js'); importScripts('a' + 'b');"
+                );
+                const classicSrc = `
+                    const prefix = '/assets/';
+                    importScripts(prefix + 'chunk.js');
+                    const dataUrl = 'data:text/javascript,' + encodeURIComponent('self.__dataDyn = 9;');
+                    importScripts(dataUrl);
+                    postMessage({
+                        isWgs: typeof WorkerGlobalScope === 'function' && self instanceof WorkerGlobalScope,
+                        isDwgs: self instanceof DedicatedWorkerGlobalScope,
+                        isEt: self instanceof EventTarget,
+                        tag: Object.prototype.toString.call(self),
+                        locOk: location instanceof WorkerLocation,
+                        navOk: navigator instanceof WorkerNavigator,
+                        dynLoaded: self.__dynLoaded,
+                        dataDyn: self.__dataDyn,
+                    });
+                `;
+                const classicBlob = URL.createObjectURL(new Blob([classicSrc], { type: 'application/javascript' }));
+                const classicRes = await new Promise((resolve, reject) => {
+                    const w = new Worker(classicBlob);
+                    w.onmessage = (e) => resolve(e.data);
+                    w.onerror = (e) => reject(new Error(e.message || 'classic worker error'));
+                });
+
+                const modSrc = `
+                    postMessage({
+                        modIsWgs: typeof WorkerGlobalScope === 'function' && self instanceof WorkerGlobalScope,
+                        modIsDwgs: self instanceof DedicatedWorkerGlobalScope,
+                        modNoWin: typeof window === 'undefined',
+                    });
+                `;
+                const modBlob = URL.createObjectURL(new Blob([modSrc], { type: 'application/javascript' }));
+                const modRes = await new Promise((resolve, reject) => {
+                    const w = new Worker(modBlob, { type: 'module' });
+                    w.onmessage = (e) => resolve(e.data);
+                    w.onerror = (e) => reject(new Error(e.message || 'module worker error'));
+                });
+                return { mainHasWgs, extracted, classicRes, modRes };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "mainHasWgs": false,
+            "extracted": ["static.js"],
+            "classicRes": {
+                "isWgs": true,
+                "isDwgs": true,
+                "isEt": true,
+                "tag": "[object DedicatedWorkerGlobalScope]",
+                "locOk": true,
+                "navOk": true,
+                "dynLoaded": 77,
+                "dataDyn": 9,
+            },
+            "modRes": {
+                "modIsWgs": true,
+                "modIsDwgs": true,
+                "modNoWin": true,
+            }
+        })
+    );
+}

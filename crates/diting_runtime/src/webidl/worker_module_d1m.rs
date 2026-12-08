@@ -615,6 +615,12 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
 const MODULE_WORKER_BINDINGS: &[&str] = &[
     "self",
     "globalThis",
+    "WorkerGlobalScope",
+    "DedicatedWorkerGlobalScope",
+    "SharedWorkerGlobalScope",
+    "ServiceWorkerGlobalScope",
+    "WorkerLocation",
+    "WorkerNavigator",
     "postMessage",
     "addEventListener",
     "removeEventListener",

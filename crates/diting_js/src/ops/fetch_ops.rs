@@ -608,9 +608,10 @@ pub(crate) async fn op_fetch_url_body(
 
     let mut custom_headers: std::collections::HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
-    // The out-of-band base64 marker must not leak to the wire or into the
+    // Out-of-band internal markers must not leak to the wire or into the
     // preflight Access-Control-Request-Headers list.
     custom_headers.remove("__diting_body_b64");
+    custom_headers.remove("__diting_sync_timeout_ms");
 
     // url::Url::origin() normalizes default ports, so an explicit :443 still
     // compares same-origin (the old hand-rolled form did not).
@@ -1021,6 +1022,10 @@ pub(super) fn op_fetch_url_sync(
     let mut custom_headers: std::collections::HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
     custom_headers.remove("__diting_body_b64");
+    let timeout_cap_ms = custom_headers
+        .remove("__diting_sync_timeout_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|ms| ms.max(50));
 
     let initial_request_origin = request_origin(&url).unwrap_or_default();
     let page_origin = if origin.is_empty() {
@@ -1070,7 +1075,10 @@ pub(super) fn op_fetch_url_sync(
     let abandon_url = deps.url.clone();
     let abandon_method = deps.method.clone();
     let abandon_started = deps.started_unix;
-    let timeout_ms = sync_xhr_timeout_ms();
+    let mut timeout_ms = sync_xhr_timeout_ms();
+    if let Some(cap) = timeout_cap_ms {
+        timeout_ms = timeout_ms.min(cap);
+    }
     // Cloned before the wait loop. A script watchdog's TerminateExecution
     // does not unwind a thread parked in recv; polling the flag is what
     // lets the 5s script guard and the 30s navigation deadline actually

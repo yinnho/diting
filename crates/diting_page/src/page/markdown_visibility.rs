@@ -452,18 +452,17 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     if values.display_contents {
                         // CSS Display 3 §2.3: `display: contents` generates no box;
                         // margins do not apply.
-                    } else if values.display_inline || values.display_inline_container {
+                    } else if values.display_inline {
                         if (values.margin_inline_start
-                            && !(values.display_inline
-                                && parent.is_some_and(|p| {
-                                    inline_margin_attaches_to_currency_prefix(
-                                        dom,
-                                        styles,
-                                        &suppressed,
-                                        p,
-                                        node,
-                                    )
-                                })))
+                            && !parent.is_some_and(|p| {
+                                inline_margin_attaches_to_currency_prefix(
+                                    dom,
+                                    styles,
+                                    &suppressed,
+                                    p,
+                                    node,
+                                )
+                            }))
                             || values.pseudo_before_separator
                         {
                             leading_boundaries.insert(node);
@@ -473,7 +472,7 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                         }
                     } else if values.display_inline_list_item {
                         inline_boundaries.insert(node);
-                    } else if values.display_inline_block {
+                    } else if values.display_inline_block || values.display_inline_container {
                         if matches!(
                             dom.node_kind(node),
                             NodeKind::Element("input" | "textarea" | "select" | "button")
@@ -1418,6 +1417,31 @@ mod tests {
             md.matches("225M+").count(),
             1,
             "duplicate aria-hidden sibling repeating visible text must be deduplicated: {md}"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn inline_flex_badge_box_spacing_separates_adjacent_links() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; }\
+            .pill { display: inline-flex; padding: 0 4px; }\
+            </style></head><body>\
+            <div><span class='badge' aria-label='Explicit'>E</span><a href='https://music.test/artist/1'>Drake</a></div>\
+            <div><span class='pill'>NEW</span><a href='https://music.test/album/1'>Release</a></div>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            md.contains("E [Drake](https://music.test/artist/1)"),
+            "inline-flex badge with min-width must separate from adjacent link: {md}"
+        );
+        assert!(
+            md.contains("NEW [Release](https://music.test/album/1)"),
+            "inline-flex pill with horizontal padding must separate from adjacent link: {md}"
         );
     }
 }

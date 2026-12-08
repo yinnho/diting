@@ -817,8 +817,15 @@ fn sw_make_scope<'s>(
     } else {
         call_global(scope, global, "_workerImportScripts", &[shim.into()])?
     };
-    let wscope = call_global(scope, global, "_workerSurfaceCommon", &[imp])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let kind_s = v8_str(scope, "shared");
+    let url_v = get_prop(scope, shim, "_url").unwrap_or_else(|| v8_str(scope, "").into());
+    let wscope = call_global(
+        scope,
+        global,
+        "_workerSurfaceCommon",
+        &[imp, kind_s.into(), url_v],
+    )
+    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let null_v = v8::null(scope);
     set_prop(scope, wscope, "onconnect", null_v.into());
     set_prop(scope, wscope, "onmessage", null_v.into());

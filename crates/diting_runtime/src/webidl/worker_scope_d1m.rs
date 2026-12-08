@@ -1,12 +1,14 @@
 //! Worker scope masking, WorkerGlobalScope surface, scope chain proxy, and
 //! `importScripts` runtime for `worker_d1m.rs` (Phase D1m-2).
 
-use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
 use super::worker_d1m::{
     call_method, get_slot, mk_fn, mk_step_fn, promise_reject, promise_resolve, resolve_import_url,
     unpack_step_data, ST_MASK_SAVED,
 };
+use super::worker_module_d1m::is_worker_js_mime;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 const WORKER_MAIN_ONLY: &[&str] = &[
@@ -344,12 +346,123 @@ pub(super) fn unmask_main_thread_globals<'s>(
     mk_step_fn(scope, cb_mask_toggle, "", 0, 2, pair.into())
 }
 
+fn build_worker_iface_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    parent_ctor: Option<Local<'s, v8::Object>>,
+    parent_proto: Option<Local<'s, v8::Value>>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let name_s = v8_str(scope, name);
+    let d4 = v8::Integer::new(scope, 4);
+    let tmpl = v8::FunctionTemplate::builder_raw(cb_surface_fn)
+        .length(0)
+        .data(d4.into())
+        .build(scope);
+    tmpl.set_class_name(name_s);
+    tmpl.read_only_prototype();
+    let ctor_fn = tmpl.get_function(scope)?;
+    ctor_fn.set_name(name_s);
+    let ctor_obj: Local<v8::Object> = ctor_fn.into();
+    let proto = get_prop(scope, ctor_obj, "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let sym_tag: Local<v8::Name> = v8::Symbol::get_to_string_tag(scope).into();
+    let mut tag_desc = v8::PropertyDescriptor::new_from_value_writable(name_s.into(), false);
+    tag_desc.set_enumerable(false);
+    tag_desc.set_configurable(true);
+    let _ = proto.define_property(scope, sym_tag, &tag_desc);
+    if let Some(pp) = parent_proto {
+        let _ = proto.set_prototype(scope, pp);
+    }
+    if let Some(pc) = parent_ctor {
+        let _ = ctor_obj.set_prototype(scope, pc.into());
+    }
+    Some((ctor_obj, proto))
+}
+
+fn ensure_worker_ifaces<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(existing) = get_prop(scope, global, "__diting_workerIfaces")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return Some(existing);
+    }
+    let et_ctor =
+        get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let et_proto = et_ctor.and_then(|c| get_prop(scope, c, "prototype"));
+    let (wgs_c, wgs_p) = build_worker_iface_ctor(scope, "WorkerGlobalScope", et_ctor, et_proto)?;
+    let (dwgs_c, dwgs_p) = build_worker_iface_ctor(
+        scope,
+        "DedicatedWorkerGlobalScope",
+        Some(wgs_c),
+        Some(wgs_p.into()),
+    )?;
+    let (swgs_c, swgs_p) = build_worker_iface_ctor(
+        scope,
+        "SharedWorkerGlobalScope",
+        Some(wgs_c),
+        Some(wgs_p.into()),
+    )?;
+    let (svwgs_c, svwgs_p) = build_worker_iface_ctor(
+        scope,
+        "ServiceWorkerGlobalScope",
+        Some(wgs_c),
+        Some(wgs_p.into()),
+    )?;
+    let (wloc_c, wloc_p) = build_worker_iface_ctor(scope, "WorkerLocation", None, None)?;
+    let (wnav_c, wnav_p) = build_worker_iface_ctor(scope, "WorkerNavigator", None, None)?;
+
+    let bag = v8::Object::new(scope);
+    set_prop(scope, bag, "WorkerGlobalScope", wgs_c.into());
+    set_prop(scope, bag, "DedicatedWorkerGlobalScope", dwgs_c.into());
+    set_prop(scope, bag, "SharedWorkerGlobalScope", swgs_c.into());
+    set_prop(scope, bag, "ServiceWorkerGlobalScope", svwgs_c.into());
+    set_prop(scope, bag, "WorkerLocation", wloc_c.into());
+    set_prop(scope, bag, "WorkerNavigator", wnav_c.into());
+    set_prop(scope, bag, "_dwgsProto", dwgs_p.into());
+    set_prop(scope, bag, "_swgsProto", swgs_p.into());
+    set_prop(scope, bag, "_svwgsProto", svwgs_p.into());
+    set_prop(scope, bag, "_wlocProto", wloc_p.into());
+    set_prop(scope, bag, "_wnavProto", wnav_p.into());
+    install_hidden_val(scope, global, "__diting_workerIfaces", bag.into());
+    Some(bag)
+}
+
 pub(super) fn build_worker_surface<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     import_scripts: Local<'s, v8::Value>,
+    kind: &str,
+    script_url: Option<&str>,
 ) -> Local<'s, v8::Object> {
     let surf = v8::Object::new(scope);
+    let ifaces = ensure_worker_ifaces(scope, global);
+    if let Some(bag) = ifaces {
+        let proto_key = match kind {
+            "shared" => "_swgsProto",
+            "service" => "_svwgsProto",
+            _ => "_dwgsProto",
+        };
+        if let Some(p) = get_prop(scope, bag, proto_key) {
+            let _ = surf.set_prototype(scope, p);
+        }
+        let kind_ctor = match kind {
+            "shared" => "SharedWorkerGlobalScope",
+            "service" => "ServiceWorkerGlobalScope",
+            _ => "DedicatedWorkerGlobalScope",
+        };
+        for k in [
+            "WorkerGlobalScope",
+            kind_ctor,
+            "WorkerLocation",
+            "WorkerNavigator",
+        ] {
+            if let Some(c) = get_prop(scope, bag, k) {
+                set_prop(scope, surf, k, c);
+            }
+        }
+    }
     for &k in SURFACE_COPIES {
         if let Some(v) = get_prop(scope, global, k) {
             set_prop(scope, surf, k, v);
@@ -377,6 +490,9 @@ pub(super) fn build_worker_surface<'s>(
             .unwrap_or_else(|| fallback.to_string())
     };
     let wloc = v8::Object::new(scope);
+    if let Some(p) = ifaces.and_then(|bag| get_prop(scope, bag, "_wlocProto")) {
+        let _ = wloc.set_prototype(scope, p);
+    }
     let s_href = loc_str(scope, "href", "https://example.com/");
     let s_orig = loc_str(scope, "origin", "https://example.com");
     let s_host = loc_str(scope, "host", "example.com");
@@ -399,9 +515,37 @@ pub(super) fn build_worker_surface<'s>(
     set_prop(scope, wloc, "search", l_port.into());
     set_prop(scope, wloc, "hash", l_port.into());
     set_prop(scope, wloc, "toString", f_tostr.into());
+    let parse_target = script_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&s_href);
+    {
+        v8::tc_scope!(let tc, scope);
+        let uv = v8_str(tc, parse_target);
+        let bv = v8_str(tc, &s_href);
+        let parsed = get_prop(tc, global, "URL")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|u| {
+                u.new_instance(tc, &[uv.into(), bv.into()])
+                    .or_else(|| u.new_instance(tc, &[uv.into()]))
+            });
+        if let Some(p) = parsed {
+            for k in [
+                "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search",
+                "hash",
+            ] {
+                if let Some(fv) = get_prop(tc, p, k) {
+                    set_prop(tc, wloc, k, fv);
+                }
+            }
+        }
+    }
     set_prop(scope, surf, "location", wloc.into());
 
     let wnav = v8::Object::new(scope);
+    if let Some(p) = ifaces.and_then(|bag| get_prop(scope, bag, "_wnavProto")) {
+        let _ = wnav.set_prototype(scope, p);
+    }
     if let Some(gnav) =
         get_prop(scope, global, "navigator").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -664,8 +808,120 @@ pub(super) unsafe extern "C" fn cb_surface_fn(info: *const FunctionCallbackInfo)
                 rv.set(p);
             }
         }
+        4 => {
+            super::convert::throw_type_error(scope, "Illegal constructor");
+        }
         _ => {}
     }
+}
+
+fn load_import_script_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    url: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("blob:") {
+        if let Some(bs) = get_prop(scope, global, "__blobStore")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(text) = get_prop(scope, bs, url).filter(|v| v.is_string()) {
+                return Some(text);
+            }
+        }
+        return None;
+    }
+    if lower.starts_with("data:") {
+        v8::tc_scope!(let tc, scope);
+        let uv = v8_str(tc, url);
+        return call_global(tc, global, "_decodeDataScriptUrl", &[uv.into()])
+            .filter(|v| v.is_string() && !tc.has_caught());
+    }
+    if !lower.starts_with("http:") && !lower.starts_with("https:") {
+        return None;
+    }
+    v8::tc_scope!(let tc, scope);
+    let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let page_origin = get_prop(tc, global, "location")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|l| get_prop(tc, l, "origin"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_default();
+    let uv = v8_str(tc, url);
+    let mv = v8_str(tc, "GET");
+    // Bound synchronous importScripts network wait below the 8s V8 script
+    // watchdog so a slow/stalled remote worker chunk throws a catchable JS
+    // error instead of terminating the page's event loop.
+    let hv = v8_str(tc, r#"{"__diting_sync_timeout_ms":"4000"}"#);
+    let bv = v8_str(tc, "");
+    let pov = v8_str(tc, &page_origin);
+    let mode = v8_str(tc, "no-cors");
+    let creds = v8_str(tc, "same-origin");
+    let parsed = call_method(
+        tc,
+        ops,
+        "op_fetch_url_sync",
+        &[
+            uv.into(),
+            mv.into(),
+            hv.into(),
+            bv.into(),
+            pov.into(),
+            mode.into(),
+            creds.into(),
+        ],
+    )
+    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+    .and_then(|s| v8::json::parse(tc, s))
+    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if tc.has_caught() {
+        return None;
+    }
+    if get_prop(tc, parsed, "blocked").is_some_and(|v| v.boolean_value(tc))
+        || get_prop(tc, parsed, "corsBlocked").is_some_and(|v| v.boolean_value(tc))
+    {
+        return None;
+    }
+    let status = get_prop(tc, parsed, "status")
+        .and_then(|v| v.int32_value(tc))
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    if let Some(hdrs) =
+        get_prop(tc, parsed, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(keys) = hdrs.get_own_property_names(tc, Default::default()) {
+            for i in 0..keys.length() {
+                if let Some(k) = keys.get_index(tc, i) {
+                    if k.to_rust_string_lossy(tc)
+                        .eq_ignore_ascii_case("content-type")
+                    {
+                        if let Some(cv) = hdrs.get(tc, k) {
+                            let ct = cv.to_rust_string_lossy(tc);
+                            if !ct.trim().is_empty() && !is_worker_js_mime(&ct) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let b64 = get_prop(tc, parsed, "bodyBase64")
+        .filter(|v| v.is_string())
+        .unwrap_or_else(|| v8_str(tc, "").into());
+    let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64])?;
+    let td_ctor = get_prop(tc, global, "TextDecoder")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let utf8 = v8_str(tc, "utf-8");
+    let td = td_ctor.new_instance(tc, &[utf8.into()])?;
+    let text = call_method(tc, td, "decode", &[bytes])?;
+    if tc.has_caught() || !text.is_string() {
+        return None;
+    }
+    Some(text)
 }
 
 pub(super) fn make_module_reject_import_scripts<'s>(
@@ -718,7 +974,19 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
         let text_opt = get_prop(scope, shim, "_imported")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|m| get_prop(scope, m, &u))
-            .filter(|v| v.is_string());
+            .filter(|v| v.is_string())
+            .or_else(|| {
+                let loaded = load_import_script_sync(scope, global, &u)?;
+                let imp_map = get_prop(scope, shim, "_imported")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or_else(|| {
+                        let m = v8::Object::new(scope);
+                        set_prop(scope, shim, "_imported", m.into());
+                        m
+                    });
+                set_prop(scope, imp_map, &u, loaded);
+                Some(loaded)
+            });
         let Some(text_v) = text_opt else {
             let msg = v8_str(scope, &format!("importScripts: failed to load \"{raw}\""));
             let err = v8::Exception::error(scope, msg);
