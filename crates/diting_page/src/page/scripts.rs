@@ -908,6 +908,27 @@ impl Page {
                     network_urls.push((full_url, rt));
                 }
             }
+            let doc_base_url = Url::parse(&doc_base).ok();
+            let page_url_opt = self.url.as_ref();
+            let inline_mod_imports: Vec<(String, diting_net::ResourceType)> = self
+                .js
+                .as_ref()
+                .and_then(|js| {
+                    js.with_dom(|dom| {
+                        super::load::collect_inline_module_import_urls(
+                            dom,
+                            page_url_opt,
+                            doc_base_url.as_ref(),
+                            |_| false,
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            for (full_url, rt) in inline_mod_imports {
+                if !self.url_blocked(&full_url) && seen_urls.insert(full_url.clone()) {
+                    network_urls.push((full_url, rt));
+                }
+            }
         }
         let referrer = self.url.as_ref().map(|u| u.to_string());
         let mod_fetch_ms = script_deadline_ms.min(rem_before(lifecycle_close_reserve_ms));

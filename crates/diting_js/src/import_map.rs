@@ -16,7 +16,7 @@ use diting_runtime::state::OpState;
 use crate::ops::SharedState;
 
 #[derive(Default)]
-pub(crate) struct ImportMap {
+pub struct ImportMap {
     imports: SpecifierMap,
     scopes: Vec<(String, SpecifierMap)>,
     resolved_modules: Vec<ResolvedModule>,
@@ -36,7 +36,7 @@ struct SpecifierMap {
 }
 
 impl ImportMap {
-    pub(crate) fn parse(input: &str, base_url: &str) -> Result<Self, String> {
+    pub fn parse(input: &str, base_url: &str) -> Result<Self, String> {
         let base = ModuleSpecifier::parse(base_url)
             .map_err(|e| format!("Invalid import map base URL {}: {}", base_url, e))?;
         let parsed: serde_json::Value =
@@ -99,7 +99,7 @@ impl ImportMap {
         })
     }
 
-    pub(crate) fn merge(&mut self, mut new_map: Self) {
+    pub fn merge(&mut self, mut new_map: Self) {
         // Multiple import maps are merged even after module graphs have
         // started. New rules which could change an already-observed
         // (referrer, specifier) resolution are removed first; unrelated rules
@@ -129,6 +129,40 @@ impl ImportMap {
             }
         }
         self.scopes.sort_by(|left, right| right.0.cmp(&left.0));
+    }
+
+    /// Read-only WHATWG import-map resolution for speculative preload scanning
+    /// (does not freeze or record `resolved_modules` rules).
+    pub fn resolve_readonly(
+        &self,
+        specifier: &str,
+        referrer: &ModuleSpecifier,
+    ) -> Result<ModuleSpecifier, String> {
+        let as_url = resolve_url_like(specifier, referrer);
+        let normalized = as_url
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| specifier.to_string());
+        let serialized_referrer = referrer.to_string();
+
+        for (scope_prefix, scope_imports) in &self.scopes {
+            if scope_applies(scope_prefix, &serialized_referrer) {
+                if let Some(resolved) = scope_imports.resolve_match(&normalized, as_url.as_ref())? {
+                    return Ok(resolved);
+                }
+            }
+        }
+
+        if let Some(resolved) = self.imports.resolve_match(&normalized, as_url.as_ref())? {
+            return Ok(resolved);
+        }
+        match as_url {
+            Some(resolved) => Ok(resolved),
+            None => Err(format!(
+                "Bare module specifier \"{}\" was not remapped by the import map",
+                specifier
+            )),
+        }
     }
 
     pub(crate) fn resolve(

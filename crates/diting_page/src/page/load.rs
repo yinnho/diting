@@ -208,10 +208,11 @@ pub(super) fn collect_preload_script_urls(
             out.push((full_url, rt));
         }
     }
-    // Also include `<link rel="modulepreload" href="...">` hints (capped at 64)
-    // so Vite/Nuxt/SvelteKit/Astro ESM chunks start downloading at t=0 on the
-    // warm stealth HTTP/2 connection alongside stylesheets.
-    const MAX_PRELOAD_HINTS: usize = 64;
+    // Also include `<link rel="modulepreload" href="...">` hints (capped at 128,
+    // matching `scripts.rs::MAX_MODULEPRELOAD_HINTS`) so Vite/Nuxt/SvelteKit/Astro/
+    // GitHub ESM chunks start downloading at t=0 on the warm HTTP/2 connection
+    // alongside stylesheets.
+    const MAX_PRELOAD_HINTS: usize = 128;
     let mut hints = 0usize;
     for nid in dom.query_selector_all("link[href]").unwrap_or_default() {
         if hints >= MAX_PRELOAD_HINTS {
@@ -252,6 +253,307 @@ pub(super) fn collect_preload_script_urls(
             out.push((full_url, rt));
             hints += 1;
         }
+    }
+    // Also preload static `import` entrypoints inside inline `<script type="module">`
+    // tags resolved against `<script type="importmap">` (HTML §4.12.1.1 — e.g.
+    // Rails `importmap-rails` `<script type="module">import "application"</script>`).
+    for (full_url, rt) in
+        collect_inline_module_import_urls(dom, page_url, sheet_base.or(page_url), &blocked)
+    {
+        if seen.insert((full_url.clone(), rt)) {
+            out.push((full_url, rt));
+        }
+    }
+    out
+}
+
+/// Collect resolved HTTP(S) URLs for top-level static `import`/`export ... from`
+/// specifiers inside inline `<script type="module">` blocks, resolving bare
+/// specifiers through the document's `<script type="importmap">` declarations.
+pub(super) fn collect_inline_module_import_urls(
+    dom: &DomTree,
+    page_url: Option<&Url>,
+    doc_base: Option<&Url>,
+    blocked: impl Fn(&str) -> bool,
+) -> Vec<(String, ResourceType)> {
+    const MAX_INLINE_MODULE_HINTS: usize = 64;
+    let Some(base) = doc_base.or(page_url) else {
+        return Vec::new();
+    };
+    let base_str = base.as_str();
+    let scripts = dom.query_selector_all("script").unwrap_or_default();
+    let mut import_map = diting_js::ImportMap::default();
+    let mut inline_modules: Vec<(String, Option<String>)> = Vec::new();
+    for nid in scripts {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        let classified = diting_js::module_loader::classify_script_attributes(
+            node.get_attribute("type"),
+            node.get_attribute("language"),
+            node.get_attribute("for"),
+            node.get_attribute("event"),
+        );
+        match classified {
+            "importmap" if node.get_attribute("src").is_none() => {
+                let raw = dom.text_content(nid);
+                if let Ok(parsed) = diting_js::ImportMap::parse(&raw, base_str) {
+                    import_map.merge(parsed);
+                }
+            }
+            "module" if node.get_attribute("src").is_none() => {
+                let raw = dom.text_content(nid);
+                if !raw.trim().is_empty() {
+                    inline_modules
+                        .push((raw, node.get_attribute("crossorigin").map(str::to_string)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if inline_modules.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: HashSet<(String, ResourceType)> = HashSet::new();
+    let mut out = Vec::new();
+    for (code, crossorigin) in inline_modules {
+        let rt = ResourceType::for_script(true, crossorigin.as_deref());
+        for spec in extract_static_module_specifiers(&code) {
+            if out.len() >= MAX_INLINE_MODULE_HINTS {
+                return out;
+            }
+            let Ok(resolved) = import_map.resolve_readonly(&spec, base) else {
+                continue;
+            };
+            let scheme = resolved.scheme();
+            if scheme != "http" && scheme != "https" {
+                continue;
+            }
+            let full_url = resolved.to_string();
+            if !subresource_allowed(page_url, &full_url) || blocked(&full_url) {
+                continue;
+            }
+            if seen.insert((full_url.clone(), rt)) {
+                out.push((full_url, rt));
+            }
+        }
+    }
+    out
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn skip_js_ws_and_comments(src: &[u8], mut i: usize) -> usize {
+    while i < src.len() {
+        if src[i].is_ascii_whitespace() {
+            i += 1;
+        } else if i + 1 < src.len() && src[i] == b'/' && src[i + 1] == b'/' {
+            i += 2;
+            while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
+                i += 1;
+            }
+        } else if i + 1 < src.len() && src[i] == b'/' && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(src.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_js_string_literal(src: &str, start: usize) -> Option<(String, usize)> {
+    let b = src.as_bytes();
+    if start >= b.len() || (b[start] != b'"' && b[start] != b'\'') {
+        return None;
+    }
+    let quote = b[start];
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < b.len() {
+        let ch = b[i];
+        if ch == b'\\' && i + 1 < b.len() {
+            let next = b[i + 1];
+            match next {
+                b'\\' | b'"' | b'\'' => out.push(next as char),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                _ => out.push(next as char),
+            }
+            i += 2;
+            continue;
+        }
+        if ch == quote {
+            return Some((out, i + 1));
+        }
+        if ch == b'\n' || ch == b'\r' {
+            return None;
+        }
+        let s = &src[i..];
+        let c = s.chars().next()?;
+        out.push(c);
+        i += c.len_utf8();
+    }
+    None
+}
+
+fn skip_js_template_literal(src: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < src.len() {
+        if src[i] == b'\\' {
+            i = (i + 2).min(src.len());
+            continue;
+        }
+        if src[i] == b'`' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    src.len()
+}
+
+/// Lightweight lexical scanner for top-level static ESM `import`/`export ... from`
+/// module specifiers inside inline `<script type="module">` blocks. Skips comments,
+/// string literals, template literals, dynamic `import(...)`, and `import.meta`.
+pub(super) fn extract_static_module_specifiers(source: &str) -> Vec<String> {
+    const MAX_SPECS: usize = 32;
+    let b = source.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev_non_ws: u8 = 0;
+
+    while i < b.len() && out.len() < MAX_SPECS {
+        let next_i = skip_js_ws_and_comments(b, i);
+        i = next_i;
+        if i >= b.len() {
+            break;
+        }
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            if let Some((_, end)) = read_js_string_literal(source, i) {
+                i = end;
+            } else {
+                i += 1;
+            }
+            prev_non_ws = c;
+            continue;
+        }
+        if c == b'`' {
+            i = skip_js_template_literal(b, i);
+            prev_non_ws = b'`';
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let word_start = i;
+            i += 1;
+            while i < b.len() && is_js_ident_continue(b[i]) {
+                i += 1;
+            }
+            let word = &source[word_start..i];
+            if prev_non_ws != b'.' && (word == "import" || word == "export") {
+                let mut cur = skip_js_ws_and_comments(b, i);
+                if cur < b.len() {
+                    if word == "import" && (b[cur] == b'"' || b[cur] == b'\'') {
+                        if let Some((spec, end)) = read_js_string_literal(source, cur) {
+                            if !spec.is_empty() {
+                                out.push(spec);
+                            }
+                            i = end;
+                            prev_non_ws = b'"';
+                            continue;
+                        }
+                    } else if word == "import" && (b[cur] == b'(' || b[cur] == b'.') {
+                        prev_non_ws = b't';
+                        continue;
+                    } else {
+                        // Scan `import <bindings> from "spec"` or `export <bindings> from "spec"`.
+                        let mut brace_depth = 0usize;
+                        let mut scanned = 0usize;
+                        while cur < b.len() && scanned < 256 {
+                            cur = skip_js_ws_and_comments(b, cur);
+                            if cur >= b.len() {
+                                break;
+                            }
+                            let ch = b[cur];
+                            match ch {
+                                b';' | b'=' | b'(' | b')' => break,
+                                b'{' => {
+                                    brace_depth += 1;
+                                    if brace_depth > 1 {
+                                        break;
+                                    }
+                                    cur += 1;
+                                }
+                                b'}' => {
+                                    if brace_depth == 0 {
+                                        break;
+                                    }
+                                    brace_depth -= 1;
+                                    cur += 1;
+                                }
+                                b'"' | b'\'' => {
+                                    if let Some((_, end)) = read_js_string_literal(source, cur) {
+                                        cur = end;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ if ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$' => {
+                                    let ws = cur;
+                                    cur += 1;
+                                    while cur < b.len() && is_js_ident_continue(b[cur]) {
+                                        cur += 1;
+                                    }
+                                    let kw = &source[ws..cur];
+                                    if brace_depth == 0 && kw == "from" {
+                                        let after_from = skip_js_ws_and_comments(b, cur);
+                                        if let Some((spec, end)) =
+                                            read_js_string_literal(source, after_from)
+                                        {
+                                            if !spec.is_empty() {
+                                                out.push(spec);
+                                            }
+                                            i = end;
+                                            prev_non_ws = b'"';
+                                        }
+                                        break;
+                                    }
+                                    if brace_depth == 0
+                                        && matches!(
+                                            kw,
+                                            "function"
+                                                | "class"
+                                                | "const"
+                                                | "let"
+                                                | "var"
+                                                | "default"
+                                                | "async"
+                                        )
+                                    {
+                                        break;
+                                    }
+                                }
+                                _ => cur += 1,
+                            }
+                            scanned += 1;
+                        }
+                        if prev_non_ws == b'"' {
+                            continue;
+                        }
+                    }
+                }
+            }
+            prev_non_ws = b'a';
+            continue;
+        }
+        prev_non_ws = c;
+        i += 1;
     }
     out
 }
@@ -558,6 +860,8 @@ fn wrap_imported_css(body: &str, modifiers: &str) -> String {
 /// Resolve and inline leading CSS `@import` rules (up to depth 3) per CSS
 /// Cascade L4 §6.2, honoring `@charset` / parent encoding fallback, media
 /// query wrappers, cycle detection, and the WHATWG stylesheet MIME/status gate.
+/// Sibling `@import` fetches run concurrently while splicing back in exact
+/// cascade source order.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand_css_imports<'a>(
     css: &'a str,
@@ -568,7 +872,7 @@ pub(super) fn expand_css_imports<'a>(
     transport: &'a SubresourceTransport,
     budget_ms: u64,
     depth: usize,
-    visited: &'a mut HashSet<String>,
+    visited: &'a HashSet<String>,
     blocked_urls: &'a [String],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
     Box::pin(async move {
@@ -580,19 +884,29 @@ pub(super) fn expand_css_imports<'a>(
         {
             return css.to_string();
         }
-        let mut out = String::with_capacity(css.len());
+        enum Segment<'s> {
+            Raw(&'s str),
+            Import {
+                resolved: Url,
+                resolved_str: String,
+                modifiers: String,
+            },
+        }
+        let mut segments: Vec<Segment<'_>> = Vec::new();
         let mut pos = 0usize;
         let mut import_count = 0usize;
         let b = css.as_bytes();
         while pos < b.len() {
             let ws_end = skip_css_ws_and_comments(css, pos);
-            out.push_str(&css[pos..ws_end]);
+            if ws_end > pos {
+                segments.push(Segment::Raw(&css[pos..ws_end]));
+            }
             pos = ws_end;
             if pos >= b.len() {
                 break;
             }
             if b[pos] != b'@' {
-                out.push_str(&css[pos..]);
+                segments.push(Segment::Raw(&css[pos..]));
                 break;
             }
             let mut kw_end = pos + 1;
@@ -606,17 +920,17 @@ pub(super) fn expand_css_imports<'a>(
                     pos = end;
                     continue;
                 }
-                out.push_str(&css[pos..]);
+                segments.push(Segment::Raw(&css[pos..]));
                 break;
             }
             if kw.eq_ignore_ascii_case("layer") {
                 let (end, term) = scan_css_statement_end(css, kw_end);
                 if term == b';' {
-                    out.push_str(&css[pos..end]);
+                    segments.push(Segment::Raw(&css[pos..end]));
                     pos = end;
                     continue;
                 }
-                out.push_str(&css[pos..]);
+                segments.push(Segment::Raw(&css[pos..]));
                 break;
             }
             if kw.eq_ignore_ascii_case("import") {
@@ -641,70 +955,210 @@ pub(super) fn expand_css_imports<'a>(
                     || blocked_urls
                         .iter()
                         .any(|pat| diting_net::url_pattern_matches(pat, &resolved_str))
-                    || !visited.insert(resolved_str.clone())
+                    || visited.contains(&resolved_str)
                 {
                     continue;
                 }
                 import_count += 1;
-                let fetched_sheet: Option<(String, &'static str, Url)> = if resolved.scheme()
-                    == "data"
-                {
-                    decode_data_uri(&resolved_str).map(|bytes| {
-                        let ct = resolved_str
-                            .strip_prefix("data:")
-                            .and_then(|s| s.split(',').next());
-                        let (decoded, enc) =
-                            diting_net::decode_css_stylesheet(&bytes, ct, Some(parent_encoding));
-                        (decoded, enc, base_url.clone())
-                    })
-                } else {
-                    let fetched = tokio::time::timeout(
-                        tokio::time::Duration::from_millis(budget_ms),
-                        transport.fetch(
-                            &resolved,
-                            ResourceType::Stylesheet,
-                            Some(base_url.as_str()),
-                            true,
-                        ),
-                    )
-                    .await;
-                    match fetched {
-                        Ok(Ok(resp))
-                            if should_accept_stylesheet_response(&resp, doc_url, is_quirks) =>
-                        {
-                            let (decoded, enc) = diting_net::decode_css_stylesheet(
-                                &resp.body,
-                                resp.content_type(),
-                                Some(parent_encoding),
-                            );
-                            Some((decoded, enc, resp.url))
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some((child_css, child_enc, child_base)) = fetched_sheet {
-                    let expanded = expand_css_imports(
-                        &child_css,
-                        &child_base,
-                        child_enc,
-                        doc_url,
-                        is_quirks,
-                        transport,
-                        budget_ms,
-                        depth + 1,
-                        visited,
-                        blocked_urls,
-                    )
-                    .await;
-                    out.push_str(&wrap_imported_css(&expanded, &modifiers));
-                    out.push('\n');
-                }
-                visited.remove(&resolved_str);
+                segments.push(Segment::Import {
+                    resolved,
+                    resolved_str,
+                    modifiers,
+                });
                 continue;
             }
-            out.push_str(&css[pos..]);
+            segments.push(Segment::Raw(&css[pos..]));
             break;
+        }
+        if import_count == 0 {
+            let mut out = String::with_capacity(css.len());
+            for seg in segments {
+                if let Segment::Raw(s) = seg {
+                    out.push_str(s);
+                }
+            }
+            return out;
+        }
+        let import_futs = segments.iter().map(|seg| async move {
+            let Segment::Import {
+                resolved,
+                resolved_str,
+                modifiers,
+            } = seg
+            else {
+                return None;
+            };
+            let fetched_sheet: Option<(String, &'static str, Url)> = if resolved.scheme() == "data"
+            {
+                decode_data_uri(resolved_str).map(|bytes| {
+                    let ct = resolved_str
+                        .strip_prefix("data:")
+                        .and_then(|s| s.split(',').next());
+                    let (decoded, enc) =
+                        diting_net::decode_css_stylesheet(&bytes, ct, Some(parent_encoding));
+                    (decoded, enc, base_url.clone())
+                })
+            } else {
+                let fetched = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(budget_ms),
+                    transport.fetch(
+                        resolved,
+                        ResourceType::Stylesheet,
+                        Some(base_url.as_str()),
+                        true,
+                    ),
+                )
+                .await;
+                match fetched {
+                    Ok(Ok(resp))
+                        if should_accept_stylesheet_response(&resp, doc_url, is_quirks) =>
+                    {
+                        let (decoded, enc) = diting_net::decode_css_stylesheet(
+                            &resp.body,
+                            resp.content_type(),
+                            Some(parent_encoding),
+                        );
+                        Some((decoded, enc, resp.url))
+                    }
+                    _ => None,
+                }
+            };
+            let (child_css, child_enc, child_base) = fetched_sheet?;
+            let mut child_visited = visited.clone();
+            child_visited.insert(resolved_str.clone());
+            let expanded = expand_css_imports(
+                &child_css,
+                &child_base,
+                child_enc,
+                doc_url,
+                is_quirks,
+                transport,
+                budget_ms,
+                depth + 1,
+                &child_visited,
+                blocked_urls,
+            )
+            .await;
+            Some(wrap_imported_css(&expanded, modifiers))
+        });
+        let expanded_imports = futures::future::join_all(import_futs).await;
+        let mut out = String::with_capacity(css.len());
+        for (seg, expanded_opt) in segments.into_iter().zip(expanded_imports) {
+            match seg {
+                Segment::Raw(s) => out.push_str(s),
+                Segment::Import { .. } => {
+                    if let Some(expanded) = expanded_opt {
+                        out.push_str(&expanded);
+                        out.push('\n');
+                    }
+                }
+            }
         }
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round31_extract_static_module_specifiers_parses_esm_forms_and_ignores_non_static() {
+        let src = r#"
+            // import "commented-out"
+            /* export * from "block-commented" */
+            const s = 'import "in-single-quote"';
+            const t = `import "in-template"`;
+            import "application";
+            import def, { foo as bar } from "./local.js";
+            import * as ns from '@pkg/utils';
+            export { x } from "../shared.mjs";
+            export * from "./all.js";
+            export const value = 1;
+            const dyn = import("./dynamic.js");
+            const meta = import.meta.url;
+            obj.import("not-a-statement");
+        "#;
+        let specs = extract_static_module_specifiers(src);
+        assert_eq!(
+            specs,
+            vec![
+                "application".to_string(),
+                "./local.js".to_string(),
+                "@pkg/utils".to_string(),
+                "../shared.mjs".to_string(),
+                "./all.js".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn round31_collect_preload_script_urls_resolves_inline_module_via_importmap() {
+        let html = r#"<!doctype html><html><head>
+            <script type="importmap">
+            {
+              "imports": {
+                "application": "/assets/application-abc.js",
+                "controllers/": "/assets/controllers/"
+              }
+            }
+            </script>
+            <script type="module">
+              import "application";
+              import { boot } from "controllers/stats_controller";
+              import "./inline-helper.js";
+            </script>
+        </head><body></body></html>"#;
+        let dom = diting_dom::parse_html(html);
+        let page_url = Url::parse("https://example.test/stats").unwrap();
+        let urls = collect_preload_script_urls(&dom, Some(&page_url), Some(&page_url), |_| false);
+        let just_urls: Vec<&str> = urls.iter().map(|(u, _)| u.as_str()).collect();
+        assert!(
+            just_urls.contains(&"https://example.test/assets/application-abc.js"),
+            "missing importmap bare entry: {just_urls:?}"
+        );
+        assert!(
+            just_urls.contains(&"https://example.test/assets/controllers/stats_controller"),
+            "missing importmap prefix entry: {just_urls:?}"
+        );
+        assert!(
+            just_urls.contains(&"https://example.test/inline-helper.js"),
+            "missing relative inline module import: {just_urls:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn round31_expand_css_imports_preserves_order_and_breaks_cycles() {
+        let doc_url = Url::parse("https://example.test/page").unwrap();
+        let transport = SubresourceTransport {
+            client: Arc::new(diting_net::HttpClient::new()),
+            callbacks: Arc::new(diting_net::CallbackRegistry::new()),
+        };
+        let css = r#"@import "data:text/css,.first{color:red}";
+@import "data:text/css,.second{color:blue}" screen;
+body { margin: 0; }"#;
+        let visited = HashSet::new();
+        let expanded = expand_css_imports(
+            css,
+            &doc_url,
+            "utf-8",
+            &doc_url,
+            false,
+            &transport,
+            2000,
+            0,
+            &visited,
+            &[],
+        )
+        .await;
+        let first_idx = expanded.find(".first{color:red}").expect("first import");
+        let second_idx = expanded
+            .find("@media screen {\n.second{color:blue}\n}")
+            .expect("second media import");
+        let body_idx = expanded.find("body { margin: 0; }").expect("body rule");
+        assert!(
+            first_idx < second_idx && second_idx < body_idx,
+            "{expanded}"
+        );
+    }
 }

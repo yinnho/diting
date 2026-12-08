@@ -1013,18 +1013,25 @@ impl Page {
                     .as_millis() as u64;
                 (rem_ms / 2).clamp(1_000, 10_000)
             });
-        // Shared navigation subresource scheduler (16 concurrent streams):
-        // render-blocking stylesheets pre-claim available permits synchronously
-        // so speculative `<script src>` / `modulepreload` prefetches never
-        // flood cold proxy/TLS sockets ahead of CSS.
-        let subresource_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        // Shared navigation subresource scheduler (48 concurrent HTTP/2 streams,
+        // matching `scripts.rs` and `prefetch_module_sources`): render-blocking
+        // stylesheets pre-claim up to 32 permits synchronously so CSS gets head-
+        // of-line priority while leaving up to 16 streams immediately free for
+        // `<script src>` / `modulepreload` / inline-module prefetches on pages
+        // with dozens of stylesheets (e.g. 56 CSS links).
+        const MAX_CSS_PRECLAIM: usize = 32;
+        let subresource_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(48));
         let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
-        for (full_url, css_rt) in &css_fetch_urls {
+        for (idx, (full_url, css_rt)) in css_fetch_urls.iter().enumerate() {
             let transport = transport.clone();
             let url_str = full_url.clone();
             let css_rt = *css_rt;
             let doc_referrer = doc_referrer.clone();
-            let pre_permit = subresource_sem.clone().try_acquire_owned().ok();
+            let pre_permit = if idx < MAX_CSS_PRECLAIM {
+                subresource_sem.clone().try_acquire_owned().ok()
+            } else {
+                None
+            };
             let sem = subresource_sem.clone();
             css_handles.push(tokio::spawn(async move {
                 let _permit = match pre_permit {
@@ -1116,7 +1123,7 @@ impl Page {
         for handle in css_handles {
             css_results.push(handle.await.ok().flatten());
         }
-        let mut css_sources: Vec<(String, String)> = Vec::new();
+        let mut accepted_css: Vec<(String, String, &'static str, Url)> = Vec::new();
         let mut rejected_css_urls: Vec<String> = pre_rejected_css_urls;
         let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
         for (url_str, resp, rt_start_ms, dur_ms) in css_results.into_iter().flatten() {
@@ -1169,48 +1176,76 @@ impl Page {
                 resp.content_type(),
                 Some(encoding_name),
             );
-            let mut visited = std::collections::HashSet::new();
-            visited.insert(url_str.clone());
-            visited.insert(resp.url.to_string());
-            let css = super::load::expand_css_imports(
-                &raw_css,
-                &resp.url,
-                sheet_enc,
-                &doc_url_for_css,
-                is_quirks_doc,
-                &css_transport,
-                sheet_budget_ms,
-                0,
-                &mut visited,
-                &blocked_snapshot,
-            )
-            .await;
-            css_sources.push((url_str, css));
+            accepted_css.push((url_str, raw_css, sheet_enc, resp.url));
         }
 
-        let mut inline_expanded_sheets: Vec<(String, String)> = Vec::new();
-        for (style_nid, raw_inline_css) in inline_style_imports {
-            let mut visited = std::collections::HashSet::new();
-            let expanded = super::load::expand_css_imports(
-                &raw_inline_css,
-                &sheet_base,
-                encoding_name,
-                &doc_url_for_css,
-                is_quirks_doc,
-                &css_transport,
-                sheet_budget_ms,
-                0,
-                &mut visited,
-                &blocked_snapshot,
-            )
-            .await;
-            if expanded != raw_inline_css {
-                inline_expanded_sheets.push((
-                    format!("\u{0}style:{style_nid}"),
-                    format!("\u{2}{expanded}"),
-                ));
-            }
-        }
+        // Expand `@import` trees across all external stylesheets and inline
+        // `<style>` blocks concurrently while preserving exact cascade order.
+        let ext_expand_futs =
+            accepted_css
+                .into_iter()
+                .map(|(url_str, raw_css, sheet_enc, resp_url)| {
+                    let css_transport = &css_transport;
+                    let doc_url_for_css = &doc_url_for_css;
+                    let blocked_snapshot = &blocked_snapshot;
+                    async move {
+                        let mut visited = std::collections::HashSet::new();
+                        visited.insert(url_str.clone());
+                        visited.insert(resp_url.to_string());
+                        let css = super::load::expand_css_imports(
+                            &raw_css,
+                            &resp_url,
+                            sheet_enc,
+                            doc_url_for_css,
+                            is_quirks_doc,
+                            css_transport,
+                            sheet_budget_ms,
+                            0,
+                            &visited,
+                            blocked_snapshot,
+                        )
+                        .await;
+                        (url_str, css)
+                    }
+                });
+        let inline_expand_futs =
+            inline_style_imports
+                .into_iter()
+                .map(|(style_nid, raw_inline_css)| {
+                    let css_transport = &css_transport;
+                    let sheet_base = &sheet_base;
+                    let doc_url_for_css = &doc_url_for_css;
+                    let blocked_snapshot = &blocked_snapshot;
+                    async move {
+                        let visited = std::collections::HashSet::new();
+                        let expanded = super::load::expand_css_imports(
+                            &raw_inline_css,
+                            sheet_base,
+                            encoding_name,
+                            doc_url_for_css,
+                            is_quirks_doc,
+                            css_transport,
+                            sheet_budget_ms,
+                            0,
+                            &visited,
+                            blocked_snapshot,
+                        )
+                        .await;
+                        (expanded != raw_inline_css).then(|| {
+                            (
+                                format!("\u{0}style:{style_nid}"),
+                                format!("\u{2}{expanded}"),
+                            )
+                        })
+                    }
+                });
+        let (css_sources, inline_expanded_opts) = futures::future::join(
+            futures::future::join_all(ext_expand_futs),
+            futures::future::join_all(inline_expand_futs),
+        )
+        .await;
+        let inline_expanded_sheets: Vec<(String, String)> =
+            inline_expanded_opts.into_iter().flatten().collect();
 
         let css_ms = t_css.elapsed().as_micros();
         let t_scripts = std::time::Instant::now();

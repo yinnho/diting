@@ -883,6 +883,7 @@ pub(super) unsafe extern "C" fn cb_tb_mt_patrol(info: *const FunctionCallbackInf
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0);
     if sc_bool(scope, sc, "mtArmed")
+        && sc_idx_i32(scope, sc, SC_MT_DEPTH) == 0
         && gen == sc_f64(scope, sc, "mtGen")
         && (now_ms(scope, global) - sc_f64(scope, sc, "mtLastBeat")) > 1200.0
     {
@@ -1079,6 +1080,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     let d_out = sc_idx_i32(scope, sc, SC_MT_DEPTH) - 1;
     sc_set_idx_i32(scope, sc, SC_MT_DEPTH, d_out);
     if !can_cont || scope.is_execution_terminating() {
+        sc_set_bool(scope, sc, "mtArmed", false);
         return;
     }
     let dt = t0_inst.elapsed().as_secs_f64() * 1000.0;
