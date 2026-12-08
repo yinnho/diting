@@ -570,12 +570,19 @@ pub(super) fn build_worker_surface<'s>(
     set_prop(scope, wnav, "onLine", t_v.into());
     set_prop(scope, surf, "navigator", wnav.into());
 
-    let caches = v8::Object::new(scope);
-    let f_open = mk_fn(scope, cb_surface_fn, "open", 0, 2);
-    let f_keys = mk_fn(scope, cb_surface_fn, "keys", 0, 3);
-    set_prop(scope, caches, "open", f_open.into());
-    set_prop(scope, caches, "keys", f_keys.into());
-    set_prop(scope, surf, "caches", caches.into());
+    // W3C Service Workers §5.4 (`WindowOrWorkerGlobalScope.caches`): expose the
+    // origin's real `CacheStorage` implementation inside workers instead of a
+    // rejecting stub so PWA/Workbox/Angular service workers can use `caches.open`.
+    if let Some(g_caches) = get_prop(scope, global, "caches").filter(|v| v.is_object()) {
+        set_prop(scope, surf, "caches", g_caches);
+    } else {
+        let caches = v8::Object::new(scope);
+        let f_open = mk_fn(scope, cb_surface_fn, "open", 0, 2);
+        let f_keys = mk_fn(scope, cb_surface_fn, "keys", 0, 3);
+        set_prop(scope, caches, "open", f_open.into());
+        set_prop(scope, caches, "keys", f_keys.into());
+        set_prop(scope, surf, "caches", caches.into());
+    }
 
     set_prop(scope, surf, "isSecureContext", t_v.into());
     set_prop(scope, surf, "origin", l_orig.into());

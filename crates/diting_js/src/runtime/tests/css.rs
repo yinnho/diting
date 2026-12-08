@@ -1875,3 +1875,130 @@ async fn test_style_element_disabled_and_dom_text_override_after_cssom() {
     assert_eq!(got["lenAfterTextContent"], serde_json::json!(1));
     assert_eq!(got["cAfterCharData"], serde_json::json!("rgb(10, 20, 30)"));
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_adopted_stylesheets_incremental_updates_and_unadopted_noop() {
+    let mut rt = setup_runtime(
+        "<html><body><div id='root'></div><div id='a'></div><div id='b'></div></body></html>",
+    );
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              const shared = new CSSStyleSheet();
+              shared.replaceSync(':host { color: rgb(10, 20, 30); } .box { color: rgb(1, 2, 3); }');
+              const root = document.getElementById('root');
+              const hosts = [];
+              for (let i = 0; i < 60; i++) {
+                const el = document.createElement('div');
+                const sr = el.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<span class="box">x</span>';
+                sr.adoptedStyleSheets = [shared];
+                root.appendChild(el);
+                hosts.push(el);
+              }
+              const a = document.getElementById('a');
+              const sa = a.attachShadow({ mode: 'open' });
+              sa.innerHTML = '<span class="box">a</span>';
+              const b = document.getElementById('b');
+              const sb = b.attachShadow({ mode: 'open' });
+              sb.innerHTML = '<span class="box">b</span>';
+              sb.adoptedStyleSheets = [shared];
+
+              // Mutating unadopted sheets must not disturb adopted hosts.
+              const s1 = new CSSStyleSheet();
+              s1.replaceSync(':host { color: rgb(100, 0, 0); } .box { color: rgb(101, 0, 0); }');
+              s1.insertRule('.unused { color: rgb(9, 9, 9); }', 1);
+              s1.deleteRule(1);
+              s1.disabled = true;
+              s1.disabled = false;
+              for (let i = 0; i < 150; i++) {
+                const tmp = new CSSStyleSheet();
+                tmp.replaceSync(':host { color: rgb(1, 1, 1); } .x { display: block; }');
+              }
+
+              const s2 = new CSSStyleSheet();
+              s2.replaceSync(':host { color: rgb(0, 120, 0); } .box { color: rgb(0, 121, 0); }');
+
+              // Multi-step adoption transitions on `a` while `b` stays untouched.
+              sa.adoptedStyleSheets = [s1];
+              const step1 = [
+                getComputedStyle(a).color,
+                getComputedStyle(sa.querySelector('.box')).color,
+                getComputedStyle(b).color,
+              ];
+              s1.disabled = true;
+              const disabled1 = [
+                getComputedStyle(a).color,
+                getComputedStyle(sa.querySelector('.box')).color,
+              ];
+              s1.disabled = false;
+              const reenabled1 = [
+                getComputedStyle(a).color,
+                getComputedStyle(sa.querySelector('.box')).color,
+              ];
+
+              sa.adoptedStyleSheets = [s1, s2];
+              const step2 = [
+                getComputedStyle(a).color,
+                getComputedStyle(sa.querySelector('.box')).color,
+              ];
+              sa.adoptedStyleSheets = [s2];
+              const step3 = [
+                getComputedStyle(a).color,
+                getComputedStyle(sa.querySelector('.box')).color,
+              ];
+              sa.adoptedStyleSheets = [];
+              const cleared = [
+                getComputedStyle(a).color,
+                getComputedStyle(sa.querySelector('.box')).color,
+                getComputedStyle(b).color,
+              ];
+
+              // Mutating a sheet shared across 61 hosts updates all of them.
+              shared.replaceSync(':host { color: rgb(77, 88, 99); } .box { color: rgb(44, 55, 66); }');
+              const sharedUpdated = [
+                getComputedStyle(hosts[0]).color,
+                getComputedStyle(hosts[59]).color,
+                getComputedStyle(hosts[59].shadowRoot.querySelector('.box')).color,
+                getComputedStyle(b).color,
+              ];
+
+              return { step1, disabled1, reenabled1, step2, step3, cleared, sharedUpdated };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        got["step1"],
+        serde_json::json!(["rgb(100, 0, 0)", "rgb(101, 0, 0)", "rgb(10, 20, 30)"])
+    );
+    assert_eq!(
+        got["disabled1"],
+        serde_json::json!(["rgb(0, 0, 0)", "rgb(0, 0, 0)"])
+    );
+    assert_eq!(
+        got["reenabled1"],
+        serde_json::json!(["rgb(100, 0, 0)", "rgb(101, 0, 0)"])
+    );
+    assert_eq!(
+        got["step2"],
+        serde_json::json!(["rgb(0, 120, 0)", "rgb(0, 121, 0)"])
+    );
+    assert_eq!(
+        got["step3"],
+        serde_json::json!(["rgb(0, 120, 0)", "rgb(0, 121, 0)"])
+    );
+    assert_eq!(
+        got["cleared"],
+        serde_json::json!(["rgb(0, 0, 0)", "rgb(0, 0, 0)", "rgb(10, 20, 30)"])
+    );
+    assert_eq!(
+        got["sharedUpdated"],
+        serde_json::json!([
+            "rgb(77, 88, 99)",
+            "rgb(77, 88, 99)",
+            "rgb(44, 55, 66)",
+            "rgb(77, 88, 99)"
+        ])
+    );
+}

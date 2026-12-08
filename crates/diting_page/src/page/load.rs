@@ -160,8 +160,10 @@ pub(super) fn collect_preload_script_urls(
     sheet_base: Option<&Url>,
     blocked: impl Fn(&str) -> bool,
 ) -> Vec<(String, ResourceType)> {
-    let mut seen: HashSet<(String, ResourceType)> = HashSet::new();
-    let mut out = Vec::new();
+    let mut sync_classic = Vec::new();
+    let mut defer_classic = Vec::new();
+    let mut non_async_module = Vec::new();
+    let mut async_scripts = Vec::new();
     for nid in dom.query_selector_all("script[src]").unwrap_or_default() {
         let Some(node) = dom.get_node(nid) else {
             continue;
@@ -204,8 +206,32 @@ pub(super) fn collect_preload_script_urls(
             continue;
         }
         let rt = ResourceType::for_script(is_module, node.get_attribute("crossorigin"));
-        if seen.insert((full_url.clone(), rt)) {
-            out.push((full_url, rt));
+        // Prioritize by execution phase (HTML §4.12.1.1) so parser-blocking
+        // and deferred classic scripts claim shared HTTP/2 semaphore permits
+        // ahead of dozens of deferred module chunks or async scripts.
+        let has_async = node.get_attribute("async").is_some();
+        let has_defer = node.get_attribute("defer").is_some();
+        let bucket = if has_async {
+            &mut async_scripts
+        } else if is_module {
+            &mut non_async_module
+        } else if has_defer {
+            &mut defer_classic
+        } else {
+            &mut sync_classic
+        };
+        bucket.push((full_url, rt));
+    }
+    let mut seen: HashSet<(String, ResourceType)> = HashSet::new();
+    let mut out = Vec::new();
+    for entry in sync_classic
+        .into_iter()
+        .chain(defer_classic)
+        .chain(non_async_module)
+        .chain(async_scripts)
+    {
+        if seen.insert(entry.clone()) {
+            out.push(entry);
         }
     }
     // Also include `<link rel="modulepreload" href="...">` hints (capped at 128,
@@ -558,10 +584,19 @@ pub(super) fn extract_static_module_specifiers(source: &str) -> Vec<String> {
     out
 }
 
+/// Outcome of a background `<script src>` / `<link rel="modulepreload">` prefetch.
+/// Separating terminal network failures from task cancellation keeps
+/// `execute_scripts` from re-fetching a dead/timed-out URL a second time.
+pub(super) enum PreloadOutcome {
+    Ok(Box<Response>, f64),
+    Failed(String),
+    Aborted,
+}
+
 /// Handle to a background `<script src>` prefetch spawned alongside CSS fetches.
 /// Aborts the background task on drop so timed-out navigations never leak tasks.
 pub(super) struct PreloadedScript {
-    handle: Option<tokio::task::JoinHandle<Option<(Response, f64)>>>,
+    handle: Option<tokio::task::JoinHandle<PreloadOutcome>>,
     started: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -570,8 +605,11 @@ impl PreloadedScript {
         self.started.clone()
     }
 
-    pub(super) async fn finish(mut self) -> Option<(Response, f64)> {
-        self.handle.take()?.await.ok().flatten()
+    pub(super) async fn finish(mut self) -> PreloadOutcome {
+        match self.handle.take() {
+            Some(handle) => handle.await.unwrap_or(PreloadOutcome::Aborted),
+            None => PreloadOutcome::Aborted,
+        }
     }
 }
 
@@ -603,13 +641,23 @@ pub(super) fn spawn_script_prefetches(
     for (url_str, resource_type) in urls {
         let transport = transport.clone();
         let doc_referrer = doc_referrer.clone();
+        let pre_permit = sem.clone().try_acquire_owned().ok();
         let sem = sem.clone();
         let key = (url_str.clone(), resource_type);
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_bg = started.clone();
         let handle = tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await.ok()?;
-            let parsed = Url::parse(&url_str).ok()?;
+            let _permit = match pre_permit {
+                Some(p) => p,
+                None => match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return PreloadOutcome::Aborted,
+                },
+            };
+            let parsed = match Url::parse(&url_str) {
+                Ok(u) => u,
+                Err(e) => return PreloadOutcome::Failed(format!("invalid script URL: {e}")),
+            };
             let rt_t0 = std::time::Instant::now();
             let fetched = diting_net::progress::track_response_start(
                 started_bg.clone(),
@@ -627,9 +675,10 @@ pub(super) fn spawn_script_prefetches(
                     } else {
                         rt_t0.elapsed().as_secs_f64() * 1000.0
                     };
-                    Some((resp, dur_ms))
+                    PreloadOutcome::Ok(Box::new(resp), dur_ms)
                 }
-                _ => None,
+                Ok(Err(e)) => PreloadOutcome::Failed(e.to_string()),
+                Err(_) => PreloadOutcome::Failed(format!("preload timed out after {budget_ms}ms")),
             }
         });
         out.insert(
@@ -1159,6 +1208,64 @@ body { margin: 0; }"#;
         assert!(
             first_idx < second_idx && second_idx < body_idx,
             "{expanded}"
+        );
+    }
+
+    #[test]
+    fn round36_collect_preload_script_urls_prioritizes_by_execution_phase() {
+        let html = r#"<!doctype html><html><head>
+            <script async src="/async.js"></script>
+            <script async src="/dup.js"></script>
+            <script type="module" src="/mod1.js"></script>
+            <link rel="modulepreload" href="/mp.js">
+            <script defer src="/defer.js"></script>
+            <script src="/sync.js"></script>
+            <script src="/dup.js"></script>
+            <script type="module" async src="/mod-async.js"></script>
+        </head><body></body></html>"#;
+        let dom = diting_dom::parse_html(html);
+        let page_url = Url::parse("https://example.test/page").unwrap();
+        let urls = collect_preload_script_urls(&dom, Some(&page_url), Some(&page_url), |_| false);
+        let just_urls: Vec<&str> = urls.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(
+            just_urls,
+            vec![
+                "https://example.test/sync.js",
+                "https://example.test/dup.js",
+                "https://example.test/defer.js",
+                "https://example.test/mod1.js",
+                "https://example.test/async.js",
+                "https://example.test/mod-async.js",
+                "https://example.test/mp.js",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn round36_failed_preload_reports_failed_not_aborted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead_url = format!("http://127.0.0.1:{dead_port}/dead.js");
+        let transport = SubresourceTransport {
+            client: Arc::new(diting_net::HttpClient::new()),
+            callbacks: Arc::new(diting_net::CallbackRegistry::new()),
+        };
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut map = spawn_script_prefetches(
+            vec![(dead_url.clone(), ResourceType::Script)],
+            transport,
+            None,
+            2_000,
+            sem,
+        );
+        let handle = map
+            .remove(&(dead_url, ResourceType::Script))
+            .expect("preload handle");
+        let outcome = handle.finish().await;
+        assert!(
+            matches!(outcome, PreloadOutcome::Failed(_)),
+            "expected PreloadOutcome::Failed so execute_scripts skips duplicate fetch"
         );
     }
 }

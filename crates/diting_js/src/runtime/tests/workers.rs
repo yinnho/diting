@@ -1481,3 +1481,48 @@ async fn worker_global_scope_and_dynamic_import_scripts_in_classic_and_module_wo
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_scope_exposes_real_cache_storage() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.test/app/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const body = `
+                    (async () => {
+                        const c = await self.caches.open('ngsw-v1');
+                        await c.put('/api/state.json', new Response('{"ok":true}', {
+                            headers: { 'content-type': 'application/json' },
+                        }));
+                        const hit = await c.match('/api/state.json');
+                        const text = hit ? await hit.text() : null;
+                        const has = await self.caches.has('ngsw-v1');
+                        const keys = await self.caches.keys();
+                        const del = await self.caches.delete('ngsw-v1');
+                        postMessage({ text, has, hasKey: keys.includes('ngsw-v1'), del });
+                    })().catch(e => postMessage({ err: String(e && e.message || e) }));
+                `;
+                const run = (opts) => new Promise((resolve, reject) => {
+                    const blob = URL.createObjectURL(new Blob([body], { type: 'application/javascript' }));
+                    const w = new Worker(blob, opts);
+                    w.onmessage = (e) => resolve(e.data);
+                    w.onerror = (e) => reject(new Error(e.message || 'worker error'));
+                });
+                const classic = await run(undefined);
+                const mod = await run({ type: 'module' });
+                return { classic, mod };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "classic": { "text": "{\"ok\":true}", "has": true, "hasKey": true, "del": true },
+            "mod": { "text": "{\"ok\":true}", "has": true, "hasKey": true, "del": true },
+        })
+    );
+}

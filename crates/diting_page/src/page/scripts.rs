@@ -426,13 +426,31 @@ impl Page {
                     let parsed =
                         Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
                     if let Some(handle) = preloaded {
-                        if let Some((resp, dur_ms)) = handle.finish().await {
-                            transport.notify_observers(&parsed, script_rt, &resp).await;
-                            let rt_start_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64() * 1000.0)
-                                .unwrap_or(0.0);
-                            return Some((indices, url, resp, Some((rt_start_ms, dur_ms)), None));
+                        match handle.finish().await {
+                            super::load::PreloadOutcome::Ok(resp, dur_ms) => {
+                                let resp = *resp;
+                                transport.notify_observers(&parsed, script_rt, &resp).await;
+                                let rt_start_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs_f64() * 1000.0)
+                                    .unwrap_or(0.0);
+                                return Some((
+                                    indices,
+                                    url,
+                                    resp,
+                                    Some((rt_start_ms, dur_ms)),
+                                    None,
+                                ));
+                            }
+                            super::load::PreloadOutcome::Failed(reason) => {
+                                tracing::warn!(
+                                    "Failed to fetch script {} (preload): {}",
+                                    url,
+                                    reason
+                                );
+                                return None;
+                            }
+                            super::load::PreloadOutcome::Aborted => {}
                         }
                     }
                     if parsed.scheme() == "data" {
@@ -971,9 +989,7 @@ impl Page {
                         tokio::time::Duration::from_millis(mod_fetch_ms),
                         handle.finish(),
                     )
-                    .await
-                    .ok()
-                    .flatten();
+                    .await;
                     (u, res)
                 });
             } else {
@@ -992,25 +1008,35 @@ impl Page {
         )
         .await;
         for (u, res) in preloaded_mod_res {
-            if let Some((resp, _dur)) = res {
-                if (200..=299).contains(&resp.status) {
-                    let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-                    let content_type = resp.content_type().unwrap_or("").to_string();
-                    module_sources.insert(
-                        u,
-                        Ok(PrefetchedModule {
-                            code,
-                            raw_bytes: resp.body,
-                            final_url: resp.url.to_string(),
-                            content_type,
-                        }),
-                    );
-                } else {
+            match res {
+                Ok(super::load::PreloadOutcome::Ok(resp, _dur)) => {
+                    let resp = *resp;
+                    if (200..=299).contains(&resp.status) {
+                        let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                        let content_type = resp.content_type().unwrap_or("").to_string();
+                        module_sources.insert(
+                            u,
+                            Ok(PrefetchedModule {
+                                code,
+                                raw_bytes: resp.body,
+                                final_url: resp.url.to_string(),
+                                content_type,
+                            }),
+                        );
+                    } else {
+                        module_sources.insert(
+                            u.clone(),
+                            Err(format!("Module {u} returned HTTP {}", resp.status)),
+                        );
+                    }
+                }
+                Ok(super::load::PreloadOutcome::Failed(reason)) => {
                     module_sources.insert(
                         u.clone(),
-                        Err(format!("Module {u} returned HTTP {}", resp.status)),
+                        Err(format!("Failed to preload module {u}: {reason}")),
                     );
                 }
+                Ok(super::load::PreloadOutcome::Aborted) | Err(_) => {}
             }
         }
         module_sources.extend(fetched_mod_res);
