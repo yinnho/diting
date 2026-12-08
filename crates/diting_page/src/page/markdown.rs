@@ -1176,4 +1176,110 @@ mod tests {
             "in-page fragment target anchor must be emitted in live markdown: {full_md}"
         );
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round26_semantic_fieldset_legend_checkbox_toggle_and_nav_submenu_visibility() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .drop { display: none; }\
+            .vhidden { visibility: hidden; }\
+            </style></head><body>\
+            <header>\
+                <nav>\
+                    <ul>\
+                        <li><a href='/browse'>Browse</a>\
+                            <ul class='drop'>\
+                                <li><a href='/bookmarks'>Bookmarks</a></li>\
+                                <li><a href='/tags'>Tags</a></li>\
+                            </ul>\
+                        </li>\
+                        <li><a href='/about'>About</a>\
+                            <ul class='vhidden'>\
+                                <li><a href='/donate'>Donate</a></li>\
+                            </ul>\
+                        </li>\
+                        <li>Login\
+                            <ul class='drop'>\
+                                <li><form><input type='password'><a href='/forgot'>Forgot Password</a></form></li>\
+                            </ul>\
+                        </li>\
+                        <li>HiddenAttr\
+                            <ul class='drop' hidden><li><a href='/h'>Attr Hidden Submenu</a></li></ul>\
+                        </li>\
+                        <li>InlineHidden\
+                            <ul style='display:none'><li><a href='/i'>Inline Hidden Submenu</a></li></ul>\
+                        </li>\
+                        <li>AriaHidden\
+                            <ul class='drop' aria-hidden='true'><li><a href='/a'>Aria Hidden Submenu</a></li></ul>\
+                        </li>\
+                    </ul>\
+                </nav>\
+                <ul role='menubar'>\
+                    <li><a href='#'>Quick links</a>\
+                        <div class='drop'>\
+                            <div class='ptr'>PointerNoise</div>\
+                            <ul role='menu'>\
+                                <li><a href='/unanswered'>Unanswered topics</a></li>\
+                                <li><a href='/active'>Active topics</a></li>\
+                            </ul>\
+                        </div>\
+                    </li>\
+                </ul>\
+            </header>\
+            <div>\
+                <input type='checkbox' id='menu-cb'>\
+                <label for='menu-cb'>Main menu</label>\
+                <div class='vhidden'>\
+                    <ul>\
+                        <li><a href='/recent'>Recent changes</a></li>\
+                        <li><a href='/random'>Random page</a></li>\
+                    </ul>\
+                </div>\
+            </div>\
+            <div>\
+                <input type='checkbox' id='prefs-cb'>\
+                <label for='prefs-cb'>Appearance</label>\
+                <div class='vhidden'><input type='radio' name='theme'>Dark Mode Only</div>\
+            </div>\
+            <main>\
+                <form>\
+                    <fieldset><legend class='drop'>Enter search criteria</legend><input type='text'></fieldset>\
+                    <fieldset><legend hidden>Hidden Attr Legend</legend></fieldset>\
+                </form>\
+                <div class='drop'><ul><li><a href='/modal'>Non-Nav Body Dropdown</a></li></ul></div>\
+            </main>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        for want in [
+            "Enter search criteria",
+            "Bookmarks",
+            "Tags",
+            "Donate",
+            "Unanswered topics",
+            "Active topics",
+            "Recent changes",
+            "Random page",
+        ] {
+            assert!(
+                md.contains(want),
+                "expected semantic nav/legend {want:?} in: {md}"
+            );
+        }
+        for forbid in [
+            "Forgot Password",
+            "Attr Hidden Submenu",
+            "Inline Hidden Submenu",
+            "Aria Hidden Submenu",
+            "PointerNoise",
+            "Dark Mode Only",
+            "Hidden Attr Legend",
+            "Non-Nav Body Dropdown",
+        ] {
+            assert!(!md.contains(forbid), "must suppress {forbid:?} in: {md}");
+        }
+    }
 }

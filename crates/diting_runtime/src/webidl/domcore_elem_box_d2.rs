@@ -205,6 +205,65 @@ fn win_dim(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, axis
         .unwrap_or(def)
 }
 
+fn is_mock_block_container(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    let has_elem_child = get_prop(scope, el, "children")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "length"))
+        .and_then(|v| v.uint32_value(scope))
+        .is_some_and(|n| n > 0);
+    if !has_elem_child {
+        return false;
+    }
+    let tag = get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    !matches!(
+        tag.as_str(),
+        "A" | "ABBR"
+            | "B"
+            | "BDI"
+            | "BDO"
+            | "BR"
+            | "BUTTON"
+            | "CITE"
+            | "CODE"
+            | "DATA"
+            | "DFN"
+            | "EM"
+            | "I"
+            | "IMG"
+            | "INPUT"
+            | "KBD"
+            | "LABEL"
+            | "LI"
+            | "MARK"
+            | "METER"
+            | "OUTPUT"
+            | "PROGRESS"
+            | "Q"
+            | "S"
+            | "SAMP"
+            | "SELECT"
+            | "SMALL"
+            | "SPAN"
+            | "STRONG"
+            | "SUB"
+            | "SUP"
+            | "SVG"
+            | "TD"
+            | "TEXTAREA"
+            | "TH"
+            | "TIME"
+            | "U"
+            | "VAR"
+            | "WBR"
+    )
+}
+
 fn el_extent(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -248,8 +307,13 @@ fn el_extent(
             return n.round();
         }
     }
+    let eff_fallback = if axis_w && fallback == 100.0 && is_mock_block_container(scope, el) {
+        (win_dim(scope, global, true) - 20.0).max(100.0)
+    } else {
+        fallback
+    };
     let pk = v8_str(scope, if axis_w { "width" } else { "height" });
-    let fv = v8::Number::new(scope, fallback);
+    let fv = v8::Number::new(scope, eff_fallback);
     call_global(
         scope,
         global,
@@ -257,7 +321,7 @@ fn el_extent(
         &[el.into(), pk.into(), fv.into()],
     )
     .and_then(|v| v.number_value(scope))
-    .unwrap_or(fallback)
+    .unwrap_or(eff_fallback)
     .round()
 }
 
@@ -674,20 +738,31 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     }
 
     // 3. Synthetic deterministic cell fallback when layout data is unavailable.
+    // CSSOM View §5: disconnected or display:none elements yield an all-zero DOMRect.
+    let connected = get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    let disp_none = call_global(scope, global, "_ditingDisplayNone", &[this.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    if !connected || disp_none {
+        if let Some(r) = new_dom_rect(scope, global, 0.0, 0.0, 0.0, 0.0) {
+            rv.set(r.into());
+        }
+        return;
+    }
     let cell = nid_i32(scope, this).unwrap_or(0);
+    let vw = win_dim(scope, global, true);
+    let max_cols = (((vw - 20.0) / 110.0).floor() as i32).clamp(1, 12);
     const ROWS: u32 = (720 - 10) / 30;
-    let col = cell.wrapping_mul(7).rem_euclid(12);
+    let col = cell.wrapping_mul(7).rem_euclid(max_cols);
     let row = ((cell.wrapping_mul(13)) as u32 % ROWS) as i32;
     let w = el_extent(scope, global, this, true, 100.0);
     let h = el_extent(scope, global, this, false, 20.0);
-    if let Some(r) = new_dom_rect(
-        scope,
-        global,
-        (10 + col * 110) as f64,
-        (10 + row * 30) as f64,
-        w,
-        h,
-    ) {
+    let container_w = (vw - 20.0).max(100.0);
+    let x = if is_mock_block_container(scope, this) && w >= container_w - 1.0 {
+        10.0
+    } else {
+        (10 + col * 110) as f64
+    };
+    if let Some(r) = new_dom_rect(scope, global, x, (10 + row * 30) as f64, w, h) {
         rv.set(r.into());
     }
 }

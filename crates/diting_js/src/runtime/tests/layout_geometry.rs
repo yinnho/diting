@@ -1751,3 +1751,48 @@ async fn round19_fixed_scroll_hit_testing_and_cssom_client_offset_metrics() {
         })
     );
 }
+
+#[test]
+fn round26_mock_layout_container_containment_and_zero_rect_when_hidden() {
+    let mut rt = setup_runtime(
+        "<html><body>\
+         <nav id='bar'><a id='i1' href='/a'>Code</a><a id='i2' href='/b'>Issues</a><a id='i3' href='/c'>Wiki</a></nav>\
+         <div id='explicit' style='width:240px'><span>Inner</span></div>\
+         <div id='hidden' style='display:none'><span>Secret</span></div>\
+         </body></html>",
+    );
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const bar = document.getElementById('bar');
+                const br = bar.getBoundingClientRect();
+                const items = ['i1', 'i2', 'i3'].map(id => document.getElementById(id).getBoundingClientRect());
+                const allContained = items.every(r => r.left >= br.left && r.right <= br.right && r.width > 0);
+                const expR = document.getElementById('explicit').getBoundingClientRect();
+                const hidR = document.getElementById('hidden').getBoundingClientRect();
+                const detached = document.createElement('div');
+                const detR = detached.getBoundingClientRect();
+                return {
+                    barLeft: br.left,
+                    barWidth: br.width,
+                    barOffsetW: bar.offsetWidth,
+                    allContained,
+                    expWidth: expR.width,
+                    hidZero: hidR.x === 0 && hidR.y === 0 && hidR.width === 0 && hidR.height === 0,
+                    detZero: detR.x === 0 && detR.y === 0 && detR.width === 0 && detR.height === 0,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(res["barLeft"], serde_json::json!(10), "{res}");
+    assert!(
+        res["barWidth"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "mock block container must span viewport width: {res}"
+    );
+    assert_eq!(res["barOffsetW"], res["barWidth"], "{res}");
+    assert_eq!(res["allContained"], serde_json::json!(true), "{res}");
+    assert_eq!(res["expWidth"], serde_json::json!(240), "{res}");
+    assert_eq!(res["hidZero"], serde_json::json!(true), "{res}");
+    assert_eq!(res["detZero"], serde_json::json!(true), "{res}");
+}

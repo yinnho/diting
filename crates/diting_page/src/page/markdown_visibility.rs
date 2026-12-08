@@ -153,6 +153,33 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 {
                     return true;
                 }
+                // Rule A: Visually-hidden semantic `<legend>` caption inside `<fieldset>`.
+                if dom.node_kind(node) == NodeKind::Element("legend")
+                    && dom.node_kind(parent) == NodeKind::Element("fieldset")
+                    && eligible_css_disclosure(dom, &parent_map, node)
+                {
+                    return true;
+                }
+            }
+            let css_hidden = styles
+                .get(&node)
+                .is_some_and(|s| s.display_none || s.visibility_hidden || s.visibility_collapse)
+                || parent_map.get(&node).is_some_and(|p| {
+                    styles.get(p).is_some_and(|s| {
+                        s.display_none || s.visibility_hidden || s.visibility_collapse
+                    })
+                });
+            if css_hidden && eligible_nav_css_disclosure(dom, &parent_map, node) {
+                // Rule B: Pure-CSS checkbox-toggle disclosure (`<input type="checkbox">` +
+                // sibling `<label for>` / `role="button"` + sibling navigation link container).
+                if is_checkbox_toggled_nav_disclosure(dom, &parent_map, node) {
+                    return true;
+                }
+                // Rule C: Navigation-landmark nested submenu list (`<li> > <ul>/<ol>/<menu>`
+                // or `<li> > <div> > <ul>/<ol>/<menu>` inside `<nav>`/`<header>`/`menubar`).
+                if is_nav_landmark_submenu_list(dom, &parent_map, node) {
+                    return true;
+                }
             }
             false
         }));
@@ -275,7 +302,9 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 && is_vis_hidden
             {
                 VisibilityMode::RootVeil
-            } else if disclosure_root && is_vis_hidden {
+            } else if disclosure_root
+                && (is_vis_hidden || parent_visibility == VisibilityMode::Hidden)
+            {
                 VisibilityMode::DisclosureVeil
             } else if !values.own_visibility {
                 parent_visibility
@@ -608,6 +637,239 @@ fn eligible_css_disclosure<D: Dom<NodeId = NodeId>>(
         };
         cur = p;
     }
+}
+
+/// Like [`eligible_css_disclosure`], but permits WAI-ARIA `role="menu"` on
+/// navigation submenus while still rejecting explicit author suppression
+/// (`[hidden]`, `[aria-hidden="true"]`, `[popover]`, `<dialog>`,
+/// `aria-modal="true"`, inline `style="display:none"`, tables, templates).
+fn eligible_nav_css_disclosure<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    parent_map: &HashMap<NodeId, NodeId>,
+    node: NodeId,
+) -> bool {
+    if matches!(
+        dom.node_kind(node),
+        NodeKind::Element("script" | "style" | "template" | "noscript" | "svg")
+    ) {
+        return false;
+    }
+    let mut cur = node;
+    loop {
+        if dom
+            .attribute(cur, "style")
+            .is_some_and(has_inline_display_none)
+            || dom
+                .attribute(cur, "hidden")
+                .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
+            || dom
+                .attribute(cur, "aria-hidden")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || dom.attribute(cur, "popover").is_some()
+            || dom
+                .attribute(cur, "aria-modal")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || matches!(
+                dom.node_kind(cur),
+                NodeKind::Element("dialog" | "table" | "td" | "th" | "template" | "noscript")
+            )
+            || dom
+                .attribute(cur, "role")
+                .is_some_and(|r| has_role(r, "dialog") || has_role(r, "alertdialog"))
+        {
+            return false;
+        }
+        let Some(&p) = parent_map.get(&cur) else {
+            return true;
+        };
+        cur = p;
+    }
+}
+
+fn in_nav_or_header_landmark<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    parent_map: &HashMap<NodeId, NodeId>,
+    mut node: NodeId,
+) -> bool {
+    loop {
+        if matches!(dom.node_kind(node), NodeKind::Element("nav" | "header"))
+            || dom.attribute(node, "role").is_some_and(|r| {
+                has_role(r, "navigation") || has_role(r, "banner") || has_role(r, "menubar")
+            })
+        {
+            return true;
+        }
+        let Some(&p) = parent_map.get(&node) else {
+            return false;
+        };
+        node = p;
+    }
+}
+
+/// Bounded scan confirming a collapsed container holds at least `min_links`
+/// real navigation `<a href>` elements with non-empty text (excluding bare `#`
+/// stubs) and does not embed a password/login form.
+fn has_semantic_nav_links<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    root: NodeId,
+    min_links: usize,
+) -> bool {
+    const MAX_STEPS: usize = 384;
+    let mut stack: Vec<NodeId> = dom.children(root).collect();
+    stack.reverse();
+    let mut steps = 0usize;
+    let mut links = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > MAX_STEPS {
+            break;
+        }
+        if let NodeKind::Element(tag) = dom.node_kind(cur) {
+            if matches!(tag, "script" | "style" | "template" | "noscript" | "svg") {
+                continue;
+            }
+            if dom
+                .attribute(cur, "hidden")
+                .is_some_and(|v| !v.trim().eq_ignore_ascii_case("until-found"))
+                || dom
+                    .attribute(cur, "aria-hidden")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            if tag == "input"
+                && dom
+                    .attribute(cur, "type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+            {
+                return false;
+            }
+            if tag == "a"
+                && dom.attribute(cur, "href").is_some_and(|h| {
+                    let h = h.trim();
+                    !h.is_empty() && h != "#" && !h.to_ascii_lowercase().starts_with("javascript:")
+                })
+                && element_has_non_empty_text(dom, cur)
+            {
+                links += 1;
+                if links >= min_links {
+                    return true;
+                }
+                continue;
+            }
+            let kids: Vec<NodeId> = dom.children(cur).collect();
+            for kid in kids.into_iter().rev() {
+                stack.push(kid);
+            }
+        }
+    }
+    links >= min_links
+}
+
+fn element_has_non_empty_text<D: Dom<NodeId = NodeId>>(dom: &D, root: NodeId) -> bool {
+    let mut stack: Vec<NodeId> = dom.children(root).collect();
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > 32 {
+            break;
+        }
+        match dom.node_kind(cur) {
+            NodeKind::Text(t) if !t.trim().is_empty() => return true,
+            NodeKind::Element(tag)
+                if !matches!(tag, "script" | "style" | "template" | "noscript" | "svg") =>
+            {
+                for kid in dom.children(cur) {
+                    stack.push(kid);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Pure HTML CSS-checkbox-hack disclosure: container `node` has a sibling
+/// `<input type="checkbox">` (paired with a `<label for="{id}">` or
+/// `role="button"`) and contains semantic navigation links.
+fn is_checkbox_toggled_nav_disclosure<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    parent_map: &HashMap<NodeId, NodeId>,
+    node: NodeId,
+) -> bool {
+    if !matches!(
+        dom.node_kind(node),
+        NodeKind::Element("div" | "nav" | "ul" | "ol" | "menu" | "aside")
+    ) {
+        return false;
+    }
+    let Some(&parent) = parent_map.get(&node) else {
+        return false;
+    };
+    let siblings: Vec<NodeId> = dom.children(parent).collect();
+    let mut checkbox_ids: Vec<&str> = Vec::new();
+    let mut has_button_checkbox = false;
+    for &sib in &siblings {
+        if sib == node || dom.node_kind(sib) != NodeKind::Element("input") {
+            continue;
+        }
+        if !dom
+            .attribute(sib, "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+        {
+            continue;
+        }
+        if dom.attribute(sib, "hidden").is_some()
+            || dom
+                .attribute(sib, "aria-hidden")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            continue;
+        }
+        if dom
+            .attribute(sib, "role")
+            .is_some_and(|r| has_role(r, "button"))
+        {
+            has_button_checkbox = true;
+        }
+        if let Some(id) = dom.attribute(sib, "id").filter(|id| !id.is_empty()) {
+            checkbox_ids.push(id);
+        }
+    }
+    let has_paired_label = !checkbox_ids.is_empty()
+        && siblings.iter().any(|&sib| {
+            dom.node_kind(sib) == NodeKind::Element("label")
+                && dom
+                    .attribute(sib, "for")
+                    .is_some_and(|f| checkbox_ids.contains(&f))
+        });
+    (has_paired_label || has_button_checkbox) && has_semantic_nav_links(dom, node, 2)
+}
+
+/// Navigation-landmark nested submenu list: `<ul>`/`<ol>`/`<menu>` nested
+/// inside an `<li>` (directly or via a single `<div>` wrapper) within a
+/// `<nav>`, `<header>`, or `role="navigation"|"banner"|"menubar"` landmark.
+fn is_nav_landmark_submenu_list<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    parent_map: &HashMap<NodeId, NodeId>,
+    node: NodeId,
+) -> bool {
+    if !matches!(dom.node_kind(node), NodeKind::Element("ul" | "ol" | "menu")) {
+        return false;
+    }
+    let Some(&parent) = parent_map.get(&node) else {
+        return false;
+    };
+    let inside_li = match dom.node_kind(parent) {
+        NodeKind::Element("li") => true,
+        NodeKind::Element("div") => parent_map
+            .get(&parent)
+            .is_some_and(|&gp| dom.node_kind(gp) == NodeKind::Element("li")),
+        _ => false,
+    };
+    inside_li
+        && in_nav_or_header_landmark(dom, parent_map, parent)
+        && has_semantic_nav_links(dom, node, 1)
 }
 
 fn has_popup(value: &str) -> bool {
