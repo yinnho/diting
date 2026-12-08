@@ -205,7 +205,11 @@ fn win_dim(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, axis
         .unwrap_or(def)
 }
 
-fn is_mock_block_container(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+fn is_mock_block_container(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
         return false;
     }
@@ -221,7 +225,7 @@ fn is_mock_block_container(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::O
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    !matches!(
+    if matches!(
         tag.as_str(),
         "A" | "ABBR"
             | "B"
@@ -261,7 +265,39 @@ fn is_mock_block_container(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::O
             | "U"
             | "VAR"
             | "WBR"
-    )
+    ) {
+        return false;
+    }
+    // CSS Display 3 §2.2: inline-level (`inline`, `inline-block`, `inline-flex`,
+    // `inline-grid`, `inline-table`, `inline-list-item`) and boxless (`contents`,
+    // `none`) elements shrink-to-fit rather than expanding to the full viewport
+    // width under `LayoutPolicy::Mock`.
+    if let Some(nid) = nid_i32(scope, el) {
+        v8::tc_scope!(let tc, scope);
+        let cmd = v8_str(tc, "inner_text_style");
+        let a1 = v8_str(tc, &nid.to_string());
+        let emp = v8_str(tc, "");
+        let inline_display =
+            call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
+                .and_then(|raw| {
+                    if let Ok(s) = Local::<v8::String>::try_from(raw) {
+                        v8::json::parse(tc, s)
+                    } else {
+                        Some(raw)
+                    }
+                })
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|obj| get_prop(tc, obj, "display"))
+                .and_then(|v| v.to_string(tc))
+                .is_some_and(|s| {
+                    let d = s.to_rust_string_lossy(tc);
+                    d.starts_with("inline") || d == "contents" || d == "none"
+                });
+        if inline_display {
+            return false;
+        }
+    }
+    true
 }
 
 fn el_extent(
@@ -307,7 +343,8 @@ fn el_extent(
             return n.round();
         }
     }
-    let eff_fallback = if axis_w && fallback == 100.0 && is_mock_block_container(scope, el) {
+    let eff_fallback = if axis_w && fallback == 100.0 && is_mock_block_container(scope, global, el)
+    {
         (win_dim(scope, global, true) - 20.0).max(100.0)
     } else {
         fallback
@@ -757,7 +794,7 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     let w = el_extent(scope, global, this, true, 100.0);
     let h = el_extent(scope, global, this, false, 20.0);
     let container_w = (vw - 20.0).max(100.0);
-    let x = if is_mock_block_container(scope, this) && w >= container_w - 1.0 {
+    let x = if is_mock_block_container(scope, global, this) && w >= container_w - 1.0 {
         10.0
     } else {
         (10 + col * 110) as f64

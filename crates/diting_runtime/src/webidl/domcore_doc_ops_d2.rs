@@ -44,6 +44,50 @@ fn join_write_args(
     Some(out)
 }
 
+fn is_head_element(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
+    get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("HEAD"))
+}
+
+/// HTML5 §13.2.6.4.4 ("in head"): metadata elements, comments, and ASCII
+/// whitespace stay inside `<head>`; any other element or non-whitespace text
+/// closes `<head>` and enters `<body>`.
+fn node_allowed_in_head(scope: &mut v8::PinScope<'_, '_>, node: Local<v8::Object>) -> bool {
+    let ntype = get_prop(scope, node, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    match ntype {
+        8 => true,
+        3 => get_prop(scope, node, "textContent")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| {
+                s.to_rust_string_lossy(scope)
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'))
+            }),
+        1 => get_prop(scope, node, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| {
+                matches!(
+                    s.to_rust_string_lossy(scope).to_ascii_uppercase().as_str(),
+                    "BASE"
+                        | "BASEFONT"
+                        | "BGSOUND"
+                        | "LINK"
+                        | "META"
+                        | "NOFRAMES"
+                        | "NOSCRIPT"
+                        | "SCRIPT"
+                        | "STYLE"
+                        | "TEMPLATE"
+                        | "TITLE"
+                )
+            }),
+        _ => false,
+    }
+}
+
 unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -148,10 +192,53 @@ unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
             if let Some(ap) = get_prop(scope, after, "parentNode")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let ns =
-                    get_prop(scope, after, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
-                let _ = call_method(scope, ap, "insertBefore", &[node_o.into(), ns]);
-                after_opt = Some(node_o);
+                let body_nid = nid_val(scope, body).number_value(scope).unwrap_or(0.0);
+                if is_head_element(scope, ap) && !node_allowed_in_head(scope, node_o) {
+                    // HTML5 §13.2.6.4.4 / §13.2.6.4.6: non-metadata markup written by
+                    // a `<script>` in `<head>` implicitly closes `<head>` and enters
+                    // the start of `<body>` (in call order, ahead of body markup).
+                    let head_body_ref = get_prop(scope, this, "_writeHeadBodyAnchorNid")
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(|v| v.number_value(scope))
+                        .and_then(|nid| {
+                            let nv = v8::Number::new(scope, nid);
+                            Local::<v8::Object>::try_from(wrap_node(scope, global, nv.into())).ok()
+                        })
+                        .filter(|ha| {
+                            get_prop(scope, *ha, "parentNode")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(|p| nid_val(scope, p).number_value(scope))
+                                .is_some_and(|pn| pn == body_nid && body_nid != 0.0)
+                        });
+                    let ref_node = match head_body_ref {
+                        Some(ha) => get_prop(scope, ha, "nextSibling")
+                            .unwrap_or_else(|| v8::null(scope).into()),
+                        None => get_prop(scope, body, "firstChild")
+                            .unwrap_or_else(|| v8::null(scope).into()),
+                    };
+                    let _ = call_method(scope, body, "insertBefore", &[node_o.into(), ref_node]);
+                    let nn = nid_val(scope, node_o);
+                    def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
+                    after_opt = Some(node_o);
+                } else {
+                    let ns = get_prop(scope, after, "nextSibling")
+                        .unwrap_or_else(|| v8::null(scope).into());
+                    let _ = call_method(scope, ap, "insertBefore", &[node_o.into(), ns]);
+                    let after_nid = nid_val(scope, after).number_value(scope).unwrap_or(0.0);
+                    let ap_nid = nid_val(scope, ap).number_value(scope).unwrap_or(0.0);
+                    let head_anchor = get_prop(scope, this, "_writeHeadBodyAnchorNid")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    if head_anchor != 0.0
+                        && after_nid == head_anchor
+                        && ap_nid == body_nid
+                        && body_nid != 0.0
+                    {
+                        let nn = nid_val(scope, node_o);
+                        def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
+                    }
+                    after_opt = Some(node_o);
+                }
             }
         } else {
             let _ = call_method(scope, body, "appendChild", &[node_o.into()]);
@@ -203,6 +290,7 @@ unsafe extern "C" fn cb_doc_open(info: *const FunctionCallbackInfo) {
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_writeAnchorScript", z.into());
     def_own_hidden(scope, this, "_writeAnchorNid", z.into());
+    def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", z.into());
     def_own_hidden(scope, this, "_writeStreamOpen", bt.into());
     rv.set(this.into());
 }

@@ -74,6 +74,36 @@ impl DocumentWriteStream {
     /// Pushes a call's arguments into the input stream and mirrors what the parser made of them.
     /// Returns the nodes to insert, parents before children.
     pub(crate) fn write(&mut self, html: &str, dom: &DomTree) -> Vec<Placement> {
+        let maybe_body_tag = contains_ascii_ci(html.as_bytes(), b"<body");
+        let in_raw_or_template_before = if maybe_body_tag {
+            let retained_before = RetainedNodes::default();
+            self.parser.tokenizer.sink.trace_handles(&retained_before);
+            let src = &self.parser.tokenizer.sink.sink;
+            retained_before.0.into_inner().into_iter().any(|id| {
+                src.get_node(id).is_some_and(|n| {
+                    n.as_element().is_some_and(|el| {
+                        matches!(
+                            &*el.local,
+                            "script"
+                                | "style"
+                                | "textarea"
+                                | "title"
+                                | "xmp"
+                                | "template"
+                                | "iframe"
+                                | "noembed"
+                                | "noframes"
+                        )
+                    })
+                })
+            })
+        } else {
+            false
+        };
+        if maybe_body_tag && !in_raw_or_template_before {
+            merge_written_body_attributes(html, dom);
+        }
+
         self.parser.process(html.into());
 
         let retained = RetainedNodes::default();
@@ -192,6 +222,65 @@ fn map_subtree(
         let to_children = dom.children(to);
         for (from_child, to_child) in from_children.into_iter().zip(to_children) {
             pairs.push((from_child, to_child));
+        }
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn find_html_body(tree: &DomTree) -> Option<NodeId> {
+    let doc_el = tree.children(tree.document()).into_iter().find(|&id| {
+        tree.with_node(id, |n| n.as_element().is_some_and(|e| &*e.local == "html"))
+            .unwrap_or(false)
+    })?;
+    tree.children(doc_el).into_iter().find(|&id| {
+        tree.with_node(id, |n| n.as_element().is_some_and(|e| &*e.local == "body"))
+            .unwrap_or(false)
+    })
+}
+
+/// HTML5 §13.2.6.4.7 ("in body" -> `<body>` start tag): `parse_fragment` ignores
+/// `<body>` start tags, so when `document.write()` emits `<body ...>` outside
+/// rawtext/RCDATA/`<template>`, parse it with the full HTML5 tree builder and
+/// copy any attributes not already present on `document.body`.
+fn merge_written_body_attributes(html: &str, dom: &DomTree) {
+    let Some(target_body) = find_html_body(dom) else {
+        return;
+    };
+    let parsed = diting_dom::parse_html(html);
+    let Some(parsed_body) = find_html_body(&parsed) else {
+        return;
+    };
+    let attrs: Vec<(String, String)> = parsed
+        .with_node(parsed_body, |n| {
+            n.attrs()
+                .map(|list| {
+                    list.iter()
+                        .map(|a| {
+                            let name = match a.name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                                Some(p) => format!("{p}:{}", a.name.local),
+                                None => a.name.local.to_string(),
+                            };
+                            (name, a.value.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    for (name, value) in attrs {
+        let missing = dom
+            .with_node(target_body, |n| n.get_attribute(&name).is_none())
+            .unwrap_or(false);
+        if missing {
+            dom.set_attribute_noted(target_body, &name, &value);
         }
     }
 }

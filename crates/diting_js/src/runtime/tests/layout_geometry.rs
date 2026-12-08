@@ -1796,3 +1796,51 @@ fn round26_mock_layout_container_containment_and_zero_rect_when_hidden() {
     assert_eq!(res["hidZero"], serde_json::json!(true), "{res}");
     assert_eq!(res["detZero"], serde_json::json!(true), "{res}");
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn round28_mock_layout_inline_display_boxes_do_not_expand_to_viewport() {
+    let mut rt = setup_runtime(
+        "<html><head><style>\
+         .ib { display: inline-block; }\
+         .iflex { display: inline-flex; }\
+         </style></head><body>\
+         <div id='bar'>\
+           <p id='p1' class='ib'><a href='/a'>One</a></p>\
+           <div id='d1' class='iflex'><a href='/b'>Two</a></div>\
+           <div id='blk'><a href='/c'>Block</a></div>\
+         </div>\
+         </body></html>",
+    );
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => ({
+                barW: document.getElementById('bar').offsetWidth,
+                p1W: document.getElementById('p1').offsetWidth,
+                d1W: document.getElementById('d1').offsetWidth,
+                blkW: document.getElementById('blk').offsetWidth,
+                p1RectW: document.getElementById('p1').getBoundingClientRect().width,
+            }))()"#,
+        )
+        .unwrap();
+    assert!(
+        res["barW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "block bar container must span viewport: {res}"
+    );
+    assert!(
+        res["blkW"].as_f64().unwrap_or(0.0) >= 1000.0,
+        "block div container must span viewport: {res}"
+    );
+    assert_eq!(
+        res["p1W"],
+        serde_json::json!(100),
+        "inline-block <p> must not expand to viewport width under Mock: {res}"
+    );
+    assert_eq!(
+        res["d1W"],
+        serde_json::json!(100),
+        "inline-flex <div> must not expand to viewport width under Mock: {res}"
+    );
+    assert_eq!(res["p1RectW"], serde_json::json!(100), "{res}");
+}

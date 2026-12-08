@@ -180,6 +180,11 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 if is_nav_landmark_submenu_list(dom, &parent_map, node) {
                     return true;
                 }
+                // Rule D: Pure-CSS `:hover` / `:focus-within` ancestor/sibling-revealed
+                // navigation dropdown whose ancestors are currently visible on the page.
+                if is_hover_revealed_nav_disclosure(dom, &parent_map, styles, node) {
+                    return true;
+                }
             }
             false
         }));
@@ -722,13 +727,27 @@ fn in_nav_or_header_landmark<D: Dom<NodeId = NodeId>>(
 
 /// Bounded scan confirming a collapsed container holds at least `min_links`
 /// real navigation `<a href>` elements with non-empty text (excluding bare `#`
-/// stubs) and does not embed a password/login form.
+/// stubs) and does not embed a password/login form. When `reject_form` is true,
+/// any embedded `<form>` also disqualifies the container and the scan runs to
+/// completion so a trailing `<form>` cannot slip past early link matches.
 fn has_semantic_nav_links<D: Dom<NodeId = NodeId>>(
     dom: &D,
     root: NodeId,
     min_links: usize,
 ) -> bool {
+    has_semantic_nav_links_ex(dom, root, min_links, false)
+}
+
+fn has_semantic_nav_links_ex<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    root: NodeId,
+    min_links: usize,
+    reject_form: bool,
+) -> bool {
     const MAX_STEPS: usize = 384;
+    if reject_form && dom.node_kind(root) == NodeKind::Element("form") {
+        return false;
+    }
     let mut stack: Vec<NodeId> = dom.children(root).collect();
     stack.reverse();
     let mut steps = 0usize;
@@ -751,6 +770,9 @@ fn has_semantic_nav_links<D: Dom<NodeId = NodeId>>(
             {
                 continue;
             }
+            if reject_form && tag == "form" {
+                return false;
+            }
             if tag == "input"
                 && dom
                     .attribute(cur, "type")
@@ -766,7 +788,7 @@ fn has_semantic_nav_links<D: Dom<NodeId = NodeId>>(
                 && element_has_non_empty_text(dom, cur)
             {
                 links += 1;
-                if links >= min_links {
+                if !reject_form && links >= min_links {
                     return true;
                 }
                 continue;
@@ -884,6 +906,52 @@ fn is_nav_landmark_submenu_list<D: Dom<NodeId = NodeId>>(
     inside_li
         && in_nav_or_header_landmark(dom, parent_map, parent)
         && has_semantic_nav_links(dom, node, 1)
+}
+
+fn has_hidden_ancestor(
+    parent_map: &HashMap<NodeId, NodeId>,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    mut node: NodeId,
+) -> bool {
+    while let Some(&parent) = parent_map.get(&node) {
+        if styles.get(&parent).is_some_and(|s| {
+            s.display_none || s.hides_contents || s.visibility_hidden || s.visibility_collapse
+        }) {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+/// Pure-CSS `:hover` / `:focus-within` navigation disclosure: `node` itself is
+/// CSS-hidden, has an active stylesheet rule revealing it on an ancestor or
+/// preceding-sibling `:hover` / `:focus-within`, sits under visible ancestors
+/// (so a pointer/focus trigger can actually reach it on the rendered desktop
+/// page without piercing hidden mobile drawers or modals), and contains at
+/// least two real navigation links with no embedded `<form>` or password input.
+fn is_hover_revealed_nav_disclosure<D: Dom<NodeId = NodeId>>(
+    dom: &D,
+    parent_map: &HashMap<NodeId, NodeId>,
+    styles: &HashMap<NodeId, MarkdownStyle>,
+    node: NodeId,
+) -> bool {
+    if !matches!(
+        dom.node_kind(node),
+        NodeKind::Element("div" | "nav" | "ul" | "ol" | "menu" | "aside" | "section" | "dl")
+    ) {
+        return false;
+    }
+    let Some(st) = styles.get(&node) else {
+        return false;
+    };
+    if !st.hover_revealed || !(st.display_none || st.visibility_hidden || st.visibility_collapse) {
+        return false;
+    }
+    if has_hidden_ancestor(parent_map, styles, node) {
+        return false;
+    }
+    has_semantic_nav_links_ex(dom, node, 2, true)
 }
 
 fn has_popup(value: &str) -> bool {

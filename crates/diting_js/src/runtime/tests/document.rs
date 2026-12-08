@@ -470,16 +470,22 @@ fn document_write_runs_a_script_split_across_calls() {
 #[test]
 fn document_write_inserts_at_the_writing_scripts_position() {
     let mut rt = setup_runtime(
-        r#"<html><head><script id="writer"></script></head><body><p id="existing">x</p></body></html>"#,
+        r#"<html><head><script id="hwriter"></script></head><body><script id="bwriter"></script><p id="existing">x</p></body></html>"#,
     );
     // The slot lives in Rust now — what the production runner writes through
     // the typed facade while a script executes. Author-side globals no longer
     // reach the read path, so the test drives the same facade the runner does.
-    let nid = rt
-        .evaluate("document.getElementById('writer')._nid")
+    let hnid = rt
+        .evaluate("document.getElementById('hwriter')._nid")
         .unwrap();
-    // f64-valued JSON numbers (the #66 trap): as_u64 always misses — read as_f64.
-    rt.set_current_script(nid.as_f64().unwrap_or(0.0) as u32);
+    rt.set_current_script(hnid.as_f64().unwrap_or(0.0) as u32);
+    let _ = rt
+        .evaluate(r#"document.write('<meta id="hmeta" name="k" content="v">');"#)
+        .unwrap();
+    let bnid = rt
+        .evaluate("document.getElementById('bwriter')._nid")
+        .unwrap();
+    rt.set_current_script(bnid.as_f64().unwrap_or(0.0) as u32);
     let result = rt
         .evaluate(
             r#"
@@ -494,7 +500,9 @@ fn document_write_inserts_at_the_writing_scripts_position() {
     rt.set_current_script(0);
     assert_eq!(
         result,
-        serde_json::json!(r#"{"head":["writer","written"],"body":["existing"]}"#)
+        serde_json::json!(
+            r#"{"head":["hwriter","hmeta"],"body":["bwriter","written","existing"]}"#
+        )
     );
 }
 
@@ -541,8 +549,9 @@ fn document_write_grows_an_open_element_across_calls() {
 
 #[test]
 fn document_write_keeps_call_order_at_the_insertion_point() {
-    let mut rt =
-        setup_runtime(r#"<html><head><script id="writer"></script></head><body></body></html>"#);
+    let mut rt = setup_runtime(
+        r#"<html><head></head><body><script id="writer"></script><p id="after">x</p></body></html>"#,
+    );
     // Same facade-driven shape as the position test above.
     let nid = rt
         .evaluate("document.getElementById('writer')._nid")
@@ -553,12 +562,60 @@ fn document_write_keeps_call_order_at_the_insertion_point() {
             r#"
                 document.write('<span id="one"></span>');
                 document.write('<span id="two"></span>');
-                return Array.from(document.head.children).map(e => e.id).join(',');
+                return Array.from(document.body.children).map(e => e.id).join(',');
                 "#,
         )
         .unwrap();
     rt.set_current_script(0);
-    assert_eq!(result, serde_json::json!("writer,one,two"));
+    assert_eq!(result, serde_json::json!("writer,one,two,after"));
+}
+
+/// HTML5 §13.2.6.4.4 / §13.2.6.4.6 / §13.2.6.4.7: non-metadata markup written
+/// by `<script>` elements in `<head>` implicitly closes `<head>` and enters
+/// the start of `<body>` in document order ahead of existing body children,
+/// while `<body ...>` start tags merge missing attributes onto `document.body`.
+#[test]
+fn document_write_in_head_closes_head_into_body_and_merges_body_attrs() {
+    let mut rt = setup_runtime(
+        r#"<html><head><script id="s1"></script><script id="s2"></script></head><body data-keep="orig"><p id="existing">x</p></body></html>"#,
+    );
+    let s1 = rt.evaluate("document.getElementById('s1')._nid").unwrap();
+    rt.set_current_script(s1.as_f64().unwrap_or(0.0) as u32);
+    let _ = rt
+        .evaluate(
+            r#"
+            document.write('<meta id="m1">');
+            document.write('<body class="bai" data-keep="ignored" data-mode="day">');
+            document.write('<template><body data-tpl="no"></template>');
+            document.write('<div id="a1"></div>');
+            document.write('<div id="a2"></div>');
+            "#,
+        )
+        .unwrap();
+    let s2 = rt.evaluate("document.getElementById('s2')._nid").unwrap();
+    rt.set_current_script(s2.as_f64().unwrap_or(0.0) as u32);
+    let result = rt
+        .evaluate(
+            r#"
+            document.write('<div id="b1"></div>');
+            return JSON.stringify({
+              head: Array.from(document.head.children).map(e => e.id || e.tagName),
+              body: Array.from(document.body.children).map(e => e.id || e.tagName),
+              cls: document.body.className,
+              keep: document.body.getAttribute('data-keep'),
+              mode: document.body.getAttribute('data-mode'),
+              tpl: document.body.getAttribute('data-tpl'),
+            });
+            "#,
+        )
+        .unwrap();
+    rt.set_current_script(0);
+    assert_eq!(
+        result,
+        serde_json::json!(
+            r#"{"head":["s1","m1","TEMPLATE","s2"],"body":["a1","a2","b1","existing"],"cls":"bai","keep":"orig","mode":"day","tpl":null}"#
+        )
+    );
 }
 
 /// Setting innerHTML on the <html> element parses in the "before head"

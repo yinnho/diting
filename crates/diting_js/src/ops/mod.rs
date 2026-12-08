@@ -250,6 +250,8 @@ mod dom_named;
 mod dom_scan;
 mod dom_style;
 mod fetch_ops;
+#[cfg(feature = "screenshot")]
+mod hover_reveal;
 mod layout_run;
 mod nav;
 mod script_start;

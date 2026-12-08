@@ -467,12 +467,22 @@ impl JsRuntime {
     ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
         let state = self.state.borrow();
         let dom = state.dom.as_ref()?;
-        crate::ops::export_computed_styles_map(&state, dom, frame_roots, |styles| {
-            styles
-                .iter()
-                .map(|(&id, s)| (id, MarkdownStyle::from_computed(s)))
-                .collect()
-        })
+        crate::ops::export_computed_styles_map(
+            &state,
+            dom,
+            frame_roots,
+            |styles, hover_revealed| {
+                styles
+                    .iter()
+                    .map(|(&id, s)| {
+                        (
+                            id,
+                            MarkdownStyle::from_computed(s, hover_revealed.contains(&id)),
+                        )
+                    })
+                    .collect()
+            },
+        )
     }
 
     #[cfg(not(feature = "screenshot"))]
@@ -516,6 +526,10 @@ pub struct MarkdownStyle {
     pub margin_inline_end: bool,
     pub is_sup: bool,
     pub is_sub: bool,
+    /// True when an active stylesheet rule explicitly reveals this element
+    /// (`display` non-`none` or `visibility: visible`) via an ancestor or
+    /// preceding-sibling `:hover` / `:focus-within` trigger.
+    pub hover_revealed: bool,
 }
 
 #[cfg(feature = "screenshot")]
@@ -605,7 +619,7 @@ fn clip_rect_collapses(clip: Option<&str>, allow_1px_box: bool) -> bool {
 
 #[cfg(feature = "screenshot")]
 impl MarkdownStyle {
-    fn from_computed(s: &diting_css::ComputedStyle) -> Self {
+    fn from_computed(s: &diting_css::ComputedStyle, hover_revealed: bool) -> Self {
         use diting_css::{
             BoxSizing, ContentVisibility, Display, FlexDirection, Length, Overflow, PositionMode,
             VerticalAlign, Visibility,
@@ -708,6 +722,7 @@ impl MarkdownStyle {
             margin_inline_end,
             is_sup: s.vertical_align == Some(VerticalAlign::Super),
             is_sub: s.vertical_align == Some(VerticalAlign::Sub),
+            hover_revealed,
         }
     }
 }

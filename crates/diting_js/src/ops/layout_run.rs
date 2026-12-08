@@ -1,7 +1,7 @@
 // 布局执行族：整树 layout run + iframe 视口 + 吸附/滚动器分类 + 墨迹范围 — split out of the god file (ratchet, #75).
 
 #[cfg(feature = "screenshot")]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
@@ -1370,7 +1370,7 @@ pub(crate) fn export_computed_styles_map<R>(
     gs: &JsState,
     dom: &DomTree,
     frame_roots: &[(NodeId, String)],
-    f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>) -> R,
+    f: impl FnOnce(&HashMap<NodeId, diting_css::ComputedStyle>, &HashSet<NodeId>) -> R,
 ) -> Option<R> {
     // Markdown visibility projection only reads `ComputedStyle` (never Taffy
     // rects, Swash glyph shaping, or paint display lists), and MUST run a
@@ -1380,8 +1380,14 @@ pub(crate) fn export_computed_styles_map<R>(
     // hide containers revealed during SPA hydration.
     let epoch = dom.layout_epoch();
     let mut run = layout_run_all(gs, dom, false);
+    let mut hover_revealed = gs
+        .sheet_parse_cache
+        .borrow()
+        .as_ref()
+        .map(|(_, parsed)| super::hover_reveal::collect_hover_revealed_nodes(dom, &parsed.0, None))
+        .unwrap_or_default();
     if frame_roots.is_empty() {
-        let out = f(&run.2);
+        let out = f(&run.2, &hover_revealed);
         *gs.style_cache.borrow_mut() = Some((epoch, run.2));
         return Some(out);
     }
@@ -1405,10 +1411,15 @@ pub(crate) fn export_computed_styles_map<R>(
             &[],
             gs.viewport,
         );
+        hover_revealed.extend(super::hover_reveal::collect_hover_revealed_nodes(
+            dom,
+            &rules,
+            Some(*frame_root),
+        ));
         run.2.extend(sub_styles);
     }
     diting_css::props::restore_snapshot(&saved_props);
-    let out = f(&run.2);
+    let out = f(&run.2, &hover_revealed);
     *gs.style_cache.borrow_mut() = Some((epoch, main_styles));
     Some(out)
 }

@@ -1329,4 +1329,100 @@ mod tests {
             "HTML5 block card link must emit one CommonMark link with <br>: {md}"
         );
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round28_hover_revealed_nav_dropdown_and_head_document_write() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .more-panel, .tip-panel, .login-panel, .modal-panel, .mobile-only { display: none; }\
+            .sub-panel { visibility: hidden; }\
+            .more-btn:hover .more-panel { display: block; }\
+            .menu-wrap:focus-within > .sub-panel { visibility: visible; }\
+            .tip-wrap:hover .tip-panel { display: block; }\
+            .login-wrap:hover .login-panel { display: block; }\
+            body.day-theme .theme-only { display: block; }\
+            .theme-only { display: none; }\
+            </style>\
+            <script>document.write('<body class=\"day-theme\">');</script>\
+            <script>document.write('<div id=\"head-nav\"><a href=\"https://ex.test/top\">TopWrittenNav</a></div>');</script>\
+            </head><body>\
+            <div class='theme-only'>ThemeBannerVisible</div>\
+            <div class='more-btn'>\
+                <a href='https://ex.test/more'>More</a>\
+                <div class='more-panel'>\
+                    <a href='https://ex.test/scholar'>Scholar</a>\
+                    <a href='https://ex.test/live'>Live</a>\
+                </div>\
+            </div>\
+            <div class='menu-wrap'>\
+                <span>Topics</span>\
+                <div class='sub-panel'>\
+                    <a href='https://ex.test/science'>Science</a>\
+                    <a href='https://ex.test/history'>History</a>\
+                </div>\
+            </div>\
+            <div class='tip-wrap'>\
+                <div class='tip-panel'><a href='https://ex.test/one'>SingleTipLink</a></div>\
+            </div>\
+            <div class='login-wrap'>\
+                <div class='login-panel'>\
+                    <a href='https://ex.test/reg'>RegisterHover</a>\
+                    <a href='https://ex.test/help'>HelpHover</a>\
+                    <form><input type='password'></form>\
+                </div>\
+            </div>\
+            <div class='mobile-only'>\
+                <div class='more-btn'>\
+                    <div class='more-panel'>\
+                        <a href='https://ex.test/m1'>MobileHoverOne</a>\
+                        <a href='https://ex.test/m2'>MobileHoverTwo</a>\
+                    </div>\
+                </div>\
+            </div>\
+            <div class='modal-panel'>\
+                <a href='https://ex.test/x1'>ModalLinkOne</a>\
+                <a href='https://ex.test/x2'>ModalLinkTwo</a>\
+            </div>\
+            <div class='more-btn'>\
+                <div class='more-panel' hidden>\
+                    <a href='https://ex.test/h1'>AttrHiddenHoverOne</a>\
+                    <a href='https://ex.test/h2'>AttrHiddenHoverTwo</a>\
+                </div>\
+            </div>\
+            <main><p>MainBodyCopy</p></main>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        for want in [
+            "TopWrittenNav",
+            "ThemeBannerVisible",
+            "Scholar",
+            "Live",
+            "Science",
+            "History",
+            "MainBodyCopy",
+        ] {
+            assert!(md.contains(want), "expected {want:?} in: {md}");
+        }
+        assert!(
+            md.find("TopWrittenNav").unwrap() < md.find("MainBodyCopy").unwrap(),
+            "head-script document.write() body markup must precede main body: {md}"
+        );
+        for forbid in [
+            "SingleTipLink",
+            "RegisterHover",
+            "HelpHover",
+            "MobileHoverOne",
+            "MobileHoverTwo",
+            "ModalLinkOne",
+            "ModalLinkTwo",
+            "AttrHiddenHoverOne",
+            "AttrHiddenHoverTwo",
+        ] {
+            assert!(!md.contains(forbid), "must suppress {forbid:?} in: {md}");
+        }
+    }
 }
