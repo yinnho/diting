@@ -681,9 +681,16 @@ pub(crate) fn dom_cmd_mutate(
         // a single getAttribute round-trip. The subtree's internal edges
         // survive detachment, so scanning after the remove sees the same
         // shape the legacy pre-removal walk did.
-        "set_inner_html" | "set_html_unsafe" => {
+        "set_inner_html" | "set_html_unsafe" | "set_contextual_fragment" => {
             let allow_dsd = cmd == "set_html_unsafe";
-            let target = match parse_nid(&arg1) {
+            let is_contextual = cmd == "set_contextual_fragment";
+            let (target_s, ctx_s) = if is_contextual {
+                arg1.split_once(':')
+                    .map_or((arg1.as_str(), None), |(t, c)| (t, Some(c)))
+            } else {
+                (arg1.as_str(), None)
+            };
+            let target = match parse_nid(target_s) {
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
@@ -703,28 +710,52 @@ pub(crate) fn dom_cmd_mutate(
             }
             invalidate_style_elem_cssom(gs, dom, target);
             if !arg2.is_empty() {
-                let target_context = dom.with_node(target, |node| match &node.data {
-                    NodeData::Element { name, .. } => Some(Ok(name.clone())),
-                    NodeData::DocumentFragment => Some(Err(())),
-                    _ => None,
-                });
-                let fragment = match (target_context.flatten(), allow_dsd) {
-                    (Some(Ok(name)), true) => diting_dom::parse_fragment_with_context(&arg2, name),
-                    (Some(Ok(name)), false) => {
-                        diting_dom::parse_fragment_without_dsd_with_context(&arg2, name)
+                let fragment = if is_contextual {
+                    let ctx_name = ctx_s.and_then(parse_nid).and_then(|cid| {
+                        dom.with_node(cid, |node| match &node.data {
+                            NodeData::Element { name, .. }
+                                if !name.local.as_str().eq_ignore_ascii_case("html") =>
+                            {
+                                Some(name.clone())
+                            }
+                            _ => None,
+                        })
+                        .flatten()
+                    });
+                    match ctx_name {
+                        Some(name) => {
+                            diting_dom::parse_fragment_without_dsd_with_context(&arg2, name)
+                        }
+                        None => diting_dom::parse_fragment_without_dsd(&arg2),
                     }
-                    (Some(Err(())), true) => diting_dom::parse_template_fragment(&arg2),
-                    (Some(Err(())), false) => {
-                        diting_dom::parse_template_fragment_without_dsd(&arg2)
+                } else {
+                    let target_context = dom.with_node(target, |node| match &node.data {
+                        NodeData::Element { name, .. } => Some(Ok(name.clone())),
+                        NodeData::DocumentFragment => Some(Err(())),
+                        _ => None,
+                    });
+                    match (target_context.flatten(), allow_dsd) {
+                        (Some(Ok(name)), true) => {
+                            diting_dom::parse_fragment_with_context(&arg2, name)
+                        }
+                        (Some(Ok(name)), false) => {
+                            diting_dom::parse_fragment_without_dsd_with_context(&arg2, name)
+                        }
+                        (Some(Err(())), true) => diting_dom::parse_template_fragment(&arg2),
+                        (Some(Err(())), false) => {
+                            diting_dom::parse_template_fragment_without_dsd(&arg2)
+                        }
+                        (None, true) => diting_dom::parse_fragment(&arg2),
+                        (None, false) => diting_dom::parse_fragment_without_dsd(&arg2),
                     }
-                    (None, true) => diting_dom::parse_fragment(&arg2),
-                    (None, false) => diting_dom::parse_fragment_without_dsd(&arg2),
                 };
                 let import_root = fragment.fragment_root();
                 dom.import_children_from(target, &fragment, import_root);
-                if !allow_dsd {
+                if !allow_dsd && !is_contextual {
                     // innerHTML-created scripts are inert per spec — mark them
                     // started so a later move/clone never executes them.
+                    // Range.createContextualFragment explicitly unsets "already
+                    // started" per DOM Parsing §createContextualFragment step 5.
                     for child in dom.children(target) {
                         mark_script_subtree_started(gs, child);
                     }

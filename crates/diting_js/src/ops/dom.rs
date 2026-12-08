@@ -1179,12 +1179,16 @@ pub(super) fn set_attr_layout_triage(
 
 #[cfg(feature = "screenshot")]
 pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, _arg2: &str) {
-    if matches!(cmd, "set_inner_html" | "set_html_unsafe") {
+    if matches!(
+        cmd,
+        "set_inner_html" | "set_html_unsafe" | "set_contextual_fragment"
+    ) {
         let gs = state.borrow::<SharedState>().clone();
         let gsr = gs.borrow();
         let connected = arg1
-            .parse::<u32>()
-            .ok()
+            .split(':')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
             .map(NodeId::new)
             .is_some_and(|nid| gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid)));
         if connected {

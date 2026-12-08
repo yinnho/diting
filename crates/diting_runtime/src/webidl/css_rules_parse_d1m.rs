@@ -44,7 +44,7 @@ pub(crate) fn scan_css(input: &str) -> Vec<CssItem> {
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if b == b'/' && paren == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             let tail = &text[i + 2..];
             if let Some(rel) = tail.find("*/") {
                 let end = i + 2 + rel + 2;
@@ -59,13 +59,13 @@ pub(crate) fn scan_css(input: &str) -> Vec<CssItem> {
             i += 1;
             continue;
         }
-        if b == b'(' {
+        if b == b'(' || b == b'[' {
             paren += 1;
             i += 1;
             continue;
         }
-        if b == b')' {
-            paren -= 1;
+        if b == b')' || b == b']' {
+            paren = (paren - 1).max(0);
             i += 1;
             continue;
         }
@@ -136,15 +136,91 @@ pub(crate) fn scan_css(input: &str) -> Vec<CssItem> {
     items
 }
 
+/// Split a CSS declaration block on top-level `;` tokens while preserving
+/// quoted strings (with `\` escapes), parenthesized/bracketed/braced groups
+/// (such as `url(data:image/png;base64,...)` and `calc(...)`), and stripping
+/// top-level `/* ... */` comments outside quotes and unquoted `url(...)`.
+pub fn split_css_decls(input: &str) -> Vec<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut depth = 0u32;
+    let mut quote = 0u8;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch = input[i + 1..].chars().next().unwrap();
+                cur.push('\\');
+                cur.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if depth == 0 && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(rel) = input[i + 2..].find("*/") {
+                i += 2 + rel + 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'(' || b == b'[' || b == b'{' {
+            depth += 1;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b')' || b == b']' || b == b'}' {
+            depth = depth.saturating_sub(1);
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b';' && depth == 0 {
+            out.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 pub(crate) fn split_top(s: &str, sep: char) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut p = 0i32;
     let mut q = '\0';
+    let mut esc = false;
     for c in s.chars() {
         if q != '\0' {
             cur.push(c);
-            if c == q {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
                 q = '\0';
             }
             continue;
@@ -154,10 +230,10 @@ pub(crate) fn split_top(s: &str, sep: char) -> Vec<String> {
             cur.push(c);
             continue;
         }
-        if c == '(' || c == '[' {
+        if c == '(' || c == '[' || c == '{' {
             p += 1;
-        } else if c == ')' || c == ']' {
-            p -= 1;
+        } else if c == ')' || c == ']' || c == '}' {
+            p = (p - 1).max(0);
         }
         if c == sep && p == 0 {
             out.push(std::mem::take(&mut cur));

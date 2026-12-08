@@ -1143,3 +1143,59 @@ fn webkit_matches_selector_survives_matches_alias_polyfill() {
         .unwrap();
     assert_eq!(v, serde_json::json!([true, true, false]));
 }
+
+#[test]
+fn range_create_contextual_fragment_runs_scripts_and_honors_context() {
+    let mut rt = setup_runtime(
+        "<html><body><div id='host'></div><table><tbody id='tb'></tbody></table></body></html>",
+    );
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                window.__ccfRan = 0;
+                window.__innerHtmlRan = 0;
+
+                // innerHTML scripts remain inert per HTML spec.
+                const inertHost = document.createElement('div');
+                inertHost.innerHTML = '<script>window.__innerHtmlRan += 1;</script>';
+                document.body.appendChild(inertHost);
+
+                // Range.createContextualFragment unsets already-started so
+                // inserted scripts execute per DOM Parsing spec.
+                const r = document.createRange();
+                r.selectNodeContents(document.body);
+                const frag = r.createContextualFragment(
+                    '<script data-probe="1">window.__ccfRan += 1;</script><span id="after">ok</span>'
+                );
+                document.body.appendChild(frag);
+
+                // Re-inserting the already-run script does not re-execute it.
+                const sc = document.querySelector('script[data-probe="1"]');
+                if (sc) document.getElementById('host').appendChild(sc);
+
+                // Table context preserves <tr><td> rows instead of stripping them.
+                const trRange = document.createRange();
+                const tb = document.getElementById('tb');
+                trRange.selectNodeContents(tb);
+                const rowFrag = trRange.createContextualFragment('<tr><td>cell</td></tr>');
+                tb.appendChild(rowFrag);
+
+                return {
+                    ccfRan: window.__ccfRan,
+                    innerHtmlRan: window.__innerHtmlRan,
+                    afterText: document.getElementById('after')?.textContent,
+                    cellTag: tb.querySelector('tr > td')?.textContent,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "ccfRan": 1,
+            "innerHtmlRan": 0,
+            "afterText": "ok",
+            "cellTag": "cell",
+        })
+    );
+}

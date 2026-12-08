@@ -149,7 +149,7 @@ fn parse_css_into(
         return;
     }
     let text = text_val.to_rust_string_lossy(scope);
-    for decl in text.split(';') {
+    for decl in super::css_rules_parse_d1m::split_css_decls(&text) {
         if let Some(colon) = decl.find(':') {
             if colon > 0 {
                 let raw_k = decl[..colon].trim();

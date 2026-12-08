@@ -60,6 +60,128 @@ unsafe extern "C" fn cb_iframe_win_vp(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn get_or_create_iframe_fn_wrapper<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Function>> {
+    if let Some(f) = get_prop(scope, global, "__diting_wrapIframeFn")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        return Some(f);
+    }
+    let fc = get_prop(scope, global, "Function")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let src = r#"
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const getDesc = Object.getOwnPropertyDescriptor;
+        const defProp = Object.defineProperty;
+        const setProto = Object.setPrototypeOf;
+        const hasProto = hasOwn.call(hostFn, 'prototype');
+        const isProxyCtor = hostFn === hostGlobal.Proxy;
+        let shadow;
+        if (hasProto) {
+            shadow = function() {};
+            const pd = getDesc(hostFn, 'prototype');
+            if (pd && 'value' in pd) {
+                try {
+                    defProp(shadow, 'prototype', {
+                        value: pd.value,
+                        writable: !!pd.writable,
+                        enumerable: false,
+                        configurable: false,
+                    });
+                } catch (_) {
+                    shadow.prototype = pd.value;
+                }
+            }
+        } else if (isProxyCtor) {
+            shadow = (function() {}).bind();
+        } else {
+            shadow = () => {};
+        }
+        const nd = getDesc(hostFn, 'name');
+        if (nd && 'value' in nd) {
+            try { defProp(shadow, 'name', { value: nd.value, writable: false, enumerable: false, configurable: true }); } catch (_) {}
+        }
+        const ld = getDesc(hostFn, 'length');
+        if (ld && 'value' in ld) {
+            try { defProp(shadow, 'length', { value: ld.value, writable: false, enumerable: false, configurable: true }); } catch (_) {}
+        }
+        setProto(shadow, hostFn);
+        let p;
+        const traps = {
+            apply(t, thisArg, argList) {
+                return Reflect.apply(hostFn, thisArg === win ? hostGlobal : thisArg, argList);
+            },
+        };
+        if (hasProto || isProxyCtor) {
+            traps.construct = function(t, argList, newTarget) {
+                return Reflect.construct(hostFn, argList, newTarget === p ? hostFn : newTarget);
+            };
+        }
+        p = new Proxy(shadow, traps);
+        return p;
+    "#;
+    let params: [Local<v8::Value>; 4] = [
+        v8_str(scope, "hostFn").into(),
+        v8_str(scope, "win").into(),
+        v8_str(scope, "hostGlobal").into(),
+        v8_str(scope, src).into(),
+    ];
+    let f = fc
+        .new_instance(scope, &params)
+        .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+    install_hidden_val(scope, global, "__diting_wrapIframeFn", f.into());
+    Some(f)
+}
+
+fn get_or_create_iframe_globals_installer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Function>> {
+    if let Some(f) = get_prop(scope, global, "__diting_installIframeGlobals")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        return Some(f);
+    }
+    let fc = get_prop(scope, global, "Function")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let src = r#"
+        const defProp = Object.defineProperty;
+        for (let i = 0; i < fg.length; i++) {
+            const entry = fg[i];
+            const k = entry[0];
+            if (k in win) continue;
+            const d = entry[1];
+            if (d && typeof d.value === 'function') {
+                const wrapped = wrapFn(d.value, win, hostGlobal);
+                try {
+                    defProp(win, k, {
+                        value: wrapped,
+                        writable: !!d.writable,
+                        enumerable: !!d.enumerable,
+                        configurable: !!d.configurable,
+                    });
+                } catch (_) {}
+            } else if (d) {
+                try { defProp(win, k, d); } catch (_) {}
+            }
+        }
+    "#;
+    let params: [Local<v8::Value>; 5] = [
+        v8_str(scope, "win").into(),
+        v8_str(scope, "hostGlobal").into(),
+        v8_str(scope, "fg").into(),
+        v8_str(scope, "wrapFn").into(),
+        v8_str(scope, src).into(),
+    ];
+    let f = fc
+        .new_instance(scope, &params)
+        .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+    install_hidden_val(scope, global, "__diting_installIframeGlobals", f.into());
+    Some(f)
+}
+
 pub(super) fn get_or_create_iframe_scope_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -453,20 +575,35 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     }
 
     if let Some(oc) = obj_ctor {
-        // Copy snapshot frame globals
+        let wrap_fn = get_or_create_iframe_fn_wrapper(scope, global);
+        // Copy snapshot frame globals with per-iframe function/constructor
+        // isolation so iframe realm patches (e.g. Symbol.hasInstance on
+        // HTMLIFrameElement / Array) never mutate or recurse into host globals.
         if let Some(fg) = get_prop(scope, global, "__diting_frame_globals")
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            for i in 0..fg.length() {
-                if let Some(entry) = fg
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
-                    if let (Some(k), Some(d)) =
-                        (entry.get_index(scope, 0), entry.get_index(scope, 1))
+            if let (Some(installer), Some(wf)) = (
+                get_or_create_iframe_globals_installer(scope, global),
+                wrap_fn,
+            ) {
+                let _ = installer.call(
+                    scope,
+                    global.into(),
+                    &[this.into(), global.into(), fg.into(), wf.into()],
+                );
+            } else {
+                for i in 0..fg.length() {
+                    if let Some(entry) = fg
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                     {
-                        if !this.has(scope, k).unwrap_or(true) {
-                            let _ = call_method(scope, oc, "defineProperty", &[this.into(), k, d]);
+                        if let (Some(k), Some(d)) =
+                            (entry.get_index(scope, 0), entry.get_index(scope, 1))
+                        {
+                            if !this.has(scope, k).unwrap_or(true) {
+                                let _ =
+                                    call_method(scope, oc, "defineProperty", &[this.into(), k, d]);
+                            }
                         }
                     }
                 }
@@ -630,6 +767,24 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                                 }
                                 desc_opt = Some(nd);
                             }
+                        }
+                    } else if let (Some(wf), Some(val)) = (
+                        wrap_fn,
+                        get_prop(scope, md, "value").filter(|v| v.is_function()),
+                    ) {
+                        if let Some(wrapped) =
+                            wf.call(scope, global.into(), &[val, this.into(), global.into()])
+                        {
+                            let nd = v8::Object::new(scope);
+                            set_prop(scope, nd, "value", wrapped);
+                            for attr in ["writable", "enumerable", "configurable"] {
+                                if let Some(av) = get_prop(scope, md, attr) {
+                                    set_prop(scope, nd, attr, av);
+                                }
+                            }
+                            desc_opt = Some(nd);
+                        } else {
+                            desc_opt = Some(md);
                         }
                     } else {
                         desc_opt = Some(md);

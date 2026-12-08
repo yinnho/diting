@@ -426,3 +426,124 @@ fn contract_perf_subtree_mutation_cycle() {
         "subtree append+remove cycle {us:.1}us exceeds the 800us contract ceiling (debug baseline ~310us, release ~9.5us)"
     );
 }
+
+#[test]
+#[cfg(feature = "screenshot")]
+fn cssom_insert_rule_preserves_data_uri_semicolons_and_later_rules() {
+    let mut rt = setup_runtime(
+        r#"<html><head><style data-styled="active"></style></head><body><div class="icon"></div><p class="fin"><span>or 9 x</span><b>$1.21</b></p></body></html>"#,
+    );
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                const st = document.querySelector('style[data-styled]');
+                const sh = st.sheet;
+                sh.insertRule('.icon { display: inline-block; background-image: url(data:image/png;base64,iVBORw0KGgo=); width: 12px; }', 0);
+                sh.insertRule('.fin b { margin-left: 5px; }', 1);
+                const icon = document.querySelector('.icon');
+                icon.style.cssText = 'background-image: url("data:image/svg+xml;utf8,<svg/>"); padding-left: 7px; /* a;b */ margin-right: 4px;';
+                const b = document.querySelector('.fin b');
+                const csB = getComputedStyle(b);
+                const csI = getComputedStyle(icon);
+                return {
+                    rule0: sh.cssRules[0].cssText,
+                    bMarginLeft: csB.marginLeft,
+                    iconPaddingLeft: csI.paddingLeft,
+                    iconMarginRight: csI.marginRight,
+                    iconBg: icon.style.backgroundImage,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(v["bMarginLeft"], serde_json::json!("5px"));
+    assert_eq!(v["iconPaddingLeft"], serde_json::json!("7px"));
+    assert_eq!(v["iconMarginRight"], serde_json::json!("4px"));
+    assert!(
+        v["rule0"]
+            .as_str()
+            .unwrap_or("")
+            .contains("data:image/png;base64,iVBORw0KGgo="),
+        "insertRule must keep data: URI intact, got: {}",
+        v["rule0"]
+    );
+    assert!(
+        v["iconBg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("data:image/svg+xml;utf8"),
+        "style.cssText must keep quoted data: URI intact, got: {}",
+        v["iconBg"]
+    );
+}
+
+#[test]
+fn iframe_window_isolates_constructors_for_cross_realm_has_instance_sandboxes() {
+    let mut rt = setup_runtime(r#"<html><body><iframe id="sb"></iframe></body></html>"#);
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                const f = document.getElementById('sb');
+                const iw = f.contentWindow;
+                const origHostHasInst = window.HTMLIFrameElement[Symbol.hasInstance];
+                // Patch Symbol.hasInstance on iframe constructors the way
+                // micro-frontend sandboxes (Garfish/qiankun) bridge realms.
+                for (const key of ['HTMLIFrameElement', 'HTMLElement', 'Array', 'Error', 'MutationObserver', 'decodeURI']) {
+                    const n = iw[key];
+                    const r = window[key];
+                    if (n && r && typeof n === 'function') {
+                        Reflect.defineProperty(n, Symbol.hasInstance, {
+                            value(e) {
+                                return !!e && (
+                                    (r != null && typeof Symbol !== 'undefined' && r[Symbol.hasInstance]
+                                        ? !!r[Symbol.hasInstance](e)
+                                        : e instanceof r)
+                                    || (() => {
+                                        for (let p = Object.getPrototypeOf(e); p; p = Object.getPrototypeOf(p)) {
+                                            if (p === n.prototype) return true;
+                                        }
+                                        return false;
+                                    })()
+                                );
+                            },
+                        });
+                    }
+                }
+                const el = document.createElement('iframe');
+                const p = new iw.Proxy({ a: 1 }, {});
+                return {
+                    distinctIFrame: iw.HTMLIFrameElement !== window.HTMLIFrameElement,
+                    distinctArray: iw.Array !== window.Array,
+                    hostUntouched: window.HTMLIFrameElement[Symbol.hasInstance] === origHostHasInst,
+                    elIsHostIFrame: el instanceof window.HTMLIFrameElement,
+                    elIsIwIFrame: el instanceof iw.HTMLIFrameElement,
+                    arrIsIwArray: [1, 2] instanceof iw.Array,
+                    arrFrom: iw.Array.from([3, 4]),
+                    moName: iw.MutationObserver.name,
+                    moHasProto: Object.prototype.hasOwnProperty.call(iw.MutationObserver, 'prototype'),
+                    proxyWorks: p.a === 1 && !Object.prototype.hasOwnProperty.call(iw.Proxy, 'prototype'),
+                    atobWorks: iw.atob('aGk='),
+                    decodeWorks: iw.decodeURI('a%20b'),
+                    evType: new iw.Event('ping').type,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "distinctIFrame": true,
+            "distinctArray": true,
+            "hostUntouched": true,
+            "elIsHostIFrame": true,
+            "elIsIwIFrame": true,
+            "arrIsIwArray": true,
+            "arrFrom": [3, 4],
+            "moName": "MutationObserver",
+            "moHasProto": true,
+            "proxyWorks": true,
+            "atobWorks": "hi",
+            "decodeWorks": "a b",
+            "evType": "ping",
+        })
+    );
+}

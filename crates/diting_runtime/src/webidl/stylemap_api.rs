@@ -153,7 +153,7 @@ fn write_attr(
 
 fn parse_decls<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Local<'s, v8::Map> {
     let map = v8::Map::new(scope);
-    for part in text.split(';') {
+    for part in super::css_rules_parse_d1m::split_css_decls(text) {
         let Some(idx) = part.find(':') else {
             continue;
         };

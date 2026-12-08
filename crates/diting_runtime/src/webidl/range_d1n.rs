@@ -936,9 +936,34 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             if let Some(nid) = get_prop(scope, frag, "_nid") {
-                let op_s = v8_str(scope, "set_inner_html");
+                let ctx_el = sc.and_then(|n| {
+                    let nt = node_type(scope, n);
+                    if nt == 1 {
+                        Some(n)
+                    } else if matches!(nt, 3 | 4 | 7 | 8) {
+                        get_prop(scope, n, "parentElement")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    } else {
+                        None
+                    }
+                });
+                let ctx_nid = ctx_el
+                    .and_then(|el| get_prop(scope, el, "_nid"))
+                    .and_then(|v| v.int32_value(scope));
+                let target_arg: Local<v8::Value> = if let Some(cnid) = ctx_nid {
+                    let fnid = nid.to_rust_string_lossy(scope);
+                    v8_str(scope, &format!("{fnid}:{cnid}")).into()
+                } else {
+                    nid
+                };
+                let op_s = v8_str(scope, "set_contextual_fragment");
                 let html_s = v8_str(scope, &html);
-                let _ = call_global(scope, global, "_dom", &[op_s.into(), nid, html_s.into()]);
+                let _ = call_global(
+                    scope,
+                    global,
+                    "_dom",
+                    &[op_s.into(), target_arg, html_s.into()],
+                );
             }
             rv.set(frag.into());
         }

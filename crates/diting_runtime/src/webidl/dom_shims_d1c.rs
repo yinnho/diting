@@ -85,6 +85,7 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         &[
             "set_inner_html",
             "set_html_unsafe",
+            "set_contextual_fragment",
             "document_write_reset",
             "ext_sheet_put",
             "set_media_env",
@@ -120,6 +121,7 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             "shadow_including_elements",
             "document_write",
             "document_write_reset",
+            "set_contextual_fragment",
             "set_css_target",
             "add_css_transition",
         ],
