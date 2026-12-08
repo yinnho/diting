@@ -410,6 +410,12 @@ pub struct Page {
     /// upgrade so `navigate_single` parses the already-downloaded response
     /// without issuing a duplicate GET.
     prefetched_document: Option<(String, diting_net::Response)>,
+    /// When enabled by a direct/auto `/fetch` caller that has a proxy fallback
+    /// ready, abort navigation right after main-document headers/body arrive if
+    /// HTTP redirects landed on a CN geo-redirect target (`.cn`, `/zh-cn`,
+    /// `/zh-hans`) instead of spending the caller's budget parsing and loading
+    /// the localized page's CSS/JS before failing over.
+    abort_on_cn_geo_redirect: bool,
 }
 
 impl Page {
@@ -483,7 +489,14 @@ impl Page {
             preloaded_scripts: std::collections::HashMap::new(),
             preloaded_module_graph: None,
             prefetched_document: None,
+            abort_on_cn_geo_redirect: false,
         }
+    }
+
+    /// Arm pre-parse abort when a direct/auto main-document navigation HTTP-
+    /// redirects a global URL onto a CN geo-localized target.
+    pub fn set_abort_on_cn_geo_redirect(&mut self, abort: bool) {
+        self.abort_on_cn_geo_redirect = abort;
     }
 
     /// Stage an already-fetched Tier-1 HTTP `Response` so the next `GET`
@@ -592,6 +605,17 @@ pub enum PageError {
         "client navigation chain exceeded {0} documents (JS location/form hops, not HTTP redirects) — raise DITING_NAV_CHAIN_LIMIT if this flow is legitimate"
     )]
     TooManyClientNavigations(usize),
+
+    /// Main-document HTTP response landed on a CN geo-localized target
+    /// (`.cn`, `/zh-cn`, `/zh-hans`) while `abort_on_cn_geo_redirect` was
+    /// armed; aborted before HTML parse / subresource loading so the caller
+    /// can retry through the proxy with its full budget intact.
+    #[error("CN geo-redirect from {requested} to {landed}")]
+    CnGeoRedirect {
+        requested: String,
+        landed: String,
+        redirect_chain: Vec<String>,
+    },
 }
 
 impl From<NetError> for PageError {

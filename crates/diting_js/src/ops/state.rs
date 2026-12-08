@@ -683,11 +683,15 @@ impl JsState {
                 *e = u64::MAX;
                 self.layout_burst_borrowed.set(true);
             }
+            if let Some((ref mut e, _)) = *self.style_cache.borrow_mut() {
+                *e = u64::MAX;
+                self.layout_burst_borrowed.set(true);
+            }
         } else {
             *self.layout_cache.borrow_mut() = None;
+            *self.style_cache.borrow_mut() = None;
             self.layout_burst_borrowed.set(false);
         }
-        *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
     }

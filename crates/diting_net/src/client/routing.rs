@@ -37,6 +37,7 @@ impl HttpClient {
         &self,
         url: &Url,
         initiator_url: Option<&str>,
+        redirect_pinned_proxy: bool,
         is_idempotent: bool,
     ) -> (crate::hedge::HopPlan, &Client, Option<&Client>, bool) {
         if self
@@ -60,9 +61,16 @@ impl HttpClient {
             );
         }
         let auto_proxy = self.get_auto_proxy_client_raw().await;
-        let plan = crate::hedge::plan_auto_hop_with_initiator(
+        let base_plan = crate::hedge::plan_auto_hop_with_initiator(
             url.as_str(),
             initiator_url,
+            is_idempotent,
+            auto_proxy.is_some(),
+        );
+        let plan = crate::hedge::enforce_redirect_proxy_coherence(
+            url.as_str(),
+            base_plan,
+            redirect_pinned_proxy,
             is_idempotent,
             auto_proxy.is_some(),
         );
@@ -108,14 +116,14 @@ impl HttpClient {
         backup_headers: Option<HeaderMap>,
         method: &Method,
         current_url: &Url,
-    ) -> Result<diting_wire::Response, diting_wire::Error> {
+    ) -> Result<(diting_wire::Response, bool), diting_wire::Error> {
         // Never hedge or fail over non-idempotent methods (e.g. if CDP
         // Fetch.continueRequest rewrote a GET to a POST with a body).
         if !matches!(*method, Method::GET | Method::HEAD) {
-            return req_builder.send().await;
+            return req_builder.send().await.map(|r| (r, via_proxy));
         }
         let (Some(backup_client), Some(mut b_headers)) = (backup_client, backup_headers) else {
-            return req_builder.send().await;
+            return req_builder.send().await.map(|r| (r, via_proxy));
         };
         // Route-following language for the backup leg — but only when the
         // primary's value is the auto-computed one. A caller/CDP-set

@@ -13,6 +13,15 @@ pub enum Error {
         message: String,
     },
 
+    /// Main-document HTTP redirect landed on a CN geo-localized target before
+    /// commit while pre-parse abort was armed.
+    #[error("CN geo-redirect from {requested} to {landed}")]
+    CnGeoRedirect {
+        requested: String,
+        landed: String,
+        redirect_chain: Vec<String>,
+    },
+
     #[error("timeout: {0}")]
     Timeout(String),
 
@@ -37,6 +46,18 @@ impl Error {
 /// A page-level navigation error, as this crate's [`Error`]: the failure
 /// kind goes with it.
 pub(crate) fn navigation(e: diting::diting_browser::page::PageError) -> Error {
+    if let diting::diting_browser::page::PageError::CnGeoRedirect {
+        requested,
+        landed,
+        redirect_chain,
+    } = e
+    {
+        return Error::CnGeoRedirect {
+            requested,
+            landed,
+            redirect_chain,
+        };
+    }
     match e.failure() {
         diting::diting_net::NetFailure::Other => Error::Navigation(e.to_string()),
         kind => Error::NavigationFailed {

@@ -6484,3 +6484,57 @@ async fn round38_link_preload_as_script_dedups_wire_fetches_and_nonblocking_asyn
         "JS-inserted <link rel=preload as=script> followed by dynamic <script> must hit the wire once: {counts:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round41_pre_parse_cn_geo_redirect_aborts_before_commit() {
+    let mut p = test_page();
+    p.set_abort_on_cn_geo_redirect(true);
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    );
+    let resp = diting_net::Response {
+        url: Url::parse("https://www.microsoft.com/zh-cn").unwrap(),
+        status: 200,
+        headers,
+        body: b"<html><head><script>window.__ran = 1;</script></head><body>CN</body></html>"
+            .to_vec(),
+        redirected_from: vec![
+            Url::parse("https://microsoft.com/").unwrap(),
+            Url::parse("https://www.microsoft.com/").unwrap(),
+        ],
+        redirect_hops: Vec::new(),
+        request_headers: std::collections::HashMap::new(),
+        from_cache: false,
+    };
+    p.set_prefetched_document("https://microsoft.com/".to_string(), resp);
+
+    let err = p
+        .navigate("https://microsoft.com/")
+        .await
+        .expect_err("CN geo-redirect must abort before parse/commit when armed");
+    match err {
+        PageError::CnGeoRedirect {
+            requested,
+            landed,
+            redirect_chain,
+        } => {
+            assert_eq!(requested, "https://microsoft.com/");
+            assert_eq!(landed, "https://www.microsoft.com/zh-cn");
+            assert_eq!(
+                redirect_chain,
+                vec![
+                    "https://microsoft.com/",
+                    "https://www.microsoft.com/",
+                    "https://www.microsoft.com/zh-cn",
+                ]
+            );
+        }
+        other => panic!("expected PageError::CnGeoRedirect, got {other:?}"),
+    }
+    assert!(
+        !p.nav_progress().committed(),
+        "aborted CN geo-redirect must not parse HTML or commit the localized page"
+    );
+}

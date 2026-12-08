@@ -148,6 +148,67 @@ pub fn plan_auto_hop_with_initiator(
     }
 }
 
+/// Preserve egress coherence across HTTP redirect hops of a single request.
+///
+/// When an earlier hop of the same request already went via proxy (for example
+/// `microsoft.com` learned as Proxy redirecting `301 -> www.microsoft.com`),
+/// subsequent hops to non-CN, non-`NO_PROXY`, non-direct-rule hosts must stay
+/// on the proxy leg instead of dropping back to a direct CN IP and getting
+/// geo-redirected on hop 1.
+pub fn enforce_redirect_proxy_coherence(
+    url: &str,
+    plan: HopPlan,
+    redirect_via_proxy: bool,
+    is_idempotent: bool,
+    has_auto_proxy: bool,
+) -> HopPlan {
+    if !redirect_via_proxy || !has_auto_proxy {
+        return plan;
+    }
+    let already_proxy = matches!(
+        plan,
+        HopPlan::Single { via_proxy: true }
+            | HopPlan::FailoverOnly {
+                primary_via_proxy: true
+            }
+            | HopPlan::Hedge {
+                primary_via_proxy: true,
+                ..
+            }
+    );
+    if already_proxy {
+        return plan;
+    }
+    if matches!(
+        proxy_mode(),
+        diting_env::routing::ProxyMode::Direct | diting_env::routing::ProxyMode::All
+    ) {
+        return plan;
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            if diting_env::routing::is_no_proxy_host(host)
+                || diting_env::routing::is_cn_direct_host(host)
+            {
+                return plan;
+            }
+        }
+    }
+    if matches!(
+        diting_env::proxy_rules::match_url(url),
+        Some(diting_env::proxy_rules::RuleAction::Direct)
+    ) {
+        return plan;
+    }
+    if is_idempotent {
+        HopPlan::FailoverOnly {
+            primary_via_proxy: true,
+        }
+    } else {
+        HopPlan::Single { via_proxy: true }
+    }
+}
+
 /// True when the URL's query carries a parameter that is typically a
 /// single-use credential, so the request must not be duplicated by a hedge.
 fn looks_single_use(url: &str) -> bool {
@@ -430,6 +491,67 @@ mod tests {
             HopPlan::FailoverOnly {
                 primary_via_proxy: false
             }
+        );
+    }
+
+    #[test]
+    fn redirect_proxy_coherence_keeps_subsequent_foreign_hops_on_proxy() {
+        let direct_plan = HopPlan::FailoverOnly {
+            primary_via_proxy: false,
+        };
+        assert_eq!(
+            enforce_redirect_proxy_coherence(
+                "https://www.microsoft.com/",
+                direct_plan,
+                true,
+                true,
+                true,
+            ),
+            HopPlan::FailoverOnly {
+                primary_via_proxy: true,
+            }
+        );
+        assert_eq!(
+            enforce_redirect_proxy_coherence(
+                "https://www.microsoft.com/api",
+                HopPlan::Single { via_proxy: false },
+                true,
+                false,
+                true,
+            ),
+            HopPlan::Single { via_proxy: true }
+        );
+        // CN domestic and loopback/NO_PROXY targets stay direct.
+        assert_eq!(
+            enforce_redirect_proxy_coherence(
+                "https://www.baidu.com/",
+                direct_plan,
+                true,
+                true,
+                true,
+            ),
+            direct_plan
+        );
+        assert_eq!(
+            enforce_redirect_proxy_coherence(
+                "http://127.0.0.1:8080/next",
+                HopPlan::Single { via_proxy: false },
+                true,
+                true,
+                true,
+            ),
+            HopPlan::Single { via_proxy: false }
+        );
+        // Without a prior proxied hop, the original plan is untouched.
+        assert_eq!(
+            enforce_redirect_proxy_coherence(
+                "https://www.microsoft.com/",
+                direct_plan,
+                false,
+                true,
+                true,
+            ),
+            direct_plan
         );
     }
 }

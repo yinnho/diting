@@ -662,6 +662,7 @@ impl StealthHttpClient {
         let mut method = method;
         let mut body = body;
         let mut content_type = content_type;
+        let mut redirect_pinned_proxy = false;
 
         for _ in 0..20 {
             // Circuit breaker before any work: a host that keeps refusing
@@ -696,9 +697,16 @@ impl StealthHttpClient {
             let hop_plan = if self.proxied_client.is_some() {
                 crate::hedge::HopPlan::Single { via_proxy: true }
             } else {
-                crate::hedge::plan_auto_hop_with_initiator(
+                let base_plan = crate::hedge::plan_auto_hop_with_initiator(
                     current_url.as_str(),
                     subresource_initiator,
+                    is_idempotent,
+                    self.auto_proxied_client.is_some(),
+                );
+                crate::hedge::enforce_redirect_proxy_coherence(
+                    current_url.as_str(),
+                    base_plan,
+                    redirect_pinned_proxy,
                     is_idempotent,
                     self.auto_proxied_client.is_some(),
                 )
@@ -985,12 +993,14 @@ impl StealthHttpClient {
                     )
                     .await
                 } else if is_idempotent {
-                    send_get_with_connection_reset_retry(req, &current_url).await
+                    send_get_with_connection_reset_retry(req, &current_url)
+                        .await
+                        .map(|r| (r, via_proxy))
                 } else {
-                    req.send().await
+                    req.send().await.map(|r| (r, via_proxy))
                 };
-            let resp = match resp {
-                Ok(resp) => {
+            let (resp, actual_via_proxy) = match resp {
+                Ok((resp, actual_via_proxy)) => {
                     crate::progress::mark_response_started();
                     if crate::host_gate::breaker_enabled() {
                         let key = crate::host_gate::gate_key(&current_url);
@@ -999,7 +1009,7 @@ impl StealthHttpClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .record_success(&key);
                     }
-                    resp
+                    (resp, actual_via_proxy)
                 }
                 Err(e) => {
                     if crate::pipeline::should_retry_connect(
@@ -1064,6 +1074,7 @@ impl StealthHttpClient {
                 &mut redirect_hops,
             )? {
                 tracing::info!("stealth redirect {} -> {}", current_url, redirect.next_url);
+                redirect_pinned_proxy |= actual_via_proxy;
                 current_url = redirect.next_url;
                 if redirect.downgrade_to_get {
                     method = diting_wire::Method::GET;

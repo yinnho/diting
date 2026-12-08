@@ -726,6 +726,22 @@ impl Page {
         })?;
         let fetch_ms = t_fetch.elapsed().as_micros();
         self.nav_progress.note_doc_received();
+        if self.abort_on_cn_geo_redirect
+            && diting_env::routing::is_cn_geo_redirect(url.as_str(), response.url.as_str())
+        {
+            let mut redirect_chain: Vec<String> = response
+                .redirected_from
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            redirect_chain.push(response.url.to_string());
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::CnGeoRedirect {
+                requested: url.to_string(),
+                landed: response.url.to_string(),
+                redirect_chain,
+            });
+        }
         let t_parse = std::time::Instant::now();
 
         let log_method = if method.starts_with("POST_MULTIPART:") {

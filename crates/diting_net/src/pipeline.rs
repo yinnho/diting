@@ -80,14 +80,15 @@ pub(crate) fn snapshot_wire_headers(headers: &HeaderMap) -> HashMap<String, Stri
 }
 
 /// Run a dual-leg hedged/failover hop, recording the winning leg's TTFB in the
-/// route table and noting proxy connect failures on error.
+/// route table and noting proxy connect failures on error. Returns the winning
+/// response alongside whether it arrived via the proxy leg.
 pub(crate) async fn run_hedged_hop<F1, F2, MakeBackup>(
     url: &Url,
     hop_plan: crate::hedge::HopPlan,
     via_proxy: bool,
     primary_fut: F1,
     make_backup: MakeBackup,
-) -> Result<diting_wire::Response, diting_wire::Error>
+) -> Result<(diting_wire::Response, bool), diting_wire::Error>
 where
     F1: Future<Output = Result<diting_wire::Response, diting_wire::Error>>,
     F2: Future<Output = Result<diting_wire::Response, diting_wire::Error>>,
@@ -113,7 +114,7 @@ where
                 outcome.via_proxy,
                 outcome.ttfb_ms,
             );
-            Ok(outcome.value)
+            Ok((outcome.value, outcome.via_proxy))
         }
         Err(e) => {
             if via_proxy && (e.is_proxy_connect() || e.is_connect()) {

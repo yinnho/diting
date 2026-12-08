@@ -638,8 +638,14 @@ pub(crate) fn has_embedded_same_origin_iframe(html: &str, page_url: &url::Url) -
 }
 
 enum Tier1Outcome {
-    Served(FetchResponse),
-    Upgrade(Option<diting::diting_net::Response>),
+    Served {
+        response: FetchResponse,
+        via_proxy_rescue: bool,
+    },
+    Upgrade {
+        prefetched: Option<diting::diting_net::Response>,
+        force_proxy: bool,
+    },
 }
 
 /// Tier 1: fetch via plain HTTP and return if the content is sufficient.
@@ -667,8 +673,8 @@ pub async fn http_fetch(
     )
     .await?
     {
-        Tier1Outcome::Served(resp) => Ok(Some(resp)),
-        Tier1Outcome::Upgrade(_) => Ok(None),
+        Tier1Outcome::Served { response, .. } => Ok(Some(response)),
+        Tier1Outcome::Upgrade { .. } => Ok(None),
     }
 }
 
@@ -708,9 +714,47 @@ async fn http_fetch_inner(
         }
     }
 
-    let mut client = HttpClient::with_full_options(jar, proxy, false);
+    let mut client = HttpClient::with_full_options(jar.clone(), proxy, false);
     client.emulate_chrome = true;
-    let resp = client.fetch(&parsed).await.map_err(|e| e.to_string())?;
+    let mut resp = client.fetch(&parsed).await.map_err(|e| e.to_string())?;
+    let mut proxy_rescued = false;
+
+    // CN-IP geo-redirect rescue at Tier 1: if a direct/auto plain-HTTP fetch
+    // of a global URL was redirected to `.cn`, `/zh-cn`, or `/zh-hans` while a
+    // proxy is configured, pin every foreign host along the redirect chain and
+    // immediately re-fetch once via proxy instead of serving or caching the
+    // localized CN response.
+    if !use_proxy
+        && proxy_url.is_some()
+        && diting::routing::is_cn_geo_redirect(url, resp.url.as_str())
+    {
+        tracing::info!(
+            url = %url,
+            landed = %resp.url,
+            "http_fetch: CN geo-redirect detected; retrying through proxy"
+        );
+        crate::server::route_fallback::note_proxy_hosts(
+            std::iter::once(url)
+                .chain(resp.redirected_from.iter().map(url::Url::as_str))
+                .chain(std::iter::once(resp.url.as_str())),
+            true,
+        );
+        let mut proxy_client = HttpClient::with_full_options(jar, proxy_url, false);
+        proxy_client.emulate_chrome = true;
+        resp = proxy_client
+            .fetch(&parsed)
+            .await
+            .map_err(|e| e.to_string())?;
+        proxy_rescued = true;
+        if resp.status == 200 {
+            crate::server::route_fallback::note_proxy_hosts(
+                std::iter::once(url)
+                    .chain(resp.redirected_from.iter().map(url::Url::as_str))
+                    .chain(std::iter::once(resp.url.as_str())),
+                false,
+            );
+        }
+    }
 
     // Non-200 → let Tier 2 try (it handles redirects/challenges differently).
     if resp.status != 200 {
@@ -719,7 +763,10 @@ async fn http_fetch_inner(
             resp.status,
             url
         );
-        return Ok(Tier1Outcome::Upgrade(None));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: None,
+            force_proxy: proxy_rescued,
+        });
     }
 
     // Non-HTML → Tier 1 can't render; defer.
@@ -728,7 +775,10 @@ async fn http_fetch_inner(
             "http_fetch: non-HTML content-type for {}, deferring to Tier 2",
             url
         );
-        return Ok(Tier1Outcome::Upgrade(None));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: None,
+            force_proxy: proxy_rescued,
+        });
     }
 
     // Antispider redirect → defer (Tier 2 has the challenge-bypass logic).
@@ -742,7 +792,10 @@ async fn http_fetch_inner(
             "http_fetch: antispider redirect for {}, deferring to Tier 2",
             url
         );
-        return Ok(Tier1Outcome::Upgrade(None));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: None,
+            force_proxy: proxy_rescued,
+        });
     }
 
     let html = resp.text();
@@ -753,7 +806,10 @@ async fn http_fetch_inner(
             "http_fetch: byte-WAF challenge stub for {}, deferring to Tier 2",
             url
         );
-        return Ok(Tier1Outcome::Upgrade(Some(resp)));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: Some(resp),
+            force_proxy: proxy_rescued,
+        });
     }
 
     // Insufficient (SPA shell / too short) → defer to JS rendering without re-GETting.
@@ -763,7 +819,10 @@ async fn http_fetch_inner(
             html.len(),
             url
         );
-        return Ok(Tier1Outcome::Upgrade(Some(resp)));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: Some(resp),
+            force_proxy: proxy_rescued,
+        });
     }
 
     // Embedded same-origin / srcdoc iframe → Tier 1 never fetches subframes;
@@ -773,7 +832,10 @@ async fn http_fetch_inner(
             "http_fetch: same-origin/srcdoc iframe in {}, deferring to Tier 2",
             url
         );
-        return Ok(Tier1Outcome::Upgrade(Some(resp)));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: Some(resp),
+            force_proxy: proxy_rescued,
+        });
     }
 
     let title = extract_title(&html);
@@ -814,7 +876,10 @@ async fn http_fetch_inner(
             "http_fetch: converted content empty for {}, deferring to Tier 2",
             url
         );
-        return Ok(Tier1Outcome::Upgrade(Some(resp)));
+        return Ok(Tier1Outcome::Upgrade {
+            prefetched: Some(resp),
+            force_proxy: proxy_rescued,
+        });
     }
 
     let (content, truncated) = if max_chars > 0 && content.chars().count() > max_chars {
@@ -842,27 +907,30 @@ async fn http_fetch_inner(
         (clean, report)
     };
 
-    Ok(Tier1Outcome::Served(FetchResponse {
-        url: resp.url.to_string(),
-        title,
-        content,
-        status: Some(resp.status),
-        document_language,
-        truncated,
-        captcha_event,
-        js_extract_result: None,
-        tier: Some("http"),
-        redirected_from: resp.redirected_from.iter().map(|u| u.to_string()).collect(),
-        content_hash: None,
-        changed_since_prev: None,
-        sanitize_report,
-        xhr: Vec::new(),
-        media: collect_media(&html, Some(&resp.url)),
-        // Tier 1 has no engine: the cost knobs forced it ineligible, so
-        // their response fields never exist on this path.
-        layout: None,
-        resources: Vec::new(),
-    }))
+    Ok(Tier1Outcome::Served {
+        response: FetchResponse {
+            url: resp.url.to_string(),
+            title,
+            content,
+            status: Some(resp.status),
+            document_language,
+            truncated,
+            captcha_event,
+            js_extract_result: None,
+            tier: Some("http"),
+            redirected_from: resp.redirected_from.iter().map(|u| u.to_string()).collect(),
+            content_hash: None,
+            changed_since_prev: None,
+            sanitize_report,
+            xhr: Vec::new(),
+            media: collect_media(&html, Some(&resp.url)),
+            // Tier 1 has no engine: the cost knobs forced it ineligible, so
+            // their response fields never exist on this path.
+            layout: None,
+            resources: Vec::new(),
+        },
+        via_proxy_rescue: proxy_rescued,
+    })
 }
 
 /// Extract the outer HTML of the first element matching `selector` using
@@ -958,10 +1026,20 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         let tier1_elapsed_ms = t0.elapsed().as_millis() as u64;
 
         if proxy_url.is_some() && was_direct {
+            let proxy_rescued = matches!(
+                &tier1_res,
+                Ok(Tier1Outcome::Served {
+                    via_proxy_rescue: true,
+                    ..
+                }) | Ok(Tier1Outcome::Upgrade {
+                    force_proxy: true,
+                    ..
+                })
+            );
             if let Some(host) = diting::route_table::host_of(&req.url) {
-                if tier1_res.is_ok() {
+                if tier1_res.is_ok() && !proxy_rescued {
                     diting::route_table::note_direct(&host, true);
-                } else {
+                } else if tier1_res.is_err() {
                     diting::route_table::note_direct(&host, false);
                     diting::route_table::note_proxy_pending(&host);
                 }
@@ -969,19 +1047,26 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         }
 
         match tier1_res {
-            Ok(Tier1Outcome::Served(resp)) => {
+            Ok(Tier1Outcome::Served { response: resp, .. }) => {
                 tracing::info!("smart_fetch: Tier 1 (HTTP) succeeded for {}", req.url);
                 crate::robots::assert_allowed_walk(&resp.url, &resp.redirected_from)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 return Ok(resp);
             }
-            Ok(Tier1Outcome::Upgrade(upgraded_resp)) => {
-                prefetched_doc = upgraded_resp;
+            Ok(Tier1Outcome::Upgrade {
+                prefetched,
+                force_proxy,
+            }) => {
+                prefetched_doc = prefetched;
+                if force_proxy {
+                    req.use_proxy = true;
+                }
                 tracing::info!(
-                    "smart_fetch: Tier 1 deferred {} to Tier 2 (reuse_doc={})",
+                    "smart_fetch: Tier 1 deferred {} to Tier 2 (reuse_doc={}, force_proxy={})",
                     req.url,
-                    prefetched_doc.is_some()
+                    prefetched_doc.is_some(),
+                    force_proxy
                 );
             }
             Err(e) => {

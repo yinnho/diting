@@ -940,7 +940,7 @@ pub(crate) fn dom_cmd_scroll_style(
             let Some(nid) = parse_nid(&arg1) else {
                 return Ok("null".into());
             };
-            mock_box_width_hint(gs, dom, nid)
+            super::mock_box::mock_box_width_hint(gs, dom, nid)
         }
         // Cascaded computed values for one element as a single JSON object,
         // from the same style+layout run as layout_rect — the layer
@@ -1168,259 +1168,20 @@ fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: diting_dom::NodeId) -
     let Some(style) = style else {
         return "null".into();
     };
+    let live_inline = gs.layout_burst_borrowed.get();
     let mut obj = serde_json::Map::with_capacity(3);
     for prop in ["display", "white-space", "text-transform"] {
+        if prop == "display" && live_inline {
+            if let Some(d) = super::mock_box::inline_display_override(dom, nid) {
+                obj.insert("display".to_string(), serde_json::Value::String(d));
+                continue;
+            }
+        }
         if let Some(v) = computed_style_value(&style, prop, cssom_tag.as_deref(), None) {
             obj.insert((*prop).to_string(), serde_json::Value::String(v));
         }
     }
     serde_json::Value::Object(obj).to_string()
-}
-
-#[cfg(feature = "screenshot")]
-fn is_mock_landmark_tag(dom: &DomTree, nid: diting_dom::NodeId) -> bool {
-    dom.with_node(nid, |n| {
-        n.as_element().is_some_and(|e| {
-            matches!(
-                e.local.as_str(),
-                "main"
-                    | "article"
-                    | "section"
-                    | "header"
-                    | "footer"
-                    | "nav"
-                    | "aside"
-                    | "form"
-                    | "table"
-            )
-        })
-    })
-    .unwrap_or(false)
-}
-
-#[cfg(feature = "screenshot")]
-fn layout_parent_skipping_contents(
-    dom: &DomTree,
-    styles: &HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
-    mut cur: diting_dom::NodeId,
-) -> Option<diting_dom::NodeId> {
-    for _ in 0..8 {
-        let p = dom.with_node(cur, |n| n.parent).flatten()?;
-        if !dom.with_node(p, |n| n.is_element()).unwrap_or(false) {
-            return None;
-        }
-        if styles.get(&p).is_some_and(|s| s.display_contents) {
-            cur = p;
-            continue;
-        }
-        return Some(p);
-    }
-    None
-}
-
-#[cfg(feature = "screenshot")]
-fn count_non_inert_element_children(dom: &DomTree, parent: diting_dom::NodeId) -> usize {
-    dom.children(parent)
-        .into_iter()
-        .filter(|&c| {
-            dom.with_node(c, |n| {
-                n.as_element().is_some_and(|e| {
-                    !matches!(
-                        e.local.as_str(),
-                        "script" | "style" | "template" | "noscript"
-                    )
-                })
-            })
-            .unwrap_or(false)
-        })
-        .count()
-}
-
-#[cfg(feature = "screenshot")]
-fn is_horizontal_flex_container(
-    styles: &HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
-    nid: diting_dom::NodeId,
-) -> bool {
-    use diting_css::{Display, FlexDirection};
-    styles.get(&nid).is_some_and(|s| {
-        s.display == Some(Display::Flex)
-            && !matches!(
-                s.flex_direction,
-                Some(FlexDirection::Column | FlexDirection::ColumnReverse)
-            )
-    })
-}
-
-#[cfg(feature = "screenshot")]
-fn is_horizontal_flex_bar_item(
-    dom: &DomTree,
-    styles: &HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
-    nid: diting_dom::NodeId,
-) -> bool {
-    use diting_css::JustifyMode;
-    if is_mock_landmark_tag(dom, nid) {
-        return false;
-    }
-    // A nested horizontal flex container with multiple children (e.g. a tab
-    // strip inside a header bar) is itself a multi-item sub-bar, not a single
-    // leaf item; shrinking it to 100px makes overflow scripts think 0 items fit.
-    if is_horizontal_flex_container(styles, nid) && count_non_inert_element_children(dom, nid) >= 2
-    {
-        return false;
-    }
-    let mut cur = nid;
-    for depth in 0..2 {
-        if styles
-            .get(&cur)
-            .and_then(|s| s.flex_grow)
-            .is_some_and(|g| g > 0.0)
-        {
-            return false;
-        }
-        let Some(p) = layout_parent_skipping_contents(dom, styles, cur) else {
-            return false;
-        };
-        if is_horizontal_flex_container(styles, p) {
-            let n_children = count_non_inert_element_children(dom, p);
-            let distributed = styles.get(&p).is_some_and(|ps| {
-                matches!(
-                    ps.justify_content,
-                    Some(
-                        JustifyMode::SpaceBetween
-                            | JustifyMode::SpaceAround
-                            | JustifyMode::SpaceEvenly
-                    )
-                )
-            });
-            if n_children >= 3 || (n_children == 2 && distributed) {
-                return true;
-            }
-        }
-        if depth == 0
-            && !is_mock_landmark_tag(dom, p)
-            && count_non_inert_element_children(dom, p) == 1
-        {
-            cur = p;
-            continue;
-        }
-        break;
-    }
-    false
-}
-
-#[cfg(feature = "screenshot")]
-fn classify_mock_box_width_inline(
-    dom: &DomTree,
-    styles: &HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
-    nid: diting_dom::NodeId,
-) -> String {
-    if let Some(raw) = dom
-        .with_node(nid, |n| n.get_attribute("style").map(str::to_string))
-        .flatten()
-    {
-        let map = style_property_map(&raw);
-        let clean = |k: &str| {
-            map.get(k).map(|v| {
-                v.trim()
-                    .to_ascii_lowercase()
-                    .trim_end_matches("!important")
-                    .trim()
-                    .to_string()
-            })
-        };
-        if let Some(d) = clean("display") {
-            if d.starts_with("inline") || d == "contents" || d == "none" {
-                return "shrink".into();
-            }
-        }
-        let is_oof = matches!(clean("position").as_deref(), Some("absolute" | "fixed"));
-        let width_auto = matches!(clean("width").as_deref(), None | Some("" | "auto"));
-        let left_auto = matches!(clean("left").as_deref(), None | Some("" | "auto"));
-        let right_auto = matches!(clean("right").as_deref(), None | Some("" | "auto"));
-        let is_float = matches!(clean("float").as_deref(), Some("left" | "right"));
-        let is_table_cell = clean("display").as_deref() == Some("table-cell");
-        if width_auto
-            && ((is_oof && (left_auto || right_auto)) || is_float || is_table_cell)
-            && !is_mock_landmark_tag(dom, nid)
-        {
-            return "shrink".into();
-        }
-    }
-    if is_horizontal_flex_bar_item(dom, styles, nid) {
-        return "shrink".into();
-    }
-    "null".into()
-}
-
-#[cfg(feature = "screenshot")]
-fn classify_mock_box_width(
-    dom: &DomTree,
-    styles: &HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
-    nid: diting_dom::NodeId,
-) -> String {
-    use diting_css::{Display, FloatSide, Length, PositionMode};
-    let Some(style) = styles.get(&nid) else {
-        return classify_mock_box_width_inline(dom, styles, nid);
-    };
-    let is_pure_inline = style.display == Some(Display::Inline) && !style.display_inline_list_item;
-    if style.display_contents || style.display == Some(Display::None) || is_pure_inline {
-        return "shrink".into();
-    }
-    if let Some(Length::Px(px)) = style.width {
-        if px > 0.0 && px.is_finite() {
-            return format!("{px}");
-        }
-    }
-    // CSS 2.1 §10.3.5 (floats), §10.3.7 (absolutely/fixed positioned without
-    // opposing left+right insets), and §17.5.2 (table-cell) all shrink-to-fit
-    // when `width: auto` (excluding page-level landmarks).
-    let width_is_auto = matches!(style.width, None | Some(Length::Auto));
-    let left_is_auto = matches!(style.left, None | Some(Length::Auto));
-    let right_is_auto = matches!(style.right, None | Some(Length::Auto));
-    let not_landmark = !is_mock_landmark_tag(dom, nid);
-    let oof_shrink_to_fit = matches!(
-        style.position,
-        Some(PositionMode::Absolute | PositionMode::Fixed)
-    ) && width_is_auto
-        && (left_is_auto || right_is_auto)
-        && not_landmark;
-    let float_or_cell_shrink = width_is_auto
-        && not_landmark
-        && (matches!(style.float_side, Some(FloatSide::Left | FloatSide::Right))
-            || style.display == Some(Display::TableCell));
-    if style.display == Some(Display::InlineBlock)
-        || style.display_inline_flex
-        || style.display_inline_grid
-        || style.display_inline_table
-        || style.display_inline_list_item
-        || oof_shrink_to_fit
-        || float_or_cell_shrink
-        || is_horizontal_flex_bar_item(dom, styles, nid)
-    {
-        return "shrink".into();
-    }
-    "block".into()
-}
-
-#[cfg(feature = "screenshot")]
-fn mock_box_width_hint(gs: &JsState, dom: &DomTree, nid: diting_dom::NodeId) -> String {
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
-    if gs.layout_policy.uses_real_layout() {
-        let guard = gs.layout_cache.borrow();
-        guard
-            .as_ref()
-            .filter(|(e, _)| *e == epoch)
-            .map(|(_, run)| classify_mock_box_width(dom, &run.2, nid))
-            .unwrap_or_else(|| "null".into())
-    } else {
-        let guard = gs.style_cache.borrow();
-        guard
-            .as_ref()
-            .filter(|(e, _)| *e == epoch)
-            .map(|(_, styles)| classify_mock_box_width(dom, styles, nid))
-            .unwrap_or_else(|| "null".into())
-    }
 }
 
 /// Inline style string as an effective property map (lowercased names,

@@ -890,13 +890,19 @@ impl HttpClient {
         // A `Fetch.continueRequest` body override, owned because the wire
         // body itself is a borrow of the caller's buffer.
         let mut body_override: Option<Vec<u8>> = None;
+        let mut redirect_pinned_proxy = false;
         for _redirect_count in 0..max_redirects {
             // Route picked up front: the via-proxy flag also drives the
             // route-following Accept-Language below.
             let is_idempotent = matches!(method, Method::GET | Method::HEAD);
             let subresource_initiator = (!is_navigation).then_some(referrer).flatten();
             let (hop_plan, route_client, backup_client, via_proxy) = self
-                .plan_and_clients_for(&current_url, subresource_initiator, is_idempotent)
+                .plan_and_clients_for(
+                    &current_url,
+                    subresource_initiator,
+                    redirect_pinned_proxy,
+                    is_idempotent,
+                )
                 .await;
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, platform) = derive_client_hints(&ua);
@@ -1235,10 +1241,10 @@ impl HttpClient {
                     &current_url,
                 )
                 .await;
-            let resp = match send_res {
-                Ok(resp) => {
+            let (resp, actual_via_proxy) = match send_res {
+                Ok((resp, actual_via_proxy)) => {
                     crate::progress::mark_response_started();
-                    resp
+                    (resp, actual_via_proxy)
                 }
                 Err(e) => {
                     drop(_in_flight);
@@ -1313,6 +1319,7 @@ impl HttpClient {
                 &mut redirects,
                 &mut redirect_hops,
             )? {
+                redirect_pinned_proxy |= actual_via_proxy;
                 current_url = redirect.next_url;
                 if redirect.downgrade_to_get {
                     method = Method::GET;

@@ -989,6 +989,10 @@ pub(super) fn display_none_rust(
     let raw = call_global(tc, global, "_domRaw", &[op_s.into(), s1.into(), s2.into()])
         .and_then(|v| Local::<v8::String>::try_from(v).ok())
         .map(|s| s.to_rust_string_lossy(tc));
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return false;
+    }
     match raw.as_deref() {
         Some(s) if !s.is_empty() && s != "null" => s.contains("\"display\":\"none\""),
         _ => inline_style_display_is_none(tc, global, el),

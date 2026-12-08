@@ -150,6 +150,38 @@ pub(super) fn note_proxy_fallback_started(url: &str, pending: impl FnOnce(&str))
     }
 }
 
+/// Collect every distinct non-CN-direct, non-`NO_PROXY` host appearing across
+/// a navigation's requested URL, redirect hops, and landed URL.
+pub(super) fn proxy_pinnable_hosts<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut hosts = Vec::new();
+    for url in urls {
+        let Some(host) = diting::route_table::host_of(url) else {
+            continue;
+        };
+        if diting::routing::is_no_proxy_host(&host) || diting::routing::is_cn_direct_host(&host) {
+            continue;
+        }
+        if seen.insert(host.clone()) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// Pin every distinct foreign host along a navigation's redirect chain to
+/// proxy in `route_table` — either pending (when bailing out of a direct leg)
+/// or won (after the proxy retry leg succeeds).
+pub(crate) fn note_proxy_hosts<'a>(urls: impl IntoIterator<Item = &'a str>, pending: bool) {
+    for host in proxy_pinnable_hosts(urls) {
+        if pending {
+            diting::route_table::note_proxy_pending(&host);
+        } else {
+            diting::route_table::note_proxy_win(&host);
+        }
+    }
+}
+
 /// Wait-pump discriminator, evaluated on the live page: how many
 /// `<script src>` and `link[rel~=stylesheet]` elements still have no
 /// completed `resource` performance entry. The bail decision does NOT
@@ -294,9 +326,14 @@ pub(super) async fn proxy_retry_pair(
             ));
         }
     }
-    if let Some(h) = diting::route_table::host_of(&req.url) {
-        diting::route_table::note_proxy_win(&h);
-    }
+    let landed = page2.url();
+    let chain = page2.inner.navigation_record().redirect_chain;
+    note_proxy_hosts(
+        std::iter::once(req.url.as_str())
+            .chain(std::iter::once(landed.as_str()))
+            .chain(chain.iter().map(String::as_str)),
+        false,
+    );
     Ok((page2, browser2))
 }
 
@@ -612,5 +649,17 @@ mod tests {
             lens.contains("\"entries\":[]"),
             "a cancelled fetch phase pushes no resource timings: {lens}"
         );
+    }
+
+    #[test]
+    fn proxy_pinnable_hosts_pins_redirect_targets_and_skips_cn_or_loopback() {
+        let hosts = super::proxy_pinnable_hosts([
+            "https://microsoft.com/",
+            "https://www.microsoft.com/",
+            "https://www.microsoft.com/zh-cn",
+            "https://www.microsoft.cn/",
+            "http://127.0.0.1:8080/health",
+        ]);
+        assert_eq!(hosts, vec!["microsoft.com", "www.microsoft.com"]);
     }
 }

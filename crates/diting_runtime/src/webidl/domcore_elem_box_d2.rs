@@ -174,7 +174,12 @@ fn el_scroll_extent(
     let cmd = v8_str(tc, "scroll_extent");
     let a1 = v8_str(tc, &ni.to_string());
     let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])?;
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return None;
+    }
+    let raw = raw?;
     let arr_v = if raw.is_string() {
         let rs = raw.to_string(tc)?;
         v8::json::parse(tc, rs)?
@@ -229,12 +234,16 @@ fn query_mock_box_width(
     let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
         .and_then(|v| v.to_string(tc))
         .map(|s| s.to_rust_string_lossy(tc));
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return MockBoxWidth::Unknown;
+    }
     match raw.as_deref() {
         Some("shrink") => MockBoxWidth::Shrink,
         Some("block") => MockBoxWidth::Block,
         Some("null") | None => MockBoxWidth::Unknown,
         Some(num) => match num.parse::<f64>() {
-            Ok(px) if px > 0.0 && px.is_finite() => MockBoxWidth::Explicit(px),
+            Ok(px) if px >= 0.0 && px.is_finite() => MockBoxWidth::Explicit(px),
             _ => MockBoxWidth::Unknown,
         },
     }
@@ -310,7 +319,12 @@ fn query_layout_rect_fast(
     let cmd = v8_str(tc, "layout_rect");
     let a1 = v8_str(tc, &nid.to_string());
     let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])?;
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return None;
+    }
+    let raw = raw?;
     if let Ok(s) = Local::<v8::String>::try_from(raw) {
         return parse_rect4_str(&s.to_rust_string_lossy(tc));
     }
@@ -486,6 +500,9 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     match args.data().int32_value(scope).unwrap_or(0) {
@@ -681,6 +698,9 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     set_prop(scope, global, "__diting_click_target", this.into());
@@ -829,6 +849,9 @@ unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
     let this = args.this();
     if !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
         rv.set_bool(false);
@@ -929,6 +952,9 @@ unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
     let this = args.this();
     let arg = args.get(0);
     let global = scope.get_current_context().global(scope);
@@ -1030,6 +1056,9 @@ unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
     let this = args.this();
     let x = args.get(0);
     let (left, top) = if !x.is_null() && x.is_object() {
@@ -1086,6 +1115,9 @@ unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
     let this = args.this();
     let x = args.get(0);
     let (dl_v, dt_v) = if !x.is_null() && x.is_object() {

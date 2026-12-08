@@ -11,8 +11,8 @@ use super::fetch_facts::{
 };
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
-    note_direct_navigation_outcome, note_proxy_fallback_started, proxy_retry_pair,
-    remaining_retry_nav_ms, starve_bail_ms, wait_for_load_or_deadline,
+    note_direct_navigation_outcome, note_proxy_fallback_started, note_proxy_hosts,
+    proxy_retry_pair, remaining_retry_nav_ms, starve_bail_ms, wait_for_load_or_deadline,
 };
 use crate::browser::Browser;
 use crate::page::Page;
@@ -275,6 +275,8 @@ async fn navigate_with_recovery(
     );
     page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     page.inner.set_pump_task_watchdog_ms(Some(8_000));
+    page.inner
+        .set_abort_on_cn_geo_redirect(proxy_configured && !req.use_proxy);
     if req.layout {
         page.inner
             .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
@@ -314,42 +316,67 @@ async fn navigate_with_recovery(
     };
 
     if let Err(e) = nav_result {
-        let msg = e.to_string();
-        if msg.contains("document committed") {
-            tracing::warn!(url = %req.url, "fetch: navigation deadline after commit; reading live page");
-            note_direct_navigation_outcome(&req.url, direct_leg, true);
-            if starve_ms > 0 {
-                wait_for_load_or_deadline(
-                    &mut page,
-                    started + std::time::Duration::from_millis(nav_ceiling_ms),
-                )
-                .await;
-            }
-        } else if starve_ms > 0 && direct_leg && nav_deadline_hit_before_commit(&msg) {
-            tracing::info!(url = %req.url, "fetch: direct leg starved before commit; retrying through proxy");
-            let cause =
-                format!("direct navigation starved {starve_ms}ms before the document committed");
+        if let crate::error::Error::CnGeoRedirect {
+            landed,
+            redirect_chain,
+            ..
+        } = e
+        {
+            note_proxy_hosts(
+                std::iter::once(req.url.as_str())
+                    .chain(std::iter::once(landed.as_str()))
+                    .chain(redirect_chain.iter().map(String::as_str)),
+                true,
+            );
+            tracing::info!(
+                url = %req.url,
+                landed = %landed,
+                "fetch: pre-parse CN geo-redirect detected; retrying through proxy immediately"
+            );
+            let cause = format!("direct leg geo-redirected to {landed}");
             (page, browser) =
-                failover_to_proxy(page, browser, req, direct_leg, true, &cause, started).await?;
+                failover_to_proxy(page, browser, req, direct_leg, false, &cause, started).await?;
             direct_leg = false;
         } else {
-            note_direct_navigation_outcome(&req.url, direct_leg, false);
-            let transport = msg.contains("Connect")
-                || msg.contains("TimedOut")
-                || msg.contains("timed out")
-                || msg.contains("Connection refused")
-                || msg.contains("SendRequest")
-                || msg.contains("error sending request")
-                || msg.contains("upstream proxy");
-            if transport && !req.use_proxy && proxy_configured {
-                tracing::info!(url = %req.url, "fetch: direct transport error; retrying through proxy");
-                let cause = format!("direct navigation failed ({msg})");
+            let msg = e.to_string();
+            if msg.contains("document committed") {
+                tracing::warn!(url = %req.url, "fetch: navigation deadline after commit; reading live page");
+                note_direct_navigation_outcome(&req.url, direct_leg, true);
+                if starve_ms > 0 {
+                    wait_for_load_or_deadline(
+                        &mut page,
+                        started + std::time::Duration::from_millis(nav_ceiling_ms),
+                    )
+                    .await;
+                }
+            } else if starve_ms > 0 && direct_leg && nav_deadline_hit_before_commit(&msg) {
+                tracing::info!(url = %req.url, "fetch: direct leg starved before commit; retrying through proxy");
+                let cause = format!(
+                    "direct navigation starved {starve_ms}ms before the document committed"
+                );
                 (page, browser) =
-                    failover_to_proxy(page, browser, req, direct_leg, false, &cause, started)
+                    failover_to_proxy(page, browser, req, direct_leg, true, &cause, started)
                         .await?;
                 direct_leg = false;
             } else {
-                return Err(e.into());
+                note_direct_navigation_outcome(&req.url, direct_leg, false);
+                let transport = msg.contains("Connect")
+                    || msg.contains("TimedOut")
+                    || msg.contains("timed out")
+                    || msg.contains("Connection refused")
+                    || msg.contains("SendRequest")
+                    || msg.contains("error sending request")
+                    || msg.contains("upstream proxy");
+                if transport && !req.use_proxy && proxy_configured {
+                    tracing::info!(url = %req.url, "fetch: direct transport error; retrying through proxy");
+                    let cause = format!("direct navigation failed ({msg})");
+                    (page, browser) =
+                        failover_to_proxy(page, browser, req, direct_leg, false, &cause, started)
+                            .await?;
+                    direct_leg = false;
+                } else {
+                    return Err(e.into());
+                }
             }
         }
     } else {
@@ -357,17 +384,22 @@ async fn navigate_with_recovery(
     }
 
     // CN-IP geo-redirect rescue: an auto/direct leg requested a non-CN URL and
-    // was 30x'd to `.cn`, `/zh-cn`, or `/zh-hans`. Retry through the proxy when
-    // budget remains; if the caller's timeout budget is already nearly spent,
-    // sentence the host to proxy for future calls while keeping the committed page.
+    // was redirected (e.g. via JS `location.replace`) to `.cn`, `/zh-cn`, or
+    // `/zh-hans`. Retry through the proxy when budget remains; if the caller's
+    // timeout budget is already nearly spent, sentence the hosts along the
+    // redirect chain to proxy for future calls while keeping the committed page.
     if proxy_configured
         && !req.use_proxy
         && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
     {
         let landed = page.url();
-        note_proxy_fallback_started(&req.url, |host| {
-            diting::route_table::note_proxy_pending(host);
-        });
+        let chain = page.inner.navigation_record().redirect_chain;
+        note_proxy_hosts(
+            std::iter::once(req.url.as_str())
+                .chain(std::iter::once(landed.as_str()))
+                .chain(chain.iter().map(String::as_str)),
+            true,
+        );
         if remaining_retry_nav_ms(started, req.timeout_ms).is_ok() {
             tracing::info!(url = %req.url, landed = %landed, "fetch: CN geo-redirect detected; retrying through proxy");
             let cause = format!("direct leg geo-redirected to {landed}");

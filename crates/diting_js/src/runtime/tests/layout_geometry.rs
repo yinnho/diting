@@ -2034,3 +2034,118 @@ fn round30_mock_layout_floated_and_table_cell_shrink_to_fit() {
         "table-cell auto width shrinks: {res}"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn round41_mock_layout_flex_none_and_split_header_converge() {
+    let nav_items: String = [
+        "US",
+        "World",
+        "Politics",
+        "Business",
+        "Health",
+        "Entertainment",
+        "Style",
+        "Travel",
+        "Sports",
+        "Science",
+        "Climate",
+        "Weather",
+        "Games",
+        "More News",
+    ]
+    .iter()
+    .map(|lbl| format!("<div class='nav-item'><a href='#'>{lbl}</a></div>"))
+    .collect();
+    // Pad >600 nodes so Mock burst cooldown also exercises live inline `display: none`.
+    let filler: String = (0..650).map(|i| format!("<p>item {i}</p>")).collect();
+    let html = format!(
+        "<html><head><style>\
+         .hdr {{ display: flex; justify-content: space-between; width: 1200px; padding: 0 16px; }}\
+         .hdr-left {{ display: flex; flex: none; align-items: center; }}\
+         .hdr-right {{ display: flex; align-items: center; }}\
+         .hdr-nav {{ display: contents; }}\
+         .hdr-nav-list {{ display: contents; }}\
+         .hidden {{ display: none; }}\
+         .dd {{ position: absolute; display: none; }}\
+         </style></head><body>\
+         <div id='hdr' class='hdr'>\
+           <div id='left' class='hdr-left'>\
+             <button id='menu'><svg width='24' height='24'></svg></button>\
+             <button class='hidden'>Close</button>\
+             <div id='logo'><a href='/'>Logo</a></div>\
+             <nav class='hdr-nav'><div id='navlist' class='hdr-nav-list'>{nav_items}</div></nav>\
+           </div>\
+           <div id='right' class='hdr-right'>\
+             <a href='#'>Watch</a>\
+             <a href='#'>Listen</a>\
+             <a href='#'>Live TV</a>\
+             <button><svg width='20' height='20'></svg></button>\
+             <div><button>Sign in</button><div class='dd'><span>Hidden Dropdown Text Very Long</span></div></div>\
+           </div>\
+         </div>\
+         {filler}\
+         </body></html>"
+    );
+    let mut rt = setup_runtime(&html);
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const hdr = document.getElementById('hdr');
+                const left = document.getElementById('left');
+                const right = document.getElementById('right');
+                const menu = document.getElementById('menu');
+                const logo = document.getElementById('logo');
+                const list = document.getElementById('navlist');
+                const containerW = hdr.getBoundingClientRect().width;
+                const rightW = right.getBoundingClientRect().width;
+                const initialLeftW = left.getBoundingClientRect().width;
+                const maxW = containerW - 32 - rightW - menu.getBoundingClientRect().width - logo.getBoundingClientRect().width;
+                let u = initialLeftW;
+                let iters = 0;
+                const items = Array.from(list.querySelectorAll('.nav-item'));
+                while (u > maxW && iters < 50) {
+                    const idx = items.length - 1 - iters;
+                    if (idx >= 0) items[idx].style.display = 'none';
+                    u = left.getBoundingClientRect().width;
+                    iters++;
+                }
+                const lastHiddenRectW = items[items.length - 1].getBoundingClientRect().width;
+                for (const c of Array.from(left.querySelectorAll('*'))) {
+                    if (c.parentElement === left || c.classList.contains('nav-item')) {
+                        c.style.display = 'none';
+                    }
+                }
+                const emptyLeftW = left.getBoundingClientRect().width;
+                return { containerW, rightW, initialLeftW, maxW, finalLeftW: u, iters, lastHiddenRectW, emptyLeftW };
+            })()"#,
+        )
+        .unwrap();
+    let right_w = res["rightW"].as_f64().unwrap_or(0.0);
+    let max_w = res["maxW"].as_f64().unwrap_or(0.0);
+    let iters = res["iters"].as_i64().unwrap_or(99);
+    let final_left_w = res["finalLeftW"].as_f64().unwrap_or(9999.0);
+    assert!(
+        right_w > 100.0 && right_w < 500.0,
+        "sibling flex cluster must size to visible content instead of 1260px: {res}"
+    );
+    assert!(
+        max_w > 400.0,
+        "available left nav width must stay positive: {res}"
+    );
+    assert!(
+        iters > 0 && iters <= 14 && final_left_w <= max_w,
+        "Priority+ overflow loop must run and converge cleanly without spinning: {res}"
+    );
+    assert_eq!(
+        res["lastHiddenRectW"],
+        serde_json::json!(0),
+        "live inline display:none must report 0 width even during burst cooldown: {res}"
+    );
+    assert_eq!(
+        res["emptyLeftW"],
+        serde_json::json!(0),
+        "flex:none container with all children hidden must collapse to 0px: {res}"
+    );
+}

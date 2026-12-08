@@ -254,6 +254,8 @@ mod fetch_ops;
 #[cfg(feature = "screenshot")]
 mod hover_reveal;
 mod layout_run;
+#[cfg(feature = "screenshot")]
+mod mock_box;
 mod nav;
 mod script_start;
 mod security_ops;
