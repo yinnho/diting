@@ -774,7 +774,13 @@ fn compute_styles_impl(
                 outer_selectors.push(sel);
             }
         }
-        let outer_sets = tree.rule_match_sets_outer_document(&outer_selectors);
+        let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> = match (gated, css_key)
+        {
+            (None, Some(key)) => {
+                tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
+            }
+            _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
+        };
         let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
             Vec::with_capacity(shadow_ranges.len());
         for (start, end, roots) in shadow_ranges {
@@ -1015,6 +1021,31 @@ pub fn compute_styles_shadow_scoped(
     gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
     viewport: (f32, f32),
 ) -> HashMap<NodeId, diting_css::ComputedStyle> {
+    compute_styles_shadow_scoped_cached(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        transitions,
+        shadow_ranges,
+        gated,
+        viewport,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_shadow_scoped_cached(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    transitions: &[diting_css::CssTransition],
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
+    gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+    viewport: (f32, f32),
+    css_key: Option<u64>,
+) -> HashMap<NodeId, diting_css::ComputedStyle> {
     compute_styles_impl(
         tree,
         rules,
@@ -1025,7 +1056,7 @@ pub fn compute_styles_shadow_scoped(
         gated,
         shadow_ranges,
         viewport,
-        None,
+        css_key,
     )
 }
 

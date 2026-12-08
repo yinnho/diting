@@ -14,13 +14,24 @@ use super::rule_compile::selector_has_slotted;
 use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 impl DomTree {
     /// Outer-document stylesheet matching (W3C CSS Scoping Module Level 1 §3.1):
     /// blocks non-`::part(...)` rules from matching inside shadow trees while
     /// preserving light-tree matching and `::part(...)` / `exportparts` matching.
     pub fn rule_match_sets_outer_document(&self, rule_selectors: &[&str]) -> RuleMatchSets {
         let index = self.compile_rule_index(rule_selectors);
-        let probe_ids = self.match_probe_all_ids();
+        let probe_ids = if index.has_part_rules {
+            self.match_probe_all_ids()
+        } else {
+            self.descendants(self.document())
+        };
         let mut hits: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
         let mut pseudo_hits: HashMap<usize, [Vec<(usize, u32)>; 2]> = HashMap::new();
         self.probe_elements_into_scoped(&index, probe_ids, true, &mut hits, &mut pseudo_hits);
@@ -45,6 +56,16 @@ impl DomTree {
         rule_selectors: &[&str],
     ) -> RuleMatchSets {
         let index = self.compile_rule_index(rule_selectors);
+        let host_rules: Vec<usize> = rule_selectors
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, sel)| contains_ascii_ci(sel, b":host").then_some(ri))
+            .collect();
+        let slotted_rules: Vec<usize> = rule_selectors
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, sel)| contains_ascii_ci(sel, b"::slotted").then_some(ri))
+            .collect();
         let quirks_mode = self.selector_quirks_mode();
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut hits: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
@@ -56,7 +77,9 @@ impl DomTree {
             };
             let host_el = DomElement::new(self, host_id);
             // 1. Featureless host probe (`:host`, `:host(...)`, `:host-context(...)`).
-            if self.with_node(host_id, |n| n.is_element()).unwrap_or(false) {
+            if !host_rules.is_empty()
+                && self.with_node(host_id, |n| n.is_element()).unwrap_or(false)
+            {
                 let mut ctx = MatchingContext::new(
                     MatchingMode::Normal,
                     None,
@@ -67,7 +90,8 @@ impl DomTree {
                 );
                 ctx.with_shadow_host(Some(host_el), |ctx| {
                     ctx.with_featureless(true, |ctx| {
-                        for (ri, rule) in index.rules.iter().enumerate() {
+                        for &ri in &host_rules {
+                            let rule = &index.rules[ri];
                             if let Some(list) = rule.plain.as_ref() {
                                 if let Some(spec) =
                                     matched_shadow_specificity(list, host_el, ctx, false)
@@ -201,6 +225,9 @@ impl DomTree {
 
             // 3. Slotted light-tree elements assigned to `<slot>`s inside `sr`
             //    (`::slotted(...)` selectors only).
+            if slotted_rules.is_empty() {
+                continue;
+            }
             let mut slotted_els: Vec<NodeId> = Vec::new();
             for slot_id in self.slots_in_shadow_root(sr) {
                 if let Some(assigned) = self.assigned_nodes(slot_id) {
@@ -224,7 +251,8 @@ impl DomTree {
                     MatchingForInvalidation::No,
                 );
                 ctx.with_shadow_host(Some(host_el), |ctx| {
-                    for (ri, rule) in index.rules.iter().enumerate() {
+                    for &ri in &slotted_rules {
+                        let rule = &index.rules[ri];
                         if let Some(list) = rule.plain.as_ref() {
                             if let Some(spec) = matched_shadow_specificity(list, sl_el, ctx, true) {
                                 record_hit(hits.entry(ri).or_default(), sl_id.index(), spec);
@@ -299,4 +327,62 @@ fn matched_shadow_specificity(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{parse_html, ShadowRootMode};
+
+    #[test]
+    fn round32_outer_document_incremental_matches_full_and_shadow_filters_host_slotted() {
+        let dom = parse_html(
+            r#"<html><body>
+                <div id="light" class="item">Light</div>
+                <x-card id="host" class="active"><span slot="title" class="sl">Slotted</span></x-card>
+            </body></html>"#,
+        );
+        let host = dom.query_selector("#host").unwrap().unwrap();
+        let light = dom.query_selector("#light").unwrap().unwrap();
+        let slotted = dom.query_selector("span.sl").unwrap().unwrap();
+        let sr = dom.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let frag =
+            parse_html(r#"<p part="label" class="item inner">Inner</p><slot name="title"></slot>"#);
+        let p_src = frag.query_selector("p").unwrap().unwrap();
+        let slot_src = frag.query_selector("slot").unwrap().unwrap();
+        let p = dom.new_node(frag.get_node(p_src).unwrap().data);
+        let slot = dom.new_node(frag.get_node(slot_src).unwrap().data);
+        dom.append_child(sr, p);
+        dom.append_child(sr, slot);
+
+        // 1. Outer-document incremental without ::part rules skips shadow descendants cleanly.
+        let rules_no_part = [".item", ".active", ".extra"];
+        let full0 = dom.rule_match_sets_outer_document(&rules_no_part);
+        let inc0 = dom.rule_match_sets_outer_document_incremental(&rules_no_part, 101);
+        assert_eq!(*inc0, full0);
+        assert_eq!(inc0.hits.get(&0).map(|v| v.len()), Some(1));
+        assert_eq!(inc0.hits[&0][0].0, light.index());
+
+        // Mutate light DOM and verify incremental stays bit-for-bit identical to fresh full match.
+        dom.set_attribute_noted(light, "class", "item extra");
+        let inc1 = dom.rule_match_sets_outer_document_incremental(&rules_no_part, 101);
+        let full1 = dom.rule_match_sets_outer_document(&rules_no_part);
+        assert_eq!(*inc1, full1);
+        assert_eq!(inc1.hits.get(&2).map(|v| v.len()), Some(1));
+
+        // 2. Outer-document incremental WITH ::part(...) still reaches shadow part elements.
+        let rules_with_part = [".item", "x-card::part(label)"];
+        let inc_part = dom.rule_match_sets_outer_document_incremental(&rules_with_part, 202);
+        let full_part = dom.rule_match_sets_outer_document(&rules_with_part);
+        assert_eq!(*inc_part, full_part);
+        assert_eq!(inc_part.hits.get(&1).map(|v| v.len()), Some(1));
+        assert_eq!(inc_part.hits[&1][0].0, p.index());
+
+        // 3. Shadow-root matching with :host + ::slotted pre-filters matches accurately.
+        let shadow_rules = [":host(.active)", ".inner", "::slotted(.sl)", ".unused"];
+        let s_sets = dom.rule_match_sets_for_shadow_roots(&[sr], &shadow_rules);
+        assert_eq!(s_sets.hits.get(&0).map(|v| v[0].0), Some(host.index()));
+        assert_eq!(s_sets.hits.get(&1).map(|v| v[0].0), Some(p.index()));
+        assert_eq!(s_sets.hits.get(&2).map(|v| v[0].0), Some(slotted.index()));
+        assert!(!s_sets.hits.contains_key(&3));
+    }
 }

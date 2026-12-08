@@ -316,7 +316,7 @@ fn wrap_impl<'s>(
             } else {
                 let mint = get_prop(scope, global, "__diting_ctorMint")
                     .unwrap_or_else(|| v8::undefined(scope).into());
-                intrinsic_dom_ctor(scope, global, 1, "DocumentFragment")
+                intrinsic_dom_ctor(scope, global, 3, "DocumentFragment")
                     .and_then(|c| c.new_instance(scope, &[mint, nid]))
                     .map(Into::into)
             }

@@ -18,7 +18,7 @@ use super::domcore_elem_d2::install_element;
 use super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY;
 use super::domcore_node_d2::{
     cb_dom_nid_ctor, dom_checked, install_node_and_chardata, is_native_shadow_root,
-    mark_native_shadow_root, nid_val,
+    mark_native_shadow_root, nid_val, wrap_node,
 };
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
@@ -163,8 +163,27 @@ unsafe extern "C" fn cb_frag_clone_node(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
     let deep = args.get(0).boolean_value(scope);
     let global = scope.get_current_context().global(scope);
+    let a1 = nid_val(scope, this);
+    if !a1.is_null_or_undefined() {
+        let dv = v8_str(scope, if deep { "true" } else { "false" });
+        if let Some(cn_s) = dom_checked(scope, global, "clone_node", a1, Some(dv.into())) {
+            let cn_num = cn_s.number_value(scope).unwrap_or(f64::NAN);
+            if cn_num.is_finite() && cn_num >= 0.0 {
+                let nv = v8::Number::new(scope, cn_num);
+                let c = wrap_node(scope, global, nv.into());
+                if deep && c.boolean_value(scope) {
+                    let bf = v8::Boolean::new(scope, false);
+                    let _ =
+                        call_global(scope, global, "__upgradeCustomElementsIn", &[c, bf.into()]);
+                }
+                rv.set(c);
+                return;
+            }
+        }
+    }
     let Some(doc) =
         get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -176,8 +195,8 @@ unsafe extern "C" fn cb_frag_clone_node(info: *const FunctionCallbackInfo) {
         return;
     };
     if deep {
-        if let Some(kids) = get_prop(scope, args.this(), "childNodes")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(kids) =
+            get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let len = get_prop(scope, kids, "length")
                 .and_then(|v| v.uint32_value(scope))

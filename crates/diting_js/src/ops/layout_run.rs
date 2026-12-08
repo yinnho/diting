@@ -326,7 +326,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             }
             all_kf.extend(parsed_shadow.1.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
-        let out = diting_layout::compute_styles_shadow_scoped(
+        let out = diting_layout::compute_styles_shadow_scoped_cached(
             dom,
             &all_rules,
             &all_kf,
@@ -335,6 +335,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             &shadow_ranges,
             None,
             (viewport_width, viewport_height),
+            Some(light_css_key),
         );
         scoped_rules = Some(ScopedCascadeRules {
             rules: all_rules,

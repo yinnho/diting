@@ -1469,4 +1469,32 @@ mod tests {
             assert!(md.contains(want), "expected {want:?} in: {md}");
         }
     }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn round32_aria_hidden_tiny_low_opacity_probe_suppressed() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><head><style>\
+            .probe { position: absolute; width: 1px; height: 1px; opacity: 0.01; }\
+            .visible-card { opacity: 0.9; }\
+            .aria-only { position: relative; opacity: 0.5; }\
+            </style></head><body>\
+            <div class='probe' aria-hidden='true'>Test: css-probe-leak</div>\
+            <div class='probe'>NonAriaTinyVisible</div>\
+            <div class='aria-only' aria-hidden='true'>VisibleBadge</div>\
+            <main><p class='visible-card'>Real Store Content</p></main>\
+            </body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .expect("navigate");
+        let md = page.export_rendered_markdown(None);
+        assert!(
+            !md.contains("css-probe-leak"),
+            "1px x 1px opacity<=0.01 aria-hidden probe must be suppressed: {md}"
+        );
+        assert!(
+            md.contains("Real Store Content") && md.contains("VisibleBadge"),
+            "normal visible content must remain intact: {md}"
+        );
+    }
 }

@@ -380,16 +380,37 @@ impl Page {
             }
         }
 
+        // Deduplicate classic external `<script src>` network fetches by
+        // `(full_url, script_rt)` while preserving exact per-element HTML5
+        // execution order, SRI/CSP validation, and load-event dispatch: each
+        // duplicate tag shares the single downloaded body (and consumes the
+        // preload entry once) instead of issuing redundant wire requests.
+        let mut dedup_tasks: Vec<(Vec<usize>, String, diting_net::ResourceType)> =
+            Vec::with_capacity(fetch_tasks.len());
+        let mut dedup_key_idx: std::collections::HashMap<
+            (String, diting_net::ResourceType),
+            usize,
+        > = std::collections::HashMap::new();
+        for (idx, url, script_rt) in fetch_tasks {
+            if let Some(&slot) = dedup_key_idx.get(&(url.clone(), script_rt)) {
+                dedup_tasks[slot].0.push(idx);
+            } else {
+                let slot = dedup_tasks.len();
+                dedup_key_idx.insert((url.clone(), script_rt), slot);
+                dedup_tasks.push((vec![idx], url, script_rt));
+            }
+        }
+
         let transport = self.subresource_transport();
         let doc_referrer = self.url.as_ref().map(|u| u.to_string());
         let mut started: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> =
-            Vec::with_capacity(fetch_tasks.len());
-        let fetch_futures: Vec<_> = fetch_tasks
+            Vec::with_capacity(dedup_tasks.len());
+        let fetch_futures: Vec<_> = dedup_tasks
             .iter()
-            .map(|(idx, url, script_rt)| {
+            .map(|(indices, url, script_rt)| {
                 let transport = transport.clone();
                 let url = url.clone();
-                let idx = *idx;
+                let indices = indices.clone();
                 let script_rt = *script_rt;
                 let doc_referrer = doc_referrer.clone();
                 let preloaded = self.preloaded_scripts.remove(&(url.clone(), script_rt));
@@ -411,7 +432,7 @@ impl Page {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs_f64() * 1000.0)
                                 .unwrap_or(0.0);
-                            return Some((idx, url, resp, Some((rt_start_ms, dur_ms)), None));
+                            return Some((indices, url, resp, Some((rt_start_ms, dur_ms)), None));
                         }
                     }
                     if parsed.scheme() == "data" {
@@ -439,7 +460,7 @@ impl Page {
                             request_headers: std::collections::HashMap::new(),
                             from_cache: false,
                         };
-                        return Some((idx, url, resp, None, None));
+                        return Some((indices, url, resp, None, None));
                     }
                     let rt_t0 = std::time::Instant::now();
                     let (fetched, intercept_row_id) = transport
@@ -453,7 +474,7 @@ impl Page {
                                 .unwrap_or(0.0);
                             let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
                             Some((
-                                idx,
+                                indices,
                                 url,
                                 resp,
                                 Some((rt_start_ms, dur_ms)),
@@ -481,16 +502,18 @@ impl Page {
         // SPA as same-origin `<script async>` — cutting those at 400ms kills
         // app boot)? Only cross-site `<script async>` trackers/widgets fall
         // under ASYNC_ONLY_GRACE.
-        let blocking: Vec<bool> = fetch_tasks
+        let blocking: Vec<bool> = dedup_tasks
             .iter()
-            .map(|(idx, url, _)| {
-                let s = &all_to_execute[*idx];
-                !(s.src.is_some() && s.is_async)
-                    || self.url.as_ref().is_some_and(|doc_url| {
-                        url::Url::parse(url)
-                            .ok()
-                            .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
-                    })
+            .map(|(indices, url, _)| {
+                let same_site = self.url.as_ref().is_some_and(|doc_url| {
+                    url::Url::parse(url)
+                        .ok()
+                        .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
+                });
+                indices.iter().any(|&idx| {
+                    let s = &all_to_execute[idx];
+                    !(s.src.is_some() && s.is_async) || same_site
+                })
             })
             .collect();
         let fetch_futures: Vec<_> = fetch_futures
@@ -599,30 +622,37 @@ impl Page {
         let mut intercept_ids: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
         let mut script_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
-        for (idx, url, resp, rt, intercept_id) in fetch_results.into_iter().flatten() {
-            if let Some(intercept_id) = intercept_id {
-                intercept_ids.insert(idx, intercept_id);
-            }
+        for (indices, url, resp, rt, intercept_id) in fetch_results.into_iter().flatten() {
             // Script bodies: only the HTTP Content-Type charset matters
             // (no in-band meta-charset for JS).
             let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-            // #126: real per-script timing — only wire fetches carry a
-            // sample, and the blocking posture comes from the element
-            // itself (defer/async scripts don't block the parser).
-            if let Some((start_ms, dur_ms)) = rt {
-                let s = all_to_execute.get(idx);
-                script_timings.push(diting_js::ops::ResourceTimingRecord {
-                    name: url.clone(),
-                    initiator: "script",
-                    start_epoch_ms: start_ms,
-                    duration_ms: dur_ms,
-                    status: resp.status,
-                    body_size: resp.body.len(),
-                    render_blocking: !s
-                        .is_some_and(|s| s.src.is_some() && (s.is_defer || s.is_async)),
-                });
+            let total_refs = indices.len();
+            for (pos, idx) in indices.into_iter().enumerate() {
+                if let Some(ref iid) = intercept_id {
+                    intercept_ids.insert(idx, iid.clone());
+                }
+                // #126: real per-script timing — only wire fetches carry a
+                // sample, and the blocking posture comes from the element
+                // itself (defer/async scripts don't block the parser).
+                if let Some((start_ms, dur_ms)) = rt {
+                    let s = all_to_execute.get(idx);
+                    script_timings.push(diting_js::ops::ResourceTimingRecord {
+                        name: url.clone(),
+                        initiator: "script",
+                        start_epoch_ms: start_ms,
+                        duration_ms: dur_ms,
+                        status: resp.status,
+                        body_size: resp.body.len(),
+                        render_blocking: !s
+                            .is_some_and(|s| s.src.is_some() && (s.is_defer || s.is_async)),
+                    });
+                }
+                if pos + 1 == total_refs {
+                    fetched.insert(idx, (url, code, resp));
+                    break;
+                }
+                fetched.insert(idx, (url.clone(), code.clone(), resp.clone()));
             }
-            fetched.insert(idx, (url, code, resp));
         }
         if let Some(js) = &mut self.js {
             js.push_resource_timings(script_timings);

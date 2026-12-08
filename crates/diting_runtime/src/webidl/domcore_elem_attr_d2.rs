@@ -393,12 +393,14 @@ pub(super) unsafe extern "C" fn cb_el_has_attrs(info: *const FunctionCallbackInf
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let cmd = v8_str(scope, "attribute_names");
+    let cmd = v8_str(scope, "has_attributes");
     let nid = nid_val(scope, args.this());
-    let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
+    let Some(res) = call_global(scope, global, "_dom", &[cmd.into(), nid]) else {
         return;
     };
-    let non_empty = Local::<v8::Array>::try_from(res).is_ok_and(|a| a.length() > 0);
+    let non_empty = res
+        .to_string(scope)
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "1");
     rv.set_bool(non_empty);
 }
 

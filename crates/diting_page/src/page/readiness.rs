@@ -616,6 +616,22 @@ impl Page {
         }
     }
 
+    fn rendered_snapshot_key(&mut self) -> (u64, u64, u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let dom_epoch = self.dom_epoch();
+        let layout_rev = self.layout_rev();
+        let dom_layout_epoch = self.with_dom(|d| d.layout_epoch()).unwrap_or(0);
+        let (_, frame_map) = self.collect_frame_map_and_base(true);
+        let mut frame_entries: Vec<(u32, u32, usize)> = frame_map
+            .iter()
+            .map(|(fid, emb)| (fid.raw(), emb.doc_node.raw(), emb.base_url.len()))
+            .collect();
+        frame_entries.sort_unstable();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        frame_entries.hash(&mut hasher);
+        (dom_epoch, layout_rev, dom_layout_epoch, hasher.finish())
+    }
+
     async fn wait_for_rendered_output(
         &mut self,
         max_budget: Duration,
@@ -624,6 +640,7 @@ impl Page {
         let started = Instant::now();
         let mut redirect_hops = 0usize;
         let mut prev_output: Option<String> = None;
+        let mut prev_snapshot_key: Option<(u64, u64, u64, u64)> = None;
         let mut unchanged_slices = 0u32;
         loop {
             if started.elapsed() < max_budget
@@ -632,30 +649,44 @@ impl Page {
                     .await
             {
                 prev_output = None;
+                prev_snapshot_key = None;
                 unchanged_slices = 0;
             }
-            let output = extract(self);
-            let output_grew = prev_output
-                .as_deref()
-                .is_some_and(|prev| output.len() > prev.len());
-            if !output.trim().is_empty() && prev_output.as_deref() == Some(output.as_str()) {
-                unchanged_slices = unchanged_slices.saturating_add(1);
+            let cur_key = self.rendered_snapshot_key();
+            let output_grew = if prev_snapshot_key == Some(cur_key) && prev_output.is_some() {
+                if prev_output.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    unchanged_slices = unchanged_slices.saturating_add(1);
+                }
+                false
             } else {
-                prev_output = Some(output.clone());
-                unchanged_slices = 0;
-            }
+                let output = extract(self);
+                let grew = prev_output
+                    .as_deref()
+                    .is_some_and(|prev| output.len() > prev.len());
+                if !output.trim().is_empty() && prev_output.as_deref() == Some(output.as_str()) {
+                    unchanged_slices = unchanged_slices.saturating_add(1);
+                } else {
+                    prev_output = Some(output);
+                    unchanged_slices = 0;
+                }
+                prev_snapshot_key = Some(cur_key);
+                grew
+            };
             let elapsed = started.elapsed();
             if elapsed >= max_budget {
-                return output;
+                return prev_output.unwrap_or_default();
             }
-            let mut signals = self.probe_readiness_signals(&output, unchanged_slices >= 2);
+            let output_ref = prev_output.as_deref().unwrap_or("");
+            let mut signals = self.probe_readiness_signals(output_ref, unchanged_slices >= 2);
             signals.output_grew = output_grew;
             match decide_readiness(signals, elapsed) {
-                ReadinessDecision::Ready | ReadinessDecision::GraceExpired => return output,
+                ReadinessDecision::Ready | ReadinessDecision::GraceExpired => {
+                    return prev_output.unwrap_or_default();
+                }
                 ReadinessDecision::Wait(reason) => {
                     let rem_ms = max_budget.saturating_sub(started.elapsed()).as_millis() as u64;
                     if rem_ms == 0 {
-                        return output;
+                        return prev_output.unwrap_or_default();
                     }
                     tracing::debug!(
                         reason,
@@ -1414,6 +1445,103 @@ mod tests {
                 .as_str(),
             Some("HydratedAfter450ms"),
             "DomStable must wait for 450ms post-load timer instead of exiting in 0ms"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn round32_dedups_duplicate_classic_script_fetches_and_caches_unchanged_readiness_output()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let script_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_srv = Arc::clone(&script_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_for_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/dup.js" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "application/javascript",
+                                "window.__runs = (window.__runs || 0) + 1;",
+                            )
+                        }
+                        _ => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><head>\
+                             <script src='/dup.js'></script>\
+                             <script src='/dup.js'></script>\
+                             </head><body><main id='m'><p>Short</p></main>\
+                             <script>setTimeout(function(){document.getElementById('m').innerHTML='<p>'+'Hydrated '.repeat(200)+'</p>';}, 350);</script>\
+                             </body></html>",
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "r32-dedup-cache".into(),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+        ));
+        let mut page = Page::new("r32-page".into(), ctx);
+        page.navigate(&format!("http://127.0.0.1:{port}/"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            page.evaluate("window.__runs").as_f64(),
+            Some(2.0),
+            "both duplicate classic <script src> tags must execute in document order"
+        );
+        assert_eq!(
+            script_hits.load(Ordering::SeqCst),
+            1,
+            "duplicate classic <script src> tags must issue only one wire fetch"
+        );
+
+        let extract_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&extract_calls);
+        let out = page
+            .wait_for_rendered_output(Duration::from_millis(1_500), move |p| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                p.export_rendered_markdown(None)
+            })
+            .await;
+        assert!(
+            out.contains("Hydrated"),
+            "readiness wait must still pick up DOM mutation after timer fires: {out}"
+        );
+        assert!(
+            extract_calls.load(Ordering::SeqCst) <= 3,
+            "unchanged snapshot ticks must reuse cached output (got {} calls)",
+            extract_calls.load(Ordering::SeqCst)
         );
 
         server.abort();

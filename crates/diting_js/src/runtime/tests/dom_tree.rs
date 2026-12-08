@@ -1581,3 +1581,59 @@ fn template_inner_html_and_import_node_preserve_table_parts() {
         })
     );
 }
+
+#[test]
+fn round32_has_attributes_and_fragment_clone_upgrades_custom_elements() {
+    let mut rt = setup_runtime("<html><body><div id='host'></div></body></html>");
+    let v = rt
+        .evaluate(
+            r##"(() => {
+                let upgrades = 0;
+                class XBadge extends HTMLElement {
+                    constructor() { super(); upgrades++; }
+                }
+                customElements.define('x-badge', XBadge);
+
+                const empty = document.createElement('span');
+                const h0 = empty.hasAttributes();
+                empty.setAttribute('data-k', '1');
+                const h1 = empty.hasAttributes();
+                empty.removeAttribute('data-k');
+                const h2 = empty.hasAttributes();
+                empty.setAttributeNS('urn:ns', 'p:x', 'v');
+                const h3 = empty.hasAttributes();
+
+                const tpl = document.createElement('template');
+                tpl.innerHTML = '<!--c--><div class="wrap"><x-badge data-id="7">Hi</x-badge></div><template><em>nested</em></template>';
+                const shallow = tpl.content.cloneNode(false);
+                const cloned = document.importNode(tpl.content, true);
+                const badge = cloned.querySelector('x-badge');
+                const nestedTpl = cloned.querySelector('template');
+
+                return {
+                    hasAttrs: [h0, h1, h2, h3],
+                    shallowLen: shallow.childNodes.length,
+                    isFrag: cloned instanceof DocumentFragment,
+                    firstIsComment: cloned.firstChild && cloned.firstChild.nodeType === 8,
+                    badgeUpgraded: badge instanceof XBadge,
+                    badgeAttr: badge ? badge.getAttribute('data-id') : null,
+                    upgrades,
+                    nestedText: nestedTpl && nestedTpl.content ? nestedTpl.content.textContent : null,
+                };
+            })()"##,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "hasAttrs": [false, true, false, true],
+            "shallowLen": 0,
+            "isFrag": true,
+            "firstIsComment": true,
+            "badgeUpgraded": true,
+            "badgeAttr": "7",
+            "upgrades": 1,
+            "nestedText": "nested",
+        })
+    );
+}

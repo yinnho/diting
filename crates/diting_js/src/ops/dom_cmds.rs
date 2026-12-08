@@ -520,6 +520,15 @@ pub(crate) fn dom_cmd_attr_state(
             });
             serde_json::to_string(&ns).unwrap_or("null".into())
         }
+        "has_attributes" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let has = dom
+                .with_node(NodeId::new(nid), |n| {
+                    n.attrs().is_some_and(|a| !a.is_empty())
+                })
+                .unwrap_or(false);
+            if has { "1" } else { "0" }.to_string()
+        }
         "attribute_names" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let names: Vec<String> = dom

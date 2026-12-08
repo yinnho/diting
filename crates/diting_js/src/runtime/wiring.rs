@@ -709,7 +709,13 @@ impl MarkdownStyle {
             own_visibility: s.visibility_declared,
             hides_contents: content_visibility_applies
                 && s.content_visibility == Some(ContentVisibility::Hidden),
-            opacity_zero: s.opacity.is_some_and(|o| o <= 0.0),
+            opacity_zero: s.opacity.is_some_and(|o| {
+                o <= 0.0
+                    || (o <= 0.01
+                        && out_of_flow_positioned
+                        && is_tiny(s.width)
+                        && is_tiny(s.height))
+            }),
             visually_clipped: (out_of_flow_positioned
                 && is_tiny(s.width)
                 && is_tiny(s.height)

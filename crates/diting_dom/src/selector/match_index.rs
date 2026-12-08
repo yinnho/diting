@@ -213,6 +213,20 @@ impl DomTree {
                 after: hashes_for(r.routing.as_ref().and_then(|rt| rt.after.as_ref())),
             })
             .collect();
+        let has_part_rules = rules.iter().any(|r| {
+            r.plain
+                .as_ref()
+                .is_some_and(|l| l.slice().iter().any(selector_has_part))
+                || r.routing.as_ref().is_some_and(|rt| {
+                    rt.before
+                        .as_ref()
+                        .is_some_and(|l| l.slice().iter().any(selector_has_part))
+                        || rt
+                            .after
+                            .as_ref()
+                            .is_some_and(|l| l.slice().iter().any(selector_has_part))
+                })
+        });
         RuleIndex {
             specificity: rules.iter().map(|r| r.specificity).collect(),
             rules,
@@ -223,6 +237,7 @@ impl DomTree {
             by_tag,
             unkeyed,
             quirks,
+            has_part_rules,
             dep_class,
             dep_id,
             dep_attr,
@@ -265,6 +280,14 @@ impl DomTree {
         let mut anc_bloom = AncestorBloom::new();
         let mut candidates: Vec<usize> = Vec::new();
         for desc_id in probe_ids {
+            if isolate_outer_shadow
+                && !index.has_part_rules
+                && DomElement::new(self, desc_id)
+                    .containing_shadow_host()
+                    .is_some()
+            {
+                continue;
+            }
             candidates.clear();
             let raw_parent = self.with_node(desc_id, |n| {
                 let name = n.as_element()?;
@@ -428,6 +451,27 @@ impl DomTree {
         rule_selectors: &[&str],
         css_key: u64,
     ) -> Arc<RuleMatchSets> {
+        self.rule_match_sets_incremental_scoped(rule_selectors, css_key, false)
+    }
+
+    /// Incremental outer-document stylesheet matching (W3C CSS Scoping L1 §3.1):
+    /// identical to [`Self::rule_match_sets_outer_document`], while persisting the
+    /// compiled [`RuleIndex`] and live hit sets in [`MatchCacheBox`] across DOM
+    /// mutations on pages with Shadow DOM.
+    pub fn rule_match_sets_outer_document_incremental(
+        &self,
+        rule_selectors: &[&str],
+        css_key: u64,
+    ) -> Arc<RuleMatchSets> {
+        self.rule_match_sets_incremental_scoped(rule_selectors, css_key, true)
+    }
+
+    fn rule_match_sets_incremental_scoped(
+        &self,
+        rule_selectors: &[&str],
+        css_key: u64,
+        isolate_outer_shadow: bool,
+    ) -> Arc<RuleMatchSets> {
         let trace = std::env::var("DITING_MATCH_TRACE").is_ok();
         let dirty = self.take_match_dirty();
         let will_rebuild = dirty.full
@@ -435,13 +479,14 @@ impl DomTree {
             || (dirty.roots.len() + dirty.purge_roots.len()).saturating_mul(4)
                 > self.node_slot_count();
         let cache = match self.take_match_cache() {
-            // Same rule list (whatever the key says): reuse as-is.
+            // Same rule list & isolation posture: reuse as-is.
             Some(cache)
-                if cache
-                    .selectors
-                    .iter()
-                    .map(String::as_str)
-                    .eq(rule_selectors.iter().copied()) =>
+                if cache.isolate_outer_shadow == isolate_outer_shadow
+                    && cache
+                        .selectors
+                        .iter()
+                        .map(String::as_str)
+                        .eq(rule_selectors.iter().copied()) =>
             {
                 cache
             }
@@ -454,18 +499,30 @@ impl DomTree {
             // set_quirks stamps a full re-probe. When the dirty flags already
             // guarantee a full rebuild immediately below, skip the fresh-rule
             // probe so we do not match the whole document twice.
-            Some(cache) => {
-                self.remap_match_cache(cache, rule_selectors, css_key, trace, will_rebuild)
-            }
-            None => {
-                // First run: full build against fresh
-                // buckets, then park the result for the next sync.
+            Some(cache) if cache.isolate_outer_shadow == isolate_outer_shadow => self
+                .remap_match_cache(
+                    cache,
+                    rule_selectors,
+                    css_key,
+                    trace,
+                    will_rebuild,
+                    isolate_outer_shadow,
+                ),
+            Some(_) | None => {
+                // First run (or isolation-posture switch): full build against
+                // fresh buckets, then park the result for the next sync.
                 let index = self.compile_rule_index(rule_selectors);
                 let mut hits = HashMap::new();
                 let mut pseudo_hits = HashMap::new();
-                self.probe_elements_into(
+                let probe_ids = if isolate_outer_shadow && !index.has_part_rules {
+                    self.descendants(self.document())
+                } else {
+                    self.match_probe_all_ids()
+                };
+                self.probe_elements_into_scoped(
                     &index,
-                    self.match_probe_all_ids(),
+                    probe_ids,
+                    isolate_outer_shadow,
                     &mut hits,
                     &mut pseudo_hits,
                 );
@@ -476,6 +533,7 @@ impl DomTree {
                 });
                 self.set_match_cache(MatchCacheBox {
                     selectors: rule_selectors.iter().map(|s| s.to_string()).collect(),
+                    isolate_outer_shadow,
                     index,
                     sets: sets.clone(),
                 });
@@ -497,9 +555,15 @@ impl DomTree {
             LAST_SYNC_SCOPED.with(|c| c.set(None));
             let mut hits = HashMap::new();
             let mut pseudo_hits = HashMap::new();
-            tree.probe_elements_into(
+            let probe_ids = if isolate_outer_shadow && !cache.index.has_part_rules {
+                tree.descendants(tree.document())
+            } else {
+                tree.match_probe_all_ids()
+            };
+            tree.probe_elements_into_scoped(
                 &cache.index,
-                tree.match_probe_all_ids(),
+                probe_ids,
+                isolate_outer_shadow,
                 &mut hits,
                 &mut pseudo_hits,
             );
@@ -698,7 +762,13 @@ impl DomTree {
                 affected.len()
             );
         }
-        self.probe_elements_into(cache_index, attached, &mut sets.hits, &mut sets.pseudo_hits);
+        self.probe_elements_into_scoped(
+            cache_index,
+            attached,
+            isolate_outer_shadow,
+            &mut sets.hits,
+            &mut sets.pseudo_hits,
+        );
         if !affected.is_empty() {
             // The re-match stays inside the mutations' zone instead of the
             // whole document, with the zone shape chosen per rule by which
@@ -710,6 +780,7 @@ impl DomTree {
             // matches elements other than the subject; slots, shadow, `&`),
             // and state/live windows, re-match document-wide, as does any
             // zone that grew to the document.
+            #[allow(clippy::too_many_arguments)]
             fn reprobe_rules(
                 tree: &DomTree,
                 src_rules: &[CompiledRule],
@@ -718,6 +789,7 @@ impl DomTree {
                 document_wide: bool,
                 zone_seen: &[bool],
                 zone_ids: &[NodeId],
+                isolate_outer_shadow: bool,
             ) {
                 if rules.is_empty() {
                     return;
@@ -749,13 +821,19 @@ impl DomTree {
                     tree.assemble_rule_index(rules.iter().map(|&r| src_rules[r].clone()).collect());
                 let mut sub_hits = HashMap::new();
                 let mut sub_pseudo = HashMap::new();
-                tree.probe_elements_into(
-                    &sub,
-                    if document_wide {
-                        tree.match_probe_all_ids()
+                let probe_ids = if document_wide {
+                    if isolate_outer_shadow && !sub.has_part_rules {
+                        tree.descendants(tree.document())
                     } else {
-                        zone_ids.to_vec()
-                    },
+                        tree.match_probe_all_ids()
+                    }
+                } else {
+                    zone_ids.to_vec()
+                };
+                tree.probe_elements_into_scoped(
+                    &sub,
+                    probe_ids,
+                    isolate_outer_shadow,
                     &mut sub_hits,
                     &mut sub_pseudo,
                 );
@@ -963,7 +1041,16 @@ impl DomTree {
                     dirty.parent_zones.len(),
                 );
             }
-            reprobe_rules(self, &cache_index.rules, &mut sets, &wide, true, &[], &[]);
+            reprobe_rules(
+                self,
+                &cache_index.rules,
+                &mut sets,
+                &wide,
+                true,
+                &[],
+                &[],
+                isolate_outer_shadow,
+            );
             reprobe_rules(
                 self,
                 &cache_index.rules,
@@ -972,6 +1059,7 @@ impl DomTree {
                 false,
                 &elem_seen,
                 &elem_ids,
+                isolate_outer_shadow,
             );
             reprobe_rules(
                 self,
@@ -981,6 +1069,7 @@ impl DomTree {
                 false,
                 &subtree_seen,
                 &subtree_ids,
+                isolate_outer_shadow,
             );
             reprobe_rules(
                 self,
@@ -990,6 +1079,7 @@ impl DomTree {
                 false,
                 &parent_seen,
                 &parent_ids,
+                isolate_outer_shadow,
             );
             reprobe_rules(
                 self,
@@ -999,6 +1089,7 @@ impl DomTree {
                 false,
                 &parent_sub_seen,
                 &parent_sub_ids,
+                isolate_outer_shadow,
             );
             #[cfg(test)]
             LAST_SYNC_SCOPED.with(|c| {
@@ -1065,6 +1156,7 @@ impl DomTree {
         css_key: u64,
         trace: bool,
         skip_probe: bool,
+        isolate_outer_shadow: bool,
     ) -> MatchCacheBox {
         let mut old_pos: HashMap<&str, usize> = HashMap::with_capacity(old.selectors.len());
         for (i, sel) in old.selectors.iter().enumerate() {
@@ -1106,9 +1198,15 @@ impl DomTree {
                 self.assemble_rule_index(fresh.iter().map(|&j| index.rules[j].clone()).collect());
             let mut sub_hits = HashMap::new();
             let mut sub_pseudo = HashMap::new();
-            self.probe_elements_into(
+            let probe_ids = if isolate_outer_shadow && !sub.has_part_rules {
+                self.descendants(self.document())
+            } else {
+                self.match_probe_all_ids()
+            };
+            self.probe_elements_into_scoped(
                 &sub,
-                self.match_probe_all_ids(),
+                probe_ids,
+                isolate_outer_shadow,
                 &mut sub_hits,
                 &mut sub_pseudo,
             );
@@ -1126,6 +1224,7 @@ impl DomTree {
         }
         MatchCacheBox {
             selectors: rule_selectors.iter().map(|s| s.to_string()).collect(),
+            isolate_outer_shadow,
             sets: Arc::new(RuleMatchSets {
                 hits,
                 specificity: index.specificity.clone(),
@@ -1203,6 +1302,7 @@ pub(crate) struct RuleIndex {
     pub(super) by_tag: HashMap<String, Vec<usize>>,
     pub(super) unkeyed: Vec<usize>,
     pub(super) quirks: bool,
+    pub(super) has_part_rules: bool,
     /// Rule-scoped invalidation tables (see [`RuleDeps`]): lowercased
     /// class/id/attribute-name keys to the rules that read them, plus the
     /// structural, state and wild rule lists.
@@ -1229,6 +1329,7 @@ pub(crate) struct MatchCacheBox {
     /// The selector texts `index` was compiled from, rule order — the
     /// remap across css changes keys on exact string equality.
     selectors: Vec<String>,
+    isolate_outer_shadow: bool,
     index: RuleIndex,
     /// Shared with the handle the last sync handed out: when the caller
     /// drops its handle before the next sync (the style run's shape), the

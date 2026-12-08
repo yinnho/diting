@@ -635,6 +635,69 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                 return;
             }
 
+            if let Some(root_nid_v) = get_prop(scope, root, "_nid").filter(|v| v.is_number()) {
+                let root_nid = root_nid_v.number_value(scope).unwrap_or(-1.0) as i64;
+                let cmd = v8_str(scope, "shadow_including_elements");
+                let star = v8_str(scope, "*");
+                if let Some(nids_arr) = call_global(
+                    scope,
+                    global,
+                    "_domParse",
+                    &[cmd.into(), root_nid_v, star.into()],
+                )
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for i in 0..nids_arr.length() {
+                        let Some(nv) = nids_arr.get_index(scope, i) else {
+                            continue;
+                        };
+                        let nid = nv.number_value(scope).unwrap_or(0.0) as i64;
+                        if !include_root && nid == root_nid {
+                            continue;
+                        }
+                        let Some(el) = call_global(scope, global, "_wrapEl", &[nv])
+                            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        let Some(ln) = get_prop(scope, el, "localName") else {
+                            continue;
+                        };
+                        let Some(cls) = call_method(scope, reg, "get", &[ln]) else {
+                            continue;
+                        };
+                        if !cls.boolean_value(scope) {
+                            continue;
+                        }
+                        let (up, conn) = ce_get(scope, global, nid);
+                        if !up {
+                            if let Some(ce) = ce_obj {
+                                let _ =
+                                    call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
+                            }
+                        } else if !conn
+                            && get_prop(scope, el, "isConnected")
+                                .map(|v| v.boolean_value(scope))
+                                .unwrap_or(false)
+                        {
+                            ce_set(scope, global, nid, true, true, None);
+                            if get_prop(scope, el, "connectedCallback")
+                                .map(|v| v.is_function())
+                                .unwrap_or(false)
+                            {
+                                v8::tc_scope!(let tc, scope);
+                                let _ = call_method(tc, el, "connectedCallback", &[]);
+                                if tc.has_caught() {
+                                    tc.reset();
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
             let mut queue: Vec<Local<v8::Object>> = Vec::new();
             if include_root {
                 queue.push(root);
