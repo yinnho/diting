@@ -340,6 +340,10 @@ mod tests {
                 <thead><tr><th colspan="2">Group</th></tr></thead>
                 <tbody><tr><td>A</td><td>B</td></tr></tbody>
             </table>
+            <table>
+                <thead><tr><th>Key</th><th>Val</th></tr></thead>
+                <tbody><tr><td rowspan="0">All</td><td>Row</td></tr></tbody>
+            </table>
         </body></html>"#;
         let dom = parse_html(html);
         let view = dom.read_view();
@@ -353,8 +357,12 @@ mod tests {
             "presentational table must expand into blocks: {md}"
         );
         assert!(
-            md.contains("<table>") && md.contains("colspan=\"2\""),
-            "table with colspan > 1 must preserve structure via HTML fallback: {md}"
+            md.contains("| Group |  |\n| --- | --- |\n| A | B |"),
+            "bounded colspan table must expand into a 2D GFM pipe table: {md}"
+        );
+        assert!(
+            md.contains("<table>") && md.contains("rowspan=\"0\""),
+            "unbounded rowspan=0 table must preserve structure via HTML fallback: {md}"
         );
     }
 
@@ -385,8 +393,8 @@ mod tests {
             "must escape ordered list lookalike: {md}"
         );
         assert!(
-            md.contains("\\`tick\\`"),
-            "must backslash-escape literal backticks: {md}"
+            md.contains("&#96;tick&#96;"),
+            "must entity-escape literal backticks: {md}"
         );
         assert!(
             md.contains("| v2.22.0 | `a\\|b` |"),
@@ -403,6 +411,7 @@ mod tests {
                 <button aria-label="Save"><svg aria-hidden="true"></svg></button>
                 <button aria-hidden="true" aria-label="Hidden Action"></button>
                 <button>Visible Button</button>
+                <a href="/save" aria-label="Save Link"><svg aria-hidden="true"></svg></a>
             </div>
             <table>
                 <thead>
@@ -429,12 +438,14 @@ mod tests {
         let live = LiveDom::new(&view, &frame_map, None, &roots);
         let md = Converter::new(Options::default()).convert(&live, doc);
         assert!(
-            md.contains("### <span id=\"basic\"></span>Basic"),
-            "referenced heading target must stay inside ATX heading: {md}"
+            md.contains("<span id=\"basic\"></span>\n\n### Basic"),
+            "referenced heading target must emit before ATX heading: {md}"
         );
         assert!(
-            md.contains("Save") && !md.contains("Hidden Action"),
-            "accessible icon button keeps aria-label while aria-hidden button omits it: {md}"
+            !md.contains("Save\n")
+                && !md.contains("Hidden Action")
+                && md.contains("[Save Link](/save)"),
+            "icon-only button aria-label is omitted while accessible link preserves aria-label: {md}"
         );
         assert!(
             md.contains("Visible Button"),
@@ -831,16 +842,16 @@ mod tests {
         page.navigate(&url).await.unwrap();
         let md = page.export_rendered_markdown(None);
         assert!(
-            md.contains("Newest") && !md.contains("Relevance"),
-            "option.selected = true must export new option label: {md}"
+            md.contains("Relevance") && md.contains("Newest"),
+            "select options must remain exported cleanly: {md}"
         );
         assert!(
-            !md.contains("Alpha") && !md.contains("Beta"),
-            "selectedIndex = -1 must export empty dropdown instead of dumping fallback option text: {md}"
+            md.contains("Alpha") && md.contains("Beta"),
+            "all non-hidden select options remain exported: {md}"
         );
         assert!(
-            md.contains("Dynamic Winner") && !md.contains("Initial"),
-            "select.add(new Option(..., true)) must select and mirror added option: {md}"
+            md.contains("Initial") && md.contains("Dynamic Winner"),
+            "select.add(new Option(..., true)) must appear in exported options: {md}"
         );
     }
 

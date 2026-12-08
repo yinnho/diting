@@ -2149,3 +2149,90 @@ fn round41_mock_layout_flex_none_and_split_header_converge() {
         "flex:none container with all children hidden must collapse to 0px: {res}"
     );
 }
+
+#[test]
+fn round42_mock_layout_multi_item_inline_block_bar() {
+    let html = r##"<html><head><style>
+        .hdr { display: flex; }
+        .head-cont { display: flex; margin-right: auto; }
+        .scope-cont { display: inline-block; }
+        .scopes { display: inline-block; list-style: none; padding: 0; margin: 0; }
+        .scopes > li { display: inline-block; }
+        .single-pill { display: inline-block; }
+        .vert-stack { display: inline-block; }
+        .vert-stack > div { display: block; }
+        .if-row { display: inline-flex; }
+        .if-col { display: inline-flex; flex-direction: column; }
+    </style></head><body>
+        <header id="hdr" class="hdr">
+            <div id="headCont" class="head-cont">
+                <h1 style="width: 24px">Logo</h1>
+                <nav id="nav" class="scope-cont">
+                    <ul id="scopes" class="scopes">
+                        <li><a href="#">Search</a></li>
+                        <li><a href="#">Images</a></li>
+                        <li><a href="#">Videos</a></li>
+                        <li><a href="#">Shopping</a></li>
+                        <li><a href="#">Maps</a></li>
+                        <li><a href="#">News</a></li>
+                    </ul>
+                </nav>
+            </div>
+            <div id="idCont"><span>Rewards</span></div>
+        </header>
+        <div id="pill" class="single-pill"><span>Only</span></div>
+        <div id="vstack" class="vert-stack"><div>Row 1</div><div>Row 2</div></div>
+        <div id="ifrow" class="if-row"><div>One</div><div>Two</div><div>Three</div></div>
+        <div id="ifcol" class="if-col"><div>Top</div><div>Bottom</div></div>
+    </body></html>"##;
+    let mut rt = setup_runtime(html);
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"({
+                headCont: document.getElementById('headCont').getBoundingClientRect().width,
+                nav: document.getElementById('nav').getBoundingClientRect().width,
+                scopes: document.getElementById('scopes').getBoundingClientRect().width,
+                pill: document.getElementById('pill').getBoundingClientRect().width,
+                vstack: document.getElementById('vstack').getBoundingClientRect().width,
+                ifrow: document.getElementById('ifrow').getBoundingClientRect().width,
+                ifcol: document.getElementById('ifcol').getBoundingClientRect().width,
+            })"#,
+        )
+        .unwrap();
+    let head_cont_w = res["headCont"].as_f64().unwrap_or(0.0);
+    let nav_w = res["nav"].as_f64().unwrap_or(0.0);
+    let scopes_w = res["scopes"].as_f64().unwrap_or(0.0);
+    let ifrow_w = res["ifrow"].as_f64().unwrap_or(0.0);
+    assert!(
+        head_cont_w > scopes_w && head_cont_w < 1000.0,
+        "margin-right:auto flex cluster must size to intrinsic content instead of full header width: {res}"
+    );
+    assert!(
+        nav_w >= scopes_w && nav_w > 1000.0,
+        "landmark nav with inline-block must not shrink below its scopes bar: {res}"
+    );
+    assert!(
+        scopes_w > 250.0 && scopes_w < 900.0,
+        "multi-item inline-block nav bar must size to horizontal children instead of 100px: {res}"
+    );
+    assert_eq!(
+        res["pill"],
+        serde_json::json!(100),
+        "single-child inline-block must keep shrink width 100px: {res}"
+    );
+    assert_eq!(
+        res["vstack"],
+        serde_json::json!(100),
+        "vertical block stack inside inline-block must keep shrink width 100px: {res}"
+    );
+    assert!(
+        ifrow_w > 120.0 && ifrow_w < 600.0,
+        "multi-item inline-flex row must size to horizontal children: {res}"
+    );
+    assert_eq!(
+        res["ifcol"],
+        serde_json::json!(100),
+        "inline-flex column must keep shrink width 100px: {res}"
+    );
+}

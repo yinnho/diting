@@ -323,7 +323,8 @@ impl<'a> Writer<'a> {
                 self.line_digits = Some(0);
             }
             match ch {
-                '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
+                '`' => self.output.push_str("&#96;"),
+                '\\' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -430,7 +431,8 @@ impl<'a> Writer<'a> {
         let alt_clean: String = clean_attribute(alt).collect();
         for (idx, ch) in alt_clean.char_indices() {
             match ch {
-                '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '$' => {
+                '`' => self.output.push_str("&#96;"),
+                '\\' | '[' | ']' | '*' | '_' | '<' | '>' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -898,6 +900,7 @@ fn destination(output: &mut String, href: &str, title: Option<&str>) {
         let title_clean: String = clean_attribute(title).collect();
         for (idx, ch) in title_clean.char_indices() {
             match ch {
+                '`' => output.push_str("&#96;"),
                 '\\' | '"' => {
                     output.push('\\');
                     output.push(ch);

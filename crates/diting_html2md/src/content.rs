@@ -40,8 +40,7 @@ pub(crate) fn fallback_text<D: Dom + ?Sized>(
     let named_tag = matches!(
         dom.node_kind(node),
         NodeKind::Element(
-            "a" | "button"
-                | "svg"
+            "a" | "svg"
                 | "select"
                 | "option"
                 | "optgroup"
@@ -88,7 +87,7 @@ pub(crate) fn fallback_text<D: Dom + ?Sized>(
 
 const PRESENTATIONAL_ROLES: &[&str] = &["none", "presentation"];
 const NAMED_WIDGET_ROLES: &[&str] = &[
-    "button", "link", "img", "heading", "checkbox", "radio", "textbox", "combobox", "switch", "tab",
+    "link", "img", "heading", "checkbox", "radio", "textbox", "combobox", "switch", "tab",
 ];
 
 // This structural converter uses the first authored token as a conservative

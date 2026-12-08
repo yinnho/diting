@@ -294,7 +294,13 @@ fn should_size_flex_row_by_content(
     if !is_horizontal_flex_container(styles, parent) {
         return false;
     }
-    if style.flex_shrink == Some(0.0) {
+    // CSS Flexbox Level 1 §9.2 & §8.1: inflexible (`flex-shrink: 0`) items and
+    // auto-margin flex items (`margin-left/right: auto`) must size to their
+    // intrinsic content width rather than expanding to 100% of the flex line.
+    if style.flex_shrink == Some(0.0)
+        || matches!(style.margin.left, Some(Length::Auto))
+        || matches!(style.margin.right, Some(Length::Auto))
+    {
         return true;
     }
     // Single-child horizontal flex items already shrink via
@@ -433,13 +439,47 @@ fn intrinsic_horizontal_flex_width(
         };
         if let Some(px) = explicit {
             total += px;
-        } else if depth < 4 && is_horizontal_flex_container(styles, child) {
+        } else if depth < 4 && is_horizontal_sub_bar(dom, styles, child, live_inline) {
             total += intrinsic_horizontal_flex_width(dom, styles, child, live_inline, depth + 1);
         } else {
             total += estimate_flex_leaf_width(dom, styles, child, live_inline);
         }
     }
     total.round()
+}
+
+fn is_horizontal_sub_bar(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+) -> bool {
+    if is_horizontal_flex_container(styles, nid) {
+        return true;
+    }
+    if styles.get(&nid).is_some_and(|s| {
+        (s.display == Some(diting_css::Display::InlineBlock) || s.display_inline_flex)
+            && is_multi_item_inline_bar(dom, styles, nid, live_inline, s.display_inline_flex)
+    }) {
+        return true;
+    }
+    let mut children = Vec::new();
+    collect_visible_flow_children(dom, styles, nid, live_inline, 0, &mut children);
+    if children.len() == 1 {
+        let only = children[0];
+        return is_horizontal_flex_container(styles, only)
+            || styles.get(&only).is_some_and(|s| {
+                (s.display == Some(diting_css::Display::InlineBlock) || s.display_inline_flex)
+                    && is_multi_item_inline_bar(
+                        dom,
+                        styles,
+                        only,
+                        live_inline,
+                        s.display_inline_flex,
+                    )
+            });
+    }
+    false
 }
 
 fn is_horizontal_flex_bar_item(
@@ -543,6 +583,66 @@ fn classify_mock_box_width_inline(
     "null".into()
 }
 
+fn is_inline_level_child(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+) -> bool {
+    use diting_css::{Display, FloatSide};
+    if live_inline {
+        if let Some(d) = inline_display_override(dom, nid) {
+            return d.starts_with("inline");
+        }
+    }
+    if let Some(s) = styles.get(&nid) {
+        return matches!(s.display, Some(Display::Inline | Display::InlineBlock))
+            || s.display_inline_flex
+            || s.display_inline_grid
+            || s.display_inline_table
+            || s.display_inline_list_item
+            || matches!(s.float_side, Some(FloatSide::Left | FloatSide::Right));
+    }
+    dom.with_node(nid, |n| {
+        n.as_element().is_some_and(|e| {
+            matches!(
+                e.local.as_str(),
+                "a" | "span" | "button" | "img" | "svg" | "label" | "strong" | "em" | "b" | "i"
+            )
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `nid` (`display: inline-block` or `inline-flex`) lays out multiple
+/// visible horizontal children side-by-side (e.g. a horizontal `<ul class="scopes">`
+/// nav bar whose `<li>` items are `inline-block` or floated), so its intrinsic
+/// width is the sum of those children rather than a single 100px leaf cell.
+fn is_multi_item_inline_bar(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+    is_inline_flex: bool,
+) -> bool {
+    let mut children = Vec::new();
+    collect_visible_flow_children(dom, styles, nid, live_inline, 0, &mut children);
+    if children.len() < 2 {
+        return false;
+    }
+    if is_inline_flex {
+        return !matches!(
+            styles.get(&nid).and_then(|s| s.flex_direction),
+            Some(diting_css::FlexDirection::Column | diting_css::FlexDirection::ColumnReverse)
+        );
+    }
+    children
+        .into_iter()
+        .filter(|&c| is_inline_level_child(dom, styles, c, live_inline))
+        .count()
+        >= 2
+}
+
 fn classify_mock_box_width(
     dom: &DomTree,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
@@ -576,6 +676,18 @@ fn classify_mock_box_width(
     let left_is_auto = matches!(style.left, None | Some(Length::Auto));
     let right_is_auto = matches!(style.right, None | Some(Length::Auto));
     let not_landmark = !is_mock_landmark_tag(dom, nid);
+    // CSS 2.1 §10.3.9: a multi-item `display: inline-block` or `inline-flex`
+    // horizontal bar (such as `<ul class="scopes">` holding multiple inline
+    // `<li>` nav items) sizes to the sum of its visible horizontal children,
+    // not a single 100px leaf cell.
+    if width_is_auto
+        && not_landmark
+        && (style.display == Some(Display::InlineBlock) || style.display_inline_flex)
+        && is_multi_item_inline_bar(dom, styles, nid, live_inline, style.display_inline_flex)
+    {
+        let w = intrinsic_horizontal_flex_width(dom, styles, nid, live_inline, 0);
+        return format!("{w}");
+    }
     let oof_shrink_to_fit = matches!(
         style.position,
         Some(PositionMode::Absolute | PositionMode::Fixed)
@@ -586,11 +698,13 @@ fn classify_mock_box_width(
         && not_landmark
         && (matches!(style.float_side, Some(FloatSide::Left | FloatSide::Right))
             || style.display == Some(Display::TableCell));
-    if style.display == Some(Display::InlineBlock)
-        || style.display_inline_flex
-        || style.display_inline_grid
-        || style.display_inline_table
-        || style.display_inline_list_item
+    let inline_shrink = not_landmark
+        && (style.display == Some(Display::InlineBlock)
+            || style.display_inline_flex
+            || style.display_inline_grid
+            || style.display_inline_table
+            || style.display_inline_list_item);
+    if inline_shrink
         || oof_shrink_to_fit
         || float_or_cell_shrink
         || is_horizontal_flex_bar_item(dom, styles, nid, live_inline)

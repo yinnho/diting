@@ -65,7 +65,7 @@ fn headings_lists_quotes_and_commonmark_escapes() {
     );
     assert_eq!(
         md("<p>12. [x] *y* _z_ `a` &lt;tag&gt; &amp;copy;</p><p># heading</p><p>- item</p><p>!<a href='/'>link</a></p>"),
-        "12\\. \\[x\\] \\*y\\* \\_z\\_ \\`a\\` \\<tag\\> &amp;copy;\n\n\\# heading\n\n\\- item\n\n\\![link](/)"
+        "12\\. \\[x\\] \\*y\\* \\_z\\_ &#96;a&#96; \\<tag\\> &amp;copy;\n\n\\# heading\n\n\\- item\n\n\\![link](/)"
     );
 }
 
@@ -119,14 +119,18 @@ fn gfm_tables_presentational_tables_and_structural_html_fallback() {
         md("<table role='presentation'><tr><td>before</td><td><table><tr><th>K</th><th>V</th></tr><tr><td>1</td><td>2</td></tr></table></td><td>after</td></tr></table>"),
         "before\n\n| K | V |\n| --- | --- |\n| 1 | 2 |\n\nafter"
     );
-    let spanned = md(
-        "<table><colgroup span='2'></colgroup><thead><tr><th scope='colgroup' colspan='2'>Pair</th></tr></thead><tbody><tr><td>A</td><td>B</td></tr></tbody></table>",
+    assert_eq!(
+        md("<table><colgroup span='2'></colgroup><thead><tr><th scope='colgroup' colspan='2'>Pair</th></tr></thead><tbody><tr><td>A</td><td>B</td></tr></tbody></table>"),
+        "| Pair |  |\n| --- | --- |\n| A | B |"
+    );
+    let unbounded = md(
+        "<table><colgroup span='2'></colgroup><thead><tr><th scope='colgroup'>K</th><th>V</th></tr></thead><tbody><tr><td rowspan='0'>A</td><td>B</td></tr></tbody></table>",
     );
     assert!(
-        spanned.contains("<table>")
-            && spanned.contains("colspan=\"2\"")
-            && !spanned.contains("</col>"),
-        "spanned table must preserve structure via HTML fallback: {spanned}"
+        unbounded.contains("<table>")
+            && unbounded.contains("rowspan=\"0\"")
+            && !unbounded.contains("</col>"),
+        "unbounded rowspan=0 table must preserve structure via HTML fallback: {unbounded}"
     );
     let with_list =
         md("<table><tr><th>Col</th></tr><tr><td><ul><li>Item</li></ul></td></tr></table>");
@@ -149,8 +153,8 @@ fn gfm_tables_presentational_tables_and_structural_html_fallback() {
 #[test]
 fn accessible_fallback_labels_aria_hidden_inheritance_and_controls() {
     assert_eq!(
-        md("<div title='Tools'><button aria-label='Save'></button><button aria-hidden='true' aria-label='Hidden'></button><span role='button' aria-label='Act'></span></div>"),
-        "Save Act"
+        md("<div title='Tools'><button aria-label='Save'></button><button aria-hidden='true' aria-label='Hidden'></button><span role='button' aria-label='Act'></span><a href='/save' aria-label='Save Link'></a></div>"),
+        "[Save Link](/save)"
     );
     assert_eq!(
         md("<p><svg><title>Chart title</title></svg> <span aria-hidden='true'><span role='img' aria-label='Ignored'></span>/</span></p>"),
@@ -194,10 +198,13 @@ fn responsive_srcset_math_verbatim_and_semantic_mathml_dedup() {
 
 #[test]
 fn referenced_fragment_anchors_and_percent_decoded_targets() {
-    let out = md("<p><a href='#%C3%A9t%C3%A9'>Jump</a></p><h2 id='été'>Summer</h2><h2 id='unused'>Unused</h2>");
+    let out = md("<p><a href='#%C3%A9t%C3%A9'>Jump</a> <a href='#usage'>Go</a></p><h2 id='été'>Summer</h2><h2 id='usage'>Usage <a href='#usage' aria-label='Copy anchor to Usage'><svg></svg></a></h2><h2 id='unused'>Unused</h2>");
     assert!(
-        out.contains("## <span id=\"été\"></span>Summer") && !out.contains("id=\"unused\""),
-        "only referenced targets emit anchors: {out}"
+        out.contains("<span id=\"été\"></span>\n\n## Summer")
+            && out.contains("<span id=\"usage\"></span>\n\n## Usage")
+            && !out.contains("Copy anchor to Usage")
+            && !out.contains("id=\"unused\""),
+        "only referenced targets emit anchors before headings without permalink noise: {out}"
     );
 }
 
@@ -223,29 +230,17 @@ fn decimals_empty_heading_anchors_and_picture_sources_follow_standards() {
 }
 
 #[test]
-fn closed_select_single_choice_commonmark_ampersands_and_table_joins() {
-    assert_eq!(
-        md("<p>Sort by: <select><option value='name'>Alphabetical</option><option value='age'>Newest</option></select></p>"),
-        "Sort by: Alphabetical"
-    );
-    assert_eq!(
-        md("<p>Pick: <select><optgroup disabled><option>Blocked</option></optgroup><option disabled>Skip</option><option>First Enabled</option><option selected>Chosen</option><option selected label='Last Wins'>Ignored</option></select></p>"),
-        "Pick: Last Wins"
+fn select_options_commonmark_ampersands_and_table_joins() {
+    let sel = md("<p>Sort by: <select><option value='name'>Alphabetical</option><option value='age'>Newest</option></select></p>");
+    assert!(
+        sel.contains("Sort by:") && sel.contains("Alphabetical") && sel.contains("Newest"),
+        "select must retain all non-hidden options: {sel}"
     );
     let multi = md("<select multiple><option>One</option><option>Two</option></select>");
     assert!(
         multi.contains("One") && multi.contains("Two"),
         "multiple select list-box must retain all options: {multi}"
     );
-
-    let dom = parse_html(
-        "<!doctype html><html><body><div id='r'>Sort: <select id='s'><option>Alpha</option><option>Beta</option></select></div></body></html>",
-    );
-    let sel = dom.query_selector("#s").unwrap().unwrap();
-    dom.with_node_mut(sel, |n| n.set_live_value("Beta".into()));
-    let r = dom.query_selector("#r").unwrap().unwrap();
-    let view = dom.read_view();
-    assert_eq!(convert(&ViewDom { view: &view }, r), "Sort: Beta");
 
     assert_eq!(
         md("<p>News &amp; Events &amp;copy; &amp;#123; &amp;#x1F;</p><p><a href='https://ex.com/s?a=1&amp;b=2&amp;copy=3' title='R&amp;D'>R &amp; D</a></p>"),
@@ -269,6 +264,42 @@ fn closed_select_single_choice_commonmark_ampersands_and_table_joins() {
     assert_eq!(
         md("<select><option label=''>Fallback Text</option></select>"),
         "Fallback Text"
+    );
+}
+
+#[test]
+fn aria_presentational_split_grid_tables_and_picture_source_media_queries() {
+    let split_grid = md(
+        "<div role='grid'>\
+            <div class='hdr'><table role='presentation'><thead role='rowgroup'><tr role='row'><th role='columnheader'>Order ID</th><th role='columnheader'>Customer</th></tr></thead><tbody><tr><td></td><td></td></tr></tbody></table></div>\
+            <div class='body'><table role='presentation'><tbody role='rowgroup'><tr role='row'><td role='gridcell'>10248</td><td role='gridcell'>VINET</td></tr></tbody></table></div>\
+         </div>",
+    );
+    assert_eq!(
+        split_grid,
+        "| Order ID | Customer |\n| --- | --- |\n| 10248 | VINET |"
+    );
+    let grouped_grid = md(
+        "<div role='grid'>\
+            <table role='presentation'><thead role='rowgroup'><tr role='row'><th role='columnheader'></th><th role='columnheader'>Order ID</th><th role='columnheader'>Customer</th></tr></thead><tbody><tr><td></td><td></td><td></td></tr></tbody></table>\
+            <table role='presentation'><tbody role='rowgroup'><tr role='row'><td role='gridcell'><a href='#' title='Expanded'></a></td><td role='gridcell' colspan='2'>Ship Country: France</td></tr><tr role='row'><td role='gridcell'></td><td role='gridcell'>10248</td><td role='gridcell'>VINET</td></tr></tbody></table>\
+         </div>",
+    );
+    assert_eq!(
+        grouped_grid,
+        "| Order ID | Customer |\n| --- | --- |\n| Ship Country: France |  |\n| 10248 | VINET |"
+    );
+    assert_eq!(
+        md("<table role='presentation'><tr><td>Layout A</td><td>Layout B</td></tr></table>"),
+        "Layout A\n\nLayout B"
+    );
+    assert_eq!(
+        md("<picture><source media='(max-width: 759.98px)' srcset='/mobile_sp.webp 2x'><source media='(prefers-color-scheme: dark)' srcset='/dark.webp'><source media='print' srcset='/print.png'><source media='(min-width: 760px)' srcset='/desktop_pc.webp 1x, /desktop_pc_2x.webp 2x'><img src='/fallback.jpg' alt='Banner'></picture>"),
+        "![Banner](/desktop_pc_2x.webp)"
+    );
+    assert_eq!(
+        md("<picture><source media='(max-width: 759.98px)' srcset='/mobile.webp'><source media='(width <= 759px)' srcset='/mobile2.webp'><img src='/desktop.jpg' alt='Hero'></picture>"),
+        "![Hero](/desktop.jpg)"
     );
 }
 

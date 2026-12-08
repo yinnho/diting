@@ -12,7 +12,6 @@ enum Task<'a, Id, Children> {
     MathChildren(Children, usize),
     Boundary,
     LayoutBoundary,
-    ChoiceBoundary,
     InlineSpace,
     Fallback(String, usize),
     PopStyle,
@@ -56,6 +55,7 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     serial: usize,
     anchor_targets: crate::anchors::Targets,
     emitted_anchors: HashSet<String>,
+    heading_depth: usize,
     aria_hidden_depth: usize,
     picture_sources: Vec<Option<&'a str>>,
 }
@@ -77,6 +77,7 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
             crate::anchors::Targets::default()
         },
         emitted_anchors: HashSet::new(),
+        heading_depth: 0,
         aria_hidden_depth: 0,
         picture_sources: Vec::new(),
     };
@@ -109,7 +110,6 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 Task::Boundary => self.writer().boundary(2),
                 Task::LayoutBoundary => self.writer().layout_boundary(),
                 Task::InlineSpace => self.writer().text(" "),
-                Task::ChoiceBoundary => self.writer().boundary(1),
                 Task::Fallback(label, before) => {
                     if self.writer().content_mark() == before {
                         self.writer().text(" ");
@@ -143,20 +143,23 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.writer().append_block(quote.into(), 2, 2);
                 }
                 Task::EndHeading(level) => {
+                    self.heading_depth = self.heading_depth.saturating_sub(1);
                     let content = self.take_writer().into_string();
-                    if !content.is_empty() {
-                        let heading = format!(
-                            "{} {}",
-                            "#".repeat(level),
-                            content
-                                .lines()
-                                .map(|line| line.trim_matches(crate::writer::is_space))
-                                .filter(|line| !line.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        );
+                    let collapsed = content
+                        .lines()
+                        .map(|line| line.trim_matches(crate::writer::is_space))
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let (leading_anchors, title) = split_leading_anchor_spans(&collapsed);
+                    if !leading_anchors.is_empty() {
+                        self.writer()
+                            .append_block(leading_anchors.to_owned().into(), 2, 2);
+                    }
+                    if !title.is_empty() {
+                        let heading = format!("{} {}", "#".repeat(level), title);
                         self.writer().append_block(heading.into(), 2, 2);
-                    } else {
+                    } else if leading_anchors.is_empty() {
                         self.writer().boundary(2);
                     }
                 }
@@ -286,9 +289,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         }
         let owns_boundaries = matches!(
             self.dom.node_kind(node),
-            NodeKind::Element(tag)
-                if owns_boundaries(tag)
-                    && (tag != "select" || !crate::form::is_dropdown_select(self.dom, node))
+            NodeKind::Element(tag) if owns_boundaries(tag)
         );
         if !owns_boundaries && self.dom.has_block_layout(node) {
             self.writer().layout_boundary();
@@ -367,41 +368,24 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 self.writer().block("---".into(), 2, 2);
                 return;
             }
-            "select" if crate::form::is_dropdown_select(self.dom, node) => {
-                let remaining = self.options.max_depth - depth;
-                let value = if let Some(live) = self.dom.control_value(node) {
-                    let collapsed = crate::form::collapse_ascii_ws(live);
-                    (!collapsed.is_empty()).then_some(collapsed)
-                } else {
-                    crate::form::select_text(self.dom, node, remaining).or_else(|| {
-                        (self.aria_hidden_depth == 0)
-                            .then(|| crate::content::fallback_text(self.dom, node, remaining))
-                            .flatten()
-                    })
-                };
-                if let Some(value) = value {
-                    self.writer().text(" ");
-                    self.writer().text(&value);
-                    self.writer().text(" ");
-                }
-                return;
+            "select" => {
+                self.writer().text(" ");
+                self.tasks.push(Task::InlineSpace);
             }
-            "select" | "optgroup" | "option" => {
-                self.writer().boundary(1);
-                if matches!(tag, "optgroup" | "option") {
-                    if let Some(label) = self
-                        .dom
-                        .attribute(node, "label")
-                        .filter(|label| !label.is_empty())
-                    {
-                        self.writer().text(label);
-                        self.writer().boundary(1);
-                        if tag == "option" {
-                            return;
-                        }
+            "optgroup" | "option" => {
+                self.writer().text(" ");
+                if let Some(label) = self
+                    .dom
+                    .attribute(node, "label")
+                    .filter(|label| !label.is_empty())
+                {
+                    self.writer().text(label);
+                    self.writer().text(" ");
+                    if tag == "option" {
+                        return;
                     }
                 }
-                self.tasks.push(Task::ChoiceBoundary);
+                self.tasks.push(Task::InlineSpace);
             }
             "strong" | "b" => self.style(Style::Strong),
             "em" | "i" => self.style(Style::Emphasis),
@@ -415,38 +399,49 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 }
             }
             "a" => {
-                if let Some(href) = crate::media::link_href(self.dom, node) {
-                    let remaining = self.options.max_depth - depth;
-                    if !self.writer().in_link()
-                        && !self.writer().is_link_card()
-                        && !self.writer().is_heading()
-                        && !self.writer().has_enclosing_styles()
-                        && subtree_is_block_card_link(
-                            self.dom,
-                            node,
-                            remaining,
-                            &self.anchor_targets,
-                        )
-                    {
-                        self.serial += 1;
-                        let serial = self.serial;
-                        let title = self.dom.attribute(node, "title");
-                        self.writers.push(Writer::new_link_card());
-                        self.tasks.push(Task::EndLinkCard {
-                            serial,
-                            href,
-                            title,
-                        });
-                    } else {
-                        self.serial += 1;
-                        let serial = self.serial;
-                        let style = Style::Link {
-                            serial,
-                            href,
-                            title: self.dom.attribute(node, "title"),
-                        };
-                        if self.writer().push_style(style) {
-                            self.tasks.push(Task::EndLink(serial));
+                let skip_bare_hash_table_toggle = !self.tables.is_empty()
+                    && self
+                        .dom
+                        .attribute(node, "href")
+                        .is_some_and(|h| h.trim() == "#")
+                    && self.dom.children(node).all(|c| {
+                        matches!(self.dom.node_kind(c), NodeKind::Text(t) if t.trim().is_empty())
+                            || matches!(self.dom.node_kind(c), NodeKind::Other)
+                    });
+                if !skip_bare_hash_table_toggle {
+                    if let Some(href) = crate::media::link_href(self.dom, node) {
+                        let remaining = self.options.max_depth - depth;
+                        if !self.writer().in_link()
+                            && !self.writer().is_link_card()
+                            && !self.writer().is_heading()
+                            && !self.writer().has_enclosing_styles()
+                            && subtree_is_block_card_link(
+                                self.dom,
+                                node,
+                                remaining,
+                                &self.anchor_targets,
+                            )
+                        {
+                            self.serial += 1;
+                            let serial = self.serial;
+                            let title = self.dom.attribute(node, "title");
+                            self.writers.push(Writer::new_link_card());
+                            self.tasks.push(Task::EndLinkCard {
+                                serial,
+                                href,
+                                title,
+                            });
+                        } else {
+                            self.serial += 1;
+                            let serial = self.serial;
+                            let style = Style::Link {
+                                serial,
+                                href,
+                                title: self.dom.attribute(node, "title"),
+                            };
+                            if self.writer().push_style(style) {
+                                self.tasks.push(Task::EndLink(serial));
+                            }
                         }
                     }
                 }
@@ -532,6 +527,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                         ) {
                             self.capture();
                             self.writer().heading();
+                            self.heading_depth += 1;
                             self.emit_own_targets(node);
                             self.writer().text(&label);
                             self.tasks
@@ -552,6 +548,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     }
                     self.capture();
                     self.writer().heading();
+                    self.heading_depth += 1;
                     self.tasks
                         .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
                 }
@@ -575,8 +572,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     crate::html_fallback::needed(self.dom, node, depth, self.options.max_depth);
                 if structural_table
                     && (complex_table
-                        || (!self.anchor_targets.is_empty()
-                            && crate::anchors::contains(
+                        || (self.anchor_targets.has_header_ids()
+                            && crate::anchors::contains_header_id(
                                 self.dom,
                                 node,
                                 self.options.max_depth - depth,
@@ -636,10 +633,23 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             ));
             return;
         }
+        let skip_heading_permalink_fallback = (self.heading_depth > 0
+            && tag == "a"
+            && self
+                .dom
+                .attribute(node, "href")
+                .is_some_and(|h| h.trim().starts_with('#')))
+            || (!self.tables.is_empty()
+                && tag == "a"
+                && self
+                    .dom
+                    .attribute(node, "href")
+                    .is_some_and(|h| h.trim() == "#"));
         let allow_link_fallback = tag == "a"
             && crate::media::link_href(self.dom, node)
                 .is_some_and(|href| !href.trim().starts_with('#'));
-        if self.aria_hidden_depth == 0 || allow_link_fallback {
+        if !skip_heading_permalink_fallback && (self.aria_hidden_depth == 0 || allow_link_fallback)
+        {
             if let Some(label) =
                 crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
             {
@@ -894,6 +904,23 @@ fn bidi_controls(tag: &str, dir: Option<&str>) -> Option<(&'static str, &'static
         },
         _ => None,
     }
+}
+
+fn split_leading_anchor_spans(text: &str) -> (&str, &str) {
+    let mut rest = text;
+    let mut anchor_end = 0;
+    while let Some(after_open) = rest.strip_prefix("<span id=\"") {
+        let Some(close) = after_open.find("\"></span>") else {
+            break;
+        };
+        let span_len = "<span id=\"".len() + close + "\"></span>".len();
+        anchor_end += span_len;
+        rest = &text[anchor_end..];
+    }
+    (
+        &text[..anchor_end],
+        rest.trim_start_matches(crate::writer::is_space),
+    )
 }
 
 fn subtree_has_nested_heading<D: Dom + ?Sized>(dom: &D, root: D::NodeId, limit: usize) -> bool {

@@ -8,7 +8,7 @@ pub(crate) fn is_block(tag: &str) -> bool {
 
 /// These elements already own their document/list/choice boundaries.
 pub(crate) fn owns_boundaries(tag: &str) -> bool {
-    is_structural_block(tag) || matches!(tag, "select" | "optgroup" | "option" | "col" | "colgroup")
+    is_structural_block(tag) || matches!(tag, "optgroup" | "option" | "col" | "colgroup")
 }
 
 pub(crate) fn is_structural_block(tag: &str) -> bool {

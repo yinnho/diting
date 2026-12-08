@@ -48,8 +48,8 @@ pub(crate) fn source<'a, D: Dom + ?Sized>(
 }
 
 /// Inspect direct `<source>` children of a `<picture>` element in document
-/// order per HTML5 §4.8.1 and return the highest-resolution candidate from the
-/// first `<source>` with a valid image `srcset`.
+/// order per HTML5 §4.8.4.2 and return the highest-resolution candidate from
+/// the first matching `<source>` with a valid image `srcset`.
 pub(crate) fn picture_source<D: Dom + ?Sized>(
     dom: &D,
     picture: D::NodeId,
@@ -68,6 +68,11 @@ pub(crate) fn picture_source<D: Dom + ?Sized>(
                 continue;
             }
         }
+        if let Some(media) = dom.attribute(child, "media").map(str::trim) {
+            if !media.is_empty() && !source_media_matches_desktop(media) {
+                continue;
+            }
+        }
         if let Some(best) = dom
             .attribute(child, "srcset")
             .and_then(largest_srcset_candidate)
@@ -80,6 +85,165 @@ pub(crate) fn picture_source<D: Dom + ?Sized>(
         }
     }
     None
+}
+
+/// Evaluate a `<picture><source media="...">` query against the standard
+/// desktop viewport (1280×720, light color scheme, fine hover pointer) per
+/// HTML5 §4.8.4.2 so mobile/tablet/print/dark-mode `<source>` candidates do not
+/// override desktop `<img>` sources.
+fn source_media_matches_desktop(media: &str) -> bool {
+    const DESKTOP_W: f64 = 1280.0;
+    const DESKTOP_H: f64 = 720.0;
+
+    media.split(',').any(|raw| {
+        let mut q = raw.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let negated = if let Some(rest) = q.strip_prefix("not ") {
+            q = rest.trim().to_string();
+            true
+        } else {
+            if let Some(rest) = q.strip_prefix("only ") {
+                q = rest.trim().to_string();
+            }
+            false
+        };
+        let mut matched = true;
+        for part in split_media_and(&q) {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let ok = if token.starts_with('(') && token.ends_with(')') {
+                eval_media_feature(&token[1..token.len() - 1], DESKTOP_W, DESKTOP_H)
+            } else {
+                match token {
+                    "all" | "screen" => true,
+                    "print" | "speech" => false,
+                    _ => true,
+                }
+            };
+            if !ok {
+                matched = false;
+                break;
+            }
+        }
+        if negated {
+            !matched
+        } else {
+            matched
+        }
+    })
+}
+
+fn split_media_and(q: &str) -> Vec<&str> {
+    let bytes = q.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && q[i..].starts_with("and") => {
+                let before_ok =
+                    i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                let after = i + 3;
+                let after_ok = after >= bytes.len()
+                    || bytes[after].is_ascii_whitespace()
+                    || bytes[after] == b'(';
+                if before_ok && after_ok {
+                    parts.push(&q[start..i]);
+                    start = after;
+                    i = after;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&q[start..]);
+    parts
+}
+
+fn parse_media_px(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if let Some(n) = s.strip_suffix("px") {
+        return n.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    if let Some(n) = s.strip_suffix("rem").or_else(|| s.strip_suffix("em")) {
+        return n
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * 16.0);
+    }
+    if s == "0" {
+        return Some(0.0);
+    }
+    None
+}
+
+fn eval_media_feature(expr: &str, vw: f64, vh: f64) -> bool {
+    let expr = expr.trim();
+    if let Some((name, val)) = expr.split_once(':') {
+        let name = name.trim();
+        let val = val.trim();
+        return match name {
+            "max-width" | "max-device-width" => parse_media_px(val).is_none_or(|px| vw <= px),
+            "min-width" | "min-device-width" => parse_media_px(val).is_none_or(|px| vw >= px),
+            "width" => parse_media_px(val).is_none_or(|px| (vw - px).abs() < 0.5),
+            "max-height" | "max-device-height" => parse_media_px(val).is_none_or(|px| vh <= px),
+            "min-height" | "min-device-height" => parse_media_px(val).is_none_or(|px| vh >= px),
+            "height" => parse_media_px(val).is_none_or(|px| (vh - px).abs() < 0.5),
+            "orientation" => val != "portrait",
+            "prefers-color-scheme" => val != "dark",
+            "pointer" => val != "coarse",
+            "hover" => val != "none",
+            _ => true,
+        };
+    }
+    // Media Queries Level 4 range syntax: e.g. `width <= 759px`, `760px <= width < 1024px`.
+    let eval_cmp = |lhs: &str, op: &str, rhs: &str| -> Option<bool> {
+        let axis = |s: &str| match s.trim() {
+            "width" => Some(vw),
+            "height" => Some(vh),
+            _ => None,
+        };
+        let (a, b) = if let (Some(av), Some(bv)) = (axis(lhs), parse_media_px(rhs)) {
+            (av, bv)
+        } else if let (Some(av), Some(bv)) = (parse_media_px(lhs), axis(rhs)) {
+            (av, bv)
+        } else {
+            return None;
+        };
+        Some(match op {
+            "<=" => a <= b,
+            "<" => a < b,
+            ">=" => a >= b,
+            ">" => a > b,
+            "=" => (a - b).abs() < 0.5,
+            _ => true,
+        })
+    };
+    for op in ["<=", ">=", "<", ">", "="] {
+        if let Some((lhs, rhs)) = expr.split_once(op) {
+            // Handle double-bound range `A <= width <= B` by checking right side too.
+            for op2 in ["<=", ">=", "<", ">", "="] {
+                if let Some((mid, end)) = rhs.split_once(op2) {
+                    let r1 = eval_cmp(lhs, op, mid).unwrap_or(true);
+                    let r2 = eval_cmp(mid, op2, end).unwrap_or(true);
+                    return r1 && r2;
+                }
+            }
+            return eval_cmp(lhs, op, rhs).unwrap_or(true);
+        }
+    }
+    true
 }
 
 fn direct_source<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<&str> {
