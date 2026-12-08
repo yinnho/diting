@@ -836,3 +836,131 @@ fn insert_rule_bench() {
         );
     }
 }
+
+#[test]
+fn pseudo_memo_caches_static_and_attr_content_and_keeps_counters_fresh() {
+    use crate::style_memo::last_pseudo_stats;
+
+    let css = r#"
+        :root { --accent: rgb(1, 2, 3); }
+        .deco::before { --local: 4px; content: ""; display: block; color: var(--accent); }
+        .deco::after { content: "ok"; color: rgb(4, 5, 6); }
+        .badge::before { content: attr(data-label); }
+        ol { counter-reset: item; }
+        li::before { counter-increment: item; content: counter(item) "."; }
+    "#;
+    let html = r#"<html><body>
+        <div id="d1" class="deco"></div>
+        <div id="b1" class="badge" data-label="one"></div>
+        <ol id="list"><li id="i1">a</li><li id="i2">b</li></ol>
+    </body></html>"#;
+    let tree = parse_html(html);
+    let (rules, kf, _) = parse_stylesheet_full(css, VP, CssMediaType::Screen, &Default::default());
+
+    // Pass 1: cold populate (5 pseudo evaluations: d1::before, d1::after, b1::before, i1::before, i2::before).
+    let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], VP, Some(1));
+    let (ph1, pm1) = last_pseudo_stats(&tree);
+    assert_eq!(ph1, 0);
+    assert_eq!(pm1, 5);
+    let d1 = tree.get_element_by_id("d1").unwrap();
+    let b1 = tree.get_element_by_id("b1").unwrap();
+    let i2 = tree.get_element_by_id("i2").unwrap();
+    assert_eq!(
+        s1[&d1]
+            .pseudos
+            .as_ref()
+            .unwrap()
+            .before
+            .as_ref()
+            .unwrap()
+            .content_resolved
+            .as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        s1[&d1]
+            .pseudos
+            .as_ref()
+            .unwrap()
+            .after
+            .as_ref()
+            .unwrap()
+            .content_resolved
+            .as_deref(),
+        Some("ok")
+    );
+    assert_eq!(
+        s1[&b1]
+            .pseudos
+            .as_ref()
+            .unwrap()
+            .before
+            .as_ref()
+            .unwrap()
+            .content_resolved
+            .as_deref(),
+        Some("one")
+    );
+    assert_eq!(
+        s1[&i2]
+            .pseudos
+            .as_ref()
+            .unwrap()
+            .before
+            .as_ref()
+            .unwrap()
+            .content_resolved
+            .as_deref(),
+        Some("2.")
+    );
+
+    // Pass 2: unchanged tree -> decorative & attr() pseudos HIT (3), counter pseudos MISS (2).
+    let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], VP, Some(1));
+    let (ph2, pm2) = last_pseudo_stats(&tree);
+    assert_eq!(
+        ph2, 3,
+        "static content:\"\", content:\"ok\", and attr() must hit pseudo memo"
+    );
+    assert_eq!(pm2, 2, "counter() pseudos must stay uncached");
+    assert_same(&tree, &s2, &s1, "steady pseudo memo");
+
+    // Pass 3: mutating data-label on b1 invalidates b1's host entry & attr() pseudo cleanly.
+    tree.set_attribute_noted(b1, "data-label", "two");
+    let s3 = compute_styles_timed(&tree, &rules, &kf, None, &[], VP, Some(1));
+    assert_eq!(
+        s3[&b1]
+            .pseudos
+            .as_ref()
+            .unwrap()
+            .before
+            .as_ref()
+            .unwrap()
+            .content_resolved
+            .as_deref(),
+        Some("two")
+    );
+    let (ph3, pm3) = last_pseudo_stats(&tree);
+    assert_eq!(ph3, 2, "unchanged d1::before and d1::after still hit");
+    assert_eq!(pm3, 3, "mutated b1::before + 2 counter pseudos recompute");
+
+    // Pass 4: inserting a new <li> before i1 shifts i2's counter to "3." while d1/b1 still hit.
+    let i1 = tree.get_element_by_id("i1").unwrap();
+    let new_li = tree.new_node(element("li", &[]));
+    tree.insert_before(i1, new_li);
+    let s4 = compute_styles_timed(&tree, &rules, &kf, None, &[], VP, Some(1));
+    assert_eq!(
+        s4[&i2]
+            .pseudos
+            .as_ref()
+            .unwrap()
+            .before
+            .as_ref()
+            .unwrap()
+            .content_resolved
+            .as_deref(),
+        Some("3.")
+    );
+    let (ph4, pm4) = last_pseudo_stats(&tree);
+    assert_eq!(ph4, 3, "d1::before, d1::after, and b1::before all hit");
+    assert_eq!(pm4, 3, "all three counter() <li> pseudos recompute");
+}

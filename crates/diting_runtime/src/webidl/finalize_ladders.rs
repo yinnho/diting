@@ -120,7 +120,7 @@ fn wrap_ctor(
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     let name_s = v8::String::new(scope, name).unwrap();
-    let data = v8::Array::new(scope, 4);
+    let data = v8::Array::new(scope, 5);
     data.set_index(scope, 0, orig_obj.into());
     data.set_index(scope, 1, v8::Integer::new(scope, mode).into());
     data.set_index(scope, 2, v8::Integer::new(scope, min_args).into());
@@ -136,6 +136,7 @@ fn wrap_ctor(
     let Some(w_fn) = tmpl.get_function(scope) else {
         return;
     };
+    data.set_index(scope, 4, w_fn.into());
     w_fn.set_name(name_s);
     let w_obj: Local<v8::Object> = w_fn.into();
 
@@ -341,6 +342,27 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
         _ => {}
     }
 
+    // Fast path for direct construction (`new Wrapper(...)`, not subclassed):
+    // `w_fn.prototype === orig.prototype` and `orig.prototype.constructor === w_fn`.
+    // Calling `orig.new_instance` directly reuses `orig`'s cached initial_map in O(1),
+    // avoiding V8's `Reflect.construct(orig, args, FunctionTemplate)` derived-map
+    // `WeakFixedArray` growth that degrades repeated constructions (NodeList,
+    // MessageEvent, MutationObserver, ResizeObserver, etc.) to O(N^2).
+    let nt = args.new_target();
+    if data
+        .get_index(scope, 4)
+        .is_some_and(|w| nt.strict_equals(w))
+    {
+        let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
+        for i in 0..argc {
+            argv.push(args.get(i));
+        }
+        if let Some(res) = orig.new_instance(scope, &argv) {
+            rv.set(res.into());
+        }
+        return;
+    }
+
     let global = scope.get_current_context().global(scope);
     let rk = v8::String::new(scope, "Reflect").unwrap();
     let ck = v8::String::new(scope, "construct").unwrap();
@@ -360,11 +382,7 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
     for i in 0..argc {
         a.set_index(scope, i as u32, args.get(i));
     }
-    if let Some(res) = construct_fn.call(
-        scope,
-        reflect.into(),
-        &[orig.into(), a.into(), args.new_target()],
-    ) {
+    if let Some(res) = construct_fn.call(scope, reflect.into(), &[orig.into(), a.into(), nt]) {
         rv.set(res);
     }
 }

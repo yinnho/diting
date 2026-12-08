@@ -321,10 +321,14 @@ fn compute_styles_impl(
         static T_CASCADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static T_PSEUDO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static T_CHILDREN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static P_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static P_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     T_CASCADE.with(|c| c.set(0));
     T_PSEUDO.with(|c| c.set(0));
     T_CHILDREN.with(|c| c.set(0));
+    P_HITS.with(|c| c.set(0));
+    P_MISSES.with(|c| c.set(0));
     #[allow(clippy::too_many_arguments)]
     fn visit(
         tree: &DomTree,
@@ -632,35 +636,54 @@ fn compute_styles_impl(
         memo: &mut Option<style_memo::MemoRun>,
         host_version: u64,
     ) -> Option<diting_css::ComputedStyle> {
-        let mut matched_idx = Vec::new();
-        let mut matched: Vec<(&diting_css::ParsedRule, u32)> = Vec::new();
-        for &(ri, spec) in bucket {
-            if let Some((base, gates)) = gated {
-                if ri >= base
-                    && gates
-                        .get(&ri)
-                        .is_none_or(|v| v.binary_search(&nid.index()).is_err())
-                {
-                    continue;
-                }
-            }
-            matched_idx.push((ri, spec));
-            matched.push((&rules[ri], spec));
-        }
-        if matched.is_empty() {
+        if bucket.is_empty() {
             return None;
         }
-        // Reset-style sheets put `*, ::before, ::after` on every element.
-        // When the pseudo has no generated content and no counter effect it
-        // cannot read or mutate walk state, so the host-versioned memo entry
-        // is the whole input. This turns 16k-element SPA relayouts from a
-        // full synthetic-span cascade per element per pass into a clone.
+        // Fast path when `@container` gating is inactive: `bucket` IS the
+        // matched index list, so a memo hit performs zero heap allocations.
+        let filtered_idx: Vec<(usize, u32)>;
+        let matched_idx: &[(usize, u32)] = match gated {
+            None => bucket,
+            Some((base, gates)) => {
+                filtered_idx = bucket
+                    .iter()
+                    .copied()
+                    .filter(|&(ri, _)| {
+                        ri < base
+                            || gates
+                                .get(&ri)
+                                .is_some_and(|v| v.binary_search(&nid.index()).is_ok())
+                    })
+                    .collect();
+                if filtered_idx.is_empty() {
+                    return None;
+                }
+                &filtered_idx
+            }
+        };
+        // Reset-style sheets (`*, ::before, ::after`) and design-system
+        // decorative pseudos (`content: ""` / literal strings / `attr(...)`)
+        // neither read nor mutate tree-walk counter/quote state. Any host
+        // attribute edit already misses the host entry and clears its cached
+        // pseudos, so the host-versioned memo entry is the whole input.
         if let Some(cached) = memo
             .as_ref()
-            .and_then(|m| m.lookup_pseudo(nid, kind, &matched_idx, host_version))
+            .and_then(|m| m.lookup_pseudo(nid, kind, matched_idx, host_version))
         {
+            if let Some(m) = memo.as_mut() {
+                m.pseudo_hits += 1;
+            }
+            P_HITS.with(|c| c.set(c.get() + 1));
             return Some(cached);
         }
+        if let Some(m) = memo.as_mut() {
+            m.pseudo_misses += 1;
+        }
+        P_MISSES.with(|c| c.set(c.get() + 1));
+        let matched: Vec<(&diting_css::ParsedRule, u32)> = matched_idx
+            .iter()
+            .map(|&(ri, spec)| (&rules[ri], spec))
+            .collect();
         // Tag "span": the UA sheet's inline display and none of the
         // tag-gated UA branches (their attribute reads fire only on
         // a/td/th/tr hosts).
@@ -697,10 +720,14 @@ fn compute_styles_impl(
         if p.display == Some(diting_css::Display::Table) {
             p.display = Some(diting_css::Display::Block);
         }
-        let cacheable =
-            p.content.is_none() && p.counter_reset.is_empty() && p.counter_increment.is_empty();
+        let cacheable = p
+            .content
+            .as_ref()
+            .is_none_or(diting_css::ContentValue::is_walk_independent)
+            && p.counter_reset.is_empty()
+            && p.counter_increment.is_empty();
         if let Some(m) = memo.as_mut() {
-            m.record_pseudo(nid, kind, &matched_idx, host_version, &p, cacheable);
+            m.record_pseudo(nid, kind, matched_idx, host_version, &p, cacheable);
         }
         Some(p)
     }
@@ -957,17 +984,21 @@ fn compute_styles_impl(
     }
     if styles_trace {
         let total_matched: usize = node_rules.entries.len();
-        let (a_cascade, a_pseudo, a_children) = (
+        let (a_cascade, a_pseudo, a_children, p_hits, p_misses) = (
             T_CASCADE.with(|c| c.get()),
             T_PSEUDO.with(|c| c.get()),
             T_CHILDREN.with(|c| c.get()),
+            P_HITS.with(|c| c.get()),
+            P_MISSES.with(|c| c.get()),
         );
         eprintln!(
-            "[styles-trace] rules={} elements={} memo_hits={} memo_misses={} rule_match_sets={} matched={} match={:?} buckets={:?} walk={:?} cascade={:?} pseudo={:?} children={:?} total={:?}",
+            "[styles-trace] rules={} elements={} memo_hits={} memo_misses={} pseudo_hits={} pseudo_misses={} rule_match_sets={} matched={} match={:?} buckets={:?} walk={:?} cascade={:?} pseudo={:?} children={:?} total={:?}",
             rules.len(),
             out.len(),
             memo_hits,
             memo_misses,
+            p_hits,
+            p_misses,
             matched_rule_sets_len,
             total_matched,
             t_match,

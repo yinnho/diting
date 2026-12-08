@@ -95,7 +95,9 @@ impl Page {
                 break;
             }
             let import_pending = js.has_pending_dynamic_imports();
-            let pending_subwork = js.has_pending_module_load() || js.has_pending_iframe_loads();
+            let pending_subwork = js.has_pending_module_load()
+                || js.has_pending_dynamic_scripts()
+                || js.has_pending_iframe_loads();
             if now >= deadline && !import_pending && (now >= dynamic_deadline || !pending_subwork) {
                 break;
             }
@@ -117,7 +119,9 @@ impl Page {
                 import_stall_since = None;
             }
             if idle {
-                let subwork_done = !js.has_pending_module_load() && !js.has_pending_iframe_loads();
+                let subwork_done = !js.has_pending_module_load()
+                    && !js.has_pending_dynamic_scripts()
+                    && !js.has_pending_iframe_loads();
                 if self.http_client.active_requests() == 0 && subwork_done {
                     idle_count += 1;
                     if idle_count >= 2 {
@@ -132,7 +136,9 @@ impl Page {
             } else {
                 idle_count = 0;
                 idle_sleep_ms = 1;
-                let subwork_done = !js.has_pending_module_load() && !js.has_pending_iframe_loads();
+                let subwork_done = !js.has_pending_module_load()
+                    && !js.has_pending_dynamic_scripts()
+                    && !js.has_pending_iframe_loads();
                 if self.http_client.active_requests() == 0 && subwork_done {
                     let left = deadline
                         .saturating_duration_since(tokio::time::Instant::now())

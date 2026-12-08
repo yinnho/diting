@@ -1966,3 +1966,92 @@ async fn round14_svg_lists_table_domparser_controls_and_fetch_body_contracts() {
     assert_eq!(v["r2CloneThrew"], true, "{v}");
     assert_eq!(v["tsText"], "hi", "{v}");
 }
+
+#[test]
+fn ctor_ladder_and_element_minting_preserve_prototypes_and_scale() {
+    let mut rt =
+        setup_runtime("<!doctype html><html><body><div><span>x</span></div></body></html>");
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                // Direct construction of ladder-wrapped ctors preserves prototype, instanceof, .constructor
+                const nl = document.querySelectorAll('span');
+                const me = new MessageEvent('ping', { data: 42 });
+                const mo = new MutationObserver(() => {});
+                const ro = new ResizeObserver(() => {});
+
+                // Subclassing ladder-wrapped ctors still routes through Reflect.construct(orig, args, newTarget)
+                class SubME extends MessageEvent {
+                    tag() { return 'sub:' + this.data; }
+                }
+                const sme = new SubME('sub', { data: 99 });
+
+                // Minted DOM elements (HTML, Form, SVG) preserve full prototype chains & non-enumerable _nid
+                const div = document.createElement('div');
+                const form = document.createElement('form');
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+
+                // Custom elements extending HTMLElement still construct normally
+                class MyCard extends HTMLElement {
+                    who() { return 'card'; }
+                }
+                customElements.define('my-card', MyCard);
+                const card = new MyCard();
+
+                // Illegal constructor guards remain enforced
+                const throwsIllegal = (fn) => {
+                    try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+                };
+
+                // Repeated allocation smoke check (would blow up O(N^2) under FunctionTemplate Reflect.construct)
+                for (let i = 0; i < 1500; i++) {
+                    document.querySelectorAll('span');
+                    new MessageEvent('t');
+                    document.createElement('div');
+                    document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                }
+
+                return JSON.stringify({
+                    nlProto: Object.getPrototypeOf(nl) === NodeList.prototype,
+                    nlInst: nl instanceof NodeList && nl.constructor === NodeList && nl.length === 1,
+                    meProto: Object.getPrototypeOf(me) === MessageEvent.prototype,
+                    meInst: me instanceof MessageEvent && me instanceof Event && me.constructor === MessageEvent && me.data === 42,
+                    moInst: mo instanceof MutationObserver && mo.constructor === MutationObserver,
+                    roInst: ro instanceof ResizeObserver && ro.constructor === ResizeObserver,
+                    smeInst: sme instanceof SubME && sme instanceof MessageEvent && sme.tag() === 'sub:99',
+                    divChain: div instanceof HTMLDivElement && div instanceof HTMLElement && div instanceof Element && div instanceof Node,
+                    divOwnKeys: Object.keys(div),
+                    formChain: form instanceof HTMLFormElement && form instanceof HTMLElement && form instanceof Element,
+                    svgChain: svg instanceof SVGSVGElement && svg instanceof SVGGraphicsElement && svg instanceof SVGElement && svg instanceof Element,
+                    pathChain: path instanceof SVGPathElement && path instanceof SVGGeometryElement && path instanceof SVGElement,
+                    cardChain: card instanceof MyCard && card instanceof HTMLElement && card.who() === 'card',
+                    illegalNl: throwsIllegal(() => new NodeList()),
+                    illegalDiv: throwsIllegal(() => new HTMLDivElement()),
+                    illegalForm: throwsIllegal(() => new HTMLFormElement()),
+                    illegalSvg: throwsIllegal(() => new SVGSVGElement()),
+                    illegalMeNoArgs: throwsIllegal(() => new MessageEvent()),
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.as_str().unwrap()).unwrap();
+    assert_eq!(v["nlProto"], true, "{v}");
+    assert_eq!(v["nlInst"], true, "{v}");
+    assert_eq!(v["meProto"], true, "{v}");
+    assert_eq!(v["meInst"], true, "{v}");
+    assert_eq!(v["moInst"], true, "{v}");
+    assert_eq!(v["roInst"], true, "{v}");
+    assert_eq!(v["smeInst"], true, "{v}");
+    assert_eq!(v["divChain"], true, "{v}");
+    assert_eq!(v["divOwnKeys"], serde_json::json!([]), "{v}");
+    assert_eq!(v["formChain"], true, "{v}");
+    assert_eq!(v["svgChain"], true, "{v}");
+    assert_eq!(v["pathChain"], true, "{v}");
+    assert_eq!(v["cardChain"], true, "{v}");
+    assert_eq!(v["illegalNl"], true, "{v}");
+    assert_eq!(v["illegalDiv"], true, "{v}");
+    assert_eq!(v["illegalForm"], true, "{v}");
+    assert_eq!(v["illegalSvg"], true, "{v}");
+    assert_eq!(v["illegalMeNoArgs"], true, "{v}");
+}

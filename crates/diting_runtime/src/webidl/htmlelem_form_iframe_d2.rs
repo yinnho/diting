@@ -478,6 +478,15 @@ unsafe extern "C" fn cb_htmlform_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    if args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number()
+    {
+        let this = args.this();
+        super::htmlelem_core_d2::def_own_hidden(scope, this, "_nid", args.get(1));
+        return;
+    }
     let he_opt =
         read_patch_slot(scope, args.data()).or_else(|| get_prop(scope, global, "HTMLElement"));
     if let Some(he) = he_opt {

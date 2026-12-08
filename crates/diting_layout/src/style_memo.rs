@@ -42,6 +42,8 @@ struct StyleMemo {
     next_version: u64,
     /// (hits, misses) of the last finished run — test probe.
     last_stats: (usize, usize),
+    /// (hits, misses) of pseudo-element lookups on the last finished run.
+    last_pseudo_stats: (usize, usize),
 }
 
 struct FaceMemo {
@@ -127,6 +129,8 @@ pub(crate) struct MemoRun {
     next_version: u64,
     pub(crate) hits: usize,
     pub(crate) misses: usize,
+    pub(crate) pseudo_hits: usize,
+    pub(crate) pseudo_misses: usize,
 }
 
 /// Element-level inputs gathered by the visit before it cascades.
@@ -176,6 +180,8 @@ impl MemoRun {
             next_version: memo.next_version.max(1),
             hits: 0,
             misses: 0,
+            pseudo_hits: 0,
+            pseudo_misses: 0,
         };
         run.face
             .entries
@@ -193,6 +199,7 @@ impl MemoRun {
         memo.faces[self.slot] = Some(self.face);
         memo.next_version = self.next_version;
         memo.last_stats = (self.hits, self.misses);
+        memo.last_pseudo_stats = (self.pseudo_hits, self.pseudo_misses);
         tree.set_style_memo(Box::new(memo));
     }
 
@@ -343,6 +350,20 @@ pub(crate) fn last_stats(tree: &DomTree) -> (usize, usize) {
         .as_ref()
         .and_then(|b| b.downcast_ref::<StyleMemo>())
         .map_or((0, 0), |m| m.last_stats);
+    if let Some(b) = memo {
+        tree.set_style_memo(b);
+    }
+    stats
+}
+
+/// (hits, misses) of pseudo-element memo lookups on the last cascade run.
+#[cfg(test)]
+pub(crate) fn last_pseudo_stats(tree: &DomTree) -> (usize, usize) {
+    let memo = tree.take_style_memo();
+    let stats = memo
+        .as_ref()
+        .and_then(|b| b.downcast_ref::<StyleMemo>())
+        .map_or((0, 0), |m| m.last_pseudo_stats);
     if let Some(b) = memo {
         tree.set_style_memo(b);
     }

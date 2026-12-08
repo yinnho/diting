@@ -142,7 +142,9 @@ impl ReadinessSignals {
             ROUTE_SHELL_GRACE_MS
         } else if self.main_outlet_empty {
             MAIN_OUTLET_GRACE_MS
-        } else if self.text_short && self.delayed_oneshot {
+        } else if self.text_short
+            && (self.delayed_oneshot || self.pending_module || self.in_flight_network)
+        {
             DELAYED_SHELL_GRACE_MS
         } else {
             EMPTY_TEXT_GRACE_MS
@@ -935,6 +937,51 @@ mod tests {
         assert_eq!(
             decide_readiness(inflight_long, Duration::from_millis(500)),
             ReadinessDecision::Wait("in_flight_network")
+        );
+
+        let short_inflight_shell = ReadinessSignals {
+            text_bytes: 500,
+            text_short: true,
+            pending_module: true,
+            in_flight_network: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(
+                short_inflight_shell,
+                Duration::from_millis(EMPTY_TEXT_GRACE_MS + 1_000)
+            ),
+            ReadinessDecision::Wait("pending_module")
+        );
+        assert_eq!(
+            decide_readiness(
+                short_inflight_shell,
+                Duration::from_millis(DELAYED_SHELL_GRACE_MS)
+            ),
+            ReadinessDecision::GraceExpired
+        );
+
+        let short_net_only = ReadinessSignals {
+            text_bytes: 500,
+            text_short: true,
+            in_flight_network: true,
+            soon_work: true,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(
+                short_net_only,
+                Duration::from_millis(EMPTY_TEXT_GRACE_MS + 1_000)
+            ),
+            ReadinessDecision::Wait("soon_work")
+        );
+        assert_eq!(
+            decide_readiness(
+                short_net_only,
+                Duration::from_millis(DELAYED_SHELL_GRACE_MS)
+            ),
+            ReadinessDecision::GraceExpired
         );
         assert_eq!(
             decide_readiness(inflight_long, Duration::from_millis(IN_FLIGHT_NET_GRACE_MS)),

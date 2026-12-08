@@ -116,6 +116,23 @@ pub enum ContentValue {
     List(Vec<ContentValue>),
 }
 
+impl ContentValue {
+    /// True when resolving this `content` value neither reads nor mutates
+    /// tree-walk counter/quote state (literal strings, `attr(...)` reading
+    /// only the host element's own attributes, or a list thereof).
+    pub fn is_walk_independent(&self) -> bool {
+        match self {
+            Self::Str(_) | Self::Attr(_) => true,
+            Self::List(items) => items.iter().all(Self::is_walk_independent),
+            Self::Counter { .. }
+            | Self::Counters { .. }
+            | Self::OpenQuote
+            | Self::CloseQuote
+            | Self::NoQuote { .. } => false,
+        }
+    }
+}
+
 /// The two box-generating pseudos, each cascaded from its host element.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PseudoPair {

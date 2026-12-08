@@ -173,17 +173,12 @@ pub(super) unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbac
         && mint.is_some_and(|m| args.get(0).strict_equals(m))
         && args.get(1).is_number()
     {
-        if let Some(el_ctor) = get_prop(scope, global, "Element") {
-            if let Some(inst) = reflect_construct_val(
-                scope,
-                global,
-                el_ctor,
-                &[args.get(0), args.get(1)],
-                args.new_target(),
-            ) {
-                rv.set(inst);
-            }
-        }
+        // Fast minted path: V8 already allocated `args.this()` with the right
+        // prototype (`new_target.prototype`) via the constructor's cached initial_map
+        // in O(1); avoid chaining `Reflect.construct(Element, ..., new_target)` which
+        // leaks derived Maps into V8's `PrototypeInfo::derived_maps` WeakFixedArray.
+        let this = args.this();
+        def_own_hidden(scope, this, "_nid", args.get(1));
         return;
     }
     if let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
@@ -250,7 +245,6 @@ pub(super) unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackIn
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let Some(cfg) =
@@ -281,17 +275,10 @@ pub(super) unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackIn
         );
         return;
     }
-    if let Some(base_ctor) = cfg.get_index(scope, 1) {
-        if let Some(inst) = reflect_construct_val(
-            scope,
-            global,
-            base_ctor,
-            &[args.get(0), args.get(1)],
-            args.new_target(),
-        ) {
-            rv.set(inst);
-        }
-    }
+    // Fast minted path: V8 already allocated `args.this()` with `new_target.prototype`
+    // in O(1); skip nested `Reflect.construct` chains (HTML* -> HTMLElement -> Element).
+    let this = args.this();
+    def_own_hidden(scope, this, "_nid", args.get(1));
 }
 
 unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {

@@ -62,7 +62,6 @@ unsafe extern "C" fn cb_svg_element_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     if !args.is_construct_call() {
         svg_throw_type(
@@ -77,17 +76,8 @@ unsafe extern "C" fn cb_svg_element_ctor(info: *const FunctionCallbackInfo) {
         && mint.is_some_and(|m| args.get(0).strict_equals(m))
         && args.get(1).is_number()
     {
-        if let Some(el_ctor) = get_prop(scope, global, "Element") {
-            if let Some(inst) = reflect_construct_val(
-                scope,
-                global,
-                el_ctor,
-                &[args.get(0), args.get(1)],
-                args.new_target(),
-            ) {
-                rv.set(inst);
-            }
-        }
+        let this = args.this();
+        def_own_hidden(scope, this, "_nid", args.get(1));
         return;
     }
     let nm = new_target_name(scope, args.new_target(), "SVGElement");
@@ -111,6 +101,15 @@ unsafe extern "C" fn cb_svg_pass_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    if args.length() >= 2
+        && mint.is_some_and(|m| args.get(0).strict_equals(m))
+        && args.get(1).is_number()
+    {
+        let this = args.this();
+        def_own_hidden(scope, this, "_nid", args.get(1));
+        return;
+    }
     let Some(base_ctor) = read_patch_slot(scope, args.data()) else {
         return;
     };
