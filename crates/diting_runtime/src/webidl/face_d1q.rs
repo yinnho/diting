@@ -2,7 +2,7 @@
 //! integration, and `adoptNode` custom-element reaction helpers.
 
 use super::blob_form_d1e::{call_global, get_prop, v8_str};
-use super::custom_elements_core_d1n::ce_get;
+use super::custom_elements_core_d1n::{ce_get, ce_set};
 use super::form_data_d1e::form_data_push_pair;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::value_families::call_method;
@@ -460,4 +460,34 @@ pub(crate) fn adopt_node_impl<'s>(
         }
     }
     n_v
+}
+
+/// Fire `connectedCallback` on already-upgraded custom elements inserted into a
+/// foreign document (`createHTMLDocument`) without upgrading un-upgraded nodes
+/// (documents without a browsing context have no custom element registry).
+pub(crate) fn connect_upgraded_ces_in_foreign_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) {
+    let nodes = walk_elements(scope, root, true);
+    for el in nodes {
+        let nid = get_prop(scope, el, "_nid")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(-1.0) as i64;
+        if nid < 0 {
+            continue;
+        }
+        let (up, conn) = ce_get(scope, global, nid);
+        if up && !conn {
+            ce_set(scope, global, nid, true, true, None);
+            if get_prop(scope, el, "connectedCallback").is_some_and(|v| v.is_function()) {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, el, "connectedCallback", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+        }
+    }
 }

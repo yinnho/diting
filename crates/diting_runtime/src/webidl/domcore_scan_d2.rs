@@ -159,13 +159,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
         }
         if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
             if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
-                let bt = v8::Boolean::new(scope, true);
-                let _ = call_global(
-                    scope,
-                    global,
-                    "__upgradeCustomElementsIn",
-                    &[node_w, bt.into()],
-                );
+                super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);
             }
         }
         super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
@@ -257,13 +251,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
     if (bits & 0x020) == 0 {
         if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
             if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
-                let bt = v8::Boolean::new(scope, true);
-                let _ = call_global(
-                    scope,
-                    global,
-                    "__upgradeCustomElementsIn",
-                    &[node_w, bt.into()],
-                );
+                super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);
             }
         }
     }
