@@ -330,10 +330,7 @@ pub(crate) fn face_will_validate(
         return false;
     }
     let dlk = v8_str(scope, "datalist");
-    if call_method(scope, el, "closest", &[dlk.into()]).is_some_and(|v| !v.is_null_or_undefined()) {
-        return false;
-    }
-    true
+    !call_method(scope, el, "closest", &[dlk.into()]).is_some_and(|v| !v.is_null_or_undefined())
 }
 
 pub(crate) fn face_is_invalid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
@@ -449,13 +446,14 @@ pub(crate) fn adopt_node_impl<'s>(
                 let nid = get_prop(scope, el, "_nid")
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(-1.0) as i64;
-                if nid >= 0 && ce_get(scope, global, nid).0 {
-                    if get_prop(scope, el, "adoptedCallback").is_some_and(|v| v.is_function()) {
-                        v8::tc_scope!(let tc, scope);
-                        let _ = call_method(tc, el, "adoptedCallback", &[old_d, new_doc.into()]);
-                        if tc.has_caught() {
-                            tc.reset();
-                        }
+                if nid >= 0
+                    && ce_get(scope, global, nid).0
+                    && get_prop(scope, el, "adoptedCallback").is_some_and(|v| v.is_function())
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = call_method(tc, el, "adoptedCallback", &[old_d, new_doc.into()]);
+                    if tc.has_caught() {
+                        tc.reset();
                     }
                 }
             }

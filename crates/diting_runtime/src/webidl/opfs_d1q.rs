@@ -599,7 +599,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 rv.set(p);
             }
         }
-        4 | 5 | 6 => {
+        4..=6 => {
             // entries / keys / values async iterable
             let prefix = if dir_path.is_empty() {
                 String::new()
@@ -771,9 +771,8 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
         let w = get_prop(scope, global, "WritableStream")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             .and_then(|ctor| ctor.new_instance(scope, &[sink.into()]))
-            .map(|ws| {
+            .inspect(|ws| {
                 let _ = ws.set_prototype(scope, proto.into());
-                ws
             })
             .unwrap_or_else(|| {
                 v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[])

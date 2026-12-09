@@ -182,11 +182,9 @@ impl SseParser {
             "event" => self.event_name = val.to_string(),
             "data" => self.data_lines.push(val.to_string()),
             "id" if !val.contains('\0') => self.last_id = val.to_string(),
-            "retry" => {
-                if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(ms) = val.parse::<u64>() {
-                        self.retry_ms = Some(ms);
-                    }
+            "retry" if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) => {
+                if let Ok(ms) = val.parse::<u64>() {
+                    self.retry_ms = Some(ms);
                 }
             }
             _ => {}
