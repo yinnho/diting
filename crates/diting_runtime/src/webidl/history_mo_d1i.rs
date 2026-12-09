@@ -31,11 +31,167 @@ pub(crate) fn history_mo_d1i_external_refs() -> [RawCb; 18] {
         cb_mo_arm,
         cb_mo_build_records,
         cb_notify_mutation,
-        cb_hist_mo_unused_pad,
+        cb_hist_async_event,
     ]
 }
 
-unsafe extern "C" fn cb_hist_mo_unused_pad(_info: *const FunctionCallbackInfo) {}
+fn hist_schedule_macrotask(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+) {
+    if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+        let _ = call_global(scope, global, "_runAsMacrotask", &[cb.into()]);
+    } else {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+pub(super) fn hist_fire_popstate(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state_val: Local<'_, v8::Value>,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ps_ctor) =
+        get_prop(tc, global, "PopStateEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let pk = v8_str(tc, "popstate");
+        let init = v8::Object::new(tc);
+        set_prop(tc, init, "state", state_val);
+        if let Some(ev) = ps_ctor.new_instance(tc, &[pk.into(), init.into()]) {
+            let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn hist_dispatch_hashchange_raw(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    prev_url: &str,
+    next_url: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    let ctor = get_prop(tc, global, "HashChangeEvent")
+        .or_else(|| get_prop(tc, global, "Event"))
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    if let Some(ev_ctor) = ctor {
+        let hk = v8_str(tc, "hashchange");
+        let pv = v8_str(tc, prev_url);
+        let nv = v8_str(tc, next_url);
+        let init = v8::Object::new(tc);
+        set_prop(tc, init, "oldURL", pv.into());
+        set_prop(tc, init, "newURL", nv.into());
+        if let Some(ev) = ev_ctor.new_instance(tc, &[hk.into(), init.into()]) {
+            set_prop(tc, ev, "oldURL", pv.into());
+            set_prop(tc, ev, "newURL", nv.into());
+            let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn hist_urls_hash_changed(prev_url: &str, next_url: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(prev_url), url::Url::parse(next_url)) else {
+        return false;
+    };
+    ua.origin() == ub.origin()
+        && ua.path() == ub.path()
+        && ua.query() == ub.query()
+        && ua.fragment().unwrap_or("") != ub.fragment().unwrap_or("")
+}
+
+pub(super) fn hist_queue_hashchange(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    prev_url: &str,
+    next_url: &str,
+) {
+    if !next_url.is_empty() {
+        hist_sync_css_target(scope, global, next_url);
+    }
+    if !hist_urls_hash_changed(prev_url, next_url) {
+        return;
+    }
+    let ctx = v8::Array::new(scope, 3);
+    let k0 = v8::Integer::new(scope, 0);
+    let pv = v8_str(scope, prev_url);
+    let nv = v8_str(scope, next_url);
+    ctx.set_index(scope, 0, k0.into());
+    ctx.set_index(scope, 1, pv.into());
+    ctx.set_index(scope, 2, nv.into());
+    let cb = mk_fn(scope, cb_hist_async_event, "", 0, ctx.into());
+    hist_schedule_macrotask(scope, global, cb);
+}
+
+pub(super) fn hist_queue_popstate_and_hashchange(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state_val: Local<'_, v8::Value>,
+    prev_url: &str,
+    next_url: &str,
+) {
+    let ctx = v8::Array::new(scope, 4);
+    let k1 = v8::Integer::new(scope, 1);
+    let pv = v8_str(scope, prev_url);
+    let nv = v8_str(scope, next_url);
+    ctx.set_index(scope, 0, k1.into());
+    ctx.set_index(scope, 1, state_val);
+    ctx.set_index(scope, 2, pv.into());
+    ctx.set_index(scope, 3, nv.into());
+    let cb = mk_fn(scope, cb_hist_async_event, "", 0, ctx.into());
+    hist_schedule_macrotask(scope, global, cb);
+}
+
+unsafe extern "C" fn cb_hist_async_event(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let kind = ctx
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    match kind {
+        0 => {
+            let prev = ctx
+                .get_index(scope, 1)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let next = ctx
+                .get_index(scope, 2)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            hist_dispatch_hashchange_raw(scope, global, &prev, &next);
+        }
+        1 => {
+            let st_v = ctx
+                .get_index(scope, 1)
+                .unwrap_or_else(|| v8::null(scope).into());
+            let prev = ctx
+                .get_index(scope, 2)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let next = ctx
+                .get_index(scope, 3)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            hist_fire_popstate(scope, global, st_v);
+            hist_queue_hashchange(scope, global, &prev, &next);
+        }
+        _ => {}
+    }
+}
 
 fn read_slot_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -275,51 +431,12 @@ pub(super) fn hist_fire_hashchange(
     global: Local<'_, v8::Object>,
     prev_url: &str,
 ) {
-    v8::tc_scope!(let tc, scope);
-    let next = hist_current_url(tc, global);
+    let next = hist_current_url(scope, global);
     if !next.is_empty() {
-        hist_sync_css_target(tc, global, &next);
+        hist_sync_css_target(scope, global, &next);
     }
-    if prev_url.is_empty() || next.is_empty() {
-        return;
-    }
-    let Some(url_ctor) =
-        get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let pv = v8_str(tc, prev_url);
-    let nv = v8_str(tc, &next);
-    let (Some(ua), Some(ub)) = (
-        url_ctor.new_instance(tc, &[pv.into()]),
-        url_ctor.new_instance(tc, &[nv.into()]),
-    ) else {
-        if tc.has_caught() {
-            tc.reset();
-        }
-        return;
-    };
-    let same_base = ["origin", "pathname", "search"].iter().all(|p| {
-        let a = get_prop(tc, ua, p).map(|v| v.to_rust_string_lossy(tc));
-        let b = get_prop(tc, ub, p).map(|v| v.to_rust_string_lossy(tc));
-        a == b
-    });
-    let ha = get_prop(tc, ua, "hash").map(|v| v.to_rust_string_lossy(tc));
-    let hb = get_prop(tc, ub, "hash").map(|v| v.to_rust_string_lossy(tc));
-    if same_base && ha != hb {
-        if let Some(ev_ctor) =
-            get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let hk = v8_str(tc, "hashchange");
-            if let Some(ev) = ev_ctor.new_instance(tc, &[hk.into()]) {
-                set_prop(tc, ev, "oldURL", pv.into());
-                set_prop(tc, ev, "newURL", nv.into());
-                let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
-            }
-        }
-    }
-    if tc.has_caught() {
-        tc.reset();
+    if hist_urls_hash_changed(prev_url, &next) {
+        hist_dispatch_hashchange_raw(scope, global, prev_url, &next);
     }
 }
 
@@ -655,28 +772,23 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
     let nv = v8::Integer::new(scope, next);
     set_prop(scope, hst, "idx", nv.into());
     hist_apply_virtual(scope, global, hst);
-    {
-        v8::tc_scope!(let tc, scope);
-        if let Some(ps_ctor) = get_prop(tc, global, "PopStateEvent")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let st_v = stack
-                .get_index(tc, next as u32)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|e| get_prop(tc, e, "state"))
-                .unwrap_or_else(|| v8::null(tc).into());
-            let pk = v8_str(tc, "popstate");
-            let init = v8::Object::new(tc);
-            set_prop(tc, init, "state", st_v);
-            if let Some(ev) = ps_ctor.new_instance(tc, &[pk.into(), init.into()]) {
-                let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
-            }
-        }
-        if tc.has_caught() {
-            tc.reset();
-        }
+    let next_url = hist_current_url(scope, global);
+    if !next_url.is_empty() {
+        hist_sync_css_target(scope, global, &next_url);
     }
-    hist_fire_hashchange(scope, global, &prev_url);
+    let suppress_events = args.length() >= 2
+        && args.get(1).is_string()
+        && args.get(1).to_rust_string_lossy(scope) == "__no_events";
+    if suppress_events {
+        return;
+    }
+    let st_v = stack
+        .get_index(scope, next as u32)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|e| get_prop(scope, e, "state"))
+        .unwrap_or_else(|| v8::null(scope).into());
+    hist_fire_popstate(scope, global, st_v);
+    hist_queue_hashchange(scope, global, &prev_url, &next_url);
 }
 
 unsafe extern "C" fn cb_hist_back(info: *const FunctionCallbackInfo) {

@@ -513,6 +513,7 @@ fn loc_go_raw(
             .unwrap_or_else(|_| r.clone());
         if normalized != cur {
             let hk = v8::String::new(scope, "history").unwrap();
+            let mut pop_state: Local<v8::Value> = v8::null(scope).into();
             if let Some(hist) = global
                 .get(scope, hk.into())
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -524,6 +525,7 @@ fn loc_go_raw(
                     let st = hist
                         .get(scope, sk.into())
                         .unwrap_or_else(|| v8::null(scope).into());
+                    pop_state = st;
                     let rk = v8::String::new(scope, "replaceState").unwrap();
                     if let Some(rf) = hist
                         .get(scope, rk.into())
@@ -542,6 +544,7 @@ fn loc_go_raw(
                     }
                 }
             }
+            super::history_mo_d1i::hist_fire_popstate(scope, global, pop_state);
             super::history_mo_d1i::hist_fire_hashchange(scope, global, &cur);
         }
         loc_scroll_to_fragment(scope, global, &normalized);

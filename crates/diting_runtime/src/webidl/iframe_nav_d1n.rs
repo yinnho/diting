@@ -515,11 +515,18 @@ pub(super) fn exec_frame_hist_acc(
 ) {
     match op {
         0 => {
-            let len = get_prop(scope, hst, "stack")
+            let own_len = get_prop(scope, hst, "stack")
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 .map(|a| a.length())
                 .unwrap_or(0);
-            rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+            let global = scope.get_current_context().global(scope);
+            let top_len = get_prop(scope, global, "history")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|h| get_prop(scope, h, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(1);
+            let joint = top_len.saturating_sub(1).saturating_add(own_len);
+            rv.set(v8::Integer::new_from_unsigned(scope, joint).into());
         }
         1 => {
             let idx = get_prop(scope, hst, "idx")

@@ -644,6 +644,14 @@ pub(super) fn lookup_prop(
         }
     }
 
+    if kebab == "display" {
+        if let Ok(eo) = Local::<v8::Object>::try_from(el) {
+            if get_prop(scope, eo, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == "LI")
+            {
+                return "list-item".to_string();
+            }
+        }
+    }
     if let Some(d) = default_kebab(raw_prop) {
         return d.to_string();
     }

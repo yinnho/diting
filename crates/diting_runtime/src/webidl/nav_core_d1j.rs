@@ -277,14 +277,22 @@ unsafe extern "C" fn cb_nav_entry_prop(info: *const FunctionCallbackInfo) {
                 .and_then(|h| get_prop(scope, h, "stack"))
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
+                let mut vis = 0i32;
                 let len = stack.length();
                 for i in 0..len {
-                    if stack
-                        .get_index(scope, i)
-                        .is_some_and(|v| v.strict_equals(entry.into()))
-                    {
-                        idx = i as i32;
-                        break;
+                    if let Some(ev) = stack.get_index(scope, i) {
+                        let is_cross = Local::<v8::Object>::try_from(ev)
+                            .ok()
+                            .and_then(|o| get_prop(scope, o, "cross"))
+                            .is_some_and(|v| v.boolean_value(scope));
+                        if is_cross {
+                            continue;
+                        }
+                        if ev.strict_equals(entry.into()) {
+                            idx = vis;
+                            break;
+                        }
+                        vis += 1;
                     }
                 }
             }
@@ -655,8 +663,101 @@ unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallbackInfo) {
                 let _ = rf.call(scope, undef, &[err]);
             }
         }
+        // kind 7: async traverse commit -> data = [7, slot, destIdx, resC, resF]
+        7 => {
+            let slot = ctx
+                .get_index(scope, 1)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            let target_idx = ctx
+                .get_index(scope, 2)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            let Some(state) = read_arr(scope, global, slot) else {
+                return;
+            };
+            let from = nav_current_entry(scope, global, slot, state);
+            let old_href = nav_loc_href(scope, global);
+            let cur_idx = nav_history(scope, global)
+                .and_then(|h| get_prop(scope, h, "index"))
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if let (Some(hist), Some(go)) = (
+                get_prop(scope, global, "history"),
+                state
+                    .get_index(scope, 9)
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                let delta = v8::Integer::new(scope, target_idx - cur_idx);
+                let no_ev = v8_str(scope, "__no_events");
+                let _ = go.call(scope, hist, &[delta.into(), no_ev.into()]);
+            }
+            let entry = nav_current_entry(scope, global, slot, state);
+            let new_href = nav_loc_href(scope, global);
+            let new_state = get_prop(scope, global, "history")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|h| get_prop(scope, h, "state"))
+                .unwrap_or_else(|| v8::null(scope).into());
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            if let Some(rc) = ctx
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = rc.call(scope, undef, &[entry]);
+            }
+            if let Some(nav) = state
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                nav_entry_change(scope, global, nav, Some("traverse"), from);
+                if let Some(rf) = ctx
+                    .get_index(scope, 4)
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = rf.call(scope, undef, &[entry]);
+                }
+                nav_fire(scope, global, nav, "navigatesuccess", &[], None);
+            }
+            super::history_mo_d1i::hist_queue_popstate_and_hashchange(
+                scope, global, new_state, &old_href, &new_href,
+            );
+        }
         _ => {}
     }
+}
+
+pub(super) fn nav_schedule_async_traverse<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    target_idx: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let (committed, res_c, _rej_c) = new_deferred(scope, global)?;
+    let (finished, res_f, _rej_f) = new_deferred(scope, global)?;
+    let ctx = v8::Array::new(scope, 5);
+    let k7 = v8::Integer::new(scope, 7);
+    let sv = v8::Integer::new(scope, slot);
+    let tv = v8::Integer::new(scope, target_idx);
+    ctx.set_index(scope, 0, k7.into());
+    ctx.set_index(scope, 1, sv.into());
+    ctx.set_index(scope, 2, tv.into());
+    ctx.set_index(scope, 3, res_c.into());
+    ctx.set_index(scope, 4, res_f.into());
+    let cb = mk_fn(scope, cb_nav_runtime_helper, "", 0, ctx.into());
+    if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+        let _ = call_global(scope, global, "_runAsMacrotask", &[cb.into()]);
+    } else {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+    Some(nav_res_obj(
+        scope,
+        NavRunResult {
+            handled: false,
+            committed,
+            finished,
+        },
+    ))
 }
 
 pub(super) struct NavDestInfo<'s> {

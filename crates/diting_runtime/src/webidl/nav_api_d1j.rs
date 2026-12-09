@@ -11,7 +11,8 @@ use super::event_hooks_d1j::read_arr;
 use super::finalize_window::RawCb;
 use super::nav_core_d1j::{
     nav_cur_url, nav_current_entry, nav_entry_change, nav_entry_url, nav_history, nav_loc_href,
-    nav_meta_of, nav_mk_entry, nav_push_or_replace, nav_res_obj, nav_run_clean, NavDestInfo,
+    nav_meta_of, nav_mk_entry, nav_push_or_replace, nav_res_obj, nav_run_clean,
+    nav_schedule_async_traverse, NavDestInfo,
 };
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
@@ -92,10 +93,27 @@ unsafe extern "C" fn cb_nav_prop(info: *const FunctionCallbackInfo) {
     match kind {
         0 => rv.set(nav_current_entry(scope, global, slot, state)),
         1 => {
-            let can = nav_history(scope, global)
-                .and_then(|h| get_prop(scope, h, "index"))
-                .and_then(|v| v.int32_value(scope))
-                .is_some_and(|i| i > 0);
+            let can = nav_history(scope, global).is_some_and(|h| {
+                let idx = get_prop(scope, h, "index")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                let Some(stack) =
+                    get_prop(scope, h, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                else {
+                    return false;
+                };
+                for i in 0..(idx.max(0) as u32) {
+                    let is_cross = stack
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|o| get_prop(scope, o, "cross"))
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if !is_cross {
+                        return true;
+                    }
+                }
+                false
+            });
             rv.set(v8::Boolean::new(scope, can).into());
         }
         2 => {
@@ -103,11 +121,23 @@ unsafe extern "C" fn cb_nav_prop(info: *const FunctionCallbackInfo) {
                 let idx = get_prop(scope, h, "index")
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0);
-                let len = get_prop(scope, h, "stack")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    .map(|a| a.length() as i32)
-                    .unwrap_or(0);
-                idx < len - 1
+                let Some(stack) =
+                    get_prop(scope, h, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                else {
+                    return false;
+                };
+                let len = stack.length() as i32;
+                for i in (idx + 1).max(0)..len {
+                    let is_cross = stack
+                        .get_index(scope, i as u32)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|o| get_prop(scope, o, "cross"))
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if !is_cross {
+                        return true;
+                    }
+                }
+                false
             });
             rv.set(v8::Boolean::new(scope, can).into());
         }
@@ -203,10 +233,19 @@ pub(super) unsafe extern "C" fn cb_nav_entries(info: *const FunctionCallbackInfo
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         let len = stack.length();
+        let mut out_i = 0u32;
         for i in 0..len {
             if let Some(e) = stack.get_index(scope, i) {
+                let is_cross = Local::<v8::Object>::try_from(e)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "cross"))
+                    .is_some_and(|v| v.boolean_value(scope));
+                if is_cross {
+                    continue;
+                }
                 let w = nav_mk_entry(scope, global, slot, state, e);
-                out.set_index(scope, i, w);
+                out.set_index(scope, out_i, w);
+                out_i += 1;
             }
         }
     }
@@ -407,6 +446,14 @@ fn nav_traverse<'s>(
     let u = url_ctor.new_instance(scope, &[eu.into(), lh.into()])?;
     let m = nav_meta_of(scope, global, state, dest);
     let cross = get_prop(scope, dest, "cross").is_some_and(|v| v.boolean_value(scope));
+    let has_nav_listeners = state
+        .get_index(scope, 4)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        > 0;
+    if !cross && !has_nav_listeners && idx >= 0 {
+        return nav_schedule_async_traverse(scope, global, slot, idx);
+    }
     let dest_info = NavDestInfo {
         key: get_prop(scope, m, "key"),
         id: get_prop(scope, m, "id"),
