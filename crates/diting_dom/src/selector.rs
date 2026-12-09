@@ -121,6 +121,16 @@ pub enum PseudoClass {
     },
     /// The element indicated by the document URL's fragment.
     Target,
+    /// CSS Selectors Level 4 §14.3.7 / HTML §4.15.3 `:placeholder-shown`.
+    PlaceholderShown,
+    /// HTML §4.15.3 `:required`.
+    Required,
+    /// HTML §4.15.3 `:optional`.
+    Optional,
+    /// HTML §4.15.3 `:default`.
+    Default,
+    /// HTML §4.15.3 `:autofill` / `:-webkit-autofill`.
+    Autofill,
     /// CSS Scoping `:host-context(<compound-selector>)`.
     HostContext(Box<SelectorList<DitingSelector>>),
 }
@@ -165,6 +175,11 @@ impl ToCss for PseudoClass {
             PseudoClass::Dir { rtl: true } => dest.write_str(":dir(rtl)"),
             PseudoClass::Dir { rtl: false } => dest.write_str(":dir(ltr)"),
             PseudoClass::Target => dest.write_str(":target"),
+            PseudoClass::PlaceholderShown => dest.write_str(":placeholder-shown"),
+            PseudoClass::Required => dest.write_str(":required"),
+            PseudoClass::Optional => dest.write_str(":optional"),
+            PseudoClass::Default => dest.write_str(":default"),
+            PseudoClass::Autofill => dest.write_str(":autofill"),
             PseudoClass::HostContext(list) => {
                 dest.write_str(":host-context(")?;
                 list.to_css(dest)?;
@@ -256,6 +271,11 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "popover-open" => Ok(PseudoClass::PopoverOpen),
             "defined" => Ok(PseudoClass::Defined),
             "target" => Ok(PseudoClass::Target),
+            "placeholder-shown" => Ok(PseudoClass::PlaceholderShown),
+            "required" => Ok(PseudoClass::Required),
+            "optional" => Ok(PseudoClass::Optional),
+            "default" => Ok(PseudoClass::Default),
+            "autofill" | "-webkit-autofill" => Ok(PseudoClass::Autofill),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
             _ => Err(diting_cssparser::ParseError::custom(
@@ -573,6 +593,213 @@ impl<'a> DomElement<'a> {
             cur = self.tree.with_node(id, |n| n.parent).flatten();
         }
         false
+    }
+
+    /// CSS Selectors Level 4 §14.3.7 / HTML §4.15.3 `:placeholder-shown`:
+    /// `<input>` (of a text-entry/number type supporting `placeholder`) or
+    /// `<textarea>` with a non-empty `placeholder` attribute and an empty value.
+    fn is_placeholder_shown(&self) -> bool {
+        enum Kind {
+            None,
+            Input { empty: bool },
+            Textarea { live_empty: Option<bool> },
+        }
+        let kind = self
+            .tree
+            .with_node(self.node_id, |n| {
+                let Some(e) = n.as_element() else {
+                    return Kind::None;
+                };
+                let Some(ph) = n.get_attribute("placeholder") else {
+                    return Kind::None;
+                };
+                if ph.is_empty() {
+                    return Kind::None;
+                }
+                let local = e.local.to_ascii_lowercase();
+                if local.as_str() == "textarea" {
+                    return Kind::Textarea {
+                        live_empty: n.live_value().map(str::is_empty),
+                    };
+                }
+                if local.as_str() == "input" {
+                    if ph.chars().all(|c| c == '\r' || c == '\n') {
+                        return Kind::None;
+                    }
+                    let t = n
+                        .get_attribute("type")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_else(|| "text".into());
+                    let supports_placeholder = !matches!(
+                        t.as_str(),
+                        "hidden"
+                            | "checkbox"
+                            | "radio"
+                            | "file"
+                            | "submit"
+                            | "image"
+                            | "reset"
+                            | "button"
+                            | "range"
+                            | "color"
+                            | "date"
+                            | "month"
+                            | "week"
+                            | "time"
+                            | "datetime-local"
+                    );
+                    if !supports_placeholder {
+                        return Kind::None;
+                    }
+                    let val = n
+                        .live_value()
+                        .or_else(|| n.get_attribute("value"))
+                        .unwrap_or("");
+                    return Kind::Input {
+                        empty: val.is_empty(),
+                    };
+                }
+                Kind::None
+            })
+            .unwrap_or(Kind::None);
+        match kind {
+            Kind::None => false,
+            Kind::Input { empty } => empty,
+            Kind::Textarea {
+                live_empty: Some(empty),
+            } => empty,
+            Kind::Textarea { live_empty: None } => self.tree.text_content(self.node_id).is_empty(),
+        }
+    }
+
+    /// HTML §4.15.3 `:required` / `:optional` applicability: `<select>`,
+    /// `<textarea>`, or `<input>` whose type supports the `required` attribute.
+    fn supports_required_attr(&self) -> bool {
+        self.tree
+            .with_node(self.node_id, |n| {
+                let Some(e) = n.as_element() else {
+                    return false;
+                };
+                let local = e.local.to_ascii_lowercase();
+                if matches!(local.as_str(), "select" | "textarea") {
+                    return true;
+                }
+                if local.as_str() == "input" {
+                    let t = n
+                        .get_attribute("type")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_else(|| "text".into());
+                    return !matches!(
+                        t.as_str(),
+                        "hidden" | "range" | "color" | "button" | "submit" | "reset" | "image"
+                    );
+                }
+                false
+            })
+            .unwrap_or(false)
+    }
+
+    /// HTML §4.15.3 `:default`: checkbox/radio with `checked` attribute,
+    /// `<option selected>`, or the first submit button in its enclosing `<form>`.
+    fn is_default_control(&self) -> bool {
+        enum Kind {
+            No,
+            Yes,
+            SubmitButton,
+        }
+        let kind = self
+            .tree
+            .with_node(self.node_id, |n| {
+                let Some(e) = n.as_element() else {
+                    return Kind::No;
+                };
+                let local = e.local.to_ascii_lowercase();
+                match local.as_str() {
+                    "option" => {
+                        if n.get_attribute("selected").is_some() {
+                            Kind::Yes
+                        } else {
+                            Kind::No
+                        }
+                    }
+                    "input" => {
+                        let t = n
+                            .get_attribute("type")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(t.as_str(), "checkbox" | "radio") {
+                            if n.get_attribute("checked").is_some() {
+                                Kind::Yes
+                            } else {
+                                Kind::No
+                            }
+                        } else if matches!(t.as_str(), "submit" | "image") {
+                            Kind::SubmitButton
+                        } else {
+                            Kind::No
+                        }
+                    }
+                    "button" => {
+                        let t = n
+                            .get_attribute("type")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if t.is_empty() || t == "submit" {
+                            Kind::SubmitButton
+                        } else {
+                            Kind::No
+                        }
+                    }
+                    _ => Kind::No,
+                }
+            })
+            .unwrap_or(Kind::No);
+        match kind {
+            Kind::No => false,
+            Kind::Yes => true,
+            Kind::SubmitButton => {
+                let form_of = |id: NodeId| {
+                    self.tree.ancestors(id).into_iter().find(|a| {
+                        self.tree
+                            .with_node(*a, |n| {
+                                n.as_element()
+                                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("form"))
+                            })
+                            .unwrap_or(false)
+                    })
+                };
+                let Some(owner) = form_of(self.node_id) else {
+                    return false;
+                };
+                let first_submit = self.tree.descendants(owner).into_iter().find(|&id| {
+                    let is_sub = self
+                        .tree
+                        .with_node(id, |n| {
+                            let Some(e) = n.as_element() else {
+                                return false;
+                            };
+                            let local = e.local.to_ascii_lowercase();
+                            if local.as_str() == "button" {
+                                let t = n
+                                    .get_attribute("type")
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                return t.is_empty() || t == "submit";
+                            }
+                            if local.as_str() == "input" {
+                                return n.get_attribute("type").is_some_and(|t| {
+                                    t.eq_ignore_ascii_case("submit")
+                                        || t.eq_ignore_ascii_case("image")
+                                });
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
+                    is_sub && form_of(id) == Some(owner)
+                });
+                first_submit == Some(self.node_id)
+            }
+        }
     }
 }
 
@@ -945,6 +1172,15 @@ impl<'a> Element for DomElement<'a> {
                 let frag = self.tree.css_target();
                 !frag.is_empty() && self.tree.get_element_by_id(&frag) == Some(self.node_id)
             }
+            PseudoClass::PlaceholderShown => self.is_placeholder_shown(),
+            PseudoClass::Required => {
+                self.supports_required_attr() && self.has_boolean_attr("required")
+            }
+            PseudoClass::Optional => {
+                self.supports_required_attr() && !self.has_boolean_attr("required")
+            }
+            PseudoClass::Default => self.is_default_control(),
+            PseudoClass::Autofill => false,
             PseudoClass::HostContext(list) => {
                 let quirks = self.tree.selector_quirks_mode();
                 let mut caches = diting_selectors::context::SelectorCaches::default();

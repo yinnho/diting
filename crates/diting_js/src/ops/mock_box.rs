@@ -63,19 +63,19 @@ pub(super) fn inline_display_override(dom: &DomTree, nid: NodeId) -> Option<Stri
     chosen.map(|(val, _)| val)
 }
 
-fn inline_px_width(dom: &DomTree, nid: NodeId) -> Option<f64> {
+fn inline_px_prop(dom: &DomTree, nid: NodeId, prop: &str) -> Option<f64> {
     let raw = dom
         .with_node(nid, |n| n.get_attribute("style").map(str::to_string))
         .flatten()?;
     if !raw
         .as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"width"))
+        .windows(prop.len())
+        .any(|w| w.eq_ignore_ascii_case(prop.as_bytes()))
     {
         return None;
     }
     let map = style_property_map(&raw);
-    let val = map.get("width")?;
+    let val = map.get(prop)?;
     let clean = val
         .trim()
         .to_ascii_lowercase()
@@ -83,7 +83,33 @@ fn inline_px_width(dom: &DomTree, nid: NodeId) -> Option<f64> {
         .trim()
         .to_string();
     let num = clean.strip_suffix("px")?.trim().parse::<f64>().ok()?;
-    (num >= 0.0 && num.is_finite()).then_some(num)
+    num.is_finite().then_some(num)
+}
+
+fn inline_px_width(dom: &DomTree, nid: NodeId) -> Option<f64> {
+    inline_px_prop(dom, nid, "width").filter(|&n| n >= 0.0)
+}
+
+fn inline_position_override(dom: &DomTree, nid: NodeId) -> Option<String> {
+    let raw = dom
+        .with_node(nid, |n| n.get_attribute("style").map(str::to_string))
+        .flatten()?;
+    if !raw
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"position"))
+    {
+        return None;
+    }
+    let map = style_property_map(&raw);
+    let val = map.get("position")?;
+    let clean = val
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches("!important")
+        .trim()
+        .to_string();
+    (!clean.is_empty()).then_some(clean)
 }
 
 fn is_inert_tag(dom: &DomTree, nid: NodeId) -> bool {
@@ -671,7 +697,7 @@ fn is_multi_item_inline_bar(
         >= 2
 }
 
-fn classify_mock_box_width(
+fn classify_mock_box_width_base(
     dom: &DomTree,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
     nid: NodeId,
@@ -679,28 +705,23 @@ fn classify_mock_box_width(
 ) -> String {
     use diting_css::{Display, FloatSide, Length, PositionMode};
     let Some(style) = styles.get(&nid) else {
-        return classify_mock_box_width_inline(dom, styles, nid, live_inline);
-    };
-    let float_suffix = match style.float_side {
-        Some(FloatSide::Left) => ":fl",
-        Some(FloatSide::Right) => ":fr",
-        _ => "",
+        return "null".into();
     };
     let is_pure_inline = style.display == Some(Display::Inline) && !style.display_inline_list_item;
     if is_effectively_display_contents(dom, styles, nid, live_inline)
         || is_effectively_display_none(dom, styles, nid, live_inline)
         || is_pure_inline
     {
-        return format!("shrink{float_suffix}");
+        return "shrink".into();
     }
     if let Some(Length::Px(px)) = style.width {
         if px > 0.0 && px.is_finite() {
-            return format!("{px}{float_suffix}");
+            return format!("{px}");
         }
     }
     if should_size_flex_row_by_content(dom, styles, nid, style, live_inline) {
         let w = intrinsic_horizontal_flex_width(dom, styles, nid, live_inline, 0);
-        return format!("{w}{float_suffix}");
+        return format!("{w}");
     }
     // CSS 2.1 §10.3.5 (floats), §10.3.7 (absolutely/fixed positioned without
     // opposing left+right insets), and §17.5.2 (table-cell) all shrink-to-fit
@@ -710,7 +731,7 @@ fn classify_mock_box_width(
     let left_is_auto = matches!(style.left, None | Some(Length::Auto));
     let right_is_auto = matches!(style.right, None | Some(Length::Auto));
     let not_landmark = !is_mock_landmark_tag(dom, nid);
-    let is_floated = !float_suffix.is_empty();
+    let is_floated = matches!(style.float_side, Some(FloatSide::Left | FloatSide::Right));
     let float_shrink_target = not_landmark || is_mock_nav_tag(dom, nid);
     // CSS 2.1 §10.3.5 & §10.3.9: a multi-item floated bar (e.g. a split
     // `float: left` / `float: right` header nav container) or `inline-block` /
@@ -725,7 +746,7 @@ fn classify_mock_box_width(
                 && is_multi_item_inline_bar(dom, styles, nid, live_inline, false)))
     {
         let w = intrinsic_horizontal_flex_width(dom, styles, nid, live_inline, 0);
-        return format!("{w}{float_suffix}");
+        return format!("{w}");
     }
     let oof_shrink_to_fit = matches!(
         style.position,
@@ -747,9 +768,109 @@ fn classify_mock_box_width(
         || float_or_cell_shrink
         || is_horizontal_flex_bar_item(dom, styles, nid, live_inline)
     {
-        return format!("shrink{float_suffix}");
+        return "shrink".into();
     }
-    format!("block{float_suffix}")
+    "block".into()
+}
+
+/// CSS 2.1 §9.5.1 Rule 3: horizontal offset accumulated from own leading margin
+/// plus preceding visible same-side floated siblings in the same container, so
+/// consecutive `float: left` (or `float: right`) boxes sit side-by-side instead
+/// of overlapping at `x = 10`.
+fn preceding_same_side_float_offset(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    side: diting_css::FloatSide,
+    live_inline: bool,
+) -> f64 {
+    use diting_css::FloatSide;
+    let mut offset = styles
+        .get(&nid)
+        .and_then(|s| match side {
+            FloatSide::Left => style_px(s.margin.left),
+            FloatSide::Right => style_px(s.margin.right),
+        })
+        .filter(|&m| m > 0.0)
+        .unwrap_or(0.0);
+    let mut prev = dom.with_node(nid, |n| n.prev_sibling).flatten();
+    let mut steps = 0usize;
+    while let Some(sib) = prev {
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+        let next_prev = dom.with_node(sib, |n| n.prev_sibling).flatten();
+        let is_el = dom.with_node(sib, |n| n.is_element()).unwrap_or(false);
+        if !is_el
+            || is_inert_tag(dom, sib)
+            || is_effectively_display_none(dom, styles, sib, live_inline)
+            || is_out_of_flow(styles, sib)
+        {
+            prev = next_prev;
+            continue;
+        }
+        let Some(sib_style) = styles.get(&sib) else {
+            break;
+        };
+        if sib_style.clear_side.is_some() {
+            break;
+        }
+        match sib_style.float_side {
+            Some(s) if s == side => {
+                let base = classify_mock_box_width_base(dom, styles, sib, live_inline);
+                let w = match base.as_str() {
+                    "shrink" | "null" => 100.0,
+                    "block" => 100.0,
+                    num => num.parse::<f64>().unwrap_or(100.0),
+                };
+                let ml = style_px(sib_style.margin.left)
+                    .filter(|&m| m > 0.0)
+                    .unwrap_or(0.0);
+                let mr = style_px(sib_style.margin.right)
+                    .filter(|&m| m > 0.0)
+                    .unwrap_or(0.0);
+                offset += w + ml + mr;
+            }
+            Some(_) => {}
+            None => break,
+        }
+        prev = next_prev;
+    }
+    offset.round()
+}
+
+fn classify_mock_box_width(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+) -> String {
+    use diting_css::FloatSide;
+    let Some(style) = styles.get(&nid) else {
+        return classify_mock_box_width_inline(dom, styles, nid, live_inline);
+    };
+    let float_suffix = match style.float_side {
+        Some(side @ FloatSide::Left) => {
+            let off = preceding_same_side_float_offset(dom, styles, nid, side, live_inline);
+            if off > 0.0 {
+                format!(":fl+{off:.0}")
+            } else {
+                ":fl".into()
+            }
+        }
+        Some(side @ FloatSide::Right) => {
+            let off = preceding_same_side_float_offset(dom, styles, nid, side, live_inline);
+            if off > 0.0 {
+                format!(":fr+{off:.0}")
+            } else {
+                ":fr".into()
+            }
+        }
+        None => String::new(),
+    };
+    let base = classify_mock_box_width_base(dom, styles, nid, live_inline);
+    format!("{base}{float_suffix}")
 }
 
 pub(super) fn mock_box_width_hint(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
@@ -771,4 +892,296 @@ pub(super) fn mock_box_width_hint(gs: &JsState, dom: &DomTree, nid: NodeId) -> S
             .map(|(_, styles)| classify_mock_box_width(dom, styles, nid, live_inline))
             .unwrap_or_else(|| "null".into())
     }
+}
+
+fn effective_position(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+) -> Option<diting_css::PositionMode> {
+    use diting_css::PositionMode;
+    if live_inline {
+        if let Some(p) = inline_position_override(dom, nid) {
+            return match p.as_str() {
+                "static" => Some(PositionMode::Static),
+                "relative" => Some(PositionMode::Relative),
+                "absolute" => Some(PositionMode::Absolute),
+                "fixed" => Some(PositionMode::Fixed),
+                "sticky" => Some(PositionMode::Sticky),
+                _ => None,
+            };
+        }
+    }
+    styles.get(&nid).and_then(|s| s.position)
+}
+
+fn is_offset_parent_node(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+) -> bool {
+    let tag_hit = dom
+        .with_node(nid, |n| {
+            n.as_element().is_some_and(|e| {
+                matches!(e.local.as_str(), "body" | "html" | "td" | "th" | "table")
+            })
+        })
+        .unwrap_or(false);
+    if tag_hit {
+        return true;
+    }
+    matches!(
+        effective_position(dom, styles, nid, live_inline),
+        Some(
+            diting_css::PositionMode::Relative
+                | diting_css::PositionMode::Absolute
+                | diting_css::PositionMode::Fixed
+                | diting_css::PositionMode::Sticky
+        )
+    )
+}
+
+fn style_px(len: Option<diting_css::Length>) -> Option<f64> {
+    match len {
+        Some(diting_css::Length::Px(px)) if px.is_finite() => Some(px as f64),
+        _ => None,
+    }
+}
+
+/// Estimate the vertical flow height of a visible block-level sibling under
+/// `LayoutPolicy::Mock`. Empty auto-height containers collapse to `0.0`;
+/// explicit pixel heights / min-heights / vertical padding are honored, and
+/// non-empty auto-height blocks (including containers holding floated columns
+/// cleared by a micro-clearfix) report at least the engine's standard mock row
+/// height (`20.0`).
+fn estimate_mock_block_height(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    root: NodeId,
+    live_inline: bool,
+    depth: u8,
+) -> f64 {
+    if depth > 4
+        || is_inert_tag(dom, root)
+        || is_effectively_display_none(dom, styles, root, live_inline)
+        || is_out_of_flow(styles, root)
+    {
+        return 0.0;
+    }
+    if is_effectively_display_contents(dom, styles, root, live_inline) {
+        let mut sum = 0.0;
+        for child in dom.children(root) {
+            if !is_inline_level_child(dom, styles, child, live_inline) {
+                sum += estimate_mock_block_height(dom, styles, child, live_inline, depth + 1);
+            }
+        }
+        return sum.min(2000.0);
+    }
+    let st = styles.get(&root);
+    let pad_y = st
+        .map(|s| {
+            style_px(s.padding.top).unwrap_or(0.0).max(0.0)
+                + style_px(s.padding.bottom).unwrap_or(0.0).max(0.0)
+        })
+        .unwrap_or(0.0);
+    let explicit_h = if live_inline {
+        inline_px_prop(dom, root, "height")
+            .filter(|&h| h >= 0.0)
+            .or_else(|| st.and_then(|s| style_px(s.height)).filter(|&h| h >= 0.0))
+    } else {
+        st.and_then(|s| style_px(s.height)).filter(|&h| h >= 0.0)
+    };
+    if let Some(h) = explicit_h {
+        let total = (h + pad_y).min(2000.0);
+        return if total > 0.0 { total } else { 0.0 };
+    }
+    let min_h = if live_inline {
+        inline_px_prop(dom, root, "min-height")
+            .filter(|&h| h > 0.0)
+            .or_else(|| st.and_then(|s| style_px(s.min_height)).filter(|&h| h > 0.0))
+    } else {
+        st.and_then(|s| style_px(s.min_height)).filter(|&h| h > 0.0)
+    }
+    .unwrap_or(0.0);
+
+    let mut has_content = false;
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        if visited >= 64 {
+            break;
+        }
+        visited += 1;
+        if cur != root {
+            let is_el = dom.with_node(cur, |n| n.is_element()).unwrap_or(false);
+            if is_el
+                && (is_inert_tag(dom, cur)
+                    || is_effectively_display_none(dom, styles, cur, live_inline)
+                    || is_out_of_flow(styles, cur))
+            {
+                continue;
+            }
+        }
+        let hit = dom
+            .with_node(cur, |n| match &n.data {
+                NodeData::Text { contents } => !contents.trim().is_empty(),
+                NodeData::Element { name, .. } => matches!(
+                    name.local.as_str(),
+                    "img"
+                        | "svg"
+                        | "input"
+                        | "button"
+                        | "select"
+                        | "textarea"
+                        | "canvas"
+                        | "video"
+                        | "audio"
+                        | "iframe"
+                        | "hr"
+                ),
+                _ => false,
+            })
+            .unwrap_or(false);
+        if hit {
+            has_content = true;
+            break;
+        }
+        if cur != root
+            && styles.get(&cur).is_some_and(|s| {
+                style_px(s.height).is_some_and(|h| h > 0.0)
+                    || style_px(s.min_height).is_some_and(|h| h > 0.0)
+            })
+        {
+            has_content = true;
+            break;
+        }
+        let children = dom.children(cur);
+        for c in children.into_iter().rev() {
+            stack.push(c);
+        }
+    }
+    if min_h > 0.0 || pad_y > 0.0 {
+        let base = if has_content { 20.0 } else { 0.0 };
+        (min_h.max(base + pad_y)).min(2000.0)
+    } else if has_content {
+        20.0
+    } else {
+        0.0
+    }
+}
+
+/// CSSOM View §7 `HTMLElement.prototype.offsetTop` estimate under
+/// `LayoutPolicy::Mock`: accumulates vertical flow offsets of visible,
+/// non-empty preceding block siblings along the static ancestor chain up to
+/// `offsetParent` so sticky-header scripts (`window.scrollY >= el.offsetTop`)
+/// do not falsely collapse at `scrollY === 0`.
+fn classify_mock_offset_top(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+    live_inline: bool,
+) -> f64 {
+    use diting_css::PositionMode;
+    let is_root_tag = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .is_none_or(|e| matches!(e.local.as_str(), "html" | "body"))
+        })
+        .unwrap_or(true);
+    if is_root_tag
+        || is_inert_tag(dom, nid)
+        || is_effectively_display_none(dom, styles, nid, live_inline)
+    {
+        return 0.0;
+    }
+    if matches!(
+        effective_position(dom, styles, nid, live_inline),
+        Some(PositionMode::Absolute | PositionMode::Fixed)
+    ) {
+        let top_px = if live_inline {
+            inline_px_prop(dom, nid, "top")
+                .or_else(|| styles.get(&nid).and_then(|s| style_px(s.top)))
+        } else {
+            styles.get(&nid).and_then(|s| style_px(s.top))
+        };
+        return top_px.unwrap_or(0.0).round();
+    }
+
+    let mut total = 0.0f64;
+    let mut cur = nid;
+    for _ in 0..16 {
+        let Some(parent) = dom.with_node(cur, |n| n.parent).flatten() else {
+            return 0.0;
+        };
+        if !dom.with_node(parent, |n| n.is_element()).unwrap_or(false) {
+            return 0.0;
+        }
+        if is_effectively_display_none(dom, styles, parent, live_inline) {
+            return 0.0;
+        }
+        if !is_horizontal_flex_container(styles, parent) {
+            let cur_clears = styles.get(&cur).is_some_and(|s| s.clear_side.is_some());
+            let mut prev = dom.with_node(cur, |n| n.prev_sibling).flatten();
+            let mut steps = 0usize;
+            while let Some(sib) = prev {
+                steps += 1;
+                if steps > 128 {
+                    break;
+                }
+                let next_prev = dom.with_node(sib, |n| n.prev_sibling).flatten();
+                let is_el = dom.with_node(sib, |n| n.is_element()).unwrap_or(false);
+                if is_el
+                    && !is_inert_tag(dom, sib)
+                    && !is_effectively_display_none(dom, styles, sib, live_inline)
+                    && !is_out_of_flow(styles, sib)
+                {
+                    let sib_floated = styles.get(&sib).is_some_and(|s| s.float_side.is_some());
+                    let sib_blocks_cur = if sib_floated {
+                        cur_clears
+                    } else {
+                        !is_inline_level_child(dom, styles, sib, live_inline)
+                    };
+                    if sib_blocks_cur {
+                        total += estimate_mock_block_height(dom, styles, sib, live_inline, 0);
+                    }
+                }
+                prev = next_prev;
+            }
+        }
+        if let Some(pt) = styles
+            .get(&parent)
+            .and_then(|s| style_px(s.padding.top))
+            .filter(|&p| p > 0.0)
+        {
+            total += pt;
+        }
+        if is_offset_parent_node(dom, styles, parent, live_inline) {
+            return total.round();
+        }
+        cur = parent;
+    }
+    total.round()
+}
+
+pub(super) fn mock_offset_top(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let live_inline = gs.layout_burst_borrowed.get();
+    let val = if gs.layout_policy.uses_real_layout() {
+        let guard = gs.layout_cache.borrow();
+        guard
+            .as_ref()
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, run)| classify_mock_offset_top(dom, &run.2, nid, live_inline))
+    } else {
+        let guard = gs.style_cache.borrow();
+        guard
+            .as_ref()
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, styles)| classify_mock_offset_top(dom, styles, nid, live_inline))
+    };
+    val.map(|v| format!("{}", v.round()))
+        .unwrap_or_else(|| "null".into())
 }

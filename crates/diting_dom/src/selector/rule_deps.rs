@@ -186,7 +186,8 @@ impl RuleDeps {
                 | PseudoClass::FocusWithin
                 | PseudoClass::Target
                 | PseudoClass::PopoverOpen
-                | PseudoClass::Defined => self.state = true,
+                | PseudoClass::Defined
+                | PseudoClass::Autofill => self.state = true,
                 PseudoClass::Enabled
                 | PseudoClass::Disabled
                 | PseudoClass::Checked
@@ -195,6 +196,23 @@ impl RuleDeps {
                 | PseudoClass::Visited
                 | PseudoClass::Root
                 | PseudoClass::Open => self.wild = true,
+                PseudoClass::PlaceholderShown => {
+                    self.wild = true;
+                    attrs.push("placeholder".into());
+                    attrs.push("value".into());
+                    attrs.push("type".into());
+                }
+                PseudoClass::Required | PseudoClass::Optional => {
+                    self.wild = true;
+                    attrs.push("required".into());
+                    attrs.push("type".into());
+                }
+                PseudoClass::Default => {
+                    self.wild = true;
+                    attrs.push("checked".into());
+                    attrs.push("selected".into());
+                    attrs.push("type".into());
+                }
                 // Read on the element but INHERITED from ancestors (`:dir`
                 // directionality, `:read-only` editability): an attr write
                 // on E can flip these on E's whole subtree, so they re-match

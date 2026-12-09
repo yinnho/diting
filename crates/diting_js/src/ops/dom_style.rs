@@ -961,6 +961,13 @@ pub(crate) fn dom_cmd_scroll_style(
             };
             super::mock_box::mock_box_width_hint(gs, dom, nid)
         }
+        #[cfg(feature = "screenshot")]
+        "mock_offset_top" => {
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
+            };
+            super::mock_box::mock_offset_top(gs, dom, nid)
+        }
         // Cascaded computed values for one element as a single JSON object,
         // from the same style+layout run as layout_rect — the layer
         // getComputedStyle was missing: only inline styles were consulted,
@@ -1137,6 +1144,8 @@ pub(crate) fn dom_cmd_scroll_style(
         "inner_text_style" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
         "mock_box_width" => "null".into(),
+        #[cfg(not(feature = "screenshot"))]
+        "mock_offset_top" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
         "layout_rect" => "null".into(),
         #[cfg(not(feature = "screenshot"))]

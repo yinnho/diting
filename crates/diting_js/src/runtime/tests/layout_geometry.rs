@@ -2365,3 +2365,167 @@ fn test_mock_float_left_right_horizontal_separation_and_es5_adapter_picture_wrap
     assert_eq!(res["tpVis"], serde_json::json!("visible"));
     assert_eq!(res["dataVal"], serde_json::json!("DATA"));
 }
+
+#[test]
+#[cfg(feature = "screenshot")]
+fn test_mock_offset_top_and_placeholder_shown_supports_r46() {
+    let mut rt = setup_runtime(
+        r##"<!DOCTYPE html><html><head><style>
+            .header-top { display: block; }
+            .col { float: left; width: 50%; }
+            .sticky-hide { display: block; }
+            .sticky .sticky-hide { display: none; }
+            .hidden-banner { display: none; height: 100px; }
+            .abs-banner { position: absolute; height: 120px; top: 0; }
+            .zero-spacer { height: 0px; }
+            .flex-row { display: flex; flex-direction: row; }
+            .rel-wrap { position: relative; }
+            .fixed-bar { position: fixed; top: 16px; }
+            .search-placeholder { visibility: hidden; }
+            @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) {
+                .search-input:placeholder-shown + .search-placeholder { visibility: visible; }
+            }
+        </style></head><body>
+            <header>
+                <div class="header-top">
+                    <div class="container">
+                        <div class="row">
+                            <div class="col"><a href="/">Logo</a></div>
+                            <div class="col"><a href="/login">Login</a></div>
+                        </div>
+                    </div>
+                </div>
+                <div id="sticky-container">
+                    <div class="sticky-hide">Advanced</div>
+                </div>
+            </header>
+            <div id="first-after-hidden">
+                <div class="hidden-banner">Hidden</div>
+                <div class="abs-banner">Abs</div>
+                <div class="zero-spacer"></div>
+                <div id="first-visible-child">Start</div>
+            </div>
+            <div class="flex-row">
+                <div>Left</div>
+                <div id="flex-right">Right</div>
+            </div>
+            <div class="rel-wrap">
+                <div id="rel-first">Inside relative parent</div>
+                <div id="rel-second">Second inside relative parent</div>
+            </div>
+            <div id="fixed-el" class="fixed-bar">Fixed</div>
+            <form>
+                <input id="q" class="search-input" placeholder="Search with AI">
+                <span id="ph" class="search-placeholder">Search with AI</span>
+            </form>
+            <div id="mw-head">
+                <div id="fl-a" style="float:left; margin-left: 56px;"><nav><span>Main</span></nav></div>
+                <div id="fl-b" style="float:left;"><nav><span>View source</span></nav></div>
+            </div>
+        </body></html>"##,
+    );
+    rt.set_layout_policy(crate::LayoutPolicy::Mock);
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                // 1. Sticky-header pattern: scrollY (0) >= stickyContainer.offsetTop must be FALSE.
+                const sc = document.getElementById('sticky-container');
+                const stickyTop = sc.offsetTop;
+                if (window.scrollY >= stickyTop) {
+                    sc.classList.add('sticky');
+                }
+                const stickyApplied = sc.classList.contains('sticky');
+
+                // 2. Hidden / abspos / zero-height preceding siblings do not offset the first visible block.
+                const relWrapFirst = document.getElementById('rel-first').offsetTop;
+                const relWrapSecond = document.getElementById('rel-second').offsetTop;
+                const fixedTop = document.getElementById('fixed-el').offsetTop;
+                const flexRightTop = document.getElementById('flex-right').offsetTop;
+                const firstAfterHidden = document.getElementById('first-visible-child').offsetTop;
+                const parentAfterHidden = document.getElementById('first-after-hidden').offsetTop;
+
+                // 3. Detached element has offsetTop === 0.
+                const detached = document.createElement('div');
+                const detachedTop = detached.offsetTop;
+
+                // 4. :placeholder-shown inside @supports ((-webkit-text-fill-color:transparent) ...)
+                const inp = document.getElementById('q');
+                const ph = document.getElementById('ph');
+                const visInitial = getComputedStyle(ph).visibility;
+                const matchesInitial = inp.matches(':placeholder-shown');
+                inp.value = 'hello';
+                const visTyped = getComputedStyle(ph).visibility;
+                const matchesTyped = inp.matches(':placeholder-shown');
+                inp.value = '';
+                const visCleared = getComputedStyle(ph).visibility;
+
+                // 5. CSS 2.1 §9.5.1: consecutive float:left siblings sit side-by-side without overlapping.
+                const flA = document.getElementById('fl-a');
+                const flB = document.getElementById('fl-b');
+                const rA = flA.getBoundingClientRect();
+                const rB = flB.getBoundingClientRect();
+
+                return {
+                    stickyTop,
+                    stickyApplied,
+                    relWrapFirst,
+                    relWrapSecond,
+                    fixedTop,
+                    flexRightTop,
+                    firstAfterHidden,
+                    parentAfterHidden,
+                    detachedTop,
+                    visInitial,
+                    matchesInitial,
+                    visTyped,
+                    matchesTyped,
+                    visCleared,
+                    flGap: rB.left - (rA.left + flA.offsetWidth),
+                    flBOffL: flB.offsetLeft,
+                    flAOffL: flA.offsetLeft,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert!(
+        res["stickyTop"].as_f64().unwrap_or(0.0) >= 20.0,
+        "sticky-container below non-empty .header-top must have positive offsetTop in Mock mode: {res}"
+    );
+    assert_eq!(res["stickyApplied"], serde_json::json!(false));
+    assert_eq!(
+        res["relWrapFirst"],
+        serde_json::json!(0),
+        "first child of position:relative offsetParent has offsetTop 0: {res}"
+    );
+    assert!(
+        res["relWrapSecond"].as_f64().unwrap_or(0.0) >= 20.0,
+        "second block child of position:relative offsetParent has positive offsetTop: {res}"
+    );
+    assert_eq!(
+        res["fixedTop"],
+        serde_json::json!(16),
+        "position:fixed element reports explicit top px: {res}"
+    );
+    assert_eq!(
+        res["firstAfterHidden"], res["parentAfterHidden"],
+        "display:none / position:absolute / height:0px preceding siblings must add 0 offset: {res}"
+    );
+    assert_eq!(res["detachedTop"], serde_json::json!(0));
+    assert_eq!(res["matchesInitial"], serde_json::json!(true));
+    assert_eq!(
+        res["visInitial"],
+        serde_json::json!("visible"),
+        ":placeholder-shown inside @supports(-webkit-text-fill-color) must reveal placeholder: {res}"
+    );
+    assert_eq!(res["matchesTyped"], serde_json::json!(false));
+    assert_eq!(res["visTyped"], serde_json::json!("hidden"));
+    assert_eq!(res["visCleared"], serde_json::json!("visible"));
+    assert!(
+        res["flGap"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "consecutive float:left siblings must not overlap in Mock mode: {res}"
+    );
+    assert!(
+        res["flBOffL"].as_f64().unwrap_or(0.0) > res["flAOffL"].as_f64().unwrap_or(0.0),
+        "second float:left sibling offsetLeft must exceed first: {res}"
+    );
+}

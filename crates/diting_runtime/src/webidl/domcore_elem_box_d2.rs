@@ -219,16 +219,41 @@ enum MockBoxWidth {
     Unknown,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum MockFloatAlign {
     None,
-    Left,
-    Right,
+    Left(f64),
+    Right(f64),
 }
 
 struct MockBoxInfo {
     width: MockBoxWidth,
     float_align: MockFloatAlign,
+}
+
+fn query_mock_offset_top(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<f64> {
+    let nid = nid_i32(scope, el)?;
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "mock_offset_top");
+    let a1 = v8_str(tc, &nid.to_string());
+    let emp = v8_str(tc, "");
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
+        .and_then(|v| v.to_string(tc))
+        .map(|s| s.to_rust_string_lossy(tc));
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return None;
+    }
+    raw.as_deref()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.round())
 }
 
 fn query_mock_box_info(
@@ -257,10 +282,20 @@ fn query_mock_box_info(
     let Some(raw_s) = raw.as_deref() else {
         return unknown;
     };
-    let (base, float_align) = if let Some(b) = raw_s.strip_suffix(":fl") {
-        (b, MockFloatAlign::Left)
-    } else if let Some(b) = raw_s.strip_suffix(":fr") {
-        (b, MockFloatAlign::Right)
+    let (base, float_align) = if let Some((b, rest)) = raw_s.rsplit_once(":fl") {
+        let off = rest
+            .strip_prefix('+')
+            .and_then(|n| n.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        (b, MockFloatAlign::Left(off))
+    } else if let Some((b, rest)) = raw_s.rsplit_once(":fr") {
+        let off = rest
+            .strip_prefix('+')
+            .and_then(|n| n.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        (b, MockFloatAlign::Right(off))
     } else {
         (raw_s, MockFloatAlign::None)
     };
@@ -573,14 +608,24 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                     .map(|v| v.round());
                 if let Some(v) = local_v {
                     v
+                } else if is_top
+                    && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                    && !display_none_rust(scope, global, this)
+                {
+                    query_mock_offset_top(scope, global, this).unwrap_or(0.0)
                 } else if !is_top
                     && !display_none_rust(scope, global, this)
                     && is_mock_block_container_tag_checked(scope, global, this, false)
-                    && query_mock_box_info(scope, global, this).float_align == MockFloatAlign::Right
                 {
-                    let vw = win_dim(scope, global, true);
-                    let w = el_extent(scope, global, this, true, 100.0);
-                    (vw - w - 20.0).max(0.0).round()
+                    match query_mock_box_info(scope, global, this).float_align {
+                        MockFloatAlign::Left(off) if off > 0.0 => off.round(),
+                        MockFloatAlign::Right(off) => {
+                            let vw = win_dim(scope, global, true);
+                            let w = el_extent(scope, global, this, true, 100.0);
+                            (vw - w - off - 20.0).max(0.0).round()
+                        }
+                        _ => 0.0,
+                    }
                 } else {
                     0.0
                 }
@@ -872,11 +917,12 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
             let exp = block_tag && matches!(mock_info.width, MockBoxWidth::Explicit(_));
             (w, h, blk, exp, mock_info.float_align)
         };
-    // CSS 2.1 §9.5: floated boxes align to the left/right content edge of the
-    // containing block rather than landing in an arbitrary hashed cell.
+    // CSS 2.1 §9.5.1: floated boxes align to the left/right content edge of the
+    // containing block and sit beside preceding same-side floated siblings
+    // rather than overlapping at `x = 10` or landing in an arbitrary hash cell.
     let x = match float_align {
-        MockFloatAlign::Left => 10.0,
-        MockFloatAlign::Right => (vw - w - 10.0).max(10.0),
+        MockFloatAlign::Left(off) => (10.0 + off).min((vw - w - 10.0).max(10.0)),
+        MockFloatAlign::Right(off) => (vw - w - off - 10.0).max(10.0),
         MockFloatAlign::None => {
             if (w >= container_w - 1.0 && is_block) || is_explicit_container {
                 10.0

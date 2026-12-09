@@ -327,9 +327,17 @@ fn pseudo_leaf(
             // block chain from, and content strings aren't height-sized —
             // keep percent passthrough (the pre-fold behavior).
             let mut taffy_style = to_taffy_style(p, true);
-            if float_flow::enabled() && p.clear_side.is_some() && content.is_empty() {
-                // A clearfix box sits in its host's block flow and clears.
-                taffy_style.display = Display::Block;
+            if float_flow::enabled()
+                && p.clear_side.is_some()
+                && !matches!(effective_display, Some(CssDisplay::InlineBlock))
+            {
+                // A block-level clearing pseudo-element (including Bootstrap 3 /
+                // Nicolas Gallagher micro-clearfix `content: " "; display: table;
+                // clear: both;` and legacy `content: "."; display: block;
+                // clear: both;`) sits in its host's block flow and clears floats.
+                if content.trim().is_empty() || effective_display == Some(CssDisplay::Block) {
+                    taffy_style.display = Display::Block;
+                }
                 taffy_style.clear = float_flow::clear_of(p.clear_side);
             }
             let leaf = if content.trim().is_empty() {

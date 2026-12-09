@@ -2250,5 +2250,120 @@ mod tree_tests {
                 "descendant-of-pseudo never matches real elements"
             );
         }
+
+        #[test]
+        fn form_pseudo_classes_placeholder_required_optional_default_autofill() {
+            let tree = parse_html(
+                r#"
+                <form id="f">
+                    <input id="inp_empty" type="text" placeholder="Search" required>
+                    <span id="ph_sib">Search with AI</span>
+                    <input id="inp_val" type="search" placeholder="Search" value="hello">
+                    <input id="inp_noph" type="text">
+                    <input id="inp_emptyph" type="text" placeholder="">
+                    <input id="inp_chk" type="checkbox" placeholder="ignored" checked>
+                    <input id="inp_hidden" type="hidden" placeholder="ignored" required>
+                    <textarea id="ta_empty" placeholder="Notes"></textarea>
+                    <textarea id="ta_filled" placeholder="Notes">draft</textarea>
+                    <select id="sel_req" required>
+                        <option id="opt1">A</option>
+                        <option id="opt2" selected>B</option>
+                    </select>
+                    <button id="btn_sub1">Go</button>
+                    <button id="btn_sub2" type="submit">Go 2</button>
+                    <button id="btn_plain" type="button">Cancel</button>
+                    <div id="plain_div">x</div>
+                </form>
+                "#,
+            );
+
+            // :placeholder-shown
+            let ph_hits: Vec<String> = tree
+                .query_selector_all(":placeholder-shown")
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| {
+                    tree.with_node(id, |n| n.get_attribute("id").map(str::to_string))
+                        .flatten()
+                })
+                .collect();
+            assert_eq!(ph_hits, vec!["inp_empty", "ta_empty"]);
+
+            // Sibling combinator using :placeholder-shown
+            let sib = tree
+                .query_selector("input:placeholder-shown + #ph_sib")
+                .unwrap();
+            assert_eq!(sib, tree.get_element_by_id("ph_sib"));
+
+            // Live value write flips :placeholder-shown dynamically
+            let inp_empty = tree.get_element_by_id("inp_empty").unwrap();
+            tree.with_node_mut(inp_empty, |n| n.set_live_value("typed".into()));
+            tree.note_live_change();
+            assert_eq!(
+                tree.query_selector("input:placeholder-shown + #ph_sib")
+                    .unwrap(),
+                None
+            );
+            tree.with_node_mut(inp_empty, |n| n.set_live_value(String::new()));
+            tree.note_live_change();
+            assert_eq!(
+                tree.query_selector("input:placeholder-shown + #ph_sib")
+                    .unwrap(),
+                tree.get_element_by_id("ph_sib")
+            );
+
+            // :required & :optional (only applicable controls, not hidden/div/button)
+            let req_hits: Vec<String> = tree
+                .query_selector_all(":required")
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| {
+                    tree.with_node(id, |n| n.get_attribute("id").map(str::to_string))
+                        .flatten()
+                })
+                .collect();
+            assert_eq!(req_hits, vec!["inp_empty", "sel_req"]);
+            let opt_hits: Vec<String> = tree
+                .query_selector_all(":optional")
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| {
+                    tree.with_node(id, |n| n.get_attribute("id").map(str::to_string))
+                        .flatten()
+                })
+                .collect();
+            assert!(opt_hits.contains(&"inp_val".to_string()));
+            assert!(opt_hits.contains(&"ta_empty".to_string()));
+            assert!(!opt_hits.contains(&"inp_hidden".to_string()));
+            assert!(!opt_hits.contains(&"plain_div".to_string()));
+            assert!(!opt_hits.contains(&"btn_plain".to_string()));
+
+            // :default
+            let def_hits: Vec<String> = tree
+                .query_selector_all(":default")
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| {
+                    tree.with_node(id, |n| n.get_attribute("id").map(str::to_string))
+                        .flatten()
+                })
+                .collect();
+            assert_eq!(def_hits, vec!["inp_chk", "opt2", "btn_sub1"]);
+
+            // :autofill and :-webkit-autofill parse cleanly without dropping selector lists
+            assert!(tree
+                .query_selector_all("input:autofill")
+                .unwrap()
+                .is_empty());
+            assert!(tree
+                .query_selector_all("input:-webkit-autofill")
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                tree.query_selector_all("input:-webkit-autofill, #plain_div")
+                    .unwrap(),
+                vec![tree.get_element_by_id("plain_div").unwrap()]
+            );
+        }
     }
 }

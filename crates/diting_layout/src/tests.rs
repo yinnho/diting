@@ -3716,4 +3716,72 @@ mod css_cascade_via_layout_tests {
             "author declaration beats the UA default"
         );
     }
+
+    /// Bootstrap 3 / Nicolas Gallagher micro-clearfix uses a single space
+    /// (`content: " "; display: table; clear: both;`). In CSS 2.1 §9.5.2 the
+    /// clearing pseudo-element must still clear preceding floats so containers
+    /// holding floated columns do not collapse to 0px height and push following
+    /// sticky headers to `y = 0`.
+    #[test]
+    fn micro_clearfix_space_content_clears_floats() {
+        let html = r#"
+            <html><head><style>
+                body { margin: 0; }
+                .container::before, .container::after,
+                .row::before, .row::after {
+                    content: " ";
+                    display: table;
+                }
+                .container::after, .row::after {
+                    clear: both;
+                }
+                .col { float: left; width: 50%; height: 48px; }
+                .sticky-container { height: 60px; }
+            </style></head><body>
+                <header>
+                    <div class="header-top" id="ht">
+                        <div class="container">
+                            <div class="row" id="row">
+                                <div class="col">Logo</div>
+                                <div class="col">Account</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="sticky-container" id="sticky">Nav</div>
+                </header>
+            </body></html>
+        "#;
+        let tree = diting_dom::tree_sink::parse_html(html);
+        let style_el = tree.query_selector("style").unwrap().unwrap();
+        let css = tree.text_content(style_el);
+        let rules = parse_stylesheet_for(&css, (1280.0, 720.0), CssMediaType::Screen);
+        let styles = crate::compute_styles(&tree, &rules, (1280.0, 720.0));
+        let (rects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+        let row_id = tree.get_element_by_id("row").unwrap();
+        let ht_id = tree.get_element_by_id("ht").unwrap();
+        let sticky_id = tree.get_element_by_id("sticky").unwrap();
+        let row_r = rects.get(&row_id).expect("row rect");
+        let ht_r = rects.get(&ht_id).expect("header-top rect");
+        let sticky_r = rects.get(&sticky_id).expect("sticky-container rect");
+        assert!(
+            row_r.height >= 48.0,
+            "Bootstrap 3 micro-clearfix .row must enclose 48px floats, got {row_r:?}"
+        );
+        assert!(
+            ht_r.height >= 48.0,
+            ".header-top must inherit non-zero height from cleared .row, got {ht_r:?}"
+        );
+        assert!(
+            sticky_r.y >= 48.0,
+            ".sticky-container must sit below .header-top (y >= 48), got {sticky_r:?}"
+        );
+    }
 }

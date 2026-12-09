@@ -6168,3 +6168,27 @@ fn round19_quote_escape_scanner_and_3d_transform_recovery() {
     );
     assert_eq!(sup.len(), 1);
 }
+
+#[test]
+fn supports_webkit_blink_properties_and_compound_queries() {
+    let css = r#"
+        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) {
+            .search3__input:placeholder-shown + .search3__placeholder { visibility: visible; }
+        }
+        @supports (-webkit-line-clamp: 2) { .clamp { display: -webkit-box; } }
+        @supports (-webkit-backdrop-filter: blur(8px)) { .blur { opacity: 0.9; } }
+        @supports (-webkit-touch-callout: none) { .safari-only { display: none; } }
+    "#;
+    let rules = parse_stylesheet(css);
+    let sels: Vec<&str> = rules.iter().map(|r| r.selector.as_str()).collect();
+    assert!(
+        sels.contains(&".search3__input:placeholder-shown + .search3__placeholder"),
+        "compound -webkit-text-fill-color / -webkit-background-clip @supports must pass: {sels:?}"
+    );
+    assert!(sels.contains(&".clamp"), "{sels:?}");
+    assert!(sels.contains(&".blur"), "{sels:?}");
+    assert!(
+        !sels.contains(&".safari-only"),
+        "Safari-only -webkit-touch-callout must stay false in Chrome/Blink posture: {sels:?}"
+    );
+}
