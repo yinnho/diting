@@ -293,16 +293,14 @@ pub(super) fn page_side_frames(
             "Page.loadEventFired",
             || json!({ "timestamp": timestamp }),
         );
-        if hub.pages.get(target).is_some_and(|p| p.dom_front_pushed) {
-            to_sessions(
-                hub,
-                out,
-                local,
-                target,
-                |slot| slot.dom_on,
-                "DOM.documentUpdated",
-                || json!({}),
-            );
-        }
+        to_sessions(
+            hub,
+            out,
+            local,
+            target,
+            |slot| slot.dom_on,
+            "DOM.documentUpdated",
+            || json!({}),
+        );
     }
 }

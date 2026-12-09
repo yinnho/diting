@@ -178,22 +178,29 @@ pub(super) fn network_frames(
         // A hop of the chain: the first is the request as it went out,
         // each next one is what the previous hop's redirect sent for, and
         // carries that response. All share one `requestId`, as Chrome's do.
-        let hops: Vec<(&str, Option<Value>)> = if row.redirects.is_empty() {
-            vec![(row.url.as_str(), None)]
+        let hops: Vec<(&str, &str, Option<Value>)> = if row.redirects.is_empty() {
+            vec![(row.url.as_str(), row.method.as_str(), None)]
         } else {
-            let mut hops = vec![(row.url.as_str(), None)];
+            let mut cur_method = row.method.as_str();
+            let mut hops = vec![(row.url.as_str(), cur_method, None)];
             for (i, hop) in row.redirects.iter().enumerate() {
                 let from = if i == 0 {
                     row.url.as_str()
                 } else {
                     row.redirects[i - 1].url.as_str()
                 };
+                if hop.status == 303
+                    || (matches!(hop.status, 301 | 302) && cur_method.eq_ignore_ascii_case("POST"))
+                {
+                    cur_method = "GET";
+                }
                 let redirect_response = json!({
                     "url": from,
                     "status": hop.status,
                     "statusText": "",
                     "headers": {},
                     "mimeType": "",
+                    "charset": "",
                     "fromDiskCache": false,
                     "fromServiceWorker": false,
                     "fromPrefetchCache": false,
@@ -202,7 +209,7 @@ pub(super) fn network_frames(
                     "encodedDataLength": 0,
                     "securityState": "unknown",
                 });
-                hops.push((hop.url.as_str(), Some(redirect_response)));
+                hops.push((hop.url.as_str(), cur_method, Some(redirect_response)));
             }
             hops
         };
@@ -212,21 +219,23 @@ pub(super) fn network_frames(
         // The response frames below still go out: they carry what the pause
         // could not know.
         let already_announced = page.announced.contains(wire_id);
-        for (hop_url, redirect_response) in hops {
+        for (hop_url, hop_method, redirect_response) in hops {
             if already_announced {
                 break;
             }
             let mut req_obj = json!({
                 "url": hop_url,
-                "method": row.method,
+                "method": hop_method,
                 "headers": headers(&row.headers),
                 "initialPriority": "High",
                 "referrerPolicy": "strict-origin-when-cross-origin",
                 "mixedContentType": "none",
             });
-            if let Some(ref pd) = row.post_data {
-                req_obj["hasPostData"] = json!(true);
-                req_obj["postData"] = json!(pd);
+            if !hop_method.eq_ignore_ascii_case("GET") && !hop_method.eq_ignore_ascii_case("HEAD") {
+                if let Some(ref pd) = row.post_data {
+                    req_obj["hasPostData"] = json!(true);
+                    req_obj["postData"] = json!(pd);
+                }
             }
             let mut frame = json!({
                 "requestId": wire_id,
@@ -455,7 +464,7 @@ pub(super) async fn response_body(
     params: &Value,
 ) -> Result<Value, Failure> {
     let request_id = string(params, "requestId")?.to_string();
-    let engine = {
+    let (engine, request_id, max_res, max_total) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
         // A document was told under its loader id; the engine knows the row.
@@ -464,9 +473,14 @@ pub(super) async fn response_body(
             .get(&request_id)
             .cloned()
             .unwrap_or(request_id);
-        (page.engine_session.clone(), request_id)
+        let slot = hub.sessions.get(session);
+        (
+            page.engine_session.clone(),
+            request_id,
+            slot.and_then(|s| s.max_resource_buffer_size),
+            slot.and_then(|s| s.max_total_buffer_size),
+        )
     };
-    let (engine, request_id) = engine;
     let kept = send_command(&engine, |reply| SessionCommand::ResponseBody {
         request_id,
         reply,
@@ -474,7 +488,23 @@ pub(super) async fn response_body(
     .await
     .map_err(|err| Failure::from(session_msg(err)))?;
     match kept {
-        Some(body) => Ok(json!({ "body": body.body, "base64Encoded": body.base64_encoded })),
+        Some(body) => {
+            let byte_len = if body.base64_encoded {
+                let trimmed = body.body.as_bytes();
+                let pad = trimmed.iter().rev().take(2).filter(|&&b| b == b'=').count();
+                (trimmed.len() / 4) * 3 - pad
+            } else {
+                body.body.len()
+            };
+            let evicted = max_res.is_some_and(|lim| lim >= 0 && byte_len > lim as usize)
+                || max_total.is_some_and(|lim| lim >= 0 && byte_len > lim as usize);
+            if evicted {
+                return Err(Failure::from(
+                    "Request content was evicted from inspector cache",
+                ));
+            }
+            Ok(json!({ "body": body.body, "base64Encoded": body.base64_encoded }))
+        }
         None => Err(Failure::from("No resource with given identifier found")),
     }
 }

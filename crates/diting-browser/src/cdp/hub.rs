@@ -32,6 +32,10 @@ pub(super) struct Hub {
     pub(super) recording: Option<super::trace::Recording>,
     /// `IO` handles the browser itself owns (trace streams).
     pub(super) io: super::fetch::StreamMap,
+    /// `IO.resolveBlob` streams partitioned by `browserContextId`.
+    pub(super) context_blobs: HashMap<String, super::fetch::StreamMap>,
+    /// In-flight downloads addressable by `Browser.cancelDownload`.
+    pub(super) active_downloads: HashMap<String, download::ActiveDownload>,
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -96,6 +100,8 @@ pub(super) struct PageSlot {
     pub(super) xhr_breakpoints: std::collections::HashSet<String>,
     pub(super) main_csp: Option<String>,
     pub(super) csp_issue_emitted: bool,
+    pub(super) geolocation_script_id: Option<String>,
+    pub(super) file_chooser_script_id: Option<String>,
 }
 
 pub(super) struct World {
@@ -154,6 +160,18 @@ pub(super) struct SessionSlot {
     /// `Target.setAutoAttach({ waitForDebuggerOnStart: true })` attached this
     /// session; cleared on `Runtime.runIfWaitingForDebugger`.
     pub(super) waiting_for_debugger: bool,
+    /// Session-scoped `Emulation.setLocaleOverride` / `setTimezoneOverride`
+    /// ownership flags so detaching restores page defaults.
+    pub(super) owns_locale_override: bool,
+    pub(super) owns_timezone_override: bool,
+    /// `Network.enable` response-body cache limits for this session.
+    pub(super) max_resource_buffer_size: Option<i64>,
+    pub(super) max_total_buffer_size: Option<i64>,
+    /// `DOM.enable({ includeWhitespace })` mode locked on first enable (`Some(true)` = `"all"`, `Some(false)` = `"none"`).
+    pub(super) dom_whitespace: Option<bool>,
+    /// Whether this session uses flattened (`sessionId`) framing; `false`
+    /// wraps events in `Target.receivedMessageFromTarget`.
+    pub(super) flat: bool,
 }
 
 impl SessionSlot {
@@ -182,6 +200,12 @@ impl SessionSlot {
             debugger_on: false,
             profiler_on: false,
             waiting_for_debugger: false,
+            owns_locale_override: false,
+            owns_timezone_override: false,
+            max_resource_buffer_size: None,
+            max_total_buffer_size: None,
+            dom_whitespace: None,
+            flat: true,
         }
     }
 
@@ -246,9 +270,13 @@ impl Hub {
     }
 
     /// A socket is gone: its sessions, and the pages it owned. Engine
-    /// sessions to close, and the frames owed to other sockets — a page
-    /// websocket on one of those pages — once the lock is up.
-    pub(super) fn close_client(&mut self, client: u64) -> (Vec<String>, Spill) {
+    /// sessions to close, override cleanups for detached sessions on surviving
+    /// pages, and the frames owed to other sockets — a page websocket on one
+    /// of those pages — once the lock is up.
+    pub(super) fn close_client(
+        &mut self,
+        client: u64,
+    ) -> (Vec<String>, Vec<(String, bool, bool)>, Spill) {
         self.clients.remove(&client);
         if self
             .recording
@@ -264,14 +292,14 @@ impl Hub {
             .map(|slot| slot.id.clone())
             .collect();
         let mut out = Out::default();
+        let mut cleanups = Vec::new();
         for session in sessions {
-            self.detach(&session, client, &mut out);
+            cleanups.extend(self.detach(&session, client, &mut out));
         }
         let owned = self.owned(client);
-        (
-            self.close_pages(&owned, client, &mut out),
-            std::mem::take(&mut out.spill),
-        )
+        let closed_engines = self.close_pages(&owned, client, &mut out);
+        cleanups.retain(|(eng, _, _)| !closed_engines.contains(eng));
+        (closed_engines, cleanups, std::mem::take(&mut out.spill))
     }
 
     /// Whether a socket may name a page: it created the page, or the
@@ -367,42 +395,76 @@ impl Hub {
 
     /// End a session, and every session attached through it. The level it
     /// was attached on hears `Target.detachedFromTarget` for that one; the
-    /// rest go with it, unannounced — as in Chrome.
-    pub(super) fn detach(&mut self, session: &str, local: u64, out: &mut Out) {
+    /// rest go with it, unannounced — as in Chrome. Returns `(engine_session,
+    /// clear_locale, clear_timezone)` cleanups to apply once the hub lock drops.
+    pub(super) fn detach(
+        &mut self,
+        session: &str,
+        local: u64,
+        out: &mut Out,
+    ) -> Vec<(String, bool, bool)> {
         let Some(slot) = self.sessions.remove(session) else {
-            return;
+            return Vec::new();
         };
+        let mut removed = vec![slot.clone()];
         // A page websocket's root level was never attached: nothing to hear
         // that it is gone, and its id leaves the bridge in no frame.
-        if slot.home {
-            return;
-        }
-        let to = self.parent_level(&slot);
-        let wire_tid = match &slot.attached {
-            Attached::Tab(t) => format!("tab-{t}"),
-            other => other.id().to_string(),
-        };
-        deliver(
-            self,
-            out,
-            local,
-            to,
-            "Target.detachedFromTarget",
-            json!({ "sessionId": slot.id, "targetId": wire_tid }),
-        );
-        let mut gone = vec![slot];
-        while let Some(parent) = gone.pop() {
-            let children: Vec<SessionSlot> = self
-                .sessions
-                .values()
-                .filter(|other| other.parent.as_deref() == Some(parent.id.as_str()))
-                .cloned()
-                .collect();
-            for child in children {
-                self.sessions.remove(&child.id);
-                gone.push(child);
+        if !slot.home {
+            let to = self.parent_level(&slot);
+            let wire_tid = match &slot.attached {
+                Attached::Tab(t) => format!("tab-{t}"),
+                other => other.id().to_string(),
+            };
+            deliver(
+                self,
+                out,
+                local,
+                to,
+                "Target.detachedFromTarget",
+                json!({ "sessionId": slot.id, "targetId": wire_tid }),
+            );
+            let mut gone = vec![slot];
+            while let Some(parent) = gone.pop() {
+                let children: Vec<SessionSlot> = self
+                    .sessions
+                    .values()
+                    .filter(|other| other.parent.as_deref() == Some(parent.id.as_str()))
+                    .cloned()
+                    .collect();
+                for child in children {
+                    self.sessions.remove(&child.id);
+                    removed.push(child.clone());
+                    gone.push(child);
+                }
             }
         }
+        let mut cleanups = Vec::new();
+        for gone in removed {
+            if !gone.owns_locale_override && !gone.owns_timezone_override {
+                continue;
+            }
+            let target = match &gone.attached {
+                Attached::Page(tid) | Attached::Tab(tid) => tid.as_str(),
+                Attached::Browser(_) => continue,
+            };
+            let Some(page) = self.pages.get(target) else {
+                continue;
+            };
+            let clear_locale = gone.owns_locale_override
+                && !self
+                    .sessions
+                    .values()
+                    .any(|s| s.on(target) && s.owns_locale_override);
+            let clear_tz = gone.owns_timezone_override
+                && !self
+                    .sessions
+                    .values()
+                    .any(|s| s.on(target) && s.owns_timezone_override);
+            if clear_locale || clear_tz {
+                cleanups.push((page.engine_session.clone(), clear_locale, clear_tz));
+            }
+        }
+        cleanups
     }
 
     /// Close pages. In Chrome's order: every session on one hears

@@ -272,13 +272,14 @@ async fn run_socket(
             }
         }
     }
-    let (engine, spill) = {
+    let (engine, cleanups, spill) = {
         let mut guard = hub.lock().await;
         guard.close_client(client)
     };
     for (outbox, frame) in spill {
         let _ = outbox.send(frame);
     }
+    apply_detach_emulation_cleanups(cleanups).await;
     target::close_engine(hub.clone(), engine).await;
     diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:"));
 }
@@ -483,7 +484,13 @@ async fn page_method(
                     ("maxPostDataSize", Kind::Integer),
                 ],
             )?;
-            set_network(&hub, session, true).await;
+            let max_total = params::optional_integer(params, "maxTotalBufferSize")?;
+            let max_res = params::optional_integer(params, "maxResourceBufferSize")?;
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.network_on = true;
+                slot.max_total_buffer_size = max_total;
+                slot.max_resource_buffer_size = max_res;
+            }
             Ok(ack(id, session))
         }
         "Network.getResponseBody" => {
@@ -499,7 +506,11 @@ async fn page_method(
             Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
         "Network.disable" => {
-            set_network(&hub, session, false).await;
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.network_on = false;
+                slot.max_total_buffer_size = None;
+                slot.max_resource_buffer_size = None;
+            }
             Ok(ack(id, session))
         }
         "Network.setCacheDisabled"
@@ -524,7 +535,24 @@ async fn page_method(
         | "IO.read"
         | "IO.close" => fetch::resolve(hub, id, session, method, params).await,
         "DOM.enable" => {
+            let ws_param = if params.is_object() {
+                params::optional_string(params, "includeWhitespace")?
+            } else {
+                None
+            };
+            let include_ws = match ws_param {
+                None | Some("none") => false,
+                Some("all") => true,
+                Some(other) => {
+                    return Err(params::invalid(&format!(
+                        "Invalid includeWhitespace value: {other}"
+                    )))
+                }
+            };
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                if !slot.dom_on {
+                    slot.dom_whitespace = Some(include_ws);
+                }
                 slot.dom_on = true;
             }
             Ok(ack(id, session))
@@ -532,6 +560,7 @@ async fn page_method(
         "DOM.disable" => {
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
                 slot.dom_on = false;
+                slot.dom_whitespace = None;
             }
             Ok(ack(id, session))
         }
@@ -548,11 +577,46 @@ async fn page_method(
     }
 }
 
-/// `Network.enable` / `Network.disable` for the session they came on.
-async fn set_network(hub: &SharedHub, session: &str, on: bool) {
-    if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
-        slot.network_on = on;
+/// Restore page-level locale/timezone overrides owned by sessions that just
+/// detached, once the hub lock has been dropped.
+pub(super) async fn apply_detach_emulation_cleanups(cleanups: Vec<(String, bool, bool)>) {
+    for (engine, clear_locale, clear_tz) in cleanups {
+        if clear_locale {
+            let _ =
+                emulation::emulate_run(&engine, "Emulation.setLocaleOverride", &json!({})).await;
+        }
+        if clear_tz {
+            let _ = emulation::emulate_run(
+                &engine,
+                "Emulation.setTimezoneOverride",
+                &json!({ "timezoneId": "" }),
+            )
+            .await;
+        }
     }
+}
+
+/// Invalidate cached frontend/backend DOM node tables after `document.open()`
+/// replaces the document in-place while keeping counters monotonic.
+pub(super) async fn reset_dom_registry_on_write_nav(engine: &str) {
+    let script = "(function(){\
+        var d = globalThis.__diting_cdp_dom;\
+        if (d && d.reg) {\
+            d.reg.ids = new WeakMap();\
+            d.reg.nodes = Object.create(null);\
+            d.reg.frontIds = new WeakMap();\
+            d.reg.frontNodes = Object.create(null);\
+        }\
+    })()"
+        .to_string();
+    let _ = send_command(engine, |reply| SessionCommand::EvalRemote {
+        script,
+        await_promise: false,
+        return_by_value: true,
+        timeout_ms: None,
+        reply,
+    })
+    .await;
 }
 
 fn ack(id: &Value, session: &str) -> Out {
@@ -625,9 +689,14 @@ async fn forward(
     params: &Value,
     out: &mut Out,
 ) -> Result<Value, Failure> {
-    let (engine, local, frame_id, number, contexts, child_frame) = {
+    let (engine, local, frame_id, number, contexts, child_frame, include_ws) = {
         let mut hub = hub.lock().await;
         let local = local_of(&hub, session);
+        let include_ws = hub
+            .sessions
+            .get(session)
+            .and_then(|s| s.dom_whitespace)
+            .unwrap_or(true);
         let page = page_of_mut(&mut hub, session)?;
         // A node named by handle takes its number from the hub, which goes
         // on counting where the last document stopped. A number sent with
@@ -650,6 +719,7 @@ async fn forward(
             number,
             contexts,
             child_frame,
+            include_ws,
         )
     };
     let mut params = params.clone();
@@ -660,6 +730,7 @@ async fn forward(
             // The frame a document element belongs to, and the number the
             // node takes if it has none. The session thread has no hub to ask.
             fields.insert("__ditingFrameId".into(), json!(frame_id));
+            fields.insert("__ditingIncludeWs".into(), json!(include_ws));
             if let Some(number) = number {
                 fields.insert("__ditingNodeId".into(), json!(number));
             }
@@ -699,6 +770,9 @@ async fn forward(
                 Some(json!({ "type": kind, "text": text, "url": url }))
             })
             .collect();
+        if write_nav {
+            reset_dom_registry_on_write_nav(&engine).await;
+        }
         if !console.is_empty() || write_nav {
             let context_id = params
                 .get("contextId")
@@ -766,6 +840,9 @@ async fn forward(
                 Some(json!({ "type": kind, "text": text, "url": url }))
             })
             .collect();
+        if write_nav {
+            reset_dom_registry_on_write_nav(&engine).await;
+        }
         if !console.is_empty() || write_nav {
             let context_id = params
                 .get("executionContextId")
@@ -849,7 +926,25 @@ async fn forward(
     // The seven `Emulation.*` setters — params become an `EmulateOp`
     // here, the session thread pins the page state.
     if method.starts_with("Emulation.") || method == "Network.setUserAgentOverride" {
-        return emulation::emulate_run(&engine, method, &params).await;
+        let res = emulation::emulate_run(&engine, method, &params).await?;
+        if method == "Emulation.setLocaleOverride" {
+            let active = params
+                .get("locale")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.owns_locale_override = active;
+            }
+        } else if method == "Emulation.setTimezoneOverride" {
+            let active = params
+                .get("timezoneId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.owns_timezone_override = active;
+            }
+        }
+        return Ok(res);
     }
     // The last page-level commands on the IR: init-script registry,
     // blocked URLs, extra headers — and the layout-metrics read.
@@ -905,6 +1000,29 @@ fn deliver(
     method: &str,
     params: Value,
 ) {
+    if let Some(sid) = to.1.as_deref() {
+        if let Some(slot) = hub.sessions.get(sid) {
+            if !slot.flat {
+                let inner = event(None, method, params);
+                let parent = hub.parent_level(slot);
+                let wrapped = event(
+                    parent.1.as_deref(),
+                    "Target.receivedMessageFromTarget",
+                    json!({
+                        "sessionId": slot.id,
+                        "message": inner,
+                        "targetId": slot.attached.id(),
+                    }),
+                );
+                if parent.0 == local {
+                    out.frames.push(wrapped);
+                } else if let Some(c) = hub.clients.get(&parent.0) {
+                    out.spill.push((c.outbox.clone(), wrapped));
+                }
+                return;
+            }
+        }
+    }
     let frame = event(to.1.as_deref(), method, params);
     if to.0 == local {
         out.frames.push(frame);
