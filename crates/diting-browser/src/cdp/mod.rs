@@ -34,6 +34,7 @@
 
 mod accessibility;
 mod dialog;
+mod discovery;
 mod dom;
 mod download;
 pub(crate) mod emulation;
@@ -55,6 +56,7 @@ pub(crate) mod runtime;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 mod target;
+mod trace;
 
 use std::sync::atomic::AtomicU64;
 
@@ -109,8 +111,19 @@ fn routes_inner(seed_initial: bool) -> Router {
     Router::new()
         .route("/json/version", get(version))
         .route("/json/version/", get(version))
-        .route("/json/list", get(list))
-        .route("/json", get(list))
+        .route("/json/list", get(discovery::list))
+        .route("/json", get(discovery::list))
+        .route("/json/protocol", get(discovery::protocol))
+        .route(
+            "/json/new",
+            get(discovery::new_target).put(discovery::new_target),
+        )
+        .route(
+            "/json/new/",
+            get(discovery::new_target).put(discovery::new_target),
+        )
+        .route("/json/close/:id", get(discovery::close))
+        .route("/json/activate/:id", get(discovery::activate))
         .route("/devtools/browser/:id", get(browser_ws))
         .route("/devtools/page/:id", get(page_ws))
         .with_state(hub)
@@ -164,26 +177,6 @@ async fn version(headers: HeaderMap) -> Json<Value> {
         "File-Path-Style": if cfg!(windows) { "windows" } else { "posix" },
         "webSocketDebuggerUrl": format!("ws://{}/devtools/browser/{}", host_of(&headers), browser_id()),
     }))
-}
-
-async fn list(State(hub): State<SharedHub>, headers: HeaderMap) -> Json<Value> {
-    let host = host_of(&headers);
-    let hub = hub.lock().await;
-    let pages: Vec<Value> = hub
-        .pages
-        .values()
-        .map(|page| {
-            json!({
-                "id": page.target_id,
-                "type": "page",
-                "title": page.title,
-                "url": page.url,
-                "webSocketDebuggerUrl": format!("ws://{host}/devtools/page/{}", page.target_id),
-                "devtoolsFrontendUrl": "",
-            })
-        })
-        .collect();
-    Json(Value::Array(pages))
 }
 
 async fn browser_ws(
@@ -455,6 +448,16 @@ async fn page_method(
         }
         m if inspector_extra::is_handled(m) => {
             inspector_extra::handle_page(hub, id, session, m, params).await
+        }
+        m if m.starts_with("Tracing.") => {
+            let client = hub
+                .lock()
+                .await
+                .sessions
+                .get(session)
+                .map(|slot| slot.client)
+                .ok_or(Failure::UnknownSession)?;
+            trace::handle(hub, client, id, Some(session), m, params).await
         }
         m if inspector_v8::is_handled(m) => {
             inspector_v8::handle_page(hub, id, session, m, params).await

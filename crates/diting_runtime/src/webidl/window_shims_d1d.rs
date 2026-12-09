@@ -831,7 +831,16 @@ fn call_dialog<'s>(
     global: Local<v8::Object>,
     kind: &str,
     msg: Local<v8::Value>,
+    default_prompt: Local<v8::Value>,
 ) -> (bool, Option<Local<'s, v8::Value>>) {
+    let default_str = if default_prompt.is_undefined() {
+        String::new()
+    } else {
+        default_prompt
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default()
+    };
     let arg_str = if msg.is_undefined() {
         "undefined".to_string()
     } else if msg.is_null() {
@@ -849,7 +858,8 @@ fn call_dialog<'s>(
         let f = Local::<v8::Function>::try_from(ops.get(tc, fk.into())?).ok()?;
         let ks = v8::String::new(tc, kind).unwrap();
         let ms = v8::String::new(tc, &arg_str).unwrap();
-        let raw = f.call(tc, ops.into(), &[ks.into(), ms.into()])?;
+        let ds = v8::String::new(tc, &default_str).unwrap();
+        let raw = f.call(tc, ops.into(), &[ks.into(), ms.into(), ds.into()])?;
         let s = raw.to_string(tc)?;
         let v = v8::json::parse(tc, s)?;
         Local::<v8::Object>::try_from(v).ok()
@@ -878,7 +888,7 @@ unsafe extern "C" fn cb_win_alert(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let _ = call_dialog(scope, global, "alert", args.get(0));
+    let _ = call_dialog(scope, global, "alert", args.get(0), args.get(1));
 }
 
 unsafe extern "C" fn cb_win_confirm(info: *const FunctionCallbackInfo) {
@@ -887,7 +897,7 @@ unsafe extern "C" fn cb_win_confirm(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let (accept, _) = call_dialog(scope, global, "confirm", args.get(0));
+    let (accept, _) = call_dialog(scope, global, "confirm", args.get(0), args.get(1));
     ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, accept).into());
 }
 
@@ -897,7 +907,7 @@ unsafe extern "C" fn cb_win_prompt(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let (accept, val) = call_dialog(scope, global, "prompt", args.get(0));
+    let (accept, val) = call_dialog(scope, global, "prompt", args.get(0), args.get(1));
     let mut rv = ReturnValue::from_function_callback_info(info);
     if !accept {
         rv.set(v8::null(scope).into());

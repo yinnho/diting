@@ -128,6 +128,12 @@ pub(super) async fn browser_method(
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Browser.close" => close_browser(hub.clone(), client, id, session).await,
+        m if m.starts_with("Tracing.") => {
+            super::trace::handle(hub.clone(), client, id, session, m, params).await
+        }
+        "IO.read" | "IO.close" => {
+            super::fetch::browser_io(hub.clone(), id, session, method, params).await
+        }
         "Runtime.runIfWaitingForDebugger" => {
             if let Some(sid) = session {
                 let mut guard = hub.lock().await;
@@ -183,16 +189,29 @@ pub(super) async fn browser_method(
         }
         "Target.disposeBrowserContext" => {
             let context = string(params, "browserContextId")?;
-            let mut hub = hub.lock().await;
-            if !hub.contexts.remove(context) {
-                // Chrome 158 (`bctx-probe.cjs`): the wording differs from
-                // createTarget's — no "browser" in it.
-                return Err(Failure::from(format!(
-                    "Failed to find context with id {context}"
-                )));
-            }
+            let mut out = Out::default();
+            let engine = {
+                let mut hub = hub.lock().await;
+                if !hub.contexts.remove(context) {
+                    // Chrome 158 (`bctx-probe.cjs`): the wording differs from
+                    // createTarget's — no "browser" in it.
+                    return Err(Failure::from(format!(
+                        "Failed to find context with id {context}"
+                    )));
+                }
+                // The context's pages go with it, each announced as closed.
+                let doomed: Vec<String> = hub
+                    .pages
+                    .values()
+                    .filter(|page| page.context == context)
+                    .map(|page| page.target_id.clone())
+                    .collect();
+                hub.close_pages(&doomed, client, &mut out)
+            };
+            close_engine(hub.clone(), engine).await;
             diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:{context}::"));
-            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+            out.frames.push(ok(id, session, json!({})));
+            Ok(out)
         }
         "Target.attachToTarget" => attach_target(hub.clone(), client, id, session, params).await,
         "Target.attachToBrowserTarget" => attach_browser(hub.clone(), client, id, session).await,
@@ -447,6 +466,44 @@ pub(super) async fn seed_initial_page(hub: SharedHub) {
     let _ = create_target(hub, 0, &id, None, &params).await;
 }
 
+/// `/json/new`: a page owned by the synthetic client `0`, so no socket's
+/// disconnect tears it down. Returns the new target id.
+pub(super) async fn create_http_target(hub: SharedHub, url: &str) -> Result<String, String> {
+    let params = json!({ "url": url });
+    let out = create_target(hub, 0, &json!(0), None, &params)
+        .await
+        .map_err(|f| format!("{f:?}"))?;
+    out.frames
+        .iter()
+        .rev()
+        .find_map(|frame| {
+            serde_json::from_str::<Value>(frame)
+                .ok()?
+                .pointer("/result/targetId")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .ok_or_else(|| "no target id".to_string())
+}
+
+/// `/json/close/ID`: any page, whoever's it is; the sockets on it hear
+/// the usual detach/destroy events.
+pub(super) async fn close_http_target(hub: SharedHub, target: &str) -> bool {
+    let mut out = Out::default();
+    let engine = {
+        let mut hub = hub.lock().await;
+        if !hub.pages.contains_key(target) {
+            return false;
+        }
+        hub.close_pages(&[target.to_string()], 0, &mut out)
+    };
+    for (outbox, frame) in out.spill {
+        let _ = outbox.send(frame);
+    }
+    close_engine(hub, engine).await;
+    true
+}
+
 /// `Target.createTarget`: an engine session with the page loaded, before
 /// the reply — the client's first command on the new target finds a page.
 async fn create_target(
@@ -544,8 +601,6 @@ async fn create_target(
         ignore_input_events: false,
         intercept_file_chooser: false,
         v8_inspector: None,
-        tracing_started_us: None,
-        tracing_transfer_mode: String::new(),
         dom_breakpoints: std::collections::HashSet::new(),
         event_breakpoints: std::collections::HashSet::new(),
         xhr_breakpoints: std::collections::HashSet::new(),

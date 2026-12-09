@@ -28,6 +28,10 @@ pub(super) struct Hub {
     pub(super) sessions: HashMap<String, SessionSlot>,
     /// Permission overrides set via `Browser.grantPermissions` / `Browser.setPermission`.
     pub(super) permissions: HashMap<String, String>,
+    /// The browser-global `Tracing` recording, if one is running.
+    pub(super) recording: Option<super::trace::Recording>,
+    /// `IO` handles the browser itself owns (trace streams).
+    pub(super) io: super::fetch::StreamMap,
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -87,8 +91,6 @@ pub(super) struct PageSlot {
     pub(super) ignore_input_events: bool,
     pub(super) intercept_file_chooser: bool,
     pub(super) v8_inspector: Option<crate::session::InspectorHandle>,
-    pub(super) tracing_started_us: Option<u64>,
-    pub(super) tracing_transfer_mode: String,
     pub(super) dom_breakpoints: std::collections::HashSet<(i64, String)>,
     pub(super) event_breakpoints: std::collections::HashSet<(String, Option<String>)>,
     pub(super) xhr_breakpoints: std::collections::HashSet<String>,
@@ -248,6 +250,13 @@ impl Hub {
     /// websocket on one of those pages — once the lock is up.
     pub(super) fn close_client(&mut self, client: u64) -> (Vec<String>, Spill) {
         self.clients.remove(&client);
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|rec| rec.owner() == client)
+        {
+            self.recording = None;
+        }
         let sessions: Vec<String> = self
             .sessions
             .values()
@@ -453,12 +462,20 @@ impl Hub {
                     json!({ "sessionId": slot.id, "targetId": wire_tid }),
                 );
             }
-            if self.discovering(page.owner) {
+            // Every socket that asked to discover targets hears it go, not
+            // only the one that made the page.
+            let watchers: Vec<u64> = self
+                .clients
+                .iter()
+                .filter(|(_, slot)| slot.discover)
+                .map(|(id, _)| *id)
+                .collect();
+            for watcher in watchers {
                 deliver(
                     self,
                     out,
                     local,
-                    (page.owner, None),
+                    (watcher, None),
                     "Target.targetInfoChanged",
                     json!({ "targetInfo": info_of(self, &page) }),
                 );
@@ -466,7 +483,7 @@ impl Hub {
                     self,
                     out,
                     local,
-                    (page.owner, None),
+                    (watcher, None),
                     "Target.targetDestroyed",
                     json!({ "targetId": page.target_id }),
                 );

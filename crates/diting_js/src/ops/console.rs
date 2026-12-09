@@ -38,7 +38,12 @@ pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] m
 /// prompt, where the JS wrapper falls back to the call's default argument.
 #[diting_op]
 #[string]
-pub(super) fn op_dialog(state: &OpState, #[string] kind: &str, #[string] message: &str) -> String {
+pub(super) fn op_dialog(
+    state: &OpState,
+    #[string] kind: &str,
+    #[string] message: &str,
+    #[string] default_prompt: &str,
+) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let (intercept_tx, dialog_url, fallback_accept, fallback_prompt) = {
         let gs = shared.borrow();
@@ -54,6 +59,7 @@ pub(super) fn op_dialog(state: &OpState, #[string] kind: &str, #[string] message
         let pause = super::DialogPause {
             kind: kind.to_string(),
             message: message.to_string(),
+            default_prompt: default_prompt.to_string(),
             url: dialog_url.clone(),
             resolver: res_tx,
         };

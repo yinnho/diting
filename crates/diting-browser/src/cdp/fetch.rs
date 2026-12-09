@@ -33,6 +33,7 @@ use crate::session::send_command;
 struct FetchPattern {
     url_pattern: String,
     request_stage: String,
+    resource_type: Option<String>,
 }
 
 pub(super) type StreamMap = Arc<AsyncMutex<HashMap<String, (Vec<u8>, usize)>>>;
@@ -168,6 +169,57 @@ pub(super) async fn disable(
     Ok(ack(id, session))
 }
 
+/// `IO.read` / `IO.close` on the browser's own handle table (trace streams).
+pub(super) async fn browser_io(
+    hub: SharedHub,
+    id: &Value,
+    session: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let streams = hub.lock().await.io.clone();
+    stream_io(streams, id, session, method, params).await
+}
+
+async fn stream_io(
+    streams: StreamMap,
+    id: &Value,
+    session: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let handle = string(params, "handle")?;
+    if method == "IO.close" {
+        streams.lock().await.remove(handle);
+        return Ok(Out::from_frames(vec![ok(id, session, json!({}))]));
+    }
+    let offset = optional_integer(params, "offset")?.map(|v| v.max(0) as usize);
+    let size = optional_integer(params, "size")?
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(65536);
+    let mut map = streams.lock().await;
+    let Some((bytes, cursor)) = map.get_mut(handle) else {
+        return Err(Failure::from("Invalid stream handle"));
+    };
+    let start = offset.unwrap_or(*cursor).min(bytes.len());
+    let end = (start + size).min(bytes.len());
+    let chunk = &bytes[start..end];
+    *cursor = end;
+    let eof = end >= bytes.len();
+    let (data, base64_encoded) = match std::str::from_utf8(chunk) {
+        Ok(s) => (s.to_string(), false),
+        Err(_) => (
+            base64::engine::general_purpose::STANDARD.encode(chunk),
+            true,
+        ),
+    };
+    Ok(Out::from_frames(vec![ok(
+        id,
+        session,
+        json!({ "data": data, "eof": eof, "base64Encoded": base64_encoded }),
+    )]))
+}
+
 /// `Fetch.continueRequest` / `fulfillRequest` / `failRequest`: look the
 /// pause up in the page's pending map and hand it the client's answer.
 /// The map lives on the hub, so this never touches the session actor —
@@ -181,39 +233,16 @@ pub(super) async fn resolve(
 ) -> Result<Out, Failure> {
     if matches!(method, "IO.read" | "IO.close") {
         let handle = string(params, "handle")?;
-        let streams = {
+        let (page_streams, hub_streams) = {
             let guard = hub.lock().await;
-            page_of(&guard, session)?.io_streams.clone()
+            (
+                page_of(&guard, session)?.io_streams.clone(),
+                guard.io.clone(),
+            )
         };
-        if method == "IO.close" {
-            streams.lock().await.remove(handle);
-            return Ok(ack(id, session));
-        }
-        let offset = optional_integer(params, "offset")?.map(|v| v.max(0) as usize);
-        let size = optional_integer(params, "size")?
-            .map(|v| v.max(1) as usize)
-            .unwrap_or(65536);
-        let mut map = streams.lock().await;
-        let Some((bytes, cursor)) = map.get_mut(handle) else {
-            return Err(Failure::from("Invalid stream handle"));
-        };
-        let start = offset.unwrap_or(*cursor).min(bytes.len());
-        let end = (start + size).min(bytes.len());
-        let chunk = &bytes[start..end];
-        *cursor = end;
-        let eof = end >= bytes.len();
-        let (data, base64_encoded) = match std::str::from_utf8(chunk) {
-            Ok(s) => (s.to_string(), false),
-            Err(_) => (
-                base64::engine::general_purpose::STANDARD.encode(chunk),
-                true,
-            ),
-        };
-        return Ok(Out::from_frames(vec![ok(
-            id,
-            Some(session),
-            json!({ "data": data, "eof": eof, "base64Encoded": base64_encoded }),
-        )]));
+        let own = page_streams.lock().await.contains_key(handle);
+        let streams = if own { page_streams } else { hub_streams };
+        return stream_io(streams, id, Some(session), method, params).await;
     }
 
     let request_id = string(params, "requestId")?;
@@ -425,7 +454,11 @@ fn drain(
             };
             let pats = patterns.read().unwrap_or_else(|e| e.into_inner()).clone();
             let matched = pats.iter().any(|p| {
-                p.request_stage == stage_name && url_pattern_matches(&p.url_pattern, &request.url)
+                p.request_stage == stage_name
+                    && url_pattern_matches(&p.url_pattern, &request.url)
+                    && p.resource_type
+                        .as_deref()
+                        .is_none_or(|rt| rt.eq_ignore_ascii_case(&request.resource_type))
             });
             if !matched {
                 // Not this client's business: continue untouched, without
@@ -624,6 +657,7 @@ fn patterns(params: &Value) -> Result<Vec<FetchPattern>, Failure> {
         vec![FetchPattern {
             url_pattern: "*".to_string(),
             request_stage: "Request".to_string(),
+            resource_type: None,
         }]
     };
     if params.is_null() {
@@ -643,11 +677,13 @@ fn patterns(params: &Value) -> Result<Vec<FetchPattern>, Failure> {
         let Some(obj) = item.as_object() else {
             return Err(super::params::invalid_params());
         };
-        let url_pattern = obj
-            .get("urlPattern")
-            .and_then(Value::as_str)
-            .ok_or_else(super::params::invalid_params)?
-            .to_string();
+        let url_pattern = match obj.get("urlPattern") {
+            None => "*".to_string(),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(super::params::invalid_params)?
+                .to_string(),
+        };
         let request_stage = obj
             .get("requestStage")
             .map(|v| {
@@ -657,14 +693,18 @@ fn patterns(params: &Value) -> Result<Vec<FetchPattern>, Failure> {
             })
             .transpose()?
             .unwrap_or_else(|| "Request".to_string());
-        if let Some(rt) = obj.get("resourceType") {
-            if !rt.is_string() {
-                return Err(super::params::invalid_params());
-            }
-        }
+        let resource_type = match obj.get("resourceType") {
+            None => None,
+            Some(rt) => Some(
+                rt.as_str()
+                    .ok_or_else(super::params::invalid_params)?
+                    .to_string(),
+            ),
+        };
         out.push(FetchPattern {
             url_pattern,
             request_stage,
+            resource_type,
         });
     }
     Ok(out)

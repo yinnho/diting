@@ -122,10 +122,11 @@ fn drain(
                     }
                     let ev = json!({
                         "url": pause.url,
+                        "frameId": target,
                         "message": pause.message,
                         "type": pause.kind,
                         "hasBrowserHandler": true,
-                        "defaultPrompt": "",
+                        "defaultPrompt": pause.default_prompt,
                     });
                     for to in listeners {
                         deliver(
@@ -182,7 +183,7 @@ pub(super) async fn handle_dialog(
                 &page.target_id,
                 |slot| slot.page_on,
                 "Page.javascriptDialogClosed",
-                || json!({ "result": accept, "userInput": user_input }),
+                || json!({ "frameId": page.target_id, "result": accept, "userInput": user_input }),
             );
         }
         taken

@@ -20,6 +20,7 @@ pub use diting_net::{InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTI
 pub struct DialogPause {
     pub kind: String,
     pub message: String,
+    pub default_prompt: String,
     pub url: String,
     pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
 }

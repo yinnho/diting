@@ -1,15 +1,14 @@
 //! Native V8 Inspector CDP bridge (`Debugger.*`, `Profiler.*`,
-//! `Runtime.setAsyncCallStackDepth`) and `Tracing.*` (`Tracing.start`/`end`).
+//! `Runtime.setAsyncCallStackDepth`).
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::params::optional_string;
-use super::{ack, ok, page_of, page_of_mut, session_msg, to_sessions, Failure, Out, SharedHub};
+use super::{ok, page_of, page_of_mut, session_msg, to_sessions, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
 static CALL_ID: AtomicI32 = AtomicI32::new(1);
@@ -17,15 +16,7 @@ static CALL_ID: AtomicI32 = AtomicI32::new(1);
 pub(super) fn is_handled(method: &str) -> bool {
     method.starts_with("Debugger.")
         || method.starts_with("Profiler.")
-        || method.starts_with("Tracing.")
         || method == "Runtime.setAsyncCallStackDepth"
-}
-
-fn now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
 }
 
 /// Ensure the page's live V8 isolate has an attached `V8Inspector` and a
@@ -118,10 +109,6 @@ pub(super) async fn handle_page(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
-    if method.starts_with("Tracing.") {
-        return handle_tracing(hub, id, session, method, params).await;
-    }
-
     // Track per-session domain enablement BEFORE dispatching so synchronous
     // notifications emitted during `Debugger.enable` (e.g. `Debugger.scriptParsed`)
     // are delivered to this session.
@@ -189,125 +176,4 @@ pub(super) async fn handle_page(
     }
     let result = parsed.get("result").cloned().unwrap_or_else(|| json!({}));
     Ok(Out::from_frames(vec![ok(id, Some(session), result)]))
-}
-
-async fn handle_tracing(
-    hub: SharedHub,
-    id: &Value,
-    session: &str,
-    method: &str,
-    params: &Value,
-) -> Result<Out, Failure> {
-    let on = Some(session);
-    match method {
-        "Tracing.start" => {
-            let transfer_mode = optional_string(params, "transferMode")?
-                .unwrap_or("ReportEvents")
-                .to_string();
-            let mut guard = hub.lock().await;
-            let page = page_of_mut(&mut guard, session)?;
-            page.tracing_started_us = Some(now_us());
-            page.tracing_transfer_mode = transfer_mode;
-            Ok(ack(id, session))
-        }
-        "Tracing.end" => {
-            let (started_us, transfer_mode, url, target_id, local, streams) = {
-                let mut guard = hub.lock().await;
-                let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
-                let page = page_of_mut(&mut guard, session)?;
-                let started = page.tracing_started_us.take().unwrap_or_else(now_us);
-                let mode = page.tracing_transfer_mode.clone();
-                (
-                    started,
-                    mode,
-                    page.url.clone(),
-                    page.target_id.clone(),
-                    local,
-                    page.io_streams.clone(),
-                )
-            };
-            let end_us = now_us().max(started_us + 1);
-            let events = vec![
-                json!({
-                    "cat": "__metadata",
-                    "name": "process_name",
-                    "ph": "M",
-                    "pid": 1,
-                    "tid": 0,
-                    "ts": 0,
-                    "args": { "name": "Browser" }
-                }),
-                json!({
-                    "cat": "__metadata",
-                    "name": "thread_name",
-                    "ph": "M",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": 0,
-                    "args": { "name": "CrRendererMain" }
-                }),
-                json!({
-                    "cat": "disabled-by-default-devtools.timeline",
-                    "name": "TracingStartedInBrowser",
-                    "ph": "I",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": started_us,
-                    "args": { "data": { "frameTreeNodeId": 1, "frames": [{ "frame": target_id, "url": url }] } }
-                }),
-                json!({
-                    "cat": "devtools.timeline",
-                    "name": "RunTask",
-                    "ph": "X",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": started_us,
-                    "dur": end_us - started_us,
-                    "args": {}
-                }),
-            ];
-            let mut out = Out::from_frames(vec![ok(id, on, json!({}))]);
-            if transfer_mode == "ReturnAsStream" {
-                let payload = json!({ "traceEvents": events }).to_string().into_bytes();
-                let handle = super::fetch::register_io_stream(&streams, payload).await;
-                let guard = hub.lock().await;
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |_| true,
-                    "Tracing.tracingComplete",
-                    || json!({ "dataLossOccurred": false, "stream": handle }),
-                );
-            } else {
-                let guard = hub.lock().await;
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |_| true,
-                    "Tracing.dataCollected",
-                    || json!({ "value": events }),
-                );
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |_| true,
-                    "Tracing.tracingComplete",
-                    || json!({ "dataLossOccurred": false }),
-                );
-            }
-            Ok(out)
-        }
-        "Tracing.getCategories" => Ok(Out::from_frames(vec![ok(
-            id,
-            on,
-            json!({ "categories": ["__metadata", "devtools.timeline", "v8.execute", "blink.user_timing"] }),
-        )])),
-        _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),
-    }
 }
