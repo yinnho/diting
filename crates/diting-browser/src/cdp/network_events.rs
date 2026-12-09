@@ -265,11 +265,19 @@ pub(super) fn network_frames(
         }
         if row.error.is_some() || row.status == 0 {
             let why = failed(row.failure.as_ref().unwrap_or(&NetFailure::Other));
+            let error_text = if matches!(row.failure, None | Some(NetFailure::Other)) {
+                row.error
+                    .as_deref()
+                    .filter(|e| e.starts_with("net::ERR_"))
+                    .unwrap_or(&why.error_text)
+            } else {
+                &why.error_text
+            };
             let mut params = json!({
                 "requestId": wire_id,
                 "timestamp": row.timestamp,
                 "type": kind,
-                "errorText": why.error_text,
+                "errorText": error_text,
                 "canceled": false,
             });
             if let Some(reason) = why.blocked_reason {
@@ -292,7 +300,7 @@ pub(super) fn network_frames(
                         "entry": {
                             "source": "network",
                             "level": "error",
-                            "text": format!("Failed to load resource: {}", why.error_text),
+                            "text": format!("Failed to load resource: {error_text}"),
                             "timestamp": row.timestamp * 1000.0,
                             "url": row.url,
                             "networkRequestId": wire_id,
