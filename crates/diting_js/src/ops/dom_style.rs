@@ -380,13 +380,30 @@ pub(crate) fn dom_cmd_geometry(
             };
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
-            let rect = gs.layout_cache.borrow().as_ref().and_then(|(e, (m, ..))| {
-                if *e == epoch {
-                    m.get(&nid).copied()
-                } else {
-                    None
-                }
-            });
+            let (rect, has_epoch, missing_in_borrowed) = gs
+                .layout_cache
+                .borrow()
+                .as_ref()
+                .map(|(e, (m, _, styles, ..))| {
+                    if *e == epoch {
+                        let r = m.get(&nid).copied();
+                        // When burst cooldown borrowed a pre-mutation layout run,
+                        // a newly inserted connected node was never styled in that
+                        // run. Reporting `[0,0,0,0]` would misreport a visible
+                        // newly mounted element as `display:none` and break
+                        // viewport visibility checks (`getBoundingClientRect()`).
+                        // Returning `"null"` falls back to the fast CSS/mock box
+                        // estimator until the post-cooldown solve runs fresh.
+                        let missing_borrowed = r.is_none()
+                            && gs.layout_burst_borrowed.get()
+                            && !styles.contains_key(&nid)
+                            && dom.is_connected(nid);
+                        (r, true, missing_borrowed)
+                    } else {
+                        (None, false, false)
+                    }
+                })
+                .unwrap_or((None, false, false));
             match rect {
                 // Sticky v1: the border-box rect carries the scroll-dependent
                 // shift so gBCR/offsetTop track the visual position (the
@@ -401,14 +418,10 @@ pub(crate) fn dom_cmd_geometry(
                     // NO box (display:none, detached, or composed-tree-hidden:
                     // an unslotted light child / a slot element) — Chrome
                     // answers an all-zero DOMRect there. "null" stays reserved
-                    // for an invalid nid or a failed layout run, the cases
-                    // where bootstrap's synthetic grid is the fallback.
-                    if gs
-                        .layout_cache
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|(e, _)| *e == epoch)
-                    {
+                    // for an invalid nid, a failed layout run, or a connected
+                    // node inserted during a borrowed burst cooldown, where
+                    // the JS side falls back to the mock/CSS box estimator.
+                    if has_epoch && !missing_in_borrowed {
                         "[0,0,0,0]".into()
                     } else {
                         "null".into()
@@ -674,6 +687,12 @@ pub(crate) fn dom_cmd_geometry(
                 .map(|(r, _)| *r)
                 .or_else(|| run.0.get(&nid).copied());
             let Some([bx, by, bw, bh]) = box_rect else {
+                if gs.layout_burst_borrowed.get()
+                    && !run.2.contains_key(&nid)
+                    && dom.is_connected(nid)
+                {
+                    return Ok("null".into());
+                }
                 return Ok("[0,0,0,0,0,0]".into());
             };
             let scrolls = dom.scroll_offsets();

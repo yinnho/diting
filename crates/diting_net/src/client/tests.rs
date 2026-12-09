@@ -1340,3 +1340,20 @@ async fn stealth_http_cache_hits_vary_accept_encoding_and_clone_fresh_pool() {
 
     server.abort();
 }
+
+#[cfg(feature = "stealth")]
+#[test]
+fn clone_fresh_pool_marks_fresh_pool_for_sync_runtime_isolation() {
+    let client = HttpClient::with_full_options(
+        Arc::new(CookieJar::new()),
+        Some("http://127.0.0.1:8118"),
+        true,
+    );
+    assert!(!client.fresh_pool);
+    let sibling = client.clone_fresh_pool();
+    assert!(
+        sibling.fresh_pool,
+        "clone_fresh_pool must opt out of process-global shared pools so sync XHR / importScripts cannot deadlock on a parked runtime's H2 pool"
+    );
+    assert_eq!(sibling.proxy_url.as_deref(), Some("http://127.0.0.1:8118"));
+}

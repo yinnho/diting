@@ -330,6 +330,11 @@ pub struct HttpClient {
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
+    /// When true (set by `clone_fresh_pool`), bypass process-global shared
+    /// connection pools so a request running on an auxiliary `current_thread`
+    /// Tokio runtime (sync XHR / `importScripts`) never shares an HTTP/2
+    /// connection whose driver is parked on the page's main runtime.
+    fresh_pool: bool,
 }
 
 impl HttpClient {
@@ -377,6 +382,7 @@ impl HttpClient {
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
             insecure_client: tokio::sync::OnceCell::new(),
+            fresh_pool: false,
         }
     }
 
@@ -431,6 +437,7 @@ impl HttpClient {
                 self.offline.load(std::sync::atomic::Ordering::Relaxed),
             ),
             insecure_client: tokio::sync::OnceCell::new(),
+            fresh_pool: true,
         }
     }
 
@@ -472,11 +479,13 @@ impl HttpClient {
             .get_or_init(|| async {
                 // Shared-pool fast path (DITING_SHARED_POOL): the previous
                 // /fetch already paid this proxy's CONNECT + TLS — ride it.
-                if let Some(shared) = shared_pool::shared_client(
-                    shared_pool::Flavor::Proxied(self.proxy_url.clone().unwrap_or_default()),
-                    self.emulate_chrome,
-                ) {
-                    return shared;
+                if !self.fresh_pool {
+                    if let Some(shared) = shared_pool::shared_client(
+                        shared_pool::Flavor::Proxied(self.proxy_url.clone().unwrap_or_default()),
+                        self.emulate_chrome,
+                    ) {
+                        return shared;
+                    }
                 }
                 let mut builder = tuned_builder(self.base_builder());
                 // No manual Accept-Encoding header: with the gzip/brotli/
@@ -503,13 +512,15 @@ impl HttpClient {
         &**self
             .direct_client
             .get_or_init(|| async {
-                if let Some(shared) = shared_pool::shared_client(
-                    shared_pool::Flavor::Direct {
-                        ssrf_private: self.allow_private_network,
-                    },
-                    self.emulate_chrome,
-                ) {
-                    return shared;
+                if !self.fresh_pool {
+                    if let Some(shared) = shared_pool::shared_client(
+                        shared_pool::Flavor::Direct {
+                            ssrf_private: self.allow_private_network,
+                        },
+                        self.emulate_chrome,
+                    ) {
+                        return shared;
+                    }
                 }
                 // SSRF guard: reject hostnames that resolve to a
                 // private/loopback IP at connect time (replaces the old

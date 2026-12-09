@@ -11,11 +11,13 @@ impl HttpClient {
         let proxy = diting_env::env_knobs::proxy_from_env()?;
         self.auto_proxy_client
             .get_or_init(|| async move {
-                if let Some(shared) = shared_pool::shared_client(
-                    shared_pool::Flavor::Proxied(proxy.clone()),
-                    self.emulate_chrome,
-                ) {
-                    return Some(shared);
+                if !self.fresh_pool {
+                    if let Some(shared) = shared_pool::shared_client(
+                        shared_pool::Flavor::Proxied(proxy.clone()),
+                        self.emulate_chrome,
+                    ) {
+                        return Some(shared);
+                    }
                 }
                 let Ok(p) = diting_wire::Proxy::all(&proxy) else {
                     tracing::warn!("auto-proxy URL '{}' is invalid; ignoring", proxy);

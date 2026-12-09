@@ -796,8 +796,17 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let body =
-                get_prop(scope, parsed, "body").unwrap_or_else(|| v8::undefined(scope).into());
+            let body = get_prop(scope, parsed, "body")
+                .filter(|v| v.boolean_value(scope))
+                .or_else(|| {
+                    let b64 = get_prop(scope, parsed, "bodyBase64")
+                        .filter(|v| v.is_string() && v.boolean_value(scope))?;
+                    let raw_b64 = b64.to_rust_string_lossy(scope);
+                    let decoded = decode_base64_clean(&raw_b64);
+                    let text = String::from_utf8_lossy(&decoded);
+                    Some(v8_str(scope, &text).into())
+                })
+                .unwrap_or_else(|| v8::undefined(scope).into());
             handle_script_body(scope, global, slot, script, &full_url, inorder, body);
         }
         // 2: fetch rejected(transport)

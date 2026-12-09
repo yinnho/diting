@@ -416,3 +416,15 @@ fn link_title_escapes_html_angle_brackets_per_commonmark() {
         "raw <script> must never leak into Markdown link title: {out}"
     );
 }
+
+#[test]
+fn single_badge_plus_labeled_image_card_link_preserves_standalone_image_link() {
+    let banner = md("<a href='https://ex.test/game/1'>\
+            <div>Now Available</div>\
+            <div><img src='https://ex.test/banner.webp' alt='Fire Emblem: Fortune'></div>\
+         </a>");
+    assert_eq!(
+        banner,
+        "[Now Available](https://ex.test/game/1)\n\n[![Fire Emblem: Fortune](https://ex.test/banner.webp)](https://ex.test/game/1)"
+    );
+}

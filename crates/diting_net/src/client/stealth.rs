@@ -412,12 +412,21 @@ impl HttpClient {
                     .and_then(crate::parse_tls_fingerprint)
                     .unwrap_or_else(diting_env::chrome_target::target_tls_profile);
                 let os = crate::emulation_os_for_ua(&self.user_agent.read().await.clone());
-                let mut client = crate::StealthHttpClient::with_proxy_and_emulation(
-                    self.cookie_jar.clone(),
-                    self.proxy_url.as_deref(),
-                    Some(os),
-                    profile,
-                );
+                let mut client = if self.fresh_pool {
+                    crate::StealthHttpClient::with_proxy_and_emulation_fresh(
+                        self.cookie_jar.clone(),
+                        self.proxy_url.as_deref(),
+                        Some(os),
+                        profile,
+                    )
+                } else {
+                    crate::StealthHttpClient::with_proxy_and_emulation(
+                        self.cookie_jar.clone(),
+                        self.proxy_url.as_deref(),
+                        Some(os),
+                        profile,
+                    )
+                };
                 client.allow_private_network.store(
                     self.allow_private_network,
                     std::sync::atomic::Ordering::Relaxed,

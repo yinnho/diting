@@ -988,10 +988,16 @@ fn subtree_has_block<D: Dom + ?Sized>(dom: &D, root: D::NodeId, limit: usize) ->
 
 /// HTML5 §4.5.1 allows `<a>` to wrap flow/block content (cards containing
 /// images, headings, badges, and paragraphs). Returns `true` when `root`
-/// wraps at least two block-delimited visible segments without nested complex
-/// containers (`table`, lists, `pre`, `blockquote`, forms, nested links, or
-/// referenced anchor targets), so the converter emits a single CommonMark
+/// wraps at least two block-delimited visible **text** segments without nested
+/// complex containers (`table`, lists, `pre`, `blockquote`, forms, nested links,
+/// or referenced anchor targets), so the converter emits a single CommonMark
 /// `[...<br>...](href)` link instead of exploding one `<a>` into N duplicates.
+///
+/// Requiring at least two distinct text segments (rather than counting a lone
+/// `<img>` as the second segment) preserves standalone image links
+/// (`[![Alt Title](img)](href)`) and single-heading wrappers when a card only
+/// pairs one short text badge (e.g. a release-status pill) with a titled banner
+/// image.
 fn subtree_is_block_card_link<D: Dom + ?Sized>(
     dom: &D,
     root: D::NodeId,
@@ -1009,13 +1015,13 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
     let mut stack = vec![Frame::Children(dom.children(root), 1)];
     let mut visits = 0usize;
     let mut has_block = false;
-    let mut content_segments = 0usize;
-    let mut in_segment = false;
+    let mut text_segments = 0usize;
+    let mut in_text_segment = false;
 
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::ExitBlock => {
-                in_segment = false;
+                in_text_segment = false;
             }
             Frame::Children(mut children, depth) => {
                 if depth >= limit {
@@ -1031,9 +1037,9 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                 }
                 match dom.node_kind(node) {
                     NodeKind::Text(text) => {
-                        if text.chars().any(|ch| !crate::writer::is_space(ch)) && !in_segment {
-                            content_segments += 1;
-                            in_segment = true;
+                        if text.chars().any(|ch| !crate::writer::is_space(ch)) && !in_text_segment {
+                            text_segments += 1;
+                            in_text_segment = true;
                         }
                     }
                     NodeKind::Element(tag) => {
@@ -1070,20 +1076,16 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                         }
                         if tag == "br" {
                             has_block = true;
-                            in_segment = false;
+                            in_text_segment = false;
                             continue;
                         }
                         let is_blk = is_block(tag) || dom.has_block_layout(node);
                         if is_blk {
                             has_block = true;
-                            in_segment = false;
+                            in_text_segment = false;
                             stack.push(Frame::ExitBlock);
                         }
                         if tag == "img" {
-                            if !in_segment {
-                                content_segments += 1;
-                                in_segment = true;
-                            }
                             continue;
                         }
                         stack.push(Frame::Children(dom.children(node), depth + 1));
@@ -1096,7 +1098,7 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
             }
         }
     }
-    has_block && content_segments >= 2
+    has_block && text_segments >= 2
 }
 
 /// WAI-ARIA AccName 1.2 pattern used by kinetic-typography / SplitText headings:

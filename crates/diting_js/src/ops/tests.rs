@@ -468,6 +468,116 @@ fn on_demand_burst_borrowed_layout_resolves_fresh_after_cooldown_expires() {
     );
 }
 
+#[cfg(feature = "screenshot")]
+#[test]
+fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() {
+    use super::dom_style::dom_cmd_geometry;
+    use super::layout_run::ensure_layout_run;
+    use super::state::JsState;
+
+    let body: String = (0..650)
+        .map(|i| format!("<div id='r{i}' style='height:10px'>row</div>"))
+        .collect();
+    let dom = diting_dom::parse_html(&format!(
+        "<html><body><div id='hid' style='display:none'>off</div>{body}</body></html>"
+    ));
+    assert!(dom.len() > 600);
+
+    let gs = JsState {
+        layout_policy: crate::LayoutPolicy::OnDemand,
+        ..Default::default()
+    };
+
+    let e0 = dom.layout_epoch();
+    ensure_layout_run(&gs, &dom, e0);
+    let hid_id = dom.query_selector("#hid").unwrap().unwrap();
+
+    // Activate burst cooldown and insert a brand-new connected node plus a detached node.
+    gs.last_layout_solve_at.set(Some((
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(5),
+        2,
+    )));
+    let make_div = || {
+        dom.new_node(diting_dom::NodeData::Element {
+            name: diting_html5ever::QualName::new(
+                None,
+                diting_html5ever::ns!(html),
+                diting_html5ever::LocalName::from("div"),
+            ),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        })
+    };
+    let connected_new = make_div();
+    let detached_new = make_div();
+    let body_id = dom.query_selector("body").unwrap().unwrap();
+    dom.append_child(body_id, connected_new);
+
+    // Connected node absent from borrowed run must return "null" (allowing CSS/mock
+    // fallback) rather than fabricating a fake all-zero DOMRect or client/offset box.
+    assert_eq!(
+        dom_cmd_geometry(
+            &gs,
+            &dom,
+            "layout_rect",
+            connected_new.raw().to_string(),
+            String::new()
+        )
+        .unwrap(),
+        "null"
+    );
+    assert_eq!(
+        dom_cmd_geometry(
+            &gs,
+            &dom,
+            "client_offset_geom",
+            connected_new.raw().to_string(),
+            String::new()
+        )
+        .unwrap(),
+        "null"
+    );
+    // Detached node and pre-existing display:none node still report exact all-zero geometry.
+    assert_eq!(
+        dom_cmd_geometry(
+            &gs,
+            &dom,
+            "layout_rect",
+            detached_new.raw().to_string(),
+            String::new()
+        )
+        .unwrap(),
+        "[0,0,0,0]"
+    );
+    assert_eq!(
+        dom_cmd_geometry(
+            &gs,
+            &dom,
+            "layout_rect",
+            hid_id.raw().to_string(),
+            String::new()
+        )
+        .unwrap(),
+        "[0,0,0,0]"
+    );
+    assert_eq!(
+        dom_cmd_geometry(
+            &gs,
+            &dom,
+            "client_offset_geom",
+            hid_id.raw().to_string(),
+            String::new()
+        )
+        .unwrap(),
+        "[0,0,0,0,0,0]"
+    );
+}
+
 // Ephemeral deployments must not persist login tokens: storage_file is
 // the single choke point every localStorage flush goes through.
 #[test]

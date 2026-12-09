@@ -398,12 +398,43 @@ impl StealthHttpClient {
         os_override: Option<diting_profiles::Platform>,
         emulation: diting_profiles::Profile,
     ) -> Self {
+        Self::with_proxy_and_emulation_inner(cookie_jar, proxy_url, os_override, emulation, true)
+    }
+
+    /// Like [`Self::with_proxy_and_emulation`], but always constructs fresh
+    /// private connection pools instead of reusing the process-global
+    /// `STEALTH_POOLS`. Required when driving requests on a separate
+    /// `current_thread` Tokio runtime (synchronous XHR / Worker `importScripts`)
+    /// while the page runtime is parked: reusing a pooled HTTP/2 connection
+    /// whose Hyper driver lives on the parked runtime deadlocks until timeout.
+    pub fn with_proxy_and_emulation_fresh(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        os_override: Option<diting_profiles::Platform>,
+        emulation: diting_profiles::Profile,
+    ) -> Self {
+        Self::with_proxy_and_emulation_inner(cookie_jar, proxy_url, os_override, emulation, false)
+    }
+
+    fn with_proxy_and_emulation_inner(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        os_override: Option<diting_profiles::Platform>,
+        emulation: diting_profiles::Profile,
+        use_shared_pool: bool,
+    ) -> Self {
         // The shared flag the direct client's SSRF resolver reads live —
         // same cell `validate_url` consults, so the two doors can never
         // disagree about what is allowed.
         let allow_flag = Arc::new(AtomicBool::new(false));
-        let proxied_client =
-            proxy_url.map(|p| Self::shared_proxied_stealth_client(p, os_override, emulation));
+        let build_proxied = |p: &str| {
+            if use_shared_pool {
+                Self::shared_proxied_stealth_client(p, os_override, emulation)
+            } else {
+                Self::build_stealth_client_with_os(Some(p), os_override, emulation, None)
+            }
+        };
+        let proxied_client = proxy_url.map(&build_proxied);
         let direct_client = Self::build_stealth_client_with_os(
             None,
             os_override,
@@ -411,8 +442,7 @@ impl StealthHttpClient {
             Some(allow_flag.clone()),
         );
         let auto_proxied_client = if proxy_url.is_none() {
-            diting_env::env_knobs::proxy_from_env()
-                .map(|p| Self::shared_proxied_stealth_client(&p, os_override, emulation))
+            diting_env::env_knobs::proxy_from_env().map(|p| build_proxied(&p))
         } else {
             None
         };
