@@ -1487,3 +1487,100 @@ async fn service_worker_intercepts_fetch_until_bypassed_by_cdp() {
         .clone();
     assert_eq!(across_nav, json!([true, "SW:hit-sw-probe"]));
 }
+
+#[tokio::test]
+async fn round49_client_redirect_and_sequential_fetches_emit_unique_cdp_request_ids() {
+    let app = axum::Router::new()
+        .route(
+            "/hop",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/land\">\
+                     <script>fetch('/api?hop=1').then(r => r.text());</script>",
+                )
+            }),
+        )
+        .route(
+            "/land",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<!doctype html><title>Landed</title>\
+                     <script>fetch('/api?hop=2').then(r => r.text());</script><h1>ok</h1>",
+                )
+            }),
+        )
+        .route("/api", axum::routing::get(|| async { "ok" }));
+    let (mut client, addr) = connect(app).await;
+    let origin = format!("http://{addr}");
+    let (_, session) = open_owned_page(&mut client, 1).await;
+    let on = Some(session.as_str());
+    client.run("Page.enable", json!({}), on).await;
+    client.run("Network.enable", json!({}), on).await;
+    client.events.clear();
+
+    let nav = client
+        .run(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/hop") }),
+            on,
+        )
+        .await;
+    let loader_id = nav["loaderId"].as_str().unwrap_or("").to_string();
+    assert!(!loader_id.is_empty(), "expected loaderId on nav: {nav}");
+
+    // Second navigation to verify cross-navigation uniqueness too.
+    client
+        .run(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/land") }),
+            on,
+        )
+        .await;
+
+    let mut state: std::collections::HashMap<String, &'static str> =
+        std::collections::HashMap::new();
+    let mut violations: Vec<String> = Vec::new();
+    for ev in &client.events {
+        let method = ev["method"].as_str().unwrap_or("");
+        if !method.starts_with("Network.") {
+            continue;
+        }
+        let Some(rid) = ev["params"]["requestId"].as_str() else {
+            continue;
+        };
+        let prev = state.get(rid).copied();
+        match method {
+            "Network.requestWillBeSent" => {
+                if matches!(prev, Some("finished" | "failed")) {
+                    violations.push(format!("{rid}: requestWillBeSent after {prev:?}"));
+                }
+                state.insert(rid.to_string(), "sent");
+            }
+            "Network.responseReceived" => {
+                if prev.is_none() || matches!(prev, Some("finished" | "failed")) {
+                    violations.push(format!("{rid}: responseReceived after {prev:?}"));
+                }
+                state.insert(rid.to_string(), "response");
+            }
+            "Network.loadingFinished" => {
+                if prev.is_none() || matches!(prev, Some("finished" | "failed")) {
+                    violations.push(format!("{rid}: loadingFinished after {prev:?}"));
+                }
+                state.insert(rid.to_string(), "finished");
+            }
+            "Network.loadingFailed" => {
+                if prev.is_none() || matches!(prev, Some("finished" | "failed")) {
+                    violations.push(format!("{rid}: loadingFailed after {prev:?}"));
+                }
+                state.insert(rid.to_string(), "failed");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "CDP Network.* requestId ordering violations: {violations:#?}"
+    );
+}

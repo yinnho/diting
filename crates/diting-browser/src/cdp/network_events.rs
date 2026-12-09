@@ -139,14 +139,26 @@ pub(super) fn network_frames(
 ) {
     let target = page.target_id.as_str();
     let loader = loader_of(page);
-    for row in rows {
+    let primary_doc_req_id = page.doc_rows.get(&loader).map(String::as_str);
+    let fallback_primary_idx = if primary_doc_req_id.is_none() {
+        rows.iter().rposition(|r| resource_type(r) == "Document")
+    } else {
+        None
+    };
+    for (idx, row) in rows.iter().enumerate() {
         let kind = resource_type(row);
-        // A document's wire id is the loader's: `requestId == loaderId` is
-        // how Chrome marks the request the navigation carries, and what
-        // Playwright's `page.goto` looks for. Other rows keep the engine's
-        // own id. The row behind a loader id is remembered by the caller
-        // (`remember_doc_rows`) for `Network.getResponseBody`.
-        let wire_id = if kind == "Document" {
+        // Only the loader's committed main-document row carries
+        // `requestId == loaderId` (what Playwright's `page.goto` looks for and
+        // `remember_doc_rows` maps for `Network.getResponseBody`). Earlier
+        // superseded documents in the same navigation batch (e.g. a
+        // pre-redirect document) or async subframe documents keep their own
+        // engine `request_id` so two requests never collide on `loaderId`.
+        let is_primary_doc = kind == "Document"
+            && match primary_doc_req_id {
+                Some(id) => row.request_id == id,
+                None => fallback_primary_idx == Some(idx),
+            };
+        let wire_id = if is_primary_doc {
             loader.as_str()
         } else {
             row.request_id.as_str()

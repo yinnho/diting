@@ -88,7 +88,8 @@ pub(super) fn build_request_client(
         // origin (the "long-run dispatch degradation", bug #24). A short
         // idle window plus TCP keepalive reaps stale connections instead of
         // trusting them.
-        .pool_idle_timeout(std::time::Duration::from_secs(60))
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .pool_max_idle_per_host(6)
         .tcp_keepalive(std::time::Duration::from_secs(30));
     if let Some(proxy) = proxy_url {
         let p = diting_net::wire::Proxy::all(proxy)

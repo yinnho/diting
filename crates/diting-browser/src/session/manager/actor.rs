@@ -720,11 +720,12 @@ impl SessionActor {
                 }
             }
         };
-        recorder.push(RecordedAction::Navigate {
-            ok: result.is_ok(),
-            url,
-        });
+        let nav_ok = result.is_ok();
+        recorder.push(RecordedAction::Navigate { ok: nav_ok, url });
         let _ = reply.send(result);
+        if nav_ok {
+            crate::release_mem::release_to_os();
+        }
         pending_replay.extend(nav_deferred);
     }
 

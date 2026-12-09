@@ -621,7 +621,10 @@ impl Page {
     fn rendered_snapshot_key(&mut self) -> (u64, u64, u64, u64) {
         use std::hash::{Hash, Hasher};
         let dom_epoch = self.dom_epoch();
+        #[cfg(feature = "screenshot")]
         let layout_rev = self.layout_rev();
+        #[cfg(not(feature = "screenshot"))]
+        let layout_rev = 0;
         let dom_layout_epoch = self.with_dom(|d| d.layout_epoch()).unwrap_or(0);
         let (_, frame_map) = self.collect_frame_map_and_base(true);
         let mut frame_entries: Vec<(u32, u32, usize)> = frame_map

@@ -1434,6 +1434,7 @@ impl Page {
             self.push_suspended_console(calls);
         }
         self.js = None;
+        self.clear_response_bodies();
         self.url = Some(Url::parse("about:blank").unwrap());
         self.dom = Some(parse_html(
             "<!DOCTYPE html><html><head></head><body></body></html>",

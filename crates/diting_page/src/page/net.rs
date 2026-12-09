@@ -96,6 +96,13 @@ fn response_body_byte_limit() -> usize {
         .unwrap_or(2 * 1024 * 1024)
 }
 
+fn response_body_total_byte_limit() -> usize {
+    std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16 * 1024 * 1024)
+}
+
 /// One navigation's request log, copied out so the caller can keep using
 /// the page (response bodies, the URL) while it formats the log.
 pub struct NavigationRecord {
@@ -390,7 +397,8 @@ impl Page {
     fn store_response_body(&mut self, request_id: String, body: &[u8], content_type: Option<&str>) {
         let max_entries = response_body_entry_limit();
         let max_bytes = response_body_byte_limit();
-        if max_entries == 0 || max_bytes == 0 || body.len() > max_bytes {
+        let max_total_bytes = response_body_total_byte_limit();
+        if max_entries == 0 || max_bytes == 0 || max_total_bytes == 0 || body.len() > max_bytes {
             return;
         }
         let stored = match diting_net::decode_devtools_body(body, content_type) {
@@ -403,11 +411,25 @@ impl Page {
                 base64_encoded: true,
             },
         };
-        self.response_bodies.insert(request_id.clone(), stored);
+        let stored_len = stored.body.len();
+        if stored_len > max_total_bytes {
+            return;
+        }
+        if let Some(prev) = self.response_bodies.insert(request_id.clone(), stored) {
+            self.response_body_bytes = self.response_body_bytes.saturating_sub(prev.body.len());
+            self.response_body_order.retain(|id| id != &request_id);
+        }
+        self.response_body_bytes = self.response_body_bytes.saturating_add(stored_len);
         self.response_body_order.push_back(request_id);
-        while self.response_body_order.len() > max_entries {
-            if let Some(oldest) = self.response_body_order.pop_front() {
-                self.response_bodies.remove(&oldest);
+        while self.response_body_order.len() > max_entries
+            || self.response_body_bytes > max_total_bytes
+        {
+            let Some(oldest) = self.response_body_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.response_bodies.remove(&oldest) {
+                self.response_body_bytes =
+                    self.response_body_bytes.saturating_sub(evicted.body.len());
             }
         }
     }
@@ -436,6 +458,7 @@ impl Page {
     /// DITING_NETWORK_BODY_BUFFER_BYTES) or the id is unknown.
     pub fn take_response_body_raw(&mut self, request_id: &str) -> Option<Vec<u8>> {
         let stored = if let Some(body) = self.response_bodies.remove(request_id) {
+            self.response_body_bytes = self.response_body_bytes.saturating_sub(body.body.len());
             self.response_body_order.retain(|id| id != request_id);
             body
         } else {
@@ -464,7 +487,9 @@ impl Page {
             return;
         }
         if let Some(body) = self.response_bodies.get(from_id).cloned() {
+            let added = body.body.len();
             self.response_bodies.insert(to_id.to_string(), body);
+            self.response_body_bytes = self.response_body_bytes.saturating_add(added);
             self.response_body_order.push_back(to_id.to_string());
         }
     }
@@ -472,6 +497,7 @@ impl Page {
     pub fn clear_response_bodies(&mut self) {
         self.response_bodies.clear();
         self.response_body_order.clear();
+        self.response_body_bytes = 0;
         if let Some(js) = &self.js {
             js.clear_network_response_bodies();
         }

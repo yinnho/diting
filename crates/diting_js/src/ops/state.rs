@@ -298,6 +298,7 @@ pub struct JsState {
     pub(crate) network_response_bodies:
         std::collections::HashMap<String, StoredNetworkResponseBody>,
     pub(crate) network_response_body_order: std::collections::VecDeque<String>,
+    pub(crate) network_response_body_bytes: usize,
     pub(crate) network_response_body_counter: u64,
     /// Network events recorded for script-initiated requests (fetch/XHR),
     /// drained into the owning Page's `network_events` by
@@ -587,6 +588,13 @@ pub(crate) fn response_body_byte_limit() -> usize {
         .unwrap_or(2 * 1024 * 1024)
 }
 
+pub(crate) fn response_body_total_byte_limit() -> usize {
+    std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16 * 1024 * 1024)
+}
+
 /// Hard ceiling on a single JS fetch()/XHR response body (upstream #581).
 /// Unlike the two limits above — which bound what is *retained* for CDP —
 /// this one bounds the initial allocation itself: page JS can fetch() any
@@ -764,6 +772,7 @@ impl JsState {
             callbacks: None,
             network_response_bodies: std::collections::HashMap::new(),
             network_response_body_order: std::collections::VecDeque::new(),
+            network_response_body_bytes: 0,
             network_response_body_counter: 0,
             js_network_events: Vec::new(),
             ws_registry: Default::default(),

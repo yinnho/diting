@@ -436,6 +436,7 @@ impl JsRuntime {
         let mut state = self.state.borrow_mut();
         state.network_response_bodies.clear();
         state.network_response_body_order.clear();
+        state.network_response_body_bytes = 0;
     }
 
     /// Drain network events recorded for script-initiated requests into the

@@ -291,6 +291,13 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(doctor_cli::run().await);
     }
 
+    // macOS defaults soft RLIMIT_NOFILE to 256, which 4 concurrent CDP pages
+    // exhaust in seconds (EMFILE -> DNS ERR_NAME_NOT_RESOLVED cascade). Raise
+    // it before opening sockets or sessions.
+    if let Some((from, to)) = release_mem::raise_nofile_limit() {
+        tracing::info!("raised open-file soft limit (RLIMIT_NOFILE): {from} -> {to}");
+    }
+
     // A typo'd or stale recipe (the historical `--port` never bound anything)
     // must not start a silently-misconfigured server.
     #[expect(

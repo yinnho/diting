@@ -297,6 +297,7 @@ pub struct Page {
     /// `response_body_entry_limit` / `response_body_byte_limit`.
     response_bodies: std::collections::HashMap<String, StoredResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    response_body_bytes: usize,
     /// `Network.setBlockedURLs` patterns: a hard block — matched static
     /// subresources (parser-time `<script src>`, `<link rel=stylesheet>`)
     /// fail to load without any client interaction. Deliberately separate
@@ -468,6 +469,7 @@ impl Page {
             callbacks: Arc::new(diting_net::CallbackRegistry::new()),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
+            response_body_bytes: 0,
             blocked_urls: Vec::new(),
             bypass_service_worker: false,
             sw_registrations: Vec::new(),

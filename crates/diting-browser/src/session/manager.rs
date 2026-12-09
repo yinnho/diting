@@ -334,6 +334,7 @@ impl SessionManager {
                 .clamp(60, 3600),
         );
 
+        crate::release_mem::ensure_nofile_limit();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         // #195: shared nav-state for the channel-layer old-frame answer

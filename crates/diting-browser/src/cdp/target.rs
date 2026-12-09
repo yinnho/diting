@@ -1003,6 +1003,7 @@ pub(super) async fn create_world(
 /// The names stay.
 pub(super) fn renew_worlds(page: &mut PageSlot) {
     page.child_frames.clear();
+    page.object_groups.clear();
     page.worlds.retain(|world| world.frame_id.is_none());
     for world in &mut page.worlds {
         world.id = page.next_ctx;

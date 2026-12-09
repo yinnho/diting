@@ -305,6 +305,9 @@ impl StealthHttpClient {
             // handshake while failing fast on dead hosts or hanging proxies.
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(6)
+            .tcp_keepalive(Duration::from_secs(30))
             .redirect(diting_wire::redirect::Policy::none());
 
         // #247: the post-DNS SSRF gate on the direct path, shared with the

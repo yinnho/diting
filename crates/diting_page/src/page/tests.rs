@@ -6743,3 +6743,89 @@ async fn round41_pre_parse_cn_geo_redirect_aborts_before_commit() {
         "aborted CN geo-redirect must not parse HTML or commit the localized page"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round49_fetch_request_ids_unique_across_realms_and_total_body_cap_evicts_lru() {
+    let _g = net_test_guard();
+    let big_a = "A".repeat(4096);
+    let big_b = "B".repeat(4096);
+    let port = local_http_server(vec![
+        (
+            "/p1",
+            200,
+            format!("<html><body><script>fetch('/f1').then(r => r.text());</script>{big_a}</body></html>"),
+        ),
+        ("/f1", 200, "one".into()),
+        (
+            "/p2",
+            200,
+            format!("<html><body><script>fetch('/f2').then(r => r.text());</script>{big_b}</body></html>"),
+        ),
+        ("/f2", 200, "two".into()),
+    ]);
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/p1"))
+        .await
+        .unwrap();
+    p.sync_js_network_events();
+    let f1_id = p
+        .network_events
+        .iter()
+        .find(|e| e.url.ends_with("/f1"))
+        .expect("f1 event")
+        .request_id
+        .clone();
+
+    p.navigate(&format!("http://127.0.0.1:{port}/p2"))
+        .await
+        .unwrap();
+    p.sync_js_network_events();
+    let f2_id = p
+        .network_events
+        .iter()
+        .find(|e| e.url.ends_with("/f2"))
+        .expect("f2 event")
+        .request_id
+        .clone();
+    assert_ne!(
+        f1_id, f2_id,
+        "script fetch request_ids must stay unique across realm rebuilds"
+    );
+
+    // Total-byte cap evicts older retained response bodies without requiring
+    // entry count to reach 128.
+    let saved = std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES");
+    std::env::set_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES", "6000");
+    let r1 = p.record_network_event_with_body(
+        "http://example.test/1",
+        "GET",
+        "Document",
+        200,
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+        big_a.as_bytes(),
+    );
+    assert!(p.get_response_body(&r1).is_some());
+    let r2 = p.record_network_event_with_body(
+        "http://example.test/2",
+        "GET",
+        "Document",
+        200,
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+        big_b.as_bytes(),
+    );
+    match saved {
+        Some(v) => std::env::set_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES", v),
+        None => std::env::remove_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES"),
+    }
+    assert!(
+        p.get_response_body(&r1).is_none(),
+        "oldest body should be evicted once total retained bytes exceed cap"
+    );
+    assert!(p.get_response_body(&r2).is_some());
+
+    // navigate_blank drops retained bodies alongside the realm.
+    p.navigate_blank();
+    assert!(p.get_response_body(&r2).is_none());
+}

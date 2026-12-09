@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -16,8 +17,9 @@ use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWa
 use super::referrer::resolve_document_referrer_policy;
 use super::state::{
     fetch_body_byte_limit, response_body_byte_limit, response_body_entry_limit,
-    DocumentPreloadOutcome, DocumentScriptPreload, InterceptResolution, InterceptedRequest,
-    JsNetworkEvent, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    response_body_total_byte_limit, DocumentPreloadOutcome, DocumentScriptPreload,
+    InterceptResolution, InterceptedRequest, JsNetworkEvent, StoredNetworkResponseBody,
+    INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -247,6 +249,18 @@ pub(super) fn gather_fetch_parts(
     Ok((init, body_is_base64))
 }
 
+/// Process-wide monotonic counter for script-initiated `fetch-{N}` request IDs.
+/// Keeps `Network.*` `requestId` values unique across realm rebuilds (e.g.
+/// mid-navigation client/meta redirects or sequential navigations on one tab).
+static FETCH_REQUEST_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_fetch_request_id() -> String {
+    format!(
+        "fetch-{}",
+        FETCH_REQUEST_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Records a successful fetch's body + network event (upstream #406/#360):
 /// keyed `fetch-{N}`, LRU-bounded, so the CDP layer can emit Network events
 /// and resolve getResponseBody for fetch()/XHR traffic. Extracted from the
@@ -255,25 +269,46 @@ pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     gs.network_response_body_counter += 1;
-    let request_id = format!("fetch-{}", gs.network_response_body_counter);
+    let request_id = next_fetch_request_id();
     let max_entries = response_body_entry_limit();
     let max_bytes = response_body_byte_limit();
+    let max_total_bytes = response_body_total_byte_limit();
     let (stored_body, base64_encoded) = match &ev.stored_text {
         Some(text) => (text.clone(), false),
         None => (ev.resp_body_base64.clone(), true),
     };
-    if max_entries > 0 && max_bytes > 0 && ev.body_size <= max_bytes {
-        gs.network_response_bodies.insert(
+    let stored_len = stored_body.len();
+    if max_entries > 0
+        && max_bytes > 0
+        && max_total_bytes > 0
+        && ev.body_size <= max_bytes
+        && stored_len <= max_total_bytes
+    {
+        if let Some(prev) = gs.network_response_bodies.insert(
             request_id.clone(),
             StoredNetworkResponseBody {
                 body: stored_body,
                 base64_encoded,
             },
-        );
+        ) {
+            gs.network_response_body_bytes = gs
+                .network_response_body_bytes
+                .saturating_sub(prev.body.len());
+            gs.network_response_body_order
+                .retain(|id| id != &request_id);
+        }
+        gs.network_response_body_bytes = gs.network_response_body_bytes.saturating_add(stored_len);
         gs.network_response_body_order.push_back(request_id.clone());
-        while gs.network_response_body_order.len() > max_entries {
-            if let Some(oldest) = gs.network_response_body_order.pop_front() {
-                gs.network_response_bodies.remove(&oldest);
+        while gs.network_response_body_order.len() > max_entries
+            || gs.network_response_body_bytes > max_total_bytes
+        {
+            let Some(oldest) = gs.network_response_body_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = gs.network_response_bodies.remove(&oldest) {
+                gs.network_response_body_bytes = gs
+                    .network_response_body_bytes
+                    .saturating_sub(evicted.body.len());
             }
         }
     }
@@ -1112,10 +1147,10 @@ pub(super) fn record_failed_fetch(state: &OpState, f: &FetchFailure) -> String {
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     gs.network_response_body_counter += 1;
-    // Same `fetch-{N}` id space as the success path (no body is stored under
-    // it — there is none to retrieve); keeps ids unique across interleaved
-    // failures and successes.
-    let request_id = format!("fetch-{}", gs.network_response_body_counter);
+    // Same globally monotonic `fetch-{N}` id space as the success path (no
+    // body is stored under it — there is none to retrieve); keeps ids unique
+    // across interleaved failures, successes, and realm rebuilds.
+    let request_id = next_fetch_request_id();
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1151,7 +1186,7 @@ fn mint_fetch_row_id(state: &OpState) -> String {
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     gs.network_response_body_counter += 1;
-    format!("fetch-{}", gs.network_response_body_counter)
+    next_fetch_request_id()
 }
 
 /// Renames a just-recorded network row (and its retained body) to the id
