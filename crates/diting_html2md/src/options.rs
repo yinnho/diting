@@ -10,6 +10,9 @@ pub struct Options {
     pub preformatted_code: bool,
     /// Emit `<span id="..."></span>` HTML anchors for referenced `#fragment` targets.
     pub emit_anchors: bool,
+    /// Move fenced code blocks nested in lists/quotes to column 0 (drops the
+    /// container prefix so line-start fence parsers can see them).
+    pub hoist_fences: bool,
 }
 
 impl Default for Options {
@@ -19,6 +22,7 @@ impl Default for Options {
             default_code_language: None,
             preformatted_code: false,
             emit_anchors: true,
+            hoist_fences: false,
         }
     }
 }

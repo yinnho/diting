@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 
 use crate::htmlq::{Element, Html, Node, Selector};
-use diting_html2md::{parse_srcset, resource_url_attributes, Converter, Dom, NodeKind, Options};
+use diting_html2md::{
+    parse_srcset, prune_boilerplate, resource_url_attributes, Converter, Dom, NodeKind, Options,
+    Pruned,
+};
 use ego_tree::{NodeId, NodeRef};
 use url::Url;
 
@@ -82,7 +85,16 @@ fn parse_html_with_mode(html: &str, strip_chrome: bool, base_url: Option<&Url>) 
         resolved_urls,
     };
     let root = doc.tree.root().id();
-    let out = Converter::new(Options::default()).convert(&dom, root);
+    let converter = Converter::new(Options {
+        hoist_fences: true,
+        ..Options::default()
+    });
+    let out = if strip_chrome {
+        let hidden = prune_boilerplate(&dom, root, false);
+        converter.convert(&Pruned::new(&dom, hidden), root)
+    } else {
+        converter.convert(&dom, root)
+    };
     if out.is_empty() {
         String::new()
     } else {

@@ -19,7 +19,12 @@ impl Converter {
 
     /// Convert a subtree, borrowing the DOM for this call only.
     pub fn convert<D: Dom + ?Sized>(&self, dom: &D, root: D::NodeId) -> String {
-        machine::convert(dom, root, &self.options)
+        let markdown = machine::convert(dom, root, &self.options);
+        if self.options.hoist_fences {
+            crate::fences::hoist(&markdown)
+        } else {
+            markdown
+        }
     }
 }
 

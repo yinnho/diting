@@ -66,6 +66,7 @@ impl Page {
             let md_opts = Options {
                 default_code_language: Some("text".to_owned()),
                 emit_anchors: true,
+                hoist_fences: true,
                 ..Options::default()
             };
             let mut parts = Vec::new();
@@ -74,14 +75,24 @@ impl Page {
                     &live, style_map, &roots, doc_el, body_el,
                 );
                 for root in roots {
-                    let md = Converter::new(md_opts.clone()).convert(&md_dom, root);
+                    let converter = Converter::new(md_opts.clone());
+                    let md = if trimmed_sel.is_none() {
+                        diting_html2md::convert_main_content(&converter, &md_dom, root)
+                    } else {
+                        converter.convert(&md_dom, root)
+                    };
                     if !md.is_empty() {
                         parts.push(md);
                     }
                 }
             } else {
                 for root in roots {
-                    let md = Converter::new(md_opts.clone()).convert(&live, root);
+                    let converter = Converter::new(md_opts.clone());
+                    let md = if trimmed_sel.is_none() {
+                        diting_html2md::convert_main_content(&converter, &live, root)
+                    } else {
+                        converter.convert(&live, root)
+                    };
                     if !md.is_empty() {
                         parts.push(md);
                     }
