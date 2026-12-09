@@ -200,7 +200,9 @@ pub(crate) unsafe extern "C" fn cb_el_append(info: *const FunctionCallbackInfo) 
         return;
     };
     let this = args.this();
-    if !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+    if conv.len() == 1
+        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
+    {
         for n in conv {
             if call_method(scope, this, "appendChild", &[n.into()]).is_none() {
                 return;
@@ -262,7 +264,9 @@ pub(crate) unsafe extern "C" fn cb_el_prepend(info: *const FunctionCallbackInfo)
     let this = args.this();
     let ref_v = get_prop(scope, this, "firstChild").unwrap_or_else(|| v8::null(scope).into());
     let has_ref = ref_v.boolean_value(scope);
-    if !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+    if conv.len() == 1
+        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
+    {
         for n in conv {
             let res = if has_ref {
                 call_method(scope, this, "insertBefore", &[n.into(), ref_v])
@@ -437,6 +441,92 @@ pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const Function
         .filter(|v| !v.is_null_or_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
     if mode == 2 && !in_conv(this.into()) {
+        if conv.len() == 1 {
+            let nt = get_prop(scope, conv[0], "nodeType")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if nt != 11 {
+                let _ = call_method(
+                    scope,
+                    parent,
+                    "replaceChild",
+                    &[conv[0].into(), this.into()],
+                );
+                return;
+            }
+        }
+        if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            let prev_nid = get_prop(scope, this, "previousSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|o| nid_val(scope, o))
+                .unwrap_or(nl);
+            let next_nid = get_prop(scope, this, "nextSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|o| nid_val(scope, o))
+                .unwrap_or(nl);
+            let removed = v8::Array::new(scope, 1);
+            let this_nid = nid_val(scope, this);
+            removed.set_index(scope, 0, this_nid);
+            let bt = v8::Boolean::new(scope, true);
+            let _ = call_method(scope, parent, "removeChild", &[this.into(), bt.into()]);
+            let added = v8::Array::new(scope, 0);
+            let mut ai = 0u32;
+            for n in conv {
+                let nt = get_prop(scope, n, "nodeType")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if nt == 11 {
+                    if let Some(cn) = get_prop(scope, n, "childNodes")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let flen = get_prop(scope, cn, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        for j in 0..flen {
+                            if let Some(ch) = cn
+                                .get_index(scope, j)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let nv = nid_val(scope, ch);
+                                added.set_index(scope, ai, nv);
+                                ai += 1;
+                            }
+                        }
+                    }
+                    if call_method(scope, parent, "insertBefore", &[n.into(), ref_v]).is_none() {
+                        return;
+                    }
+                } else {
+                    let nv = nid_val(scope, n);
+                    added.set_index(scope, ai, nv);
+                    ai += 1;
+                    if call_method(scope, parent, "insertBefore", &[n.into(), ref_v, bt.into()])
+                        .is_none()
+                    {
+                        return;
+                    }
+                }
+            }
+            let cl = v8_str(scope, "childList");
+            let pnid = nid_val(scope, parent);
+            let _ = call_global(
+                scope,
+                global,
+                "__notifyMutation",
+                &[
+                    cl.into(),
+                    pnid,
+                    added.into(),
+                    removed.into(),
+                    nl,
+                    nl,
+                    prev_nid,
+                    next_nid,
+                ],
+            );
+            return;
+        }
         let _ = call_method(scope, parent, "removeChild", &[this.into()]);
     }
     for n in conv {

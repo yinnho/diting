@@ -441,10 +441,29 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             }
-            let ae = get_prop(scope, global, "__diting_focused")
+            let focused = get_prop(scope, global, "__diting_focused")
                 .filter(|v| v.boolean_value(scope))
-                .or_else(|| get_prop(scope, this, "body"))
-                .unwrap_or_else(|| v8::null(scope).into());
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(mut cur) = focused {
+                for _ in 0..64 {
+                    let Some(root) = call_method(scope, cur, "getRootNode", &[])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    if let Some(host) = get_prop(scope, root, "host")
+                        .filter(|v| v.is_object() && !v.is_null())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        cur = host;
+                    } else {
+                        break;
+                    }
+                }
+                rv.set(cur.into());
+                return;
+            }
+            let ae = get_prop(scope, this, "body").unwrap_or_else(|| v8::null(scope).into());
             rv.set(ae);
         }
         26 => {
@@ -819,6 +838,16 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
         return;
     };
     let el_v = wrap_elem(scope, global, nid_v);
+    if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
+        if let Some((pfx, lname)) = name_rust.split_once(':') {
+            if !pfx.is_empty() {
+                let pv = v8_str(scope, pfx);
+                let lnv = v8_str(scope, lname);
+                set_prop(scope, el_o, "_pfx", pv.into());
+                set_prop(scope, el_o, "_lname", lnv.into());
+            }
+        }
+    }
     finish_created_elem(
         scope,
         global,

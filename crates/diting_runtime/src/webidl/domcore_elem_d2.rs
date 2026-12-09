@@ -97,11 +97,20 @@ unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
     } else {
         String::new()
     };
-    let ln = if let Some(first) = tag.chars().next() {
+    let raw_local = match tag.split_once(':') {
+        Some((_, right)) => right,
+        None => tag.as_str(),
+    };
+    let is_html_ns = get_prop(scope, this, "namespaceURI")
+        .filter(|v| v.is_string())
+        .is_none_or(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
+    let ln = if !is_html_ns {
+        raw_local.to_string()
+    } else if let Some(first) = raw_local.chars().next() {
         if first.to_lowercase().to_string() == first.to_string() {
-            tag
+            raw_local.to_string()
         } else {
-            tag.to_lowercase()
+            raw_local.to_lowercase()
         }
     } else {
         String::new()

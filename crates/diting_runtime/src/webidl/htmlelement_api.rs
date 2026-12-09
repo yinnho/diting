@@ -206,6 +206,27 @@ pub(super) unsafe extern "C" fn cb_const_get(info: *const FunctionCallbackInfo) 
     v8::callback_scope!(unsafe scope, info);
     let tag = args.data().int32_value(scope).unwrap_or(0);
     let v: Local<v8::Value> = match tag {
+        0 => {
+            let this = args.this();
+            let k = v8::String::new(scope, "_pfx").unwrap();
+            if let Some(pv) = this
+                .get(scope, k.into())
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+            {
+                pv
+            } else {
+                let tk = v8::String::new(scope, "tagName").unwrap();
+                this.get(scope, tk.into())
+                    .filter(|v| v.is_string())
+                    .and_then(|v| {
+                        let s = v.to_rust_string_lossy(scope);
+                        s.split_once(':').map(|(p, _)| p.to_string())
+                    })
+                    .filter(|p| !p.is_empty())
+                    .map(|p| v8::String::new(scope, &p).unwrap().into())
+                    .unwrap_or_else(|| v8::null(scope).into())
+            }
+        }
         1 => v8::Integer::new(scope, 0).into(),
         2 => v8::Integer::new(scope, 1).into(),
         3 => {

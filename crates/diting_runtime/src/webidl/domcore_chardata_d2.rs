@@ -118,11 +118,16 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
         if ct == 3 {
-            let orig_data = get_prop(scope, child, "data")
+            let cur_data = get_prop(scope, child, "data")
                 .and_then(|v| v.to_string(scope))
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let mut data = orig_data.clone();
+            if cur_data.is_empty() {
+                let _ = call_method(scope, this, "removeChild", &[child.into()]);
+                child_opt = next;
+                continue;
+            }
+            let mut data = cur_data;
             let mut sib_opt = next;
             while let Some(sib) = sib_opt {
                 if get_prop(scope, sib, "nodeType").and_then(|v| v.int32_value(scope)) != Some(3) {
@@ -130,20 +135,17 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
                 }
                 let after = get_prop(scope, sib, "nextSibling")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                if let Some(sd) = get_prop(scope, sib, "data").and_then(|v| v.to_string(scope)) {
-                    data.push_str(&sd.to_rust_string_lossy(scope));
+                let sd = get_prop(scope, sib, "data")
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if !sd.is_empty() {
+                    data.push_str(&sd);
+                    let dv = v8_str(scope, &data);
+                    set_prop(scope, child, "data", dv.into());
                 }
                 let _ = call_method(scope, this, "removeChild", &[sib.into()]);
                 sib_opt = after;
-            }
-            if data.is_empty() {
-                let _ = call_method(scope, this, "removeChild", &[child.into()]);
-                child_opt = sib_opt;
-                continue;
-            }
-            if data != orig_data {
-                let dv = v8_str(scope, &data);
-                set_prop(scope, child, "data", dv.into());
             }
             child_opt = sib_opt;
             continue;
@@ -847,6 +849,45 @@ unsafe extern "C" fn cb_cdata_pi_val_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.data().int32_value(scope) == Some(1) {
+        // Text.prototype.wholeText: concatenate all contiguous Text/CDATASection siblings.
+        let mut first = args.this();
+        for _ in 0..4096 {
+            let Some(prev) = get_prop(scope, first, "previousSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                break;
+            };
+            let nt = get_prop(scope, prev, "nodeType")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if nt == 3 || nt == 4 {
+                first = prev;
+            } else {
+                break;
+            }
+        }
+        let mut out = String::new();
+        let mut cur = Some(first);
+        for _ in 0..4096 {
+            let Some(node) = cur else {
+                break;
+            };
+            let nt = get_prop(scope, node, "nodeType")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if nt != 3 && nt != 4 {
+                break;
+            }
+            if let Some(d) = get_prop(scope, node, "data").filter(|v| v.is_string()) {
+                out.push_str(&d.to_rust_string_lossy(scope));
+            }
+            cur = get_prop(scope, node, "nextSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        }
+        rv.set(v8_str(scope, &out).into());
+        return;
+    }
     if let Some(v) = get_prop(scope, args.this(), "data") {
         rv.set(v);
     }
@@ -1011,7 +1052,15 @@ pub(crate) fn install_node_tail_and_chardata(
         None,
         Some(i3.into()),
     );
-    svg_dacc(scope, txp, "wholeText", cb_cdata_pi_val_get, None, None);
+    let wt_flag = v8::Integer::new(scope, 1);
+    svg_dacc(
+        scope,
+        txp,
+        "wholeText",
+        cb_cdata_pi_val_get,
+        None,
+        Some(wt_flag.into()),
+    );
     svg_dmth(scope, txp, "splitText", 1, cb_text_split_text, None);
     {
         let a = v8::Array::new(scope, 1);

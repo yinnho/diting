@@ -443,7 +443,34 @@ unsafe extern "C" fn cb_sr_get(info: *const FunctionCallbackInfo) {
                 rv.set(v);
             }
         }
-        7 => rv.set_null(),
+        7 => {
+            let global = scope.get_current_context().global(scope);
+            let focused = get_prop(scope, global, "__diting_focused")
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(mut cur) = focused {
+                for _ in 0..64 {
+                    let Some(root) = call_method(scope, cur, "getRootNode", &[])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    if root.strict_equals(this.into()) {
+                        rv.set(cur.into());
+                        return;
+                    }
+                    if let Some(host) = get_prop(scope, root, "host")
+                        .filter(|v| v.is_object() && !v.is_null())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        cur = host;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            rv.set_null();
+        }
         _ => rv.set(v8::Array::new(scope, 0).into()),
     }
 }

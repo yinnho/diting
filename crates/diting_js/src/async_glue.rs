@@ -153,6 +153,67 @@ pub fn op_ws_next_message_decl() -> OpDecl {
     )
 }
 
+// ── op_sse_open ───────────────────────────────────────────────────────
+
+fn op_sse_open_impl(info: *const v8::FunctionCallbackInfo) -> usize {
+    let info = unsafe { &*info };
+    let parts: v8::FunctionCallbackInfoParts<'_> = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
+    let mut scope_store = unsafe { v8::CallbackScope::new(info) };
+    let scope = unsafe { std::pin::Pin::new_unchecked(&mut scope_store) };
+    let mut scope = scope.init();
+    let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
+    let url = to_string(&mut scope, &args.get(1));
+    let last_event_id = to_string(&mut scope, &args.get(2));
+    let with_creds = args.get(3).boolean_value(&scope);
+    let opctx = unsafe { opctx_of(&args) };
+    let gs_cell = opctx.state.borrow().borrow::<SharedState>().clone();
+    let fut = async move {
+        Ok(super::sse::op_sse_open_body(gs_cell, url, last_event_id, with_creds).await)
+    };
+    spawn_async_op(isolate, promise_id, fut);
+    0
+}
+
+unsafe extern "C" fn op_sse_open_entry(info: *const v8::FunctionCallbackInfo) {
+    op_sse_open_impl(info);
+}
+
+pub fn op_sse_open_decl() -> OpDecl {
+    async_decl("op_sse_open", 3, op_sse_open_entry as _, op_sse_open_impl)
+}
+
+// ── op_sse_next ───────────────────────────────────────────────────────
+
+fn op_sse_next_impl(info: *const v8::FunctionCallbackInfo) -> usize {
+    let info = unsafe { &*info };
+    let parts: v8::FunctionCallbackInfoParts<'_> = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
+    let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
+    let id = match to_f64_option(&args.get(1)) {
+        Some(v) => v as u64,
+        None => {
+            throw_error_one_byte_info(info, "expected f64");
+            return 1;
+        }
+    };
+    let opctx = unsafe { opctx_of(&args) };
+    let gs_cell = opctx.state.borrow().borrow::<SharedState>().clone();
+    let fut = async move { Ok(super::sse::op_sse_next_body(gs_cell, id).await) };
+    spawn_async_op(isolate, promise_id, fut);
+    0
+}
+
+unsafe extern "C" fn op_sse_next_entry(info: *const v8::FunctionCallbackInfo) {
+    op_sse_next_impl(info);
+}
+
+pub fn op_sse_next_decl() -> OpDecl {
+    async_decl("op_sse_next", 1, op_sse_next_entry as _, op_sse_next_impl)
+}
+
 // ── op_fetch_url ──────────────────────────────────────────────────────
 
 /// `op_fetch_url(url, method, headers_json, body, origin, mode,
@@ -310,6 +371,8 @@ pub fn all_decls() -> Vec<OpDecl> {
         op_sleep_decl(),
         op_ws_open_decl(),
         op_ws_next_message_decl(),
+        op_sse_open_decl(),
+        op_sse_next_decl(),
         op_subtle_async_decl(),
     ]
 }

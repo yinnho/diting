@@ -644,9 +644,13 @@ pub(crate) unsafe extern "C" fn cb_rs_ctrl_ctor(info: *const FunctionCallbackInf
 
 pub(crate) unsafe extern "C" fn cb_rs_ctrl_desired(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    rv.set(v8::Integer::new(scope, 1).into());
+    let is_byte =
+        get_prop(scope, args.this(), "_isByteCtrl").is_some_and(|v| v.boolean_value(scope));
+    rv.set(v8::Integer::new(scope, if is_byte { 0 } else { 1 }).into());
 }
 
 pub(crate) unsafe extern "C" fn cb_rs_ctrl_method(info: *const FunctionCallbackInfo) {
@@ -774,6 +778,104 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
         0 => {
             let tv = v8::Boolean::new(scope, true);
             rec.set_index(scope, 10, tv.into());
+            let is_byob =
+                get_prop(scope, args.this(), "_isByob").is_some_and(|v| v.boolean_value(scope));
+            if is_byob {
+                if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(args.get(0)) {
+                    let off = view.byte_offset();
+                    let cap = view.byte_length();
+                    let new_ab = view.buffer(scope).and_then(|ab| {
+                        call_method(scope, ab.into(), "transfer", &[])
+                            .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+                    });
+                    if let Some(ab_out) = new_ab {
+                        if let Some(q) = rec
+                            .get_index(scope, 1)
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        {
+                            if q.length() > 0 {
+                                let mut taken: Vec<u8> = Vec::with_capacity(cap);
+                                while taken.len() < cap && q.length() > 0 {
+                                    let Some(head) = call_method(scope, q.into(), "shift", &[])
+                                    else {
+                                        break;
+                                    };
+                                    let chunk_bytes = if let Ok(abv) =
+                                        Local::<v8::ArrayBufferView>::try_from(head)
+                                    {
+                                        let mut tmp = vec![0u8; abv.byte_length()];
+                                        abv.copy_contents(&mut tmp);
+                                        tmp
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let need = cap - taken.len();
+                                    if chunk_bytes.len() <= need {
+                                        taken.extend_from_slice(&chunk_bytes);
+                                    } else {
+                                        taken.extend_from_slice(&chunk_bytes[..need]);
+                                        let rem = &chunk_bytes[need..];
+                                        let rem_ab = v8::ArrayBuffer::new(scope, rem.len());
+                                        let bs = rem_ab.get_backing_store();
+                                        for (i, &b) in rem.iter().enumerate() {
+                                            bs[i].set(b);
+                                        }
+                                        if let Some(rem_u8) =
+                                            v8::Uint8Array::new(scope, rem_ab, 0, rem.len())
+                                        {
+                                            let _ = call_method(
+                                                scope,
+                                                q.into(),
+                                                "unshift",
+                                                &[rem_u8.into()],
+                                            );
+                                        }
+                                    }
+                                }
+                                let bs = ab_out.get_backing_store();
+                                for (i, &b) in taken.iter().enumerate() {
+                                    if off + i < bs.len() {
+                                        bs[off + i].set(b);
+                                    }
+                                }
+                                if let Some(out_u8) =
+                                    v8::Uint8Array::new(scope, ab_out, off, taken.len())
+                                {
+                                    let obj = mk_iter_res(scope, out_u8.into(), false);
+                                    if let Some(p) = p_resolve(scope, global, Some(obj.into())) {
+                                        rv.set(p);
+                                    }
+                                    rs_pull_if_needed(scope, global, rec);
+                                    return;
+                                }
+                            }
+                        }
+                        if rec
+                            .get_index(scope, 2)
+                            .is_some_and(|v| v.boolean_value(scope))
+                        {
+                            if let Some(err) = rec
+                                .get_index(scope, 3)
+                                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                            {
+                                if let Some(p) = p_reject(scope, global, err) {
+                                    rv.set(p);
+                                }
+                                return;
+                            }
+                            let zero_v: Local<v8::Value> =
+                                v8::Uint8Array::new(scope, ab_out, off, 0)
+                                    .map(Into::into)
+                                    .unwrap_or_else(|| v8::undefined(scope).into());
+                            let obj = mk_iter_res(scope, zero_v, true);
+                            if let Some(p) = p_resolve(scope, global, Some(obj.into())) {
+                                rv.set(p);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             if let Some(q) = rec
                 .get_index(scope, 1)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())

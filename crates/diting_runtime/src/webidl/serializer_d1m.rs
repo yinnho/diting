@@ -570,12 +570,16 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 return;
             };
             set_prop(tc, el, "_ns", nsv.into());
-            let lname = match qname.split_once(':') {
-                Some((_, r)) => r,
-                None => qname,
+            let (pfx, lname) = match qname.split_once(':') {
+                Some((p, r)) => (Some(p), r),
+                None => (None, qname),
             };
             let lnv = v8_str(tc, lname);
             set_prop(tc, el, "_lname", lnv.into());
+            if let Some(p) = pfx {
+                let pv = v8_str(tc, p);
+                set_prop(tc, el, "_pfx", pv.into());
+            }
             for (ak, av) in &attrs {
                 v8::tc_scope!(let atc, tc);
                 let kv = v8_str(atc, ak);
@@ -623,6 +627,266 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
     rv.set_null();
 }
 
+fn xml_esc_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn xml_esc_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn elem_is_xml_tree(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object>) -> bool {
+    let nt = get_prop(scope, node, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt == 9 {
+        if let Some(ct) = get_prop(scope, node, "contentType").filter(|v| v.is_string()) {
+            let s = ct.to_rust_string_lossy(scope);
+            if s.contains("xml") {
+                return true;
+            }
+        }
+        if let Some(de) = get_prop(scope, node, "documentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return elem_is_xml_tree(scope, de);
+        }
+        return false;
+    }
+    if nt == 1 {
+        let ns = get_prop(scope, node, "namespaceURI")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope));
+        if ns.as_deref() != Some("http://www.w3.org/1999/xhtml") && ns.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn serialize_xml_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    ns_stack: &mut Vec<(Option<String>, std::collections::HashMap<String, String>)>,
+    out: &mut String,
+) {
+    let nt = get_prop(scope, node, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    match nt {
+        1 => {
+            let mut cur_scope = ns_stack.last().cloned().unwrap_or_default();
+            let el_ns = get_prop(scope, node, "namespaceURI")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let raw_tag = get_prop(scope, node, "tagName")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let lname = get_prop(scope, node, "localName")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| raw_tag.clone());
+            let prefix = get_prop(scope, node, "prefix")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .or_else(|| raw_tag.split_once(':').map(|(p, _)| p.to_string()));
+            let qname = if raw_tag.contains(':') {
+                raw_tag.clone()
+            } else if let Some(ref p) = prefix {
+                format!("{p}:{lname}")
+            } else {
+                lname.clone()
+            };
+
+            let mut attr_pairs: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+            let mut explicit_xmlns: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Some(attrs) = get_prop(scope, node, "attributes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let alen = get_prop(scope, attrs, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..alen {
+                    if let Some(a) = attrs
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let an = get_prop(scope, a, "name")
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let av = get_prop(scope, a, "value")
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let ans = get_prop(scope, a, "namespaceURI")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope));
+                        let apfx = get_prop(scope, a, "prefix")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .or_else(|| an.split_once(':').map(|(p, _)| p.to_string()));
+                        if an == "xmlns" {
+                            cur_scope.0 = Some(av.clone());
+                            explicit_xmlns.insert(String::new());
+                        } else if let Some(p) = an.strip_prefix("xmlns:") {
+                            cur_scope.1.insert(p.to_string(), av.clone());
+                            explicit_xmlns.insert(p.to_string());
+                        }
+                        attr_pairs.push((an, av, ans, apfx));
+                    }
+                }
+            }
+
+            out.push('<');
+            out.push_str(&qname);
+            if !el_ns.is_empty() {
+                if let Some(ref p) = prefix {
+                    if cur_scope.1.get(p).map(String::as_str) != Some(el_ns.as_str()) {
+                        out.push_str(&format!(" xmlns:{p}=\"{}\"", xml_esc_attr(&el_ns)));
+                        cur_scope.1.insert(p.clone(), el_ns.clone());
+                        explicit_xmlns.insert(p.clone());
+                    }
+                } else if cur_scope.0.as_deref() != Some(el_ns.as_str()) {
+                    out.push_str(&format!(" xmlns=\"{}\"", xml_esc_attr(&el_ns)));
+                    cur_scope.0 = Some(el_ns.clone());
+                    explicit_xmlns.insert(String::new());
+                }
+            }
+            for (an, av, ans, apfx) in &attr_pairs {
+                if let (Some(ns), Some(p)) = (ans, apfx) {
+                    if p != "xmlns"
+                        && p != "xml"
+                        && ns != "http://www.w3.org/2000/xmlns/"
+                        && cur_scope.1.get(p).map(String::as_str) != Some(ns.as_str())
+                    {
+                        out.push_str(&format!(" xmlns:{p}=\"{}\"", xml_esc_attr(ns)));
+                        cur_scope.1.insert(p.clone(), ns.clone());
+                    }
+                }
+                out.push(' ');
+                out.push_str(an);
+                out.push_str("=\"");
+                out.push_str(&xml_esc_attr(av));
+                out.push('"');
+            }
+            let kids = get_prop(scope, node, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let klen = kids
+                .and_then(|k| get_prop(scope, k, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            if klen == 0 {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                ns_stack.push(cur_scope);
+                if let Some(k) = kids {
+                    for i in 0..klen {
+                        if let Some(ch) = k
+                            .get_index(scope, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            serialize_xml_node(scope, ch, ns_stack, out);
+                        }
+                    }
+                }
+                ns_stack.pop();
+                out.push_str("</");
+                out.push_str(&qname);
+                out.push('>');
+            }
+        }
+        3 => {
+            let tc = get_prop(scope, node, "data")
+                .or_else(|| get_prop(scope, node, "textContent"))
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            out.push_str(&xml_esc_text(&tc));
+        }
+        4 => {
+            let tc = get_prop(scope, node, "data")
+                .or_else(|| get_prop(scope, node, "textContent"))
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            out.push_str("<![CDATA[");
+            out.push_str(&tc);
+            out.push_str("]]>");
+        }
+        7 => {
+            let tgt = get_prop(scope, node, "target")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let dat = get_prop(scope, node, "data")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            out.push_str(&format!("<?{tgt} {dat}?>"));
+        }
+        8 => {
+            let tc = get_prop(scope, node, "data")
+                .or_else(|| get_prop(scope, node, "textContent"))
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            out.push_str("<!--");
+            out.push_str(&tc);
+            out.push_str("-->");
+        }
+        9 => {
+            if let Some(dt) =
+                get_prop(scope, node, "doctype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                out.push_str(&serialize_node_to_string(scope, dt));
+            }
+            if let Some(de) = get_prop(scope, node, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                serialize_xml_node(scope, de, ns_stack, out);
+            }
+        }
+        11 => {
+            if let Some(kids) = get_prop(scope, node, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let klen = get_prop(scope, kids, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..klen {
+                    if let Some(ch) = kids
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        serialize_xml_node(scope, ch, ns_stack, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn serialize_node_to_string(
     scope: &mut v8::PinScope<'_, '_>,
     node: Local<'_, v8::Object>,
@@ -653,6 +917,12 @@ fn serialize_node_to_string(
         }
         s.push('>');
         return s;
+    }
+    if elem_is_xml_tree(scope, node) {
+        let mut ns_stack = Vec::new();
+        let mut out = String::new();
+        serialize_xml_node(scope, node, &mut ns_stack, &mut out);
+        return out;
     }
     if let Some(oh) = get_prop(scope, node, "outerHTML").filter(|v| !v.is_undefined()) {
         return oh.to_rust_string_lossy(scope);

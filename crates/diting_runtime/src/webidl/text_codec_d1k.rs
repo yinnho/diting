@@ -394,7 +394,7 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
         merged.extend_from_slice(&bytes);
         bytes = merged;
         if stream {
-            if encoding == "utf-8" && !fatal {
+            if encoding == "utf-8" {
                 let mut cut = bytes.len();
                 let start_back = bytes.len().saturating_sub(4);
                 for i in (start_back..bytes.len()).rev() {

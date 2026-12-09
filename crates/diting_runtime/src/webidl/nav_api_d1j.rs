@@ -591,10 +591,18 @@ unsafe extern "C" fn cb_nav_update_current_entry(info: *const FunctionCallbackIn
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let m = nav_meta_of(scope, global, state, cur);
-            let st = Local::<v8::Object>::try_from(args.get(0))
+            let st_raw = Local::<v8::Object>::try_from(args.get(0))
                 .ok()
                 .and_then(|o| get_prop(scope, o, "state"))
                 .unwrap_or_else(|| v8::undefined(scope).into());
+            let st = if st_raw.is_undefined() {
+                st_raw
+            } else {
+                let Some(cl) = call_global(scope, global, "structuredClone", &[st_raw]) else {
+                    return;
+                };
+                cl
+            };
             set_prop(scope, m, "state", st);
         }
     }

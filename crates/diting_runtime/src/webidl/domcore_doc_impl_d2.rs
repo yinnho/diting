@@ -351,8 +351,17 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
             rv.set(doc.into());
         }
         1 => {
+            let ns_arg = args.get(0);
+            let ns_s = if ns_arg.is_null_or_undefined() {
+                String::new()
+            } else {
+                ns_arg
+                    .to_string(scope)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            };
             let qn = args.get(1);
-            let has_qn = qn.boolean_value(scope);
+            let has_qn = !qn.is_null_or_undefined() && qn.boolean_value(scope);
             let name_s = if has_qn {
                 let Some(s) = qn.to_string(scope) else {
                     return;
@@ -363,10 +372,19 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
             };
             let safe: String = name_s
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | ':' | '.'))
                 .collect();
-            let xml = if has_qn {
-                format!("<{safe}></{safe}>")
+            let xml = if has_qn && !safe.is_empty() {
+                let ns_attr = if !ns_s.is_empty() {
+                    if let Some((pfx, _)) = safe.split_once(':') {
+                        format!(" xmlns:{pfx}=\"{ns_s}\"")
+                    } else {
+                        format!(" xmlns=\"{ns_s}\"")
+                    }
+                } else {
+                    String::new()
+                };
+                format!("<{safe}{ns_attr}></{safe}>")
             } else {
                 String::new()
             };

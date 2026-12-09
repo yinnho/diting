@@ -264,17 +264,29 @@ unsafe extern "C" fn cb_fire_blur_family(info: *const FunctionCallbackInfo) {
         let z = v8_str(scope, "0");
         let _ = call_global(scope, global, "_domRaw", &[cmd.into(), ns.into(), z.into()]);
     }
+    let rel: Local<v8::Value> = if args.length() >= 2 && !args.get(1).is_undefined() {
+        args.get(1)
+    } else {
+        v8::null(scope).into()
+    };
     if let Some(fe_ctor) =
         get_prop(scope, global, "FocusEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
+        let tr = v8::Boolean::new(scope, true);
+        let fl = v8::Boolean::new(scope, false);
         let bk = v8_str(scope, "blur");
-        if let Some(ev1) = fe_ctor.new_instance(scope, &[bk.into()]) {
+        let init1 = v8::Object::new(scope);
+        set_prop(scope, init1, "bubbles", fl.into());
+        set_prop(scope, init1, "composed", tr.into());
+        set_prop(scope, init1, "relatedTarget", rel);
+        if let Some(ev1) = fe_ctor.new_instance(scope, &[bk.into(), init1.into()]) {
             let _ = call_method(scope, el, "dispatchEvent", &[ev1.into()]);
         }
         let fk = v8_str(scope, "focusout");
         let init = v8::Object::new(scope);
-        let tr = v8::Boolean::new(scope, true);
         set_prop(scope, init, "bubbles", tr.into());
+        set_prop(scope, init, "composed", tr.into());
+        set_prop(scope, init, "relatedTarget", rel);
         if let Some(ev2) = fe_ctor.new_instance(scope, &[fk.into(), init.into()]) {
             let _ = call_method(scope, el, "dispatchEvent", &[ev2.into()]);
         }

@@ -646,6 +646,28 @@ fn elem_base_url<'s>(
     if let Some(od) =
         get_prop(scope, this, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let main_doc = get_prop(scope, global, "document");
+        if main_doc.is_none_or(|d| !d.strict_equals(od.into())) {
+            let bsel = v8_str(scope, "base[href]");
+            if get_prop(scope, od, "querySelector").is_some_and(|v| v.is_function()) {
+                if let Some(base_el) = call_method(scope, od, "querySelector", &[bsel.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(raw_href) = el_get_attr(scope, base_el, "href") {
+                        let fallback = call_global(scope, global, "_anchorBase", &[])
+                            .unwrap_or_else(|| v8_str(scope, "").into());
+                        let raw_v = v8_str(scope, &raw_href);
+                        if let Some(res) =
+                            call_global(scope, global, "_urlResolveOp", &[raw_v.into(), fallback])
+                                .filter(|v| !v.is_null_or_undefined())
+                        {
+                            return res;
+                        }
+                        return v8_str(scope, &raw_href).into();
+                    }
+                }
+            }
+        }
         if get_prop(scope, od, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
             if let Some(bu) = get_prop(scope, od, "baseURI").filter(|v| v.is_string()) {
                 return bu;

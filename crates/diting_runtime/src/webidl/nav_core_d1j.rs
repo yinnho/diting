@@ -414,10 +414,10 @@ pub(super) fn nav_push_or_replace<'s>(
             .get_index(scope, fn_idx)
             .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
     ) {
-        let undef = v8::undefined(scope);
+        let nv = v8::null(scope);
         let emp = v8_str(scope, "");
         let uv = v8_str(scope, url);
-        let _ = f.call(scope, h, &[undef.into(), emp.into(), uv.into()]);
+        let _ = f.call(scope, h, &[nv.into(), emp.into(), uv.into()]);
     }
     if let Some(h) = nav_history(scope, global) {
         let idx = get_prop(scope, h, "index")
@@ -891,11 +891,31 @@ where
         });
     }
 
+    let old_href = nav_loc_href(scope, global);
     commit(scope, intercepted);
     let entry = nav_current_entry(scope, global, slot, state);
     let _ = res_c.call(scope, undef, &[entry]);
 
     if !intercepted {
+        if is_hc {
+            let new_href = nav_loc_href(scope, global);
+            if old_href != new_href {
+                let hc_ctor = get_prop(scope, global, "HashChangeEvent")
+                    .or_else(|| get_prop(scope, global, "Event"))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                if let Some(ctor) = hc_ctor {
+                    let et = v8_str(scope, "hashchange");
+                    let init = v8::Object::new(scope);
+                    let ov = v8_str(scope, &old_href);
+                    let nv_s = v8_str(scope, &new_href);
+                    set_prop(scope, init, "oldURL", ov.into());
+                    set_prop(scope, init, "newURL", nv_s.into());
+                    if let Some(hc_ev) = ctor.new_instance(scope, &[et.into(), init.into()]) {
+                        let _ = call_method(scope, global, "dispatchEvent", &[hc_ev.into()]);
+                    }
+                }
+            }
+        }
         if same_doc {
             if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())

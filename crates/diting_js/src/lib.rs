@@ -5,6 +5,7 @@ pub mod module_loader;
 pub mod ops;
 pub mod runtime;
 pub mod security;
+pub mod sse;
 pub mod webapi;
 pub mod ws;
 pub mod xpath_eval;

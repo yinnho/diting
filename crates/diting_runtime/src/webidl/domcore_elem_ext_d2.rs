@@ -142,10 +142,10 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
         return;
     }
-    if let Some(prev) =
-        get_prop(scope, global, "__diting_focused").filter(|v| v.boolean_value(scope))
-    {
-        let _ = call_global(scope, global, "_fireBlurFamily", &[prev]);
+    let prev_focused =
+        get_prop(scope, global, "__diting_focused").filter(|v| v.boolean_value(scope));
+    if let Some(prev) = prev_focused {
+        let _ = call_global(scope, global, "_fireBlurFamily", &[prev, this.into()]);
     }
     set_prop(scope, global, "__diting_focused", this.into());
     set_prop(scope, global, "__diting_click_target", this.into());
@@ -190,12 +190,19 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
     if let Some(fe_ctor) =
         get_prop(scope, global, "FocusEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
+        let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());
+        let init1 = v8::Object::new(scope);
+        set_bool(scope, init1, "bubbles", false);
+        set_bool(scope, init1, "composed", true);
+        set_prop(scope, init1, "relatedTarget", rel);
         let ft = v8_str(scope, "focus");
-        if let Some(ev1) = fe_ctor.new_instance(scope, &[ft.into()]) {
+        if let Some(ev1) = fe_ctor.new_instance(scope, &[ft.into(), init1.into()]) {
             let _ = call_method(scope, this, "dispatchEvent", &[ev1.into()]);
         }
         let init = v8::Object::new(scope);
         set_bool(scope, init, "bubbles", true);
+        set_bool(scope, init, "composed", true);
+        set_prop(scope, init, "relatedTarget", rel);
         let fit = v8_str(scope, "focusin");
         if let Some(ev2) = fe_ctor.new_instance(scope, &[fit.into(), init.into()]) {
             let _ = call_method(scope, this, "dispatchEvent", &[ev2.into()]);

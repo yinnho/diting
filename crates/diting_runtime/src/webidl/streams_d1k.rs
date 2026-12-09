@@ -343,6 +343,25 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
     {
         return;
     }
+    let mut chunk = chunk;
+    if rec
+        .get_index(scope, 11)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) {
+            let off = abv.byte_offset();
+            let blen = abv.byte_length();
+            if let Some(ab) = abv.buffer(scope) {
+                if let Some(transferred) = call_method(scope, ab.into(), "transfer", &[])
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+                {
+                    if let Some(u8v) = v8::Uint8Array::new(scope, transferred, off, blen) {
+                        chunk = u8v.into();
+                    }
+                }
+            }
+        }
+    }
     if let Some(pending) = rec
         .get_index(scope, 6)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -899,7 +918,14 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
         ctrl.set_prototype(scope, p);
     }
 
-    let rec = v8::Array::new(scope, 11);
+    let is_bytes = get_prop(scope, source, "type")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "bytes");
+    if is_bytes {
+        let bt = v8::Boolean::new(scope, true);
+        super::htmlelem_core_d2::def_own_hidden(scope, ctrl, "_isByteCtrl", bt.into());
+    }
+    let rec = v8::Array::new(scope, 12);
     let q = v8::Array::new(scope, 0);
     let fv = v8::Boolean::new(scope, false);
     let nv = v8::null(scope);
@@ -915,6 +941,8 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 8, nv.into());
     rec.set_index(scope, 9, fv.into());
     rec.set_index(scope, 10, fv.into());
+    let bv = v8::Boolean::new(scope, is_bytes);
+    rec.set_index(scope, 11, bv.into());
     let pk = rs_rec_priv_key(scope);
     let _ = this.set_private(scope, pk, rec.into());
 
@@ -984,10 +1012,18 @@ unsafe extern "C" fn cb_rs_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
+            let is_byob = Local::<v8::Object>::try_from(args.get(0))
+                .ok()
+                .and_then(|o| get_prop(scope, o, "mode"))
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "byob");
             let tv = v8::Boolean::new(scope, true);
             rec.set_index(scope, 4, tv.into());
             init_reader_closed_resolver(scope, global, rec);
             let reader = v8::Object::new(scope);
+            if is_byob {
+                super::htmlelem_core_d2::def_own_hidden(scope, reader, "_isByob", tv.into());
+            }
             if let Some(p) = get_prop(scope, global, "ReadableStreamDefaultReader")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .and_then(|c| get_prop(scope, c, "prototype"))

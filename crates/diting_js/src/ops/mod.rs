@@ -233,6 +233,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         encoding::op_url_encode_query(),
         crate::ws::op_ws_send(),
         crate::ws::op_ws_close(),
+        crate::sse::op_sse_close(),
         security_ops::op_csp_add_meta(),
         security_ops::op_csp_allows_url(),
         security_ops::op_csp_allows_inline(),

@@ -309,6 +309,8 @@ pub struct JsState {
     /// Live page-facing WebSocket sockets (registry + channels, op land
     /// owned); see `diting_js::ws`.
     pub(crate) ws_registry: crate::ws::WsRegistry,
+    /// Live page-facing streaming EventSource connections; see `diting_js::sse`.
+    pub(crate) sse_registry: crate::sse::SseRegistry,
     /// Box-tree posture copied from `Page` at realm build. Direct runtimes
     /// (the op tests) start at `OnDemand`, which is today's solve-on-read.
     /// A `Page` overwrites this in `init_js`; its own default is `Mock`.
@@ -777,6 +779,7 @@ impl JsState {
             network_response_body_counter: 0,
             js_network_events: Vec::new(),
             ws_registry: Default::default(),
+            sse_registry: Default::default(),
             layout_policy: crate::LayoutPolicy::OnDemand,
             #[cfg(feature = "screenshot")]
             style_cache: std::cell::RefCell::new(None),
