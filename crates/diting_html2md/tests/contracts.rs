@@ -473,8 +473,10 @@ fn leading_images_hoist_out_of_block_card_links_and_decorative_data_images_omit(
         "[![Logo](https://ex.test/logo.png)](https://ex.test/logo)"
     );
 
-    // 4. HTML5 §4.8.4.4.4: purely decorative empty-alt `data:image/` icons/spacers
-    //    are omitted, while labeled `data:image/` images and remote images stay.
+    // 4. HTML5 §4.8.4.4.4: purely decorative standalone empty-alt `data:image/`
+    //    icons/spacers are omitted, while labeled `data:image/` images, remote
+    //    images, and lazy-load `data:image/` placeholders inside `<a href>` stay
+    //    (so `<a href><img src="data:image/gif;..."></a>` never becomes `[](url)`).
     let data_imgs = md("<div>\
             <p>Movie Title</p>\
             <img src=\"data:image/svg+xml,%3csvg%20width='16'%3e%3c/svg%3e\" alt=''>\
@@ -482,9 +484,10 @@ fn leading_images_hoist_out_of_block_card_links_and_decorative_data_images_omit(
             <p>Comedy Action</p>\
             <img src='data:image/png;base64,AAAA' alt='Rating Badge'> \
             <img src='https://cdn.test/poster.jpg' alt=''>\
+            <p><a href='https://video.test/v/1'><img src='data:image/gif;base64,R0lGODlhAQABAAAAACw=' alt=''></a></p>\
         </div>");
     assert_eq!(
         data_imgs,
-        "Movie Title\n\nComedy Action\n\n![Rating Badge](data:image/png;base64,AAAA) ![](https://cdn.test/poster.jpg)"
+        "Movie Title\n\nComedy Action\n\n![Rating Badge](data:image/png;base64,AAAA) ![](https://cdn.test/poster.jpg)\n\n[![](data:image/gif;base64,R0lGODlhAQABAAAAACw=)](https://video.test/v/1)"
     );
 }

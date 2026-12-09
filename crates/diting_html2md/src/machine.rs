@@ -457,13 +457,18 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 let title = self.dom.attribute(node, "title");
                 let pic_src = self.picture_sources.last().copied().flatten();
                 if let Some(src) = crate::media::source(self.dom, node, pic_src) {
-                    // HTML5 §4.8.4.4.4: purely decorative inline `data:image/`
+                    // HTML5 §4.8.4.4.4: purely decorative standalone `data:image/`
                     // icons or 1x1 spacers with empty alt text and no title
                     // carry neither a fetchable URL nor textual semantics;
                     // omitting them matches unlabeled inline `<svg>` handling
                     // and avoids dumping raw SVG XML / base64 into text flow.
+                    // Never omit inside an `<a href>`, where a lazy-loaded
+                    // placeholder `<img>` may be the link's only child (omitting
+                    // it would leave an empty `[](url)`).
                     let s = src.trim_start();
-                    let decorative_data_uri = alt.is_empty()
+                    let decorative_data_uri = !self.writer().in_link()
+                        && !self.writer().is_link_card()
+                        && alt.is_empty()
                         && title.is_none_or(|t| t.trim().is_empty())
                         && s.len() >= 11
                         && s.as_bytes()[..11].eq_ignore_ascii_case(b"data:image/");
