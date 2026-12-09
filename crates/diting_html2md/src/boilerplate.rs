@@ -32,7 +32,12 @@ struct Frame<'a, N> {
     stats: Stats,
 }
 
-fn is_chrome_landmark<D: Dom + ?Sized>(dom: &D, node: D::NodeId, tag: &str, in_article: bool) -> bool {
+fn is_chrome_landmark<D: Dom + ?Sized>(
+    dom: &D,
+    node: D::NodeId,
+    tag: &str,
+    in_article: bool,
+) -> bool {
     if matches!(tag, "nav" | "footer" | "aside") {
         return true;
     }
@@ -41,9 +46,15 @@ fn is_chrome_landmark<D: Dom + ?Sized>(dom: &D, node: D::NodeId, tag: &str, in_a
     }
     dom.attribute(node, "role").is_some_and(|role| {
         let role = role.trim();
-        ["navigation", "banner", "contentinfo", "complementary", "search"]
-            .iter()
-            .any(|r| role.eq_ignore_ascii_case(r))
+        [
+            "navigation",
+            "banner",
+            "contentinfo",
+            "complementary",
+            "search",
+        ]
+        .iter()
+        .any(|r| role.eq_ignore_ascii_case(r))
     })
 }
 
@@ -134,7 +145,8 @@ where
         let mut cur = main_id;
         while let Some(&up) = parent.get(&cur) {
             for sib in dom.children(up) {
-                if sib != cur && !matches!(dom.node_kind(sib), NodeKind::Other | NodeKind::Document) {
+                if sib != cur && !matches!(dom.node_kind(sib), NodeKind::Other | NodeKind::Document)
+                {
                     pruned.insert(sib);
                 }
             }
@@ -144,14 +156,26 @@ where
     let mut work = vec![main_root.unwrap_or(root)];
     while let Some(id) = work.pop() {
         for child in dom.children(id) {
-            let NodeKind::Element(tag) = dom.node_kind(child) else { continue };
+            let NodeKind::Element(tag) = dom.node_kind(child) else {
+                continue;
+            };
             if pruned.contains(&child) {
                 continue;
             }
             let s = stats.get(&child).copied().unwrap_or_default();
             let candidate = matches!(
                 tag,
-                "div" | "ul" | "ol" | "section" | "dl" | "p" | "span" | "table" | "center" | "form" | "li"
+                "div"
+                    | "ul"
+                    | "ol"
+                    | "section"
+                    | "dl"
+                    | "p"
+                    | "span"
+                    | "table"
+                    | "center"
+                    | "form"
+                    | "li"
             );
             if candidate && s.text > 0 && !s.code {
                 let free = s.text - s.link;

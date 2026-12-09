@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 
 use crate::htmlq::{Element, Html, Node, Selector};
-use diting_html2md::{prune_boilerplate, Pruned, parse_srcset, resource_url_attributes, Converter, Dom, NodeKind, Options};
+use diting_html2md::{
+    parse_srcset, prune_boilerplate, resource_url_attributes, Converter, Dom, NodeKind, Options,
+    Pruned,
+};
 use ego_tree::{NodeId, NodeRef};
 use url::Url;
 

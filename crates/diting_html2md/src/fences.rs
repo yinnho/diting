@@ -79,8 +79,7 @@ pub(crate) fn hoist(markdown: &str) -> String {
         if let Some((prefix, marker, run)) = open {
             let body = strip_prefix(line, prefix);
             out.push(body);
-            if fence_run(body.trim_start_matches(' '))
-                .is_some_and(|(m, r)| m == marker && r >= run)
+            if fence_run(body.trim_start_matches(' ')).is_some_and(|(m, r)| m == marker && r >= run)
                 && body.trim_matches(marker).trim().is_empty()
             {
                 open = None;
