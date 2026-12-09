@@ -82,12 +82,41 @@ fn doc_base(scope: &mut v8::PinScope<'_, '_>) -> String {
     let global = tc.get_current_context().global(&tc);
     let dk = v8::String::new(&tc, "document").unwrap();
     let bk = v8::String::new(&tc, "baseURI").unwrap();
-    global
+    if let Some(u) = global
         .get(&tc, dk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|d| d.get(&tc, bk.into()))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(&tc))
+        .filter(|s| !s.is_empty())
+    {
+        return u;
+    }
+    // Inside Worker / ServiceWorker callbacks `_maskMainThreadGlobals` masks
+    // `document` to `undefined`; fall back to `_docBase()` / `location.href`.
+    let dbk = v8::String::new(&tc, "_docBase").unwrap();
+    if let Some(f) = global
+        .get(&tc, dbk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(u) = f
+            .call(&tc, global.into(), &[])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(&tc))
+            .filter(|s| !s.is_empty())
+        {
+            return u;
+        }
+    }
+    let lk = v8::String::new(&tc, "location").unwrap();
+    let hk = v8::String::new(&tc, "href").unwrap();
+    global
+        .get(&tc, lk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|l| l.get(&tc, hk.into()))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(&tc))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string())
 }
 
