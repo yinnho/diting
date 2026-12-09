@@ -261,10 +261,15 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
 
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+    let track_settle = ctx
+        .get_index(scope, 8)
+        .is_none_or(|v| v.boolean_value(scope));
+    if track_settle {
+        if let Some(ops) =
+            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+        }
     }
 
     let raw_resp = args.get(0).to_rust_string_lossy(scope);
@@ -462,10 +467,15 @@ unsafe extern "C" fn cb_sheet_fetch_rejected(info: *const FunctionCallbackInfo) 
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     evict_script_preload(scope, global, &preload_key);
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+    let track_settle = ctx
+        .get_index(scope, 8)
+        .is_none_or(|v| v.boolean_value(scope));
+    if track_settle {
+        if let Some(ops) =
+            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+        }
     }
     let err = args.get(0);
     let msg = Local::<v8::Object>::try_from(err)
@@ -480,6 +490,7 @@ fn prepare_stylesheet_link(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     link_val: Local<'_, v8::Value>,
+    initial_parse: bool,
 ) {
     let Ok(link) = Local::<v8::Object>::try_from(link_val) else {
         return;
@@ -505,16 +516,25 @@ fn prepare_stylesheet_link(
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "inert".to_string());
-    if kind != "sheet" && kind != "preload" {
+    if kind != "sheet" && kind != "preload" && kind != "modulepreload" {
         return;
     }
     let is_sheet = kind == "sheet";
+    let is_modulepreload = kind == "modulepreload";
     let as_dest = get_prop(scope, prep, "as")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let cache_as_sheet = is_sheet || as_dest == "style";
-    let cache_as_script = !is_sheet && as_dest == "script";
+    let cache_as_sheet = is_sheet || (!is_modulepreload && as_dest == "style");
+    let cache_as_script = !is_sheet && !is_modulepreload && as_dest == "script";
+    // HTML §4.6.6.11 / W3C Preload §3: initial-document `<link rel="modulepreload">`
+    // is already preloaded in Rust by `diting_page` (for `DitingModuleLoader`),
+    // and non-style/non-script `<link rel="preload">` hints (fonts, images, etc.)
+    // are not cached here; re-fetching them via `op_fetch_url` during initial
+    // sheet prep duplicates wire traffic and stalls settle loops.
+    if initial_parse && !cache_as_sheet && !cache_as_script {
+        return;
+    }
     let raw = get_prop(scope, prep, "href")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -703,7 +723,13 @@ fn prepare_stylesheet_link(
         String::new()
     };
 
-    let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+    // Only bracket stylesheets and style/script preloads in `dynamic_script_fetches`;
+    // speculative `modulepreload` / font / image preload hints must not delay settle
+    // or the `load` event (HTML §4.6.6.11 / W3C Preload §3.1).
+    let track_settle = is_sheet || cache_as_sheet || cache_as_script;
+    if track_settle {
+        let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+    }
     let abs_v = v8_str(scope, &abs);
 
     // W3C Preload §3: if an identical `<link rel="preload" as="script">` fetch
@@ -767,7 +793,9 @@ fn prepare_stylesheet_link(
 
     match fetch_res {
         Err(msg) => {
-            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            if track_settle {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
             report_sheet_error(scope, global, link, &abs, &msg);
         }
         Ok(Some(prom_val)) => {
@@ -794,7 +822,7 @@ fn prepare_stylesheet_link(
                         let _ = map.set(scope, kv.into(), po.into());
                     }
                 }
-                let ctx = v8::Array::new(scope, 8);
+                let ctx = v8::Array::new(scope, 9);
                 ctx.set_index(scope, 0, link.into());
                 ctx.set_index(scope, 1, abs_v.into());
                 ctx.set_index(scope, 2, t0);
@@ -808,16 +836,22 @@ fn prepare_stylesheet_link(
                 ctx.set_index(scope, 6, cov.into());
                 let pkv = v8_str(scope, &preload_key);
                 ctx.set_index(scope, 7, pkv.into());
+                let ts = v8::Boolean::new(scope, track_settle);
+                ctx.set_index(scope, 8, ts.into());
                 let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
                 let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
                 let _ = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]);
                 return;
             }
-            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            if track_settle {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
             report_sheet_error(scope, global, link, &abs, "Preload promise unavailable");
         }
         Ok(None) => {
-            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            if track_settle {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
         }
     }
 }
@@ -828,6 +862,7 @@ fn prepare_stylesheet_links_in(
     root: Local<'_, v8::Value>,
     conn_known: bool,
     scan_list: Local<'_, v8::Value>,
+    initial_parse: bool,
 ) {
     if !root.boolean_value(scope) || !conn_known {
         return;
@@ -868,7 +903,7 @@ fn prepare_stylesheet_links_in(
     let sk = v8_str(scope, "_sheetObj");
     for link in links {
         link.delete(scope, sk.into());
-        prepare_stylesheet_link(scope, global, link.into());
+        prepare_stylesheet_link(scope, global, link.into(), initial_parse);
     }
 }
 
@@ -933,7 +968,7 @@ pub(crate) fn prepare_inserted_subtree_direct(
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             .filter(|a| a.length() > 0)
         {
-            prepare_stylesheet_links_in(scope, global, root, true, l_arr.into());
+            prepare_stylesheet_links_in(scope, global, root, true, l_arr.into(), false);
         }
     }
     if (bits & 0x020) != 0 {
@@ -1012,7 +1047,7 @@ unsafe extern "C" fn cb_prepare_inserted_subtree(info: *const FunctionCallbackIn
         get_prop(scope, scan, "l").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         if l_arr.length() > 0 {
-            prepare_stylesheet_links_in(scope, global, root, conn, l_arr.into());
+            prepare_stylesheet_links_in(scope, global, root, conn, l_arr.into(), false);
         }
     }
     if let Some(y_arr) =
@@ -1042,7 +1077,7 @@ unsafe extern "C" fn cb_prepare_inserted_stylesheet_links_in(info: *const Functi
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let conn = args.get(1).boolean_value(scope);
-    prepare_stylesheet_links_in(scope, global, args.get(0), conn, args.get(2));
+    prepare_stylesheet_links_in(scope, global, args.get(0), conn, args.get(2), false);
 }
 
 unsafe extern "C" fn cb_prepare_inserted_stylesheet_link(info: *const FunctionCallbackInfo) {
@@ -1051,7 +1086,7 @@ unsafe extern "C" fn cb_prepare_inserted_stylesheet_link(info: *const FunctionCa
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    prepare_stylesheet_link(scope, global, args.get(0));
+    prepare_stylesheet_link(scope, global, args.get(0), false);
 }
 
 unsafe extern "C" fn cb_prepare_initial_stylesheets(info: *const FunctionCallbackInfo) {
@@ -1078,7 +1113,7 @@ unsafe extern "C" fn cb_prepare_initial_stylesheets(info: *const FunctionCallbac
         .and_then(|s| get_prop(scope, s, "l"))
         .unwrap_or(empty_l);
     prepare_styles_in(scope, global, root.into(), true, y_list);
-    prepare_stylesheet_links_in(scope, global, root.into(), true, l_list);
+    prepare_stylesheet_links_in(scope, global, root.into(), true, l_list, true);
     if let Some(sc) = scan {
         if get_prop(scope, sc, "f")
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())

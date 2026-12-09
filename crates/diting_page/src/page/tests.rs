@@ -4396,6 +4396,211 @@ async fn trickling_blocking_script_yields_before_nav_deadline_so_arrived_scripts
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn round48_slow_but_live_module_script_outlives_the_fetch_deadline() {
+    let _net = net_test_guard();
+    let _deadline = script_deadline_guard("500");
+    // Sends HTTP 200 headers immediately (`started == true`) and streams the ES
+    // module body over ~1.4s — matching multi-megabyte SPA bundles over slow
+    // links (e.g. 6MB+ Vite/Vue entrypoints). Must outlive the 500ms soft
+    // fetch deadline and record pure-ESM arrivals in `nav_progress`.
+    let slow = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let Ok((mut stream, _)) = slow.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = "window.__esm_app = 'hydrated'; /* ".to_string() + &"x".repeat(4000) + " */";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.flush();
+        for chunk in body.as_bytes().chunks(body.len() / 6 + 1) {
+            std::thread::sleep(std::time::Duration::from_millis(220));
+            let _ = stream.write_all(chunk);
+            let _ = stream.flush();
+        }
+    });
+    let port = local_http_server_typed(vec![(
+        "/doc.html",
+        200,
+        "text/html",
+        format!(
+            r#"<html><head>
+                    <script type="module" src="http://127.0.0.1:{slow_port}/app.mjs"></script>
+                </head><body>ok</body></html>"#
+        ),
+    )]);
+    let mut p = test_page();
+    let progress = p.nav_progress();
+    p.navigate(&format!("http://127.0.0.1:{port}/doc.html"))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.evaluate("window.__esm_app"),
+        serde_json::json!("hydrated"),
+        "slow-but-live ES module entry must not be killed at script_deadline"
+    );
+    assert!(
+        progress.script_arrivals() >= 1 && !progress.script_zero_progress(),
+        "pure-ESM page must report arrived module scripts in nav_progress"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round48_trickling_module_script_yields_before_nav_deadline_so_arrived_modules_and_load_run(
+) {
+    let _net = net_test_guard();
+    let _deadline = script_deadline_guard("500");
+    let trickle = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let trickle_port = trickle.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let Ok((mut stream, _)) = trickle.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n/* start */"
+        );
+        let _ = stream.flush();
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    });
+    let port = local_http_server_typed(vec![
+        (
+            "/doc.html",
+            200,
+            "text/html",
+            format!(
+                r#"<html><head>
+                        <script type="module" src="http://127.0.0.1:{trickle_port}/trickle.mjs"></script>
+                        <script type="module" src="/fast.mjs"></script>
+                        <script>
+                            window.__dcl = false;
+                            window.__loaded = false;
+                            document.addEventListener('DOMContentLoaded', function() {{ window.__dcl = true; }});
+                            window.addEventListener('load', function() {{ window.__loaded = true; }});
+                        </script>
+                    </head><body>ok</body></html>"#
+            ),
+        ),
+        (
+            "/fast.mjs",
+            200,
+            "application/javascript",
+            "window.__fast_mod = 'arrived';".to_string(),
+        ),
+    ]);
+    let mut p = test_page();
+    p.set_navigation_timeout(Some(3_000));
+    p.navigate(&format!("http://127.0.0.1:{port}/doc.html"))
+        .await
+        .expect("navigation with trickling module must finish cleanly inside nav_deadline");
+    assert_eq!(
+        p.evaluate("window.__fast_mod"),
+        serde_json::json!("arrived")
+    );
+    assert_eq!(p.evaluate("window.__dcl"), serde_json::json!(true));
+    assert_eq!(p.evaluate("window.__loaded"), serde_json::json!(true));
+    assert_eq!(
+        p.evaluate("document.readyState"),
+        serde_json::json!("complete")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round48_speculative_modulepreload_does_not_stall_entry_module_and_hands_off_inflight() {
+    let _net = net_test_guard();
+    let _deadline = script_deadline_guard("5000");
+    // 1. An unused `<link rel="modulepreload">` that hangs without sending headers.
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hung_port = hung.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        if let Ok((mut stream, _)) = hung.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    });
+    // 2. A needed `<link rel="modulepreload">` dep that takes 700ms (past the
+    //    400ms ASYNC_ONLY_GRACE) and counts HTTP hits to prove zero-abort handoff.
+    let dep_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dep_hits_bg = dep_hits.clone();
+    let slow_dep = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_dep_port = slow_dep.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = slow_dep.accept() else {
+                break;
+            };
+            dep_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "export const depVal = 'from-slow-dep';";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let port = local_http_server_typed(vec![
+        (
+            "/doc.html",
+            200,
+            "text/html",
+            format!(
+                r#"<html><head>
+                        <link rel="modulepreload" href="http://127.0.0.1:{hung_port}/hung-unused.mjs">
+                        <link rel="modulepreload" href="http://127.0.0.1:{slow_dep_port}/dep.mjs">
+                        <script type="module" src="/entry.mjs"></script>
+                    </head><body>ok</body></html>"#
+            ),
+        ),
+        (
+            "/entry.mjs",
+            200,
+            "application/javascript",
+            format!(
+                "import {{ depVal }} from 'http://127.0.0.1:{slow_dep_port}/dep.mjs';\nwindow.__entry_result = depVal;"
+            ),
+        ),
+    ]);
+    let t0 = std::time::Instant::now();
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/doc.html"))
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(
+        p.evaluate("window.__entry_result"),
+        serde_json::json!("from-slow-dep"),
+        "entry module must receive the slow preloaded dependency"
+    );
+    assert!(
+        elapsed_ms < 3_500,
+        "hung speculative modulepreload must not stall navigation to the 5000ms deadline (took {elapsed_ms}ms)"
+    );
+    assert_eq!(
+        dep_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "in-flight modulepreload must be handed off without aborting and re-requesting"
+    );
+}
+
 /// The per-script 5s guard's other half: a script killed by ITS OWN
 /// watchdog (not the phase deadline's) used to leave V8's termination
 /// flag pending, so every later script on the page died instantly —

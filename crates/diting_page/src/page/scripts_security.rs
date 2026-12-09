@@ -206,24 +206,97 @@ pub(super) struct PrefetchedModule {
     pub(super) content_type: String,
 }
 
-/// Download external module-script sources together. The deadline keeps
-/// bodies that already arrived and drops the rest; one hung URL must not
-/// throw away the entry chunk that finished beside it.
-pub(super) async fn prefetch_module_sources(
+pub(super) struct ModuleFetchTask {
+    pub(super) url: String,
+    pub(super) resource_type: diting_net::ResourceType,
+    pub(super) preloaded: Option<super::preload::PreloadedScript>,
+    pub(super) blocking: bool,
+}
+
+/// Download external ES module scripts and preload hints together with the
+/// same live-response and non-blocking grace invariants as classic scripts
+/// (`fetch_classic_script_wave`):
+/// - A `blocking` module (deferred `<script type="module" src>`, direct static
+///   import of an inline module, or same-site async module) whose HTTP response
+///   headers already landed (`started == true`) keeps streaming past
+///   `script_deadline` up to `fetch_backstop` (bounded inside `nav_deadline`),
+///   so multi-megabyte SPA bundles over slow links are not killed mid-stream.
+/// - Once all `blocking` entries settle, speculative `<link rel="modulepreload">`
+///   hints and cross-site async modules wait at most `async_grace`; any still-
+///   in-flight preloaded streams are handed off via `PreloadedModuleHandle`
+///   without aborting active HTTP/2 transfers.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_module_sources_wave(
+    tasks: Vec<ModuleFetchTask>,
     transport: super::load::SubresourceTransport,
-    urls: Vec<(String, diting_net::ResourceType)>,
     referrer: Option<String>,
-    budget_ms: u64,
-) -> HashMap<String, Result<PrefetchedModule, String>> {
-    let total = urls.len();
+    script_deadline: tokio::time::Instant,
+    fetch_backstop: tokio::time::Instant,
+    async_grace: tokio::time::Duration,
+    arrivals_counter: std::sync::Arc<super::NavProgress>,
+) -> (
+    HashMap<String, Result<PrefetchedModule, String>>,
+    HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
+) {
+    use futures::StreamExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let total = tasks.len();
     if total == 0 {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     }
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(budget_ms);
-    let fetches = urls.into_iter().map(|(url, resource_type)| {
+    let mut blocking = Vec::with_capacity(total);
+    let mut started = Vec::with_capacity(total);
+    let mut handoff_preloads: Vec<Option<(String, super::preload::PreloadedScript)>> =
+        Vec::with_capacity(total);
+    let mut fetch_futures = Vec::with_capacity(total);
+    for (k, task) in tasks.into_iter().enumerate() {
+        let flag = task
+            .preloaded
+            .as_ref()
+            .map(super::preload::PreloadedScript::started_flag)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        blocking.push(task.blocking);
+        started.push(flag.clone());
+        handoff_preloads.push(
+            task.preloaded
+                .as_ref()
+                .map(|h| (task.url.clone(), h.clone_handle())),
+        );
         let transport = transport.clone();
         let referrer = referrer.clone();
-        async move {
+        let url = task.url;
+        let resource_type = task.resource_type;
+        let preloaded = task.preloaded;
+        let fut = async move {
+            if let Some(handle) = preloaded {
+                match handle.finish().await {
+                    super::preload::PreloadOutcome::Ok(resp, _) => {
+                        let resp = *resp;
+                        let result = if (200..=299).contains(&resp.status) {
+                            let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                            let content_type = resp.content_type().unwrap_or("").to_string();
+                            Ok(PrefetchedModule {
+                                code,
+                                raw_bytes: resp.body,
+                                final_url: resp.url.to_string(),
+                                content_type,
+                            })
+                        } else {
+                            Err(format!("Module {url} returned HTTP {}", resp.status))
+                        };
+                        return (url, result);
+                    }
+                    super::preload::PreloadOutcome::Failed(reason) => {
+                        return (
+                            url.clone(),
+                            Err(format!("Failed to preload module {url}: {reason}")),
+                        );
+                    }
+                    super::preload::PreloadOutcome::Aborted => {}
+                }
+            }
             let result = match Url::parse(&url) {
                 Ok(spec) => match transport
                     .fetch(&spec, resource_type, referrer.as_deref(), false)
@@ -245,23 +318,49 @@ pub(super) async fn prefetch_module_sources(
                 Err(e) => Err(format!("Invalid module URL {url}: {e}")),
             };
             (url, result)
-        }
-    });
-    use futures::StreamExt as _;
-    let mut stream = std::pin::pin!(futures::stream::iter(fetches).buffer_unordered(48));
+        };
+        fetch_futures.push(async move {
+            let (url, result) = diting_net::progress::track_response_start(flag, fut).await;
+            (k, url, result)
+        });
+    }
+
+    let mut settled = vec![false; total];
     let mut out = HashMap::with_capacity(total);
     let mut cut = false;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            cut = true;
-            break;
-        }
-        match tokio::time::timeout(tokio::time::Duration::from_millis(50), stream.next()).await {
-            Ok(Some((url, result))) => {
-                out.insert(url, result);
+    let mut async_only_since: Option<tokio::time::Instant> = None;
+    {
+        let mut stream = std::pin::pin!(futures::stream::iter(fetch_futures).buffer_unordered(48));
+        loop {
+            let now = tokio::time::Instant::now();
+            let any_blocking_pending = (0..total).any(|k| blocking[k] && !settled[k]);
+            if !any_blocking_pending {
+                let since = *async_only_since.get_or_insert(now);
+                if now.duration_since(since) >= async_grace {
+                    break;
+                }
             }
-            Ok(None) => break,
-            Err(_) => {}
+            if now >= script_deadline {
+                let live = (0..total)
+                    .any(|k| blocking[k] && !settled[k] && started[k].load(Ordering::Relaxed));
+                if !live || now >= fetch_backstop {
+                    cut = true;
+                    break;
+                }
+            }
+            match tokio::time::timeout(tokio::time::Duration::from_millis(50), stream.next()).await
+            {
+                Ok(Some((k, url, result))) => {
+                    settled[k] = true;
+                    handoff_preloads[k] = None;
+                    if result.is_ok() {
+                        arrivals_counter.note_script_arrival();
+                    }
+                    out.insert(url, result);
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
         }
     }
     if cut {
@@ -272,7 +371,18 @@ pub(super) async fn prefetch_module_sources(
             total
         );
     }
-    out
+    let mut inflight_handoff = HashMap::new();
+    for (k, entry) in handoff_preloads.into_iter().enumerate() {
+        if let Some((url, handle)) = entry {
+            // Hand off only live streams whose response headers already arrived
+            // so hung/blackholed speculative preloads abort cleanly instead of
+            // keeping active HTTP slots occupied.
+            if !settled[k] && !out.contains_key(&url) && started[k].load(Ordering::Relaxed) {
+                inflight_handoff.insert(url.clone(), handle.into_module_preload_handle(url));
+            }
+        }
+    }
+    (out, inflight_handoff)
 }
 
 pub(super) struct ClassicScriptSecurity<'a> {

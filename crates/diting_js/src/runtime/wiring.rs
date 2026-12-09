@@ -65,6 +65,10 @@ impl JsRuntime {
         self.module_loader.seed_preloaded_handles(handles);
     }
 
+    pub fn clear_pending_module_preloads(&self) {
+        self.module_loader.clear_pending_preloaded_handles();
+    }
+
     pub fn set_dom(&self, dom: DomTree) {
         self.module_loader.clear_cache();
         let mut st = self.state.borrow_mut();

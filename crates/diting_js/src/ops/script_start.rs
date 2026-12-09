@@ -339,7 +339,9 @@ pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> String {
     let tokens: Vec<&str> = rel.split_whitespace().collect();
     let kind = if tokens.contains(&"stylesheet") {
         "sheet"
-    } else if tokens.contains(&"preload") || tokens.contains(&"modulepreload") {
+    } else if tokens.contains(&"modulepreload") {
+        "modulepreload"
+    } else if tokens.contains(&"preload") {
         "preload"
     } else {
         "inert"

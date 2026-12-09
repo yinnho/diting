@@ -193,6 +193,34 @@ impl DitingModuleLoader {
         }
     }
 
+    /// Promote any completed speculative module preloads into `cache.ready`
+    /// and drop still-pending unconsumed handles (firing `AbortOnDrop` so
+    /// unimported hung/trickling `modulepreload` streams cannot keep
+    /// `http_client.active_requests()` elevated through post-load settle and
+    /// `NetworkIdle`).
+    pub(crate) fn clear_pending_preloaded_handles(&self) {
+        let mut cache = self.cache.borrow_mut();
+        let pending = std::mem::take(&mut cache.preloaded);
+        for (url, handle) in pending {
+            let ready_entry = handle
+                .rx
+                .borrow()
+                .as_ref()
+                .and_then(|res| res.as_ref().ok().cloned());
+            if let Some(entry) = ready_entry {
+                if !cache.ready.contains_key(&url) {
+                    if entry.final_url != url {
+                        cache
+                            .ready
+                            .entry(entry.final_url.clone())
+                            .or_insert_with(|| entry.clone());
+                    }
+                    cache.ready.insert(url, entry);
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear_cache(&self) {
         let mut cache = self.cache.borrow_mut();
         cache.ready.clear();

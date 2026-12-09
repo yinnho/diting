@@ -563,6 +563,16 @@ impl PreloadedScript {
         self.started.clone()
     }
 
+    /// Clone this preload handle for zero-abort handoff if a fetch wave exits
+    /// early while a speculative `<link rel="modulepreload">` is still live.
+    pub(super) fn clone_handle(&self) -> Self {
+        Self {
+            rx: self.rx.clone(),
+            abort_guard: self.abort_guard.clone(),
+            started: self.started.clone(),
+        }
+    }
+
     /// Share this in-flight or completed preload with `JsState` so
     /// `<link rel="preload" as="script">` and dynamic `<script src>` reuse the
     /// single t=0 wire fetch without copying or re-downloading.
@@ -570,6 +580,59 @@ impl PreloadedScript {
         diting_js::ops::DocumentScriptPreload {
             rx: self.rx.clone(),
             _abort_guard: Some(self.abort_guard.clone()),
+        }
+    }
+
+    /// Convert a still-in-flight script preload into a `PreloadedModuleHandle`
+    /// so `DitingModuleLoader` can await the existing HTTP/2 stream instead of
+    /// aborting and re-downloading it if the module graph imports it.
+    pub(super) fn into_module_preload_handle(
+        mut self,
+        url: String,
+    ) -> diting_js::module_loader::PreloadedModuleHandle {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let orig_guard = self.abort_guard;
+        let adapter = tokio::spawn(async move {
+            let _keep_orig = orig_guard;
+            let outcome = match self.rx.wait_for(|v| v.is_some()).await {
+                Ok(guard) => guard.clone(),
+                Err(_) => None,
+            };
+            let mapped = match outcome {
+                Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, _)) => {
+                    if (200..=299).contains(&resp_arc.status) {
+                        let content_type = resp_arc.content_type().unwrap_or("").to_string();
+                        if diting_js::module_loader::is_javascript_mime_essence(&content_type) {
+                            let code = diting_net::decode_non_html(
+                                &resp_arc.body,
+                                resp_arc.content_type(),
+                            );
+                            Ok(diting_js::module_loader::CachedModuleEntry {
+                                code,
+                                final_url: resp_arc.url.to_string(),
+                                content_type,
+                            })
+                        } else {
+                            Err(format!("Module {url} non-JS MIME ({content_type})"))
+                        }
+                    } else {
+                        Err(format!("Module {url} returned HTTP {}", resp_arc.status))
+                    }
+                }
+                Some(diting_js::ops::DocumentPreloadOutcome::Failed(reason)) => {
+                    Err(format!("Failed to preload module {url}: {reason}"))
+                }
+                Some(diting_js::ops::DocumentPreloadOutcome::Aborted) | None => {
+                    Err(format!("Preload aborted for {url}"))
+                }
+            };
+            let _ = tx.send(Some(mapped));
+        });
+        diting_js::module_loader::PreloadedModuleHandle {
+            rx,
+            _abort_guard: Some(Arc::new(diting_js::ops::AbortOnDrop(
+                adapter.abort_handle(),
+            ))),
         }
     }
 

@@ -11,8 +11,9 @@ pub(super) use super::scripts_security::{
     env_init_script_from, module_eval_budget_from, signer_gate_source_from,
 };
 use super::scripts_security::{
-    env_init_script_source, env_signer_gate_source, module_eval_budget_ms, prefetch_module_sources,
-    resolve_module_specifier, ClassicScriptSecurity, PrefetchedModule,
+    env_init_script_source, env_signer_gate_source, fetch_module_sources_wave,
+    module_eval_budget_ms, resolve_module_specifier, ClassicScriptSecurity, ModuleFetchTask,
+    PrefetchedModule,
 };
 use super::Page;
 
@@ -486,7 +487,16 @@ impl Page {
             + SCRIPT_FETCH_BACKSTOP
                 .saturating_sub(tokio::time::Duration::from_millis(script_deadline_ms)))
         .min(nav_fetch_ceiling);
-        self.nav_progress.note_script_phase(external_total);
+        let external_module_total = module_scripts
+            .iter()
+            .filter(|s| {
+                s.src
+                    .as_deref()
+                    .is_some_and(|src| !src.trim_start().starts_with("data:"))
+            })
+            .count();
+        self.nav_progress
+            .note_script_phase(external_total + external_module_total);
         let (wave1_results, wave1_cut) = super::preload::fetch_classic_script_wave(
             sync_defer_tasks,
             transport.clone(),
@@ -729,8 +739,25 @@ impl Page {
             String,
             Result<PrefetchedModule, String>,
         > = std::collections::HashMap::new();
-        let mut network_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
-        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // (url, resource_type, blocking) — `blocking` marks entry modules
+        // (deferred `<script type="module" src>`, same-site async modules, and
+        // direct static imports of inline modules) so live streams outlive
+        // `script_deadline` up to `mod_fetch_backstop`, while speculative
+        // `<link rel="modulepreload">` hints and cross-site async modules use
+        // `ASYNC_ONLY_GRACE` once entry modules settle.
+        let mut network_urls: Vec<(String, diting_net::ResourceType, bool)> = Vec::new();
+        let mut seen_urls: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut push_mod_url =
+            |full_url: String, rt: diting_net::ResourceType, is_blocking: bool| {
+                if let Some(&idx) = seen_urls.get(&full_url) {
+                    network_urls[idx].2 |= is_blocking;
+                } else {
+                    let idx = network_urls.len();
+                    seen_urls.insert(full_url.clone(), idx);
+                    network_urls.push((full_url, rt, is_blocking));
+                }
+            };
         for script in &module_scripts {
             let Some(src) = script.src.as_deref() else {
                 continue;
@@ -783,11 +810,18 @@ impl Page {
                 }
             }
             if full_url.starts_with("http://") || full_url.starts_with("https://") {
-                if seen_urls.insert(full_url.clone()) {
-                    let mod_rt =
-                        diting_net::ResourceType::for_script(true, script.crossorigin.as_deref());
-                    network_urls.push((full_url, mod_rt));
-                }
+                let mod_rt =
+                    diting_net::ResourceType::for_script(true, script.crossorigin.as_deref());
+                let is_blocking = if !script.is_async {
+                    true
+                } else {
+                    self.url.as_ref().is_some_and(|doc_url| {
+                        Url::parse(&full_url)
+                            .ok()
+                            .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
+                    })
+                };
+                push_mod_url(full_url, mod_rt, is_blocking);
             } else {
                 module_sources.insert(
                     full_url.clone(),
@@ -832,9 +866,8 @@ impl Page {
                 if (full_url.starts_with("http://") || full_url.starts_with("https://"))
                     && subresource_allowed(self.url.as_ref(), &full_url)
                     && !self.url_blocked(&full_url)
-                    && seen_urls.insert(full_url.clone())
                 {
-                    network_urls.push((full_url, rt));
+                    push_mod_url(full_url, rt, false);
                 }
             }
             let doc_base_url = Url::parse(&doc_base).ok();
@@ -854,72 +887,42 @@ impl Page {
                 })
                 .unwrap_or_default();
             for (full_url, rt) in inline_mod_imports {
-                if !self.url_blocked(&full_url) && seen_urls.insert(full_url.clone()) {
-                    network_urls.push((full_url, rt));
+                if !self.url_blocked(&full_url) {
+                    push_mod_url(full_url, rt, true);
                 }
             }
         }
         let referrer = self.url.as_ref().map(|u| u.to_string());
         let mod_fetch_ms = script_deadline_ms.min(rem_before(lifecycle_close_reserve_ms));
-        let mut preloaded_mod_futs = Vec::new();
-        let mut remaining_mod_urls = Vec::new();
-        for (u, rt) in network_urls {
-            if let Some(handle) = self.preloaded_scripts.remove(&(u.clone(), rt)) {
-                preloaded_mod_futs.push(async move {
-                    let res = tokio::time::timeout(
-                        tokio::time::Duration::from_millis(mod_fetch_ms),
-                        handle.finish(),
-                    )
-                    .await;
-                    (u, res)
-                });
-            } else {
-                remaining_mod_urls.push((u, rt));
-            }
+        let mod_script_deadline =
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(mod_fetch_ms);
+        let mod_nav_cap = nav_deadline
+            .checked_sub(tokio::time::Duration::from_millis(
+                lifecycle_close_reserve_ms,
+            ))
+            .unwrap_or(nav_deadline);
+        let mod_fetch_backstop = fetch_backstop.max(mod_script_deadline).min(mod_nav_cap);
+        let mut mod_tasks = Vec::with_capacity(network_urls.len());
+        for (url, resource_type, blocking) in network_urls {
+            let preloaded = self.preloaded_scripts.remove(&(url.clone(), resource_type));
+            mod_tasks.push(ModuleFetchTask {
+                url,
+                resource_type,
+                preloaded,
+                blocking,
+            });
         }
         self.preloaded_scripts.clear();
-        let (preloaded_mod_res, fetched_mod_res) = futures::future::join(
-            futures::future::join_all(preloaded_mod_futs),
-            prefetch_module_sources(
-                self.subresource_transport(),
-                remaining_mod_urls,
-                referrer,
-                mod_fetch_ms,
-            ),
+        let (fetched_mod_res, wave_inflight_handoff) = fetch_module_sources_wave(
+            mod_tasks,
+            self.subresource_transport(),
+            referrer,
+            mod_script_deadline,
+            mod_fetch_backstop,
+            ASYNC_ONLY_GRACE,
+            std::sync::Arc::clone(&self.nav_progress),
         )
         .await;
-        for (u, res) in preloaded_mod_res {
-            match res {
-                Ok(super::preload::PreloadOutcome::Ok(resp, _dur)) => {
-                    let resp = *resp;
-                    if (200..=299).contains(&resp.status) {
-                        let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-                        let content_type = resp.content_type().unwrap_or("").to_string();
-                        module_sources.insert(
-                            u,
-                            Ok(PrefetchedModule {
-                                code,
-                                raw_bytes: resp.body,
-                                final_url: resp.url.to_string(),
-                                content_type,
-                            }),
-                        );
-                    } else {
-                        module_sources.insert(
-                            u.clone(),
-                            Err(format!("Module {u} returned HTTP {}", resp.status)),
-                        );
-                    }
-                }
-                Ok(super::preload::PreloadOutcome::Failed(reason)) => {
-                    module_sources.insert(
-                        u.clone(),
-                        Err(format!("Failed to preload module {u}: {reason}")),
-                    );
-                }
-                Ok(super::preload::PreloadOutcome::Aborted) | Err(_) => {}
-            }
-        }
         module_sources.extend(fetched_mod_res);
         if let Some(js) = &self.js {
             for (url, res) in &module_sources {
@@ -932,6 +935,7 @@ impl Page {
                     );
                 }
             }
+            let mut combined_inflight = wave_inflight_handoff;
             if let Some(graph) = self.preloaded_module_graph.take() {
                 let (completed, inflight) = graph.into_handoff();
                 for (url, entry) in completed {
@@ -944,9 +948,12 @@ impl Page {
                         );
                     }
                 }
-                if !inflight.is_empty() {
-                    js.seed_module_preloads(inflight);
+                for (url, handle) in inflight {
+                    combined_inflight.entry(url).or_insert(handle);
                 }
+            }
+            if !combined_inflight.is_empty() {
+                js.seed_module_preloads(combined_inflight);
             }
         } else {
             self.preloaded_module_graph = None;
@@ -1235,6 +1242,11 @@ impl Page {
         }
 
         if let Some(js) = &mut self.js {
+            // Promote any completed speculative module preloads into the ready
+            // cache and drop still-pending unimported ones so leftover hung
+            // `<link rel="modulepreload">` fetches cannot stall post-load
+            // settle or `NetworkIdle`.
+            js.clear_pending_module_preloads();
             // Spec order: readyState -> interactive, fire DOMContentLoaded on
             // both document and window. The window `load` event intentionally
             // does NOT fire here: script elements — parser-inserted and
