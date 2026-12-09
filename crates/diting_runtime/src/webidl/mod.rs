@@ -193,6 +193,7 @@ pub mod speech_types;
 pub mod storage_api;
 pub mod storage_partition_d1p;
 pub mod streams_d1k;
+pub mod streams_ts_d1k;
 pub mod streams_wt_d1k;
 pub mod stylemap_api;
 pub mod svg_animated_d1q;

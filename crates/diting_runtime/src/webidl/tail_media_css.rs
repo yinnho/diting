@@ -162,13 +162,22 @@ pub(super) unsafe extern "C" fn cb_slot_lazy_get(info: *const FunctionCallbackIn
             Some(o.into())
         }
         6 => {
-            let ak = v8::String::new(scope, "AbortController").unwrap();
-            let sk = v8::String::new(scope, "signal").unwrap();
-            global
-                .get(scope, ak.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|c| c.new_instance(scope, &[]))
-                .and_then(|ac| ac.get(scope, sk.into()))
+            let pk = v8::String::new(scope, "diting:ws_ctrl_signal").unwrap();
+            let priv_k = v8::Private::for_api(scope, Some(pk));
+            if let Some(sig) = this
+                .get_private(scope, priv_k)
+                .filter(|v| !v.is_null_or_undefined())
+            {
+                Some(sig)
+            } else {
+                let ak = v8::String::new(scope, "AbortController").unwrap();
+                let sk = v8::String::new(scope, "signal").unwrap();
+                global
+                    .get(scope, ak.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|c| c.new_instance(scope, &[]))
+                    .and_then(|ac| ac.get(scope, sk.into()))
+            }
         }
         _ => None,
     };
