@@ -8,6 +8,7 @@ use super::blob_form_d1e::{
 };
 use super::convert::throw_type_error;
 use super::finalize_window::make_native_fn;
+use super::form_validation_d1k::fieldset_disabled;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
 use super::value_families::is_instance_of_global;
@@ -91,7 +92,26 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     if !name_v.boolean_value(scope) {
                         continue;
                     }
-                    if get_prop(scope, el, "disabled").is_some_and(|v| v.boolean_value(scope)) {
+                    if get_prop(scope, el, "disabled").is_some_and(|v| v.boolean_value(scope))
+                        || fieldset_disabled(scope, el)
+                    {
+                        continue;
+                    }
+                    // Controls inside <datalist> are barred from form submission.
+                    let mut in_datalist = false;
+                    let mut anc = get_prop(scope, el, "parentNode")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    while let Some(p) = anc {
+                        if get_prop(scope, p, "localName")
+                            .is_some_and(|v| v.to_rust_string_lossy(scope) == "datalist")
+                        {
+                            in_datalist = true;
+                            break;
+                        }
+                        anc = get_prop(scope, p, "parentNode")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    }
+                    if in_datalist {
                         continue;
                     }
                     let tag = get_prop(scope, el, "tagName")
@@ -194,6 +214,20 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
         }
     }
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
+    if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
+        if let Some(fde_ctor) = get_prop(scope, global, "FormDataEvent")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let ev_type = v8_str(scope, "formdata");
+            let init = v8::Object::new(scope);
+            let bubbles = v8::Boolean::new(scope, true);
+            set_prop(scope, init, "bubbles", bubbles.into());
+            set_prop(scope, init, "formData", this.into());
+            if let Some(ev) = fde_ctor.new_instance(scope, &[ev_type.into(), init.into()]) {
+                let _ = call_method(scope, form_obj, "dispatchEvent", &[ev.into()]);
+            }
+        }
+    }
     rv.set(this.into());
 }
 

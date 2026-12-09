@@ -168,6 +168,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::xhr_d1n::xhr_external_refs());
     refs.extend(super::xhr_gate_d1n::xhr_gate_external_refs());
     refs.extend(super::webrtc_media_d1n::webrtc_media_external_refs());
+    refs.extend(super::opfs_d1q::opfs_d1q_external_refs());
     refs.extend(super::webrtc_pc_d1n::webrtc_pc_external_refs());
     refs.extend(super::webrtc_sats_d1n::webrtc_sats_external_refs());
     refs.extend(super::webgaps_core_d1n::webgaps_core_external_refs());

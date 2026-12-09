@@ -976,8 +976,11 @@ unsafe extern "C" fn cb_usp_set(info: *const FunctionCallbackInfo) {
         let np = v8::Array::new_with_elements(scope, &[k.into(), v.into()]);
         out.push(np.into());
     }
-    let next = v8::Array::new_with_elements(scope, &out);
-    set_prop(scope, this, "_p", next.into());
+    for (i, item) in out.iter().enumerate() {
+        let _ = p.set_index(scope, i as u32, *item);
+    }
+    let len_v = v8::Integer::new_from_unsigned(scope, out.len() as u32);
+    set_prop(scope, p.into(), "length", len_v.into());
     usp_notify(scope, this);
 }
 
@@ -1023,8 +1026,11 @@ unsafe extern "C" fn cb_usp_delete(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let next = v8::Array::new_with_elements(scope, &out);
-    set_prop(scope, this, "_p", next.into());
+    for (i, item) in out.iter().enumerate() {
+        let _ = p.set_index(scope, i as u32, *item);
+    }
+    let len_v = v8::Integer::new_from_unsigned(scope, out.len() as u32);
+    set_prop(scope, p.into(), "length", len_v.into());
     usp_notify(scope, this);
 }
 
@@ -1137,28 +1143,28 @@ unsafe extern "C" fn cb_usp_for_each(info: *const FunctionCallbackInfo) {
         return;
     };
     let this_arg = args.get(1);
-    let Some(p) = get_usp_pairs(scope, this) else {
-        return;
-    };
-    let len = p.length();
-    let mut snap: Vec<Local<'_, v8::Value>> = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        if let Some(pv) = p.get_index(scope, i) {
-            snap.push(pv);
+    let mut i = 0u32;
+    loop {
+        let Some(p) = get_usp_pairs(scope, this) else {
+            return;
+        };
+        if i >= p.length() {
+            break;
         }
-    }
-    for pair_v in snap {
-        if let Ok(pair) = Local::<v8::Object>::try_from(pair_v) {
-            let k = pair
-                .get_index(scope, 0)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let v = pair
-                .get_index(scope, 1)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
-                return;
+        if let Some(pair_v) = p.get_index(scope, i) {
+            if let Ok(pair) = Local::<v8::Object>::try_from(pair_v) {
+                let k = pair
+                    .get_index(scope, 0)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let v = pair
+                    .get_index(scope, 1)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
+                    return;
+                }
             }
         }
+        i += 1;
     }
 }
 

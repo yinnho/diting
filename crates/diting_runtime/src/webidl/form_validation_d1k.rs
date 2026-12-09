@@ -104,7 +104,10 @@ fn type_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Strin
     }
 }
 
-fn fieldset_disabled(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(super) fn fieldset_disabled(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     let mut cur =
         get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     while let Some(p) = cur {
@@ -421,7 +424,7 @@ fn is_valid_email(s: &str) -> bool {
     true
 }
 
-fn radio_group_members<'s>(
+pub(super) fn radio_group_members<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     el: Local<'s, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {

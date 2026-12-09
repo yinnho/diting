@@ -821,52 +821,10 @@ unsafe extern "C" fn cb_is_utterance(info: *const FunctionCallbackInfo) {
 
 // ---- CacheStorage (`globalThis.caches`) ----
 
-fn cache_url(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    input: Local<'_, v8::Value>,
-) -> String {
-    {
-        v8::tc_scope!(let tc, scope);
-        if let (Ok(io), Some(req_ctor)) = (
-            Local::<v8::Object>::try_from(input),
-            get_prop(tc, global, "Request").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ) {
-            if io.instance_of(tc, req_ctor).unwrap_or(false) {
-                if let Some(u) = get_prop(tc, io, "url") {
-                    return u.to_rust_string_lossy(tc);
-                }
-            }
-        }
-        let s = input.to_rust_string_lossy(tc);
-        let sv = v8_str(tc, &s);
-        let base = get_prop(tc, global, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|l| get_prop(tc, l, "href"));
-        if let (Some(base), Some(uc)) = (
-            base,
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        ) {
-            if let Some(u) = uc.new_instance(tc, &[sv.into(), base]) {
-                if let Some(href) = get_prop(tc, u, "href") {
-                    if !tc.has_caught() {
-                        return href.to_rust_string_lossy(tc);
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(io) = Local::<v8::Object>::try_from(input) {
-        if let Some(u) = get_prop(scope, io, "url").filter(|v| v.boolean_value(scope)) {
-            return u.to_rust_string_lossy(scope);
-        }
-    }
-    if input.boolean_value(scope) {
-        input.to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    }
-}
+use super::cache_match_d1n::{
+    cache_array_retain_indices, cache_entries_list, cache_item_matches, make_cache_entry,
+    normalize_req, parse_cache_opts,
+};
 
 fn clone_resp<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -887,12 +845,12 @@ fn clone_resp<'s>(
 
 fn make_cache_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    entries: Local<'s, v8::Map>,
+    entries: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Object> {
     let o = v8::Object::new(scope);
     for (name, len, op) in [
         ("match", 1, 0),
-        ("matchAll", 1, 1),
+        ("matchAll", 0, 1),
         ("put", 2, 2),
         ("delete", 1, 3),
         ("keys", 0, 4),
@@ -919,7 +877,7 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
     };
     let Some(entries) = cfg
         .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
         return;
     };
@@ -930,13 +888,19 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     match op {
         0 => {
-            let u = cache_url(scope, global, args.get(0));
-            let uk = v8_str(scope, &u);
-            let val = if entries.has(scope, uk.into()).unwrap_or(false) {
-                entries
-                    .get(scope, uk.into())
-                    .map(|r| clone_resp(scope, r))
-                    .unwrap_or_else(|| v8::undefined(scope).into())
+            // match(request, options)
+            let opts = parse_cache_opts(scope, args.get(1));
+            let val = if let Some(qreq) = normalize_req(scope, global, args.get(0)) {
+                let mut found: Option<Local<v8::Value>> = None;
+                for (_, sreq, sres) in cache_entries_list(scope, entries) {
+                    if let Ok(sres_obj) = Local::<v8::Object>::try_from(sres) {
+                        if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                            found = Some(clone_resp(scope, sres));
+                            break;
+                        }
+                    }
+                }
+                found.unwrap_or_else(|| v8::undefined(scope).into())
             } else {
                 v8::undefined(scope).into()
             };
@@ -945,21 +909,34 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let u = cache_url(scope, global, args.get(0));
-            let uk = v8_str(scope, &u);
+            // matchAll(request?, options?)
+            let req_arg = args.get(0);
+            let opts = parse_cache_opts(scope, args.get(1));
             let arr = v8::Array::new(scope, 0);
-            if let Some(one) = entries
-                .get(scope, uk.into())
-                .filter(|v| v.boolean_value(scope))
-            {
-                let c = clone_resp(scope, one);
-                arr.set_index(scope, 0, c);
+            let mut oi = 0u32;
+            if req_arg.is_undefined() {
+                for (_, _, sres) in cache_entries_list(scope, entries) {
+                    let c = clone_resp(scope, sres);
+                    arr.set_index(scope, oi, c);
+                    oi += 1;
+                }
+            } else if let Some(qreq) = normalize_req(scope, global, req_arg) {
+                for (_, sreq, sres) in cache_entries_list(scope, entries) {
+                    if let Ok(sres_obj) = Local::<v8::Object>::try_from(sres) {
+                        if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                            let c = clone_resp(scope, sres);
+                            arr.set_index(scope, oi, c);
+                            oi += 1;
+                        }
+                    }
+                }
             }
             if let Some(p) = promise_resolve(scope, global, arr.into()) {
                 rv.set(p);
             }
         }
         2 => {
+            // put(request, response)
             let res = args.get(1);
             if !res.boolean_value(scope) {
                 let msg = v8_str(
@@ -972,39 +949,76 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let u = cache_url(scope, global, args.get(0));
-            let uk = v8_str(scope, &u);
-            let c = clone_resp(scope, res);
-            let _ = entries.set(scope, uk.into(), c);
+            if let Some(qreq) = normalize_req(scope, global, args.get(0)) {
+                let undef = v8::undefined(scope);
+                let default_opts = parse_cache_opts(scope, undef.into());
+                let list = cache_entries_list(scope, entries);
+                let mut keep: Vec<u32> = Vec::with_capacity(list.len());
+                for (idx, sreq, sres) in list {
+                    let matches = Local::<v8::Object>::try_from(sres)
+                        .ok()
+                        .is_some_and(|ro| cache_item_matches(scope, qreq, sreq, ro, &default_opts));
+                    if !matches {
+                        keep.push(idx);
+                    }
+                }
+                cache_array_retain_indices(scope, entries, &keep);
+                let c = clone_resp(scope, res);
+                let entry = make_cache_entry(scope, qreq, c);
+                let end = entries.length();
+                entries.set_index(scope, end, entry.into());
+            }
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             if let Some(p) = promise_resolve(scope, global, undef) {
                 rv.set(p);
             }
         }
         3 => {
-            let u = cache_url(scope, global, args.get(0));
-            let uk = v8_str(scope, &u);
-            let del = entries.delete(scope, uk.into()).unwrap_or(false);
-            let bv = v8::Boolean::new(scope, del);
+            // delete(request, options?)
+            let opts = parse_cache_opts(scope, args.get(1));
+            let mut deleted = false;
+            if let Some(qreq) = normalize_req(scope, global, args.get(0)) {
+                let list = cache_entries_list(scope, entries);
+                let mut keep: Vec<u32> = Vec::with_capacity(list.len());
+                for (idx, sreq, sres) in list {
+                    let matches = Local::<v8::Object>::try_from(sres)
+                        .ok()
+                        .is_some_and(|ro| cache_item_matches(scope, qreq, sreq, ro, &opts));
+                    if matches {
+                        deleted = true;
+                    } else {
+                        keep.push(idx);
+                    }
+                }
+                if deleted {
+                    cache_array_retain_indices(scope, entries, &keep);
+                }
+            }
+            let bv = v8::Boolean::new(scope, deleted);
             if let Some(p) = promise_resolve(scope, global, bv.into()) {
                 rv.set(p);
             }
         }
         4 => {
-            let flat = entries.as_array(scope);
+            // keys(request?, options?)
+            let req_arg = args.get(0);
+            let opts = parse_cache_opts(scope, args.get(1));
             let out = v8::Array::new(scope, 0);
-            let req_ctor = get_prop(scope, global, "Request")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
             let mut oi = 0u32;
-            let mut i = 0u32;
-            while i < flat.length() {
-                if let (Some(k), Some(rc)) = (flat.get_index(scope, i), req_ctor) {
-                    if let Some(r) = rc.new_instance(scope, &[k]) {
-                        out.set_index(scope, oi, r.into());
-                        oi += 1;
+            if req_arg.is_undefined() {
+                for (_, sreq, _) in cache_entries_list(scope, entries) {
+                    out.set_index(scope, oi, sreq.into());
+                    oi += 1;
+                }
+            } else if let Some(qreq) = normalize_req(scope, global, req_arg) {
+                for (_, sreq, sres) in cache_entries_list(scope, entries) {
+                    if let Ok(sres_obj) = Local::<v8::Object>::try_from(sres) {
+                        if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                            out.set_index(scope, oi, sreq.into());
+                            oi += 1;
+                        }
                     }
                 }
-                i += 2;
             }
             if let Some(p) = promise_resolve(scope, global, out.into()) {
                 rv.set(p);
@@ -1036,11 +1050,11 @@ unsafe extern "C" fn cb_caches_method(info: *const FunctionCallbackInfo) {
             let kv = v8_str(scope, &ks);
             let entries = by_name
                 .get(scope, kv.into())
-                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 .unwrap_or_else(|| {
-                    let m = v8::Map::new(scope);
-                    let _ = by_name.set(scope, kv.into(), m.into());
-                    m
+                    let list = v8::Array::new(scope, 0);
+                    let _ = by_name.set(scope, kv.into(), list.into());
+                    list
                 });
             let cobj = make_cache_obj(scope, entries);
             if let Some(p) = promise_resolve(scope, global, cobj.into()) {
@@ -1048,22 +1062,43 @@ unsafe extern "C" fn cb_caches_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let u = cache_url(scope, global, args.get(0));
-            let uk = v8_str(scope, &u);
-            let flat = by_name.as_array(scope);
+            let opts = parse_cache_opts(scope, args.get(1));
+            let cache_name = Local::<v8::Object>::try_from(args.get(1))
+                .ok()
+                .and_then(|o| get_prop(scope, o, "cacheName"))
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope));
             let mut found: Option<Local<v8::Value>> = None;
-            let mut i = 1u32;
-            while i < flat.length() {
-                if let Some(entries) = flat
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                {
-                    if entries.has(scope, uk.into()).unwrap_or(false) {
-                        found = entries.get(scope, uk.into()).map(|r| clone_resp(scope, r));
+            if let Some(qreq) = normalize_req(scope, global, args.get(0)) {
+                let flat = by_name.as_array(scope);
+                let mut i = 0u32;
+                while i + 1 < flat.length() {
+                    let cname_ok = match &cache_name {
+                        Some(cn) => flat
+                            .get_index(scope, i)
+                            .is_some_and(|k| k.to_rust_string_lossy(scope) == *cn),
+                        None => true,
+                    };
+                    if cname_ok {
+                        if let Some(entries) = flat
+                            .get_index(scope, i + 1)
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        {
+                            for (_, sreq, sres) in cache_entries_list(scope, entries) {
+                                if let Ok(sres_obj) = Local::<v8::Object>::try_from(sres) {
+                                    if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                                        found = Some(clone_resp(scope, sres));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if found.is_some() {
                         break;
                     }
+                    i += 2;
                 }
-                i += 2;
             }
             let val = found.unwrap_or_else(|| v8::undefined(scope).into());
             if let Some(p) = promise_resolve(scope, global, val) {

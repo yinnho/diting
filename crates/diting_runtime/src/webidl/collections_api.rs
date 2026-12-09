@@ -227,6 +227,31 @@ fn slot_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     st: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
+    let lsk = v8::String::new(scope, "liveSel").unwrap();
+    if let Some(sel) = st.get(scope, lsk.into()).filter(|v| v.is_string()) {
+        let ok = v8::String::new(scope, "owner").unwrap();
+        if let Some(owner) = st
+            .get(scope, ok.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(list) = call_method(scope, owner, "querySelectorAll", &[sel])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let lk = v8::String::new(scope, "length").unwrap();
+                let len = list
+                    .get(scope, lk.into())
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                let out = v8::Array::new(scope, len as i32);
+                for i in 0..len {
+                    if let Some(el) = list.get_index(scope, i) {
+                        out.set_index(scope, i, el);
+                    }
+                }
+                return Some(out);
+            }
+        }
+    }
     let k = v8::String::new(scope, "arr").unwrap();
     Local::<v8::Array>::try_from(st.get(scope, k.into())?).ok()
 }
@@ -1059,6 +1084,10 @@ unsafe extern "C" fn cb_coll_make(info: *const FunctionCallbackInfo) {
         kk.into(),
         v8::String::new(scope, &kind_s).unwrap().into(),
     );
+    if args.length() >= 4 && args.get(3).is_string() {
+        let lsk = v8::String::new(scope, "liveSel").unwrap();
+        let _ = st.set(scope, lsk.into(), args.get(3));
+    }
     wm_set(scope, store_wm, t.into(), st.into());
     if let Some(p) = super::dispatch::new_platform_proxy(scope, t, handler) {
         let pv: Local<v8::Value> = p.into();

@@ -282,6 +282,7 @@ fn main() {
             &webapi_tables::REGISTRY,
         );
         diting_runtime::webidl::install_text_cue(cs, global);
+        diting_runtime::webidl::install_opfs(cs, global);
         diting_runtime::webidl::apply_method_ladders(cs, global, fin.method_ladders);
         diting_runtime::webidl::apply_sym_fix(cs, global, fin.syms);
         diting_runtime::webidl::apply_window_extras(cs, global);

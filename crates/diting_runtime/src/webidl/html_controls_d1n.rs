@@ -853,9 +853,33 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         11 => {
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             bump_mutation_epoch(scope, global);
-            let bv = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
+            let checked = args.get(0).boolean_value(scope);
+            let bv = v8::Boolean::new(scope, checked);
             if let Some(ops) = ops_obj(scope, global) {
                 let _ = call_method(scope, ops, "op_set_live_checked", &[nid, bv.into()]);
+                if checked {
+                    let tk = v8_str(scope, "type");
+                    let is_radio = call_method(scope, this, "getAttribute", &[tk.into()])
+                        .is_some_and(|v| {
+                            !v.is_null_or_undefined()
+                                && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
+                        });
+                    if is_radio {
+                        let fl = v8::Boolean::new(scope, false);
+                        for m in super::form_validation_d1k::radio_group_members(scope, this) {
+                            if !m.strict_equals(this.into()) {
+                                if let Some(mnid) = get_prop(scope, m, "_nid") {
+                                    let _ = call_method(
+                                        scope,
+                                        ops,
+                                        "op_set_live_checked",
+                                        &[mnid, fl.into()],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         12 => {

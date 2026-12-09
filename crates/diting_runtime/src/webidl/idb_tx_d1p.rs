@@ -178,31 +178,178 @@ unsafe extern "C" fn cb_idb_queue_mt(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn idb_tx_overlaps(
+    scope: &mut v8::PinScope<'_, '_>,
+    a: Local<'_, v8::Object>,
+    b: Local<'_, v8::Object>,
+) -> bool {
+    let mode_a = get_prop(scope, a, "mode")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let mode_b = get_prop(scope, b, "mode")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if mode_a == "readonly" && mode_b == "readonly" {
+        return false;
+    }
+    let Some(sa) = get_prop(scope, a, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Some(sb) = get_prop(scope, b, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let arr = sa.as_array(scope);
+    for i in 0..arr.length() {
+        if let Some(k) = arr.get_index(scope, i) {
+            if sb.has(scope, k).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn idb_tx_blocked(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    tx: Local<'_, v8::Object>,
+    t: Local<'_, v8::Object>,
+) -> bool {
+    let Some(rec) = get_prop(scope, t, "rec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Some(q) =
+        get_prop(scope, rec, "activeTx").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Some(wm) = idb_wm(scope, global, WM_TX) else {
+        return false;
+    };
+    for i in 0..q.length() {
+        let Some(other_tx) = q
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if other_tx.strict_equals(tx.into()) {
+            break;
+        }
+        let Some(ot) =
+            wm_get(scope, wm, other_tx.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let done = get_prop(scope, ot, "done").is_some_and(|v| v.boolean_value(scope));
+        if !done && idb_tx_overlaps(scope, ot, t) {
+            return true;
+        }
+    }
+    false
+}
+
+fn idb_tx_release(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    finished_tx: Local<'_, v8::Object>,
+    t: Local<'_, v8::Object>,
+) {
+    let Some(rec) = get_prop(scope, t, "rec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(q) =
+        get_prop(scope, rec, "activeTx").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let kept = v8::Array::new(scope, 0);
+    let mut klen = 0u32;
+    for i in 0..q.length() {
+        if let Some(el) = q.get_index(scope, i) {
+            if !el.strict_equals(finished_tx.into()) {
+                kept.set_index(scope, klen, el);
+                klen += 1;
+            }
+        }
+    }
+    set_prop(scope, rec, "activeTx", kept.into());
+    let Some(wm) = idb_wm(scope, global, WM_TX) else {
+        return;
+    };
+    for i in 0..kept.length() {
+        let Some(tx2) = kept
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(t2) =
+            wm_get(scope, wm, tx2.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if idb_tx_blocked(scope, global, tx2, t2) {
+            continue;
+        }
+        if let Some(wq) =
+            get_prop(scope, t2, "waitQ").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            if wq.length() > 0 {
+                let empty = v8::Array::new(scope, 0);
+                set_prop(scope, t2, "waitQ", empty.into());
+                for j in 0..wq.length() {
+                    if let Some(ctx) = wq.get_index(scope, j) {
+                        enqueue_mt(scope, cb_idb_queue_mt, ctx);
+                    }
+                }
+            }
+        }
+        idb_maybe_complete(scope, global, tx2);
+    }
+}
+
 pub(super) fn idb_queue(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     req: Local<'_, v8::Object>,
     produce: Local<'_, v8::Function>,
 ) {
+    let ctx = v8::Array::new(scope, 2);
+    ctx.set_index(scope, 0, req.into());
+    ctx.set_index(scope, 1, produce.into());
     if let Some(rs) = idb_wm(scope, global, WM_RQ)
         .and_then(|wm| wm_get(scope, wm, req.into()))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        if let Some(t) = get_prop(scope, rs, "tx")
+        if let Some(tx) = get_prop(scope, rs, "tx")
             .filter(|v| !v.is_null_or_undefined())
-            .and_then(|tx| idb_wm(scope, global, WM_TX).and_then(|wm| wm_get(scope, wm, tx)))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(live) =
-                get_prop(scope, t, "live").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            if let Some(t) = idb_wm(scope, global, WM_TX)
+                .and_then(|wm| wm_get(scope, wm, tx.into()))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let _ = live.add(scope, req.into());
+                if let Some(live) =
+                    get_prop(scope, t, "live").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                {
+                    let _ = live.add(scope, req.into());
+                }
+                if idb_tx_blocked(scope, global, tx, t) {
+                    if let Some(wq) = get_prop(scope, t, "waitQ")
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        wq.set_index(scope, wq.length(), ctx.into());
+                        return;
+                    }
+                }
             }
         }
     }
-    let ctx = v8::Array::new(scope, 2);
-    ctx.set_index(scope, 0, req.into());
-    ctx.set_index(scope, 1, produce.into());
     enqueue_mt(scope, cb_idb_queue_mt, ctx.into());
 }
 
@@ -251,6 +398,7 @@ unsafe extern "C" fn cb_idb_complete_mt(info: *const FunctionCallbackInfo) {
         let undef = v8::undefined(scope);
         let _ = on_done.call(scope, undef.into(), &[how.into()]);
     }
+    idb_tx_release(scope, global, tx, t);
 }
 
 pub(super) fn idb_maybe_complete(
@@ -271,12 +419,33 @@ pub(super) fn idb_maybe_complete(
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
         .map(|s| s.size())
         .unwrap_or(0);
-    if done || aborted || live_sz > 0 || cq {
+    if done || aborted || live_sz > 0 || cq || idb_tx_blocked(scope, global, tx, t) {
         return;
     }
     let tru = v8::Boolean::new(scope, true);
     set_prop(scope, t, "completeQueued", tru.into());
-    enqueue_mt(scope, cb_idb_complete_mt, tx.into());
+    let committing = get_prop(scope, t, "committing").is_some_and(|v| v.boolean_value(scope));
+    if committing {
+        enqueue_mt(scope, cb_idb_complete_mt, tx.into());
+        return;
+    }
+    // Schedule auto-commit in a macrotask (setTimeout 0) so chained microtasks
+    // (Promise.then / async-await after request `success`) keep the transaction
+    // active per W3C IndexedDB §2.7 before the transaction commits.
+    let scheduled_macro = v8::Function::builder_raw(cb_idb_complete_mt)
+        .data(tx.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+        .and_then(|f| {
+            let st = get_prop(scope, global, "setTimeout")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let zero = v8::Integer::new(scope, 0);
+            st.call(scope, global.into(), &[f.into(), zero.into()])
+        })
+        .is_some();
+    if !scheduled_macro {
+        enqueue_mt(scope, cb_idb_complete_mt, tx.into());
+    }
 }
 
 unsafe extern "C" fn cb_idb_abort_mt(info: *const FunctionCallbackInfo) {
@@ -306,6 +475,7 @@ unsafe extern "C" fn cb_idb_abort_mt(info: *const FunctionCallbackInfo) {
         let undef = v8::undefined(scope);
         let _ = on_done.call(scope, undef.into(), &[how.into()]);
     }
+    idb_tx_release(scope, global, tx, t);
 }
 
 pub(super) fn idb_abort(
@@ -457,6 +627,8 @@ pub(super) fn idb_new_tx<'s>(
     set_prop(scope, t, "undo", undo.into());
     set_prop(scope, t, "snapped", snapped.into());
     set_prop(scope, t, "stores", stores.into());
+    let wait_q = v8::Array::new(scope, 0);
+    set_prop(scope, t, "waitQ", wait_q.into());
     set_prop(scope, t, "onDone", nul.into());
     set_prop(scope, t, "h", h.into());
 
@@ -464,6 +636,17 @@ pub(super) fn idb_new_tx<'s>(
     if let Some(parents) = idb_wm(scope, global, WM_PARENTS) {
         wm_set(scope, parents, tx.into(), db.into());
     }
+    let active_tx =
+        get_prop(scope, rec, "activeTx").and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let active_tx = match active_tx {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            set_prop(scope, rec, "activeTx", a.into());
+            a
+        }
+    };
+    active_tx.set_index(scope, active_tx.length(), tx.into());
     idb_maybe_complete(scope, global, tx);
     Some(tx)
 }

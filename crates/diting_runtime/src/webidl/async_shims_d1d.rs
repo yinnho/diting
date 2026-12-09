@@ -373,6 +373,7 @@ unsafe extern "C" fn cb_fr_ctor(info: *const FunctionCallbackInfo) {
     call_def_hidden(scope, global, inst, "_result", nv.into());
     call_def_hidden(scope, global, inst, "_error", nv.into());
     call_def_hidden(scope, global, inst, "_readyState", z.into());
+    call_def_hidden(scope, global, inst, "_readSeq", z.into());
     for h in [
         "onloadstart",
         "onprogress",
@@ -401,6 +402,18 @@ fn fr_fire(
     this: Local<v8::Object>,
     ev_type: &str,
 ) {
+    fr_fire_progress(scope, global, this, ev_type, false, 0, 0);
+}
+
+fn fr_fire_progress(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    this: Local<v8::Object>,
+    ev_type: &str,
+    length_computable: bool,
+    loaded: u32,
+    total: u32,
+) {
     let pek = v8::String::new(scope, "ProgressEvent").unwrap();
     let dk = v8::String::new(scope, "dispatchEvent").unwrap();
     if let (Some(pc), Some(df)) = (
@@ -411,10 +424,32 @@ fn fr_fire(
             .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
     ) {
         let ts = v8::String::new(scope, ev_type).unwrap();
-        if let Some(ev) = pc.new_instance(scope, &[ts.into()]) {
+        let init = v8::Object::new(scope);
+        let lck = v8::String::new(scope, "lengthComputable").unwrap();
+        let ldk = v8::String::new(scope, "loaded").unwrap();
+        let tlk = v8::String::new(scope, "total").unwrap();
+        let lc_v = v8::Boolean::new(scope, length_computable);
+        let ld_v = v8::Number::new(scope, f64::from(loaded));
+        let tl_v = v8::Number::new(scope, f64::from(total));
+        init.set(scope, lck.into(), lc_v.into());
+        init.set(scope, ldk.into(), ld_v.into());
+        init.set(scope, tlk.into(), tl_v.into());
+        if let Some(ev) = pc.new_instance(scope, &[ts.into(), init.into()]) {
             let _ = df.call(scope, this.into(), &[ev.into()]);
         }
     }
+}
+
+fn fr_seq_matches(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, seq: i32) -> bool {
+    let rsk = v8::String::new(scope, "readyState").unwrap();
+    let sqk = v8::String::new(scope, "_readSeq").unwrap();
+    this.get(scope, rsk.into())
+        .and_then(|v| v.int32_value(scope))
+        == Some(1)
+        && this
+            .get(scope, sqk.into())
+            .and_then(|v| v.int32_value(scope))
+            == Some(seq)
 }
 
 unsafe extern "C" fn cb_fr_fire(info: *const FunctionCallbackInfo) {
@@ -441,12 +476,11 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let rsk = v8::String::new(scope, "readyState").unwrap();
-    if this
-        .get(scope, rsk.into())
+    let seq = pack
+        .get_index(scope, 4)
         .and_then(|v| v.int32_value(scope))
-        != Some(1)
-    {
+        .unwrap_or(0);
+    if !fr_seq_matches(scope, this, seq) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -478,6 +512,24 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
                 .map(Into::into)
                 .unwrap_or_else(|| v8::undefined(scope).into())
         });
+    let total = Local::<v8::Object>::try_from(blob_v)
+        .ok()
+        .and_then(|b| {
+            let sk = v8::String::new(scope, "size").unwrap();
+            b.get(scope, sk.into()).and_then(|v| v.uint32_value(scope))
+        })
+        .or_else(|| {
+            Local::<v8::Object>::try_from(bytes).ok().and_then(|u| {
+                let lk = v8::String::new(scope, "byteLength").unwrap();
+                u.get(scope, lk.into()).and_then(|v| v.uint32_value(scope))
+            })
+        })
+        .unwrap_or(0);
+    fr_fire_progress(scope, global, this, "loadstart", true, 0, total);
+    if !fr_seq_matches(scope, this, seq) {
+        return;
+    }
+    let mut had_error = false;
     {
         v8::tc_scope!(let tc, scope);
         let res_opt: Option<Local<v8::Value>> = match kind {
@@ -545,16 +597,30 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
         if tc.has_caught() {
             let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
             tc.reset();
+            had_error = true;
             call_def_hidden(tc, global, this, "_error", exc);
         } else if let Some(val) = res_opt {
             call_def_hidden(tc, global, this, "_result", val);
         }
     }
+    if !fr_seq_matches(scope, this, seq) {
+        return;
+    }
+    if had_error {
+        let two = v8::Integer::new(scope, 2);
+        call_def_hidden(scope, global, this, "_readyState", two.into());
+        fr_fire_progress(scope, global, this, "error", true, 0, total);
+        fr_fire_progress(scope, global, this, "loadend", true, 0, total);
+        return;
+    }
+    fr_fire_progress(scope, global, this, "progress", true, total, total);
+    if !fr_seq_matches(scope, this, seq) {
+        return;
+    }
     let two = v8::Integer::new(scope, 2);
     call_def_hidden(scope, global, this, "_readyState", two.into());
-    fr_fire(scope, global, this, "progress");
-    fr_fire(scope, global, this, "load");
-    fr_fire(scope, global, this, "loadend");
+    fr_fire_progress(scope, global, this, "load", true, total, total);
+    fr_fire_progress(scope, global, this, "loadend", true, total, total);
 }
 
 // kind: 0=text, 1=binary, 2=dataurl, 3=arraybuffer
@@ -578,19 +644,27 @@ unsafe extern "C" fn cb_fr_read_as(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
+    let sqk = v8::String::new(scope, "_readSeq").unwrap();
+    let next_seq = this
+        .get(scope, sqk.into())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        .wrapping_add(1);
+    let seq_v = v8::Integer::new(scope, next_seq);
     let one = v8::Integer::new(scope, 1);
     let nv = v8::null(scope);
+    call_def_hidden(scope, global, this, "_readSeq", seq_v.into());
     call_def_hidden(scope, global, this, "_readyState", one.into());
     call_def_hidden(scope, global, this, "_result", nv.into());
     call_def_hidden(scope, global, this, "_error", nv.into());
-    fr_fire(scope, global, this, "loadstart");
     let kind = args.data().int32_value(scope).unwrap_or(0);
-    let pack = v8::Array::new(scope, 4);
+    let pack = v8::Array::new(scope, 5);
     pack.set_index(scope, 0, this.into());
     pack.set_index(scope, 1, args.get(0));
     let kv = v8::Integer::new(scope, kind);
     pack.set_index(scope, 2, kv.into());
     pack.set_index(scope, 3, args.get(1));
+    pack.set_index(scope, 4, seq_v.into());
     if let Some(res) = v8::PromiseResolver::new(scope) {
         let p = res.get_promise(scope);
         let u = v8::undefined(scope);
@@ -612,19 +686,29 @@ unsafe extern "C" fn cb_fr_abort(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let rsk = v8::String::new(scope, "readyState").unwrap();
-    let was_reading = this
+    let rs = this
         .get(scope, rsk.into())
         .and_then(|v| v.int32_value(scope))
-        == Some(1);
+        .unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let z = v8::Integer::new(scope, 0);
     let nv = v8::null(scope);
-    call_def_hidden(scope, global, this, "_readyState", z.into());
-    call_def_hidden(scope, global, this, "_result", nv.into());
-    if was_reading {
-        fr_fire(scope, global, this, "abort");
-        fr_fire(scope, global, this, "loadend");
+    if rs != 1 {
+        call_def_hidden(scope, global, this, "_result", nv.into());
+        return;
     }
+    let sqk = v8::String::new(scope, "_readSeq").unwrap();
+    let next_seq = this
+        .get(scope, sqk.into())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        .wrapping_add(1);
+    let seq_v = v8::Integer::new(scope, next_seq);
+    let two = v8::Integer::new(scope, 2);
+    call_def_hidden(scope, global, this, "_readSeq", seq_v.into());
+    call_def_hidden(scope, global, this, "_readyState", two.into());
+    call_def_hidden(scope, global, this, "_result", nv.into());
+    fr_fire_progress(scope, global, this, "abort", false, 0, 0);
+    fr_fire_progress(scope, global, this, "loadend", false, 0, 0);
 }
 
 pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

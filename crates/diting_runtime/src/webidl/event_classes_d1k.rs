@@ -366,7 +366,7 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 4, packed & 15);
+    let (slot, kind) = (packed >> 5, packed & 31);
     let global = scope.get_current_context().global(scope);
     if !args.is_construct_call() {
         throw_type_error(
@@ -374,6 +374,41 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
             "Failed to construct event: Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
         );
         return;
+    }
+
+    // FormDataEvent requires `init` with `'formData' in Object(init)`
+    if kind == 16 {
+        if args.length() < 2 {
+            let argc = args.length();
+            let msg = format!(
+                "Failed to construct 'FormDataEvent': 2 arguments required, but only {argc} present."
+            );
+            throw_type_error(scope, &msg);
+            return;
+        }
+        let init_v = args.get(1);
+        let fd_v = (!init_v.is_null_or_undefined())
+            .then(|| init_v.to_object(scope))
+            .flatten()
+            .and_then(|obj| get_prop(scope, obj, "formData"))
+            .filter(|v| !v.is_null_or_undefined());
+        let is_fd = fd_v.is_some_and(|v| {
+            get_prop(scope, global, "FormData")
+                .and_then(|c| Local::<v8::Object>::try_from(c).ok())
+                .and_then(|c| {
+                    Local::<v8::Object>::try_from(v)
+                        .ok()
+                        .and_then(|o| o.instance_of(scope, c))
+                })
+                .unwrap_or(false)
+        });
+        if !is_fd {
+            throw_type_error(
+                scope,
+                "Failed to construct 'FormDataEvent': Failed to read the 'formData' property from 'FormDataEventInit': Required member is undefined.",
+            );
+            return;
+        }
     }
 
     // PromiseRejectionEvent requires `init` with `'promise' in Object(init)`
@@ -599,6 +634,12 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
                 .unwrap_or_else(|| v8::undefined(scope).into());
             set_prop(scope, s, "promise", prom);
             set_prop(scope, s, "reason", rsn);
+        }
+        16 => {
+            let fd = o
+                .and_then(|obj| get_prop(scope, obj, "formData"))
+                .unwrap_or_else(|| v8::null(scope).into());
+            set_prop(scope, s, "formData", fd);
         }
         _ => {
             set_s = false;
@@ -846,7 +887,7 @@ fn make_ev_subclass<'s>(
     kind: i32,
     parent_name: &str,
 ) -> Local<'s, v8::Function> {
-    let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | kind).into();
+    let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 5) | kind).into();
     let ctor = mk_ctor(scope, cb_ev_sub_ctor, name, len, d);
     if let Some(parent) =
         get_prop(scope, global, parent_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1075,4 +1116,8 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         false,
     );
     let _ = call_global(scope, global, "__diting_markNative", &[pre.into()]);
+
+    let fde = make_ev_subclass(scope, global, slot, "FormDataEvent", 2, 16, "Event");
+    install_evx_accessors(scope, global, slot, fde.into(), &["formData"], false);
+    let _ = call_global(scope, global, "__diting_markNative", &[fde.into()]);
 }

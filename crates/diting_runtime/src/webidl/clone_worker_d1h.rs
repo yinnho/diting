@@ -281,6 +281,12 @@ fn structured_clone_rec<'s>(
         return clone_array_buffer(scope, ab, seen);
     }
 
+    // OPFS FileSystemHandle (FileSystemFileHandle / FileSystemDirectoryHandle)
+    if let Some(cloned_h) = super::opfs_d1q::try_clone_opfs_handle(scope, global, obj) {
+        let _ = seen.set(scope, value, cloned_h);
+        return Some(cloned_h);
+    }
+
     // File
     if let Some(file_ctor) =
         get_prop(scope, global, "File").and_then(|v| Local::<v8::Function>::try_from(v).ok())

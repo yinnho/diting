@@ -501,11 +501,16 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             }
         }
         16 => {
+            let empty = v8::Array::new(scope, 0);
+            let kind = v8_str(scope, "collection");
             let ok = v8_str(scope, "option");
-            if let Some(list) = call_method(scope, this, "querySelectorAll", &[ok.into()]) {
-                if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[list]) {
-                    rv.set(col);
-                }
+            if let Some(col) = call_global(
+                scope,
+                global,
+                "__diting_mkCollection",
+                &[empty.into(), kind.into(), this.into(), ok.into()],
+            ) {
+                rv.set(col);
             }
         }
         _ => {}
