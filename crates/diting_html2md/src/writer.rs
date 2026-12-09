@@ -238,6 +238,22 @@ impl<'a> Writer<'a> {
         self.markup(markup);
     }
 
+    pub(crate) fn raw_math(&mut self, math: &str) {
+        if math.is_empty() {
+            return;
+        }
+        self.content.object();
+        self.flush_pending_text();
+        self.flush_code();
+        self.prepare_inline('$');
+        if self.math_end == Some(self.output.len()) {
+            self.output.push_str("<!-- -->");
+        }
+        self.output.push_str(math);
+        self.math_end = Some(self.output.len());
+        self.line_digits = None;
+    }
+
     pub(crate) fn anchor(&mut self, id: &str) {
         self.markup(&crate::anchors::markup(id));
     }
@@ -328,7 +344,10 @@ impl<'a> Writer<'a> {
             }
             match ch {
                 '`' => self.output.push_str("&#96;"),
-                '\\' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '$' => {
+                // Bare `]` cannot open a CommonMark link or reference; escaping
+                // `[` alone prevents link parsing without producing `\[...\]`
+                // pairs that math-aware readers parse as display LaTeX.
+                '\\' | '*' | '_' | '[' | '<' | '>' | '~' | '$' => {
                     self.output.push('\\');
                     self.output.push(ch);
                 }
@@ -882,13 +901,38 @@ pub(crate) fn starts_html_entity_ref(rest: &str) -> bool {
     }
 }
 
+fn has_balanced_parens(s: &str) -> bool {
+    let mut depth = 0usize;
+    for b in s.bytes() {
+        match b {
+            b'(' => {
+                depth += 1;
+                if depth > 32 {
+                    return false;
+                }
+            }
+            b')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 fn destination(output: &mut String, href: &str, title: Option<&str>) {
+    // CommonMark §6.3 permits balanced unescaped parentheses in link
+    // destinations; percent-encode unbalanced parentheses instead of emitting
+    // `\(` / `\)` pairs that collide with inline LaTeX delimiters.
+    let balanced_parens = has_balanced_parens(href);
     for (idx, ch) in href.char_indices() {
         match ch {
-            '\\' | '(' | ')' => {
-                output.push('\\');
-                output.push(ch);
-            }
+            '\\' => output.push_str("\\\\"),
+            '(' if !balanced_parens => output.push_str("%28"),
+            ')' if !balanced_parens => output.push_str("%29"),
             ' ' => output.push_str("%20"),
             '\t' => output.push_str("%09"),
             '\r' => output.push_str("%0D"),

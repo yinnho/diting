@@ -1,9 +1,32 @@
 use crate::{Dom, NodeKind};
 
+/// True when `node` is a WAI-ARIA modal dialog explicitly marked hidden from
+/// the accessibility tree (`role="dialog"|"alertdialog"` with
+/// `aria-hidden="true"`), the ARIA equivalent of a closed HTML5 `<dialog>`.
+pub(crate) fn is_hidden_aria_dialog<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
+    if !matches!(dom.node_kind(node), NodeKind::Element(_)) {
+        return false;
+    }
+    let aria_hidden = dom
+        .attribute(node, "aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    if !aria_hidden {
+        return false;
+    }
+    dom.attribute(node, "role").is_some_and(|role| {
+        role.split_ascii_whitespace().any(|tok| {
+            tok.eq_ignore_ascii_case("dialog") || tok.eq_ignore_ascii_case("alertdialog")
+        })
+    })
+}
+
 /// A hidden leaf containing a serialized page-state object is not reader text.
 /// Keep other hidden subtrees: inactive tabs and collapsed details can contain
 /// the page's primary data and belong in a structural content dump.
 pub(crate) fn nonrendered_serialized_state<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
+    if is_hidden_aria_dialog(dom, node) {
+        return true;
+    }
     if !matches!(dom.node_kind(node), NodeKind::Element(_)) {
         return false;
     }

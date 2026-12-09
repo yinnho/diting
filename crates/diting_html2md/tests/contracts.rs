@@ -65,7 +65,7 @@ fn headings_lists_quotes_and_commonmark_escapes() {
     );
     assert_eq!(
         md("<p>12. [x] *y* _z_ `a` &lt;tag&gt; &amp;copy;</p><p># heading</p><p>- item</p><p>!<a href='/'>link</a></p>"),
-        "12\\. \\[x\\] \\*y\\* \\_z\\_ &#96;a&#96; \\<tag\\> &amp;copy;\n\n\\# heading\n\n\\- item\n\n\\![link](/)"
+        "12\\. \\[x] \\*y\\* \\_z\\_ &#96;a&#96; \\<tag\\> &amp;copy;\n\n\\# heading\n\n\\- item\n\n\\![link](/)"
     );
 }
 
@@ -96,8 +96,8 @@ fn inline_boundaries_intraword_delimiters_and_adjacent_code_spans() {
 #[test]
 fn links_empty_anchors_nested_media_and_destination_escaping() {
     assert_eq!(
-        md("<p><a href='/a(1)' title='Say \"hi\"'>go</a> <a href='/empty'></a> <a href='javascript:alert(1)'>safe</a></p>"),
-        "[go](/a\\(1\\) \"Say \\\"hi\\\"\") [](/empty) safe"
+        md("<p><a href='/a(1)' title='Say \"hi\"'>go</a> <a href='/b(unbalanced'>u</a> <a href='/empty'></a> <a href='javascript:alert(1)'>safe</a></p>"),
+        "[go](/a(1) \"Say \\\"hi\\\"\") [u](/b%28unbalanced) [](/empty) safe"
     );
     assert_eq!(
         md("<p><a href='/outer'>Watch <video src='/clip.mp4'></video></a></p>"),
@@ -490,4 +490,117 @@ fn leading_images_hoist_out_of_block_card_links_and_decorative_data_images_omit(
         data_imgs,
         "Movie Title\n\nComedy Action\n\n![Rating Badge](data:image/png;base64,AAAA) ![](https://cdn.test/poster.jpg)\n\n[![](data:image/gif;base64,R0lGODlhAQABAAAAACw=)](https://video.test/v/1)"
     );
+}
+
+#[test]
+fn mathml_namespaced_math_annotations_and_tex_images_emit_latex() {
+    // 1. KaTeX / MathML <annotation encoding="application/x-tex"> with aria-hidden duplicate.
+    let katex = md(
+        "<p>Point is <span class='katex'><span class='katex-mathml'><math><semantics><mrow><mn>1</mn><mi>/</mi><mn>72</mn></mrow><annotation encoding='application/x-tex'>1/72</annotation></semantics></math></span><span class='katex-html' aria-hidden='true'>1/72</span></span> inch.</p>",
+    );
+    assert_eq!(katex, "Point is $1/72$ inch.");
+
+    // 2. Presentation MathML without annotation converts to LaTeX (fractions, scripts, symbols).
+    let mml = md(
+        "<p><math><mfrac><mrow><mtext>d</mtext><mi>Q</mi></mrow><mrow><mtext>d</mtext><mi>θ</mi></mrow></mfrac><mo>=</mo><msub><mi>C</mi><mi>p</mi></msub></math></p>",
+    );
+    assert_eq!(mml, r"$\frac{\text{d}Q}{\text{d}\theta}={C}_{p}$");
+
+    // 3. XML-namespaced <mml:math> and <m:math> elements convert cleanly.
+    let prefixed = md(
+        "<p><mml:math><mml:mover accent='true'><mml:mi>X</mml:mi><mml:mo>¯</mml:mo></mml:mover></mml:math> and <m:math><m:msup><m:mn>2</m:mn><m:mn>8</m:mn></m:msup></m:math></p>",
+    );
+    assert_eq!(prefixed, r"$\overline{X}$ and ${2}^{8}$");
+
+    // 4. Display MathML emits $$...$$.
+    let display = md("<math display='block'><msqrt><mi>x</mi><mo>+</mo><mn>1</mn></msqrt></math>");
+    assert_eq!(display, r"$$\sqrt{x+1}$$");
+
+    // 5. Explicit LaTeX renderer images (CodeCogs, WordPress, mimeTeX, MediaWiki).
+    let imgs = md(
+        "<p><img src='https://latex.codecogs.com/gif.latex?W%20%5Cto%20e%20%5Cnu_e'> \
+         <img class='latex' alt='f: S^n \\rightarrow R^n' src='https://s0.wp.com/latex.php?latex=f'> \
+         <img src='https://math.example/cgi-bin/mimetex.cgi?a+b=c'> \
+         <img class='mwe-math-fallback-image-display' alt='E=mc^2' src='/math.svg'></p>",
+    );
+    assert_eq!(
+        imgs,
+        r"$W \to e \nu_e$ $f: S^n \rightarrow R^n$ $a+b=c$ $$E=mc^2$$"
+    );
+}
+
+#[test]
+fn author_tex_spans_preserve_text_percent_adjacent_inline_and_bare_environments() {
+    // `%` inside `\text{...}` is literal text, not a TeX comment.
+    let pct = md(r"<p>$$\begin{array}{c}\text{Bo4%} & 83.11\end{array}$$</p>");
+    assert_eq!(pct, r"$$\begin{array}{c}\text{Bo4%} & 83.11\end{array}$$");
+
+    // Adjacent inline spans `$a$$b$` close cleanly without misparsing `$$`.
+    let adj = md(r"<p>$a+b$$c+d$</p>");
+    assert_eq!(adj, "$a+b$<!-- -->$c+d$");
+
+    // Bare top-level `\begin{align}...\end{align}` wraps as display math.
+    let bare = md("<p>\\begin{align}\nx &= 1 \\\\\ny &= 2\n\\end{align}</p>");
+    assert_eq!(bare, r"$$\begin{align} x &= 1 \\ y &= 2 \end{align}$$");
+
+    // Ordinary bracketed citations and balanced URL parens never emit `\[...\]` or `\(...\)`.
+    let cite = md("<p>See [1] and <a href='https://ex.test/paper_(2005)'>ref</a>.</p>");
+    assert_eq!(cite, "See \\[1] and [ref](https://ex.test/paper_(2005)).");
+    assert!(!cite.contains("\\]"));
+    assert!(!cite.contains("\\("));
+}
+
+#[test]
+fn tables_preserve_rowspan_html_clean_cells_and_flatten_trivial_layout_boxes() {
+    // Non-empty rowspan > 1 preserves structure via clean HTML fallback without <colgroup>/<p>/<b> bloat.
+    let spanned = md("<table><colgroup><col><col></colgroup><tbody>\
+         <tr><td rowspan='2'><p><b>Group</b></p></td><td><p>A</p></td></tr>\
+         <tr><td><p>B</p></td></tr>\
+         </tbody></table>");
+    assert!(
+        spanned.contains("<table>")
+            && spanned.contains("<td rowspan=\"2\">Group</td>")
+            && !spanned.contains("<colgroup>")
+            && !spanned.contains("<p>")
+            && !spanned.contains("<b>"),
+        "spanned table should emit clean semantic HTML: {spanned}"
+    );
+
+    // Empty rowspan/colspan placeholder cells do not force HTML fallback.
+    let empty_span = md("<table><tbody>\
+         <tr><th colspan='2' rowspan='3'><img src='' alt=''></th></tr>\
+         <tr><th>Key</th><td>Val</td></tr>\
+         <tr><th>K2</th><td>V2</td></tr>\
+         </tbody></table>");
+    assert!(
+        !empty_span.contains("<table>") && empty_span.contains("| Key | Val |"),
+        "empty rowspan placeholder must not force HTML fallback: {empty_span}"
+    );
+
+    // Multi-line GFM cells collapse blank lines to spaces instead of injecting `<br><br>`.
+    let multiline = md("<table><thead><tr><th>Day</th><th>Event</th></tr></thead>\
+         <tbody><tr><td><p>Sunday</p><p>11:00 am</p></td><td>Worship</td></tr></tbody></table>");
+    assert_eq!(
+        multiline,
+        "| Day | Event |\n| --- | --- |\n| Sunday 11:00 am | Worship |"
+    );
+
+    // Trivial headless image-only and short 1x1 layout boxes flatten to plain blocks.
+    let layout = md(
+        "<table><tr><td><img src='/spacer.gif' alt=''></td><td><img src='/b.gif' alt='Ad'></td></tr></table>\
+         <table><tr><td>Recherche</td></tr></table>\
+         <table><tr><td>&nbsp;</td></tr></table>",
+    );
+    assert!(
+        !layout.contains("| --- |")
+            && layout.contains("Recherche")
+            && layout.contains("![Ad](/b.gif)"),
+        "trivial layout boxes must flatten without pipe table syntax: {layout}"
+    );
+
+    // Closed WAI-ARIA dialog (`role="dialog" aria-hidden="true"`) is suppressed.
+    let modal = md(
+        "<p>Visible article.</p><div role='dialog' aria-hidden='true'><p>Hidden modal</p></div>",
+    );
+    assert_eq!(modal, "Visible article.");
 }

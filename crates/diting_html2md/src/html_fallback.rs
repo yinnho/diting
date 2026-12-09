@@ -59,8 +59,15 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             }
             if matches!(tag, "td" | "th")
                 && ["rowspan", "colspan"].iter().any(|attr| {
-                    dom.attribute(node, attr)
-                        .is_some_and(|value| crate::table::needs_span_fallback(attr, value))
+                    dom.attribute(node, attr).is_some_and(|value| {
+                        crate::table::needs_span_fallback(
+                            dom,
+                            node,
+                            attr,
+                            value,
+                            limit.saturating_sub(depth),
+                        )
+                    })
                 })
             {
                 return true;
@@ -202,15 +209,25 @@ pub(crate) fn render<D: Dom + ?Sized>(
         keep_newlines: keep_source_lines,
         preformatted_code: options.preformatted_code,
         trailing_cr: false,
+        suppress_leading_space: false,
     };
     let mut output = String::new();
     let mut content = crate::content::Content::default();
     let mut table_modes = Vec::new();
+    // Each entry corresponds to an open `<td>`/`<th>` and records whether `<p>`
+    // elements inside that cell should be preserved (true when the cell has
+    // multiple `<p>` paragraphs, false for single-`<p>` cell wrappers).
+    let mut cell_keep_p: Vec<bool> = Vec::new();
     let mut picture_sources = Vec::new();
     let mut tasks = vec![Task::Node(root, depth, TextMode::Normal)];
     while let Some(task) = tasks.pop() {
         match task {
-            Task::Literal(value) => output.push_str(value),
+            Task::Literal(value) => {
+                if value == " " && output.ends_with([' ', '\n', '>']) {
+                    continue;
+                }
+                output.push_str(value);
+            }
             Task::EndTable => {
                 table_modes.pop();
             }
@@ -220,7 +237,9 @@ pub(crate) fn render<D: Dom + ?Sized>(
             Task::Fallback(label, before) => {
                 if content.mark() == before {
                     content.text(&label);
-                    output.push(' ');
+                    if !output.ends_with([' ', '\n', '>']) {
+                        output.push(' ');
+                    }
                     text_escaper.write(&label, &mut output, TextMode::Normal);
                     output.push(' ');
                 }
@@ -229,7 +248,13 @@ pub(crate) fn render<D: Dom + ?Sized>(
                 if tag == "a" {
                     in_link = false;
                 }
-                if matches!(tag.as_str(), "table" | "thead" | "tbody" | "tfoot" | "tr") {
+                if matches!(tag.as_str(), "td" | "th") {
+                    cell_keep_p.pop();
+                    while output.ends_with(' ') {
+                        output.pop();
+                    }
+                }
+                if matches!(tag.as_str(), "table" | "thead" | "tbody" | "tfoot") {
                     begin_html_line(&mut output);
                 }
                 output.push_str("</");
@@ -264,10 +289,19 @@ pub(crate) fn render<D: Dom + ?Sized>(
                 if let NodeKind::Element(tag) = dom.node_kind(node) {
                     let owns_boundaries = allowed(tag) && crate::structure::owns_boundaries(tag);
                     if !code && dom.has_block_layout(node) && !owns_boundaries {
-                        output.push_str("<div>");
-                        tasks.push(Task::Close("div".to_owned()));
+                        if !cell_keep_p.is_empty() {
+                            if !output.ends_with([' ', '\n', '>']) {
+                                output.push(' ');
+                            }
+                            tasks.push(Task::Literal(" "));
+                        } else {
+                            output.push_str("<div>");
+                            tasks.push(Task::Close("div".to_owned()));
+                        }
                     } else if !code && dom.has_text_boundary(node) && !owns_boundaries {
-                        output.push(' ');
+                        if !output.ends_with([' ', '\n', '>']) {
+                            output.push(' ');
+                        }
                         tasks.push(Task::Literal(" "));
                     }
                 }
@@ -305,7 +339,7 @@ pub(crate) fn render<D: Dom + ?Sized>(
                         "head" | "title" | "script" | "style" | "noscript" | "template",
                     )
                     | NodeKind::Other => {}
-                    NodeKind::Element("math") => {
+                    NodeKind::Element(tag) if crate::mathml::is_math_element(tag) => {
                         text_escaper.trailing_cr = false;
                         content.object();
                         for id in crate::anchors::within(dom, node, limit - depth, anchor_targets) {
@@ -313,7 +347,13 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                 output.push_str(&crate::anchors::markup(&id));
                             }
                         }
-                        output.push_str(&crate::mathml::render(dom, node, limit - depth));
+                        if let Some(tex) = crate::mathml::render_tex(dom, node, limit - depth) {
+                            for ch in tex.chars() {
+                                escape_character(ch, &mut output);
+                            }
+                        } else {
+                            output.push_str(&crate::mathml::render(dom, node, limit - depth));
+                        }
                     }
                     NodeKind::Element("input") => {
                         if let Some(value) = crate::form::input_text(dom, node) {
@@ -341,8 +381,25 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                 .push(crate::media::picture_source(dom, node, depth, limit));
                             tasks.push(Task::EndPicture);
                         }
+                        if matches!(tag, "colgroup" | "col") && !table_modes.is_empty() {
+                            continue;
+                        }
                         if tag == "img" {
+                            if let Some(tex) = crate::math::image_tex(dom, node) {
+                                content.object();
+                                for ch in tex.chars() {
+                                    escape_character(ch, &mut output);
+                                }
+                                continue;
+                            }
                             let label = crate::content::image_label(dom, node);
+                            let title = dom.attribute(node, "title");
+                            if !cell_keep_p.is_empty()
+                                && label.is_empty()
+                                && title.is_none_or(|t| t.trim().is_empty())
+                            {
+                                continue;
+                            }
                             let targets: Vec<_> = anchor_targets
                                 .targets(dom, node)
                                 .into_iter()
@@ -446,10 +503,38 @@ pub(crate) fn render<D: Dom + ?Sized>(
                         } else {
                             None
                         };
+                        let keep_p = cell_keep_p.last().copied().unwrap_or(true);
+                        let unwrapped_in_cell = !cell_keep_p.is_empty()
+                            && !code
+                            && (matches!(
+                                tag,
+                                "div"
+                                    | "span"
+                                    | "br"
+                                    | "b"
+                                    | "strong"
+                                    | "em"
+                                    | "i"
+                                    | "s"
+                                    | "strike"
+                                    | "del"
+                                    | "button"
+                                    | "center"
+                            ) || (tag == "p" && !keep_p));
                         let retained = if expanded && matches!(tag, "colgroup" | "col") {
                             None
                         } else if expanded {
                             Some("div")
+                        } else if unwrapped_in_cell {
+                            if matches!(tag, "p" | "div" | "br" | "center") {
+                                if !output.ends_with([' ', '\n', '>']) {
+                                    output.push(' ');
+                                }
+                                if tag != "br" {
+                                    tasks.push(Task::Literal(" "));
+                                }
+                            }
+                            None
                         } else if allowed(tag)
                             && (tag != "a" || (!in_link && link_href.is_some()))
                             && (tag != "span"
@@ -465,18 +550,19 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                 content.object();
                             }
                             in_link |= tag == "a";
+                            if matches!(tag, "td" | "th") {
+                                cell_keep_p.push(cell_has_multiple_paragraphs(
+                                    dom,
+                                    node,
+                                    limit.saturating_sub(depth),
+                                ));
+                                text_escaper.suppress_leading_space = true;
+                            } else {
+                                text_escaper.suppress_leading_space = false;
+                            }
                             if matches!(
                                 tag,
-                                "table"
-                                    | "thead"
-                                    | "tbody"
-                                    | "tfoot"
-                                    | "tr"
-                                    | "td"
-                                    | "th"
-                                    | "caption"
-                                    | "colgroup"
-                                    | "col"
+                                "table" | "thead" | "tbody" | "tfoot" | "tr" | "caption"
                             ) {
                                 begin_html_line(&mut output);
                             }
@@ -651,6 +737,7 @@ struct TextEscaper {
     keep_newlines: bool,
     preformatted_code: bool,
     trailing_cr: bool,
+    suppress_leading_space: bool,
 }
 
 impl TextEscaper {
@@ -669,11 +756,12 @@ impl TextEscaper {
                 ch
             };
             if !code && matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000c}') {
-                if !output.ends_with([' ', '\n']) {
+                if !self.suppress_leading_space && !output.ends_with([' ', '\n']) {
                     output.push(' ');
                 }
                 continue;
             }
+            self.suppress_leading_space = false;
             if self.keep_newlines && code && ch == '\n' {
                 output.push(ch);
             } else if code && self.inline_root && ch.is_ascii_punctuation() {
@@ -683,6 +771,41 @@ impl TextEscaper {
             }
         }
     }
+}
+
+fn cell_has_multiple_paragraphs<D: Dom + ?Sized>(
+    dom: &D,
+    cell: D::NodeId,
+    remaining_limit: usize,
+) -> bool {
+    let mut count = 0usize;
+    let mut stack = vec![(dom.children(cell), 1usize)];
+    let mut visits = 0usize;
+    while let Some((mut children, depth)) = stack.pop() {
+        if depth >= remaining_limit || visits > 512 {
+            continue;
+        }
+        let Some(node) = children.next() else {
+            continue;
+        };
+        stack.push((children, depth));
+        visits += 1;
+        if let NodeKind::Element(tag) = dom.node_kind(node) {
+            if tag == "table"
+                || matches!(tag, "head" | "script" | "style" | "noscript" | "template")
+            {
+                continue;
+            }
+            if tag == "p" {
+                count += 1;
+                if count >= 4 {
+                    return true;
+                }
+            }
+            stack.push((dom.children(node), depth + 1));
+        }
+    }
+    false
 }
 
 fn begin_html_line(output: &mut String) {

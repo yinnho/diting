@@ -383,7 +383,11 @@ impl<Id: Copy> Table<Id> {
             }
             visible_rows.push(row_cells);
         }
-        if visible_rows.is_empty() {
+        if visible_rows.is_empty()
+            || visible_rows
+                .iter()
+                .all(|row| row.iter().all(|c| c.trim().is_empty()))
+        {
             return (None, None);
         }
         // Split-header grid wrappers often keep a blank `<tbody><tr><td></td>…</tr></tbody>`
@@ -420,6 +424,24 @@ impl<Id: Copy> Table<Id> {
             return (None, Some(output.into()));
         }
         let flushed_prev = pending.take().map(PendingTableHeader::into_output);
+        if !has_header && is_trivial_headless_layout_table(&visible_rows, separators.len()) {
+            let mut flat = String::new();
+            for row in visible_rows {
+                for cell in row {
+                    let trimmed = cell.trim();
+                    if !trimmed.is_empty() {
+                        if !flat.is_empty() {
+                            flat.push_str("\n\n");
+                        }
+                        flat.push_str(trimmed);
+                    }
+                }
+            }
+            if flat.is_empty() {
+                return (flushed_prev, None);
+            }
+            return (flushed_prev, Some(flat.into()));
+        }
         let mut output = String::new();
         if !has_header {
             output.push('|');
@@ -441,17 +463,148 @@ impl<Id: Copy> Table<Id> {
     }
 }
 
+fn is_trivial_headless_layout_table(rows: &[Vec<String>], num_cols: usize) -> bool {
+    if rows.is_empty() || num_cols == 0 {
+        return true;
+    }
+    // Single-cell (1x1) headless layout box with short chrome/label text.
+    if rows.len() == 1 && num_cols == 1 {
+        let cell = rows[0].first().map_or("", String::as_str).trim();
+        if cell.chars().count() <= 120 {
+            return true;
+        }
+    }
+    // Headless table whose every non-empty cell contains only images or
+    // image-only links (banners, spacer grids, ad strips).
+    rows.iter().all(|row| {
+        row.iter().all(|cell| {
+            let trimmed = cell.trim();
+            trimmed.is_empty() || is_image_only_cell(trimmed)
+        })
+    })
+}
+
+fn is_image_only_cell(s: &str) -> bool {
+    let mut rest = s;
+    let mut saw_img = false;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if trimmed.len() != rest.len() {
+            rest = trimmed;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<br>") {
+            rest = after;
+            continue;
+        }
+        if let Some(end) = skip_md_image_or_image_link(rest) {
+            saw_img = true;
+            rest = &rest[end..];
+            continue;
+        }
+        return false;
+    }
+    saw_img
+}
+
+fn skip_md_image_or_image_link(s: &str) -> Option<usize> {
+    if s.starts_with("![") {
+        return skip_bracket_paren(s, 1);
+    }
+    if s.starts_with("[![") {
+        let img_end = skip_bracket_paren(s, 2)?;
+        let bytes = s.as_bytes();
+        let mut i = img_end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b']') || bytes.get(i + 1) != Some(&b'(') {
+            return None;
+        }
+        return skip_paren_group(s, i + 1);
+    }
+    None
+}
+
+fn skip_bracket_paren(s: &str, bracket_start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(bracket_start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = bracket_start + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if depth != 0 || bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    skip_paren_group(s, i)
+}
+
+fn skip_paren_group(s: &str, open_paren: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let mut i = open_paren + 1;
+    let mut depth = 1usize;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                in_quote = !in_quote;
+                i += 1;
+            }
+            b'(' if !in_quote => {
+                depth += 1;
+                i += 1;
+            }
+            b')' if !in_quote => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn write_row_cells(output: &mut String, row_cells: Vec<String>) {
     output.push('|');
     // GFM supplies missing trailing cells. Keeping short rows short
     // avoids expanding sparse input to rows * header width bytes.
     for cell in row_cells {
         output.push(' ');
-        for (line, text) in cell.split('\n').enumerate() {
-            if line > 0 {
-                output.push_str("<br>");
+        let mut emitted_line = false;
+        for line in cell.split('\n') {
+            let trimmed = line.trim_matches(is_space);
+            if trimmed.is_empty() {
+                continue;
             }
-            for ch in text.trim_end_matches(is_space).chars() {
+            if emitted_line {
+                output.push(' ');
+            }
+            emitted_line = true;
+            for ch in trimmed.chars() {
                 if ch == '|' {
                     // GFM removes this escape before parsing inline
                     // content, including code spans and link URLs.
@@ -531,7 +684,7 @@ pub(crate) fn is_empty_colspan_or_aux_thead_row<D: Dom + ?Sized>(
         .all(|cell| !cell_has_perceptible_content(dom, cell, cell_limit, row_aria_hidden))
 }
 
-fn cell_has_perceptible_content<D: Dom + ?Sized>(
+pub(crate) fn cell_has_perceptible_content<D: Dom + ?Sized>(
     dom: &D,
     cell: D::NodeId,
     remaining_limit: usize,
@@ -561,7 +714,7 @@ fn cell_has_perceptible_content<D: Dom + ?Sized>(
         }
         match dom.node_kind(node) {
             NodeKind::Text(text) => {
-                if !text.chars().all(is_space) {
+                if !text.chars().all(char::is_whitespace) {
                     return true;
                 }
             }
@@ -572,10 +725,20 @@ fn cell_has_perceptible_content<D: Dom + ?Sized>(
                     || dom
                         .attribute(node, "aria-hidden")
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-                if matches!(
-                    tag,
-                    "img" | "math" | "hr" | "iframe" | "video" | "audio" | "select" | "textarea"
-                ) {
+                if tag == "img" {
+                    if !crate::content::image_label(dom, node).is_empty()
+                        || crate::media::source(dom, node, None).is_some()
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                if crate::mathml::is_math_element(tag)
+                    || matches!(
+                        tag,
+                        "hr" | "iframe" | "video" | "audio" | "select" | "textarea"
+                    )
+                {
                     return true;
                 }
                 if tag == "input" && crate::form::input_text(dom, node).is_some() {
@@ -625,10 +788,26 @@ pub(crate) fn has_cell_span(name: &str, value: &str) -> bool {
     count > 1 || (name == "rowspan" && count == 0)
 }
 
-/// True when a `colspan` / `rowspan` attribute cannot be expanded into a
-/// bounded 2D GFM pipe grid (`rowspan="0"` or span above cap).
-pub(crate) fn needs_span_fallback(name: &str, value: &str) -> bool {
-    parse_cell_span(name, Some(value)).is_none()
+/// True when a `colspan` / `rowspan` attribute cannot be faithfully flattened
+/// into a GFM pipe grid (`rowspan="0"`, non-empty `rowspan > 1`, non-empty
+/// `colspan > 2`, or `colspan` above cap).
+pub(crate) fn needs_span_fallback<D: Dom + ?Sized>(
+    dom: &D,
+    cell: D::NodeId,
+    name: &str,
+    value: &str,
+    remaining_limit: usize,
+) -> bool {
+    let Some(count) = parse_span_digits(value) else {
+        return false;
+    };
+    let count = count as usize;
+    if name == "rowspan" {
+        count == 0 || (count > 1 && cell_has_perceptible_content(dom, cell, remaining_limit, false))
+    } else {
+        count > MAX_PIPE_COLSPAN
+            || (count > 2 && cell_has_perceptible_content(dom, cell, remaining_limit, false))
+    }
 }
 
 fn parse_cell_span(name: &str, value: Option<&str>) -> Option<usize> {

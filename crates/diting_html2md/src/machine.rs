@@ -353,10 +353,17 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             }
         }
         match tag {
-            "math" => {
+            t if crate::mathml::is_math_element(t) => {
                 self.emit_anchors_within(node, self.options.max_depth - depth);
-                let markup = crate::mathml::render(self.dom, node, self.options.max_depth - depth);
-                self.writer().inline_html(&markup);
+                if let Some(tex) =
+                    crate::mathml::render_tex(self.dom, node, self.options.max_depth - depth)
+                {
+                    self.writer().raw_math(&tex);
+                } else {
+                    let markup =
+                        crate::mathml::render(self.dom, node, self.options.max_depth - depth);
+                    self.writer().inline_html(&markup);
+                }
                 return;
             }
             "head" | "script" | "style" | "noscript" | "template" | "title" => return,
@@ -453,6 +460,10 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 self.tasks.push(Task::EndPicture);
             }
             "img" => {
+                if let Some(tex) = crate::math::image_tex(self.dom, node) {
+                    self.writer().raw_math(&tex);
+                    return;
+                }
                 let alt = crate::content::image_label(self.dom, node);
                 let title = self.dom.attribute(node, "title");
                 let pic_src = self.picture_sources.last().copied().flatten();
@@ -1081,28 +1092,29 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                         {
                             continue;
                         }
-                        if matches!(
-                            tag,
-                            "a" | "table"
-                                | "ul"
-                                | "ol"
-                                | "dl"
-                                | "blockquote"
-                                | "pre"
-                                | "hr"
-                                | "form"
-                                | "details"
-                                | "fieldset"
-                                | "iframe"
-                                | "video"
-                                | "audio"
-                                | "select"
-                                | "textarea"
-                                | "input"
-                                | "button"
-                                | "canvas"
-                                | "math"
-                        ) {
+                        if crate::mathml::is_math_element(tag)
+                            || matches!(
+                                tag,
+                                "a" | "table"
+                                    | "ul"
+                                    | "ol"
+                                    | "dl"
+                                    | "blockquote"
+                                    | "pre"
+                                    | "hr"
+                                    | "form"
+                                    | "details"
+                                    | "fieldset"
+                                    | "iframe"
+                                    | "video"
+                                    | "audio"
+                                    | "select"
+                                    | "textarea"
+                                    | "input"
+                                    | "button"
+                                    | "canvas"
+                            )
+                        {
                             return false;
                         }
                         if !saw_visible && matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {

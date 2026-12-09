@@ -22,6 +22,7 @@ struct Stats {
     text: usize,
     link: usize,
     code: bool,
+    math: bool,
 }
 
 struct Frame<'a, N> {
@@ -87,6 +88,7 @@ where
                 up.stats.text += done.stats.text;
                 up.stats.link += done.stats.link;
                 up.stats.code |= done.stats.code;
+                up.stats.math |= done.stats.math;
             }
             continue;
         };
@@ -100,6 +102,10 @@ where
                 }
             }
             NodeKind::Element(tag) => {
+                if crate::visibility::is_hidden_aria_dialog(dom, child) {
+                    pruned.insert(child);
+                    continue;
+                }
                 let in_article = stack.iter().any(|f| matches!(f.tag, "article" | "main"));
                 if strip_chrome && is_chrome_landmark(dom, child, tag, in_article) {
                     pruned.insert(child);
@@ -117,6 +123,7 @@ where
                 parent.insert(child, stack.last().expect("frame").node);
                 let stats = Stats {
                     code: matches!(tag, "pre" | "code"),
+                    math: crate::mathml::is_math_element(tag),
                     ..Stats::default()
                 };
                 stack.push(Frame {
@@ -179,11 +186,17 @@ where
                     | "form"
                     | "li"
             );
-            if candidate && s.text > 0 && !s.code {
+            if candidate && s.text > 0 && !s.code && !s.math {
                 let free = s.text - s.link;
                 let dense = s.link * 100 >= s.text * LINK_DENSE_PERCENT;
                 let list_like = matches!(tag, "ul" | "ol") && dense && s.text >= 20;
-                if (dense && free < LINK_DENSE_MAX_FREE_CHARS && s.text >= 12) || list_like {
+                // Large link-directory / navbox tables (>= 60% anchor text) are
+                // navigation indexes rather than prose data tables.
+                let link_table = tag == "table" && s.link * 100 >= s.text * 60 && s.text >= 100;
+                if (dense && free < LINK_DENSE_MAX_FREE_CHARS && s.text >= 12)
+                    || list_like
+                    || link_table
+                {
                     pruned.insert(child);
                     continue;
                 }
