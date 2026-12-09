@@ -516,10 +516,25 @@ unsafe extern "C" fn cb_eh_parent(info: *const FunctionCallbackInfo) {
     if get_prop(scope, tobj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
         && get_prop(scope, tobj, "_iframeEl").is_some_and(|v| !v.is_undefined())
     {
-        if let Some(dv) = get_prop(scope, tobj, "defaultView") {
-            if dv.boolean_value(scope) && !dv.strict_equals(global.into()) && !is_load {
-                rv.set(dv);
-                return;
+        if !is_load {
+            if let Some(el) = get_prop(scope, tobj, "_iframeEl")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(w) = get_prop(scope, el, "_iframeWin")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, w);
+                    if !et.strict_equals(global.into()) {
+                        rv.set(et.into());
+                        return;
+                    }
+                }
+            }
+            if let Some(dv) = get_prop(scope, tobj, "defaultView") {
+                if dv.boolean_value(scope) && !dv.strict_equals(global.into()) {
+                    rv.set(dv);
+                    return;
+                }
             }
         }
         rv.set(v8::null(scope).into());

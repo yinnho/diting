@@ -62,7 +62,7 @@ fn end_srcdoc_inflight(
     }
 }
 
-fn dispatch_script_event(
+pub(super) fn dispatch_script_event(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     script_el: Local<'_, v8::Object>,
@@ -137,7 +137,9 @@ fn finish_srcdoc(
                 }
             }
             if is_seq_live(scope, el, seq) {
-                dispatch_frame_event(scope, ev_ctor, win, "load", false);
+                let win_et =
+                    super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
+                dispatch_frame_event(scope, ev_ctor, win_et, "load", false);
             }
         }
         super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved_inc);
@@ -269,7 +271,7 @@ fn iframe_promise_reject<'s>(
 /// mode, `this === undefined`, `document.currentScript === null`, `import.meta`,
 /// `export`, and async `import(...)` support (HTML §4.12.1.1).
 #[allow(clippy::too_many_arguments)]
-fn eval_module_in_frame<'s>(
+pub(super) fn eval_module_in_frame<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     slot: i32,
@@ -436,13 +438,22 @@ fn eval_module_in_frame<'s>(
     tag_desc.set_configurable(false);
     let _ = exports_obj.define_property(scope, sym_tag.into(), &tag_desc);
 
+    let win_view = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let bind_win_method = |sc: &mut v8::PinScope<'s, '_>, name: &str| -> Local<'s, v8::Value> {
         let Some(v) = get_prop(sc, win, name) else {
             return undef;
         };
         if let Ok(f) = Local::<v8::Function>::try_from(v) {
-            if let Some(bound) = call_method(sc, f.into(), "bind", &[win.into()]) {
+            let recv: Local<v8::Value> = if matches!(
+                name,
+                "addEventListener" | "removeEventListener" | "dispatchEvent"
+            ) {
+                win_view.into()
+            } else {
+                win.into()
+            };
+            if let Some(bound) = call_method(sc, f.into(), "bind", &[recv]) {
                 return bound;
             }
         }
@@ -453,7 +464,7 @@ fn eval_module_in_frame<'s>(
         Vec::with_capacity(IFRAME_MOD_BINDINGS.len() + extra_names.len() + 3);
     for &p in IFRAME_MOD_BINDINGS {
         let val = match p {
-            "window" | "self" | "globalThis" | "frames" => win.into(),
+            "window" | "self" | "globalThis" | "frames" => win_view.into(),
             "document" => doc.into(),
             "parent" => get_prop(scope, win, "parent")
                 .filter(|v| v.boolean_value(scope))
@@ -482,7 +493,9 @@ fn eval_module_in_frame<'s>(
     let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());
     let nl: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, doc, "_currentScript", nl);
-    set_prop(scope, win, "frameElement", el.into());
+    if !super::iframe_nav_d1n::is_sandboxed_opaque(scope, el) {
+        set_prop(scope, win, "frameElement", el.into());
+    }
     let run_promise = {
         v8::tc_scope!(let tc, scope);
         let res = async_fn.call(tc, undef, &call_args);
@@ -504,7 +517,7 @@ fn eval_module_in_frame<'s>(
     run_promise
 }
 
-fn attach_iframe_module_error_handler<'s>(
+pub(super) fn attach_iframe_module_error_handler<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     promise_val: Local<'s, v8::Value>,
     s_el: Option<Local<'_, v8::Object>>,
@@ -529,7 +542,7 @@ fn attach_iframe_module_error_handler<'s>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_in_frame(
+pub(super) fn eval_in_frame(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -544,9 +557,13 @@ fn eval_in_frame(
     }
     let code_s = v8_str(scope, code);
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
+    let prev_wa = get_prop(scope, doc, "_writeAnchor").unwrap_or_else(|| v8::null(scope).into());
     let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());
     set_prop(scope, doc, "_currentScript", current_script);
-    set_prop(scope, win, "frameElement", el.into());
+    set_prop(scope, doc, "_writeAnchor", current_script);
+    if !super::iframe_nav_d1n::is_sandboxed_opaque(scope, el) {
+        set_prop(scope, win, "frameElement", el.into());
+    }
     let caught = {
         v8::tc_scope!(let tc, scope);
         let _ = super::iframe_win_d1n::eval_code_in_iframe_window(tc, global, win, code_s.into());
@@ -559,6 +576,7 @@ fn eval_in_frame(
         }
     };
     set_prop(scope, doc, "_currentScript", prev_cs);
+    set_prop(scope, doc, "_writeAnchor", prev_wa);
     super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved_inc);
     if let Some(e) = caught {
         if get_prop(scope, global, "__diting_reportUncaughtError").is_some_and(|v| v.is_function())
@@ -603,7 +621,7 @@ fn run_srcdoc_step(
         .get_index(scope, 6)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let slen = get_prop(scope, scripts, "length")
+    let mut slen = get_prop(scope, scripts, "length")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
     let mut idx = rctx
@@ -626,10 +644,25 @@ fn run_srcdoc_step(
         else {
             continue;
         };
+        if get_prop(scope, s, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
         let ty = call_method(scope, s, "getAttribute", &[k_type.into()])
             .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "text/javascript".to_string());
+        if ty == "importmap" {
+            let tr = v8::Boolean::new(scope, true);
+            set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
+            let tc_str = get_prop(scope, s, "textContent")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            super::iframe_scripts_d1l::register_iframe_import_map(scope, doc, &base, &tc_str);
+            continue;
+        }
         if !matches!(
             ty.as_str(),
             "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
@@ -642,6 +675,8 @@ fn run_srcdoc_step(
         {
             continue;
         }
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
         let is_mod = ty == "module";
         let src_attr = call_method(scope, s, "getAttribute", &[k_src.into()])
             .filter(|v| v.boolean_value(scope))
@@ -671,6 +706,11 @@ fn run_srcdoc_step(
                 continue;
             }
             eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc_str);
+            if super::iframe_scripts_d1l::splice_pending_written_scripts(scope, doc, scripts, idx) {
+                slen = get_prop(scope, scripts, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(slen);
+            }
             continue;
         };
         let abs = {
@@ -875,13 +915,15 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
                 }
             }
         }
-        let scripts: Local<v8::Value> = get_prop(scope, doc, "_root")
+        let raw_scripts: Local<v8::Value> = get_prop(scope, doc, "_root")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|r| {
                 let sel = v8_str(scope, "script");
                 call_method(scope, r, "querySelectorAll", &[sel.into()])
             })
             .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+        let scripts: Local<v8::Value> =
+            super::iframe_scripts_d1l::order_iframe_scripts(scope, raw_scripts).into();
 
         let rctx = v8::Array::new(scope, 10);
         let k1 = v8::Integer::new(scope, 1);
@@ -1141,7 +1183,10 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             let base_u = base_v.to_rust_string_lossy(scope);
-            let resolved = resolve_iframe_module_url(&raw_spec, &base_u);
+            let resolved = super::iframe_scripts_d1l::resolve_iframe_import_map_spec(
+                scope, doc, &raw_spec, &base_u,
+            )
+            .unwrap_or_else(|| resolve_iframe_module_url(&raw_spec, &base_u));
             if let Some(mc) = get_prop(scope, win, "_iframeModCache")
                 .and_then(|v| Local::<v8::Map>::try_from(v).ok())
             {
@@ -1369,6 +1414,16 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
             {
                 dispatch_script_event(scope, global, s, "load");
             }
+        }
+        // 10/11: dynamic iframe `<script src>` fetch resolved / failed
+        10 | 11 => {
+            super::iframe_scripts_d1l::handle_dyn_iframe_script_fetch(
+                scope,
+                global,
+                ctx,
+                args.get(0),
+                kind == 11,
+            );
         }
         _ => {}
     }

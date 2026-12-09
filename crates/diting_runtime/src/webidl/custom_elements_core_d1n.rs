@@ -315,22 +315,32 @@ pub(super) fn ce_get_binding<'s>(
     let Ok(nobj) = Local::<v8::Object>::try_from(node) else {
         return win_ce;
     };
+    if let Some(doc_cer) =
+        get_prop(scope, nobj, "_customElementRegistry").filter(|v| v.is_object() && !v.is_null())
+    {
+        return doc_cer;
+    }
+    let fallback_ce = get_prop(scope, nobj, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|od| get_prop(scope, od, "_customElementRegistry"))
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or(win_ce);
     let Some(nid_v) = get_prop(scope, nobj, "_nid").filter(|v| !v.is_null_or_undefined()) else {
-        return win_ce;
+        return fallback_ce;
     };
     let binds_ever = get_state(scope, slot)
         .and_then(|st| st.get_index(scope, ST_BINDS_EVER))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
     if !binds_ever {
-        return win_ce;
+        return fallback_ce;
     }
     let cmd = v8_str(scope, "ce_bind_query");
     let r = call_global(scope, global, "_dom", &[cmd.into(), nid_v])
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0) as i64;
     if r < 0 {
-        return win_ce;
+        return fallback_ce;
     }
     if r == 0 {
         return v8::null(scope).into();

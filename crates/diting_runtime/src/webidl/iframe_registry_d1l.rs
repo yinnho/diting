@@ -680,7 +680,15 @@ unsafe extern "C" fn cb_prune_removed_frames(info: *const FunctionCallbackInfo) 
             let sv = v8::Integer::new(scope, next_seq);
             super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeLoadSeq", sv.into());
             let nv = v8::null(scope);
+            if let Some(old_win) =
+                get_prop(scope, f, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                super::websocket_d1k::close_iframe_owned_websockets(scope, old_win);
+            }
             super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeLoadUrl", nv.into());
+            super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeWinProxy", nv.into());
+            super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeWin", nv.into());
+            super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeDoc", nv.into());
             changed = true;
             if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
                 let dk = v8_str(scope, "detached");
