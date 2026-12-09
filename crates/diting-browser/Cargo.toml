@@ -100,7 +100,7 @@ sha2 = "0.11"
 # Vendored png 0.18.1 (#42 ④) — the product face's PNG encode/decode;
 # JPEG re-encode goes through diting_layout::image's house encoder.
 diting_png = { path = "../diting_png", optional = true }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # --- CDP bridge: `Emulation.setLocaleOverride` reads a locale tag with the
 # parser Chrome's inspector uses (cdp/emulation.rs `locale_tag`). Already
