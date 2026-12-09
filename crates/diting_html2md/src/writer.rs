@@ -134,9 +134,13 @@ impl<'a> Writer<'a> {
             return;
         }
         self.last_link = self.last_link.max(serial);
-        let mut out = String::with_capacity(label.len() + href.len() + 8);
+        let (leading_images, link_label) = split_leading_card_images(label);
+        for img in leading_images {
+            self.block(img.to_owned().into(), 2, 2);
+        }
+        let mut out = String::with_capacity(link_label.len() + href.len() + 8);
         out.push('[');
-        out.push_str(label);
+        out.push_str(link_label);
         out.push_str("](");
         destination(&mut out, href, title);
         out.push(')');
@@ -924,4 +928,99 @@ fn clean_attribute(value: &str) -> impl Iterator<Item = char> + '_ {
         .filter(|word| !word.is_empty())
         .enumerate()
         .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+}
+
+/// Parse one CommonMark inline image (`![alt](dest)` / `![alt](dest "title")`)
+/// at the start of `s`, returning the byte offset immediately after the closing
+/// `)`. Escaped characters, balanced parentheses, and quoted titles are honored.
+fn parse_leading_md_image(s: &str) -> Option<usize> {
+    if !s.starts_with("![") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 2usize;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 || bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    i += 1;
+    let mut paren_depth = 1usize;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                in_quote = !in_quote;
+                i += 1;
+            }
+            b'(' if !in_quote => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' if !in_quote => {
+                paren_depth -= 1;
+                i += 1;
+                if paren_depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Split leading Markdown image(s) off the start of a multi-segment block card
+/// link label so the hoisted image(s) sit as standalone blocks right before a
+/// clean, non-nested `[text...](href)` link. Image-only labels (no remaining
+/// text) and text-first labels (e.g. `[12<br>![Poster](...)<br>Title]`) stay
+/// untouched.
+fn split_leading_card_images(label: &str) -> (Vec<&str>, &str) {
+    let mut imgs = Vec::new();
+    let mut rest = label;
+    while let Some(end) = parse_leading_md_image(rest) {
+        let img = &rest[..end];
+        let mut after = &rest[end..];
+        let mut had_sep = false;
+        loop {
+            let trimmed = after.trim_start_matches(is_space);
+            if trimmed.len() != after.len() {
+                had_sep = true;
+                after = trimmed;
+            }
+            if let Some(stripped) = after.strip_prefix("<br>") {
+                had_sep = true;
+                after = stripped;
+                continue;
+            }
+            break;
+        }
+        imgs.push(img);
+        rest = after;
+        if !had_sep {
+            break;
+        }
+    }
+    if imgs.is_empty() || rest.is_empty() {
+        (Vec::new(), label)
+    } else {
+        (imgs, rest)
+    }
 }

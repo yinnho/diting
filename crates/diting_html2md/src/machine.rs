@@ -457,7 +457,19 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 let title = self.dom.attribute(node, "title");
                 let pic_src = self.picture_sources.last().copied().flatten();
                 if let Some(src) = crate::media::source(self.dom, node, pic_src) {
-                    self.writer().image(alt, src, title);
+                    // HTML5 §4.8.4.4.4: purely decorative inline `data:image/`
+                    // icons or 1x1 spacers with empty alt text and no title
+                    // carry neither a fetchable URL nor textual semantics;
+                    // omitting them matches unlabeled inline `<svg>` handling
+                    // and avoids dumping raw SVG XML / base64 into text flow.
+                    let s = src.trim_start();
+                    let decorative_data_uri = alt.is_empty()
+                        && title.is_none_or(|t| t.trim().is_empty())
+                        && s.len() >= 11
+                        && s.as_bytes()[..11].eq_ignore_ascii_case(b"data:image/");
+                    if !decorative_data_uri {
+                        self.writer().image(alt, src, title);
+                    }
                 } else {
                     // A failed or absent resource must not erase its textual
                     // alternative, especially when it is a link's only label.
@@ -987,11 +999,21 @@ fn subtree_has_block<D: Dom + ?Sized>(dom: &D, root: D::NodeId, limit: usize) ->
 }
 
 /// HTML5 §4.5.1 allows `<a>` to wrap flow/block content (cards containing
-/// images, headings, badges, and paragraphs). Returns `true` when `root`
-/// wraps at least two block-delimited visible **text** segments without nested
-/// complex containers (`table`, lists, `pre`, `blockquote`, forms, nested links,
-/// or referenced anchor targets), so the converter emits a single CommonMark
-/// `[...<br>...](href)` link instead of exploding one `<a>` into N duplicates.
+/// images, badges, headings, and generic `<div>`/`<p>` containers). Returns
+/// `true` when `root` wraps at least two block-delimited visible **text**
+/// segments without nested complex Markdown containers (`table`, lists, `pre`,
+/// `blockquote`, `hr`, forms, nested links, or referenced anchor targets), so
+/// the converter emits a single CommonMark `[...<br>...](href)` link instead of
+/// exploding one `<a>` into N duplicates.
+///
+/// CommonMark §4.2 + §6.5: when a card link **leads** with a heading
+/// (`<h1>`–`<h6>` before any preceding visible badge text or media outside the
+/// heading, e.g. `<a href="..."><h3>Title</h3><p>Description</p></a>`), return
+/// `false` so the converter preserves the leading ATX heading hierarchy
+/// (`### [Title](href)`) and subordinate paragraphs rather than flattening them
+/// into `<br>` text. By contrast, media tiles that place leading badges/posters
+/// ahead of a title heading (`<div>12</div><div><img></div><h3>Title</h3>`)
+/// stay a single card link so leading badges are not orphaned before the title.
 ///
 /// Requiring at least two distinct text segments (rather than counting a lone
 /// `<img>` as the second segment) preserves standalone image links
@@ -1017,6 +1039,7 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
     let mut has_block = false;
     let mut text_segments = 0usize;
     let mut in_text_segment = false;
+    let mut saw_visible = false;
 
     while let Some(frame) = stack.pop() {
         match frame {
@@ -1037,9 +1060,12 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                 }
                 match dom.node_kind(node) {
                     NodeKind::Text(text) => {
-                        if text.chars().any(|ch| !crate::writer::is_space(ch)) && !in_text_segment {
-                            text_segments += 1;
-                            in_text_segment = true;
+                        if text.chars().any(|ch| !crate::writer::is_space(ch)) {
+                            saw_visible = true;
+                            if !in_text_segment {
+                                text_segments += 1;
+                                in_text_segment = true;
+                            }
                         }
                     }
                     NodeKind::Element(tag) => {
@@ -1074,6 +1100,9 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                         ) {
                             return false;
                         }
+                        if !saw_visible && matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                            return false;
+                        }
                         if tag == "br" {
                             has_block = true;
                             in_text_segment = false;
@@ -1086,6 +1115,19 @@ fn subtree_is_block_card_link<D: Dom + ?Sized>(
                             stack.push(Frame::ExitBlock);
                         }
                         if tag == "img" {
+                            let alt = crate::content::image_label(dom, node);
+                            let title = dom.attribute(node, "title");
+                            let src = crate::media::source(dom, node, None);
+                            let decorative_data_uri = alt.is_empty()
+                                && title.is_none_or(|t| t.trim().is_empty())
+                                && src.is_some_and(|s| {
+                                    let s = s.trim_start();
+                                    s.len() >= 11
+                                        && s.as_bytes()[..11].eq_ignore_ascii_case(b"data:image/")
+                                });
+                            if !decorative_data_uri && (src.is_some() || !alt.is_empty()) {
+                                saw_visible = true;
+                            }
                             continue;
                         }
                         stack.push(Frame::Children(dom.children(node), depth + 1));

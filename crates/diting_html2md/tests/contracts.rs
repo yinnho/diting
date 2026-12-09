@@ -346,7 +346,7 @@ fn html5_block_card_links_stay_single_link_with_br_separators() {
             <div><img src='https://ex.test/play.svg' alt=''></div>\
          </a>\
          <a href='https://ex.test/show/2' title='Second'>\
-            <h3>Second Show</h3>\
+            <div>Second Show</div>\
             <p>More details</p>\
          </a>");
     assert_eq!(
@@ -355,10 +355,21 @@ fn html5_block_card_links_stay_single_link_with_br_separators() {
          [Second Show<br>More details](https://ex.test/show/2 \"Second\")"
     );
 
-    // Single-heading wrapper keeps ATX heading syntax instead of flattening.
+    // CommonMark §4.2 + §6.5: heading-led `<a>` wrappers (both standalone and
+    // multi-block cards) preserve ATX heading syntax instead of flattening.
     assert_eq!(
         md("<a href='/post'><div><h2>Standalone Heading</h2></div></a>"),
         "## [Standalone Heading](/post)"
+    );
+    assert_eq!(
+        md("<a href='https://ex.test/ext/1'>\
+                <h3><img src='https://ex.test/icon.png' alt='Ext'> Extension Title</h3>\
+                <p>ext_key / by Author</p>\
+                <p>v2.0.0 • 09 Dec 2026</p>\
+            </a>"),
+        "### [![Ext](https://ex.test/icon.png) Extension Title](https://ex.test/ext/1)\n\n\
+         [ext\\_key / by Author](https://ex.test/ext/1)\n\n\
+         [v2.0.0 • 09 Dec 2026](https://ex.test/ext/1)"
     );
 
     // Inline phrasing links remain untouched.
@@ -426,5 +437,54 @@ fn single_badge_plus_labeled_image_card_link_preserves_standalone_image_link() {
     assert_eq!(
         banner,
         "[Now Available](https://ex.test/game/1)\n\n[![Fire Emblem: Fortune](https://ex.test/banner.webp)](https://ex.test/game/1)"
+    );
+}
+
+#[test]
+fn leading_images_hoist_out_of_block_card_links_and_decorative_data_images_omit() {
+    // 1. Block card link starting with a thumbnail image (`<br>` separator) hoists
+    //    the image above a clean, non-nested CommonMark `[...](href)` link.
+    let event_card = md("<ul><li><a href='https://tickets.test/event/1'>\
+            <div><img src='https://cdn.test/show.webp' alt=''></div>\
+            <div>Tuesday, Dec 8 at 9:00 PM</div>\
+            <div>Frequency Of Love Tour</div>\
+            <div>YouTube Theater, Inglewood, CA</div>\
+        </a></li></ul>");
+    assert_eq!(
+        event_card,
+        "- ![](https://cdn.test/show.webp)\n\n  [Tuesday, Dec 8 at 9:00 PM<br>Frequency Of Love Tour<br>YouTube Theater, Inglewood, CA](https://tickets.test/event/1)"
+    );
+
+    // 2. Block card link starting with an inline icon image followed by space + text
+    //    blocks hoists the labeled icon without breaking the outer link.
+    let ext_card = md("<a href='https://ext.test/extension/json'>\
+            <div><img src='https://ext.test/icon.svg' alt='JSON Editor'> JSON Editor</div>\
+            <div>bw_jsoneditor / by Author</div>\
+            <div>v2.2.0 • 08 Dec 2026</div>\
+        </a>");
+    assert_eq!(
+        ext_card,
+        "![JSON Editor](https://ext.test/icon.svg)\n\n[JSON Editor<br>bw\\_jsoneditor / by Author<br>v2.2.0 • 08 Dec 2026](https://ext.test/extension/json)"
+    );
+
+    // 3. Standalone image-only link stays wrapped as `[![Alt](img)](href)`.
+    assert_eq!(
+        md("<a href='https://ex.test/logo'><img src='https://ex.test/logo.png' alt='Logo'></a>"),
+        "[![Logo](https://ex.test/logo.png)](https://ex.test/logo)"
+    );
+
+    // 4. HTML5 §4.8.4.4.4: purely decorative empty-alt `data:image/` icons/spacers
+    //    are omitted, while labeled `data:image/` images and remote images stay.
+    let data_imgs = md("<div>\
+            <p>Movie Title</p>\
+            <img src=\"data:image/svg+xml,%3csvg%20width='16'%3e%3c/svg%3e\" alt=''>\
+            <img src='data:image/gif;base64,R0lGODlhAQABAAAAACw='>\
+            <p>Comedy Action</p>\
+            <img src='data:image/png;base64,AAAA' alt='Rating Badge'> \
+            <img src='https://cdn.test/poster.jpg' alt=''>\
+        </div>");
+    assert_eq!(
+        data_imgs,
+        "Movie Title\n\nComedy Action\n\n![Rating Badge](data:image/png;base64,AAAA) ![](https://cdn.test/poster.jpg)"
     );
 }
