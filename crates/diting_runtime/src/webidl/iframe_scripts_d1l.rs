@@ -1,0 +1,664 @@
+//! Iframe import maps, defer script ordering, `document.write` script splicing,
+//! `document.close()` script execution, and dynamic `<script>` execution inside
+//! `_IframeDocument` subdocuments (Phase D1l).
+
+use v8::{self, Local};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::dom_wrap_sel_d1h::mk_fn;
+use super::iframe_runner_d1l::{
+    attach_iframe_module_error_handler, cb_run_srcdoc_cb, dispatch_script_event, eval_in_frame,
+    eval_module_in_frame,
+};
+
+fn resolve_url_against(spec: &str, base_url: &str) -> String {
+    if spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.starts_with("data:")
+        || spec.starts_with("blob:")
+    {
+        return spec.to_string();
+    }
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|b| b.join(spec).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| spec.to_string())
+}
+
+/// Parse `<script type="importmap">` JSON and merge into `doc._iframeImportMap`.
+pub(super) fn register_iframe_import_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    base_url: &str,
+    json_text: &str,
+) {
+    let parsed_obj = {
+        v8::tc_scope!(let tc, scope);
+        let jv = v8_str(tc, json_text);
+        let res = v8::json::parse(tc, jv).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            tc.reset();
+            None
+        } else {
+            res
+        }
+    };
+    let Some(obj) = parsed_obj else {
+        return;
+    };
+    let map_obj = match get_prop(scope, doc, "_iframeImportMap")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        Some(m) => m,
+        None => {
+            let m = v8::Object::new(scope);
+            let imp = v8::Object::new(scope);
+            let scp = v8::Object::new(scope);
+            set_prop(scope, m, "imports", imp.into());
+            set_prop(scope, m, "scopes", scp.into());
+            set_prop(scope, doc, "_iframeImportMap", m.into());
+            m
+        }
+    };
+    if let (Some(imports_obj), Some(dest)) = (
+        get_prop(scope, obj, "imports").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, map_obj, "imports").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) {
+        if let Some(keys) =
+            imports_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+        {
+            for i in 0..keys.length() {
+                if let Some(kv) = keys.get_index(scope, i) {
+                    let k = kv.to_rust_string_lossy(scope);
+                    if let Some(tv) = get_prop(scope, imports_obj, &k).filter(|v| v.is_string()) {
+                        let target = tv.to_rust_string_lossy(scope);
+                        let resolved = resolve_url_against(&target, base_url);
+                        let rv = v8_str(scope, &resolved);
+                        set_prop(scope, dest, &k, rv.into());
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(scopes_obj), Some(dest_scopes)) = (
+        get_prop(scope, obj, "scopes").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, map_obj, "scopes").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) {
+        if let Some(skeys) =
+            scopes_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+        {
+            for i in 0..skeys.length() {
+                let Some(skv) = skeys.get_index(scope, i) else {
+                    continue;
+                };
+                let scope_prefix = skv.to_rust_string_lossy(scope);
+                let Some(map_entries) = get_prop(scope, scopes_obj, &scope_prefix)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let resolved_prefix = resolve_url_against(&scope_prefix, base_url);
+                let bucket = match get_prop(scope, dest_scopes, &resolved_prefix)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    Some(b) => b,
+                    None => {
+                        let b = v8::Object::new(scope);
+                        set_prop(scope, dest_scopes, &resolved_prefix, b.into());
+                        b
+                    }
+                };
+                if let Some(mkeys) =
+                    map_entries.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+                {
+                    for j in 0..mkeys.length() {
+                        if let Some(mkv) = mkeys.get_index(scope, j) {
+                            let k = mkv.to_rust_string_lossy(scope);
+                            if let Some(tv) =
+                                get_prop(scope, map_entries, &k).filter(|v| v.is_string())
+                            {
+                                let target = tv.to_rust_string_lossy(scope);
+                                let resolved = resolve_url_against(&target, base_url);
+                                let rv = v8_str(scope, &resolved);
+                                set_prop(scope, bucket, &k, rv.into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn match_specifier_in_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    map_obj: Local<'_, v8::Object>,
+    raw_spec: &str,
+) -> Option<String> {
+    if let Some(exact) = get_prop(scope, map_obj, raw_spec).filter(|v| v.is_string()) {
+        return Some(exact.to_rust_string_lossy(scope));
+    }
+    let keys = map_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())?;
+    let mut best_prefix_len = 0usize;
+    let mut best_resolved: Option<String> = None;
+    for i in 0..keys.length() {
+        let Some(kv) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let key = kv.to_rust_string_lossy(scope);
+        if key.ends_with('/') && raw_spec.starts_with(&key) && key.len() > best_prefix_len {
+            if let Some(target) = get_prop(scope, map_obj, &key).filter(|v| v.is_string()) {
+                let target_s = target.to_rust_string_lossy(scope);
+                if target_s.ends_with('/') {
+                    best_prefix_len = key.len();
+                    best_resolved = Some(format!("{}{}", target_s, &raw_spec[key.len()..]));
+                }
+            }
+        }
+    }
+    best_resolved
+}
+
+/// Resolve a module specifier through `doc._iframeImportMap` (scopes longest
+/// prefix first, then top-level `imports`), returning `None` if unmapped.
+pub(super) fn resolve_iframe_import_map_spec(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    raw_spec: &str,
+    base_url: &str,
+) -> Option<String> {
+    let map_obj = get_prop(scope, doc, "_iframeImportMap")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if let Some(scopes) =
+        get_prop(scope, map_obj, "scopes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(skeys) =
+            scopes.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+        {
+            let mut candidates: Vec<(usize, String)> = Vec::new();
+            for i in 0..skeys.length() {
+                if let Some(sk) = skeys.get_index(scope, i) {
+                    let s = sk.to_rust_string_lossy(scope);
+                    if base_url == s || (s.ends_with('/') && base_url.starts_with(&s)) {
+                        candidates.push((s.len(), s));
+                    }
+                }
+            }
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, prefix) in candidates {
+                if let Some(bucket) = get_prop(scope, scopes, &prefix)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(hit) = match_specifier_in_map(scope, bucket, raw_spec) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+    }
+    let imports =
+        get_prop(scope, map_obj, "imports").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    match_specifier_in_map(scope, imports, raw_spec)
+}
+
+/// Partition parser-discovered `<script>` elements into parser-blocking
+/// immediate scripts (`importmap`, inline classic, non-defer external classic)
+/// followed by deferred scripts (`<script defer src>`, `<script type="module">`)
+/// per HTML §4.12.1.1 so `defer` scripts execute after later inline scripts and
+/// before `DOMContentLoaded`.
+pub(super) fn order_iframe_scripts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw_scripts: Local<'_, v8::Value>,
+) -> Local<'s, v8::Array> {
+    let Ok(arr) = Local::<v8::Object>::try_from(raw_scripts) else {
+        return v8::Array::new(scope, 0);
+    };
+    let len = get_prop(scope, arr, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let k_type = v8_str(scope, "type");
+    let k_defer = v8_str(scope, "defer");
+    let k_src = v8_str(scope, "src");
+    let mut immediate: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+    let mut deferred: Vec<Local<v8::Value>> = Vec::new();
+    for i in 0..len {
+        let Some(v) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Ok(el) = Local::<v8::Object>::try_from(v) else {
+            continue;
+        };
+        let ty = call_method(scope, el, "getAttribute", &[k_type.into()])
+            .filter(|x| x.boolean_value(scope))
+            .map(|x| x.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_mod = ty == "module";
+        let has_defer = call_method(scope, el, "hasAttribute", &[k_defer.into()])
+            .is_some_and(|x| x.boolean_value(scope));
+        let has_src = call_method(scope, el, "hasAttribute", &[k_src.into()])
+            .is_some_and(|x| x.boolean_value(scope));
+        if is_mod || (has_defer && has_src && ty != "importmap") {
+            deferred.push(v);
+        } else {
+            immediate.push(v);
+        }
+    }
+    let out = v8::Array::new(scope, (immediate.len() + deferred.len()) as i32);
+    for (pos, v) in immediate.into_iter().chain(deferred).enumerate() {
+        out.set_index(scope, pos as u32, v);
+    }
+    out
+}
+
+/// Splice any `<script src="...">` elements emitted by nested `document.write()`
+/// into `scripts` right at `idx`, so they run immediately next before any later
+/// scripts or `DOMContentLoaded`.
+pub(super) fn splice_pending_written_scripts(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    scripts: Local<'_, v8::Object>,
+    idx: u32,
+) -> bool {
+    let Some(pending) = get_prop(scope, doc, "_pendingWrittenScripts")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .filter(|a| a.length() > 0)
+    else {
+        return false;
+    };
+    let empty = v8::Array::new(scope, 0);
+    set_prop(scope, doc, "_pendingWrittenScripts", empty.into());
+    let plen = pending.length();
+    let mut splice_args: Vec<Local<v8::Value>> = Vec::with_capacity(plen as usize + 2);
+    splice_args.push(v8::Integer::new_from_unsigned(scope, idx).into());
+    splice_args.push(v8::Integer::new(scope, 0).into());
+    for i in 0..plen {
+        if let Some(s) = pending.get_index(scope, i) {
+            splice_args.push(s);
+        }
+    }
+    let _ = call_method(scope, scripts, "splice", &splice_args);
+    true
+}
+
+/// Find the owning `(_IframeDocument, HTMLIFrameElement, _IframeWindow)` if
+/// `node` is currently inside an iframe subdocument tree.
+pub(super) fn find_enclosing_iframe_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+) -> Option<(
+    Local<'s, v8::Object>,
+    Local<'s, v8::Object>,
+    Local<'s, v8::Object>,
+)> {
+    let mut cur: Option<Local<v8::Value>> = Some(node.into());
+    for _ in 0..512 {
+        let cv = cur.filter(|v| !v.is_null_or_undefined())?;
+        let co = Local::<v8::Object>::try_from(cv).ok()?;
+        if get_prop(scope, co, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            let doc = get_prop(scope, co, "_ownerDoc")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let el = get_prop(scope, doc, "_iframeEl")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let win = get_prop(scope, el, "_iframeWin")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            return Some((doc, el, win));
+        }
+        cur = get_prop(scope, co, "parentNode");
+    }
+    None
+}
+
+/// Execute a dynamically inserted `<script>` element inside an `_IframeDocument`
+/// (e.g. `frameDocument.body.append(script)`), marking it as already-started so
+/// later cross-document adoption never re-executes it.
+pub(crate) fn prepare_iframe_dynamic_script(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+) {
+    if get_prop(scope, script, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let Some((doc, el, win)) = find_enclosing_iframe_context(scope, script) else {
+        return;
+    };
+    if get_prop(scope, doc, "_inDocumentWrite").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let k_type = v8_str(scope, "type");
+    let k_nomod = v8_str(scope, "nomodule");
+    let k_src = v8_str(scope, "src");
+    let ty = call_method(scope, script, "getAttribute", &[k_type.into()])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "text/javascript".to_string());
+    if ty == "importmap" {
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, script, "_ditingIframeScriptStarted", tr.into());
+        let base = iframe_doc_base_url(scope, global, doc);
+        let tc = get_prop(scope, script, "textContent")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        register_iframe_import_map(scope, doc, &base, &tc);
+        return;
+    }
+    if !matches!(
+        ty.as_str(),
+        "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
+    ) {
+        return;
+    }
+    let is_mod = ty == "module";
+    if !is_mod
+        && call_method(scope, script, "hasAttribute", &[k_nomod.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, script, "_ditingIframeScriptStarted", tr.into());
+    let seq = get_prop(scope, el, "_iframeLoadSeq").unwrap_or_else(|| v8::undefined(scope).into());
+    let base = iframe_doc_base_url(scope, global, doc);
+    let src_attr = call_method(scope, script, "getAttribute", &[k_src.into()])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    let Some(raw_src) = src_attr else {
+        let tc = get_prop(scope, script, "textContent")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if is_mod {
+            if let Some(mod_p) =
+                eval_module_in_frame(scope, global, -1, el, doc, win, seq, &base, &tc, None)
+            {
+                let _ = attach_iframe_module_error_handler(scope, mod_p, None);
+            }
+        } else {
+            eval_in_frame(scope, global, el, doc, win, seq, script.into(), &tc);
+        }
+        return;
+    };
+    let abs_s = resolve_url_against(&raw_src, &base);
+    let orig_s = url::Url::parse(&base)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        dispatch_script_event(scope, global, script, "error");
+        return;
+    };
+    let av = v8_str(scope, &abs_s);
+    let m = v8_str(scope, "GET");
+    let h = v8_str(scope, "{}");
+    let b = v8_str(scope, "");
+    let ov = v8_str(scope, &orig_s);
+    let mode = v8_str(scope, "no-cors");
+    let cred = v8_str(scope, "include");
+    let refp = v8_str(scope, "\0about:client");
+    let Some(fetch_p) = call_method(
+        scope,
+        ops,
+        "op_fetch_url",
+        &[
+            av.into(),
+            m.into(),
+            h.into(),
+            b.into(),
+            ov.into(),
+            mode.into(),
+            cred.into(),
+            refp.into(),
+        ],
+    )
+    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+        dispatch_script_event(scope, global, script, "error");
+        return;
+    };
+    let ok_ctx = v8::Array::new(scope, 8);
+    let k10 = v8::Integer::new(scope, 10);
+    let mv = v8::Boolean::new(scope, is_mod);
+    ok_ctx.set_index(scope, 0, k10.into());
+    ok_ctx.set_index(scope, 1, el.into());
+    ok_ctx.set_index(scope, 2, seq);
+    ok_ctx.set_index(scope, 3, doc.into());
+    ok_ctx.set_index(scope, 4, win.into());
+    ok_ctx.set_index(scope, 5, script.into());
+    ok_ctx.set_index(scope, 6, mv.into());
+    ok_ctx.set_index(scope, 7, av.into());
+    let on_ok = mk_fn(scope, cb_run_srcdoc_cb, "", 1, ok_ctx.into());
+
+    let err_ctx = v8::Array::new(scope, 4);
+    let k11 = v8::Integer::new(scope, 11);
+    err_ctx.set_index(scope, 0, k11.into());
+    err_ctx.set_index(scope, 1, el.into());
+    err_ctx.set_index(scope, 2, seq);
+    err_ctx.set_index(scope, 3, script.into());
+    let on_err = mk_fn(scope, cb_run_srcdoc_cb, "", 0, err_ctx.into());
+
+    let _ = call_method(scope, fetch_p, "then", &[on_ok.into(), on_err.into()]);
+}
+
+/// Handle dynamic iframe `<script src>` fetch completion (kind=10) or error (kind=11).
+pub(super) fn handle_dyn_iframe_script_fetch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    arg0: Local<'_, v8::Value>,
+    is_err: bool,
+) {
+    let is_live =
+        |scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, seq: Local<v8::Value>| {
+            seq.is_undefined()
+                || get_prop(scope, el, "_iframeLoadSeq").is_some_and(|v| v.strict_equals(seq))
+        };
+    if is_err {
+        if let (Some(el), Some(seq), Some(s_el)) = (
+            ctx.get_index(scope, 1)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            ctx.get_index(scope, 2),
+            ctx.get_index(scope, 3)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) {
+            if is_live(scope, el, seq) {
+                dispatch_script_event(scope, global, s_el, "error");
+            }
+        }
+        return;
+    }
+    let (Some(el), Some(seq), Some(doc), Some(win), Some(s_el)) = (
+        ctx.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ctx.get_index(scope, 2),
+        ctx.get_index(scope, 3)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ctx.get_index(scope, 4)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ctx.get_index(scope, 5)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    if !is_live(scope, el, seq) {
+        return;
+    }
+    let is_mod = ctx
+        .get_index(scope, 6)
+        .is_some_and(|v| v.boolean_value(scope));
+    let abs_url = ctx
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let fetched = {
+        v8::tc_scope!(let tc, scope);
+        arg0.to_string(tc)
+            .and_then(|s| v8::json::parse(tc, s))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|p| {
+                let st = get_prop(tc, p, "status")
+                    .and_then(|v| v.int32_value(tc))
+                    .unwrap_or(0);
+                if (200..=299).contains(&st) {
+                    let body = get_prop(tc, p, "body")
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(tc))?;
+                    let final_u = get_prop(tc, p, "url")
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| abs_url.clone());
+                    Some((body, final_u))
+                } else {
+                    None
+                }
+            })
+    };
+    if let Some((body, final_u)) = fetched {
+        if is_mod {
+            if let Some(mod_p) = eval_module_in_frame(
+                scope,
+                global,
+                -1,
+                el,
+                doc,
+                win,
+                seq,
+                &final_u,
+                &body,
+                Some(&final_u),
+            ) {
+                let _ = attach_iframe_module_error_handler(scope, mod_p, Some(s_el));
+            } else {
+                dispatch_script_event(scope, global, s_el, "load");
+            }
+        } else {
+            eval_in_frame(scope, global, el, doc, win, seq, s_el.into(), &body);
+            dispatch_script_event(scope, global, s_el, "load");
+        }
+    } else {
+        dispatch_script_event(scope, global, s_el, "error");
+    }
+}
+
+pub(super) fn iframe_doc_base_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> String {
+    get_prop(scope, doc, "baseURI")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s.contains("://"))
+        .unwrap_or_else(|| {
+            let doc_url = get_prop(scope, doc, "_url")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if doc_url == "about:srcdoc" || doc_url == "about:blank" || !doc_url.contains("://") {
+                call_global(scope, global, "_docBase", &[])
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                doc_url
+            }
+        })
+}
+
+/// Synchronously execute inline `<script>` elements produced by `doc.close()`
+/// (including nested `document.write()` calls) and delegate any remaining
+/// external/module scripts via `_runSrcdocScripts`.
+pub(super) fn run_iframe_close_scripts(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    let Some(el) =
+        get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(win) =
+        get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let seq = get_prop(scope, el, "_iframeLoadSeq").unwrap_or_else(|| v8::undefined(scope).into());
+    let base = iframe_doc_base_url(scope, global, doc);
+    let raw_scripts = get_prop(scope, doc, "_root")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|r| {
+            let sel = v8_str(scope, "script");
+            call_method(scope, r, "querySelectorAll", &[sel.into()])
+        })
+        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    let ordered = order_iframe_scripts(scope, raw_scripts);
+    let k_type = v8_str(scope, "type");
+    let k_nomod = v8_str(scope, "nomodule");
+    let k_src = v8_str(scope, "src");
+    let mut has_async_scripts = false;
+    for i in 0..ordered.length() {
+        let Some(s) = ordered
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if get_prop(scope, s, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let ty = call_method(scope, s, "getAttribute", &[k_type.into()])
+            .filter(|v| v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "text/javascript".to_string());
+        if ty == "importmap" {
+            let tr = v8::Boolean::new(scope, true);
+            set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
+            let tc = get_prop(scope, s, "textContent")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            register_iframe_import_map(scope, doc, &base, &tc);
+            continue;
+        }
+        if !matches!(
+            ty.as_str(),
+            "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
+        ) {
+            continue;
+        }
+        if ty != "module"
+            && call_method(scope, s, "hasAttribute", &[k_nomod.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let has_src = call_method(scope, s, "hasAttribute", &[k_src.into()])
+            .is_some_and(|v| v.boolean_value(scope));
+        if has_src || ty == "module" {
+            has_async_scripts = true;
+            continue;
+        }
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
+        let tc = get_prop(scope, s, "textContent")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc);
+    }
+    if has_async_scripts
+        || get_prop(scope, doc, "_pendingWrittenScripts")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .is_some_and(|a| a.length() > 0)
+    {
+        let _ = call_global(scope, global, "_runSrcdocScripts", &[el.into(), seq]);
+    }
+}

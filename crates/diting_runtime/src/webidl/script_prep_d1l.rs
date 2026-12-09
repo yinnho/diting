@@ -948,6 +948,10 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     let Ok(script) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
+    if get_prop(scope, script, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(st) = sp_state(scope, global, slot) else {
         return;

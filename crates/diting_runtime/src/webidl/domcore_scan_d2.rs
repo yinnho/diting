@@ -110,6 +110,32 @@ pub(crate) fn in_iframe_doc_root(
     false
 }
 
+fn prepare_iframe_inserted_scripts(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sub: Local<'_, v8::Object>,
+) {
+    let k_s = istr(scope, b"s");
+    let Some(s_arr) = sub
+        .get(scope, k_s.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    for i in 0..s_arr.length() {
+        let Some(nv) = s_arr.get_index(scope, i) else {
+            continue;
+        };
+        let n = nv.number_value(scope).unwrap_or(0.0);
+        let num_v = v8::Number::new(scope, n);
+        if let Some(script) = call_global(scope, global, "_wrapEl", &[num_v.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            super::iframe_scripts_d1l::prepare_iframe_dynamic_script(scope, global, script);
+        }
+    }
+}
+
 pub(crate) fn post_insert_scan_reactions_ex(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -143,6 +169,9 @@ pub(crate) fn post_insert_scan_reactions_ex(
                             call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
                     }
                     let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
+                    if (sub_bits & 0x008) != 0 {
+                        prepare_iframe_inserted_scripts(scope, global, sub);
+                    }
                     if (sub_bits & 0x030) != 0 {
                         super::domhit_prep_d1j::prepare_inserted_subtree_direct(
                             scope,
@@ -216,6 +245,9 @@ pub(crate) fn post_insert_scan_reactions_ex(
                     let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
                 }
                 let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
+                if (sub_bits & 0x008) != 0 {
+                    prepare_iframe_inserted_scripts(scope, global, sub);
+                }
                 if (sub_bits & 0x030) != 0 {
                     super::domhit_prep_d1j::prepare_inserted_subtree_direct(
                         scope,

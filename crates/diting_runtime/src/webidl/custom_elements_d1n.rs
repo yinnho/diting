@@ -228,11 +228,17 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             }
             {
                 v8::tc_scope!(let tc, scope);
-                if let Some(doc) = get_prop(tc, global, "document")
+                let scan_root_nid = get_prop(tc, this, "_ownerDoc")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let doc_nid =
-                        get_prop(tc, doc, "_nid").unwrap_or_else(|| v8_str(tc, "").into());
+                    .and_then(|od| get_prop(tc, od, "_root"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|r| get_prop(tc, r, "_nid"))
+                    .or_else(|| {
+                        get_prop(tc, global, "document")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|doc| get_prop(tc, doc, "_nid"))
+                    });
+                if let Some(doc_nid) = scan_root_nid {
                     let cmd = v8_str(tc, "shadow_including_elements");
                     if let Some(nids_arr) =
                         call_global(tc, global, "_domParse", &[cmd.into(), doc_nid, name_v])

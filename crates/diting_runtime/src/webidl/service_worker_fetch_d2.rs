@@ -47,7 +47,26 @@ fn finish_sw_register<'s>(
         let sv = v8_str(scope, scope_str);
         let _ = inf.delete(scope, sv.into());
     }
-    let entry = match create_reg_and_sw_objects(scope, global, scope_str, script_url, code, false) {
+    let existing_entry = st
+        .get_index(scope, ST_REGS)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(|regs| {
+            let sv = v8_str(scope, scope_str);
+            regs.get(scope, sv.into())
+        })
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .filter(|e| {
+            !e.get_index(scope, RE_UNREGISTERED)
+                .is_some_and(|v| v.boolean_value(scope))
+        });
+    let reuse_reg = existing_entry.and_then(|e| {
+        e.get_index(scope, RE_REG_OBJ)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    });
+    let old_sw = existing_entry.and_then(|e| e.get_index(scope, RE_SW_OBJ));
+    let entry = match create_reg_and_sw_objects(
+        scope, global, scope_str, script_url, code, false, reuse_reg,
+    ) {
         Ok(e) => e,
         Err(ex) => {
             settle_ready_waiters_if_possible(scope, global, st);
@@ -61,6 +80,9 @@ fn finish_sw_register<'s>(
             return None;
         }
     };
+    if let Some(osw) = old_sw {
+        entry.set_index(scope, 9, osw);
+    }
     if let Some(regs) = st
         .get_index(scope, ST_REGS)
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())
@@ -79,6 +101,27 @@ fn finish_sw_register<'s>(
                 "op_sw_store_reg",
                 &[sc_v.into(), su_v.into(), cd_v.into()],
             );
+        }
+    }
+    if let Some(reg_obj) = entry
+        .get_index(scope, RE_REG_OBJ)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if reuse_reg.is_some() {
+            if let Some(ev_ctor) = get_prop(scope, global, "Event")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let ty = v8_str(scope, "updatefound");
+                if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(on_uf) = get_prop(tc, reg_obj, "onupdatefound")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        let _ = on_uf.call(tc, reg_obj.into(), &[ev.into()]);
+                    }
+                    let _ = call_method(tc, reg_obj, "dispatchEvent", &[ev.into()]);
+                }
+            }
         }
     }
     if let Some(task_fn) = make_native_fn(scope, cb_sw_install_task, "", 0, Some(entry.into())) {
@@ -197,6 +240,13 @@ unsafe extern "C" fn cb_sw_installed_ok(info: *const FunctionCallbackInfo) {
     def_own_val(scope, reg_obj, "installing", nv.into(), true);
     set_sw_state_prop(scope, global, sw_obj, "installed");
 
+    if let Some(old_sw) = entry
+        .get_index(scope, 9)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        set_sw_state_prop(scope, global, old_sw, "redundant");
+        entry.set_index(scope, 9, nv.into());
+    }
     def_own_val(scope, reg_obj, "active", sw_obj.into(), true);
     set_sw_state_prop(scope, global, sw_obj, "activating");
 
@@ -366,6 +416,81 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
         Local::<v8::Array>::try_from(args.data()),
         Local::<v8::Object>::try_from(val),
     ) {
+        let mark_redirected = fctx
+            .get_index(scope, 4)
+            .is_some_and(|v| v.boolean_value(scope));
+        if mark_redirected {
+            let tv = v8::Boolean::new(scope, true);
+            def_own_val(scope, ro, "redirected", tv.into(), true);
+            if get_prop(scope, ro, "type")
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "default")
+            {
+                let bv = v8_str(scope, "basic");
+                def_own_val(scope, ro, "type", bv.into(), true);
+            }
+            rv.set(ro.into());
+            return;
+        }
+        let status_num = get_prop(scope, ro, "status")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(200);
+        let redir_mode = fctx
+            .get_index(scope, 3)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "follow".to_string());
+        if matches!(status_num, 301 | 302 | 303 | 307 | 308) && redir_mode == "follow" {
+            let loc = get_prop(scope, ro, "headers")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|h| {
+                    let lk = v8_str(scope, "location");
+                    call_method(scope, h, "get", &[lk.into()])
+                })
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty());
+            if let Some(loc_s) = loc {
+                let req_url = fctx
+                    .get_index(scope, 1)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let next_url = url::Url::parse(&req_url)
+                    .ok()
+                    .and_then(|b| b.join(&loc_s).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or(loc_s);
+                let nuv = v8_str(scope, &next_url);
+                if let Some(follow_p) = call_global(scope, global, "fetch", &[nuv.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let mctx = v8::Array::new(scope, 5);
+                    if let Some(v) = fctx.get_index(scope, 0) {
+                        mctx.set_index(scope, 0, v);
+                    }
+                    mctx.set_index(scope, 1, nuv.into());
+                    if let Some(v) = fctx.get_index(scope, 2) {
+                        mctx.set_index(scope, 2, v);
+                    }
+                    let rm_v = v8_str(scope, &redir_mode);
+                    let tr_v = v8::Boolean::new(scope, true);
+                    mctx.set_index(scope, 3, rm_v.into());
+                    mctx.set_index(scope, 4, tr_v.into());
+                    if let Some(on_ok) =
+                        make_native_fn(scope, cb_sw_fetch_ok, "", 1, Some(mctx.into()))
+                    {
+                        if let Some(chained) = call_method(scope, follow_p, "then", &[on_ok.into()])
+                        {
+                            rv.set(chained);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if get_prop(scope, ro, "type").is_some_and(|v| v.to_rust_string_lossy(scope) == "default") {
+            let bv = v8_str(scope, "basic");
+            def_own_val(scope, ro, "type", bv.into(), true);
+        }
         if let (Some(t0), Some(uv), Some(iv)) = (
             fctx.get_index(scope, 0),
             fctx.get_index(scope, 1),
@@ -443,12 +568,6 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let ctrl = st
         .get_index(scope, ST_CONTROLLER)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    if ctrl
-        .get_index(scope, RE_UNREGISTERED)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return None;
-    }
     let wself = ctrl
         .get_index(scope, RE_WSELF)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
@@ -524,12 +643,24 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let resolved = call_method(scope, pctor, "resolve", &[resp_arg])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
 
-    let fctx = v8::Array::new(scope, 3);
+    let fctx = v8::Array::new(scope, 5);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
+    let redir_v = get_prop(scope, init, "redirect")
+        .filter(|v| v.is_string())
+        .or_else(|| {
+            Local::<v8::Object>::try_from(sw_req)
+                .ok()
+                .and_then(|r| get_prop(scope, r, "redirect"))
+                .filter(|v| v.is_string())
+        })
+        .unwrap_or_else(|| v8_str(scope, "follow").into());
+    let fl_v = v8::Boolean::new(scope, false);
     fctx.set_index(scope, 0, t0_v.into());
     fctx.set_index(scope, 1, uv.into());
     fctx.set_index(scope, 2, init_v.into());
+    fctx.set_index(scope, 3, redir_v);
+    fctx.set_index(scope, 4, fl_v.into());
 
     let on_ok = make_native_fn(scope, cb_sw_fetch_ok, "", 1, Some(fctx.into()))?;
     let on_err = make_native_fn(scope, cb_sw_fetch_err, "", 1, None)?;

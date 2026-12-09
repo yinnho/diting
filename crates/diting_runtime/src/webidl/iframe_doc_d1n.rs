@@ -221,7 +221,41 @@ fn extract_outer_frameset_inner(body_content: &str) -> Option<String> {
     })
 }
 
+fn extract_inter_head_body_ws(html: &str) -> Option<&str> {
+    let hend = find_tag_ci(html, "</head>", 0)?;
+    let rest = &html[hend + 7..];
+    let ws_len = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+    if ws_len == 0 {
+        return None;
+    }
+    let after = &rest[ws_len..];
+    let is_body = after
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<body"))
+        && is_tag_delim(after.as_bytes().get(5).copied(), true);
+    let is_frameset = after
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<frameset"))
+        && is_tag_delim(after.as_bytes().get(9).copied(), true);
+    (is_body || is_frameset).then_some(&rest[..ws_len])
+}
+
 fn extract_body_content(html: &str) -> String {
+    // When an explicit `<body>` open tag is present, preserve leading
+    // whitespace inside `<body>` (HTML5 "in body" mode) instead of trimming it.
+    let mut bpos = 0;
+    while let Some(bstart) = find_tag_ci(html, "<body", bpos) {
+        if !is_tag_delim(html.as_bytes().get(bstart + 5).copied(), true) {
+            bpos = bstart + 5;
+            continue;
+        }
+        if let Some(gt_rel) = html[bstart + 5..].find('>') {
+            let inner = &html[bstart + 5 + gt_rel + 1..];
+            let s = strip_tag_ci(inner, "body");
+            return strip_tag_ci(&s, "html");
+        }
+        break;
+    }
     let mut s = html.trim_start().to_string();
     // ^<!DOCTYPE[^>]*>
     if s.get(..9)
@@ -269,6 +303,128 @@ pub(super) fn def_own_val(
     let _ = call_global(scope, global, "__def", &[obj.into(), k.into(), val]);
 }
 
+fn extract_doctype_name(html: &str) -> Option<String> {
+    let trimmed = html.trim_start();
+    let lower = trimmed.get(..9)?.to_ascii_lowercase();
+    if lower != "<!doctype" {
+        return None;
+    }
+    let rest = &trimmed[9..];
+    let end = rest.find('>')?;
+    let name = rest[..end].split_ascii_whitespace().next()?;
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+fn populate_iframe_doc_html(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    html: &str,
+) {
+    if let Some(old_root) =
+        get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let fl = v8::Boolean::new(scope, false);
+        set_prop(scope, old_root, "_isIframeDocRoot", fl.into());
+    }
+    let doctype_val: Local<v8::Value> = if let Some(dt_name) = extract_doctype_name(html) {
+        let dt = v8::Object::new(scope);
+        let nv = v8_str(scope, &dt_name);
+        let emp = v8_str(scope, "");
+        let nt10 = v8::Integer::new(scope, 10);
+        let null_v = v8::null(scope);
+        let empty_cn = v8::Array::new(scope, 0);
+        set_prop(scope, dt, "name", nv.into());
+        set_prop(scope, dt, "nodeName", nv.into());
+        set_prop(scope, dt, "nodeValue", null_v.into());
+        set_prop(scope, dt, "childNodes", empty_cn.into());
+        set_prop(scope, dt, "publicId", emp.into());
+        set_prop(scope, dt, "systemId", emp.into());
+        set_prop(scope, dt, "nodeType", nt10.into());
+        set_prop(scope, dt, "ownerDocument", this.into());
+        dt.into()
+    } else {
+        v8::null(scope).into()
+    };
+    set_prop(scope, this, "_doctype", doctype_val);
+
+    let Some(doc) =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let body_content = extract_body_content(html);
+    let frameset_inner = extract_outer_frameset_inner(&body_content);
+    let t_html = v8_str(scope, "html");
+    let t_head = v8_str(scope, "head");
+    let t_body = v8_str(
+        scope,
+        if frameset_inner.is_some() {
+            "frameset"
+        } else {
+            "body"
+        },
+    );
+    let root = call_method(scope, doc, "createElement", &[t_html.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let head = call_method(scope, doc, "createElement", &[t_head.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let body = call_method(scope, doc, "createElement", &[t_body.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let (Some(root), Some(head), Some(body)) = (root, head, body) {
+        set_prop(scope, this, "_root", root.into());
+        set_prop(scope, this, "_head", head.into());
+        set_prop(scope, this, "_body", body.into());
+        let _ = call_method(scope, root, "appendChild", &[head.into()]);
+        if let Some(ws) = extract_inter_head_body_ws(html) {
+            let wsv = v8_str(scope, ws);
+            if let Some(tn) = call_method(scope, doc, "createTextNode", &[wsv.into()]) {
+                let _ = call_method(scope, root, "appendChild", &[tn]);
+            }
+        }
+        let _ = call_method(scope, root, "appendChild", &[body.into()]);
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, root, "_isIframeDocRoot", tr.into());
+        set_prop(scope, root, "_ownerDoc", this.into());
+
+        for (attr_k, attr_v) in parse_open_tag_attrs(html, "html") {
+            let k = v8_str(scope, &attr_k);
+            let v = v8_str(scope, &attr_v);
+            let _ = call_method(scope, root, "setAttribute", &[k.into(), v.into()]);
+        }
+        let body_tag_name = if frameset_inner.is_some() {
+            "frameset"
+        } else {
+            "body"
+        };
+        for (attr_k, attr_v) in parse_open_tag_attrs(html, body_tag_name) {
+            let k = v8_str(scope, &attr_k);
+            let v = v8_str(scope, &attr_v);
+            let _ = call_method(scope, body, "setAttribute", &[k.into(), v.into()]);
+        }
+
+        if let Some(head_inner) = extract_head_inner(html) {
+            let hs = v8_str(scope, &head_inner);
+            super::domcore_elem_d2::set_element_inner_html_native(scope, global, head, hs);
+        }
+        let inner_to_parse = frameset_inner.as_deref().unwrap_or(&body_content);
+        if !inner_to_parse.is_empty() {
+            let bs = v8_str(scope, inner_to_parse);
+            super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, bs);
+        }
+        let empty_s = v8_str(scope, "");
+        set_prop(scope, this, "_title", empty_s.into());
+        let ts = v8_str(scope, "title");
+        if let Some(tel) = call_method(scope, head, "querySelector", &[ts.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(tc) = get_prop(scope, tel, "textContent") {
+                set_prop(scope, this, "_title", tc);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -301,81 +457,13 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     def_own_val(scope, global, this, "hidden", fls.into());
     set_prop(scope, this, "_currentScript", null_v.into());
 
-    if let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let body_content = extract_body_content(&html);
-        let frameset_inner = extract_outer_frameset_inner(&body_content);
-        let t_html = v8_str(scope, "html");
-        let t_head = v8_str(scope, "head");
-        let t_body = v8_str(
-            scope,
-            if frameset_inner.is_some() {
-                "frameset"
-            } else {
-                "body"
-            },
-        );
-        let root = call_method(scope, doc, "createElement", &[t_html.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let head = call_method(scope, doc, "createElement", &[t_head.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let body = call_method(scope, doc, "createElement", &[t_body.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        if let (Some(root), Some(head), Some(body)) = (root, head, body) {
-            set_prop(scope, this, "_root", root.into());
-            set_prop(scope, this, "_head", head.into());
-            set_prop(scope, this, "_body", body.into());
-            let _ = call_method(scope, root, "appendChild", &[head.into()]);
-            let _ = call_method(scope, root, "appendChild", &[body.into()]);
-            let tr = v8::Boolean::new(scope, true);
-            set_prop(scope, root, "_isIframeDocRoot", tr.into());
-            set_prop(scope, root, "_ownerDoc", this.into());
-
-            for (attr_k, attr_v) in parse_open_tag_attrs(&html, "html") {
-                let k = v8_str(scope, &attr_k);
-                let v = v8_str(scope, &attr_v);
-                let _ = call_method(scope, root, "setAttribute", &[k.into(), v.into()]);
-            }
-            let body_tag_name = if frameset_inner.is_some() {
-                "frameset"
-            } else {
-                "body"
-            };
-            for (attr_k, attr_v) in parse_open_tag_attrs(&html, body_tag_name) {
-                let k = v8_str(scope, &attr_k);
-                let v = v8_str(scope, &attr_v);
-                let _ = call_method(scope, body, "setAttribute", &[k.into(), v.into()]);
-            }
-
-            let cnt = get_prop(scope, global, "__diting_iframeDocCount")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0)
-                + 1;
-            let cv = v8::Integer::new(scope, cnt);
-            set_prop(scope, global, "__diting_iframeDocCount", cv.into());
-
-            if let Some(head_inner) = extract_head_inner(&html) {
-                let hs = v8_str(scope, &head_inner);
-                super::domcore_elem_d2::set_element_inner_html_native(scope, global, head, hs);
-            }
-            let inner_to_parse = frameset_inner.as_deref().unwrap_or(&body_content);
-            if !inner_to_parse.is_empty() {
-                let bs = v8_str(scope, inner_to_parse);
-                super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, bs);
-            }
-            let empty_s = v8_str(scope, "");
-            set_prop(scope, this, "_title", empty_s.into());
-            let ts = v8_str(scope, "title");
-            if let Some(tel) = call_method(scope, head, "querySelector", &[ts.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(tc) = get_prop(scope, tel, "textContent") {
-                    set_prop(scope, this, "_title", tc);
-                }
-            }
-        }
-    }
+    let cnt = get_prop(scope, global, "__diting_iframeDocCount")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        + 1;
+    let cv = v8::Integer::new(scope, cnt);
+    set_prop(scope, global, "__diting_iframeDocCount", cv.into());
+    populate_iframe_doc_html(scope, global, this, &html);
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
@@ -533,6 +621,47 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
                 .filter(|v| v.is_string())
                 .unwrap_or_else(|| v8_str(scope, "complete").into());
             rv.set(rs);
+        }
+        20 => {
+            let dt = get_prop(scope, this, "_doctype").unwrap_or_else(|| v8::null(scope).into());
+            rv.set(dt);
+        }
+        21 => {
+            let arr = v8::Array::new(scope, 0);
+            let mut idx = 0u32;
+            if let Some(dt) =
+                get_prop(scope, this, "_doctype").filter(|v| v.is_object() && !v.is_null())
+            {
+                arr.set_index(scope, idx, dt);
+                idx += 1;
+            }
+            if let Some(root) =
+                get_prop(scope, this, "_root").filter(|v| v.is_object() && !v.is_null())
+            {
+                arr.set_index(scope, idx, root);
+            }
+            rv.set(arr.into());
+        }
+        22 => {
+            rv.set(v8::null(scope).into());
+        }
+        23 => {
+            let first = get_prop(scope, this, "_doctype")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| {
+                    get_prop(scope, this, "_root").filter(|v| v.is_object() && !v.is_null())
+                })
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(first);
+        }
+        24 => {
+            let last = get_prop(scope, this, "_root")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| {
+                    get_prop(scope, this, "_doctype").filter(|v| v.is_object() && !v.is_null())
+                })
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(last);
         }
         _ => {}
     }
@@ -721,7 +850,172 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
         }
         14 => rv.set(v8::Boolean::new(scope, false).into()),
         15 => {
-            let html = args.get(0).to_rust_string_lossy(scope);
+            let mut chunk = String::new();
+            for i in 0..args.length() {
+                chunk.push_str(&args.get(i).to_rust_string_lossy(scope));
+            }
+            if get_prop(scope, this, "_writeOpen").is_some_and(|v| v.boolean_value(scope)) {
+                let prev = get_prop(scope, this, "_writeBuf")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let next = v8_str(scope, &format!("{prev}{chunk}"));
+                set_prop(scope, this, "_writeBuf", next.into());
+                return;
+            }
+            // Nested document.write() during active script execution inserts
+            // parsed nodes immediately after `_writeAnchor` (`_currentScript`)
+            // and runs inline `<script>`s synchronously while queuing external
+            // `<script src>` elements onto `_pendingWrittenScripts`.
+            let anchor = get_prop(scope, this, "_writeAnchor")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| {
+                    get_prop(scope, this, "_currentScript")
+                        .filter(|v| v.is_object() && !v.is_null())
+                })
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(mut cur_anchor) = anchor {
+                if let (Some(parent), Some(main_doc)) = (
+                    get_prop(scope, cur_anchor, "parentNode")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    get_prop(scope, global, "document")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                ) {
+                    let t_div = v8_str(scope, "div");
+                    if let Some(tmp) =
+                        call_method(scope, main_doc, "createElement", &[t_div.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let cs = v8_str(scope, &chunk);
+                        super::domcore_elem_d2::set_element_inner_html_native(
+                            scope, global, tmp, cs,
+                        );
+                        let mut inserted_scripts: Vec<Local<v8::Object>> = Vec::new();
+                        let sel_s = v8_str(scope, "script");
+                        let prev_in_dw = get_prop(scope, this, "_inDocumentWrite")
+                            .unwrap_or_else(|| v8::Boolean::new(scope, false).into());
+                        let tr_dw = v8::Boolean::new(scope, true);
+                        set_prop(scope, this, "_inDocumentWrite", tr_dw.into());
+                        let mut guard = 0;
+                        while guard < 1024 {
+                            guard += 1;
+                            let Some(child) = get_prop(scope, tmp, "firstChild")
+                                .filter(|v| !v.is_null_or_undefined())
+                            else {
+                                break;
+                            };
+                            let ref_node = get_prop(scope, cur_anchor, "nextSibling")
+                                .unwrap_or_else(|| v8::null(scope).into());
+                            let _ = call_method(scope, parent, "insertBefore", &[child, ref_node]);
+                            if let Ok(ch_obj) = Local::<v8::Object>::try_from(child) {
+                                cur_anchor = ch_obj;
+                                set_prop(scope, this, "_writeAnchor", ch_obj.into());
+                                let is_script = get_prop(scope, ch_obj, "tagName")
+                                    .filter(|v| v.is_string())
+                                    .is_some_and(|v| {
+                                        v.to_rust_string_lossy(scope).eq_ignore_ascii_case("script")
+                                    });
+                                if is_script {
+                                    inserted_scripts.push(ch_obj);
+                                } else if get_prop(scope, ch_obj, "querySelectorAll")
+                                    .is_some_and(|v| v.is_function())
+                                {
+                                    if let Some(found) = call_method(
+                                        scope,
+                                        ch_obj,
+                                        "querySelectorAll",
+                                        &[sel_s.into()],
+                                    )
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                    {
+                                        let flen = get_prop(scope, found, "length")
+                                            .and_then(|v| v.uint32_value(scope))
+                                            .unwrap_or(0);
+                                        for k in 0..flen {
+                                            if let Some(se) = found
+                                                .get_index(scope, k)
+                                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                            {
+                                                inserted_scripts.push(se);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        set_prop(scope, this, "_inDocumentWrite", prev_in_dw);
+                        if !inserted_scripts.is_empty() {
+                            let el = get_prop(scope, this, "_iframeEl")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                            let win = el
+                                .and_then(|e| get_prop(scope, e, "_iframeWin"))
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                            let seq = el
+                                .and_then(|e| get_prop(scope, e, "_iframeLoadSeq"))
+                                .unwrap_or_else(|| v8::undefined(scope).into());
+                            let k_src = v8_str(scope, "src");
+                            let k_type = v8_str(scope, "type");
+                            for s_el in inserted_scripts {
+                                let ty = call_method(scope, s_el, "getAttribute", &[k_type.into()])
+                                    .filter(|v| v.boolean_value(scope))
+                                    .map(|v| {
+                                        v.to_rust_string_lossy(scope).trim().to_ascii_lowercase()
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "text/javascript".to_string());
+                                if !matches!(
+                                    ty.as_str(),
+                                    "text/javascript"
+                                        | "application/javascript"
+                                        | "application/ecmascript"
+                                ) {
+                                    continue;
+                                }
+                                let has_src =
+                                    call_method(scope, s_el, "hasAttribute", &[k_src.into()])
+                                        .is_some_and(|v| v.boolean_value(scope));
+                                if has_src {
+                                    let pend = match get_prop(scope, this, "_pendingWrittenScripts")
+                                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                    {
+                                        Some(a) => a,
+                                        None => {
+                                            let a = v8::Array::new(scope, 0);
+                                            set_prop(
+                                                scope,
+                                                this,
+                                                "_pendingWrittenScripts",
+                                                a.into(),
+                                            );
+                                            a
+                                        }
+                                    };
+                                    let idx = pend.length();
+                                    pend.set_index(scope, idx, s_el.into());
+                                } else if let (Some(e), Some(w)) = (el, win) {
+                                    let tr = v8::Boolean::new(scope, true);
+                                    set_prop(scope, s_el, "_ditingIframeScriptStarted", tr.into());
+                                    let code = get_prop(scope, s_el, "textContent")
+                                        .filter(|v| v.is_string())
+                                        .map(|v| v.to_rust_string_lossy(scope))
+                                        .unwrap_or_default();
+                                    super::iframe_runner_d1l::eval_in_frame(
+                                        scope,
+                                        global,
+                                        e,
+                                        this,
+                                        w,
+                                        seq,
+                                        s_el.into(),
+                                        &code,
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             if let Some(body) =
                 get_prop(scope, this, "_body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -729,24 +1023,48 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                     super::domcore_elem_d2::get_element_inner_html_native(scope, global, body)
                         .map(|v| v.to_rust_string_lossy(scope))
                         .unwrap_or_default();
-                let next = v8_str(scope, &format!("{prev}{html}"));
+                let next = v8_str(scope, &format!("{prev}{chunk}"));
                 super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, next);
             }
         }
         16 => {
-            let html = args.get(0).to_rust_string_lossy(scope);
-            let next = v8_str(scope, &format!("{html}\n"));
+            let mut chunk = String::new();
+            for i in 0..args.length() {
+                chunk.push_str(&args.get(i).to_rust_string_lossy(scope));
+            }
+            chunk.push('\n');
+            let next = v8_str(scope, &chunk);
             let _ = call_method(scope, this, "write", &[next.into()]);
         }
         17 => {
-            if let Some(body) =
-                get_prop(scope, this, "_body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(old_root) =
+                get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                let fl = v8::Boolean::new(scope, false);
+                set_prop(scope, old_root, "_isIframeDocRoot", fl.into());
+            }
+            let tr = v8::Boolean::new(scope, true);
+            let empty = v8_str(scope, "");
+            set_prop(scope, this, "_writeOpen", tr.into());
+            set_prop(scope, this, "_writeBuf", empty.into());
+            rv.set(this.into());
+        }
+        18 => {
+            let was_open =
+                get_prop(scope, this, "_writeOpen").is_some_and(|v| v.boolean_value(scope));
+            let fl = v8::Boolean::new(scope, false);
+            set_prop(scope, this, "_writeOpen", fl.into());
+            if was_open {
+                let buf = get_prop(scope, this, "_writeBuf")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
                 let empty = v8_str(scope, "");
-                super::domcore_elem_d2::set_element_inner_html_native(scope, global, body, empty);
+                set_prop(scope, this, "_writeBuf", empty.into());
+                populate_iframe_doc_html(scope, global, this, &buf);
+                super::iframe_scripts_d1l::run_iframe_close_scripts(scope, global, this);
             }
         }
-        18 => {}
         _ => {}
     }
 }
@@ -770,7 +1088,7 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
     let obj_ctor =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if let Some(oc) = obj_ctor {
-        let accs: [(&str, i32, Option<i32>); 18] = [
+        let accs: [(&str, i32, Option<i32>); 23] = [
             ("documentElement", 0, None),
             ("parentNode", 1, None),
             ("head", 2, None),
@@ -781,6 +1099,11 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
             ("baseURI", 17, None),
             ("currentScript", 18, None),
             ("readyState", 19, None),
+            ("doctype", 20, None),
+            ("childNodes", 21, None),
+            ("nodeValue", 22, None),
+            ("firstChild", 23, None),
+            ("lastChild", 24, None),
             ("location", 8, None),
             ("defaultView", 9, None),
             ("ownerDocument", 10, None),

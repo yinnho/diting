@@ -173,12 +173,117 @@ impl AsyncWrite for WsStream {
     }
 }
 
+/// Canonicalizes HTTP/1.1 header field names on the opening WebSocket upgrade
+/// request (`http::HeaderName` lowercases custom headers like `User-Agent`,
+/// `Origin`, `Cookie`, and `Sec-WebSocket-Protocol` before `tokio_tungstenite`
+/// serializes them). Exact 1:1 ASCII length preservation keeps partial-write
+/// byte counts aligned across arbitrary chunk boundaries.
+#[derive(Clone, Default)]
+struct UpgradeHeaderCaser {
+    phase: HeaderCasePhase,
+    name_prefix: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HeaderCasePhase {
+    #[default]
+    RequestLine,
+    HeaderNameStart,
+    HeaderName,
+    HeaderValue,
+    EndCr,
+    Done,
+}
+
+impl UpgradeHeaderCaser {
+    fn is_done(&self) -> bool {
+        self.phase == HeaderCasePhase::Done
+    }
+
+    fn transform_byte(&mut self, b: u8) -> u8 {
+        match self.phase {
+            HeaderCasePhase::Done => b,
+            HeaderCasePhase::RequestLine => {
+                if b == b'\n' {
+                    self.phase = HeaderCasePhase::HeaderNameStart;
+                }
+                b
+            }
+            HeaderCasePhase::HeaderNameStart => {
+                if b == b'\r' {
+                    self.phase = HeaderCasePhase::EndCr;
+                    b
+                } else if b == b'\n' {
+                    self.phase = HeaderCasePhase::Done;
+                    b
+                } else {
+                    self.name_prefix.clear();
+                    self.name_prefix.push(b.to_ascii_lowercase());
+                    self.phase = HeaderCasePhase::HeaderName;
+                    b.to_ascii_uppercase()
+                }
+            }
+            HeaderCasePhase::HeaderName => {
+                if b == b':' {
+                    self.phase = HeaderCasePhase::HeaderValue;
+                    b
+                } else if b == b'\n' {
+                    self.phase = HeaderCasePhase::HeaderNameStart;
+                    b
+                } else {
+                    let prev_hyphen = self.name_prefix.last() == Some(&b'-');
+                    let is_websocket_s =
+                        b.eq_ignore_ascii_case(&b's') && self.name_prefix == b"sec-web";
+                    let out = if prev_hyphen || is_websocket_s {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b
+                    };
+                    if self.name_prefix.len() < 32 {
+                        self.name_prefix.push(b.to_ascii_lowercase());
+                    }
+                    out
+                }
+            }
+            HeaderCasePhase::HeaderValue => {
+                if b == b'\n' {
+                    self.phase = HeaderCasePhase::HeaderNameStart;
+                }
+                b
+            }
+            HeaderCasePhase::EndCr => {
+                self.phase = HeaderCasePhase::Done;
+                b
+            }
+        }
+    }
+
+    fn rewrite(&mut self, src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(src.len());
+        for &b in src {
+            out.push(self.transform_byte(b));
+        }
+        out
+    }
+
+    fn advance(&mut self, src: &[u8]) {
+        for &b in src {
+            let _ = self.transform_byte(b);
+            if self.is_done() {
+                break;
+            }
+        }
+    }
+}
+
 /// Normalizes an opening `HTTP/1.0 101` upgrade status line to `HTTP/1.1 101`
 /// so servers whose HTTP library defaults to HTTP/1.0 (e.g. Python BaseHTTP)
-/// interoperate with `tokio_tungstenite`, matching Chromium's upgrade parser.
+/// interoperate with `tokio_tungstenite`, matching Chromium's upgrade parser,
+/// and restores browser HTTP/1.1 header casing on the opening upgrade request.
 struct LenientUpgradeStream {
     inner: WsStream,
     checked_head: bool,
+    tx_case: UpgradeHeaderCaser,
 }
 
 impl AsyncRead for LenientUpgradeStream {
@@ -210,7 +315,16 @@ impl AsyncWrite for LenientUpgradeStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        if self.tx_case.is_done() || buf.is_empty() {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        let mut preview = self.tx_case.clone();
+        let rewritten = preview.rewrite(buf);
+        let res = Pin::new(&mut self.inner).poll_write(cx, &rewritten);
+        if let Poll::Ready(Ok(n)) = res {
+            self.tx_case.advance(&buf[..n]);
+        }
+        res
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
@@ -376,6 +490,7 @@ impl WsConnectJob {
             let stream = LenientUpgradeStream {
                 inner: self.dial().await?,
                 checked_head: false,
+                tx_case: UpgradeHeaderCaser::default(),
             };
             tokio_tungstenite::client_async(self.request.clone(), stream)
                 .await
@@ -883,5 +998,54 @@ pub(crate) fn op_ws_close(state: &OpState, id: u32, code: u16, #[string] reason:
         let _ = sock
             .outbound_tx
             .send(WsOutbound::Close(code, reason.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpgradeHeaderCaser;
+
+    #[test]
+    fn upgrade_header_caser_canonicalizes_ws_headers_and_preserves_body() {
+        let raw = concat!(
+            "GET /ws-echo?handshakeHeaders=1 HTTP/1.1\r\n",
+            "Host: 127.0.0.1:8080\r\n",
+            "origin: http://127.0.0.1:8080\r\n",
+            "user-agent: Mozilla/5.0\r\n",
+            "accept-language: en-US,en;q=0.9\r\n",
+            "cookie: smoke_ws_header_case=1\r\n",
+            "sec-websocket-protocol: smoke\r\n",
+            "sec-websocket-key: abc==\r\n",
+            "\r\n",
+            "user-agent: untouched-frame-body"
+        )
+        .as_bytes();
+
+        let expected = concat!(
+            "GET /ws-echo?handshakeHeaders=1 HTTP/1.1\r\n",
+            "Host: 127.0.0.1:8080\r\n",
+            "Origin: http://127.0.0.1:8080\r\n",
+            "User-Agent: Mozilla/5.0\r\n",
+            "Accept-Language: en-US,en;q=0.9\r\n",
+            "Cookie: smoke_ws_header_case=1\r\n",
+            "Sec-WebSocket-Protocol: smoke\r\n",
+            "Sec-WebSocket-Key: abc==\r\n",
+            "\r\n",
+            "user-agent: untouched-frame-body"
+        )
+        .as_bytes();
+
+        let mut single = UpgradeHeaderCaser::default();
+        assert_eq!(single.rewrite(raw), expected);
+        assert!(single.is_done());
+
+        // Chunked across arbitrary 5-byte boundaries must produce the exact same bytes.
+        let mut chunked = UpgradeHeaderCaser::default();
+        let mut out = Vec::new();
+        for chunk in raw.chunks(5) {
+            out.extend_from_slice(&chunked.rewrite(chunk));
+        }
+        assert_eq!(out, expected);
+        assert!(chunked.is_done());
     }
 }

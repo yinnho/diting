@@ -57,6 +57,16 @@ fn build_iframe_doc_win(
     };
     let hv = v8_str(scope, html);
     let uv = v8_str(scope, url);
+    if let Some(old_win) =
+        get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        super::websocket_d1k::close_iframe_owned_websockets(scope, old_win);
+    }
+    if let Some(proxy) =
+        get_prop(scope, el, "_iframeWinProxy").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        super::iframe_proxy_d1n::clear_window_proxy_listeners(scope, proxy);
+    }
     let Some(idoc) = doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()]) else {
         return;
     };
@@ -65,10 +75,7 @@ fn build_iframe_doc_win(
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
-    if !use_def_hidden {
-        let nl = v8::null(scope);
-        def_own_hidden(scope, el, "_iframeXWin", nl.into());
-    }
+    let _ = use_def_hidden;
 }
 
 fn finish_empty_iframe_load(
@@ -724,7 +731,9 @@ pub(super) unsafe extern "C" fn cb_iframe_content_doc_get(info: *const FunctionC
         rv.set_null();
         return;
     }
-    if get_prop(scope, this, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope)) {
+    if get_prop(scope, this, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope))
+        || super::iframe_nav_d1n::is_sandboxed_opaque(scope, this)
+    {
         rv.set_null();
         return;
     }

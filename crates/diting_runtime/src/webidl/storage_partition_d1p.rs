@@ -46,14 +46,22 @@ fn frame_el_lacks_allow_same_origin(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> bool {
+    let f_priv = v8::String::new(scope, "_frameEl").unwrap();
     let fek = v8::String::new(scope, "frameElement").unwrap();
-    let Some(fe) = win
-        .has_own_property(scope, fek.into())
+    let fe_opt = win
+        .has_own_property(scope, f_priv.into())
         .unwrap_or(false)
-        .then(|| win.get(scope, fek.into()))
+        .then(|| win.get(scope, f_priv.into()))
         .flatten()
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+        .or_else(|| {
+            win.has_own_property(scope, fek.into())
+                .unwrap_or(false)
+                .then(|| win.get(scope, fek.into()))
+                .flatten()
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let Some(fe) = fe_opt else {
         return false;
     };
     let sb = v8::String::new(scope, "sandbox").unwrap();
@@ -83,10 +91,15 @@ pub(super) fn check_win_storage_access(
             return Err(StorageAccessErr::Sandboxed);
         }
         let u = win_raw_url(scope, cur);
-        let is_subframe = cur.has_own_property(scope, fek.into()).unwrap_or(false)
+        let f_priv = v8::String::new(scope, "_frameEl").unwrap();
+        let is_subframe = (cur.has_own_property(scope, f_priv.into()).unwrap_or(false)
             && cur
-                .get(scope, fek.into())
-                .is_some_and(|v| !v.is_null_or_undefined());
+                .get(scope, f_priv.into())
+                .is_some_and(|v| !v.is_null_or_undefined()))
+            || (cur.has_own_property(scope, fek.into()).unwrap_or(false)
+                && cur
+                    .get(scope, fek.into())
+                    .is_some_and(|v| !v.is_null_or_undefined()));
         if inherits && is_subframe && is_data_url(&u) {
             return Err(StorageAccessErr::OpaqueData);
         }
@@ -395,7 +408,12 @@ pub(super) fn storage_notify(
         }
         let st_s: Local<v8::Value> = v8::String::new(itc, "storage").unwrap().into();
         if let Some(ev) = se_ctor.new_instance(itc, &[st_s, init.into()]) {
-            let _ = call_method(itc, win, "dispatchEvent", &[ev.into()]);
+            let et = if win.strict_equals(global.into()) {
+                win
+            } else {
+                super::iframe_proxy_d1n::event_target_for_iframe_win(itc, global, win)
+            };
+            let _ = call_method(itc, et, "dispatchEvent", &[ev.into()]);
         }
     }
 }

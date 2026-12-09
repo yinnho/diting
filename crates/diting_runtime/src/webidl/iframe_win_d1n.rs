@@ -243,8 +243,14 @@ pub(super) fn get_or_create_iframe_scope_proxy<'s>(
                         return !(k in host) || Reflect.get(t, k, t) !== host[k];
                     },
                     get(t, k) {
+                        if (k === 'window' || k === 'self' || k === 'frames' || k === 'globalThis') {
+                            return et;
+                        }
                         const v = Reflect.get(t, k, t);
                         if (typeof v === 'function' && proto && (k in proto) && !(k in objProto)) {
+                            if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent') {
+                                return v.bind(et);
+                            }
                             return v.bind(t);
                         }
                         return v;
@@ -254,9 +260,10 @@ pub(super) fn get_or_create_iframe_scope_proxy<'s>(
                     }
                 });
             "#;
-            let params: [Local<v8::Value>; 3] = [
+            let params: [Local<v8::Value>; 4] = [
                 v8_str(scope, "win").into(),
                 v8_str(scope, "host").into(),
+                v8_str(scope, "et").into(),
                 v8_str(scope, src).into(),
             ];
             let f = fc
@@ -266,8 +273,13 @@ pub(super) fn get_or_create_iframe_scope_proxy<'s>(
             f
         }
     };
+    let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
     let proxy = factory
-        .call(scope, global.into(), &[win.into(), global.into()])
+        .call(
+            scope,
+            global.into(),
+            &[win.into(), global.into(), win_et.into()],
+        )
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     wm_set(scope, wm, win.into(), proxy.into());
     Some(proxy)
@@ -324,21 +336,22 @@ pub(super) fn eval_code_in_iframe_window<'s>(
         .filter(|v| v.boolean_value(scope))
         .or_else(|| get_prop(scope, global, "history"))
         .unwrap_or_else(|| v8::undefined(scope).into());
+    let win_view = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, w);
     let argv = [
-        w.into(),
+        win_view.into(),
         d,
-        w.into(),
+        win_view.into(),
         loc,
-        w.into(),
+        win_view.into(),
         par,
         global.into(),
         fe,
-        w.into(),
+        win_view.into(),
         hist,
         scope_arg,
         code,
     ];
-    helper.call(scope, w.into(), &argv)
+    helper.call(scope, win_view.into(), &argv)
 }
 
 // data: win
@@ -516,7 +529,16 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, this, "parent", parent_win);
     set_prop(scope, this, "window", this.into());
     set_prop(scope, this, "frames", this.into());
-    set_prop(scope, this, "frameElement", owner_el);
+    set_prop(scope, this, "_frameEl", owner_el);
+    let is_sb_opaque = Local::<v8::Object>::try_from(owner_el)
+        .ok()
+        .is_some_and(|o| super::iframe_nav_d1n::is_sandboxed_opaque(scope, o));
+    if is_sb_opaque {
+        let nl = v8::null(scope);
+        set_prop(scope, this, "frameElement", nl.into());
+    } else {
+        set_prop(scope, this, "frameElement", owner_el);
+    }
     let z = v8::Integer::new(scope, 0);
     set_prop(scope, this, "length", z.into());
     let name_val: Local<v8::Value> = Local::<v8::Object>::try_from(owner_el)
@@ -581,6 +603,20 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
 
     let loc = make_frame_location(scope, global, this, owner_el);
     set_prop(scope, this, "location", loc.into());
+    let origin_s = super::iframe_nav_d1n::window_origin(scope, global, Some(this), "null");
+    let origin_v = v8_str(scope, &origin_s);
+    set_prop(scope, this, "origin", origin_v.into());
+    if let Some(cer_ctor) = get_prop(scope, global, "CustomElementRegistry")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(fresh_cer) = cer_ctor.new_instance(scope, &[]) {
+            set_prop(scope, fresh_cer, "_ownerDoc", doc);
+            set_prop(scope, this, "customElements", fresh_cer.into());
+            if let Ok(dobj) = Local::<v8::Object>::try_from(doc) {
+                set_prop(scope, dobj, "_customElementRegistry", fresh_cer.into());
+            }
+        }
+    }
     super::storage_api::install_window_storage_accessors(scope, global, this);
     let hist = make_frame_history(scope, global, this);
     set_prop(scope, this, "history", hist.into());
@@ -878,7 +914,9 @@ unsafe extern "C" fn cb_post_msg_microtask(info: *const FunctionCallbackInfo) {
     match tag {
         0 => {
             if let Some(ev) = cfg.get_index(scope, 2) {
-                let _ = call_method(scope, target_win, "dispatchEvent", &[ev]);
+                let et =
+                    super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, target_win);
+                let _ = call_method(scope, et, "dispatchEvent", &[ev]);
             }
         }
         1 => {
@@ -935,11 +973,38 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
 
     match op {
         0 => {
-            // postMessage(data, targetOrigin)
+            // postMessage(data, targetOriginOrOptions, transfer)
             let data = args.get(0);
-            let Some(t_str) = super::iframe_nav_d1n::parse_target_origin_arg(scope, args.get(1))
+            let opt_or_origin = args.get(1);
+            let Some(t_str) = super::iframe_nav_d1n::parse_target_origin_arg(scope, opt_or_origin)
             else {
                 return;
+            };
+            let transfer_arg = if args.length() >= 3 && !args.get(2).is_undefined() {
+                args.get(2)
+            } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
+                Local::<v8::Object>::try_from(opt_or_origin)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "transfer"))
+                    .unwrap_or_else(|| v8::undefined(scope).into())
+            } else {
+                v8::undefined(scope).into()
+            };
+            let (cloned_data, ports_arr) = if !transfer_arg.is_null_or_undefined() {
+                let Some(pair) = super::clone_worker_d1h::structured_clone_with_transfer_ports(
+                    scope,
+                    global,
+                    data,
+                    Some(transfer_arg),
+                    true,
+                ) else {
+                    return;
+                };
+                pair
+            } else {
+                let cloned = super::clone_worker_d1h::structured_clone_value(scope, global, data)
+                    .unwrap_or(data);
+                (cloned, v8::Array::new(scope, 0))
             };
             if !is_iframe_win_live(scope, this) {
                 return;
@@ -981,9 +1046,10 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                     sender_win,
                     Some(this),
                 );
-                set_prop(scope, init, "data", data);
+                set_prop(scope, init, "data", cloned_data);
                 set_prop(scope, init, "origin", os.into());
                 set_prop(scope, init, "source", src_proxy);
+                set_prop(scope, init, "ports", ports_arr.into());
                 let mt = v8_str(scope, "message");
                 if let Some(ev) = me_ctor.new_instance(scope, &[mt.into(), init.into()]) {
                     let task_cfg = v8::Array::new(scope, 3);

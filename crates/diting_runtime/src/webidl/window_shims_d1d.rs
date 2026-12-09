@@ -1057,10 +1057,38 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let Some(t) = super::iframe_nav_d1n::parse_target_origin_arg(scope, args.get(1)) else {
+    let opt_or_origin = args.get(1);
+    let Some(t) = super::iframe_nav_d1n::parse_target_origin_arg(scope, opt_or_origin) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
+    let transfer_arg = if args.length() >= 3 && !args.get(2).is_undefined() {
+        args.get(2)
+    } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
+        let tk = v8::String::new(scope, "transfer").unwrap();
+        Local::<v8::Object>::try_from(opt_or_origin)
+            .ok()
+            .and_then(|o| o.get(scope, tk.into()))
+            .unwrap_or_else(|| v8::undefined(scope).into())
+    } else {
+        v8::undefined(scope).into()
+    };
+    let (cloned_data, ports_arr) = if !transfer_arg.is_null_or_undefined() {
+        let Some(pair) = super::clone_worker_d1h::structured_clone_with_transfer_ports(
+            scope,
+            global,
+            args.get(0),
+            Some(transfer_arg),
+            true,
+        ) else {
+            return;
+        };
+        pair
+    } else {
+        let cloned = super::clone_worker_d1h::structured_clone_value(scope, global, args.get(0))
+            .unwrap_or_else(|| args.get(0));
+        (cloned, v8::Array::new(scope, 0))
+    };
     let sender_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
     let sender_origin = super::iframe_nav_d1n::window_origin(scope, global, sender_win, "null");
     let lk = v8::String::new(scope, "location").unwrap();
@@ -1104,12 +1132,14 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let dk = v8::String::new(scope, "data").unwrap();
     let ok = v8::String::new(scope, "origin").unwrap();
     let sk = v8::String::new(scope, "source").unwrap();
+    let pk = v8::String::new(scope, "ports").unwrap();
     let os = v8::String::new(scope, &sender_origin).unwrap();
     let src_proxy =
         super::iframe_nav_d1n::window_proxy_for_receiver(scope, global, sender_win, None);
-    init.set(scope, dk.into(), args.get(0));
+    init.set(scope, dk.into(), cloned_data);
     init.set(scope, ok.into(), os.into());
     init.set(scope, sk.into(), src_proxy);
+    init.set(scope, pk.into(), ports_arr.into());
     let mt = v8::String::new(scope, "message").unwrap();
     let Some(ev) = mc.new_instance(scope, &[mt.into(), init.into()]) else {
         return;

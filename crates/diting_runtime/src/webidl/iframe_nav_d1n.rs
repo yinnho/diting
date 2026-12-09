@@ -4,7 +4,10 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
 use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
-use super::iframe_doc_d1n::def_own_val;
+pub(super) use super::iframe_proxy_d1n::{
+    cb_frame_window_face, cb_xo_empty_keys, cb_xo_loc_replace, cb_xo_loc_trap, cb_xo_win_trap,
+    frame_window_face_for, window_proxy_for_receiver,
+};
 use super::value_families::{call_method, object_create};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -127,6 +130,39 @@ pub(super) fn window_base_url(
         .unwrap_or_else(|| "about:blank".to_string())
 }
 
+pub(super) fn is_sandboxed_opaque(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let sk = v8_str(scope, "sandbox");
+    let has_sb = get_prop(scope, el, "hasAttribute").is_some_and(|v| v.is_function())
+        && call_method(scope, el, "hasAttribute", &[sk.into()])
+            .is_some_and(|v| v.boolean_value(scope));
+    if !has_sb {
+        return false;
+    }
+    let val = call_method(scope, el, "getAttribute", &[sk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    !val.split_ascii_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("allow-same-origin"))
+}
+
+pub(super) fn frame_el_of_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if win.is_proxy() {
+        let global = scope.get_current_context().global(scope);
+        return super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, win);
+    }
+    get_prop(scope, win, "_frameEl")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, win, "frameElement").filter(|v| v.is_object() && !v.is_null()))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
 pub(super) fn window_origin(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -134,12 +170,23 @@ pub(super) fn window_origin(
     fallback: &str,
 ) -> String {
     if let Some(w) = win_opt {
-        let u = get_prop(scope, w, "_url")
+        let fe = frame_el_of_win(scope, w);
+        if let Some(fe) = fe {
+            if is_sandboxed_opaque(scope, fe) {
+                return "null".to_string();
+            }
+        }
+        let target_w = if w.is_proxy() {
+            fe.and_then(|el| get_prop(scope, el, "_iframeWin"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        } else {
+            Some(Local::new(scope, w))
+        };
+        let u = target_w
+            .and_then(|tw| get_prop(scope, tw, "_url"))
             .filter(|v| v.boolean_value(scope))
             .or_else(|| {
-                get_prop(scope, w, "frameElement")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|el| get_prop(scope, el, "src"))
+                fe.and_then(|el| get_prop(scope, el, "src"))
                     .filter(|v| v.boolean_value(scope))
             })
             .map(|v| v.to_rust_string_lossy(scope))
@@ -196,6 +243,11 @@ fn frame_loc_field(
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "about:blank".to_string());
+    if field == "origin"
+        && frame_el_of_win(scope, win).is_some_and(|fe| is_sandboxed_opaque(scope, fe))
+    {
+        return "null".to_string();
+    }
     if u == "about:srcdoc" {
         return match field {
             "href" => "about:srcdoc".to_string(),
@@ -660,15 +712,45 @@ pub(super) fn exec_frame_hist_method<'s>(
             if target < 0 || target >= stack.length() as i32 || target == idx {
                 return;
             }
+            let old_url = stack
+                .get_index(scope, idx as u32)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|e| get_prop(scope, e, "url"))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
             let tv = v8::Integer::new(scope, target);
             set_prop(scope, hst, "idx", tv.into());
-            if let Some(entry) = stack
+            let (new_url, new_state) = if let Some(entry) = stack
                 .get_index(scope, target as u32)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if let Some(u) = get_prop(scope, entry, "url") {
-                    let us = u.to_rust_string_lossy(scope);
-                    hist_sync_url(scope, win, &us);
+                let us = get_prop(scope, entry, "url")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                hist_sync_url(scope, win, &us);
+                let st = get_prop(scope, entry, "state").unwrap_or_else(|| v8::null(scope).into());
+                (us, st)
+            } else {
+                (String::new(), v8::null(scope).into())
+            };
+            let fire_cfg = v8::Array::new(scope, 6);
+            fire_cfg.set_index(scope, 0, hst.into());
+            let op5 = v8::Integer::new(scope, 5);
+            fire_cfg.set_index(scope, 1, op5.into());
+            fire_cfg.set_index(scope, 2, win.into());
+            let ou = v8_str(scope, &old_url);
+            let nu = v8_str(scope, &new_url);
+            fire_cfg.set_index(scope, 3, ou.into());
+            fire_cfg.set_index(scope, 4, nu.into());
+            fire_cfg.set_index(scope, 5, new_state);
+            if let Some(fire_fn) =
+                make_native_fn(scope, cb_frame_hist_method, "", 0, Some(fire_cfg.into()))
+            {
+                if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+                    let _ = call_global(scope, global, "_runAsMacrotask", &[fire_fn.into()]);
+                } else {
+                    let z = v8::Integer::new(scope, 0);
+                    let _ = call_global(scope, global, "setTimeout", &[fire_fn.into(), z.into()]);
                 }
             }
         }
@@ -676,7 +758,7 @@ pub(super) fn exec_frame_hist_method<'s>(
     }
 }
 
-// cb_frame_hist_method data: [hst, op] (0=pushState, 1=replaceState, 2=back, 3=forward, 4=go)
+// cb_frame_hist_method data: [hst, op] (0=pushState, 1=replaceState, 2=back, 3=forward, 4=go, 5=fire popstate/hashchange)
 unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -692,6 +774,61 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(-1);
+    if op == 5 {
+        let Some(win) = cfg
+            .get_index(scope, 2)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        let old_url = cfg
+            .get_index(scope, 3)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let new_url = cfg
+            .get_index(scope, 4)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let raw_state = cfg
+            .get_index(scope, 5)
+            .unwrap_or_else(|| v8::null(scope).into());
+        let saved_inc = swap_incumbent_window(scope, global, win.into());
+        let cloned_state =
+            super::clone_worker_d1h::structured_clone_value(scope, global, raw_state)
+                .unwrap_or_else(|| v8::null(scope).into());
+        let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
+        if let Some(ps_ctor) = get_prop(scope, global, "PopStateEvent")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let ty = v8_str(scope, "popstate");
+            let init = v8::Object::new(scope);
+            set_prop(scope, init, "state", cloned_state);
+            if let Some(ev) = ps_ctor.new_instance(scope, &[ty.into(), init.into()]) {
+                let _ = call_method(scope, win_et, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        let old_base = old_url.split('#').next().unwrap_or(&old_url);
+        let new_base = new_url.split('#').next().unwrap_or(&new_url);
+        let old_hash = old_url.split_once('#').map(|(_, h)| h).unwrap_or("");
+        let new_hash = new_url.split_once('#').map(|(_, h)| h).unwrap_or("");
+        if old_base == new_base && old_hash != new_hash {
+            if let Some(hc_ctor) = get_prop(scope, global, "HashChangeEvent")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let ty = v8_str(scope, "hashchange");
+                let init = v8::Object::new(scope);
+                let ou = v8_str(scope, &old_url);
+                let nu = v8_str(scope, &new_url);
+                set_prop(scope, init, "oldURL", ou.into());
+                set_prop(scope, init, "newURL", nu.into());
+                if let Some(ev) = hc_ctor.new_instance(scope, &[ty.into(), init.into()]) {
+                    let _ = call_method(scope, win_et, "dispatchEvent", &[ev.into()]);
+                }
+            }
+        }
+        restore_incumbent_window(scope, global, saved_inc);
+        return;
+    }
     let this_obj = args.this();
     if let Some(hst) = frame_hist_state(scope, this_obj) {
         exec_frame_hist_method(scope, global, this_obj, hst, op, &args);
@@ -799,7 +936,7 @@ pub(super) fn make_frame_history<'s>(
     h
 }
 
-fn is_xo_allowed(prop: &str) -> bool {
+pub(super) fn is_xo_allowed(prop: &str) -> bool {
     matches!(
         prop,
         "postMessage"
@@ -819,11 +956,11 @@ fn is_xo_allowed(prop: &str) -> bool {
     )
 }
 
-fn is_ascii_digits(s: &str) -> bool {
+pub(super) fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn throw_xo_sec_err(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+pub(super) fn throw_xo_sec_err(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let inc = active_incumbent_window(scope, global);
     let po = window_origin(scope, global, inc, "null");
     let msg = format!("Blocked a frame with origin \"{po}\" from accessing a cross-origin frame.");
@@ -831,13 +968,66 @@ fn throw_xo_sec_err(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Obje
     scope.throw_exception(exc);
 }
 
-fn is_same_origin_frame(
+pub(super) fn is_same_origin_with_host(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    if is_sandboxed_opaque(scope, el) {
+        return false;
+    }
+    let host_origin = page_origin(scope, global, "");
+    if host_origin == "null" {
+        return false;
+    }
+    if get_prop(scope, el, "hasAttribute")
+        .map(|v| v.is_function())
+        .unwrap_or(false)
+    {
+        let sd = v8_str(scope, "srcdoc");
+        if call_method(scope, el, "hasAttribute", &[sd.into()])
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    let frame_url = get_prop(scope, el, "_iframeDoc")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "_url"))
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if frame_url.is_empty()
+        || frame_url == "about:blank"
+        || frame_url == "about:srcdoc"
+        || !frame_url.contains("://")
+    {
+        return true;
+    }
+    let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
+        return true;
+    };
+    let fo = get_prop(scope, fu, "origin")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    host_origin == fo
+}
+
+pub(super) fn is_same_origin_frame(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if is_sandboxed_opaque(scope, el) {
+        return false;
+    }
     let inc = active_incumbent_window(scope, global);
     let caller_origin = window_origin(scope, global, inc, "");
+    if caller_origin == "null" {
+        return false;
+    }
     if get_prop(scope, el, "hasAttribute")
         .map(|v| v.is_function())
         .unwrap_or(false)
@@ -873,7 +1063,7 @@ fn is_same_origin_frame(
     caller_origin == fo
 }
 
-fn find_named_child_frame<'s>(
+pub(super) fn find_named_child_frame<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
@@ -901,321 +1091,4 @@ fn find_named_child_frame<'s>(
         }
     }
     None
-}
-
-unsafe extern "C" fn cb_xo_loc_replace(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(target) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    if let Some(loc) =
-        get_prop(scope, target, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = call_method(scope, loc, "replace", &[args.get(0)]);
-    }
-}
-
-// data: [target, is_set_bool]
-unsafe extern "C" fn cb_xo_loc_trap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(target) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let is_set = cfg
-        .get_index(scope, 1)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let prop = args.get(1);
-    if !is_set {
-        if prop.is_string() {
-            let ps = prop.to_rust_string_lossy(scope);
-            if ps == "replace" {
-                if let Some(cached) =
-                    get_prop(scope, target, "_xoReplaceFn").filter(|v| v.is_function())
-                {
-                    rv.set(cached);
-                    return;
-                }
-                if let Some(f) =
-                    make_native_fn(scope, cb_xo_loc_replace, "replace", 1, Some(target.into()))
-                {
-                    def_own_val(scope, global, target, "_xoReplaceFn", f.into());
-                    rv.set(f.into());
-                }
-                return;
-            }
-            if ps == "then" {
-                rv.set(v8::undefined(scope).into());
-                return;
-            }
-        }
-        throw_xo_sec_err(scope, global);
-    } else {
-        if prop.is_string() && prop.to_rust_string_lossy(scope) == "href" {
-            if let Some(loc) = get_prop(scope, target, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                set_prop(scope, loc, "href", args.get(2));
-            }
-            rv.set(v8::Boolean::new(scope, true).into());
-            return;
-        }
-        throw_xo_sec_err(scope, global);
-    }
-}
-
-unsafe extern "C" fn cb_xo_empty_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    rv.set(v8::Array::new(scope, 0).into());
-}
-
-// data: [xo_loc, proxy_holder_arr, op] (0=get, 1=set, 2=has, 3=getOwnPropertyDescriptor)
-unsafe extern "C" fn cb_xo_win_trap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let op = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let prop = args.get(1);
-    let prop_str = if prop.is_string() {
-        Some(prop.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-
-    match op {
-        0 => {
-            if let Some(ps) = prop_str.as_deref() {
-                if ps == "then" {
-                    rv.set(v8::undefined(scope).into());
-                    return;
-                }
-                if ps == "location" {
-                    if let Some(xl) = cfg.get_index(scope, 0) {
-                        rv.set(xl);
-                    }
-                    return;
-                }
-                if ps == "window" || ps == "self" || ps == "frames" {
-                    if let Some(p) = cfg
-                        .get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        .and_then(|a| a.get_index(scope, 0))
-                    {
-                        rv.set(p);
-                    }
-                    return;
-                }
-                if let Ok(t) = Local::<v8::Object>::try_from(args.get(0)) {
-                    if is_ascii_digits(ps) || is_xo_allowed(ps) {
-                        if let Some(v) = t.get(scope, prop) {
-                            if let Ok(f) = Local::<v8::Object>::try_from(v) {
-                                if v.is_function() {
-                                    if let Some(bound) = call_method(scope, f, "bind", &[t.into()])
-                                    {
-                                        rv.set(bound);
-                                        return;
-                                    }
-                                }
-                            }
-                            rv.set(v);
-                            return;
-                        }
-                    }
-                    if let Some(named_child) = find_named_child_frame(scope, global, t, ps) {
-                        rv.set(named_child);
-                        return;
-                    }
-                }
-            }
-            throw_xo_sec_err(scope, global);
-        }
-        1 => {
-            if prop_str.as_deref() == Some("location") {
-                if let Ok(t) = Local::<v8::Object>::try_from(args.get(0)) {
-                    if let Some(loc) = get_prop(scope, t, "location")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        set_prop(scope, loc, "href", args.get(2));
-                    }
-                }
-                rv.set(v8::Boolean::new(scope, true).into());
-                return;
-            }
-            throw_xo_sec_err(scope, global);
-        }
-        2 => {
-            let ok = prop_str
-                .as_deref()
-                .map(|ps| {
-                    is_ascii_digits(ps)
-                        || is_xo_allowed(ps)
-                        || Local::<v8::Object>::try_from(args.get(0))
-                            .ok()
-                            .and_then(|t| find_named_child_frame(scope, global, t, ps))
-                            .is_some()
-                })
-                .unwrap_or(false);
-            rv.set(v8::Boolean::new(scope, ok).into());
-        }
-        3 => {
-            if let Some(ps) = prop_str.as_deref() {
-                if is_xo_allowed(ps) {
-                    let desc = v8::Object::new(scope);
-                    let tr = v8::Boolean::new(scope, true);
-                    let fl = v8::Boolean::new(scope, false);
-                    let und = v8::undefined(scope);
-                    set_prop(scope, desc, "configurable", tr.into());
-                    set_prop(scope, desc, "enumerable", fl.into());
-                    set_prop(scope, desc, "writable", fl.into());
-                    set_prop(scope, desc, "value", und.into());
-                    rv.set(desc.into());
-                    return;
-                }
-            }
-            throw_xo_sec_err(scope, global);
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn ensure_xo_window_proxy<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    el: Option<Local<'_, v8::Object>>,
-    target: Local<'s, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
-    if let Some(el) = el {
-        if let Some(cached) = get_prop(scope, el, "_iframeXWin") {
-            if cached.boolean_value(scope) {
-                return Some(cached);
-            }
-        }
-    }
-    let loc_handler = v8::Object::new(scope);
-    let loc_get_cfg = v8::Array::new(scope, 2);
-    loc_get_cfg.set_index(scope, 0, target.into());
-    let fl = v8::Boolean::new(scope, false);
-    loc_get_cfg.set_index(scope, 1, fl.into());
-    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "get", 2, Some(loc_get_cfg.into())) {
-        set_prop(scope, loc_handler, "get", f.into());
-    }
-    let loc_set_cfg = v8::Array::new(scope, 2);
-    loc_set_cfg.set_index(scope, 0, target.into());
-    let tr = v8::Boolean::new(scope, true);
-    loc_set_cfg.set_index(scope, 1, tr.into());
-    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "set", 3, Some(loc_set_cfg.into())) {
-        set_prop(scope, loc_handler, "set", f.into());
-    }
-    let loc_target = v8::Object::new(scope);
-    let xo_loc = v8::Proxy::new(scope, loc_target, loc_handler)?;
-
-    let holder = v8::Array::new(scope, 1);
-    let win_handler = v8::Object::new(scope);
-    for (tname, len, op) in [
-        ("get", 2, 0),
-        ("set", 3, 1),
-        ("has", 2, 2),
-        ("getOwnPropertyDescriptor", 2, 3),
-    ] {
-        let cfg = v8::Array::new(scope, 3);
-        cfg.set_index(scope, 0, xo_loc.into());
-        cfg.set_index(scope, 1, holder.into());
-        let ov = v8::Integer::new(scope, op);
-        cfg.set_index(scope, 2, ov.into());
-        if let Some(f) = make_native_fn(scope, cb_xo_win_trap, tname, len, Some(cfg.into())) {
-            set_prop(scope, win_handler, tname, f.into());
-        }
-    }
-    if let Some(ok_fn) = make_native_fn(scope, cb_xo_empty_keys, "ownKeys", 0, None) {
-        set_prop(scope, win_handler, "ownKeys", ok_fn.into());
-    }
-    let proxy = v8::Proxy::new(scope, target, win_handler)?;
-    holder.set_index(scope, 0, proxy.into());
-    if let Some(el) = el {
-        def_own_val(scope, global, el, "_iframeXWin", proxy.into());
-    }
-    Some(proxy.into())
-}
-
-pub(super) fn frame_window_face_for<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
-    let target =
-        get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if !get_prop(scope, el, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope))
-        && is_same_origin_frame(scope, global, el)
-    {
-        return Some(target.into());
-    }
-    ensure_xo_window_proxy(scope, global, Some(el), target)
-}
-
-pub(super) fn window_proxy_for_receiver<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    sender_win: Option<Local<'s, v8::Object>>,
-    receiver_win: Option<Local<'_, v8::Object>>,
-) -> Local<'s, v8::Value> {
-    let Some(sw) = sender_win else {
-        return global.into();
-    };
-    let sender_origin = window_origin(scope, global, Some(sw), "");
-    let recv_origin = window_origin(scope, global, receiver_win, "");
-    if !sender_origin.is_empty() && sender_origin == recv_origin {
-        return sw.into();
-    }
-    let fe =
-        get_prop(scope, sw, "frameElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    ensure_xo_window_proxy(scope, global, fe, sw).unwrap_or_else(|| sw.into())
-}
-
-pub(super) unsafe extern "C" fn cb_frame_window_face(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    if let Some(face) = frame_window_face_for(scope, global, el) {
-        rv.set(face);
-    } else {
-        rv.set(v8::null(scope).into());
-    }
 }

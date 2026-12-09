@@ -710,9 +710,15 @@ pub(crate) async fn fetch_url_walk(
         // Some(Err) means the stealth stack fired and failed — fall
         // through to plain. None (plain context) keeps the plain path
         // exactly as it was.
-        let stealth_hop = if redirect_mode != "follow" {
-            // Non-follow redirect modes (`manual`, `error`) must inspect the
-            // first 3xx response rather than auto-following inside StealthHttpClient.
+        // Bypass StealthHttpClient's internal auto-redirect walk when Fetch
+        // requires per-hop control (non-follow redirect modes, CORS-preflighted
+        // hops that may redirect and require re-preflighting, or plain http://
+        // requests with custom scripted headers that must survive same-origin
+        // redirects).
+        let stealth_hop = if redirect_mode != "follow"
+            || needs_preflight
+            || (!custom_headers.is_empty() && current_url.starts_with("http://"))
+        {
             None
         } else {
             match http_client.as_ref() {
@@ -1047,11 +1053,69 @@ pub(crate) async fn fetch_url_walk(
             current_body.clear();
             strip_body_headers = true;
         }
-        if request_origin(next_url.as_str()) != request_origin(&current_url) {
+        let redirect_crosses_origin =
+            request_origin(next_url.as_str()) != request_origin(&current_url);
+        if redirect_crosses_origin {
             strip_credentials = true;
         }
 
         current_url = next_url.to_string();
+
+        // Fetch §4.4 HTTP-redirect fetch: if a CORS redirect crosses origins
+        // and still requires preflight (non-safelisted method or CORS-unsafe
+        // headers after redirect stripping), send a fresh OPTIONS preflight to
+        // the redirect target before the follow-up hop.
+        if mode == "cors" && next_is_cross_origin && redirect_crosses_origin {
+            let hop_custom: HashMap<String, String> = custom_headers
+                .iter()
+                .filter(|(k, _)| {
+                    let lower = k.to_ascii_lowercase();
+                    if strip_credentials
+                        && matches!(
+                            lower.as_str(),
+                            "authorization" | "proxy-authorization" | "cookie"
+                        )
+                    {
+                        return false;
+                    }
+                    if strip_body_headers
+                        && matches!(
+                            lower.as_str(),
+                            "content-type"
+                                | "content-length"
+                                | "content-encoding"
+                                | "content-language"
+                                | "content-location"
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let hop_unsafe = cors_unsafe_request_header_names(&hop_custom);
+            if !is_cors_safelisted_method(&current_method) || !hop_unsafe.is_empty() {
+                let pf_origin = if tainted_origin {
+                    "null"
+                } else {
+                    page_origin.as_str()
+                };
+                let cur_method_str = current_method.as_str().to_string();
+                cors_preflight(
+                    deps,
+                    &client,
+                    &http_client,
+                    &current_url,
+                    &cur_method_str,
+                    pf_origin,
+                    credentials,
+                    &current_method,
+                    &hop_unsafe,
+                )
+                .await?;
+            }
+        }
     };
 
     // The stealth hop resolved (and revalidated) its redirects inside

@@ -836,6 +836,20 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     {
         wm_set(scope, wm, this.into(), rec.into());
     }
+    if let Some(iwin) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
+        let list = match get_prop(scope, iwin, "_ownedWebSockets")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            Some(a) => a,
+            None => {
+                let a = v8::Array::new(scope, 0);
+                set_prop(scope, iwin, "_ownedWebSockets", a.into());
+                a
+            }
+        };
+        let len = list.length();
+        list.set_index(scope, len, this.into());
+    }
 
     let ts = ws_now_secs(scope, global);
     let tsv = v8::Number::new(scope, ts);
@@ -1089,6 +1103,28 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
     }
     let s2 = v8::Integer::new(scope, 2);
     rec.set_index(scope, 1, s2.into());
+}
+
+pub(super) fn close_iframe_owned_websockets(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) {
+    let Some(list) =
+        get_prop(scope, win, "_ownedWebSockets").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let empty = v8::Array::new(scope, 0);
+    set_prop(scope, win, "_ownedWebSockets", empty.into());
+    for i in 0..list.length() {
+        if let Some(ws) = list
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, ws, "close", &[]);
+        }
+    }
 }
 
 pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

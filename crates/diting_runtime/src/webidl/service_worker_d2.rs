@@ -623,14 +623,6 @@ unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
                     let sv = v8_str(scope, &scope_str);
                     let _ = regs.delete(scope, sv.into());
                 }
-                if st
-                    .get_index(scope, ST_CONTROLLER)
-                    .is_some_and(|c| c.strict_equals(entry.into()))
-                {
-                    let nv = v8::null(scope);
-                    st.set_index(scope, ST_CONTROLLER, nv.into());
-                    set_swc_controller(scope, global, nv.into(), false);
-                }
                 settle_ready_waiters_if_possible(scope, global, st);
             }
             if let Some(resolver) = v8::PromiseResolver::new(scope) {
@@ -1257,8 +1249,9 @@ pub(super) fn create_reg_and_sw_objects<'s>(
     script_url: &str,
     code: &str,
     already_active: bool,
+    reuse_reg: Option<Local<'s, v8::Object>>,
 ) -> Result<Local<'s, v8::Array>, Local<'s, v8::Value>> {
-    let entry = v8::Array::new(scope, 9);
+    let entry = v8::Array::new(scope, 10);
     let sc_v = v8_str(scope, scope_str);
     let su_v = v8_str(scope, script_url);
     let cd_v = v8_str(scope, code);
@@ -1280,35 +1273,42 @@ pub(super) fn create_reg_and_sw_objects<'s>(
     def_own_val(scope, sw_obj, "onstatechange", nv.into(), true);
     def_own_val(scope, sw_obj, "onerror", nv.into(), true);
 
-    let reg_proto = proto_or_et(scope, global, "ServiceWorkerRegistration");
-    let reg_obj = v8::Object::with_prototype_and_properties(scope, reg_proto, &[], &[]);
-    let imp_v = v8_str(scope, "imports");
-    def_own_val(scope, reg_obj, "scope", sc_v.into(), true);
-    def_own_val(scope, reg_obj, "updateViaCache", imp_v.into(), true);
-    def_own_val(
-        scope,
-        reg_obj,
-        "installing",
-        if already_active {
-            nv.into()
-        } else {
-            sw_obj.into()
-        },
-        true,
-    );
-    def_own_val(scope, reg_obj, "waiting", nv.into(), true);
-    def_own_val(
-        scope,
-        reg_obj,
-        "active",
-        if already_active {
-            sw_obj.into()
-        } else {
-            nv.into()
-        },
-        true,
-    );
-    def_own_val(scope, reg_obj, "onupdatefound", nv.into(), true);
+    let reg_obj = if let Some(existing_reg) = reuse_reg {
+        def_own_val(scope, existing_reg, "installing", sw_obj.into(), true);
+        existing_reg
+    } else {
+        let reg_proto = proto_or_et(scope, global, "ServiceWorkerRegistration");
+        let ro = v8::Object::with_prototype_and_properties(scope, reg_proto, &[], &[]);
+        let imp_v = v8_str(scope, "imports");
+        def_own_val(scope, ro, "scope", sc_v.into(), true);
+        def_own_val(scope, ro, "updateViaCache", imp_v.into(), true);
+        def_own_val(
+            scope,
+            ro,
+            "installing",
+            if already_active {
+                nv.into()
+            } else {
+                sw_obj.into()
+            },
+            true,
+        );
+        def_own_val(scope, ro, "waiting", nv.into(), true);
+        def_own_val(
+            scope,
+            ro,
+            "active",
+            if already_active {
+                sw_obj.into()
+            } else {
+                nv.into()
+            },
+            true,
+        );
+        def_own_val(scope, ro, "onupdatefound", nv.into(), true);
+        super::service_worker_fetch_d2::attach_sw_reg_managers(scope, global, ro);
+        ro
+    };
 
     entry.set_index(scope, RE_SCOPE, sc_v.into());
     entry.set_index(scope, RE_SCRIPT_URL, su_v.into());
@@ -1319,13 +1319,13 @@ pub(super) fn create_reg_and_sw_objects<'s>(
     entry.set_index(scope, RE_SKIP_WAITING, fv.into());
     entry.set_index(scope, RE_CLAIMED, fv.into());
     entry.set_index(scope, RE_UNREGISTERED, fv.into());
+    entry.set_index(scope, 9, nv.into());
 
     let f_upd = mk_ctx_fn(scope, cb_sw_reg_method, "update", 0, 0, entry.into());
     let f_unr = mk_ctx_fn(scope, cb_sw_reg_method, "unregister", 0, 1, entry.into());
     let f_pm = mk_ctx_fn(scope, cb_sw_reg_method, "postMessage", 1, 2, entry.into());
     def_own_val(scope, reg_obj, "update", f_upd.into(), true);
     def_own_val(scope, reg_obj, "unregister", f_unr.into(), true);
-    super::service_worker_fetch_d2::attach_sw_reg_managers(scope, global, reg_obj);
     def_own_val(scope, sw_obj, "postMessage", f_pm.into(), true);
 
     boot_service_worker(scope, global, entry, code)?;
@@ -1393,7 +1393,7 @@ fn maybe_hydrate_from_host<'s>(
         if sc.is_empty() {
             continue;
         }
-        if let Ok(entry) = create_reg_and_sw_objects(scope, global, &sc, &su, &cd, true) {
+        if let Ok(entry) = create_reg_and_sw_objects(scope, global, &sc, &su, &cd, true, None) {
             entry.set_index(scope, RE_CLAIMED, tv.into());
             let sc_v = v8_str(scope, &sc);
             let _ = regs.set(scope, sc_v.into(), entry.into());
