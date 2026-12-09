@@ -119,6 +119,52 @@ fn walk_find_id<'s>(
     None
 }
 
+fn extract_xml_opening_root_tag(src: &str) -> Option<&str> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n || b[i] != b'<' {
+            return None;
+        }
+        if src[i..].starts_with("<?") {
+            let e = src[i + 2..].find("?>")?;
+            i += 2 + e + 2;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            let e = src[i + 4..].find("-->")?;
+            i += 4 + e + 3;
+            continue;
+        }
+        if src[i..].starts_with("<!") {
+            let e = src[i + 2..].find('>')?;
+            i += 2 + e + 1;
+            continue;
+        }
+        let start = i + 1;
+        if start >= n {
+            return None;
+        }
+        let first = b[start];
+        if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < n && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
+            j += 1;
+        }
+        if !src[j..].contains('>') {
+            return None;
+        }
+        return Some(&src[start..j]);
+    }
+    None
+}
+
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = false;
@@ -709,6 +755,19 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                     let mint = get_prop(scope, global, "__diting_ctorMint")
                         .unwrap_or_else(|| v8::undefined(scope).into());
                     if let Some(cd) = ctor.new_instance(scope, &[mint, nid]) {
+                        let cset = get_prop(scope, global, "__diting_cdataNids")
+                            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                            .unwrap_or_else(|| {
+                                let s = v8::Set::new(scope);
+                                super::dom_shims_d1c::install_hidden_val(
+                                    scope,
+                                    global,
+                                    "__diting_cdataNids",
+                                    s.into(),
+                                );
+                                s
+                            });
+                        let _ = cset.add(scope, nid);
                         rv.set(cd.into());
                     }
                 }
@@ -1047,64 +1106,73 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     };
 
     let mut parsed_dt: Option<Local<v8::Value>> = None;
+    let mut is_pe = built.is_none() && is_xml;
     if let Some(b) = built {
         root = b;
-    } else if xml_err_bad {
+    } else if xml_err_bad || is_xml {
+        let pe_ns = v8_str(
+            scope,
+            "http://www.mozilla.org/newlayout/xml/parsererror.xml",
+        );
         let pe_tag = v8_str(scope, "parsererror");
+        let xmlns_k = v8_str(scope, "xmlns");
+        let emp_ns = v8_str(scope, "");
+        let bt = v8::Boolean::new(scope, true);
+        let partial_root_tag = extract_xml_opening_root_tag(&html);
+        let target_parent_nid = if let Some(rtag) = partial_root_tag {
+            let rt_v = v8_str(scope, rtag);
+            let empty_ns = v8_str(scope, "");
+            if let Some(rnid) = call_method(
+                scope,
+                ops,
+                "op_create_element",
+                &[rt_v.into(), empty_ns.into()],
+            ) {
+                if let Ok(rel) = Local::<v8::Object>::try_from(super::domcore_node_d2::wrap_elem(
+                    scope, global, rnid,
+                )) {
+                    set_prop(scope, rel, "_ns", empty_ns.into());
+                    let lname = rtag.split_once(':').map(|(_, l)| l).unwrap_or(rtag);
+                    let lnv = v8_str(scope, lname);
+                    set_prop(scope, rel, "_lname", lnv.into());
+                    root = rel;
+                    is_pe = false;
+                    rnid
+                } else {
+                    root_nid_v
+                }
+            } else {
+                root_nid_v
+            }
+        } else {
+            root_nid_v
+        };
         if let Some(pe_nid_v) = call_method(
             scope,
             ops,
             "op_create_element",
-            &[pe_tag.into(), xhtml_ns.into()],
+            &[pe_tag.into(), pe_ns.into()],
         ) {
-            if let Some(err_msg) = xml_err.and_then(|e| get_prop(scope, e, "error")) {
-                let es = err_msg.to_rust_string_lossy(scope);
-                let ev = v8_str(scope, &es);
-                let _ = call_method(scope, ops, "op_set_text_content", &[pe_nid_v, ev.into()]);
-            }
-            let bt = v8::Boolean::new(scope, true);
+            let _ = call_method(
+                scope,
+                ops,
+                "op_set_attribute",
+                &[pe_nid_v, xmlns_k.into(), pe_ns.into(), emp_ns.into()],
+            );
+            let err_txt = xml_err
+                .and_then(|e| get_prop(scope, e, "error"))
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "error while parsing XML".to_string());
+            let ev = v8_str(scope, &err_txt);
+            let _ = call_method(scope, ops, "op_set_text_content", &[pe_nid_v, ev.into()]);
             let _ = call_global(
                 scope,
                 global,
                 "_scanAppend",
-                &[root_nid_v, pe_nid_v, bt.into()],
+                &[target_parent_nid, pe_nid_v, bt.into()],
             );
-        }
-    } else if is_xml {
-        let emp = v8_str(scope, "");
-        let pe_tag = v8_str(scope, "parsererror");
-        let xmlns_k = v8_str(scope, "xmlns");
-        let emp_ns = v8_str(scope, "");
-        let msg_v = v8_str(
-            scope,
-            "This page contains the following errors:<div>error while parsing XML</div>",
-        );
-        let sih = v8_str(scope, "set_inner_html");
-        let bt = v8::Boolean::new(scope, true);
-        v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "_dom", &[sih.into(), root_nid_v, emp.into()]);
-        if let Some(pe_nid_v) = call_method(
-            tc,
-            ops,
-            "op_create_element",
-            &[pe_tag.into(), xhtml_ns.into()],
-        ) {
-            let _ = call_method(
-                tc,
-                ops,
-                "op_set_attribute",
-                &[pe_nid_v, xmlns_k.into(), xhtml_ns.into(), emp_ns.into()],
-            );
-            let _ = call_global(tc, global, "_dom", &[sih.into(), pe_nid_v, msg_v.into()]);
-            let _ = call_global(
-                tc,
-                global,
-                "_scanAppend",
-                &[root_nid_v, pe_nid_v, bt.into()],
-            );
-        }
-        if !tc.can_continue() {
-            return;
         }
     } else {
         let allow_dsd = get_prop(scope, global, "__diting_parseHtmlUnsafe")
@@ -1152,7 +1220,6 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         }
     }
 
-    let is_pe = built.is_none() && is_xml;
     let doc_node = v8::Object::new(scope);
     let def_data =
         |sc: &mut v8::PinScope<'_, '_>, name: &str, val: Local<'_, v8::Value>, w: bool| {

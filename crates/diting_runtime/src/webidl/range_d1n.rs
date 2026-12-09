@@ -323,99 +323,214 @@ fn rng_contents<'s>(
         }
         return Some(frag);
     }
-    let st = node_type(scope, sc);
-    let et = node_type(scope, ec);
-    if (st == 3 || st == 4) && (et == 3 || et == 4) {
-        let sp =
-            get_prop(scope, sc, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let ep =
-            get_prop(scope, ec, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        if let (Some(sp), Some(ep)) = (sp, ep) {
-            let spp = get_prop(scope, sp, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let epp = get_prop(scope, ep, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            if let (Some(root), Some(epp)) = (spp, epp) {
-                if root.strict_equals(epp.into()) {
-                    let start_data = get_prop(scope, sc, "data")
-                        .filter(|v| v.boolean_value(scope))
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let end_data = get_prop(scope, ec, "data")
-                        .filter(|v| v.boolean_value(scope))
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let mid_start = slice_utf16(&start_data, so as usize, None);
-                    let mid_end = slice_utf16(&end_data, 0, Some(eo as usize));
-                    let fl = v8::Boolean::new(scope, false);
-                    if let Some(sc_clone) = call_method(scope, sp, "cloneNode", &[fl.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if !mid_start.is_empty() {
-                            let ms = v8_str(scope, &mid_start);
-                            if let Some(tn) =
-                                call_method(scope, doc, "createTextNode", &[ms.into()])
-                            {
-                                let _ = call_method(scope, sc_clone, "appendChild", &[tn]);
-                            }
-                        }
-                        if rng_node_length(scope, sc_clone) > 0 {
-                            let _ = call_method(scope, frag, "appendChild", &[sc_clone.into()]);
-                        }
-                    }
-                    let children = rng_kid_list(scope, root);
-                    let i0 = children
-                        .iter()
-                        .position(|&c| rng_same(scope, c.into(), sp.into()));
-                    let i1 = children
-                        .iter()
-                        .position(|&c| rng_same(scope, c.into(), ep.into()));
-                    if let (Some(a), Some(b)) = (i0, i1) {
-                        if a + 1 < b {
-                            for &ch in &children[(a + 1)..b] {
-                                if extract {
-                                    let _ = call_method(scope, frag, "appendChild", &[ch.into()]);
-                                } else {
-                                    let tr = v8::Boolean::new(scope, true);
-                                    if let Some(cl) =
-                                        call_method(scope, ch, "cloneNode", &[tr.into()])
-                                    {
-                                        let _ = call_method(scope, frag, "appendChild", &[cl]);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let fl2 = v8::Boolean::new(scope, false);
-                    if let Some(ec_clone) = call_method(scope, ep, "cloneNode", &[fl2.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if !mid_end.is_empty() {
-                            let me = v8_str(scope, &mid_end);
-                            if let Some(tn) =
-                                call_method(scope, doc, "createTextNode", &[me.into()])
-                            {
-                                let _ = call_method(scope, ec_clone, "appendChild", &[tn]);
-                            }
-                        }
-                        if rng_node_length(scope, ec_clone) > 0 {
-                            let _ = call_method(scope, frag, "appendChild", &[ec_clone.into()]);
-                        }
-                    }
-                    if extract {
-                        let s_rem = slice_utf16(&start_data, 0, Some(so as usize));
-                        let e_rem = slice_utf16(&end_data, eo as usize, None);
-                        let sr = v8_str(scope, &s_rem);
-                        let er = v8_str(scope, &e_rem);
-                        set_prop(scope, sc, "data", sr.into());
-                        set_prop(scope, ec, "data", er.into());
-                        let so_v = v8::Integer::new_from_unsigned(scope, so);
-                        let _ = call_method(scope, range, "setStart", &[sc.into(), so_v.into()]);
-                        let _ = call_method(scope, range, "setEnd", &[sc.into(), so_v.into()]);
-                    }
-                }
+    let Some(common) = common_ancestor(scope, sc, ec) else {
+        return Some(frag);
+    };
+    let collect_chain = |sc_in: &mut v8::PinScope<'s, '_>,
+                         mut cur: Local<'s, v8::Object>,
+                         stop: Local<'_, v8::Object>|
+     -> Vec<Local<'s, v8::Object>> {
+        let mut chain = Vec::new();
+        for _ in 0..4096 {
+            if rng_same(sc_in, cur.into(), stop.into()) {
+                break;
+            }
+            chain.push(cur);
+            let Some(p) = get_prop(sc_in, cur, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                break;
+            };
+            cur = p;
+        }
+        chain
+    };
+    let sc_chain = collect_chain(scope, sc, common);
+    let ec_chain = collect_chain(scope, ec, common);
+    let first_partial = sc_chain.last().copied();
+    let last_partial = ec_chain.last().copied();
+
+    // Compute WHATWG DOM §5.5 collapse point before mutating the tree.
+    let (collapse_node, collapse_off) = if let Some(fp) = first_partial {
+        (common, rng_node_index(scope, global, fp) + 1)
+    } else {
+        (sc, so)
+    };
+
+    let common_kids = rng_kid_list(scope, common);
+    let mid_start = match first_partial {
+        Some(fp) => common_kids
+            .iter()
+            .position(|&c| rng_same(scope, c.into(), fp.into()))
+            .map(|p| p + 1)
+            .unwrap_or(common_kids.len()),
+        None => (so as usize).min(common_kids.len()),
+    };
+    let mid_end = match last_partial {
+        Some(lp) => common_kids
+            .iter()
+            .position(|&c| rng_same(scope, c.into(), lp.into()))
+            .unwrap_or(0),
+        None => (eo as usize).min(common_kids.len()),
+    };
+    let middle_kids: Vec<Local<v8::Object>> = if mid_start < mid_end && mid_end <= common_kids.len()
+    {
+        common_kids[mid_start..mid_end].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let move_or_clone = |sc_in: &mut v8::PinScope<'s, '_>,
+                         dst: Local<'_, v8::Object>,
+                         ch: Local<'_, v8::Object>| {
+        if extract {
+            let _ = call_method(sc_in, dst, "appendChild", &[ch.into()]);
+        } else {
+            let tr = v8::Boolean::new(sc_in, true);
+            if let Some(cl) = call_method(sc_in, ch, "cloneNode", &[tr.into()]) {
+                let _ = call_method(sc_in, dst, "appendChild", &[cl]);
             }
         }
+    };
+
+    // 1. Left partially-contained subtree (from sc up to first_partial).
+    if !sc_chain.is_empty() {
+        let st = node_type(scope, sc);
+        let mut cur_opt: Option<Local<v8::Object>> = if st == 3 || st == 4 || st == 8 || st == 7 {
+            let data = get_prop(scope, sc, "data")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let tail = slice_utf16(&data, so as usize, None);
+            if extract {
+                let head = slice_utf16(&data, 0, Some(so as usize));
+                let hv = v8_str(scope, &head);
+                set_prop(scope, sc, "data", hv.into());
+            }
+            let tv = v8_str(scope, &tail);
+            let m = if st == 8 {
+                "createComment"
+            } else {
+                "createTextNode"
+            };
+            call_method(scope, doc, m, &[tv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        } else {
+            let fl = v8::Boolean::new(scope, false);
+            let cloned = call_method(scope, sc, "cloneNode", &[fl.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(cl) = cloned {
+                let kids = rng_kid_list(scope, sc);
+                let s_i = (so as usize).min(kids.len());
+                for &k in &kids[s_i..] {
+                    move_or_clone(scope, cl, k);
+                }
+            }
+            cloned
+        };
+        for idx in 1..sc_chain.len() {
+            let prev = sc_chain[idx - 1];
+            let anc = sc_chain[idx];
+            let fl = v8::Boolean::new(scope, false);
+            if let Some(anc_cl) = call_method(scope, anc, "cloneNode", &[fl.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(c) = cur_opt {
+                    let _ = call_method(scope, anc_cl, "appendChild", &[c.into()]);
+                }
+                let kids = rng_kid_list(scope, anc);
+                if let Some(pos) = kids
+                    .iter()
+                    .position(|&k| rng_same(scope, k.into(), prev.into()))
+                {
+                    for &k in &kids[(pos + 1)..] {
+                        move_or_clone(scope, anc_cl, k);
+                    }
+                }
+                cur_opt = Some(anc_cl);
+            }
+        }
+        if let Some(c) = cur_opt {
+            let _ = call_method(scope, frag, "appendChild", &[c.into()]);
+        }
+    }
+
+    // 2. Fully-contained middle children of common ancestor.
+    for ch in middle_kids {
+        move_or_clone(scope, frag, ch);
+    }
+
+    // 3. Right partially-contained subtree (from ec up to last_partial).
+    if !ec_chain.is_empty() {
+        let et = node_type(scope, ec);
+        let mut cur_opt: Option<Local<v8::Object>> = if et == 3 || et == 4 || et == 8 || et == 7 {
+            let data = get_prop(scope, ec, "data")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let head = slice_utf16(&data, 0, Some(eo as usize));
+            if extract {
+                let tail = slice_utf16(&data, eo as usize, None);
+                let tv = v8_str(scope, &tail);
+                set_prop(scope, ec, "data", tv.into());
+            }
+            let hv = v8_str(scope, &head);
+            let m = if et == 8 {
+                "createComment"
+            } else {
+                "createTextNode"
+            };
+            call_method(scope, doc, m, &[hv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        } else {
+            let fl = v8::Boolean::new(scope, false);
+            let cloned = call_method(scope, ec, "cloneNode", &[fl.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(cl) = cloned {
+                let kids = rng_kid_list(scope, ec);
+                let e_i = (eo as usize).min(kids.len());
+                for &k in &kids[..e_i] {
+                    move_or_clone(scope, cl, k);
+                }
+            }
+            cloned
+        };
+        for idx in 1..ec_chain.len() {
+            let prev = ec_chain[idx - 1];
+            let anc = ec_chain[idx];
+            let fl = v8::Boolean::new(scope, false);
+            if let Some(anc_cl) = call_method(scope, anc, "cloneNode", &[fl.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let kids = rng_kid_list(scope, anc);
+                if let Some(pos) = kids
+                    .iter()
+                    .position(|&k| rng_same(scope, k.into(), prev.into()))
+                {
+                    for &k in &kids[..pos] {
+                        move_or_clone(scope, anc_cl, k);
+                    }
+                }
+                if let Some(c) = cur_opt {
+                    let _ = call_method(scope, anc_cl, "appendChild", &[c.into()]);
+                }
+                cur_opt = Some(anc_cl);
+            }
+        }
+        if let Some(c) = cur_opt {
+            let _ = call_method(scope, frag, "appendChild", &[c.into()]);
+        }
+    }
+
+    if extract {
+        let co_v = v8::Integer::new_from_unsigned(scope, collapse_off);
+        let _ = call_method(
+            scope,
+            range,
+            "setStart",
+            &[collapse_node.into(), co_v.into()],
+        );
+        let _ = call_method(scope, range, "setEnd", &[collapse_node.into(), co_v.into()]);
     }
     Some(frag)
 }

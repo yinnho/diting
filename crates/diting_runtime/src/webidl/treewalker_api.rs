@@ -809,7 +809,163 @@ unsafe extern "C" fn cb_doc_create_ni(info: *const FunctionCallbackInfo) {
         let _ = st.set(scope, ks.into(), v);
     }
     wm_set(scope, wm, it.into(), st.into());
+    // Register live NodeIterator state via WeakRef for WHATWG DOM §6.1 pre-removing steps.
+    let global = scope.get_current_context().global(scope);
+    let list_k = v8::String::new(scope, "__diting_activeNodeIters").unwrap();
+    let list = global
+        .get(scope, list_k.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .unwrap_or_else(|| {
+            let a = v8::Array::new(scope, 0);
+            let _ = global.define_own_property(
+                scope,
+                list_k.into(),
+                a.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            a
+        });
+    let wr_k = v8::String::new(scope, "WeakRef").unwrap();
+    let entry: Local<v8::Value> = global
+        .get(scope, wr_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|wr| wr.new_instance(scope, &[st.into()]))
+        .map(Into::into)
+        .unwrap_or_else(|| st.into());
+    let len = list.length();
+    list.set_index(scope, len, entry);
     rv.set(it.into());
+}
+
+fn node_is_inclusive_ancestor(
+    scope: &mut v8::PinScope<'_, '_>,
+    anc: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    if anc.strict_equals(node.into()) {
+        return true;
+    }
+    let ck = v8::String::new(scope, "contains").unwrap();
+    anc.get(scope, ck.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|f| f.call(scope, anc.into(), &[node.into()]))
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+/// WHATWG DOM §6.1 NodeIterator pre-removing steps: adjust `referenceNode`
+/// and `pointerBeforeReferenceNode` for any live iterator whose `referenceNode`
+/// is an inclusive descendant of `removed` (while `removed` is a strict descendant of `root`).
+pub(crate) fn pre_remove_node_iterators(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    removed: Local<'_, v8::Object>,
+) {
+    let list_k = v8::String::new(scope, "__diting_activeNodeIters").unwrap();
+    let Some(list) = global
+        .get(scope, list_k.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = list.length();
+    if len == 0 {
+        return;
+    }
+    let deref_k = v8::String::new(scope, "deref").unwrap();
+    let rk = v8::String::new(scope, "referenceNode").unwrap();
+    let bk = v8::String::new(scope, "pointerBeforeReferenceNode").unwrap();
+    let mut alive: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+    let mut pruned = false;
+    for i in 0..len {
+        let Some(entry) = list.get_index(scope, i) else {
+            continue;
+        };
+        let Ok(eo) = Local::<v8::Object>::try_from(entry) else {
+            pruned = true;
+            continue;
+        };
+        let st_opt = if let Some(df) = eo
+            .get(scope, deref_k.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            df.call(scope, eo.into(), &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        } else {
+            Some(eo)
+        };
+        let Some(st) = st_opt else {
+            pruned = true;
+            continue;
+        };
+        alive.push(entry);
+        let (Some(root), Some(ref_node)) = (
+            prop_node(scope, st, "root"),
+            prop_node(scope, st, "referenceNode"),
+        ) else {
+            continue;
+        };
+        if removed.strict_equals(root.into())
+            || !node_is_inclusive_ancestor(scope, root, removed)
+            || !node_is_inclusive_ancestor(scope, removed, ref_node)
+        {
+            continue;
+        }
+        let before = st
+            .get(scope, bk.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(true);
+        if before {
+            // Find first node following the last inclusive descendant of `removed` within `root`.
+            let mut cur = removed;
+            let mut next_opt: Option<Local<v8::Object>> = None;
+            for _ in 0..4096 {
+                if let Some(sib) = prop_node(scope, cur, "nextSibling") {
+                    next_opt = Some(sib);
+                    break;
+                }
+                let Some(p) = prop_node(scope, cur, "parentNode") else {
+                    break;
+                };
+                if p.strict_equals(root.into()) {
+                    break;
+                }
+                cur = p;
+            }
+            if let Some(next) = next_opt {
+                let _ = st.set(scope, rk.into(), next.into());
+                continue;
+            }
+            let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
+        }
+        // `before` is false (or fell through when no following node existed):
+        // move referenceNode to previousSibling's last inclusive descendant, or parentNode.
+        let new_ref = if let Some(mut prev) = prop_node(scope, removed, "previousSibling") {
+            for _ in 0..4096 {
+                let Some(lc) = prop_node(scope, prev, "lastChild") else {
+                    break;
+                };
+                prev = lc;
+            }
+            Some(prev)
+        } else {
+            prop_node(scope, removed, "parentNode")
+        };
+        if let Some(nr) = new_ref {
+            let _ = st.set(scope, rk.into(), nr.into());
+        }
+    }
+    if pruned {
+        let fresh = v8::Array::new(scope, alive.len() as i32);
+        for (idx, item) in alive.into_iter().enumerate() {
+            fresh.set_index(scope, idx as u32, item);
+        }
+        let _ = global.define_own_property(
+            scope,
+            list_k.into(),
+            fresh.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

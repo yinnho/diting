@@ -414,6 +414,14 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             if let Some(c) = cache {
                 let _ = c.set(tc, nid, cdata.into());
             }
+            let cset = get_prop(tc, global, "__diting_cdataNids")
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .unwrap_or_else(|| {
+                    let s = v8::Set::new(tc);
+                    install_hidden_val(tc, global, "__diting_cdataNids", s.into());
+                    s
+                });
+            let _ = cset.add(tc, nid);
             let _ = call_method(tc, parent, "appendChild", &[cdata.into()]);
             i += 9 + e + 3;
             continue;
@@ -582,9 +590,30 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             }
             for (ak, av) in &attrs {
                 v8::tc_scope!(let atc, tc);
+                let attr_ns: Option<&str> = if ak == "xmlns" || ak.starts_with("xmlns:") {
+                    Some("http://www.w3.org/2000/xmlns/")
+                } else if let Some((apfx, _)) = ak.split_once(':') {
+                    if apfx == "xml" {
+                        Some("http://www.w3.org/XML/1998/namespace")
+                    } else {
+                        ns_scope.pfx.get(apfx).map(|s| s.as_str())
+                    }
+                } else {
+                    None
+                };
                 let kv = v8_str(atc, ak);
                 let vv = v8_str(atc, av);
-                let _ = call_method(atc, el, "setAttribute", &[kv.into(), vv.into()]);
+                if let Some(ans) = attr_ns {
+                    let nsv_a = v8_str(atc, ans);
+                    let _ = call_method(
+                        atc,
+                        el,
+                        "setAttributeNS",
+                        &[nsv_a.into(), kv.into(), vv.into()],
+                    );
+                } else {
+                    let _ = call_method(atc, el, "setAttribute", &[kv.into(), vv.into()]);
+                }
             }
             if let Some(&parent) = stack.last() {
                 let _ = call_method(tc, parent, "appendChild", &[el.into()]);

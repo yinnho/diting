@@ -246,6 +246,7 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         .filter(|v| v.is_object())
         .is_some_and(|p| has_proto_fast(scope, c, p));
     let cnid = nid_val(scope, c);
+    super::treewalker_api::pre_remove_node_iterators(scope, global, c);
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let is_batch = args.get(1).boolean_value(scope);
     let Some(scan_v) =
@@ -328,6 +329,7 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     }
     let nnid = nid_val(scope, new_c);
     let onid = nid_val(scope, old_c);
+    super::treewalker_api::pre_remove_node_iterators(scope, global, old_c);
     let hint = nnid.int32_value(scope).map(|id| (id, new_c));
     let Some(in_scan) =
         super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, onid, true, hint)
@@ -535,6 +537,11 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
         let nv = v8::Number::new(scope, cn_num);
         let c = wrap_node(scope, global, nv.into());
         if c.boolean_value(scope) {
+            if deep {
+                if let Ok(dst_o) = Local::<v8::Object>::try_from(c) {
+                    preserve_cdata_wrappers_in_clone(scope, global, this, dst_o);
+                }
+            }
             let bt = v8::Boolean::new(scope, true);
             let _ = call_global(scope, global, "__upgradeCustomElementsIn", &[c, bt.into()]);
         }
@@ -648,4 +655,54 @@ pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCal
     };
     let ord = ord_v.number_value(scope).unwrap_or(0.0);
     rv.set(v8::Integer::new(scope, if ord < 0.0 { 4 } else { 2 }).into());
+}
+
+fn preserve_cdata_wrappers_in_clone(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    src_root: Local<'_, v8::Object>,
+    dst_root: Local<'_, v8::Object>,
+) {
+    let Some(cdata_set) = get_prop(scope, global, "__diting_cdataNids")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    else {
+        return;
+    };
+    if cdata_set.size() == 0 {
+        return;
+    }
+    let Some(cd_ctor) = get_prop(scope, global, "CDATASection")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let cache = get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
+    let mint =
+        get_prop(scope, global, "__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
+    let mut stack: Vec<(Local<v8::Object>, Local<v8::Object>)> = vec![(src_root, dst_root)];
+    while let Some((src, dst)) = stack.pop() {
+        let (Some(sk), Some(dk)) = (
+            get_prop(scope, src, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            get_prop(scope, dst, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        let s_list = collect_array_like(scope, sk);
+        let d_list = collect_array_like(scope, dk);
+        for (sc, dc) in s_list.into_iter().zip(d_list.into_iter()) {
+            let s_nid = nid_val(scope, sc);
+            if cdata_set.has(scope, s_nid).unwrap_or(false) {
+                let d_nid = nid_val(scope, dc);
+                if let Some(cd) = cd_ctor.new_instance(scope, &[mint, d_nid]) {
+                    if let Some(c) = cache {
+                        let _ = c.set(scope, d_nid, cd.into());
+                    }
+                    let _ = cdata_set.add(scope, d_nid);
+                }
+            } else if get_prop(scope, sc, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+            {
+                stack.push((sc, dc));
+            }
+        }
+    }
 }
