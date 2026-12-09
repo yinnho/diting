@@ -26,11 +26,12 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             let mut out = Out::default();
+            let mut write_nav_engine: Option<String> = None;
             {
-                let mut hub = hub.lock().await;
+                let mut hub_guard = hub.lock().await;
                 // The page may not be filed yet, or be gone: no sockets
                 // to tell either way.
-                if !hub.pages.contains_key(&target) {
+                if !hub_guard.pages.contains_key(&target) {
                     continue;
                 }
                 // No socket has the id 0, so every frame goes to an outbox.
@@ -39,7 +40,7 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                         // The same order a `Page.navigate` answers in: the
                         // new loader first, then the requests it carried,
                         // then the navigation.
-                        if let Some(page) = hub.pages.get_mut(&target) {
+                        if let Some(page) = hub_guard.pages.get_mut(&target) {
                             page.loader += 1;
                             if let Some((url, title)) = &nav.landed {
                                 page.url = url.clone();
@@ -48,31 +49,35 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                             super::remember_doc_rows(page, &nav.rows);
                             target::renew_worlds(page);
                         }
-                        let page = &hub.pages[&target];
+                        let page = &hub_guard.pages[&target];
                         // A history step is served from where the browser kept
                         // the document (`histjump-probe.cjs`): nothing is requested.
                         if !nav.history {
-                            network_frames(&hub, 0, page, &nav.rows, &mut out);
+                            network_frames(&hub_guard, 0, page, &nav.rows, &mut out);
                         }
                         if nav.landed.is_some() {
-                            target::nav_events(&hub, page, 0, &mut out);
+                            target::nav_events(&hub_guard, page, 0, &mut out);
                         }
                     }
                     SessionEvent::SameDocument { url, kind } => {
-                        if let Some(page) = hub.pages.get_mut(&target) {
+                        if let Some(page) = hub_guard.pages.get_mut(&target) {
                             page.url = url.clone();
                         }
                         target::same_document_events(
-                            &hub,
-                            &hub.pages[&target],
+                            &hub_guard,
+                            &hub_guard.pages[&target],
                             &url,
                             kind,
                             &mut out,
                         );
                     }
                     SessionEvent::WriteNav => {
+                        write_nav_engine = hub_guard
+                            .pages
+                            .get(&target)
+                            .map(|p| p.engine_session.clone());
                         let side = json!({ "console": [], "writeNav": true });
-                        page_side::page_side_frames(&mut hub, 0, &target, &side, &mut out);
+                        page_side::page_side_frames(&mut hub_guard, 0, &target, &side, &mut out);
                     }
                     SessionEvent::Console { level, text, url } => {
                         let Some(kind) = runtime::console_type(&level) else {
@@ -82,15 +87,24 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                             "console": [{ "type": kind, "text": text, "url": url }],
                             "writeNav": false,
                         });
-                        page_side::page_side_frames(&mut hub, 0, &target, &side, &mut out);
+                        page_side::page_side_frames(&mut hub_guard, 0, &target, &side, &mut out);
                     }
                     SessionEvent::Network(row) => {
-                        network_frames(&hub, 0, &hub.pages[&target], &[*row], &mut out);
+                        network_frames(&hub_guard, 0, &hub_guard.pages[&target], &[*row], &mut out);
                     }
                     SessionEvent::Download(dl) => {
-                        super::download::on_download(&hub, &target, *dl, &mut out);
+                        super::download::on_download(
+                            &mut hub_guard,
+                            hub.clone(),
+                            &target,
+                            *dl,
+                            &mut out,
+                        );
                     }
                 }
+            }
+            if let Some(eng) = write_nav_engine {
+                super::reset_dom_registry_on_write_nav(&eng).await;
             }
             for (outbox, frame) in out.spill {
                 let _ = outbox.send(frame);

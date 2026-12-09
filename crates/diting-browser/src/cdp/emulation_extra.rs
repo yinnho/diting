@@ -44,10 +44,21 @@ pub(super) async fn handle_page(
             let lat = optional_number(params, "latitude")?;
             let lon = optional_number(params, "longitude")?;
             let acc = optional_number(params, "accuracy")?.unwrap_or(1.0);
-            let engine = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.engine_session.clone()
+            let (engine, old_script) = {
+                let mut guard = hub.lock().await;
+                let page = page_of_mut(&mut guard, session)?;
+                (
+                    page.engine_session.clone(),
+                    page.geolocation_script_id.take(),
+                )
             };
+            if let Some(old_id) = old_script {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::RemoveInitScript { identifier: old_id },
+                    reply,
+                })
+                .await;
+            }
             let js = match (lat, lon) {
                 (Some(lat), Some(lon)) => format!(
                     r#"(function(){{
@@ -59,17 +70,63 @@ pub(super) async fn handle_page(
   }}
 }})();"#
                 ),
-                _ => r#"(function(){ window.__diting_geo = null; })();"#.to_string(),
+                _ => r#"(function(){
+  window.__diting_geo = null;
+  if (navigator.geolocation) {
+    var fail = function(ok, err){ if (typeof err === 'function') err({ code: 2, message: 'Position unavailable', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }); };
+    navigator.geolocation.getCurrentPosition = fail;
+    navigator.geolocation.watchPosition = function(ok, err){ fail(ok, err); return 1; };
+  }
+})();"#
+                    .to_string(),
             };
+            let new_id = format!(
+                "__diting_geo_{}",
+                super::SCRIPT_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let _ = send_command(&engine, |reply| SessionCommand::Page {
+                op: PageOp::AddInitScript {
+                    identifier: new_id.clone(),
+                    source: js.clone(),
+                    run_immediately: false,
+                },
+                reply,
+            })
+            .await;
+            {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.geolocation_script_id = Some(new_id);
+                }
+            }
             let _ = eval_silent(&engine, &js).await;
             Ok(ack(id, session))
         }
         "Emulation.clearGeolocationOverride" => {
-            let engine = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.engine_session.clone()
+            let (engine, old_script) = {
+                let mut guard = hub.lock().await;
+                let page = page_of_mut(&mut guard, session)?;
+                (
+                    page.engine_session.clone(),
+                    page.geolocation_script_id.take(),
+                )
             };
-            let _ = eval_silent(&engine, "window.__diting_geo = null;").await;
+            if let Some(old_id) = old_script {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::RemoveInitScript { identifier: old_id },
+                    reply,
+                })
+                .await;
+            }
+            let clear_js = r#"(function(){
+  window.__diting_geo = null;
+  if (navigator.geolocation) {
+    var fail = function(ok, err){ if (typeof err === 'function') err({ code: 2, message: 'Position unavailable', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }); };
+    navigator.geolocation.getCurrentPosition = fail;
+    navigator.geolocation.watchPosition = function(ok, err){ fail(ok, err); return 1; };
+  }
+})();"#;
+            let _ = eval_silent(&engine, clear_js).await;
             Ok(ack(id, session))
         }
         "Emulation.setScriptExecutionDisabled" => {
@@ -334,34 +391,94 @@ pub(super) async fn handle_page(
         }
         "Page.setInterceptFileChooserDialog" => {
             let enabled = boolean(params, "enabled")?;
-            let engine = {
+            let (engine, old_script) = {
                 let mut guard = hub.lock().await;
                 let page = page_of_mut(&mut guard, session)?;
                 page.intercept_file_chooser = enabled;
-                page.engine_session.clone()
+                (
+                    page.engine_session.clone(),
+                    page.file_chooser_script_id.take(),
+                )
             };
+            if let Some(old_id) = old_script {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::RemoveInitScript { identifier: old_id },
+                    reply,
+                })
+                .await;
+            }
+            let node_js = super::runtime::NODE_JS;
             let js = if enabled {
-                r#"(function(){
+                format!(
+                    r#"(function(){{
   window.__diting_fc_intercept = true;
   window.__diting_fc_queue = window.__diting_fc_queue || [];
-  if (!window.__diting_fc_hooked) {
+  if (!window.__diting_fc_hooked) {{
     window.__diting_fc_hooked = true;
-    var origClick = HTMLElement.prototype.click;
-    HTMLElement.prototype.click = function() {
-      if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {
-        var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
-        var bid = (window.__diting_dom && window.__diting_dom.id) ? window.__diting_dom.id(this) : 0;
-        window.__diting_fc_queue.push({ mode: mode, backendNodeId: bid });
-        return;
-      }
-      if (origClick) return origClick.apply(this, arguments);
-    };
-  }
-})();"#
+    var wrapClick = function(proto) {{
+      if (!proto || typeof proto.click !== 'function') return;
+      var orig = proto.click;
+      if (orig.__diting_fc_wrapped) return;
+      var fn = function() {{
+        if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {{
+          var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
+          var dom = globalThis.__diting_cdp_dom || ({node_js})(1);
+          var bid = (dom && dom.id) ? dom.id(this) : 0;
+          window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
+          return;
+        }}
+        return orig.apply(this, arguments);
+      }};
+      fn.__diting_fc_wrapped = true;
+      proto.click = fn;
+    }};
+    wrapClick(HTMLElement.prototype);
+    if (typeof HTMLInputElement !== 'undefined') {{
+      if (Object.prototype.hasOwnProperty.call(HTMLInputElement.prototype, 'click')) {{
+        wrapClick(HTMLInputElement.prototype);
+      }}
+      var origShow = HTMLInputElement.prototype.showPicker;
+      if (!origShow || !origShow.__diting_fc_wrapped) {{
+        var showFn = function() {{
+          if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {{
+            var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
+            var dom = globalThis.__diting_cdp_dom || ({node_js})(1);
+            var bid = (dom && dom.id) ? dom.id(this) : 0;
+            window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
+            return;
+          }}
+          if (origShow) return origShow.apply(this, arguments);
+        }};
+        showFn.__diting_fc_wrapped = true;
+        HTMLInputElement.prototype.showPicker = showFn;
+      }}
+    }}
+  }}
+}})();"#
+                )
             } else {
-                "window.__diting_fc_intercept = false;"
+                "window.__diting_fc_intercept = false;".to_string()
             };
-            let _ = eval_silent(&engine, js).await;
+            if enabled {
+                let new_id = format!(
+                    "__diting_fc_{}",
+                    super::SCRIPT_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::AddInitScript {
+                        identifier: new_id.clone(),
+                        source: js.clone(),
+                        run_immediately: false,
+                    },
+                    reply,
+                })
+                .await;
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.file_chooser_script_id = Some(new_id);
+                }
+            }
+            let _ = eval_silent(&engine, &js).await;
             Ok(ack(id, session))
         }
         _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),

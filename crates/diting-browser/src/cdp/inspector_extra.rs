@@ -210,8 +210,9 @@ pub(super) async fn handle_page(
             let uuid = new_id();
             let handle = format!("blob:{uuid}");
             let streams = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.io_streams.clone()
+                let mut guard = hub.lock().await;
+                let ctx = page_of(&guard, session)?.context.clone();
+                guard.context_blobs.entry(ctx).or_default().clone()
             };
             streams.lock().await.insert(handle, (bytes, 0));
             out.frames.push(ok(id, on, json!({ "uuid": uuid })));

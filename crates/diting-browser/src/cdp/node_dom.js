@@ -37,8 +37,16 @@
         },
         laidOut: function(node) {
             if (!dom.attached(node)) return false;
-            for (var at = node; at && at.nodeType === 1; at = at.parentElement) {
-                if (getComputedStyle(at).display === 'none') return false;
+            var at = node;
+            while (at) {
+                if (at.nodeType === 1 && getComputedStyle(at).display === 'none') return false;
+                if (at.parentElement) {
+                    at = at.parentElement;
+                } else if (at.parentNode && at.parentNode.host) {
+                    at = at.parentNode.host;
+                } else {
+                    break;
+                }
             }
             return true;
         },
@@ -82,6 +90,19 @@
             if (l) return l;
             return String(o.textContent || '').replace(/[\t\n\f\r ]+/g, ' ').trim();
         },
+        detailsLabel: function() {
+            var lang = String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase();
+            if (lang === 'zh-tw' || lang === 'zh-hk' || lang === 'zh-hant' || lang.indexOf('zh-hant-') === 0) return '\u8a73\u7d30\u8cc7\u8a0a';
+            if (lang === 'zh' || lang.indexOf('zh-') === 0) return '\u8be6\u60c5';
+            if (lang === 'ja' || lang.indexOf('ja-') === 0) return '\u8a73\u7d30';
+            return 'Details';
+        },
+        markerPseudo: function() {
+            return {
+                nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 1, nodeName: '::marker',
+                localName: '::marker', nodeValue: '', childNodeCount: 0, pseudoType: 'marker',
+            };
+        },
         uaShadow: function(node) {
             var S = dom.synth, T = dom.synthText;
             var tag = node.tagName;
@@ -96,20 +117,23 @@
                 var editor = function() {
                     return S('div', {id: 'editing-view-port'}, [S('div', {}, text(value))]);
                 };
-                var container = function(extra) {
-                    return S('div', {
+                var container = function(extra, omitBidi) {
+                    var attrs = {
                         id: 'text-field-container',
                         pseudo: '-webkit-textfield-decoration-container',
-                        style: 'unicode-bidi: normal;',
-                    }, [editor(), extra]);
+                    };
+                    if (!omitBidi) attrs.style = 'unicode-bidi: normal;';
+                    return S('div', attrs, [editor(), extra]);
                 };
                 if (type === 'text' || type === 'email' || type === 'tel' || type === 'url') {
                     if (node.hasAttribute('list') && type === 'text') {
-                        root = [container(S('div', {
+                        var picker = S('div', {
                             'aria-hidden': 'true', id: 'picker',
                             pseudo: '-webkit-calendar-picker-indicator',
                             style: 'display: list-item; list-style: inside disclosure-open; counter-increment: list-item 0; block-size: 1em;',
-                        }))];
+                        });
+                        if (dom.laidOut(node)) picker.pseudoElements = [dom.markerPseudo()];
+                        root = [container(picker, node.hasAttribute('readonly'))];
                     } else {
                         root = [S('div', {}, text(value))];
                     }
@@ -122,6 +146,59 @@
                 } else if (type === 'range') {
                     root = [S('div', {}, [S('div', {id: 'track', pseudo: '-webkit-slider-runnable-track'},
                         [S('div', {id: 'thumb'})])])];
+                } else if (type === 'date') {
+                    var lang = String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase();
+                    var isZh = lang === 'zh' || lang.indexOf('zh-') === 0;
+                    var dm = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(value);
+                    var yVal = dm ? parseInt(dm[1], 10) : null;
+                    var mVal = dm ? parseInt(dm[2], 10) : null;
+                    var dVal = dm ? parseInt(dm[3], 10) : null;
+                    var pad2 = function(n) { return n < 10 ? '0' + n : String(n); };
+                    var pad4 = function(n) {
+                        var s = String(n);
+                        while (s.length < 4) s = '0' + s;
+                        return s;
+                    };
+                    var dateField = function(pseudo, label, placeholder, min, max, numVal, textVal) {
+                        var a = {
+                            'aria-label': label,
+                            'aria-placeholder': placeholder,
+                            'aria-valuemax': String(max),
+                            'aria-valuemin': String(min),
+                            pseudo: pseudo,
+                            role: 'spinbutton',
+                        };
+                        if (numVal !== null) {
+                            a['aria-valuenow'] = String(numVal);
+                            a['aria-valuetext'] = textVal;
+                        }
+                        return S('span', a, [T(numVal !== null ? textVal : placeholder)]);
+                    };
+                    var sep = function() {
+                        return S('div', {pseudo: '-webkit-datetime-edit-text', style: 'unicode-bidi: normal;'}, [T('/')]);
+                    };
+                    var yF = dateField('-webkit-datetime-edit-year-field', isZh ? '\u5e74' : 'Year', isZh ? ' \u5e74 ' : 'yyyy', 1, 275760, yVal, yVal !== null ? pad4(yVal) : '');
+                    var mF = dateField('-webkit-datetime-edit-month-field', isZh ? '\u6708' : 'Month', isZh ? '\u6708' : 'mm', 1, 12, mVal, mVal !== null ? pad2(mVal) : '');
+                    var dF = dateField('-webkit-datetime-edit-day-field', isZh ? '\u65e5' : 'Day', isZh ? '\u65e5' : 'dd', 1, 31, dVal, dVal !== null ? pad2(dVal) : '');
+                    var fields = isZh ? [yF, sep(), mF, sep(), dF] : [mF, sep(), dF, sep(), yF];
+                    root = [S('div', {pseudo: '-internal-datetime-container', style: 'unicode-bidi: normal;'}, [
+                        S('div', {
+                            datetimeformat: isZh ? 'y/M/d' : 'M/d/y',
+                            id: 'date-time-edit',
+                            pseudo: '-webkit-datetime-edit',
+                            style: 'unicode-bidi: normal;',
+                        }, [
+                            S('div', {pseudo: '-webkit-datetime-edit-fields-wrapper', style: 'unicode-bidi: normal;'}, fields),
+                        ]),
+                        S('div', {
+                            'aria-haspopup': 'menu',
+                            id: 'picker',
+                            pseudo: '-webkit-calendar-picker-indicator',
+                            role: 'button',
+                            tabindex: '0',
+                            title: isZh ? '\u663e\u793a\u65e5\u671f\u9009\u62e9\u5668' : 'Show date picker',
+                        }),
+                    ])];
                 }
             } else if (tag === 'TEXTAREA') {
                 var lines = String(node.value == null ? '' : node.value).split('\n');
@@ -157,8 +234,9 @@
                 for (var c = node.firstElementChild; c; c = c.nextElementSibling) {
                     if (c.tagName === 'SUMMARY') { summary = c; break; }
                 }
-                root = [S('slot', {id: 'details-summary'},
-                        summary ? [] : [S('summary', {}, [T('Details')])]),
+                var fallback = S('summary', {}, [T(dom.detailsLabel())]);
+                if (!summary && dom.laidOut(node)) fallback.pseudoElements = [dom.markerPseudo()];
+                root = [S('slot', {id: 'details-summary'}, [fallback]),
                     S('slot', {id: 'details-content', pseudo: 'details-content',
                         style: node.open ? 'display: block;' : 'content-visibility: hidden; display: block;'}),
                     S('style', {}, [T('\n:host summary {\n  display: list-item;\n  counter-increment: list-item 0;\n  list-style: disclosure-closed inside;\n}\n:host([open]) summary {\n  list-style-type: disclosure-open;\n}\n')])];
@@ -196,18 +274,43 @@
         pseudoNodes: function(node) {
             var pseudos = [];
             try {
-                if (getComputedStyle(node).display === 'list-item') {
-                    pseudos.push({
-                        nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 1, nodeName: '::marker',
-                        localName: '::marker', nodeValue: '', childNodeCount: 0, pseudoType: 'marker',
-                    });
+                if (!dom.laidOut(node)) return pseudos;
+                var cs = getComputedStyle(node);
+                var isDetailsSummary = node.tagName === 'SUMMARY' && node.parentElement &&
+                    node.parentElement.tagName === 'DETAILS' && (function() {
+                        for (var c = node.parentElement.firstElementChild; c; c = c.nextElementSibling) {
+                            if (c.tagName === 'SUMMARY') return c === node;
+                        }
+                        return false;
+                    })();
+                var listItem = cs.display === 'list-item' ||
+                    (isDetailsSummary && (cs.display === 'block' || cs.display === ''));
+                if (listItem) {
+                    var lst = cs.listStyleType;
+                    var lsi = cs.listStyleImage;
+                    if (!(lst === 'none' && (!lsi || lsi === 'none'))) {
+                        pseudos.push(dom.markerPseudo());
+                    }
                 }
             } catch (e) {}
             return pseudos;
         },
-        describeTree: function(node, frameId, depth, pierce, assignFront, fresh) {
+        isWhitespaceText: function(node) {
+            return node && node.nodeType === 3 && String(node.nodeValue || '').trim() === '';
+        },
+        describeTree: function(node, frameId, depth, pierce, assignFront, fresh, includeWs) {
+            var keepWs = includeWs !== false;
             var type = node.nodeType;
-            var nid = assignFront ? dom.frontId(node) : (reg.frontIds.get(node) || 0);
+            var hiddenWs = !keepWs && dom.isWhitespaceText(node);
+            var nid = hiddenWs ? 0 : (assignFront ? dom.frontId(node) : (reg.frontIds.get(node) || 0));
+            var visibleKids = [];
+            if (node.childNodes) {
+                for (var k = 0; k < node.childNodes.length; k++) {
+                    var ch = node.childNodes[k];
+                    if (!keepWs && dom.isWhitespaceText(ch)) continue;
+                    visibleKids.push(ch);
+                }
+            }
             var out = {
                 nodeId: nid,
                 backendNodeId: dom.id(node, fresh),
@@ -215,7 +318,7 @@
                 nodeName: node.nodeName,
                 localName: node.localName || '',
                 nodeValue: node.nodeValue == null ? '' : String(node.nodeValue),
-                childNodeCount: node.childNodes ? node.childNodes.length : 0,
+                childNodeCount: visibleKids.length,
             };
             if (type === 1) {
                 var attributes = [];
@@ -224,10 +327,13 @@
                 }
                 out.attributes = attributes;
                 if (frameId && node === doc.documentElement) out.frameId = frameId;
-                if (pierce && node.shadowRoot) {
-                    var sr = dom.describeTree(node.shadowRoot, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront);
-                    sr.shadowRootType = node.shadowRoot.mode || 'open';
-                    out.shadowRoots = [sr];
+                if (pierce) {
+                    var srNode = node.shadowRoot || node._shadowRoot;
+                    if (srNode) {
+                        var sr = dom.describeTree(srNode, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs);
+                        sr.shadowRootType = srNode.mode || 'open';
+                        out.shadowRoots = [sr];
+                    }
                 }
                 if (pierce && !out.shadowRoots) {
                     var ua = dom.uaShadow(node);
@@ -236,12 +342,12 @@
                 var pe = dom.pseudoNodes(node);
                 if (pe.length) out.pseudoElements = pe;
                 if (node.tagName === 'TEMPLATE' && node.content) {
-                    out.templateContent = dom.describeTree(node.content, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront);
+                    out.templateContent = dom.describeTree(node.content, null, 0, pierce, assignFront, undefined, keepWs);
                 }
                 if (pierce && node.tagName === 'IFRAME') {
                     try {
                         if (node.contentDocument) {
-                            out.contentDocument = dom.describeTree(node.contentDocument, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront);
+                            out.contentDocument = dom.describeTree(node.contentDocument, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs);
                         }
                     } catch (e) {}
                 }
@@ -257,8 +363,8 @@
             if (depth !== null && depth !== undefined && (depth === -1 || depth > 0) && node.childNodes) {
                 var nextDepth = depth === -1 ? -1 : depth - 1;
                 var children = [];
-                for (var c = 0; c < node.childNodes.length; c++) {
-                    children.push(dom.describeTree(node.childNodes[c], frameId, nextDepth, pierce, assignFront));
+                for (var c = 0; c < visibleKids.length; c++) {
+                    children.push(dom.describeTree(visibleKids[c], frameId, nextDepth, pierce, assignFront, undefined, keepWs));
                 }
                 out.children = children;
             }
@@ -266,8 +372,8 @@
         },
         // `fresh` is the number the hub reserved for this call: a node
         // without one takes it.
-        describe: function(node, frameId, fresh, depth, pierce) {
-            return dom.describeTree(node, frameId, depth, !!pierce, false, fresh);
+        describe: function(node, frameId, fresh, depth, pierce, includeWs) {
+            return dom.describeTree(node, frameId, depth, !!pierce, false, fresh, includeWs);
         },
         id: function(node, fresh) {
             var id = reg.ids.get(node);

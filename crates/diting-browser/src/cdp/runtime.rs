@@ -595,6 +595,41 @@ fn key_event_script(params: &Value) -> Result<Option<String>, Failure> {
             out.push_str(&insert_text_js(&text_literal));
         }
     };
+    let commands: Vec<&str> = params
+        .get("commands")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let do_backspace = "(function() {\
+        var el = document.activeElement;\
+        if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;\
+        if (el.readOnly || el.disabled) return;\
+        var s = el.selectionStart == null ? el.value.length : el.selectionStart;\
+        var e = el.selectionEnd == null ? s : el.selectionEnd;\
+        if (s === e && s > 0) s -= 1;\
+        if (s === e) return;\
+        var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
+        var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
+        var next = el.value.slice(0, s) + el.value.slice(e);\
+        if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
+        try { el.setSelectionRange(s, s); } catch (err) {}\
+        el.dispatchEvent(new Event('input', {bubbles:true}));\
+    })();";
+    let do_delete = "(function() {\
+        var el = document.activeElement;\
+        if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;\
+        if (el.readOnly || el.disabled) return;\
+        var s = el.selectionStart == null ? el.value.length : el.selectionStart;\
+        var e = el.selectionEnd == null ? s : el.selectionEnd;\
+        if (s === e && e < el.value.length) e += 1;\
+        if (s === e) return;\
+        var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
+        var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
+        var next = el.value.slice(0, s) + el.value.slice(e);\
+        if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
+        try { el.setSelectionRange(s, s); } catch (err) {}\
+        el.dispatchEvent(new Event('input', {bubbles:true}));\
+    })();";
     let mut script = String::from("(function() {");
     match kind {
         "keyUp" => {
@@ -602,29 +637,37 @@ fn key_event_script(params: &Value) -> Result<Option<String>, Failure> {
         }
         "rawKeyDown" => {
             script.push_str(&dispatch("keydown"));
+            script.push_str("if (__ok) {");
+            if (modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a"))
+                || commands.contains(&"selectAll")
+            {
+                script.push_str(&select_all);
+            } else if (key == "Backspace" && modifiers & 0b111 == 0)
+                || commands.contains(&"deleteBackward")
+            {
+                script.push_str(do_backspace);
+            } else if (key == "Delete" && modifiers & 0b111 == 0)
+                || commands.contains(&"deleteForward")
+            {
+                script.push_str(do_delete);
+            }
+            script.push('}');
         }
         "keyDown" => {
             script.push_str(&dispatch("keydown"));
             script.push_str("if (__ok) {");
-            if modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a") {
+            if (modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a"))
+                || commands.contains(&"selectAll")
+            {
                 script.push_str(&select_all);
-            } else if key == "Backspace" && modifiers & 0b111 == 0 {
-                script.push_str(
-                    "(function() {\
-                        var el = document.activeElement;\
-                        if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;\
-                        var s = el.selectionStart == null ? el.value.length : el.selectionStart;\
-                        var e = el.selectionEnd == null ? s : el.selectionEnd;\
-                        if (s === e && s > 0) s -= 1;\
-                        if (s === e) return;\
-                        var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
-                        var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
-                        var next = el.value.slice(0, s) + el.value.slice(e);\
-                        if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
-                        try { el.setSelectionRange(s, s); } catch (err) {}\
-                        el.dispatchEvent(new Event('input', {bubbles:true}));\
-                    })();",
-                );
+            } else if (key == "Backspace" && modifiers & 0b111 == 0)
+                || commands.contains(&"deleteBackward")
+            {
+                script.push_str(do_backspace);
+            } else if (key == "Delete" && modifiers & 0b111 == 0)
+                || commands.contains(&"deleteForward")
+            {
+                script.push_str(do_delete);
             } else if !text.is_empty() {
                 script.push_str(&dispatch("keypress"));
                 script.push_str("if (__ok) {");
@@ -954,13 +997,19 @@ pub(super) async fn dom_run(
                 .get("pierce")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let include_ws = params
+                .get("__ditingIncludeWs")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let out = dom_call(
                 engine,
                 params,
                 0,
                 true,
                 false,
-                &format!("return dom.describe(node, {frame}, __fresh, {depth}, {pierce});"),
+                &format!(
+                    "return dom.describe(node, {frame}, __fresh, {depth}, {pierce}, {include_ws});"
+                ),
                 EITHER,
             )
             .await

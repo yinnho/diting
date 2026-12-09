@@ -233,6 +233,27 @@ pub(super) async fn resolve(
 ) -> Result<Out, Failure> {
     if matches!(method, "IO.read" | "IO.close") {
         let handle = string(params, "handle")?;
+        if handle.starts_with("blob:") {
+            let blob_streams = {
+                let guard = hub.lock().await;
+                let ctx = page_of(&guard, session)?.context.clone();
+                guard.context_blobs.get(&ctx).cloned()
+            };
+            let Some(streams) = blob_streams else {
+                if method == "IO.close" {
+                    return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+                }
+                return Err(Failure::from("Read failed"));
+            };
+            let present = streams.lock().await.contains_key(handle);
+            if !present {
+                if method == "IO.close" {
+                    return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+                }
+                return Err(Failure::from("Read failed"));
+            }
+            return stream_io(streams, id, Some(session), method, params).await;
+        }
         let (page_streams, hub_streams) = {
             let guard = hub.lock().await;
             (

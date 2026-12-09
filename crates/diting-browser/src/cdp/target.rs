@@ -52,7 +52,9 @@ pub(super) async fn browser_method(
         "Browser.setDownloadBehavior" => {
             super::download::set_download_behavior(hub, client, id, session, params).await
         }
-        "Browser.cancelDownload" => Ok(Out::from_frames(vec![ok(id, session, json!({}))])),
+        "Browser.cancelDownload" => {
+            super::download::cancel_download(hub, client, id, session, params).await
+        }
         "Browser.getWindowForTarget" => {
             let _target = optional_string(params, "targetId")?;
             Ok(Out::from_frames(vec![ok(
@@ -215,6 +217,9 @@ pub(super) async fn browser_method(
         }
         "Target.attachToTarget" => attach_target(hub.clone(), client, id, session, params).await,
         "Target.attachToBrowserTarget" => attach_browser(hub.clone(), client, id, session).await,
+        "Target.sendMessageToTarget" => {
+            send_message_to_target(hub.clone(), client, id, session, params).await
+        }
         "Target.detachFromTarget" => detach(hub.clone(), client, id, session, params).await,
         "Target.closeTarget" => {
             let target = string(params, "targetId")?;
@@ -606,6 +611,8 @@ async fn create_target(
         xhr_breakpoints: std::collections::HashSet::new(),
         main_csp: None,
         csp_issue_emitted: false,
+        geolocation_script_id: None,
+        file_chooser_script_id: None,
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
@@ -647,21 +654,129 @@ async fn attach_target(
     session: Option<&str>,
     params: &Value,
 ) -> Result<Out, Failure> {
-    const METHOD: &str = "Target.attachToTarget";
     let target = string(params, "targetId")?;
-    if optional_boolean(params, "flatten")? == Some(false) {
-        // Chrome would then answer through `Target.receivedMessageFromTarget`
-        // on the calling session. Nothing here speaks that.
-        return Err(format!("{METHOD}: only the flatten protocol is supported").into());
-    }
+    let flat = optional_boolean(params, "flatten")?.unwrap_or(true);
     if target == browser_id() {
         return attach_browser(hub, client, id, session).await;
     }
     let mut hub = hub.lock().await;
     let mut out = Out::default();
     let new = hub.attach_page(target, client, session, false, false, &mut out)?;
+    if let Some(slot) = hub.sessions.get_mut(&new) {
+        slot.flat = flat;
+    }
     out.frames
         .push(ok(id, session, json!({ "sessionId": new })));
+    Ok(out)
+}
+
+/// `Target.sendMessageToTarget`: dispatch a CDP command encoded as JSON string
+/// to a non-flattened (or flattened) attached session and wrap replies/events
+/// in `Target.receivedMessageFromTarget`.
+async fn send_message_to_target(
+    hub: SharedHub,
+    client: u64,
+    id: &Value,
+    session: Option<&str>,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let message = string(params, "message")?.to_string();
+    let named_session = optional_string(params, "sessionId")?.map(str::to_string);
+    let named_target = optional_string(params, "targetId")?.map(str::to_string);
+    let (target_session, target_tid, parent_level) = {
+        let guard = hub.lock().await;
+        let slot = match (named_session.as_deref(), named_target.as_deref()) {
+            (Some(sid), _) => guard
+                .sessions
+                .get(sid)
+                .filter(|s| s.client == client)
+                .ok_or_else(|| invalid("No session with given id"))?,
+            (None, Some(tid)) => guard
+                .sessions
+                .values()
+                .find(|s| s.client == client && s.on(tid))
+                .ok_or_else(|| invalid("No session for given target id"))?,
+            (None, None) => return Err(invalid("Either sessionId or targetId must be specified")),
+        };
+        (
+            slot.id.clone(),
+            slot.attached.id().to_string(),
+            guard.level(session),
+        )
+    };
+    let inner_out = match super::envelope::read(&message) {
+        Ok(frame) => {
+            match Box::pin(super::dispatch_method(
+                hub,
+                client,
+                &frame.id,
+                Some(&target_session),
+                &frame.method,
+                &frame.params,
+            ))
+            .await
+            {
+                Ok(out) => out,
+                Err(Failure::NotFound(m)) => Out::from_frames(vec![super::fail(
+                    &frame.id,
+                    None,
+                    -32601,
+                    &format!("'{m}' wasn't found"),
+                )]),
+                Err(Failure::Invalid(msg)) => {
+                    Out::from_frames(vec![super::fail(&frame.id, None, -32602, &msg)])
+                }
+                Err(Failure::Refused(msg)) => {
+                    Out::from_frames(vec![super::fail(&frame.id, None, -32000, &msg)])
+                }
+                Err(Failure::Internal(msg)) => {
+                    Out::from_frames(vec![super::fail(&frame.id, None, -32603, &msg)])
+                }
+                Err(Failure::UnknownSession) => Out::from_frames(vec![super::fail(
+                    &frame.id,
+                    None,
+                    -32001,
+                    super::UNKNOWN_SESSION,
+                )]),
+            }
+        }
+        Err(err_out) => err_out,
+    };
+    let mut out = Out::from_frames(vec![ok(id, session, json!({}))]);
+    out.spill = inner_out.spill;
+    for raw in inner_out.frames {
+        // Avoid double-wrapping frames that `deliver()` already wrapped.
+        let already_wrapped = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get("method")
+                    .and_then(Value::as_str)
+                    .map(|m| m == "Target.receivedMessageFromTarget")
+            })
+            .unwrap_or(false);
+        if already_wrapped {
+            out.frames.push(raw);
+            continue;
+        }
+        let cleaned = match serde_json::from_str::<Value>(&raw) {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("sessionId");
+                }
+                v.to_string()
+            }
+            Err(_) => raw,
+        };
+        out.frames.push(event(
+            parent_level.as_deref(),
+            "Target.receivedMessageFromTarget",
+            json!({
+                "sessionId": target_session,
+                "message": cleaned,
+                "targetId": target_tid,
+            }),
+        ));
+    }
     Ok(out)
 }
 
@@ -740,7 +855,9 @@ async fn detach(
         (None, None) => return Err(invalid("Session id must be specified")),
     };
     let mut out = Out::default();
-    hub.detach(&named, client, &mut out);
+    let cleanups = hub.detach(&named, client, &mut out);
+    drop(hub);
+    super::apply_detach_emulation_cleanups(cleanups).await;
     out.frames.push(ok(id, session, json!({})));
     Ok(out)
 }

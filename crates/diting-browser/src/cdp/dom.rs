@@ -27,6 +27,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "DOM.getFlattenedDocument"
             | "DOM.requestChildNodes"
             | "DOM.requestNode"
+            | "DOM.pushNodesByBackendIdsToFrontend"
             | "DOM.setFileInputFiles"
             | "DOM.querySelector"
             | "DOM.querySelectorAll"
@@ -164,15 +165,21 @@ pub(super) async fn handle(
     if matches!(method, "DOM.hideHighlight" | "DOM.highlightNode") {
         return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
     }
-    let (engine, local, frame_id, dom_next) = {
+    let (engine, local, frame_id, dom_next, include_ws) = {
         let mut guard = hub.lock().await;
         let local = local_of(&guard, session);
+        let include_ws = guard
+            .sessions
+            .get(session)
+            .and_then(|s| s.dom_whitespace)
+            .unwrap_or(true);
         let page = page_of_mut(&mut guard, session)?;
         (
             page.engine_session.clone(),
             local,
             page.target_id.clone(),
             page.dom_next,
+            include_ws,
         )
     };
     let mut out = Out::default();
@@ -186,7 +193,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var root = dom.describeTree(document, {frame_lit}, {depth}, {pierce}, true);\
+                    var root = dom.describeTree(document, {frame_lit}, {depth}, {pierce}, true, undefined, {include_ws});\
                     {obs_js}\
                     return {{ root: root, __next: dom.reg.backendNext }};\
                 }})()"
@@ -213,13 +220,17 @@ pub(super) async fn handle(
                     var dom = ({NODE_JS})({dom_next});\
                     var out = [];\
                     function walk(node, d) {{\
-                        var desc = dom.describeTree(node, {frame_lit}, 0, false, true);\
+                        var desc = dom.describeTree(node, {frame_lit}, 0, false, true, undefined, {include_ws});\
                         out.push(desc);\
                         if (d === 0) return;\
                         var nd = d === -1 ? -1 : d - 1;\
-                        if ({pierce} && node.nodeType === 1 && node.shadowRoot) walk(node.shadowRoot, nd);\
+                        if ({pierce} && node.nodeType === 1) {{ var sr = node.shadowRoot || node._shadowRoot; if (sr) walk(sr, nd); }}\
                         if (node.childNodes) {{\
-                            for (var i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i], nd);\
+                            for (var i = 0; i < node.childNodes.length; i++) {{\
+                                var ch = node.childNodes[i];\
+                                if (!{include_ws} && dom.isWhitespaceText(ch)) continue;\
+                                walk(ch, nd);\
+                            }}\
                         }}\
                     }}\
                     walk(document, {depth});\
@@ -246,15 +257,51 @@ pub(super) async fn handle(
             if let Some(obj) = enriched.as_object_mut() {
                 obj.insert("__ditingNodeId".into(), json!(dom_next));
             }
-            const BODY: &str = "\
+            let body = format!(
+                "\
                 dom.id(node);\
-                return { nodeId: dom.frontId(node), __next: dom.reg.backendNext };";
-            let dom_out = dom_call(&engine, &enriched, 0, true, false, BODY, EITHER)
+                if (!{include_ws} && dom.isWhitespaceText(node)) {{\
+                    return {{ nodeId: 0, __next: dom.reg.backendNext }};\
+                }}\
+                return {{ nodeId: dom.frontId(node), __next: dom.reg.backendNext }};"
+            );
+            let dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
                 .await
                 .map_err(words)?;
             let val = value_of(&dom_out.outcome).map_err(words)?;
             let val = finish_dom_val(&hub, session, val).await?;
             (val, side_value(dom_out.calls, dom_out.write_nav, params))
+        }
+        "DOM.pushNodesByBackendIdsToFrontend" => {
+            let ids = params
+                .get("backendNodeIds")
+                .and_then(Value::as_array)
+                .ok_or_else(super::params::invalid_params)?;
+            let mut backend_ids = Vec::with_capacity(ids.len());
+            for item in ids {
+                let n = super::params::int32(item).ok_or_else(super::params::invalid_params)?;
+                backend_ids.push(n);
+            }
+            let ids_lit = serde_json::to_string(&backend_ids).unwrap_or_else(|_| "[]".into());
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var bids = {ids_lit};\
+                    var out = [];\
+                    for (var i = 0; i < bids.length; i++) {{\
+                        var node = dom.byId(bids[i]);\
+                        if (!node || (!{include_ws} && dom.isWhitespaceText(node))) {{\
+                            out.push(0);\
+                        }} else {{\
+                            out.push(dom.frontId(node));\
+                        }}\
+                    }}\
+                    return {{ nodeIds: out, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
         }
         "DOM.setFileInputFiles" => {
             use base64::Engine as _;
@@ -291,8 +338,10 @@ pub(super) async fn handle(
                     var bin = atob(s.content_base64 || '');\
                     var bytes = new Uint8Array(bin.length);\
                     for (var j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);\
-                    var ext = String(s.name || '').split('.').pop().toLowerCase();\
-                    out.push(new File([bytes], String(s.name || 'file'), {{ type: extMime[ext] || 'application/octet-stream' }}));\
+                    var name = String(s.name || 'file');\
+                    var dot = name.lastIndexOf('.');\
+                    var ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';\
+                    out.push(new File([bytes], name, {{ type: extMime[ext] || '' }}));\
                 }}\
                 node.files = out;\
                 node.dispatchEvent(new Event('input', {{ bubbles: true }}));\
@@ -327,7 +376,9 @@ pub(super) async fn handle(
                     var nodes = [];\
                     if (node.childNodes) {{\
                         for (var i = 0; i < node.childNodes.length; i++) {{\
-                            nodes.push(dom.describeTree(node.childNodes[i], {frame_lit}, childDepth, {pierce}, true));\
+                            var ch = node.childNodes[i];\
+                            if (!{include_ws} && dom.isWhitespaceText(ch)) continue;\
+                            nodes.push(dom.describeTree(ch, {frame_lit}, childDepth, {pierce}, true, undefined, {include_ws}));\
                         }}\
                     }}\
                     return {{ nodes: nodes, __next: dom.reg.backendNext }};\
@@ -456,15 +507,66 @@ pub(super) async fn handle(
             (val, side)
         }
         "DOM.getOuterHTML" => {
-            const BODY: &str = "\
-                if (node.nodeType === 9) {\
-                    var dt = node.doctype ? ('<!DOCTYPE ' + node.doctype.name + '>') : '';\
-                    return dt + (node.documentElement ? node.documentElement.outerHTML : '');\
-                }\
-                if (node.nodeType === 1) return node.outerHTML || '';\
-                if (node.nodeType === 3 || node.nodeType === 8) return node.nodeValue || '';\
-                return '';";
-            let dom_out = dom_call(&engine, params, 0, true, false, BODY, EITHER)
+            let include_shadow = optional_boolean(params, "includeShadowDOM")?.unwrap_or(false);
+            let body = if include_shadow {
+                r#"
+                var voidTags = {area:1,base:1,br:1,col:1,embed:1,hr:1,img:1,input:1,link:1,meta:1,param:1,source:1,track:1,wbr:1};
+                var escAttr = function(v) { return String(v).replace(/&/g,'&amp;').replace(/\u00a0/g,'&nbsp;').replace(/"/g,'&quot;'); };
+                var escText = function(v) { return String(v).replace(/&/g,'&amp;').replace(/\u00a0/g,'&nbsp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); };
+                var rawTags = {style:1,script:1,xmp:1,iframe:1,noembed:1,noframes:1,plaintext:1,noscript:1};
+                var ser = function(n) {
+                    if (!n) return '';
+                    if (n.nodeType === 9) {
+                        var dt = n.doctype ? ('<!DOCTYPE ' + n.doctype.name + '>') : '';
+                        return dt + (n.documentElement ? ser(n.documentElement) : '');
+                    }
+                    if (n.nodeType === 3) {
+                        var pt = n.parentNode && n.parentNode.localName ? n.parentNode.localName.toLowerCase() : '';
+                        return rawTags[pt] ? String(n.nodeValue || '') : escText(n.nodeValue || '');
+                    }
+                    if (n.nodeType === 8) return '<!--' + String(n.nodeValue || '') + '-->';
+                    if (n.nodeType === 11) {
+                        var out = '';
+                        for (var i = 0; n.childNodes && i < n.childNodes.length; i++) out += ser(n.childNodes[i]);
+                        return out;
+                    }
+                    if (n.nodeType !== 1) return '';
+                    var tag = String(n.localName || n.tagName || '').toLowerCase();
+                    var html = '<' + tag;
+                    for (var a = 0; n.attributes && a < n.attributes.length; a++) {
+                        html += ' ' + n.attributes[a].name + '="' + escAttr(n.attributes[a].value) + '"';
+                    }
+                    html += '>';
+                    if (voidTags[tag]) return html;
+                    var sr = n.shadowRoot || n._shadowRoot;
+                    if (sr) {
+                        html += '<template shadowrootmode="' + escAttr(sr.mode || 'open') + '"';
+                        if (sr.delegatesFocus) html += ' shadowrootdelegatesfocus=""';
+                        if (sr.serializable) html += ' shadowrootserializable=""';
+                        if (sr.clonable) html += ' shadowrootclonable=""';
+                        html += '>' + ser(sr) + '</template>';
+                    }
+                    if (tag === 'template' && n.content) {
+                        html += ser(n.content);
+                    } else {
+                        for (var c = 0; n.childNodes && c < n.childNodes.length; c++) html += ser(n.childNodes[c]);
+                    }
+                    return html + '</' + tag + '>';
+                };
+                return ser(node);
+                "#
+            } else {
+                r#"
+                if (node.nodeType === 9) {
+                    var dt = node.doctype ? ('<!DOCTYPE ' + node.doctype.name + '>') : '';
+                    return dt + (node.documentElement ? node.documentElement.outerHTML : '');
+                }
+                if (node.nodeType === 1) return node.outerHTML || '';
+                if (node.nodeType === 3 || node.nodeType === 8) return node.nodeValue || '';
+                return '';
+                "#
+            };
+            let dom_out = dom_call(&engine, params, 0, true, false, body, EITHER)
                 .await
                 .map_err(words)?;
             let html = value_of(&dom_out.outcome).map_err(words)?;
@@ -654,21 +756,40 @@ pub(super) async fn handle(
         "DOM.getNodeForLocation" => {
             let x = number(params, "x")?;
             let y = number(params, "y")?;
-            kinds(
-                params,
-                &[
-                    ("includeUserAgentShadowDOM", Kind::Bool),
-                    ("ignorePointerEventsNone", Kind::Bool),
-                ],
-            )?;
+            let _include_ua =
+                optional_boolean(params, "includeUserAgentShadowDOM")?.unwrap_or(false);
+            let ignore_pe_none =
+                optional_boolean(params, "ignorePointerEventsNone")?.unwrap_or(false);
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var el = document.elementFromPoint({x}, {y});\
+                    var x = {x}, y = {y};\
+                    var el = null;\
+                    if ({ignore_pe_none}) {{\
+                        var best = null, bestZ = -1e18;\
+                        var all = document.querySelectorAll('*');\
+                        for (var i = 0; i < all.length; i++) {{\
+                            var c = all[i];\
+                            if (c === document.documentElement || c === document.body) continue;\
+                            var cs = getComputedStyle(c);\
+                            if (cs.display === 'none' || cs.visibility === 'hidden') continue;\
+                            var r = c.getBoundingClientRect();\
+                            if (r.width <= 0 || r.height <= 0) continue;\
+                            if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {{\
+                                var z = parseInt(cs.zIndex, 10);\
+                                if (isNaN(z)) z = 0;\
+                                if (z >= bestZ) {{ bestZ = z; best = c; }}\
+                            }}\
+                        }}\
+                        el = best;\
+                    }}\
+                    if (!el) el = document.elementFromPoint(x, y);\
                     if (!el) return {{ __err: 'No node found at given location' }};\
                     var bid = dom.id(el);\
-                    var fid = dom.reg.frontIds.get(el) || dom.frontId(el);\
-                    return {{ backendNodeId: bid, frameId: {frame_lit}, nodeId: fid, __next: dom.reg.backendNext }};\
+                    var fid = dom.reg.frontIds.get(el) || 0;\
+                    var out = {{ backendNodeId: bid, frameId: {frame_lit}, __next: dom.reg.backendNext }};\
+                    if (fid > 0) out.nodeId = fid;\
+                    return out;\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
@@ -690,16 +811,20 @@ pub(super) async fn handle(
                     var byId = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({tf_lit});\
                     if (byId) {{\
                         var bid = dom.id(byId);\
-                        var fid = dom.frontId(byId);\
-                        return {{ backendNodeId: bid, nodeId: fid, __next: dom.reg.backendNext }};\
+                        var fid = dom.reg.frontIds.get(byId) || 0;\
+                        var out = {{ backendNodeId: bid, __next: dom.reg.backendNext }};\
+                        if (fid > 0) out.nodeId = fid;\
+                        return out;\
                     }}\
                     var iframes = document.querySelectorAll('iframe,frame');\
                     for (var i = 0; i < iframes.length; i++) {{\
                         var f = iframes[i];\
                         if (f.id === {tf_lit} || f.name === {tf_lit}) {{\
                             var bid = dom.id(f);\
-                            var fid = dom.frontId(f);\
-                            return {{ backendNodeId: bid, nodeId: fid, __next: dom.reg.backendNext }};\
+                            var fid = dom.reg.frontIds.get(f) || 0;\
+                            var out = {{ backendNodeId: bid, __next: dom.reg.backendNext }};\
+                            if (fid > 0) out.nodeId = fid;\
+                            return out;\
                         }}\
                     }}\
                     return {{ __err: 'Frame with the given id was not found.' }};\
@@ -779,8 +904,13 @@ pub(super) async fn handle(
                     if (from < 0 || to > list.length || from > to) return {{ __err: 'Invalid search result range' }};\
                     var ids = [];\
                     for (var i = from; i < to; i++) {{\
-                        dom.id(list[i]);\
-                        ids.push(dom.frontId(list[i]));\
+                        var node = list[i];\
+                        dom.id(node);\
+                        if (!{include_ws} && dom.isWhitespaceText(node)) {{\
+                            ids.push(0);\
+                        }} else {{\
+                            ids.push(dom.reg.frontIds.get(node) || 0);\
+                        }}\
                     }}\
                     return {{ nodeIds: ids, __next: dom.reg.backendNext }};\
                 }})()"

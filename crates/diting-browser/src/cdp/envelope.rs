@@ -101,6 +101,9 @@ fn routing_hint(text: &str) -> (Option<String>, bool) {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+    if method.starts_with("Tracing.") {
+        return (Some("__tracing__".to_string()), false);
+    }
     let bypass = matches!(
         method,
         "Fetch.continueRequest"
@@ -116,9 +119,9 @@ fn routing_hint(text: &str) -> (Option<String>, bool) {
             | "Page.handleJavaScriptDialog"
             | "Target.closeTarget"
             | "Browser.close"
+            | "Browser.cancelDownload"
     ) || method.starts_with("Debugger.")
         || method.starts_with("Profiler.")
-        || method.starts_with("Tracing.")
         || method == "Runtime.setAsyncCallStackDepth";
     (session, bypass)
 }
