@@ -464,29 +464,9 @@ unsafe extern "C" fn cb_doc_adopt_node(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let n_v = args.get(0);
-    if !n_v.boolean_value(scope) {
-        rv.set_null();
-        return;
-    }
-    let Ok(no) = Local::<v8::Object>::try_from(n_v) else {
-        rv.set(n_v);
-        return;
-    };
-    if let Some(p) =
-        get_prop(scope, no, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if call_method(scope, p, "removeChild", &[n_v]).is_none() {
-            return;
-        }
-    }
     let global = scope.get_current_context().global(scope);
-    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = call_method(scope, od, "set", &[n_v, args.this().into()]);
-    }
-    rv.set(n_v);
+    let out = super::face_d1q::adopt_node_impl(scope, global, args.this(), args.get(0));
+    rv.set(out);
 }
 
 unsafe extern "C" fn cb_doc_elem_from_point(info: *const FunctionCallbackInfo) {

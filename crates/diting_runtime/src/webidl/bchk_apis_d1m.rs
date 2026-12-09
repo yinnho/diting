@@ -416,7 +416,13 @@ unsafe extern "C" fn cb_bchk_get(info: *const FunctionCallbackInfo) {
         44 => rv.set(v8_str(scope, "pending").into()),
         45 => rv.set_null(),
         46 => rv.set(get_or_empty(scope, this, "_name")),
-        47 => rv.set(v8::Integer::new(scope, 0).into()),
+        47 => {
+            let sz = get_prop(scope, this, "_set")
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .map(|s| s.size() as i32)
+                .unwrap_or(0);
+            rv.set(v8::Integer::new(scope, sz).into());
+        }
         _ => {}
     }
 }
@@ -538,6 +544,101 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         }
         // 8: AudioNode.connect(dest)
         8 => rv.set(args.get(0)),
+        // 9: CustomStateSet.add(val)
+        9 => {
+            if let Some(set) =
+                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            {
+                let s = args.get(0).to_rust_string_lossy(scope);
+                let sv = v8_str(scope, &s);
+                let _ = set.add(scope, sv.into());
+                if let Some(el) =
+                    get_prop(scope, this, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    super::face_d1q::dom_cmd_nid(scope, global, el, "ce_state_add", &s);
+                }
+            }
+            rv.set(this.into());
+        }
+        // 10: CustomStateSet.has(val)
+        10 => {
+            let ok = get_prop(scope, this, "_set")
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .and_then(|set| {
+                    let s = args.get(0).to_rust_string_lossy(scope);
+                    let sv = v8_str(scope, &s);
+                    set.has(scope, sv.into())
+                })
+                .unwrap_or(false);
+            rv.set(v8::Boolean::new(scope, ok).into());
+        }
+        // 11: CustomStateSet.delete(val)
+        11 => {
+            let ok = get_prop(scope, this, "_set")
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .and_then(|set| {
+                    let s = args.get(0).to_rust_string_lossy(scope);
+                    let sv = v8_str(scope, &s);
+                    let del = set.delete(scope, sv.into())?;
+                    if del {
+                        if let Some(el) = get_prop(scope, this, "_el")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            super::face_d1q::dom_cmd_nid(scope, global, el, "ce_state_del", &s);
+                        }
+                    }
+                    Some(del)
+                })
+                .unwrap_or(false);
+            rv.set(v8::Boolean::new(scope, ok).into());
+        }
+        // 12: CustomStateSet.clear()
+        12 => {
+            if let Some(set) =
+                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            {
+                set.clear();
+                if let Some(el) =
+                    get_prop(scope, this, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    super::face_d1q::dom_cmd_nid(scope, global, el, "ce_state_clear", "");
+                }
+            }
+        }
+        // 13: CustomStateSet.forEach(cb, thisArg)
+        13 => {
+            if let Some(set) =
+                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, set, "forEach", &[args.get(0), args.get(1)]);
+            }
+        }
+        // 14: entries, 15: keys, 16: values / Symbol.iterator
+        14..=16 => {
+            let m = match kind {
+                14 => "entries",
+                15 => "keys",
+                _ => "values",
+            };
+            if let Some(set) =
+                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(it) = call_method(scope, set, m, &[]) {
+                    rv.set(it);
+                    return;
+                }
+            }
+            let empty = v8::Array::new(scope, 0);
+            let sym = v8::Symbol::get_iterator(scope);
+            if let Some(it_fn) = empty
+                .get(scope, sym.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(it) = it_fn.call(scope, empty.into(), &[]) {
+                    rv.set(it);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1040,17 +1141,17 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     // CustomStateSet
     let css_p = def_class_proto(scope, global, "CustomStateSet", cb_illegal_ctor, 0, undef);
     def_proto_acc(scope, css_p, "size", 47, false);
-    def_proto_method(scope, oc, css_p, "add", 0, cb_bchk_method, 6);
-    def_proto_method(scope, oc, css_p, "has", 0, cb_bchk_method, 5);
-    def_proto_method(scope, oc, css_p, "delete", 0, cb_bchk_method, 5);
-    def_proto_method(scope, oc, css_p, "clear", 0, cb_noop, 0);
-    def_proto_method(scope, oc, css_p, "forEach", 0, cb_noop, 0);
-    for m in ["entries", "keys", "values"] {
-        def_proto_method(scope, oc, css_p, m, 0, cb_bchk_method, 7);
+    def_proto_method(scope, oc, css_p, "add", 0, cb_bchk_method, 9);
+    def_proto_method(scope, oc, css_p, "has", 0, cb_bchk_method, 10);
+    def_proto_method(scope, oc, css_p, "delete", 0, cb_bchk_method, 11);
+    def_proto_method(scope, oc, css_p, "clear", 0, cb_bchk_method, 12);
+    def_proto_method(scope, oc, css_p, "forEach", 0, cb_bchk_method, 13);
+    for (m, k) in [("entries", 14), ("keys", 15), ("values", 16)] {
+        def_proto_method(scope, oc, css_p, m, 0, cb_bchk_method, k);
     }
     let sym_it = v8::Symbol::get_iterator(scope);
-    let d7: Local<v8::Value> = v8::Integer::new(scope, 7).into();
-    let f_it = mk_fn(scope, cb_bchk_method, "[Symbol.iterator]", 0, d7);
+    let d16: Local<v8::Value> = v8::Integer::new(scope, 16).into();
+    let f_it = mk_fn(scope, cb_bchk_method, "[Symbol.iterator]", 0, d16);
     let desc = v8::Object::new(scope);
     let tv = v8::Boolean::new(scope, true);
     let fl = v8::Boolean::new(scope, false);

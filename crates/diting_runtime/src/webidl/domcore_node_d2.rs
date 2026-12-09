@@ -473,7 +473,8 @@ unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo)
     let global = scope.get_current_context().global(scope);
     let ok = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
-        .is_some_and(|v| v.boolean_value(scope));
+        .is_some_and(|v| v.boolean_value(scope))
+        || super::face_d1q::is_foreign_doc_connected(scope, global, args.this());
     rv.set_bool(ok);
 }
 

@@ -111,9 +111,10 @@ fn labeled_control_impl<'s>(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if let Some(target) = el {
             let sel = v8_str(scope, LABELABLE_SELECTOR);
-            let ok = call_method(scope, target, "matches", &[sel.into()])
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let ok = super::face_d1q::is_face(scope, target)
+                || call_method(scope, target, "matches", &[sel.into()])
+                    .map(|v| v.boolean_value(scope))
+                    .unwrap_or(false);
             if ok {
                 return target.into();
             }
@@ -121,6 +122,30 @@ fn labeled_control_impl<'s>(
         return v8::null(scope).into();
     }
     let sel = v8_str(scope, LABELABLE_SELECTOR);
+    if get_prop(scope, global, "__diting_faceEver").is_some_and(|v| v.boolean_value(scope)) {
+        let star = v8_str(scope, "*");
+        if let Some(all) = call_method(scope, label, "querySelectorAll", &[star.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, all, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(cand) = all
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if super::face_d1q::is_face(scope, cand)
+                        || call_method(scope, cand, "matches", &[sel.into()])
+                            .is_some_and(|v| v.boolean_value(scope))
+                    {
+                        return cand.into();
+                    }
+                }
+            }
+        }
+        return v8::null(scope).into();
+    }
     call_method(scope, label, "querySelector", &[sel.into()])
         .unwrap_or_else(|| v8::null(scope).into())
 }

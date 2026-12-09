@@ -1281,6 +1281,36 @@ pub(crate) fn dom_cmd_create(
             }
             "true".into()
         }
+        "ce_state_add" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                dom.add_custom_state(nid, arg2);
+            }
+            "true".into()
+        }
+        "ce_state_del" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                dom.delete_custom_state(nid, &arg2);
+            }
+            "true".into()
+        }
+        "ce_state_clear" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                dom.clear_custom_states(nid);
+            }
+            "true".into()
+        }
+        "ce_face_mark" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                dom.set_form_associated(nid, arg2 == "1");
+            }
+            "true".into()
+        }
+        "ce_validity_mark" => {
+            if let Some(nid) = parse_nid(&arg1) {
+                dom.set_custom_invalid(nid, arg2 == "1");
+            }
+            "true".into()
+        }
         // Node -> registry association (Phase 2 刀4). ce_bind writes:
         // arg2 is the registry id, or "0" for an explicit null binding.
         // ce_bind_query reads: -1 absent (inherit the window registry),

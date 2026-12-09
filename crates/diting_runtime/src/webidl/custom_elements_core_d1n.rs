@@ -174,7 +174,7 @@ pub(super) fn is_instance_of(
     false
 }
 
-pub(super) fn ce_get(
+pub(crate) fn ce_get(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     nid: i64,
@@ -403,6 +403,7 @@ pub(super) fn upgrade_element(
         if let Some(proto) = get_prop(tc, cls_obj, "prototype") {
             let _ = el.set_prototype(tc, proto);
         }
+        super::face_d1q::face_mark_if_needed(tc, global, el, cls_obj);
     }
     let prev = get_state(tc, slot)
         .and_then(|st| st.get_index(tc, ST_UPGRADE_TARGET))
@@ -495,6 +496,8 @@ pub(super) fn upgrade_element(
     } else {
         ce_set_upgraded(tc, global, slot, el, Some(reg));
     }
+    super::face_d1q::sync_face_form_one(tc, global, el);
+    super::face_d1q::sync_face_disabled_one(tc, el);
     if tc.has_caught() {
         tc.reset();
     }

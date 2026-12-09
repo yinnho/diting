@@ -60,7 +60,10 @@ fn collect_form_associated_controls<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
         .unwrap_or(form);
-    let qsel = v8_str(scope, selector);
+    let has_face =
+        get_prop(scope, global, "__diting_faceEver").is_some_and(|v| v.boolean_value(scope));
+    let qsel = v8_str(scope, if has_face { "*" } else { selector });
+    let match_sel = has_face.then(|| v8_str(scope, selector));
     let out = v8::Array::new(scope, 0);
     let Some(cands) = call_method(scope, root, "querySelectorAll", &[qsel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -78,6 +81,15 @@ fn collect_form_associated_controls<'s>(
         else {
             continue;
         };
+        if let Some(ms) = match_sel {
+            let is_fa = super::face_d1q::is_face(scope, ctrl);
+            if !is_fa
+                && !call_method(scope, ctrl, "matches", &[ms.into()])
+                    .is_some_and(|v| v.boolean_value(scope))
+            {
+                continue;
+            }
+        }
         let owner = super::html_input_sanitize_d1n::resolve_control_form_owner(scope, global, ctrl);
         let matches_form = if owner.strict_equals(form.into()) {
             true
@@ -695,6 +707,16 @@ unsafe extern "C" fn cb_form_reset(info: *const FunctionCallbackInfo) {
         else {
             continue;
         };
+        if super::face_d1q::is_face(scope, f) {
+            if get_prop(scope, f, "formResetCallback").is_some_and(|v| v.is_function()) {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, f, "formResetCallback", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            continue;
+        }
         let tag = get_prop(scope, f, "localName")
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))

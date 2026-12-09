@@ -100,6 +100,7 @@ pub mod event_hooks_d1j;
 pub mod event_subclasses;
 pub mod events_handlers_d1g;
 pub mod extras_api_d1i;
+pub mod face_d1q;
 pub mod fetch_d1l;
 pub mod fetch_helpers_d1j;
 pub mod fetchapi_api;

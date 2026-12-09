@@ -254,6 +254,16 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         return;
     };
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
+        if get_prop(scope, global, "customElements")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ce| get_prop(scope, ce, "_registry"))
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .is_some_and(|m| m.size() > 0)
+        {
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
+        }
+        super::face_d1q::sync_face_after_dom_mutation(scope, global, c_v);
         rv.set(c_v);
         return;
     }

@@ -960,7 +960,11 @@ fn form_check(
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if is_invalid(scope, global, slot, el) {
+            if super::face_d1q::is_face(scope, el) {
+                if super::face_d1q::face_is_invalid(scope, el) {
+                    bad.push(el);
+                }
+            } else if is_invalid(scope, global, slot, el) {
                 bad.push(el);
             }
         }

@@ -86,6 +86,10 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
                         continue;
                     };
+                    if super::face_d1q::is_face(scope, el) {
+                        super::face_d1q::face_append_form_data(scope, el, d);
+                        continue;
+                    }
                     let Some(name_v) = get_prop(scope, el, "name") else {
                         continue;
                     };

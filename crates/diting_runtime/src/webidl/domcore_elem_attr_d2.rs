@@ -233,6 +233,7 @@ pub(crate) fn set_element_attr_native(
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
+    super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }
 
 pub(super) unsafe extern "C" fn cb_el_set_attr(info: *const FunctionCallbackInfo) {
@@ -328,6 +329,7 @@ pub(crate) fn remove_element_attr_native(
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
+    super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }
 
 pub(super) unsafe extern "C" fn cb_el_rm_attr(info: *const FunctionCallbackInfo) {

@@ -187,6 +187,9 @@ impl RuleDeps {
                 | PseudoClass::Target
                 | PseudoClass::PopoverOpen
                 | PseudoClass::Defined
+                | PseudoClass::State(_)
+                | PseudoClass::Valid
+                | PseudoClass::Invalid
                 | PseudoClass::Autofill => self.state = true,
                 PseudoClass::Enabled
                 | PseudoClass::Disabled

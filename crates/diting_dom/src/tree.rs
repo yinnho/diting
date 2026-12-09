@@ -316,6 +316,12 @@ pub(crate) struct DomTreeInner {
     /// Autonomous custom elements upgraded or constructed via `CustomElementRegistry`
     /// (`custom` state in HTML §4.13.6), matching `:defined`.
     pub(crate) defined_custom_elements: HashSet<NodeId>,
+    /// Per-node `ElementInternals.states` custom states matching `:state(ident)`.
+    pub(crate) custom_states: HashMap<NodeId, HashSet<String>>,
+    /// Form-associated custom elements (`static formAssociated = true`).
+    pub(crate) form_associated_elements: HashSet<NodeId>,
+    /// Custom/form elements currently marked invalid (`setValidity`), for `:valid`/`:invalid`.
+    pub(crate) custom_invalid_elements: HashSet<NodeId>,
     /// Per-node element-scroller offsets (scrollTop/scrollLeft mirrors,
     /// sticky v2). Truth lives HERE, not in a JsState map: NodeId slots are
     /// recycled through `free_list`, so a side table that outlives its node
@@ -413,6 +419,9 @@ impl DomTree {
                 selection: None,
                 open_popovers: HashSet::new(),
                 defined_custom_elements: HashSet::new(),
+                custom_states: HashMap::new(),
+                form_associated_elements: HashSet::new(),
+                custom_invalid_elements: HashSet::new(),
                 scroll_offsets: HashMap::new(),
                 scroll_gen: 0,
                 epoch_gen: 0,

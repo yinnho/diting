@@ -756,8 +756,27 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                 }
             }
         }
-        // 17: adoptNode / importNode
-        17 => rv.set(args.get(0)),
+        // 17: adoptNode
+        17 => {
+            let out = super::face_d1q::adopt_node_impl(scope, global, args.this(), args.get(0));
+            rv.set(out);
+        }
+        // 25: importNode
+        25 => {
+            if let Ok(no) = Local::<v8::Object>::try_from(args.get(0)) {
+                let deep = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
+                if let Some(cl) = call_method(scope, no, "cloneNode", &[deep.into()]) {
+                    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let _ = call_method(scope, od, "set", &[cl, args.this().into()]);
+                    }
+                    rv.set(cl);
+                    return;
+                }
+            }
+            rv.set(args.get(0));
+        }
         // 18: appendChild, 19: removeChild, 20: insertBefore
         18..=20 => {
             let need = if kind == 20 { 2 } else { 1 };
@@ -1246,7 +1265,7 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         ("createCDATASection", 1, 15),
         ("createProcessingInstruction", 2, 16),
         ("adoptNode", 1, 17),
-        ("importNode", 1, 17),
+        ("importNode", 1, 25),
         ("appendChild", 1, 18),
         ("removeChild", 1, 19),
         ("insertBefore", 2, 20),

@@ -59,6 +59,14 @@ pub(crate) fn post_remove_scan_reactions_ex(
                 "__disconnectCustomElementsIn",
                 &[node_w, sc.into()],
             );
+        } else if get_prop(scope, global, "customElements")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ce| get_prop(scope, ce, "_registry"))
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .is_some_and(|m| m.size() > 0)
+        {
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
         }
         if (bits & 0x200) != 0 {
             let k_nd = istr(scope, b"nd");
@@ -82,6 +90,7 @@ pub(crate) fn post_remove_scan_reactions_ex(
         bits,
         is_elem_known,
     );
+    super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
 }
 
 pub(crate) fn in_iframe_doc_root(
@@ -148,6 +157,18 @@ pub(crate) fn post_insert_scan_reactions_ex(
                 }
             }
         }
+        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
+                let bt = v8::Boolean::new(scope, true);
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__upgradeCustomElementsIn",
+                    &[node_w, bt.into()],
+                );
+            }
+        }
+        super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
         return;
     }
     let Ok(sc) = Local::<v8::Object>::try_from(scan_v) else {
@@ -233,6 +254,20 @@ pub(crate) fn post_insert_scan_reactions_ex(
         anim_st,
         is_elem_known,
     );
+    if (bits & 0x020) == 0 {
+        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
+                let bt = v8::Boolean::new(scope, true);
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__upgradeCustomElementsIn",
+                    &[node_w, bt.into()],
+                );
+            }
+        }
+    }
+    super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
 }
 
 pub(crate) fn post_insert_scan_reactions(

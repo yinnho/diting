@@ -396,6 +396,9 @@ impl DomTree {
                 inner.scroll_offsets.remove(&id);
                 inner.open_popovers.remove(&id);
                 inner.defined_custom_elements.remove(&id);
+                inner.custom_states.remove(&id);
+                inner.form_associated_elements.remove(&id);
+                inner.custom_invalid_elements.remove(&id);
                 inner.shadow_root_flags.remove(&id);
                 inner.manual_slot_assignments.remove(&id);
                 for assigned in inner.manual_slot_assignments.values_mut() {

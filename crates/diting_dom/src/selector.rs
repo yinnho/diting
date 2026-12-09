@@ -133,6 +133,11 @@ pub enum PseudoClass {
     Autofill,
     /// CSS Scoping `:host-context(<compound-selector>)`.
     HostContext(Box<SelectorList<DitingSelector>>),
+    /// HTML §4.13.6 / CSS Selectors 4 `:state(<ident>)`.
+    State(String),
+    /// HTML §4.15.3 `:valid` / `:invalid`.
+    Valid,
+    Invalid,
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -185,6 +190,13 @@ impl ToCss for PseudoClass {
                 list.to_css(dest)?;
                 dest.write_str(")")
             }
+            PseudoClass::State(name) => {
+                dest.write_str(":state(")?;
+                dest.write_str(name)?;
+                dest.write_str(")")
+            }
+            PseudoClass::Valid => dest.write_str(":valid"),
+            PseudoClass::Invalid => dest.write_str(":invalid"),
         }
     }
 }
@@ -275,6 +287,8 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "required" => Ok(PseudoClass::Required),
             "optional" => Ok(PseudoClass::Optional),
             "default" => Ok(PseudoClass::Default),
+            "valid" => Ok(PseudoClass::Valid),
+            "invalid" => Ok(PseudoClass::Invalid),
             "autofill" | "-webkit-autofill" => Ok(PseudoClass::Autofill),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
@@ -305,6 +319,14 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
                 }
             };
             return Ok(PseudoClass::Dir { rtl });
+        }
+        if name.eq_ignore_ascii_case("state") {
+            let ident = parser.expect_ident().map_err(|_| {
+                diting_cssparser::ParseError::custom(
+                    SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                )
+            })?;
+            return Ok(PseudoClass::State(ident.as_ref().to_string()));
         }
         if name.eq_ignore_ascii_case("host-context") {
             let list = SelectorList::parse_disallow_pseudo(self, parser, ParseRelative::No)?;
@@ -466,6 +488,9 @@ impl<'a> DomElement<'a> {
 
     /// Is this a form control element that `:enabled`/`:disabled` apply to?
     fn is_form_control(&self) -> bool {
+        if self.tree.is_form_associated(self.node_id) {
+            return true;
+        }
         self.tree
             .with_node(self.node_id, |n| {
                 n.as_element()
@@ -1039,8 +1064,15 @@ impl<'a> Element for DomElement<'a> {
             // systems (Material, Bootstrap, ...) lean on :enabled for base
             // styling, so treating it as unconditionally false made every such
             // rule silently inert.
-            PseudoClass::Enabled => self.is_form_control() && !self.has_boolean_attr("disabled"),
-            PseudoClass::Disabled => self.is_form_control() && self.has_boolean_attr("disabled"),
+            PseudoClass::Enabled => {
+                self.is_form_control() && !self.tree.is_control_disabled(self.node_id)
+            }
+            PseudoClass::Disabled => {
+                self.is_form_control() && self.tree.is_control_disabled(self.node_id)
+            }
+            PseudoClass::State(name) => self.tree.has_custom_state(self.node_id, name),
+            PseudoClass::Valid => self.tree.is_element_valid(self.node_id),
+            PseudoClass::Invalid => self.tree.is_element_invalid(self.node_id),
             PseudoClass::Checked => self
                 .tree
                 .with_node(self.node_id, |n| {

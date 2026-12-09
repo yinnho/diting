@@ -257,4 +257,220 @@ impl DomTree {
             self.note_state_change();
         }
     }
+
+    pub fn has_custom_state(&self, id: NodeId, state: &str) -> bool {
+        self.inner
+            .borrow()
+            .custom_states
+            .get(&id)
+            .is_some_and(|s| s.contains(state))
+    }
+
+    pub fn add_custom_state(&self, id: NodeId, state: String) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = inner.custom_states.entry(id).or_default().insert(state);
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    pub fn delete_custom_state(&self, id: NodeId, state: &str) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = inner
+                .custom_states
+                .get_mut(&id)
+                .is_some_and(|s| s.remove(state));
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    pub fn clear_custom_states(&self, id: NodeId) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = inner
+                .custom_states
+                .remove(&id)
+                .is_some_and(|s| !s.is_empty());
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    pub fn is_form_associated(&self, id: NodeId) -> bool {
+        self.inner.borrow().form_associated_elements.contains(&id)
+    }
+
+    pub fn set_form_associated(&self, id: NodeId, face: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = if face {
+                inner.form_associated_elements.insert(id)
+            } else {
+                inner.form_associated_elements.remove(&id)
+            };
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    pub fn is_custom_invalid(&self, id: NodeId) -> bool {
+        self.inner.borrow().custom_invalid_elements.contains(&id)
+    }
+
+    pub fn set_custom_invalid(&self, id: NodeId, invalid: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = if invalid {
+                inner.custom_invalid_elements.insert(id)
+            } else {
+                inner.custom_invalid_elements.remove(&id)
+            };
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    /// True if `id` is disabled by an ancestor `<fieldset disabled>` and is NOT
+    /// inside that fieldset's first `<legend>` child (HTML §4.10.16).
+    pub fn is_disabled_by_fieldset(&self, id: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        let node_at = |nid: NodeId| inner.nodes.get(nid.index()).and_then(|s| s.as_ref());
+        let mut child_on_path = id;
+        let mut cur = node_at(id).and_then(|n| n.parent);
+        while let Some(pid) = cur {
+            let Some(pnode) = node_at(pid) else {
+                break;
+            };
+            if pnode
+                .as_element()
+                .is_some_and(|e| e.local.as_str() == "fieldset")
+                && pnode.get_attribute("disabled").is_some()
+            {
+                let mut first_legend = None;
+                let mut c = pnode.first_child;
+                while let Some(cid) = c {
+                    if let Some(cn) = node_at(cid) {
+                        if cn
+                            .as_element()
+                            .is_some_and(|e| e.local.as_str() == "legend")
+                        {
+                            first_legend = Some(cid);
+                            break;
+                        }
+                        c = cn.next_sibling;
+                    } else {
+                        break;
+                    }
+                }
+                if first_legend != Some(child_on_path) {
+                    return true;
+                }
+            }
+            child_on_path = pid;
+            cur = pnode.parent;
+        }
+        false
+    }
+
+    pub fn is_control_disabled(&self, id: NodeId) -> bool {
+        let has_attr = self
+            .with_node(id, |n| n.get_attribute("disabled").is_some())
+            .unwrap_or(false);
+        if has_attr {
+            return true;
+        }
+        let is_submittable_or_fs = self.is_form_associated(id)
+            || self
+                .with_node(id, |n| {
+                    n.as_element().is_some_and(|e| {
+                        matches!(
+                            e.local.as_str(),
+                            "input" | "button" | "select" | "textarea" | "fieldset"
+                        )
+                    })
+                })
+                .unwrap_or(false);
+        is_submittable_or_fs && self.is_disabled_by_fieldset(id)
+    }
+
+    /// Evaluate `:invalid` for FACE controls, native form controls, and `<form>`.
+    pub fn is_element_invalid(&self, id: NodeId) -> bool {
+        if self.is_form_associated(id) {
+            return !self.is_control_disabled(id) && self.is_custom_invalid(id);
+        }
+        let tag = self.with_node(id, |n| n.as_element().map(|e| e.local.to_string()));
+        match tag.flatten().as_deref() {
+            Some("form") => {
+                // Collect descendants of `<form>` and check if any owned control is invalid.
+                let mut stack = Vec::new();
+                if let Some(fc) = self.with_node(id, |n| n.first_child).flatten() {
+                    stack.push(fc);
+                }
+                while let Some(cur) = stack.pop() {
+                    if let Some(next) = self.with_node(cur, |n| n.next_sibling).flatten() {
+                        stack.push(next);
+                    }
+                    if let Some(fc) = self.with_node(cur, |n| n.first_child).flatten() {
+                        stack.push(fc);
+                    }
+                    if self.is_custom_invalid(cur) && !self.is_control_disabled(cur) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Some("input" | "select" | "textarea") => {
+                !self.is_control_disabled(id) && self.is_custom_invalid(id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluate `:valid` for FACE controls, native form controls, and `<form>`.
+    pub fn is_element_valid(&self, id: NodeId) -> bool {
+        if self.is_form_associated(id) {
+            return !self.is_control_disabled(id) && !self.is_custom_invalid(id);
+        }
+        let tag = self.with_node(id, |n| n.as_element().map(|e| e.local.to_string()));
+        match tag.flatten().as_deref() {
+            Some("form") => !self.is_element_invalid(id),
+            Some("input" | "select" | "textarea") => {
+                !self.is_control_disabled(id) && !self.is_custom_invalid(id)
+            }
+            _ => false,
+        }
+    }
 }
