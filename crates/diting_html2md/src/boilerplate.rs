@@ -115,8 +115,10 @@ where
                     articles.push(child);
                 }
                 parent.insert(child, stack.last().expect("frame").node);
-                let mut stats = Stats::default();
-                stats.code = matches!(tag, "pre" | "code");
+                let stats = Stats {
+                    code: matches!(tag, "pre" | "code"),
+                    ..Stats::default()
+                };
                 stack.push(Frame {
                     node: child,
                     tag,

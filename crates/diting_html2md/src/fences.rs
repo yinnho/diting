@@ -17,11 +17,8 @@ fn fence_run(rest: &str) -> Option<(char, usize)> {
 fn split_prefix(line: &str) -> (&str, &str) {
     let mut idx = 0;
     let bytes = line.as_bytes();
-    loop {
-        match bytes.get(idx) {
-            Some(b' ' | b'\t' | b'>') => idx += 1,
-            _ => break,
-        }
+    while let Some(b' ' | b'\t' | b'>') = bytes.get(idx) {
+        idx += 1;
     }
     // One optional list marker, then its padding.
     let rest = &line[idx..];
