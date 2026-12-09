@@ -61,6 +61,41 @@ pub(super) fn op_blob_revoke(state: &OpState, #[string] id: String) {
     }
 }
 
+/// Record a local fetch failure (such as fetching a revoked `blob:` URL) into
+/// `js_network_events` so CDP observers receive `Network.requestWillBeSent` +
+/// `Network.loadingFailed` matching Chromium.
+#[diting_op]
+pub(super) fn op_fetch_record_failure(
+    state: &OpState,
+    #[string] url: String,
+    #[string] method: String,
+    #[string] reason: String,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let shared = state.borrow::<SharedState>().clone();
+    let mut gs = shared.borrow_mut();
+    let seq = gs.js_network_events.len() + 1;
+    gs.js_network_events.push(super::JsNetworkEvent {
+        request_id: format!("local-fail-{seq}-{}", (now * 1000.0) as u64),
+        url: url.clone(),
+        method,
+        status: 0,
+        response_headers: HashMap::new(),
+        request_headers: HashMap::new(),
+        body_size: 0,
+        timestamp: now,
+        started: now,
+        error: Some(reason),
+        failure: Some(diting_net::NetFailure::Other),
+        final_url: url,
+        redirects: Vec::new(),
+        post_data: None,
+    });
+}
+
 /// Insert a fetched image body into [`JsState::image_bytes`] (FIFO eviction
 /// at the entry cap) and drop `layout_cache`: placeholder boxes and real
 /// intrinsic sizes can reflow differently, so memoized geometry from the

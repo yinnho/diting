@@ -927,7 +927,16 @@ unsafe extern "C" fn cb_mp_new_pair(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    if let Some(pair) = new_port_pair_impl(scope, global, slot, args.get(0)) {
+    let deliver = if args.get(0).is_function() {
+        args.get(0)
+    } else if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+        make_native_fn(scope, cb_mp_macrotask_deliver, "", 1, None)
+            .map(Into::into)
+            .unwrap_or_else(|| args.get(0))
+    } else {
+        args.get(0)
+    };
+    if let Some(pair) = new_port_pair_impl(scope, global, slot, deliver) {
         rv.set(pair.into());
     }
 }

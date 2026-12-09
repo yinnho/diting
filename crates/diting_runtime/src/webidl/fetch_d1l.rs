@@ -798,6 +798,18 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 .and_then(|b| get_prop(scope, b, "_bytes"))
                 .filter(|v| v.is_uint8_array());
             let (Some(blob), Some(raw_b)) = (blob, raw_b) else {
+                if let Some(ops) = get_prop(scope, global, "_OPS")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let gm = v8_str(scope, "GET");
+                    let rs = v8_str(scope, "net::ERR_FILE_NOT_FOUND");
+                    let _ = call_method(
+                        scope,
+                        ops,
+                        "op_fetch_record_failure",
+                        &[uv, gm.into(), rs.into()],
+                    );
+                }
                 let nv: Local<v8::Value> = v8::null(scope).into();
                 let _ = call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
                 let msg = v8_str(scope, "Failed to fetch");

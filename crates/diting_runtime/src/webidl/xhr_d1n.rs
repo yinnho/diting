@@ -553,6 +553,7 @@ unsafe extern "C" fn cb_xhr_body_then(info: *const FunctionCallbackInfo) {
         .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
     set_prop(scope, xs, "responseText", text.into());
     set_ready_state(scope, global, xhr, 3);
+    fire_xhr_event(scope, global, xhr, "progress");
     set_xhr_response_value(scope, global, xhr, xs, text, body_buf, body_buf);
     set_ready_state(scope, global, xhr, 4);
     clear_timeout_timer(scope, global, bag);

@@ -172,6 +172,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         script_start::op_dyn_script_fetch_end(),
         storage::op_blob_register(),
         storage::op_blob_revoke(),
+        storage::op_fetch_record_failure(),
         fetch_ops::op_fetch_take(),
         fetch_ops::op_fetch_url_sync(),
         op_image_info(),
