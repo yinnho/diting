@@ -396,13 +396,41 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
         ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
         return;
     }
-    if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
-        if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
-            ReturnValue::from_function_callback_info(info).set(hit);
-            return;
+    // Fast path for brand-new HTML elements (`document.createElement`): the
+    // caller passes the already-lowercased HTML tag name as arg 1, skipping
+    // `_cacheLive` (guaranteed miss) and `op_tag_name` (redundant bridge hop).
+    let (ctor_v, maybe_form) = if args.length() >= 2 && args.get(1).is_string() {
+        let lower_v = args.get(1);
+        let lower_s = lower_v.to_rust_string_lossy(scope);
+        let c = if lower_s == "form" {
+            get_prop(scope, global, "__diting_domNative")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        } else {
+            get_prop(scope, state, "htmlTags")
+                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                .and_then(|m| m.get(scope, lower_v))
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         }
-    }
-    let ctor_v = element_class_for_impl(scope, global, state, nid);
+        .unwrap_or_else(|| {
+            get_prop(scope, global, "__diting_domNative")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                .or_else(|| get_prop(scope, global, "Element"))
+                .unwrap_or_else(|| v8::undefined(scope).into())
+        });
+        (c, lower_s == "form")
+    } else {
+        if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
+            if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
+                ReturnValue::from_function_callback_info(info).set(hit);
+                return;
+            }
+        }
+        (element_class_for_impl(scope, global, state, nid), true)
+    };
     let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) else {
         return;
     };
@@ -411,7 +439,11 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
     let Some(el) = ctor.new_instance(scope, &[mint, nid]) else {
         return;
     };
-    let n = maybe_proxy_form(scope, global, ctor_v, el);
+    let n = if maybe_form {
+        maybe_proxy_form(scope, global, ctor_v, el)
+    } else {
+        el.into()
+    };
     let res = call_global(scope, global, "_wrapBirth", &[nid, n]).unwrap_or(n);
     ReturnValue::from_function_callback_info(info).set(res);
 }

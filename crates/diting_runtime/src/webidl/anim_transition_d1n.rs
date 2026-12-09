@@ -778,7 +778,24 @@ fn collect_rule_selectors(
     }
 }
 
-fn anim_candidate_selector(
+pub(super) fn doc_has_inline_style(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let Some(doc) =
+        get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let q = v8_str(tc, "[style]");
+    match call_method(tc, doc, "querySelector", &[q.into()]) {
+        Some(v) => v.boolean_value(tc),
+        None => true,
+    }
+}
+
+pub(super) fn anim_candidate_selector(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Array>,

@@ -836,31 +836,40 @@ pub(super) fn animation_check_in(
                 get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
                 get_prop(tc, root, "_nid"),
             ) {
-                for sel in ["[class]", "[style]"] {
-                    let sv = v8_str(tc, sel);
-                    if let Some(ids) =
-                        call_method(tc, ops, "op_query_selector_all", &[rnid, sv.into()])
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let ilen = ids.length();
-                        for i in 0..ilen {
-                            if wlen >= 128 {
-                                break;
-                            }
-                            if let Some(idv) = ids.get_index(tc, i) {
-                                let num = idv.number_value(tc).unwrap_or(0.0);
-                                let nv = v8::Number::new(tc, num);
-                                if let Some(el) = call_global(tc, global, "_wrapEl", &[nv.into()]) {
-                                    if !el.is_null_or_undefined() {
-                                        walk.set_index(tc, wlen, el);
-                                        wlen += 1;
+                let m3 = v8::Integer::new(tc, 3);
+                let has_elem_child = call_method(tc, ops, "op_element_nav", &[rnid, m3.into()])
+                    .and_then(|v| v.int32_value(tc))
+                    .unwrap_or(1)
+                    != 0;
+                if has_elem_child {
+                    for sel in ["[class]", "[style]"] {
+                        let sv = v8_str(tc, sel);
+                        if let Some(ids) =
+                            call_method(tc, ops, "op_query_selector_all", &[rnid, sv.into()])
+                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        {
+                            let ilen = ids.length();
+                            for i in 0..ilen {
+                                if wlen >= 128 {
+                                    break;
+                                }
+                                if let Some(idv) = ids.get_index(tc, i) {
+                                    let num = idv.number_value(tc).unwrap_or(0.0);
+                                    let nv = v8::Number::new(tc, num);
+                                    if let Some(el) =
+                                        call_global(tc, global, "_wrapEl", &[nv.into()])
+                                    {
+                                        if !el.is_null_or_undefined() {
+                                            walk.set_index(tc, wlen, el);
+                                            wlen += 1;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    if wlen >= 128 {
-                        break;
+                        if wlen >= 128 {
+                            break;
+                        }
                     }
                 }
             }

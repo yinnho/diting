@@ -116,6 +116,50 @@ fn nid_array<'a, 'i>(
     Ok(arr.into())
 }
 
+/// Compact V8 encoding for tree-mutation scan ops (`op_scan_append`,
+/// `op_scan_insert_before`, `op_scan_remove`), keeping `op_scan_subtree` on
+/// the full 14-field object expected by `innerHTML`/`outerHTML` consumers.
+pub(crate) struct CompactScanPayload(pub(crate) ScanPayload);
+
+impl ToV8Object for CompactScanPayload {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let p = self.0;
+        let bits: i32 = (p.conn as i32)
+            | ((p.moved_conn as i32) << 1)
+            | ((p.mo as i32) << 2)
+            | ((!p.s.is_empty() as i32) << 3)
+            | ((!p.l.is_empty() as i32) << 4)
+            | ((!p.y.is_empty() as i32) << 5)
+            | ((!p.f.is_empty() as i32) << 6)
+            | ((!p.ce.is_empty() as i32) << 7)
+            | ((!p.dce.is_empty() as i32) << 8)
+            | ((!p.nd.is_empty() as i32) << 9)
+            | (((p.e.len() > 1) as i32) << 10);
+        if bits == 0 && p.e.is_empty() && p.a.is_empty() && p.sc.is_empty() {
+            return Ok(v8::Integer::new(scope, 0).into());
+        }
+        if bits == 1 && p.sc.is_empty() {
+            let empty: v8::Local<v8::Value> = if p.a.is_empty() {
+                v8::Array::new(scope, 0).into()
+            } else {
+                v8::undefined(scope).into()
+            };
+            let av = nid_array(scope, &p.a, empty)?;
+            let kv: v8::Local<v8::Value> = v8::Integer::new(scope, 1).into();
+            let names = [ikey(scope, b"k")?, ikey(scope, b"a")?];
+            let vals = [kv, av];
+            let null_p: v8::Local<v8::Value> = v8::null(scope).into();
+            return Ok(
+                v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into(),
+            );
+        }
+        p.to_v8_object(scope)
+    }
+}
+
 impl ToV8Object for ScanPayload {
     fn to_v8_object<'a, 'i>(
         self,
@@ -511,19 +555,21 @@ pub(super) fn op_scan_append(
     parent: i32,
     child: i32,
     batch: bool,
-) -> Result<ScanPayload, deno_error::JsErrorBox> {
-    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
-        scan_op_state!(state, shared, gs, dom);
-        let parent_id = NodeId::new(parent.max(0) as u32);
-        let child_id = NodeId::new(child.max(0) as u32);
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(parent_id) || dom.is_connected(child_id) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        append_scan_impl(&gs, dom, parent_id, child_id, batch)
-    })))
+) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
+    Ok(CompactScanPayload(scan_guard(
+        std::panic::AssertUnwindSafe(|| {
+            scan_op_state!(state, shared, gs, dom);
+            let parent_id = NodeId::new(parent.max(0) as u32);
+            let child_id = NodeId::new(child.max(0) as u32);
+            #[cfg(feature = "screenshot")]
+            if dom.is_connected(parent_id) || dom.is_connected(child_id) {
+                gs.drop_layout();
+            } else {
+                gs.drop_iframe_layout();
+            }
+            append_scan_impl(&gs, dom, parent_id, child_id, batch)
+        }),
+    )))
 }
 
 #[diting_op]
@@ -533,19 +579,21 @@ pub(super) fn op_scan_insert_before(
     new_node: i32,
     ref_node: i32,
     batch: bool,
-) -> Result<ScanPayload, deno_error::JsErrorBox> {
-    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
-        scan_op_state!(state, shared, gs, dom);
-        let new_id = NodeId::new(new_node.max(0) as u32);
-        let ref_id = NodeId::new(ref_node.max(0) as u32);
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(ref_id) || dom.is_connected(new_id) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        insert_before_scan_impl(&gs, dom, new_id, ref_id, batch)
-    })))
+) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
+    Ok(CompactScanPayload(scan_guard(
+        std::panic::AssertUnwindSafe(|| {
+            scan_op_state!(state, shared, gs, dom);
+            let new_id = NodeId::new(new_node.max(0) as u32);
+            let ref_id = NodeId::new(ref_node.max(0) as u32);
+            #[cfg(feature = "screenshot")]
+            if dom.is_connected(ref_id) || dom.is_connected(new_id) {
+                gs.drop_layout();
+            } else {
+                gs.drop_iframe_layout();
+            }
+            insert_before_scan_impl(&gs, dom, new_id, ref_id, batch)
+        }),
+    )))
 }
 
 #[diting_op]
@@ -554,18 +602,20 @@ pub(super) fn op_scan_remove(
     state: &OpState,
     child: i32,
     batch: bool,
-) -> Result<ScanPayload, deno_error::JsErrorBox> {
-    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
-        scan_op_state!(state, shared, gs, dom);
-        let child_id = NodeId::new(child.max(0) as u32);
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(child_id) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        remove_scan_impl(&gs, dom, child_id, batch)
-    })))
+) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
+    Ok(CompactScanPayload(scan_guard(
+        std::panic::AssertUnwindSafe(|| {
+            scan_op_state!(state, shared, gs, dom);
+            let child_id = NodeId::new(child.max(0) as u32);
+            #[cfg(feature = "screenshot")]
+            if dom.is_connected(child_id) {
+                gs.drop_layout();
+            } else {
+                gs.drop_iframe_layout();
+            }
+            remove_scan_impl(&gs, dom, child_id, batch)
+        }),
+    )))
 }
 
 /// Standalone subtree scan for insertion paths whose mutation is not a

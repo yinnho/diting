@@ -76,6 +76,7 @@ fn get_or_create_iframe_fn_wrapper<'s>(
         const getDesc = Object.getOwnPropertyDescriptor;
         const defProp = Object.defineProperty;
         const setProto = Object.setPrototypeOf;
+        const ownKeys = Reflect.ownKeys;
         const hasProto = hasOwn.call(hostFn, 'prototype');
         const isProxyCtor = hostFn === hostGlobal.Proxy;
         let shadow;
@@ -106,6 +107,20 @@ fn get_or_create_iframe_fn_wrapper<'s>(
         const ld = getDesc(hostFn, 'length');
         if (ld && 'value' in ld) {
             try { defProp(shadow, 'length', { value: ld.value, writable: false, enumerable: false, configurable: true }); } catch (_) {}
+        }
+        // Mirror own static properties (e.g. Symbol.iterator / Symbol.toStringTag,
+        // Array.isArray, Object.defineProperty) onto `shadow` so own-property
+        // checks like core-js `hasOwn(Symbol, 'iterator')` succeed instead of
+        // minting a synthetic well-known symbol and mutating the shared parent
+        // `%MapIteratorPrototype%` / `%ArrayIteratorPrototype%`.
+        const keys = ownKeys(hostFn);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (k === 'prototype' || k === 'name' || k === 'length' || k === 'arguments' || k === 'caller') continue;
+            const d = getDesc(hostFn, k);
+            if (d) {
+                try { defProp(shadow, k, d); } catch (_) {}
+            }
         }
         setProto(shadow, hostFn);
         let p;

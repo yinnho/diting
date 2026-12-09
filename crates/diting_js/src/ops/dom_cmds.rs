@@ -20,6 +20,9 @@ pub(crate) struct SetAttrWrite {
     pub sh: bool,
     pub mo: bool,
     pub sc: Option<Vec<i32>>,
+    /// True when the element is connected (main document or connected shadow tree)
+    /// and the attribute can affect CSS animations/transitions (`class`/`style`).
+    pub conn: bool,
 }
 
 pub(crate) struct CeAttrRecord {
@@ -124,6 +127,9 @@ pub(crate) fn set_attribute_impl(
         if is_link {
             out.sh = true;
         }
+    }
+    if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style") {
+        out.conn = super::dom_scan::shadow_conn(dom, node_id);
     }
     out
 }
@@ -951,12 +957,15 @@ pub(crate) fn remove_attribute_impl(
             nd_out = Some(nd.touched);
         }
     }
+    let conn = (name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style"))
+        && super::dom_scan::shadow_conn(dom, nid);
     SetAttrWrite {
         nd: nd_out,
         ce,
         sh: false,
         mo,
         sc: sc_out,
+        conn,
     }
 }
 
@@ -1028,6 +1037,62 @@ pub(crate) fn set_text_content_impl(gs: &JsState, dom: &DomTree, nid: NodeId, te
             None,
             None,
         )
+}
+
+/// Fast single-op path for `Element.textContent = "..."` when no
+/// MutationObserver is watching, no shadow roots exist, the element is not
+/// `<style>`/`<script>`, and all existing children (if any) are plain `Text`
+/// nodes. Replaces three bridge crossings + temporary V8 arrays with one op;
+/// returns `false` so callers fall back to the full DOM removal/insert path
+/// for any complex case.
+pub(crate) fn set_element_text_fast_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    text: &str,
+) -> bool {
+    if super::dom_cmds_scan::mo_watching(gs) || dom.read_view().has_shadow_roots() {
+        return false;
+    }
+    let is_simple_elem = dom
+        .with_node(nid, |n| match &n.data {
+            NodeData::Element { name, .. } => {
+                let local = name.local.as_str();
+                local != "style" && local != "script"
+            }
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !is_simple_elem {
+        return false;
+    }
+    let old_children = dom.children(nid);
+    for &cid in &old_children {
+        let is_text = dom
+            .with_node(cid, |n| matches!(n.data, NodeData::Text { .. }))
+            .unwrap_or(false);
+        if !is_text {
+            return false;
+        }
+    }
+    for cid in old_children {
+        dom.detach(cid);
+    }
+    if !text.is_empty() {
+        let tn = dom.new_node(NodeData::Text {
+            contents: text.to_string(),
+        });
+        dom.append_child(nid, tn);
+    }
+    #[cfg(feature = "screenshot")]
+    {
+        if dom.is_connected(nid) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+    }
+    true
 }
 
 /// `op_dom` family: node creation, cloning and structural predicates.

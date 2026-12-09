@@ -988,3 +988,35 @@ fn video_header_meta_mp4_faces() {
     // A lone ftyp (no moov) is not metadata.
     assert!(video_header_meta(&vbox(b"ftyp", b"isom")).is_none());
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn round50_inner_text_uses_style_cache_without_building_box_tree() {
+    use super::inner_text::inner_text_native;
+    use super::state::JsState;
+
+    let dom = diting_dom::parse_html(
+        "<html><head><style>.hide{display:none}.up{text-transform:uppercase}</style></head>\
+         <body><a id='x'><span class='up'>hello</span><span class='hide'>secret</span></a></body></html>",
+    );
+    let gs = JsState {
+        layout_policy: crate::LayoutPolicy::OnDemand,
+        ..Default::default()
+    };
+    let a = dom.query_selector("#x").unwrap().unwrap();
+    let txt = inner_text_native(&gs, &dom, a).expect("innerText must resolve");
+    assert_eq!(txt, "HELLO");
+    assert!(
+        gs.style_cache.borrow().is_some(),
+        "innerText must warm style_cache"
+    );
+    assert!(
+        gs.layout_cache.borrow().is_none() && gs.geometry_cache.borrow().is_none(),
+        "innerText must NOT build Taffy box tree or PaintItem list"
+    );
+    assert_eq!(
+        gs.solves.get(),
+        0,
+        "innerText must NOT increment Taffy layout solves"
+    );
+}

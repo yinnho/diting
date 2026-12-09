@@ -11,7 +11,7 @@ use diting_dom::{DomTree, NodeData, NodeId};
 
 use super::cssom_value::computed_style_value;
 use super::dom_style::style_property_map;
-use super::layout_run::ensure_layout_run_needed;
+use super::layout_run::ensure_styles_needed;
 use super::JsState;
 
 #[derive(Clone, Default)]
@@ -371,21 +371,19 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
     }
 
     let epoch = dom.layout_epoch();
-    ensure_layout_run_needed(gs, dom, epoch, Some(nid));
+    ensure_styles_needed(gs, dom, epoch, Some(nid));
     let layout_guard = gs.layout_cache.borrow();
     let mock_guard = gs.style_cache.borrow();
-    let styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>> =
-        if gs.layout_policy.uses_real_layout() {
-            layout_guard
-                .as_ref()
-                .filter(|(e, _)| *e == epoch)
-                .map(|(_, run)| &run.2)
-        } else {
+    let styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>> = layout_guard
+        .as_ref()
+        .filter(|(e, _)| *e == epoch)
+        .map(|(_, run)| &run.2)
+        .or_else(|| {
             mock_guard
                 .as_ref()
                 .filter(|(e, _)| *e == epoch)
                 .map(|(_, styles)| styles)
-        };
+        });
 
     let (tag, style_attr, hidden_attr) = dom
         .with_node(nid, |node| {

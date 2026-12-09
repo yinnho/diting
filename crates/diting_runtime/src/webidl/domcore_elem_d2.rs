@@ -159,11 +159,13 @@ unsafe extern "C" fn cb_el_class_name_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let ak = v8_str(scope, "class");
-    let _ = call_method(
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_attr_d2::set_element_attr_native(
         scope,
+        global,
         args.this(),
-        "setAttribute",
-        &[ak.into(), args.get(0)],
+        ak.into(),
+        args.get(0),
     );
 }
 

@@ -111,6 +111,37 @@ fn handle_attr_op_result(
     None
 }
 
+#[inline]
+fn attr_result_connected(scope: &mut v8::PinScope<'_, '_>, ar_v: Local<'_, v8::Value>) -> bool {
+    if ar_v.is_boolean() {
+        return ar_v.boolean_value(scope);
+    }
+    if let Ok(ar) = Local::<v8::Object>::try_from(ar_v) {
+        return get_prop(scope, ar, "c").is_some_and(|v| v.boolean_value(scope));
+    }
+    false
+}
+
+/// Fast path for `_htmlAttrName`: only invoke the namespace check when the
+/// attribute name actually contains ASCII uppercase letters.
+#[inline]
+fn normalize_html_attr_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    name_arg: Local<'_, v8::Value>,
+) -> Option<(Local<'s, v8::String>, String)> {
+    let raw_s = name_arg.to_string(scope)?;
+    let raw = raw_s.to_rust_string_lossy(scope);
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some((raw_s, raw));
+    }
+    let n_v = call_global(scope, global, "_htmlAttrName", &[this.into(), raw_s.into()])
+        .and_then(|v| v.to_string(scope))?;
+    let n_str = n_v.to_rust_string_lossy(scope);
+    Some((n_v, n_str))
+}
+
 pub(crate) fn set_element_attr_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -119,15 +150,12 @@ pub(crate) fn set_element_attr_native(
     val_arg: Local<'_, v8::Value>,
 ) {
     let global = resolve_elem_global(scope, global, this);
-    let Some(n_v) = call_global(scope, global, "_htmlAttrName", &[this.into(), name_arg])
-        .and_then(|v| v.to_string(scope))
-    else {
+    let Some((n_v, n_str)) = normalize_html_attr_name(scope, global, this, name_arg) else {
         return;
     };
     let Some(val_s) = val_arg.to_string(scope) else {
         return;
     };
-    let n_str = n_v.to_rust_string_lossy(scope);
     let popover_prev = if n_str == "popover" {
         get_prop(scope, this, "popover")
     } else {
@@ -201,7 +229,7 @@ pub(crate) fn set_element_attr_native(
             }
         }
     }
-    if n_str == "class" || n_str == "style" {
+    if (n_str == "class" || n_str == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -253,7 +281,7 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     };
     handle_attr_op_result(scope, global, this, ar_v, false);
     let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
-    if ln == "class" || ln == "style" {
+    if (ln == "class" || ln == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -266,12 +294,9 @@ pub(crate) fn remove_element_attr_native(
     name_arg: Local<'_, v8::Value>,
 ) {
     let global = resolve_elem_global(scope, global, this);
-    let Some(n_v) = call_global(scope, global, "_htmlAttrName", &[this.into(), name_arg])
-        .and_then(|v| v.to_string(scope))
-    else {
+    let Some((n_v, n_str)) = normalize_html_attr_name(scope, global, this, name_arg) else {
         return;
     };
-    let n_str = n_v.to_rust_string_lossy(scope);
     let popover_prev = if n_str == "popover" {
         get_prop(scope, this, "popover")
     } else {
@@ -299,7 +324,7 @@ pub(crate) fn remove_element_attr_native(
     if let Some(prev) = popover_prev {
         popover_type_maybe_changed(scope, global, this, prev);
     }
-    if n_str == "class" || n_str == "style" {
+    if (n_str == "class" || n_str == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -349,7 +374,7 @@ pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackIn
     };
     handle_attr_op_result(scope, global, this, ar_v, false);
     let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
-    if ln == "class" || ln == "style" {
+    if (ln == "class" || ln == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }

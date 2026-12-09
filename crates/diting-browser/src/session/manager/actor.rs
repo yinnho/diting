@@ -278,6 +278,11 @@ pub(super) fn session_thread(
                 let mut drain_budget: u64 = 0;
                 // #276: consecutive quiet 200ms pump slices — the idle-shrink clock.
                 let mut idle_slices: u32 = 0;
+                // #278: defer on-demand layout release until the session goes idle
+                // so back-to-back commands (e.g. Playwright locator/innerText bursts)
+                // reuse the warm cascade/layout caches instead of rebuilding per RPC.
+                #[cfg(feature = "screenshot")]
+                let mut layout_release_pending = false;
                 // #70: the background-budget clock — time since the last
                 // command, and the timer level currently applied.
                 let background_after = diting::env_knobs::background_after_secs();
@@ -350,6 +355,16 @@ pub(super) fn session_thread(
                             drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
                             publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs);
                             drain_budget = 0;
+                            // #278 on-demand layout: once the post-command
+                            // drain completes with no queued command, release
+                            // the memoized layout/style trees (rev-quiet so
+                            // the #189 band frame cache keeps hitting) so idle
+                            // RAM returns to DOM + stamp counters.
+                            #[cfg(feature = "screenshot")]
+                            if layout_release_pending && diting::env_knobs::layout_release() {
+                                actor.page.inner.release_layout();
+                                layout_release_pending = false;
+                            }
                             // #276 idle shrink: once the drain is spent the
                             // page has had a quiet 200ms slice — five more
                             // quiet slices (~1s parked) and the accumulated
@@ -458,8 +473,8 @@ pub(super) fn session_thread(
                     // DITING_LAYOUT_RELEASE=0 restores the old
                     // retain-across-commands posture.
                     #[cfg(feature = "screenshot")]
-                    if diting::env_knobs::layout_release() {
-                        actor.page.inner.release_layout();
+                    {
+                        layout_release_pending = true;
                     }
                     drain_budget = 1500;
                     idle_slices = 0;

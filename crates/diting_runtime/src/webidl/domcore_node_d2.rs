@@ -568,6 +568,22 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     if t != 1 && t != 11 {
         return;
     }
+    if t == 1 && !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+        let sv = if val.is_null_or_undefined() {
+            v8_str(scope, "")
+        } else {
+            let Some(s) = val.to_string(scope) else {
+                return;
+            };
+            s
+        };
+        if call_method(scope, ops, "op_set_element_text_fast", &[nid, sv.into()])
+            .is_some_and(|r| r.boolean_value(scope))
+        {
+            bump_mutation_epoch(scope, global);
+            return;
+        }
+    }
     let old_children = call_method(scope, ops, "op_child_nodes", &[nid])
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .unwrap_or_else(|| v8::Array::new(scope, 0));

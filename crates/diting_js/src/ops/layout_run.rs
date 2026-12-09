@@ -624,6 +624,84 @@ pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
 }
 
 #[cfg(feature = "screenshot")]
+pub(crate) fn ensure_styles_needed(
+    gs: &JsState,
+    dom: &DomTree,
+    epoch: u64,
+    needed_style: Option<NodeId>,
+) {
+    const LAYOUT_BURST_FREEZE_NODES: usize = 600;
+    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const LAYOUT_BURST_THRESHOLD: u32 = 2;
+    const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
+
+    let prev = gs.last_layout_solve_at.get();
+    let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
+        && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
+    let real_layout = gs.layout_policy.uses_real_layout();
+    if real_layout {
+        let layout_fresh = gs.layout_cache.borrow().as_ref().is_some_and(|(e, run)| {
+            *e == epoch
+                && needed_style.is_none_or(|nid| run.2.contains_key(&nid))
+                && !(gs.layout_burst_borrowed.get() && !in_cooldown)
+        });
+        if layout_fresh {
+            return;
+        }
+    }
+    let style_fresh = gs.style_cache.borrow().as_ref().is_some_and(|(e, styles)| {
+        *e == epoch
+            && needed_style.is_none_or(|nid| styles.contains_key(&nid))
+            && !(gs.layout_burst_borrowed.get() && !in_cooldown)
+    });
+    if style_fresh {
+        return;
+    }
+    if dom.len() > LAYOUT_BURST_FREEZE_NODES
+        && (in_cooldown || (!real_layout && gs.mock_cascade_done.get()))
+    {
+        // Take in its own statement (edition 2021 borrow lifetimes).
+        let taken = gs.style_cache.borrow_mut().take();
+        if let Some((cached_epoch, styles)) = taken {
+            let covers_needed = needed_style.is_none_or(|nid| styles.contains_key(&nid));
+            let was_dropped = cached_epoch == u64::MAX || gs.layout_burst_borrowed.get();
+            if in_cooldown || (!was_dropped && covers_needed) {
+                if was_dropped || real_layout {
+                    gs.layout_burst_borrowed.set(true);
+                }
+                *gs.style_cache.borrow_mut() = Some((epoch, styles));
+                return;
+            }
+        }
+    }
+    let solve_start = std::time::Instant::now();
+    let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
+    let run = layout_run_all(gs, dom, false);
+    let solve_elapsed = solve_start.elapsed();
+    let burst_count = match (prev, gap_since_prev) {
+        (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => count.saturating_add(1),
+        _ => 1,
+    };
+    let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD
+        || (dom.len() > LAYOUT_BURST_FREEZE_NODES && solve_elapsed >= HEAVY_SOLVE_COOLDOWN_FLOOR)
+    {
+        solve_elapsed.saturating_mul(8).clamp(
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(1200),
+        )
+    } else {
+        std::time::Duration::ZERO
+    };
+    if !real_layout {
+        gs.mock_cascade_done.set(true);
+    }
+    gs.layout_burst_borrowed.set(false);
+    *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+    gs.last_layout_solve_at
+        .set(Some((std::time::Instant::now(), cooldown, burst_count)));
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn ensure_layout_run_needed(
     gs: &JsState,
     dom: &DomTree,
@@ -635,58 +713,7 @@ pub(crate) fn ensure_layout_run_needed(
     const LAYOUT_BURST_THRESHOLD: u32 = 2;
     const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
     if !gs.layout_policy.uses_real_layout() {
-        let prev = gs.last_layout_solve_at.get();
-        let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
-            && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
-        let fresh = gs.style_cache.borrow().as_ref().is_some_and(|(e, styles)| {
-            *e == epoch
-                && needed_style.is_none_or(|nid| styles.contains_key(&nid))
-                && !(gs.layout_burst_borrowed.get() && !in_cooldown)
-        });
-        if fresh {
-            return;
-        }
-        if gs.mock_cascade_done.get() && dom.len() > LAYOUT_BURST_FREEZE_NODES {
-            // Take in its own statement (edition 2021 borrow lifetimes).
-            let taken = gs.style_cache.borrow_mut().take();
-            if let Some((cached_epoch, styles)) = taken {
-                let covers_needed = needed_style.is_none_or(|nid| styles.contains_key(&nid));
-                let was_dropped = cached_epoch == u64::MAX || gs.layout_burst_borrowed.get();
-                if in_cooldown || (!was_dropped && covers_needed) {
-                    if was_dropped {
-                        gs.layout_burst_borrowed.set(true);
-                    }
-                    *gs.style_cache.borrow_mut() = Some((epoch, styles));
-                    return;
-                }
-            }
-        }
-        let solve_start = std::time::Instant::now();
-        let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
-        let run = layout_run_all(gs, dom, false);
-        let solve_elapsed = solve_start.elapsed();
-        let burst_count = match (prev, gap_since_prev) {
-            (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => {
-                count.saturating_add(1)
-            }
-            _ => 1,
-        };
-        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD
-            || (dom.len() > LAYOUT_BURST_FREEZE_NODES
-                && solve_elapsed >= HEAVY_SOLVE_COOLDOWN_FLOOR)
-        {
-            solve_elapsed.saturating_mul(8).clamp(
-                std::time::Duration::from_millis(80),
-                std::time::Duration::from_millis(1200),
-            )
-        } else {
-            std::time::Duration::ZERO
-        };
-        gs.mock_cascade_done.set(true);
-        gs.layout_burst_borrowed.set(false);
-        *gs.style_cache.borrow_mut() = Some((epoch, run.2));
-        gs.last_layout_solve_at
-            .set(Some((std::time::Instant::now(), cooldown, burst_count)));
+        ensure_styles_needed(gs, dom, epoch, needed_style);
         return;
     }
     let prev = gs.last_layout_solve_at.get();

@@ -769,18 +769,25 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     let Some(ts) = args.get(0).to_string(scope) else {
         return;
     };
-    let lower = ts.to_rust_string_lossy(scope).to_lowercase();
+    let raw = ts.to_rust_string_lossy(scope);
+    let (lv, is_template) = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = raw.to_ascii_lowercase();
+        let is_tpl = lower == "template";
+        (v8_str(scope, &lower), is_tpl)
+    } else {
+        (ts, raw == "template")
+    };
     let global = scope.get_current_context().global(scope);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
-    let lv = v8_str(scope, &lower);
     let xns = v8_str(scope, "http://www.w3.org/1999/xhtml");
     let Some(nid_v) = call_method(scope, ops, "op_create_element", &[lv.into(), xns.into()]) else {
         return;
     };
-    let el_v = wrap_elem(scope, global, nid_v);
-    finish_created_elem(scope, global, args.this(), el_v, lower == "template");
+    let el_v = call_global(scope, global, "_wrapEl", &[nid_v, lv.into()])
+        .unwrap_or_else(|| v8::null(scope).into());
+    finish_created_elem(scope, global, args.this(), el_v, is_template);
     rv.set(el_v);
 }
 

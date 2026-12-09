@@ -126,6 +126,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom_named::op_named_resolve_batch(),
         dom::op_remove_attribute(),
         dom::op_set_text_content(),
+        dom::op_set_element_text_fast(),
         dom::op_namespace_uri(),
         dom::op_document_url_typed(),
         dom::op_get_live_value(),

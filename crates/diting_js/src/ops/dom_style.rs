@@ -15,9 +15,9 @@ use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, ensure_layout_run_needed, flat_parent, iframe_layout_run,
-    is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport,
-    sticky_shifts,
+    ensure_layout_run, ensure_layout_run_needed, ensure_styles_needed, flat_parent,
+    iframe_layout_run, is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed,
+    parse_iframe_viewport, sticky_shifts,
 };
 use super::text_geom;
 use super::JsState;
@@ -1177,22 +1177,17 @@ fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: diting_dom::NodeId) -
         })
         .flatten();
     let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
-    let style = if gs.layout_policy.uses_real_layout() {
-        gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
-            if *e != epoch {
-                return None;
-            }
-            run.2.get(&nid).cloned()
-        })
-    } else {
-        gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-            if *e != epoch {
-                return None;
-            }
-            styles.get(&nid).cloned()
-        })
-    };
+    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let style =
+        gs.layout_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(e, run)| (*e == epoch).then(|| run.2.get(&nid).cloned()).flatten())
+            .or_else(|| {
+                gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
+                    (*e == epoch).then(|| styles.get(&nid).cloned()).flatten()
+                })
+            });
     let Some(style) = style else {
         return "null".into();
     };

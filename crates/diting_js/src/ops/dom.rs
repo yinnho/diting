@@ -484,7 +484,11 @@ impl ToV8Object for SetAttrOutcome {
         // string round trip it replaced (0.7 vs 0.38µs). v8 null crosses
         // free and the JS guards already read it as the legacy "true" case.
         if w.nd.is_none() && w.ce.is_none() && !w.sh && !w.mo && w.sc.is_none() {
-            return Ok(v8::null(scope).into());
+            return Ok(if w.conn {
+                v8::Boolean::new(scope, true).into()
+            } else {
+                v8::null(scope).into()
+            });
         }
         let obj = v8::Object::new(scope);
         let scv: v8::Local<v8::Value> = match &w.sc {
@@ -543,7 +547,14 @@ impl ToV8Object for SetAttrOutcome {
         };
         let shv: v8::Local<v8::Value> = v8::Boolean::new(scope, w.sh).into();
         let mov: v8::Local<v8::Value> = v8::Boolean::new(scope, w.mo).into();
-        for (name, v) in [("nd", ndv), ("ce", cev), ("sh", shv), ("mo", mov)] {
+        let cv: v8::Local<v8::Value> = v8::Boolean::new(scope, w.conn).into();
+        for (name, v) in [
+            ("nd", ndv),
+            ("ce", cev),
+            ("sh", shv),
+            ("mo", mov),
+            ("c", cv),
+        ] {
             let key = v8::String::new(scope, name).ok_or(EncodeError("key alloc"))?;
             obj.set(scope, key.into(), v)
                 .ok_or(EncodeError("field set"))?;
@@ -676,6 +687,18 @@ pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: Str
         }
     }
     super::dom_cmds::set_text_content_impl(&gs, dom, nid, &text)
+}
+
+/// Fast single-op path for simple `Element.textContent = "..."` writes.
+#[diting_op]
+pub(super) fn op_set_element_text_fast(state: &OpState, nid: i32, #[string] text: String) -> bool {
+    let nid = NodeId::new(nid.max(0) as u32);
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return false;
+    };
+    super::dom_cmds::set_element_text_fast_impl(&gs, dom, nid, &text)
 }
 
 /// Per-node namespace read in one typed crossing: platform_bundle's isHtml

@@ -11,9 +11,12 @@ use super::anim_lifecycle_d1n::{
     ST_ANIM_SWEEP_CONT_ARMED, ST_ANIM_SWEEP_IDX, ST_ANIM_SWEEP_WORK, ST_ANIM_TRACKED, ST_ANIM_WALK,
     ST_ANIM_WALK_IDX, ST_DRAIN_SWEEP_FN, ST_MICROTASK_DRAIN_FN, ST_TRANS_PENDING, ST_TRANS_TRACKED,
 };
-use super::anim_transition_d1n::{cancel_transitions_in_subtree, transition_check_one};
+use super::anim_transition_d1n::{
+    anim_candidate_selector, animation_css_gate, cancel_transitions_in_subtree,
+    doc_has_inline_style, transition_check_one,
+};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop};
-use super::finalize_window::wm_set;
+use super::finalize_window::{new_weak_map, wm_set};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
 
 fn maybe_arm_sweep_cont(
@@ -38,17 +41,65 @@ fn maybe_arm_sweep_cont(
     }
 }
 
+fn reset_anim_work_when_impossible(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Array>,
+    work: Local<'_, v8::Array>,
+) {
+    if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
+        if tracked.size() > 0 {
+            if let Some(de) = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "documentElement"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                cancel_animations_in_subtree(scope, global, state, de, None);
+            }
+            if let Some(fresh_wm) = new_weak_map(scope, global) {
+                state.set_index(
+                    scope,
+                    super::anim_lifecycle_d1n::ST_ANIM_STARTED,
+                    fresh_wm.into(),
+                );
+            }
+        }
+    }
+    let zero = v8::Integer::new(scope, 0);
+    set_prop(scope, work.into(), "length", zero.into());
+    st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, 0);
+}
+
 fn drain_sweep_slice(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Array>,
 ) {
     st_set_bool(scope, state, ST_ANIM_SWEEP_CONT_ARMED, false);
-    maybe_arm_sweep_cont(scope, global, state);
-    let t0 = date_now(scope, global);
     let Some(work) = st_arr(scope, state, ST_ANIM_SWEEP_WORK) else {
         return;
     };
+    let start_idx = st_i32(scope, state, ST_ANIM_SWEEP_IDX).max(0) as u32;
+    if start_idx >= work.length() {
+        if work.length() > 0 {
+            let zero = v8::Integer::new(scope, 0);
+            set_prop(scope, work.into(), "length", zero.into());
+            st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, 0);
+        }
+        return;
+    }
+    // Check once per batch whether CSS animations can exist anywhere in the
+    // document before touching thousands of inserted elements.
+    if !animation_css_gate(scope, global, state)
+        || (anim_candidate_selector(scope, global, state, false).as_deref() == Some("")
+            && !doc_has_inline_style(scope, global))
+    {
+        reset_anim_work_when_impossible(scope, global, state, work);
+        return;
+    }
+    maybe_arm_sweep_cont(scope, global, state);
+    let t0 = date_now(scope, global);
+    let mut processed: u32 = 0;
     loop {
         let idx = st_i32(scope, state, ST_ANIM_SWEEP_IDX).max(0) as u32;
         if idx >= work.length() {
@@ -67,8 +118,12 @@ fn drain_sweep_slice(
                 animation_check_in(scope, global, state, w, false);
             }
         }
+        processed += 1;
         let next_idx = st_i32(scope, state, ST_ANIM_SWEEP_IDX).max(0) as u32;
-        if next_idx < work.length() && date_now(scope, global) - t0 > ANIM_SWEEP_SLICE_MS {
+        if next_idx < work.length()
+            && (processed & 15) == 0
+            && date_now(scope, global) - t0 > ANIM_SWEEP_SLICE_MS
+        {
             break;
         }
     }
@@ -220,15 +275,25 @@ pub(super) unsafe extern "C" fn cb_anim_microtask_drain(info: *const FunctionCal
     drain_sweep_slice(scope, global, state);
     if let Some(tp) = st_set(scope, state, ST_TRANS_PENDING) {
         if tp.size() > 0 {
-            let tb = tp.as_array(scope);
-            tp.clear();
-            for i in 0..tb.length() {
-                if let Some(el) = tb
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    v8::tc_scope!(let tc, scope);
-                    transition_check_one(tc, global, state, el);
+            let no_tracked = st_map(scope, state, ST_TRANS_TRACKED).is_none_or(|m| m.size() == 0);
+            let trans_impossible = no_tracked
+                && (!animation_css_gate(scope, global, state)
+                    || (anim_candidate_selector(scope, global, state, true).as_deref()
+                        == Some("")
+                        && !doc_has_inline_style(scope, global)));
+            if trans_impossible {
+                tp.clear();
+            } else {
+                let tb = tp.as_array(scope);
+                tp.clear();
+                for i in 0..tb.length() {
+                    if let Some(el) = tb
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        v8::tc_scope!(let tc, scope);
+                        transition_check_one(tc, global, state, el);
+                    }
                 }
             }
         }

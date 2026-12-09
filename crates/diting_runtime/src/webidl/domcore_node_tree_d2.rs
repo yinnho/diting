@@ -130,6 +130,33 @@ fn notify_frag_insert(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn append_child_single(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    this_is_elem: bool,
+    pnid: Local<'_, v8::Value>,
+    c: Local<'_, v8::Object>,
+    c_is_elem: bool,
+    is_batch: bool,
+) -> bool {
+    if !check_doc_single_element(scope, this, c, this_is_elem, "appendChild") {
+        return false;
+    }
+    let cnid = nid_val(scope, c);
+    let hint = cnid.int32_value(scope).map(|id| (id, c));
+    let Some(scan_v) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, cnid, is_batch, hint)
+    else {
+        return false;
+    };
+    let c_v: Local<v8::Value> = c.into();
+    post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
+    true
+}
+
 pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -152,15 +179,27 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
+    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    let pnid = nid_val(scope, this);
     let c_is_elem = ep.is_some_and(|p| has_proto_fast(scope, c, p));
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
         let kids = get_prop(scope, c, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
-        let bt = v8::Boolean::new(scope, true);
-        for k in &kids {
-            if call_method(scope, this, "appendChild", &[(*k).into(), bt.into()]).is_none() {
+        for &k in &kids {
+            let k_is_elem = ep.is_some_and(|p| has_proto_fast(scope, k, p));
+            if !append_child_single(
+                scope,
+                global,
+                sr_arr,
+                this,
+                this_is_elem,
+                pnid,
+                k,
+                k_is_elem,
+                true,
+            ) {
                 return;
             }
         }
@@ -168,20 +207,20 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
         rv.set(c_v);
         return;
     }
-    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
-    if !check_doc_single_element(scope, this, c, this_is_elem, "appendChild") {
+    let is_batch = batch.boolean_value(scope);
+    if !append_child_single(
+        scope,
+        global,
+        sr_arr,
+        this,
+        this_is_elem,
+        pnid,
+        c,
+        c_is_elem,
+        is_batch,
+    ) {
         return;
     }
-    let pnid = nid_val(scope, this);
-    let cnid = nid_val(scope, c);
-    let hint = cnid.int32_value(scope).map(|id| (id, c));
-    let is_batch = batch.boolean_value(scope);
-    let Some(scan_v) =
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, cnid, is_batch, hint)
-    else {
-        return;
-    };
-    post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
     rv.set(c_v);
 }
 
@@ -214,6 +253,10 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
     else {
         return;
     };
+    if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
+        rv.set(c_v);
+        return;
+    }
     let mut bits = 0i32;
     let scan_ok = Local::<v8::Object>::try_from(scan_v).ok().filter(|o| {
         if let Some(b) = scan_bits_of(scope, *o) {

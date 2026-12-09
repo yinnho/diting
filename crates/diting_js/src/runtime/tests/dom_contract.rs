@@ -547,3 +547,94 @@ fn iframe_window_isolates_constructors_for_cross_realm_has_instance_sandboxes() 
         })
     );
 }
+
+#[test]
+fn round50_iframe_symbol_preserves_own_well_known_symbols_and_map_iterator() {
+    let mut rt = setup_runtime(r#"<html><body><iframe id="f"></iframe></body></html>"#);
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                const iw = document.getElementById('f').contentWindow;
+                // Reproduce core-js v3 `well-known-symbol.js`:
+                //   hasOwn(global.Symbol, 'iterator') ? global.Symbol.iterator : Symbol.for('Symbol.iterator')
+                const probe = iw.eval(`(() => {
+                    const hasOwn = Object.prototype.hasOwnProperty;
+                    const symHasIter = hasOwn.call(Symbol, 'iterator');
+                    const symHasTag = hasOwn.call(Symbol, 'toStringTag');
+                    const symHasSpecies = hasOwn.call(Symbol, 'species');
+                    const arrHasIsArray = hasOwn.call(Array, 'isArray');
+                    const wks = symHasIter ? Symbol.iterator : Symbol.for('Symbol.iterator');
+                    const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][wks]()));
+                    const mapIterProto = Object.getPrototypeOf(new Map().keys());
+                    return {
+                        symHasIter,
+                        symHasTag,
+                        symHasSpecies,
+                        arrHasIsArray,
+                        wksMatchesTop: wks === top.Symbol.iterator,
+                        protoChainIntact: Object.getPrototypeOf(mapIterProto) === iterProto,
+                    };
+                })()`);
+                const m = new Map([['css', 1], ['xpath', 2]]);
+                const parentKeys = [...m.keys()];
+                return { probe, parentKeys };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "probe": {
+                "symHasIter": true,
+                "symHasTag": true,
+                "symHasSpecies": true,
+                "arrHasIsArray": true,
+                "wksMatchesTop": true,
+                "protoChainIntact": true,
+            },
+            "parentKeys": ["css", "xpath"],
+        })
+    );
+}
+
+#[test]
+fn round50_element_text_content_fast_path_detaches_old_text_and_respects_mo() {
+    let mut rt = setup_runtime(r#"<html><body><div id="host"></div></body></html>"#);
+    let v = rt
+        .evaluate(
+            r#"(() => {
+                const hasFastOp = typeof _OPS.op_set_element_text_fast === 'function';
+                const a = document.createElement('a');
+                a.textContent = 'first';
+                const oldText = a.firstChild;
+                a.textContent = 'second';
+                const detachedOld = oldText.parentNode === null && oldText.data === 'first';
+                const newTextOk = a.firstChild !== oldText && a.textContent === 'second';
+                a.textContent = '';
+                const clearedOk = a.childNodes.length === 0 && a.textContent === '';
+                // MutationObserver must still receive childList records on textContent writes.
+                const host = document.getElementById('host');
+                let moHits = 0;
+                const mo = new MutationObserver((recs) => { moHits += recs.length; });
+                mo.observe(host, { childList: true });
+                host.textContent = 'observed';
+                mo.takeRecords();
+                host.textContent = 'observed2';
+                const recs = mo.takeRecords();
+                mo.disconnect();
+                return { hasFastOp, detachedOld, newTextOk, clearedOk, recsLen: recs.length, text: host.textContent };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "hasFastOp": true,
+            "detachedOld": true,
+            "newTextOk": true,
+            "clearedOk": true,
+            "recsLen": 1,
+            "text": "observed2",
+        })
+    );
+}

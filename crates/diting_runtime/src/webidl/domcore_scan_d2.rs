@@ -109,6 +109,47 @@ pub(crate) fn post_insert_scan_reactions_ex(
     scan_v: Local<'_, v8::Value>,
     is_elem_known: bool,
 ) {
+    if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
+        if get_prop(scope, global, "__diting_iframeDocCount")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            > 0
+            && in_iframe_doc_root(scope, node_w)
+        {
+            if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+                let nid = nid_val(scope, no);
+                let k_f = istr(scope, b"f");
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                if let Some(sub) = super::dom_tokens_life_d1g::run_scan_op(
+                    scope, global, 3, nid, undef, false, None,
+                )
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if sub
+                        .get(scope, k_f.into())
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        .is_some_and(|a| a.length() > 0)
+                    {
+                        let _ =
+                            call_global(scope, global, "_registerIframesIn", &[node_w, sub.into()]);
+                    }
+                    let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
+                    if (sub_bits & 0x030) != 0 {
+                        super::domhit_prep_d1j::prepare_inserted_subtree_direct(
+                            scope,
+                            global,
+                            node_w,
+                            sub,
+                            (sub_bits & 0x030) | 0x001,
+                            None,
+                            is_elem_known,
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
     let Ok(sc) = Local::<v8::Object>::try_from(scan_v) else {
         let nv: Local<v8::Value> = v8::null(scope).into();
         let _ = call_global(scope, global, "__prepareInsertedSubtree", &[node_w, nv]);
