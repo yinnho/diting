@@ -186,6 +186,7 @@ async fn blocked_urls_never_reach_the_wire_and_extra_headers_do() {
 
     // An image, a stylesheet and a script, blocked: none is requested, and
     // the page shows the two it was to change.
+    client.run("Network.enable", json!({}), on).await;
     client
         .run(
             "Network.setBlockedURLs",

@@ -246,7 +246,8 @@ pub(super) fn network_frames(
         // A hop of the chain: the first is the request as it went out,
         // each next one is what the previous hop's redirect sent for, and
         // carries that response. All share one `requestId`, as Chrome's do.
-        let hops: Vec<(&str, &str, Option<Value>)> = if row.redirects.is_empty() {
+        type RedirectHop<'a> = (&'a str, &'a str, Option<(Value, u16, Value)>);
+        let hops: Vec<RedirectHop<'_>> = if row.redirects.is_empty() {
             vec![(row.url.as_str(), row.method.as_str(), None)]
         } else {
             let mut cur_method = row.method.as_str();
@@ -262,11 +263,12 @@ pub(super) fn network_frames(
                 {
                     cur_method = "GET";
                 }
+                let hop_headers = headers(&hop.headers);
                 let redirect_response = json!({
                     "url": from,
                     "status": hop.status,
                     "statusText": "",
-                    "headers": headers(&hop.headers),
+                    "headers": hop_headers.clone(),
                     "mimeType": "",
                     "charset": "",
                     "fromDiskCache": false,
@@ -277,7 +279,11 @@ pub(super) fn network_frames(
                     "encodedDataLength": 0,
                     "securityState": "unknown",
                 });
-                hops.push((hop.url.as_str(), cur_method, Some(redirect_response)));
+                hops.push((
+                    hop.url.as_str(),
+                    cur_method,
+                    Some((redirect_response, hop.status, hop_headers)),
+                ));
             }
             hops
         };
@@ -291,7 +297,8 @@ pub(super) fn network_frames(
             .error
             .as_deref()
             .is_some_and(|e| e.contains("proxy_connect_407"));
-        for (hop_idx, (hop_url, hop_method, redirect_response)) in hops.into_iter().enumerate() {
+        for (hop_idx, (hop_url, hop_method, redirect_info)) in hops.into_iter().enumerate() {
+            let extra_headers = extra_request_headers(hop_url, &row.headers);
             if already_announced && hop_idx == 0 {
                 if row.error.is_none() && row.status != 0 {
                     send(
@@ -299,11 +306,24 @@ pub(super) fn network_frames(
                         json!({
                             "requestId": wire_id,
                             "associatedCookies": [],
-                            "headers": headers(&row.headers),
+                            "headers": extra_headers,
                         }),
                     );
                 }
                 continue;
+            }
+            let has_redirect = redirect_info.is_some();
+            if let Some((_, hop_status, hop_headers)) = &redirect_info {
+                send(
+                    "Network.responseReceivedExtraInfo",
+                    json!({
+                        "requestId": wire_id,
+                        "blockedCookies": [],
+                        "headers": hop_headers,
+                        "statusCode": hop_status,
+                        "resourceIPAddressSpace": "Local",
+                    }),
+                );
             }
             let mut req_obj = json!({
                 "url": hop_url,
@@ -327,12 +347,12 @@ pub(super) fn network_frames(
                 "timestamp": started,
                 "wallTime": started,
                 "initiator": initiator(kind),
-                "redirectHasExtraInfo": false,
+                "redirectHasExtraInfo": has_redirect,
                 "type": kind,
                 "frameId": target,
                 "hasUserGesture": false,
             });
-            if let Some(redirect_response) = redirect_response {
+            if let Some((redirect_response, _, _)) = redirect_info {
                 frame["redirectResponse"] = redirect_response;
             }
             send("Network.requestWillBeSent", frame);
@@ -341,7 +361,7 @@ pub(super) fn network_frames(
                 json!({
                     "requestId": wire_id,
                     "associatedCookies": [],
-                    "headers": headers(&row.headers),
+                    "headers": extra_headers,
                 }),
             );
         }
@@ -450,6 +470,13 @@ pub(super) fn network_frames(
                 json!({ "requestId": wire_id }),
             );
         }
+        for slot in hub.sessions.values() {
+            if slot.on(target) && slot.network_on {
+                if let Ok(mut seen) = slot.network_seen_ids.lock() {
+                    seen.insert(wire_id.to_string());
+                }
+            }
+        }
         send(
             "Network.responseReceived",
             json!({
@@ -486,6 +513,38 @@ pub(super) fn network_frames(
                 "resourceIPAddressSpace": "Local",
             }),
         );
+        let log_entry_to_emit = if row.status >= 400 {
+            let reason = http_status_reason(row.status);
+            let text = if reason.is_empty() {
+                format!(
+                    "Failed to load resource: the server responded with a status of {}",
+                    row.status
+                )
+            } else {
+                format!(
+                    "Failed to load resource: the server responded with a status of {} ({})",
+                    row.status, reason
+                )
+            };
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let entry = json!({
+                "source": "network",
+                "level": "error",
+                "text": text,
+                "timestamp": ts_ms,
+                "url": landed,
+                "networkRequestId": wire_id,
+            });
+            if let Ok(mut logs) = page.log_entries.lock() {
+                logs.push(entry.clone());
+            }
+            Some(entry)
+        } else {
+            None
+        };
         if kind == "Script" && row.status >= 400 {
             send(
                 "Network.loadingFailed",
@@ -517,6 +576,17 @@ pub(super) fn network_frames(
                     "encodedDataLength": row.body_size,
                     "encodedBodyLength": row.body_size,
                 }),
+            );
+        }
+        if let Some(entry) = log_entry_to_emit {
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |s| s.log_on,
+                "Log.entryAdded",
+                || json!({ "entry": entry }),
             );
         }
         if row.status >= 400 {
@@ -629,13 +699,23 @@ pub(super) async fn response_body(
     let (engine, request_id, max_res, max_total) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
+        let slot = hub.sessions.get(session);
+        let network_on = slot.is_some_and(|s| s.network_on);
+        let seen = slot.is_some_and(|s| {
+            s.network_seen_ids
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains(&request_id))
+        });
+        if !network_on || !seen {
+            return Err(Failure::from("No resource with given identifier found"));
+        }
         // A document was told under its loader id; the engine knows the row.
         let request_id = page
             .doc_rows
             .get(&request_id)
             .cloned()
             .unwrap_or(request_id);
-        let slot = hub.sessions.get(session);
         (
             page.engine_session.clone(),
             request_id,
@@ -738,6 +818,62 @@ pub(super) async fn load_network_resource(
                 "netErrorName": session_msg(err),
             }
         })),
+    }
+}
+
+/// Build `Network.requestWillBeSentExtraInfo` headers, ensuring transport-level
+/// headers (`Host`, `Accept-Encoding`) are present for HTTP/HTTPS requests.
+fn extra_request_headers(
+    hop_url: &str,
+    pairs: &std::collections::HashMap<String, String>,
+) -> Value {
+    let mut map = match headers(pairs) {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    let has_host = map.keys().any(|k| k.eq_ignore_ascii_case("host"));
+    if !has_host {
+        if let Ok(parsed) = url::Url::parse(hop_url) {
+            if matches!(parsed.scheme(), "http" | "https") {
+                if let Some(host) = parsed.host_str() {
+                    let authority = match parsed.port() {
+                        Some(port) => format!("{host}:{port}"),
+                        None => host.to_string(),
+                    };
+                    map.insert("Host".to_string(), Value::String(authority));
+                }
+            }
+        }
+    }
+    let has_accept_encoding = map
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("accept-encoding"));
+    if !has_accept_encoding {
+        map.insert(
+            "Accept-Encoding".to_string(),
+            Value::String("gzip, deflate, br, zstd".to_string()),
+        );
+    }
+    Value::Object(map)
+}
+
+fn http_status_reason(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
     }
 }
 

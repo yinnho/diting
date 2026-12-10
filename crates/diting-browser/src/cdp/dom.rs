@@ -49,6 +49,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "DOM.hideHighlight"
             | "DOM.highlightNode"
             | "CSS.enable"
+            | "CSS.setStyleSheetText"
             | "CSS.getComputedStyleForNode"
             | "CSS.getInlineStylesForNode"
             | "CSS.getMatchedStylesForNode"
@@ -259,7 +260,7 @@ pub(super) async fn handle(
 
     let (result, side) = match method {
         "DOM.getDocument" => {
-            let depth = optional_integer(params, "depth")?.unwrap_or(1);
+            let depth = optional_integer(params, "depth")?.unwrap_or(2);
             let pierce = optional_boolean(params, "pierce")?.unwrap_or(false);
             let obs_js = install_dom_observer_js(&frame_lit);
             let script = format!(
@@ -1146,6 +1147,31 @@ pub(super) async fn handle(
                 }
             }
             (json!({}), side)
+        }
+        "CSS.setStyleSheetText" => {
+            let sheet_id = string(params, "styleSheetId")?;
+            let text = string(params, "text")?;
+            let idx: usize = sheet_id
+                .strip_prefix("sheet-")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| Failure::from("No stylesheet with given id found"))?;
+            let text_lit = serde_json::to_string(text).map_err(|e| Failure::from(e.to_string()))?;
+            let script = format!(
+                "(function(){{\
+                    var nodes = document.querySelectorAll ? document.querySelectorAll('style,link[rel=\"stylesheet\"]') : [];\
+                    var el = nodes[{}];\
+                    if (!el || el.tagName !== 'STYLE') return {{ err: 'No stylesheet with given id found' }};\
+                    el.textContent = {text_lit};\
+                    return {{ ok: true }};\
+                }})()",
+                idx - 1
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            if let Some(err) = val.get("err").and_then(Value::as_str) {
+                return Err(Failure::from(err));
+            }
+            (json!({ "sourceMapURL": "" }), side)
         }
         "CSS.getMatchedStylesForNode" => {
             let node_id = integer(params, "nodeId")?;

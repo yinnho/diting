@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use super::hub::PauseKind;
 use super::{ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
@@ -53,15 +54,28 @@ async fn ensure_attached_target(
     })
     .await
     .map_err(|err| Failure::from(session_msg(err)))?;
-    {
+    crate::session::pause_eval::register_pause_handle(&engine, (pause_tx.clone(), paused.clone()));
+    let (pause_kind, paused_notify, resumed_notify) = {
         let mut guard = hub.lock().await;
         if let Some(page) = guard.pages.get_mut(target_id) {
             page.v8_inspector = Some((pause_tx.clone(), paused.clone()));
+            (
+                Some(page.pause_kind.clone()),
+                Some(page.paused_notify.clone()),
+                Some(page.resumed_notify.clone()),
+            )
+        } else {
+            (None, None, None)
         }
-    }
+    };
     let hub_clone = hub.clone();
     let tid = target_id.to_string();
+    let engine_fwd = engine.clone();
+    let pause_tx_fwd = pause_tx.clone();
     tokio::spawn(async move {
+        let mut suppress_next_resumed = false;
+        let mut internal_eval_scripts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         while let Some(raw) = notif_rx.recv().await {
             let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
                 continue;
@@ -70,32 +84,140 @@ async fn ensure_attached_target(
                 continue;
             };
             let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-            let mut out = Out::default();
+            if method == "Debugger.scriptParsed" {
+                let caller_url = params
+                    .pointer("/stackTrace/callFrames/0/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if caller_url == "<eval>" {
+                    if let Some(sid) = params.get("scriptId").and_then(Value::as_str) {
+                        internal_eval_scripts.insert(sid.to_string());
+                    }
+                }
+            }
+            // `diting_js` evaluates `Runtime.evaluate` inside small internal
+            // helper scripts (`<eval>`, `<eval-remote>`, `<readMeta>`,
+            // `<release>`, `<host-wait>`, etc.) and its `<eval>` preflight.
+            // Under `beforeScriptExecution` instrumentation breakpoints, V8
+            // pauses on those internal scripts as well as the user script;
+            // auto-resume them so clients observe only the user script pause.
+            let data_url = params
+                .pointer("/data/url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let data_sid = params
+                .pointer("/data/scriptId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_internal_script = (data_url.starts_with('<') && data_url.ends_with('>'))
+                || (!data_sid.is_empty() && internal_eval_scripts.contains(data_sid));
+            if method == "Debugger.paused"
+                && params.get("reason").and_then(Value::as_str) == Some("instrumentation")
+                && is_internal_script
             {
+                suppress_next_resumed = true;
+                let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
+                let wire = json!({
+                    "id": call_id,
+                    "method": "Debugger.resume",
+                    "params": {},
+                })
+                .to_string();
+                let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+                let _ = pause_tx_fwd.send(diting::diting_js::InspectorCommand {
+                    call_id,
+                    message: wire,
+                    reply: reply_tx,
+                });
+                continue;
+            }
+            if method == "Debugger.resumed" && suppress_next_resumed {
+                suppress_next_resumed = false;
+                continue;
+            }
+            if method == "Debugger.paused" {
+                let kind =
+                    if params.get("reason").and_then(Value::as_str) == Some("instrumentation") {
+                        PauseKind::Instrumentation
+                    } else {
+                        PauseKind::Normal
+                    };
+                crate::session::pause_eval::set_normal_paused(
+                    &engine_fwd,
+                    kind == PauseKind::Normal,
+                );
+                if let Some(pk) = &pause_kind {
+                    if let Ok(mut g) = pk.lock() {
+                        *g = Some(kind);
+                    }
+                }
+            } else if method == "Debugger.resumed" {
+                crate::session::pause_eval::set_normal_paused(&engine_fwd, false);
+                if let Some(pk) = &pause_kind {
+                    if let Ok(mut g) = pk.lock() {
+                        *g = None;
+                    }
+                }
+            }
+            let mut out = Out::default();
+            let page_alive = {
                 let guard = hub_clone.lock().await;
                 if !guard.pages.contains_key(&tid) {
-                    break;
+                    false
+                } else {
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        0,
+                        &tid,
+                        |slot| {
+                            if method.starts_with("Debugger.") {
+                                slot.debugger_on
+                            } else if method.starts_with("Profiler.") {
+                                slot.profiler_on
+                            } else {
+                                false
+                            }
+                        },
+                        method,
+                        || params.clone(),
+                    );
+                    true
                 }
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    0,
-                    &tid,
-                    |slot| {
-                        if method.starts_with("Debugger.") {
-                            slot.debugger_on
-                        } else if method.starts_with("Profiler.") {
-                            slot.profiler_on
-                        } else {
-                            false
-                        }
-                    },
-                    method,
-                    || params.clone(),
-                );
+            };
+            if !page_alive {
+                // Target is closing while V8 may still hit a residual
+                // breakpoint during shutdown (e.g. `<host-wait>` under
+                // `beforeScriptExecution`): auto-resume so the actor thread
+                // exits `run_message_loop_on_pause` and processes `Close`.
+                if method == "Debugger.paused" {
+                    let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
+                    let wire = json!({
+                        "id": call_id,
+                        "method": "Debugger.resume",
+                        "params": {},
+                    })
+                    .to_string();
+                    let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+                    let _ = pause_tx_fwd.send(diting::diting_js::InspectorCommand {
+                        call_id,
+                        message: wire,
+                        reply: reply_tx,
+                    });
+                }
+                continue;
             }
             for (outbox, frame) in out.spill {
                 let _ = outbox.send(frame);
+            }
+            if method == "Debugger.paused" {
+                if let Some(n) = &paused_notify {
+                    n.notify_waiters();
+                }
+            } else if method == "Debugger.resumed" {
+                if let Some(n) = &resumed_notify {
+                    n.notify_waiters();
+                }
             }
         }
     });

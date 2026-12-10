@@ -3,6 +3,8 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
 
 const DEFAULT_SAME_SITE: &str = "Lax";
+/// RFC 6265bis / Chromium 104+ maximum cookie lifetime: 400 days in seconds.
+pub const MAX_COOKIE_LIFETIME_SECS: u64 = 400 * 86_400;
 
 /// Cookies scoped to one domain, keyed by the (name, path) pair — RFC 6265
 /// identifies a cookie by the (name, domain, path) triple, so same-name
@@ -97,6 +99,8 @@ struct CookieEntry {
     secure: bool,
     http_only: bool,
     expires: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_f64: Option<f64>,
     same_site: String,
     #[serde(default)]
     creation_seq: u64,
@@ -272,8 +276,13 @@ impl CookieJar {
             }
         }
         // RFC 6265 §5.3 step 3: Max-Age takes strict precedence over Expires
-        // regardless of attribute order.
-        let expires = max_age_expires.or(header_expires);
+        // regardless of attribute order. Cap persistent lifetime at 400 days.
+        let now_cap = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(MAX_COOKIE_LIFETIME_SECS);
+        let expires = max_age_expires.or(header_expires).map(|e| e.min(now_cap));
 
         // SameSite gates (Chrome). `SameSite=None` without Secure is refused
         // in every context, and a cross-site subresource response cannot set
@@ -347,6 +356,7 @@ impl CookieJar {
                         secure,
                         http_only,
                         expires,
+                        expires_f64: None,
                         same_site: same_site.clone(),
                         creation_seq: 0,
                     },
@@ -365,6 +375,7 @@ impl CookieJar {
             secure,
             http_only,
             expires,
+            expires_f64: None,
             same_site: same_site.clone(),
             creation_seq: 0,
         };
@@ -513,6 +524,7 @@ impl CookieJar {
                     http_only: entry.http_only,
                     same_site: entry.same_site.clone(),
                     expires: entry.expires.map(|e| e as i64),
+                    expires_f64: entry.expires_f64,
                 });
             }
         }
@@ -564,6 +576,12 @@ impl CookieJar {
         // Seeded state (import/curl, account revival): no response URL rode
         // these in, but the ring still owes the reader the login-state
         // baseline — when each cookie appeared.
+        let now_f64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let max_exp_f64 = now_f64 + MAX_COOKIE_LIFETIME_SECS as f64;
+        let max_exp_u64 = max_exp_f64.floor() as u64;
         let mut seeded: Vec<CookieEntry> = Vec::with_capacity(cookies.len());
         {
             let mut jar = self.jar_write();
@@ -573,9 +591,23 @@ impl CookieJar {
                 } else {
                     cookie.same_site
                 };
-                let expires = cookie
-                    .expires
-                    .and_then(|e| if e > 0 { Some(e as u64) } else { None });
+                let (expires, expires_f64) = match cookie.expires_f64 {
+                    Some(ef) if ef.is_finite() && ef > 0.0 => {
+                        let clamped = ef.min(max_exp_f64);
+                        (Some(clamped.floor() as u64), Some(clamped))
+                    }
+                    _ => match cookie.expires {
+                        Some(e) if e > 0 => {
+                            let eu = e as u64;
+                            if eu > max_exp_u64 {
+                                (Some(max_exp_u64), Some(max_exp_f64))
+                            } else {
+                                (Some(eu), None)
+                            }
+                        }
+                        _ => (None, None),
+                    },
+                };
                 let prev_seq = jar
                     .get(&cookie.domain)
                     .and_then(|dc| dc.get(&(cookie.name.clone(), cookie.path.clone())))
@@ -595,6 +627,7 @@ impl CookieJar {
                     secure: cookie.secure,
                     http_only: cookie.http_only,
                     expires,
+                    expires_f64,
                     same_site,
                     creation_seq: prev_seq.unwrap_or_else(|| self.alloc_creation_seq()),
                 };
@@ -720,7 +753,12 @@ impl CookieJar {
                 }
             }
         }
-        let expires = max_age_expires.or(header_expires);
+        let now_cap = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(MAX_COOKIE_LIFETIME_SECS);
+        let expires = max_age_expires.or(header_expires).map(|e| e.min(now_cap));
 
         let (domain, host_only) = match resolve_cookie_domain(&request_host, domain_attr.as_deref())
         {
@@ -784,6 +822,7 @@ impl CookieJar {
                         secure,
                         http_only: false,
                         expires,
+                        expires_f64: None,
                         same_site: same_site.clone(),
                         creation_seq: 0,
                     },
@@ -802,6 +841,7 @@ impl CookieJar {
             secure,
             http_only: false,
             expires,
+            expires_f64: None,
             same_site: same_site.clone(),
             creation_seq: 0,
         };
@@ -879,6 +919,7 @@ impl CookieJar {
                     http_only: entry.http_only,
                     same_site: entry.same_site.clone(),
                     expires: entry.expires.map(|e| e as i64),
+                    expires_f64: entry.expires_f64,
                 });
             }
         }
@@ -946,6 +987,8 @@ pub struct CookieInfo {
     pub same_site: String,
     #[serde(default)]
     pub expires: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_f64: Option<f64>,
 }
 
 impl CookieInfo {

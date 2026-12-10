@@ -605,6 +605,7 @@ impl SessionActor {
             preloads: Vec::new(),
             same_document: false,
             post_load_same_doc: None,
+            has_inflight_iframes: false,
         }));
     }
 
@@ -741,6 +742,7 @@ impl SessionActor {
                             preloads: builtin_preloads.iter().map(|s| s.to_string()).collect(),
                             same_document: false,
                             post_load_same_doc: None,
+                            has_inflight_iframes: false,
                         })
                     }
                     Err(e) => {

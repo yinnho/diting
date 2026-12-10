@@ -65,6 +65,11 @@ impl SessionActor {
                 };
                 resp.post_load_same_doc = Some((after, kind));
             }
+            resp.has_inflight_iframes = self
+                .page
+                .evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
+                .as_bool()
+                .unwrap_or(false);
         }
         let rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
@@ -89,6 +94,7 @@ impl SessionActor {
                 preloads: Vec::new(),
                 same_document: jump == diting::diting_browser::page::HistoryJump::SameDocument,
                 post_load_same_doc: None,
+                has_inflight_iframes: false,
             }),
             Err(e) => {
                 self.last_nav_failure = Some(e.failure());

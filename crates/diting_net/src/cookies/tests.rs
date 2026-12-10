@@ -14,6 +14,7 @@ fn export_set_cookie_line_keeps_domain_and_flags() {
         http_only: true,
         same_site: "None".into(),
         expires: Some(0),
+        expires_f64: None,
     }
     .to_set_cookie_line();
     assert_eq!(
@@ -217,6 +218,7 @@ fn test_cdp_cookie_with_leading_dot_domain_matches_requests() {
         http_only: false,
         same_site: String::new(),
         expires: None,
+        expires_f64: None,
     }]);
 
     let apex_url = Url::parse("https://example.com/").unwrap();
@@ -306,6 +308,7 @@ fn test_set_cookies_from_cdp_preserves_same_site_and_expires() {
         http_only: true,
         same_site: "Strict".to_string(),
         expires: Some(future_expiry),
+        expires_f64: None,
     }]);
 
     let cookies = jar.get_all_cookies();
@@ -326,6 +329,7 @@ fn test_set_cookies_from_cdp_session_when_expires_none() {
         http_only: false,
         same_site: String::new(),
         expires: None,
+        expires_f64: None,
     }]);
     let cookies = jar.get_all_cookies();
     assert_eq!(cookies[0].expires, None);
@@ -344,6 +348,7 @@ fn test_delete_cookies_filtered_path_mismatch_preserves_cookie() {
         http_only: false,
         same_site: String::new(),
         expires: None,
+        expires_f64: None,
     }]);
     jar.delete_cookies_filtered("sid", "example.com", Some("/other"));
     assert_eq!(jar.get_all_cookies().len(), 1);
@@ -364,6 +369,7 @@ fn test_delete_cookies_filtered_no_path_deletes_regardless() {
         http_only: false,
         same_site: String::new(),
         expires: None,
+        expires_f64: None,
     }]);
     jar.delete_cookies_filtered("sid", "example.com", None);
     assert!(jar.get_all_cookies().is_empty());
@@ -385,6 +391,7 @@ fn test_set_cookies_from_cdp_expired_does_not_persist() {
         http_only: false,
         same_site: String::new(),
         expires: Some(now - 1),
+        expires_f64: None,
     }]);
     let url = Url::parse("https://example.com/").unwrap();
     assert!(jar.get_cookie_header(&url).is_empty());
@@ -560,6 +567,7 @@ fn test_domain_matches_subdomain_without_leading_dot() {
         http_only: true,
         same_site: String::new(),
         expires: None,
+        expires_f64: None,
     }]);
     let url = Url::parse("https://www.xiaohongshu.com/explore").unwrap();
     let header = jar.get_cookie_header(&url);
@@ -870,6 +878,7 @@ fn cookie_trace_tags_import_seeding_and_stays_empty_on_new_jar() {
         http_only: true,
         same_site: String::new(),
         expires: None,
+        expires_f64: None,
     }]);
     let trace = jar.cookie_trace();
     assert_eq!(trace.len(), 1);

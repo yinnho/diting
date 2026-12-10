@@ -152,7 +152,12 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
     let probe = {
         let guard = hub.lock().await;
         let page = page_of(&guard, session)?;
-        if page.child_frames.is_empty() && page.url != "about:blank" {
+        let debugger_active = page.v8_inspector.is_some()
+            || guard
+                .sessions
+                .values()
+                .any(|s| s.on(&page.target_id) && s.debugger_on);
+        if page.child_frames.is_empty() && page.url != "about:blank" && !debugger_active {
             Some((page.engine_session.clone(), page.target_id.clone()))
         } else {
             return Ok(frame_tree_value(page));
@@ -219,7 +224,7 @@ fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<Value> {
         }
     }
     let mut world_names: Vec<String> = Vec::new();
-    for (_, wn) in &page.init_worlds {
+    for (_, _, wn) in &page.init_worlds {
         if !world_names.contains(wn) {
             world_names.push(wn.clone());
         }
@@ -394,6 +399,32 @@ pub(super) fn handle_frame_event(
                     || json!({ "executionContextId": dead }),
                 );
             }
+            let started_url = frame_val
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let started_loader = frame_val
+                .get("loaderId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            to_sessions(
+                hub,
+                out,
+                local,
+                target_id,
+                |slot| slot.page_on,
+                "Page.frameStartedNavigating",
+                || {
+                    json!({
+                        "frameId": fid,
+                        "url": started_url,
+                        "loaderId": started_loader,
+                        "navigationType": "differentDocument",
+                    })
+                },
+            );
             to_sessions(
                 hub,
                 out,
@@ -414,6 +445,25 @@ pub(super) fn handle_frame_event(
                     || ctx_val.clone(),
                 );
             }
+            let ts = super::now_secs();
+            for stage in ["DOMContentLoaded", "load"] {
+                to_sessions(
+                    hub,
+                    out,
+                    local,
+                    target_id,
+                    |slot| slot.page_on && slot.lifecycle_on,
+                    "Page.lifecycleEvent",
+                    || {
+                        json!({
+                            "frameId": fid,
+                            "loaderId": started_loader,
+                            "name": stage,
+                            "timestamp": ts,
+                        })
+                    },
+                );
+            }
             to_sessions(
                 hub,
                 out,
@@ -423,6 +473,7 @@ pub(super) fn handle_frame_event(
                 "Page.frameStoppedLoading",
                 || json!({ "frameId": fid }),
             );
+            super::navigation::emit_deferred_load(hub, target_id, local, out);
         }
         "detached" => {
             let mut removed = false;
@@ -461,6 +512,7 @@ pub(super) fn handle_frame_event(
                     "Page.frameDetached",
                     || json!({ "frameId": fid, "reason": "remove" }),
                 );
+                super::navigation::emit_deferred_load(hub, target_id, local, out);
             }
         }
         _ => {}

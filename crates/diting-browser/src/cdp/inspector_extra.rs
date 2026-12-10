@@ -23,6 +23,7 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Runtime.awaitPromise"
             | "Runtime.queryObjects"
             | "IO.resolveBlob"
+            | "Log.enable"
             | "Log.clear"
             | "Log.startViolationsReport"
             | "Log.stopViolationsReport"
@@ -51,11 +52,62 @@ pub(super) async fn handle_page(
         | "DOM.highlightNode"
         | "DOM.highlightRect"
         | "DOM.hideHighlight"
-        | "Log.clear"
         | "Log.stopViolationsReport" => Ok(ack(id, session)),
+        "Log.enable" => {
+            let mut out = Out::default();
+            let replay = {
+                let mut guard = hub.lock().await;
+                let already = {
+                    let slot = guard
+                        .sessions
+                        .get_mut(session)
+                        .ok_or(Failure::UnknownSession)?;
+                    let prev = slot.log_on;
+                    slot.log_on = true;
+                    prev
+                };
+                if already {
+                    Vec::new()
+                } else {
+                    page_of(&guard, session)?
+                        .log_entries
+                        .lock()
+                        .map(|entries| entries.clone())
+                        .unwrap_or_default()
+                }
+            };
+            for entry in replay {
+                out.frames.push(super::event(
+                    on,
+                    "Log.entryAdded",
+                    json!({ "entry": entry }),
+                ));
+            }
+            out.frames.push(ok(id, on, json!({})));
+            Ok(out)
+        }
+        "Log.clear" => {
+            let guard = hub.lock().await;
+            let page = page_of(&guard, session)?;
+            if let Ok(mut entries) = page.log_entries.lock() {
+                entries.clear();
+            }
+            Ok(ack(id, session))
+        }
         "Log.startViolationsReport" => {
+            let log_on = {
+                let guard = hub.lock().await;
+                guard
+                    .sessions
+                    .get(session)
+                    .map(|s| s.log_on)
+                    .unwrap_or(false)
+            };
+            if !log_on {
+                return Err(Failure::from("Log is not enabled"));
+            }
             if params.get("config").and_then(Value::as_array).is_none() {
-                return Err(Failure::Invalid("config must be an array".to_string()));
+                return Err(Failure::Invalid("Invalid parameters".to_string()));
             }
             Ok(ack(id, session))
         }
@@ -174,16 +226,25 @@ pub(super) async fn handle_page(
         }
         "IO.resolveBlob" => {
             let object_id = string(params, "objectId")?.to_string();
-            let fn_decl = r#"async function() {
-  if (!this || typeof this.arrayBuffer !== 'function') {
-    throw new Error('Object is not a Blob');
-  }
+            let candidate_uuid = new_id();
+            let cand_lit = serde_json::to_string(&candidate_uuid).unwrap_or_else(|_| "\"\"".into());
+            let fn_decl = format!(
+                r#"async function() {{
+  if (!this || typeof this.arrayBuffer !== 'function') {{
+    return {{ notBlob: true }};
+  }}
+  var uuid = this.__diting_blob_uuid;
+  if (!uuid) {{
+    uuid = {cand_lit};
+    try {{ Object.defineProperty(this, '__diting_blob_uuid', {{ value: uuid, enumerable: false, configurable: true }}); }} catch(e) {{}}
+  }}
   var buf = await this.arrayBuffer();
   var u8 = new Uint8Array(buf);
   var s = '';
   for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-  return btoa(s);
-}"#;
+  return {{ uuid: uuid, b64: btoa(s) }};
+}}"#
+            );
             let call_params = json!({
                 "objectId": object_id,
                 "functionDeclaration": fn_decl,
@@ -199,15 +260,27 @@ pub(super) async fn handle_page(
                 &mut out,
             )
             .await?;
-            let b64 = value
-                .get("result")
-                .and_then(|r| r.get("value"))
+            let res_val = value.get("result").and_then(|r| r.get("value"));
+            if res_val
+                .and_then(|v| v.get("notBlob"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err(Failure::from("Object id doesn't reference a Blob"));
+            }
+            let uuid = res_val
+                .and_then(|v| v.get("uuid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(candidate_uuid);
+            let b64 = res_val
+                .and_then(|v| v.get("b64"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
                 .unwrap_or_default();
-            let uuid = new_id();
             let handle = format!("blob:{uuid}");
             let streams = {
                 let mut guard = hub.lock().await;
@@ -574,6 +647,68 @@ pub(super) fn filter_allows(params: &Value, kind: &str) -> bool {
         }
     }
     false
+}
+
+/// Handle `Performance.enable`, `Performance.disable`, and
+/// `Performance.setTimeDomain` with Chromium's per-session `timeDomain` rules.
+pub(super) async fn handle_performance(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let parse_domain = |required: bool| -> Result<Option<&str>, Failure> {
+        match params.get("timeDomain") {
+            None | Some(Value::Null) if !required => Ok(None),
+            Some(Value::String(s)) => {
+                if matches!(s.as_str(), "timeTicks" | "threadTicks") {
+                    Ok(Some(s.as_str()))
+                } else {
+                    Err(Failure::Invalid(
+                        "Invalid time domain specification.".to_string(),
+                    ))
+                }
+            }
+            _ => Err(Failure::Invalid("Invalid parameters".to_string())),
+        }
+    };
+    let mut guard = hub.lock().await;
+    let slot = guard
+        .sessions
+        .get_mut(session)
+        .ok_or(Failure::UnknownSession)?;
+    match method {
+        "Performance.enable" => {
+            let requested = parse_domain(false)?;
+            let target = requested.unwrap_or("timeTicks");
+            if slot.perf_enabled && slot.perf_time_domain != target {
+                return Err(Failure::from(
+                    "Cannot change time domain while performance metrics collection is enabled.",
+                ));
+            }
+            slot.perf_enabled = true;
+            if let Some(dom) = requested {
+                slot.perf_time_domain = dom.to_string();
+            }
+            Ok(ack(id, session))
+        }
+        "Performance.disable" => {
+            slot.perf_enabled = false;
+            Ok(ack(id, session))
+        }
+        "Performance.setTimeDomain" => {
+            if slot.perf_enabled {
+                return Err(Failure::from(
+                    "Cannot set time domain while performance metrics collection is enabled.",
+                ));
+            }
+            let domain = parse_domain(true)?.unwrap_or("timeTicks");
+            slot.perf_time_domain = domain.to_string();
+            Ok(ack(id, session))
+        }
+        _ => Err(Failure::NotFound(method.to_string())),
+    }
 }
 
 /// Update `document.visibilityState` / `document.hidden` on an engine session

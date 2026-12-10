@@ -271,6 +271,7 @@ async fn runtime_properties_binding_compile_and_page_extras() {
     assert!(empty["cookies"].as_array().unwrap().is_empty());
 
     // Performance.getMetrics & Schema.getDomains & Page.getResourceTree
+    client.run("Performance.enable", json!({}), on).await;
     let perf = client.run("Performance.getMetrics", json!({}), on).await;
     assert!(perf["metrics"]
         .as_array()

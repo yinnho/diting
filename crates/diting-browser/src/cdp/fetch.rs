@@ -51,7 +51,7 @@ pub(super) async fn register_io_stream(streams: &StreamMap, bytes: Vec<u8>) -> S
 /// patterns the drainer matches against (shared so a re-`enable` with new
 /// patterns takes effect without re-arming the engine).
 pub(super) struct FetchSlot {
-    pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
+    pub(super) pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,
     intercept_responses: Arc<RwLock<std::collections::HashSet<String>>>,
@@ -231,7 +231,14 @@ async fn stream_io(
 ) -> Result<Out, Failure> {
     let handle = string(params, "handle")?;
     if method == "IO.close" {
-        if streams.lock().await.remove(handle).is_none() {
+        let mut map = streams.lock().await;
+        if handle.starts_with("blob:") {
+            if let Some((_, cursor)) = map.get_mut(handle) {
+                *cursor = 0;
+            }
+            return Ok(Out::from_frames(vec![ok(id, session, json!({}))]));
+        }
+        if map.remove(handle).is_none() {
             return Err(Failure::from("Invalid stream handle"));
         }
         return Ok(Out::from_frames(vec![ok(id, session, json!({}))]));
@@ -409,17 +416,31 @@ pub(super) async fn resolve(
         }
         _ => return Err(Failure::NotFound(method.to_string())),
     };
-    let (pending, intercept_responses) = {
+    let (pending, intercept_responses, context_jar) = {
         let hub = hub.lock().await;
-        page_of(&hub, session)?
+        let page = page_of(&hub, session)?;
+        let jar = hub.context_jars.get(&page.context).cloned();
+        let (pending, intercept_responses) = page
             .fetch
             .as_ref()
             .map(|slot| (slot.pending.clone(), slot.intercept_responses.clone()))
-            .ok_or_else(|| Failure::from("Invalid InterceptionId.".to_string()))?
+            .ok_or_else(|| Failure::from("Invalid InterceptionId.".to_string()))?;
+        (pending, intercept_responses, jar)
     };
     let request = pending.lock().await.remove(request_id);
     match request {
         Some(request) => {
+            if let (InterceptResolution::Fulfill { headers, .. }, Some(jar)) =
+                (&resolution, context_jar.as_ref())
+            {
+                if let Ok(parsed_url) = url::Url::parse(&request.url) {
+                    for (name, value) in headers {
+                        if name.eq_ignore_ascii_case("set-cookie") {
+                            jar.set_cookie(value, &parsed_url);
+                        }
+                    }
+                }
+            }
             if want_intercept_response && !request.request_id.is_empty() {
                 intercept_responses
                     .write()
@@ -919,6 +940,64 @@ fn header_entries(params: &Value) -> Result<Option<HashMap<String, String>>, Fai
         map.insert(name.to_string(), val.to_string());
     }
     Ok(Some(map))
+}
+
+/// Abort any pending paused Document requests on `target_id` (used by
+/// `Page.stopLoading` and same-target navigation supersession so an earlier
+/// intercepted `Page.navigate` settles with `net::ERR_ABORTED`).
+pub(super) async fn abort_pending_document_requests(hub: &SharedHub, target_id: &str) {
+    let pending = {
+        let guard = hub.lock().await;
+        guard
+            .pages
+            .get(target_id)
+            .and_then(|p| p.fetch.as_ref())
+            .map(|slot| slot.pending.clone())
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    let aborted: Vec<InterceptedRequest> = {
+        let mut map = pending.lock().await;
+        let doc_keys: Vec<String> = map
+            .iter()
+            .filter(|(_, req)| req.resource_type.eq_ignore_ascii_case("Document"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        doc_keys
+            .into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect()
+    };
+    for req in aborted {
+        let _ = req.resolver.send(InterceptResolution::Fail {
+            reason: "Aborted".to_string(),
+        });
+    }
+}
+
+pub(super) async fn abort_pending_document_requests_for_session(
+    hub: &SharedHub,
+    client: u64,
+    session: Option<&str>,
+) {
+    let Some(sid) = session else {
+        return;
+    };
+    let target_id = {
+        let guard = hub.lock().await;
+        guard
+            .sessions
+            .get(sid)
+            .filter(|slot| slot.client == client)
+            .and_then(|slot| match &slot.attached {
+                super::Attached::Page(tid) => Some(tid.clone()),
+                _ => None,
+            })
+    };
+    if let Some(tid) = target_id {
+        abort_pending_document_requests(hub, &tid).await;
+    }
 }
 
 /// The base64 `postData` / `body` field, decoded. `None` when absent.

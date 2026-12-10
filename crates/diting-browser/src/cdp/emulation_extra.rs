@@ -20,6 +20,7 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Emulation.setCPUThrottlingRate"
             | "Emulation.setIdleOverride"
             | "Emulation.clearIdleOverride"
+            | "Emulation.setHardwareConcurrencyOverride"
             | "Input.dispatchTouchEvent"
             | "Input.dispatchDragEvent"
             | "Input.synthesizeScrollGesture"
@@ -172,12 +173,7 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Emulation.setCPUThrottlingRate" => {
-            let rate = number(params, "rate")?;
-            if rate < 1.0 {
-                return Err(Failure::Invalid(
-                    "Throttling rate cannot be less than 1".to_string(),
-                ));
-            }
+            let _rate = number(params, "rate")?;
             Ok(ack(id, session))
         }
         "Emulation.setIdleOverride" => {
@@ -186,10 +182,37 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Emulation.clearIdleOverride" => Ok(ack(id, session)),
+        "Emulation.setHardwareConcurrencyOverride" => {
+            let hc = super::params::integer(params, "hardwareConcurrency")?;
+            if hc < 1 {
+                return Err(Failure::Invalid(
+                    "Hardware concurrency must be >= 1".to_string(),
+                ));
+            }
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let js = format!(
+                "(function(){{ try {{ Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: function(){{ return {hc}; }}, configurable: true }}); }} catch(e) {{}} }})()"
+            );
+            let _ = eval_silent(&engine, &js).await;
+            Ok(ack(id, session))
+        }
         "Input.setIgnoreInputEvents" => {
             let ignore = boolean(params, "ignore")?;
             let mut guard = hub.lock().await;
-            page_of_mut(&mut guard, session)?.ignore_input_events = ignore;
+            let target = page_of(&guard, session)?.target_id.clone();
+            if let Some(slot) = guard.sessions.get_mut(session) {
+                slot.ignore_input_events = ignore;
+            }
+            let any_ignore = guard
+                .sessions
+                .values()
+                .any(|s| s.on(&target) && s.ignore_input_events);
+            if let Some(page) = guard.pages.get_mut(&target) {
+                page.ignore_input_events = any_ignore;
+            }
             Ok(ack(id, session))
         }
         "Input.cancelDragging" => Ok(ack(id, session)),
@@ -390,7 +413,14 @@ pub(super) async fn handle_page(
             let _sid = number(params, "sessionId")?;
             Ok(ack(id, session))
         }
-        "Page.stopLoading" => Ok(ack(id, session)),
+        "Page.stopLoading" => {
+            let target_id = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.target_id.clone()
+            };
+            super::fetch::abort_pending_document_requests(&hub, &target_id).await;
+            Ok(ack(id, session))
+        }
         "Page.getAppManifest" => {
             let _manifest_id = optional_string(params, "manifestId")?;
             let engine = {
@@ -429,10 +459,17 @@ pub(super) async fn handle_page(
                     json!({
                         "url": "",
                         "errors": [],
+                        "data": "",
                         "parsed": {
-                            "id": page_url,
-                            "startUrl": page_url,
                             "scope": scope,
+                        },
+                        "manifest": {
+                            "display": "kUndefined",
+                            "id": page_url,
+                            "orientation": "DEFAULT",
+                            "preferRelatedApplications": false,
+                            "scope": scope,
+                            "startUrl": page_url,
                         }
                     }),
                 )]));

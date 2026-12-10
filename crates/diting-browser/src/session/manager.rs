@@ -28,6 +28,7 @@ pub struct SessionManager {
 }
 
 mod actor;
+pub(crate) mod pause_eval;
 mod persist;
 
 #[cfg(test)]
@@ -142,9 +143,18 @@ where
         mgr.prepare_send(session_id, true)?
     };
     let (reply_tx, mut reply_rx) = oneshot::channel();
-    cmd_tx
-        .send(make_cmd(reply_tx))
-        .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+    let cmd = make_cmd(reply_tx);
+    match pause_eval::try_handle_paused(session_id, cmd) {
+        None => {
+            pause_eval::notify_enqueued();
+        }
+        Some(cmd) => {
+            cmd_tx
+                .send(cmd)
+                .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+            pause_eval::notify_enqueued();
+        }
+    }
     let reply = match await_reply(session_id, thread, &mut reply_rx).await {
         Ok(r) => r,
         Err(e) => {
@@ -215,9 +225,18 @@ where
         mgr.prepare_send(session_id, false)?
     };
     let (reply_tx, mut reply_rx) = oneshot::channel();
-    cmd_tx
-        .send(make_cmd(reply_tx))
-        .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+    let cmd = make_cmd(reply_tx);
+    match pause_eval::try_handle_paused(session_id, cmd) {
+        None => {
+            pause_eval::notify_enqueued();
+        }
+        Some(cmd) => {
+            cmd_tx
+                .send(cmd)
+                .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+            pause_eval::notify_enqueued();
+        }
+    }
     let reply = match await_reply(session_id, thread, &mut reply_rx).await {
         Ok(r) => r,
         Err(e) => {
@@ -708,6 +727,7 @@ impl SessionManager {
     /// Close. The returned wait is deliberately separable so global callers
     /// can drop the manager lock before awaiting the thread ack.
     fn begin_close(&mut self, session_id: &str) -> CloseWait {
+        pause_eval::clear_pause_handle(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
             self.snapshots.delete(session_id);
             let (tx, rx) = oneshot::channel();

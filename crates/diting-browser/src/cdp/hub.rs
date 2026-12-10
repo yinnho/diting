@@ -2,11 +2,261 @@
 //! outbound frame batching. Split out of `cdp/mod.rs`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+static HISTORY_ID_BASES: AtomicI64 = AtomicI64::new(1000);
+
+pub(super) fn alloc_history_id_base() -> i64 {
+    HISTORY_ID_BASES.fetch_add(1000, Ordering::Relaxed)
+}
+
+pub(super) struct DetachCleanup {
+    pub engine: String,
+    pub clear_locale: bool,
+    pub clear_tz: bool,
+    pub remove_init_scripts: Vec<String>,
+    pub remove_bindings: Vec<String>,
+    pub disarm_fetch: bool,
+    pub pending_fetch: Option<
+        std::sync::Arc<
+            tokio::sync::Mutex<HashMap<String, diting::diting_js::ops::InterceptedRequest>>,
+        >,
+    >,
+    pub blocked_urls: Option<Vec<String>>,
+    pub extra_headers: Option<HashMap<String, String>>,
+}
 
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::{deliver, dialog, download, fetch, frames, info_of, new_id, Failure, HOME_PREFIX};
+
+pub(super) async fn apply_detach_cleanups(cleanups: Vec<DetachCleanup>) {
+    for c in cleanups {
+        if let Some(pending) = c.pending_fetch {
+            pending.lock().await.clear();
+        }
+        if c.disarm_fetch {
+            let _ = crate::session::send_command(&c.engine, |reply| {
+                crate::session::SessionCommand::Page {
+                    op: crate::session::PageOp::FetchIntercept { tx: None },
+                    reply,
+                }
+            })
+            .await;
+            let _ = crate::session::send_command(&c.engine, |reply| {
+                crate::session::SessionCommand::Page {
+                    op: crate::session::PageOp::RemoveInitScript {
+                        identifier: "__diting_fetch_on".to_string(),
+                    },
+                    reply,
+                }
+            })
+            .await;
+        }
+        for eng_id in c.remove_init_scripts {
+            let _ = crate::session::send_command(&c.engine, |reply| {
+                crate::session::SessionCommand::Page {
+                    op: crate::session::PageOp::RemoveInitScript { identifier: eng_id },
+                    reply,
+                }
+            })
+            .await;
+        }
+        for bname in c.remove_bindings {
+            let _ = bname;
+        }
+        if let Some(urls) = c.blocked_urls {
+            let _ = crate::session::send_command(&c.engine, |reply| {
+                crate::session::SessionCommand::Page {
+                    op: crate::session::PageOp::BlockedUrls { urls },
+                    reply,
+                }
+            })
+            .await;
+        }
+        if let Some(headers) = c.extra_headers {
+            let _ = crate::session::send_command(&c.engine, |reply| {
+                crate::session::SessionCommand::Page {
+                    op: crate::session::PageOp::ExtraHeaders { headers },
+                    reply,
+                }
+            })
+            .await;
+        }
+        if c.clear_locale {
+            let _ =
+                super::emulation::emulate_run(&c.engine, "Emulation.setLocaleOverride", &json!({}))
+                    .await;
+        }
+        if c.clear_tz {
+            let _ = super::emulation::emulate_run(
+                &c.engine,
+                "Emulation.setTimezoneOverride",
+                &json!({ "timezoneId": "" }),
+            )
+            .await;
+        }
+    }
+}
+
+pub(super) async fn handle_page_registry_op(
+    hub: &super::SharedHub,
+    session: &str,
+    target: &str,
+    engine: &str,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, Failure> {
+    use super::params::{self, kinds, Kind};
+    use super::{page_of_mut, runtime, session_msg};
+    use crate::session::{send_command, PageOp, SessionCommand};
+
+    if method == "Page.addScriptToEvaluateOnNewDocument" {
+        let source = params::string(params, "source")?;
+        kinds(
+            params,
+            &[
+                ("runImmediately", Kind::Bool),
+                ("includeCommandLineAPI", Kind::Bool),
+                ("worldName", Kind::Text),
+            ],
+        )?;
+        if params.get("includeCommandLineAPI") == Some(&serde_json::Value::Bool(true)) {
+            return Err(Failure::from(
+                "Page.addScriptToEvaluateOnNewDocument: includeCommandLineAPI is not supported, there is no command line API",
+            ));
+        }
+        let run_immediately = params::optional_boolean(params, "runImmediately")? == Some(true);
+        let world_name = params::optional_string(params, "worldName")?
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (local_id, engine_id) = {
+            let mut guard = hub.lock().await;
+            let slot = guard
+                .sessions
+                .get_mut(session)
+                .ok_or(Failure::UnknownSession)?;
+            let lid = slot.next_init_script_id.to_string();
+            slot.next_init_script_id += 1;
+            let eid = format!("{session}:{lid}");
+            if let Ok(page) = page_of_mut(&mut guard, session) {
+                if !source.is_empty() {
+                    page.init_scripts.push((
+                        session.to_string(),
+                        lid.clone(),
+                        eid.clone(),
+                        source.to_string(),
+                    ));
+                }
+                if let Some(wn) = world_name {
+                    page.init_worlds
+                        .push((session.to_string(), lid.clone(), wn));
+                }
+            }
+            (lid, eid)
+        };
+        let unique_source = format!("{source}\n//# diting-init-id={engine_id}");
+        send_command(engine, |reply| SessionCommand::Page {
+            op: PageOp::AddInitScript {
+                identifier: engine_id,
+                source: unique_source,
+                run_immediately,
+            },
+            reply,
+        })
+        .await
+        .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        return Ok(json!({ "identifier": local_id }));
+    }
+    if method == "Page.removeScriptToEvaluateOnNewDocument" {
+        let ident = params::string(params, "identifier")?;
+        let engine_id = {
+            let mut guard = hub.lock().await;
+            let page = page_of_mut(&mut guard, session)?;
+            let found_eng = page
+                .init_scripts
+                .iter()
+                .position(|(owner, lid, _, _)| owner == session && lid == ident)
+                .map(|pos| page.init_scripts.remove(pos).2);
+            let had_world = {
+                let before = page.init_worlds.len();
+                page.init_worlds
+                    .retain(|(owner, lid, _)| !(owner == session && lid == ident));
+                page.init_worlds.len() < before
+            };
+            let still_has_scripts = page
+                .init_scripts
+                .iter()
+                .any(|(owner, _, _, _)| owner == session)
+                || page
+                    .init_worlds
+                    .iter()
+                    .any(|(owner, _, _)| owner == session);
+            if !still_has_scripts {
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.next_init_script_id = 1;
+                }
+            }
+            found_eng.or_else(|| had_world.then(|| format!("{session}:{ident}")))
+        };
+        let Some(engine_id) = engine_id else {
+            return Err(Failure::from("Script not found"));
+        };
+        let _ = send_command(engine, |reply| SessionCommand::Page {
+            op: PageOp::RemoveInitScript {
+                identifier: engine_id,
+            },
+            reply,
+        })
+        .await;
+        return Ok(json!({}));
+    }
+    if method == "Network.setBlockedURLs" {
+        let urls: Vec<String> = params::texts(params, "urls")?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| {
+                let low = u.trim_start().to_ascii_lowercase();
+                !low.starts_with("ws:") && !low.starts_with("wss:")
+            })
+            .map(str::to_string)
+            .collect();
+        let union = {
+            let mut guard = hub.lock().await;
+            if let Some(slot) = guard.sessions.get_mut(session) {
+                slot.blocked_urls = urls;
+            }
+            guard.effective_blocked_urls(target)
+        };
+        send_command(engine, |reply| SessionCommand::Page {
+            op: PageOp::BlockedUrls { urls: union },
+            reply,
+        })
+        .await
+        .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        return Ok(json!({}));
+    }
+    let parsed_headers = super::emulation::parse_extra_headers(params)?;
+    let merged = {
+        let mut guard = hub.lock().await;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            slot.extra_headers = parsed_headers;
+        }
+        let merged = guard.effective_extra_headers(target);
+        if let Ok(page) = page_of_mut(&mut guard, session) {
+            page.extra_headers = merged.clone();
+        }
+        merged
+    };
+    send_command(engine, |reply| SessionCommand::Page {
+        op: PageOp::ExtraHeaders { headers: merged },
+        reply,
+    })
+    .await
+    .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+    Ok(json!({}))
+}
 
 /// Everything the bridge remembers, under one lock: the open sockets, the
 /// pages, and the sessions attached to either.
@@ -63,6 +313,12 @@ pub(super) struct ClientSlot {
     pub(super) download: Option<download::DownloadConfig>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauseKind {
+    Normal,
+    Instrumentation,
+}
+
 pub(super) struct PageSlot {
     /// The browser socket that created the page. It is the only one that
     /// can name it.
@@ -107,8 +363,12 @@ pub(super) struct PageSlot {
     pub(super) worlds: Vec<World>,
     pub(super) child_frames: Vec<frames::ChildFrame>,
     pub(super) bindings: HashMap<String, (Option<i64>, Option<String>)>,
-    pub(super) init_scripts: Vec<(String, String)>,
-    pub(super) init_worlds: Vec<(String, String)>,
+    /// `(owner_session, local_id, engine_id, source)`.
+    pub(super) init_scripts: Vec<(String, String, String, String)>,
+    /// `(owner_session, local_id, world_name)`.
+    pub(super) init_worlds: Vec<(String, String, String)>,
+    /// Target-local base offset for `Page.getNavigationHistory` entry IDs.
+    pub(super) history_id_base: i64,
     pub(super) compiled_scripts: HashMap<String, String>,
     pub(super) object_groups: HashMap<String, Vec<String>>,
     pub(super) object_frames: HashMap<String, String>,
@@ -137,6 +397,15 @@ pub(super) struct PageSlot {
     /// the document response `Content-Type` header for `Page.getFrameTree` /
     /// `Page.frameNavigated`.
     pub(super) mime_type: String,
+    /// When set, `Page.loadEventFired`, `Page.lifecycleEvent("load")`, and
+    /// `Page.frameStoppedLoading` for this loader were deferred because a child
+    /// iframe fetch was still in flight when the main document parsed.
+    pub(super) deferred_load_loader: Option<u64>,
+    pub(super) pause_kind: std::sync::Arc<std::sync::Mutex<Option<PauseKind>>>,
+    pub(super) paused_notify: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) resumed_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Target-shared `Log.entryAdded` storage (replayed on `Log.enable`, cleared by `Log.clear`).
+    pub(super) log_entries: std::sync::Mutex<Vec<serde_json::Value>>,
 }
 
 pub(super) struct World {
@@ -220,6 +489,23 @@ pub(super) struct SessionSlot {
     pub(super) screencast_on: bool,
     /// `Runtime.addBinding` names owned by this session.
     pub(super) bindings: std::collections::HashSet<String>,
+    /// Per-session `Page.addScriptToEvaluateOnNewDocument` identifier counter.
+    pub(super) next_init_script_id: u64,
+    /// Per-session `Network.setBlockedURLs` patterns (effective while `network_on`).
+    pub(super) blocked_urls: Vec<String>,
+    /// Per-session `Network.setExtraHTTPHeaders` map (merged across sessions on target).
+    pub(super) extra_headers: HashMap<String, String>,
+    /// Wire requestIds whose `Network.responseReceived` was delivered to this
+    /// session while `network_on` was true (cleared on `Network.disable`).
+    pub(super) network_seen_ids:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// `Runtime.RemoteObjectId` handles minted for this session.
+    pub(super) owned_objects: std::collections::HashSet<String>,
+    /// Per-session `Input.setIgnoreInputEvents` handle.
+    pub(super) ignore_input_events: bool,
+    /// Per-session `Performance.enable` state and `timeDomain`.
+    pub(super) perf_enabled: bool,
+    pub(super) perf_time_domain: String,
     /// Page-level `Target.setAutoAttach` state for worker child targets.
     pub(super) page_auto_attach: bool,
     pub(super) page_auto_attach_wait: bool,
@@ -263,6 +549,16 @@ impl SessionSlot {
             flat: true,
             screencast_on: false,
             bindings: std::collections::HashSet::new(),
+            next_init_script_id: 1,
+            blocked_urls: Vec::new(),
+            extra_headers: HashMap::new(),
+            network_seen_ids: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
+            owned_objects: std::collections::HashSet::new(),
+            ignore_input_events: false,
+            perf_enabled: false,
+            perf_time_domain: "timeTicks".to_string(),
             page_auto_attach: false,
             page_auto_attach_wait: false,
             page_auto_attach_flatten: true,
@@ -334,10 +630,7 @@ impl Hub {
     /// sessions to close, override cleanups for detached sessions on surviving
     /// pages, and the frames owed to other sockets — a page websocket on one
     /// of those pages — once the lock is up.
-    pub(super) fn close_client(
-        &mut self,
-        client: u64,
-    ) -> (Vec<String>, Vec<(String, bool, bool)>, Spill) {
+    pub(super) fn close_client(&mut self, client: u64) -> (Vec<String>, Vec<DetachCleanup>, Spill) {
         self.clients.remove(&client);
         if self
             .recording
@@ -368,7 +661,7 @@ impl Hub {
             })
             .collect();
         let closed_engines = self.close_pages(&owned, client, &mut out);
-        cleanups.retain(|(eng, _, _)| !closed_engines.contains(eng));
+        cleanups.retain(|c| !closed_engines.contains(&c.engine));
         (closed_engines, cleanups, std::mem::take(&mut out.spill))
     }
 
@@ -478,12 +771,123 @@ impl Hub {
     /// was attached on hears `Target.detachedFromTarget` for that one; the
     /// rest go with it, unannounced — as in Chrome. Returns `(engine_session,
     /// clear_locale, clear_timezone)` cleanups to apply once the hub lock drops.
+    pub(super) fn check_object_ids(
+        &self,
+        session: &str,
+        params: &serde_json::Value,
+    ) -> Result<(), Failure> {
+        let mut refs: Vec<&str> = Vec::new();
+        for key in ["objectId", "promiseObjectId", "prototypeObjectId"] {
+            if let Some(oid) = params.get(key).and_then(serde_json::Value::as_str) {
+                if !oid.is_empty() {
+                    refs.push(oid);
+                }
+            }
+        }
+        if let Some(args) = params
+            .get("arguments")
+            .and_then(serde_json::Value::as_array)
+        {
+            for arg in args {
+                if let Some(oid) = arg.get("objectId").and_then(serde_json::Value::as_str) {
+                    if !oid.is_empty() {
+                        refs.push(oid);
+                    }
+                }
+            }
+        }
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let Some(slot) = self.sessions.get(session) else {
+            return Err(Failure::UnknownSession);
+        };
+        let target_id = slot.attached.id();
+        for oid in refs {
+            if slot.owned_objects.contains(oid) {
+                continue;
+            }
+            let owned_by_peer = self.sessions.values().any(|other| {
+                other.id != session && other.on(target_id) && other.owned_objects.contains(oid)
+            });
+            if owned_by_peer {
+                return Err(Failure::from("Could not find object with given id"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn effective_extra_headers(&self, target: &str) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for slot in self.sessions.values() {
+            if slot.on(target) {
+                for (k, v) in &slot.extra_headers {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn record_object_ids_in_out(&mut self, session: &str, out: &Out) {
+        for frame in &out.frames {
+            if !frame.contains("\"objectId\"") {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(frame) {
+                if let Some(res) = parsed.get("result") {
+                    self.record_object_ids(session, res);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_object_ids(&mut self, session: &str, value: &serde_json::Value) {
+        fn walk(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if let Some(oid) = map.get("objectId").and_then(serde_json::Value::as_str) {
+                        if !oid.is_empty() {
+                            out.insert(oid.to_string());
+                        }
+                    }
+                    for child in map.values() {
+                        walk(child, out);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr {
+                        walk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(slot) = self.sessions.get_mut(session) {
+            walk(value, &mut slot.owned_objects);
+        }
+    }
+
+    pub(super) fn effective_blocked_urls(&self, target_id: &str) -> Vec<String> {
+        let mut union = Vec::new();
+        for slot in self.sessions.values() {
+            if slot.on(target_id) && slot.network_on {
+                for pat in &slot.blocked_urls {
+                    if !union.contains(pat) {
+                        union.push(pat.clone());
+                    }
+                }
+            }
+        }
+        union
+    }
+
     pub(super) fn detach(
         &mut self,
         session: &str,
         local: u64,
         out: &mut Out,
-    ) -> Vec<(String, bool, bool)> {
+    ) -> Vec<DetachCleanup> {
         let Some(slot) = self.sessions.remove(session) else {
             return Vec::new();
         };
@@ -531,28 +935,100 @@ impl Hub {
             }) {
                 self.recording = None;
             }
-            if !gone.owns_locale_override && !gone.owns_timezone_override {
-                continue;
-            }
             let target = match &gone.attached {
-                Attached::Page(tid) | Attached::Tab(tid) => tid.as_str(),
+                Attached::Page(tid) | Attached::Tab(tid) => tid.clone(),
                 Attached::Browser(_) | Attached::Worker(_) => continue,
             };
-            let Some(page) = self.pages.get(target) else {
+            if !self.pages.contains_key(&target) {
                 continue;
-            };
+            }
             let clear_locale = gone.owns_locale_override
                 && !self
                     .sessions
                     .values()
-                    .any(|s| s.on(target) && s.owns_locale_override);
+                    .any(|s| s.on(&target) && s.owns_locale_override);
             let clear_tz = gone.owns_timezone_override
                 && !self
                     .sessions
                     .values()
-                    .any(|s| s.on(target) && s.owns_timezone_override);
-            if clear_locale || clear_tz {
-                cleanups.push((page.engine_session.clone(), clear_locale, clear_tz));
+                    .any(|s| s.on(&target) && s.owns_timezone_override);
+            let still_fetch = self.sessions.values().any(|s| s.on(&target) && s.fetch_on);
+            let still_ignore_input = self
+                .sessions
+                .values()
+                .any(|s| s.on(&target) && s.ignore_input_events);
+            let mut remove_bindings = Vec::new();
+            for bname in &gone.bindings {
+                let still_bound = self
+                    .sessions
+                    .values()
+                    .any(|s| s.on(&target) && s.bindings.contains(bname));
+                if !still_bound {
+                    remove_bindings.push(bname.clone());
+                }
+            }
+            let blocked_urls = if gone.network_on && !gone.blocked_urls.is_empty() {
+                Some(self.effective_blocked_urls(&target))
+            } else {
+                None
+            };
+            let extra_headers = if !gone.extra_headers.is_empty() {
+                Some(self.effective_extra_headers(&target))
+            } else {
+                None
+            };
+            let mut remove_init_scripts = Vec::new();
+            let mut disarm_fetch = false;
+            let mut pending_fetch = None;
+            let engine = {
+                let page = self.pages.get_mut(&target).expect("checked above");
+                page.ignore_input_events = still_ignore_input;
+                if let Some(ref hdrs) = extra_headers {
+                    page.extra_headers = hdrs.clone();
+                }
+                page.init_scripts.retain(|(owner, _, eng_id, _)| {
+                    if owner == &gone.id {
+                        remove_init_scripts.push(eng_id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                page.init_worlds.retain(|(owner, _, _)| owner != &gone.id);
+                for bname in &remove_bindings {
+                    let bident = format!("__binding:{bname}");
+                    page.bindings.remove(bname);
+                    page.init_scripts
+                        .retain(|(_, _, eng_id, _)| eng_id != &bident);
+                    remove_init_scripts.push(bident);
+                }
+                if gone.fetch_on && !still_fetch {
+                    if let Some(fslot) = page.fetch.take() {
+                        disarm_fetch = true;
+                        pending_fetch = Some(fslot.pending);
+                    }
+                }
+                page.engine_session.clone()
+            };
+            if clear_locale
+                || clear_tz
+                || !remove_init_scripts.is_empty()
+                || !remove_bindings.is_empty()
+                || disarm_fetch
+                || blocked_urls.is_some()
+                || extra_headers.is_some()
+            {
+                cleanups.push(DetachCleanup {
+                    engine,
+                    clear_locale,
+                    clear_tz,
+                    remove_init_scripts,
+                    remove_bindings,
+                    disarm_fetch,
+                    pending_fetch,
+                    blocked_urls,
+                    extra_headers,
+                });
             }
         }
         cleanups

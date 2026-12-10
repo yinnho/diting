@@ -51,9 +51,12 @@ fn cookie_matches_url(cookie: &CookieInfo, url: &Url) -> bool {
 }
 
 fn to_cdp_cookie(c: &CookieInfo) -> Value {
-    let (expires, session) = match c.expires {
-        Some(ts) if ts > 0 => (ts as f64, false),
-        _ => (-1.0, true),
+    let (expires, session) = match c.expires_f64 {
+        Some(ts) if ts.is_finite() && ts > 0.0 => (ts, false),
+        _ => match c.expires {
+            Some(ts) if ts > 0 => (ts as f64, false),
+            _ => (-1.0, true),
+        },
     };
     let same_site = if c.same_site.is_empty() {
         "Lax"
@@ -74,11 +77,11 @@ fn to_cdp_cookie(c: &CookieInfo) -> Value {
     })
 }
 
-fn now_secs() -> i64 {
+fn now_f64() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 fn apply_cookies(
@@ -86,7 +89,8 @@ fn apply_cookies(
     cookies: Vec<CookieInfo>,
     fallback_url: &str,
 ) {
-    let now = now_secs();
+    let now = now_f64();
+    let max_exp = now + diting::diting_net::cookies::MAX_COOKIE_LIFETIME_SECS as f64;
     let parsed_fallback = Url::parse(fallback_url).ok();
     let mut to_set = Vec::with_capacity(cookies.len());
     for mut c in cookies {
@@ -100,10 +104,18 @@ fn apply_cookies(
         if c.path.is_empty() {
             c.path = "/".to_string();
         }
-        if let Some(exp) = c.expires {
-            if exp > 0 && exp <= now {
+        let effective_exp = c
+            .expires_f64
+            .filter(|e| e.is_finite())
+            .or_else(|| c.expires.map(|e| e as f64));
+        if let Some(exp) = effective_exp {
+            if exp > 0.0 && exp <= now {
                 jar.delete_cookies_filtered(&c.name, &c.domain, Some(&c.path));
                 continue;
+            }
+            if exp > max_exp {
+                c.expires_f64 = Some(max_exp);
+                c.expires = Some(max_exp.floor() as i64);
             }
         }
         to_set.push(c);

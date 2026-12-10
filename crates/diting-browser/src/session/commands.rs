@@ -683,6 +683,12 @@ pub struct SessionNavResponse {
     /// emitted strictly after `Page.frameNavigated`, never racing ahead of it).
     #[serde(skip)]
     pub post_load_same_doc: Option<(String, SameDocumentKind)>,
+    /// True when one or more child `<iframe>` subdocument fetches are still in
+    /// flight at the end of `NavigateCdp` (e.g. paused under `Fetch.enable`),
+    /// so the CDP bridge should defer `Page.loadEventFired` / `load` lifecycle
+    /// until the subframe completes.
+    #[serde(skip)]
+    pub has_inflight_iframes: bool,
 }
 
 #[derive(Debug, Serialize)]

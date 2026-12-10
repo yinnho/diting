@@ -28,10 +28,13 @@ pub(super) async fn navigate(
             ("frameId", Kind::Text),
         ],
     )?;
+    let referrer = super::params::optional_string(params, "referrer")?
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if url::Url::parse(url.trim()).is_err() {
         return Err(Failure::from("Cannot navigate to invalid URL"));
     }
-    let (mut out, reply) = load(hub, session, url).await?;
+    let (mut out, reply) = load(hub, session, url, referrer.as_deref()).await?;
     out.frames.push(ok(id, Some(session), reply));
     Ok(out)
 }
@@ -49,7 +52,7 @@ pub(super) async fn reload(
         let hub = hub.lock().await;
         page_of(&hub, session)?.url.clone()
     };
-    let (mut out, _) = load(hub, session, &url).await?;
+    let (mut out, _) = load(hub, session, &url, None).await?;
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)
 }
@@ -59,13 +62,32 @@ pub(super) async fn reload(
 /// `errorText` when it is not. Chrome's `errorText` is a `net::` error code;
 /// the engine's navigation failures are spelled out and not sorted into
 /// kinds, so the reply says what the engine said.
-async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), Failure> {
-    let (engine, pre_target_id) = {
+async fn load(
+    hub: SharedHub,
+    session: &str,
+    url: &str,
+    referrer: Option<&str>,
+) -> Result<(Out, Value), Failure> {
+    let (engine, pre_target_id, base_extra_headers) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
-        (page.engine_session.clone(), page.target_id.clone())
+        (
+            page.engine_session.clone(),
+            page.target_id.clone(),
+            page.extra_headers.clone(),
+        )
     };
     super::trace::maybe_harvest_page_profiler(&hub, &pre_target_id).await;
+    if let Some(ref_val) = referrer {
+        let mut merged = base_extra_headers;
+        merged.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+        merged.insert("Referer".to_string(), ref_val.to_string());
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::ExtraHeaders { headers: merged },
+            reply,
+        })
+        .await;
+    }
     let (nav, rows, failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.to_string(),
@@ -81,6 +103,22 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
                 Vec::new(),
             ),
         };
+    if referrer.is_some() {
+        let restored = {
+            let guard = hub.lock().await;
+            guard
+                .pages
+                .get(&pre_target_id)
+                .map(|p| p.extra_headers.clone())
+        };
+        if let Some(headers) = restored {
+            let _ = send_command(&engine, |reply| SessionCommand::Page {
+                op: crate::session::PageOp::ExtraHeaders { headers },
+                reply,
+            })
+            .await;
+        }
+    }
     let hub_shared = hub.clone();
     let is_error_doc = nav.is_err()
         && (url.starts_with("http://") || url.starts_with("https://"))
@@ -118,12 +156,21 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
     {
         let page = page_of_mut(&mut hub, session)?;
         page.loader += 1;
+        page.deferred_load_loader = None;
         if let Ok(resp) = &nav {
             page.url = resp.url.clone();
             page.unreachable_url = None;
             page.title = resp.title.clone().unwrap_or_default();
             renew_worlds(page);
             page.v8_inspector = None;
+            crate::session::pause_eval::clear_pause_handle(&page.engine_session);
+            if let Ok(mut pk) = page.pause_kind.lock() {
+                *pk = None;
+            }
+            page.resumed_notify.notify_waiters();
+            if resp.has_inflight_iframes {
+                page.deferred_load_loader = Some(page.loader);
+            }
         } else if let Some((ref unreachable, ref err_text)) = err_doc_info {
             page.url = "chrome-error://chromewebdata/".to_string();
             page.unreachable_url = Some(unreachable.clone());
@@ -237,9 +284,10 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
 /// cursor is. Chrome numbers the entries with opaque ids; ours are the
 /// positions, which is all a client needs to come back.
 pub(super) async fn navigation_history(hub: SharedHub, session: &str) -> Result<Value, Failure> {
-    let engine = {
+    let (engine, base) = {
         let hub = hub.lock().await;
-        page_of(&hub, session)?.engine_session.clone()
+        let page = page_of(&hub, session)?;
+        (page.engine_session.clone(), page.history_id_base)
     };
     let (entries, index) =
         send_command(&engine, |reply| SessionCommand::NavigationHistory { reply })
@@ -250,7 +298,7 @@ pub(super) async fn navigation_history(hub: SharedHub, session: &str) -> Result<
         .enumerate()
         .map(|(position, url)| {
             json!({
-                "id": position,
+                "id": base + position as i64,
                 "url": url,
                 "userTypedURL": url,
                 "title": "",
@@ -270,14 +318,15 @@ pub(super) async fn navigate_to_entry(
     params: &Value,
 ) -> Result<Out, Failure> {
     let entry = integer(params, "entryId")?;
-    if entry < 0 {
+    let (engine, base) = {
+        let hub = hub.lock().await;
+        let page = page_of(&hub, session)?;
+        (page.engine_session.clone(), page.history_id_base)
+    };
+    if entry < base {
         return Err(invalid("No entry with passed id"));
     }
-    let engine = {
-        let hub = hub.lock().await;
-        page_of(&hub, session)?.engine_session.clone()
-    };
-    let index = entry as usize;
+    let index = (entry - base) as usize;
     let (nav, rows, failure, calls) = match send_command(&engine, |reply| {
         SessionCommand::NavigateHistoryCdp { index, reply }
     })
@@ -503,33 +552,35 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
         "Page.lifecycleEvent",
         || lifecycle_of("DOMContentLoaded"),
     );
-    to_sessions(
-        hub,
-        out,
-        local,
-        frame_id,
-        page_on,
-        "Page.loadEventFired",
-        || json!({ "timestamp": now }),
-    );
-    to_sessions(
-        hub,
-        out,
-        local,
-        frame_id,
-        lifecycle_on,
-        "Page.lifecycleEvent",
-        || lifecycle_of("load"),
-    );
-    to_sessions(
-        hub,
-        out,
-        local,
-        frame_id,
-        page_on,
-        "Page.frameStoppedLoading",
-        || json!({ "frameId": frame_id }),
-    );
+    if page.deferred_load_loader != Some(page.loader) {
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            page_on,
+            "Page.loadEventFired",
+            || json!({ "timestamp": now }),
+        );
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            lifecycle_on,
+            "Page.lifecycleEvent",
+            || lifecycle_of("load"),
+        );
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            page_on,
+            "Page.frameStoppedLoading",
+            || json!({ "frameId": frame_id }),
+        );
+    }
     let info = info_of(hub, page);
     for (&watcher, slot) in &hub.clients {
         if slot.discover {
@@ -640,33 +691,35 @@ fn error_doc_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
         "Page.lifecycleEvent",
         || lifecycle_of("DOMContentLoaded"),
     );
-    to_sessions(
-        hub,
-        out,
-        local,
-        frame_id,
-        page_on,
-        "Page.loadEventFired",
-        || json!({ "timestamp": now }),
-    );
-    to_sessions(
-        hub,
-        out,
-        local,
-        frame_id,
-        lifecycle_on,
-        "Page.lifecycleEvent",
-        || lifecycle_of("load"),
-    );
-    to_sessions(
-        hub,
-        out,
-        local,
-        frame_id,
-        page_on,
-        "Page.frameStoppedLoading",
-        || json!({ "frameId": frame_id }),
-    );
+    if page.deferred_load_loader != Some(page.loader) {
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            page_on,
+            "Page.loadEventFired",
+            || json!({ "timestamp": now }),
+        );
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            lifecycle_on,
+            "Page.lifecycleEvent",
+            || lifecycle_of("load"),
+        );
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            page_on,
+            "Page.frameStoppedLoading",
+            || json!({ "frameId": frame_id }),
+        );
+    }
     let info = info_of(hub, page);
     for (&watcher, slot) in &hub.clients {
         if slot.discover {
@@ -680,6 +733,51 @@ fn error_doc_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
             );
         }
     }
+}
+
+/// Emit the deferred `Page.loadEventFired`, `Page.lifecycleEvent("load")`, and
+/// `Page.frameStoppedLoading` once a navigation's pending child iframe finishes.
+pub(super) fn emit_deferred_load(hub: &mut Hub, target_id: &str, local: u64, out: &mut Out) {
+    let loader = {
+        let Some(page) = hub.pages.get_mut(target_id) else {
+            return;
+        };
+        if page.deferred_load_loader != Some(page.loader) {
+            return;
+        }
+        page.deferred_load_loader = None;
+        loader_of(page)
+    };
+    let now = now_secs();
+    let page_on = |slot: &SessionSlot| slot.page_on;
+    let lifecycle_on = |slot: &SessionSlot| slot.page_on && slot.lifecycle_on;
+    to_sessions(
+        hub,
+        out,
+        local,
+        target_id,
+        page_on,
+        "Page.loadEventFired",
+        || json!({ "timestamp": now }),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        target_id,
+        lifecycle_on,
+        "Page.lifecycleEvent",
+        || lifecycle(target_id, &loader, "load", now),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        target_id,
+        page_on,
+        "Page.frameStoppedLoading",
+        || json!({ "frameId": target_id }),
+    );
 }
 
 /// Perform a script-triggered navigation (`window.open(url, '_self')`,

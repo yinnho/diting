@@ -96,9 +96,8 @@ fn parse_cookie_param(raw: &Value) -> Result<CookieInfo, Failure> {
         .unwrap_or_else(|| parsed_url.as_ref().is_some_and(|u| u.scheme() == "https"));
     let http_only = optional_boolean(raw, "httpOnly")?.unwrap_or(false);
     let same_site = optional_string(raw, "sameSite")?.unwrap_or("").to_string();
-    let expires = optional_number(raw, "expires")?
-        .filter(|e| e.is_finite() && *e >= 0.0)
-        .map(|e| e.floor() as i64);
+    let raw_expires = optional_number(raw, "expires")?.filter(|e| e.is_finite() && *e >= 0.0);
+    let expires = raw_expires.map(|e| e.floor() as i64);
     Ok(CookieInfo {
         name,
         value,
@@ -108,6 +107,7 @@ fn parse_cookie_param(raw: &Value) -> Result<CookieInfo, Failure> {
         http_only,
         same_site,
         expires,
+        expires_f64: raw_expires,
     })
 }
 
@@ -222,7 +222,8 @@ pub(super) async fn handle(
         let (engine, ids) = {
             let mut guard = hub.lock().await;
             let page = page_of_mut(&mut guard, session)?;
-            let ids = page.object_groups.remove(group).unwrap_or_default();
+            let key = format!("{session}:{group}");
+            let ids = page.object_groups.remove(&key).unwrap_or_default();
             (page.engine_session.clone(), ids)
         };
         for object_id in ids {
@@ -447,8 +448,14 @@ pub(super) async fn handle(
                         })
                     });
                     page.bindings.insert(name.to_string(), (ctx_id, eff_name));
-                    page.init_scripts.retain(|(id, _)| id != &ident);
-                    page.init_scripts.push((ident.clone(), source.clone()));
+                    page.init_scripts
+                        .retain(|(_, _, eng_id, _)| eng_id != &ident);
+                    page.init_scripts.push((
+                        String::new(),
+                        ident.clone(),
+                        ident.clone(),
+                        source.clone(),
+                    ));
                 }
             }
             send_command(&engine, |reply| SessionCommand::Page {
@@ -478,7 +485,8 @@ pub(super) async fn handle(
                 if !still {
                     if let Ok(page) = page_of_mut(&mut guard, session) {
                         page.bindings.remove(name);
-                        page.init_scripts.retain(|(id, _)| id != &ident);
+                        page.init_scripts
+                            .retain(|(_, _, eng_id, _)| eng_id != &ident);
                     }
                 }
                 still
@@ -965,6 +973,54 @@ pub(super) async fn handle(
             )
         }
         "Performance.getMetrics" => {
+            let (perf_enabled, is_paused) = {
+                let guard = hub.lock().await;
+                let enabled = guard
+                    .sessions
+                    .get(session)
+                    .map(|s| s.perf_enabled)
+                    .unwrap_or(false);
+                let paused = page_of(&guard, session)
+                    .ok()
+                    .and_then(|p| p.v8_inspector.as_ref())
+                    .is_some_and(|(_, p)| p.load(std::sync::atomic::Ordering::SeqCst));
+                (enabled, paused)
+            };
+            if !perf_enabled {
+                return Ok(Out::from_frames(vec![ok(
+                    id,
+                    Some(session),
+                    json!({ "metrics": [] }),
+                )]));
+            }
+            if is_paused {
+                let frames_count = {
+                    let guard = hub.lock().await;
+                    page_of(&guard, session)
+                        .map(|p| (p.child_frames.len() + 1) as f64)
+                        .unwrap_or(1.0)
+                };
+                let metrics = json!([
+                    { "name": "Timestamp", "value": now_secs() },
+                    { "name": "Documents", "value": 1.0 },
+                    { "name": "Frames", "value": frames_count },
+                    { "name": "JSEventListeners", "value": 0.0 },
+                    { "name": "Nodes", "value": 1.0 },
+                    { "name": "LayoutCount", "value": 1.0 },
+                    { "name": "RecalcStyleCount", "value": 1.0 },
+                    { "name": "LayoutDuration", "value": 0.0 },
+                    { "name": "RecalcStyleDuration", "value": 0.0 },
+                    { "name": "ScriptDuration", "value": 0.0 },
+                    { "name": "TaskDuration", "value": 0.0 },
+                    { "name": "JSHeapUsedSize", "value": 0.0 },
+                    { "name": "JSHeapTotalSize", "value": 0.0 }
+                ]);
+                return Ok(Out::from_frames(vec![ok(
+                    id,
+                    Some(session),
+                    json!({ "metrics": metrics }),
+                )]));
+            }
             let (outcome, _, calls, write_nav) =
                 send_command(&engine, |reply| SessionCommand::EvalRemote {
                     script: "(function(){\
@@ -1004,7 +1060,7 @@ pub(super) async fn handle(
                 { "name": "LayoutDuration", "value": 0.0 },
                 { "name": "RecalcStyleDuration", "value": 0.0 },
                 { "name": "ScriptDuration", "value": 0.0 },
-                { "name": "TaskDuration", "value": m["now"].as_f64().unwrap_or(0.0) },
+                { "name": "TaskDuration", "value": m["now"].as_f64().unwrap_or(0.0).max(0.0) },
                 { "name": "JSHeapUsedSize", "value": m["jsUsed"].as_f64().unwrap_or(0.0) },
                 { "name": "JSHeapTotalSize", "value": m["jsTotal"].as_f64().unwrap_or(0.0) }
             ]);

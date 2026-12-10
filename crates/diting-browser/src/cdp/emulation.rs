@@ -167,17 +167,9 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
                 .collect();
             Ok(PageOp::BlockedUrls { urls })
         }
-        "Network.setExtraHTTPHeaders" => {
-            let sent = optional(params, "headers", Value::as_object)?.ok_or_else(invalid_params)?;
-            let headers: HashMap<String, String> = sent
-                .iter()
-                .map(|(name, value)| Ok((name.clone(), header_value(value)?)))
-                .collect::<Result<_, Failure>>()?;
-            for (name, value) in &headers {
-                check_header(name, value)?;
-            }
-            Ok(PageOp::ExtraHeaders { headers })
-        }
+        "Network.setExtraHTTPHeaders" => Ok(PageOp::ExtraHeaders {
+            headers: parse_extra_headers(params)?,
+        }),
         "Network.setCacheDisabled" => {
             let disabled = boolean(params, "cacheDisabled")?;
             Ok(PageOp::CacheDisabled { disabled })
@@ -630,6 +622,18 @@ fn device_metrics_op(params: &Value) -> Result<EmulateOp, Failure> {
 }
 
 /// A header value is a string, whatever its name — and is read first.
+pub(super) fn parse_extra_headers(params: &Value) -> Result<HashMap<String, String>, Failure> {
+    let sent = optional(params, "headers", Value::as_object)?.ok_or_else(invalid_params)?;
+    let headers: HashMap<String, String> = sent
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), header_value(value)?)))
+        .collect::<Result<_, Failure>>()?;
+    for (name, value) in &headers {
+        check_header(name, value)?;
+    }
+    Ok(headers)
+}
+
 fn header_value(value: &Value) -> Result<String, Failure> {
     value
         .as_str()

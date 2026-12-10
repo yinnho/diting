@@ -402,7 +402,13 @@ async fn dispatch_method(
     };
     match (route, session) {
         (2, Some(session)) => workers::dispatch(hub, client, id, session, method, params).await,
-        (1, Some(session)) => page_method(hub, id, session, method, params).await,
+        (1, Some(session)) => {
+            let res = page_method(hub.clone(), id, session, method, params).await;
+            if let Ok(ref out) = res {
+                hub.lock().await.record_object_ids_in_out(session, out);
+            }
+            res
+        }
         _ => target::browser_method(hub, client, id, session, method, params).await,
     }
 }
@@ -419,6 +425,53 @@ async fn page_method(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
+    // During an instrumentation pause (`beforeScriptExecution`), Chromium only
+    // services IO-lane commands (Debugger.*/Profiler.*, Performance.getMetrics,
+    // Fetch.*, Page.close/stopLoading); ordinary Main-lane commands wait until
+    // `Debugger.resumed`.
+    let is_io_lane = method.starts_with("Debugger.")
+        || method.starts_with("Profiler.")
+        || method.starts_with("Fetch.")
+        || method.starts_with("Target.")
+        || method.starts_with("Browser.")
+        || matches!(
+            method,
+            "Performance.getMetrics"
+                | "Page.close"
+                | "Page.stopLoading"
+                | "Page.handleJavaScriptDialog"
+                | "Runtime.setAsyncCallStackDepth"
+                | "IO.read"
+                | "IO.close"
+        );
+    if !is_io_lane {
+        loop {
+            let wait_for = {
+                let guard = hub.lock().await;
+                let Ok(page) = page_of(&guard, session) else {
+                    break;
+                };
+                let is_instr = page
+                    .pause_kind
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| *g == Some(hub::PauseKind::Instrumentation));
+                if is_instr {
+                    Some(page.resumed_notify.clone())
+                } else {
+                    None
+                }
+            };
+            let Some(notify) = wait_for else {
+                break;
+            };
+            notify.notified().await;
+        }
+    }
+    {
+        let guard = hub.lock().await;
+        guard.check_object_ids(session, params)?;
+    }
     let on = Some(session);
     match method {
         "Page.getFrameTree" => {
@@ -452,13 +505,28 @@ async fn page_method(
         "Page.enable"
         | "Page.disable"
         | "Page.setLifecycleEventsEnabled"
-        | "Log.enable"
         | "Log.disable"
         | "Audits.disable" => target::page_switch(hub.clone(), id, session, method, params).await,
         "Audits.enable" => {
-            let mut out = target::page_switch(hub.clone(), id, session, method, params).await?;
-            inspector_extra::emit_quirks_audit_if_needed(&hub, session, &mut out).await;
+            let mut out = Out::default();
+            let already = {
+                let mut guard = hub.lock().await;
+                let slot = guard
+                    .sessions
+                    .get_mut(session)
+                    .ok_or(Failure::UnknownSession)?;
+                let prev = slot.audits_on;
+                slot.audits_on = true;
+                prev
+            };
+            if !already {
+                inspector_extra::emit_quirks_audit_if_needed(&hub, session, &mut out).await;
+            }
+            out.frames.push(ok(id, on, json!({})));
             Ok(out)
+        }
+        "Performance.enable" | "Performance.disable" | "Performance.setTimeDomain" => {
+            inspector_extra::handle_performance(hub, id, session, method, params).await
         }
         "Page.createIsolatedWorld" => target::create_world(hub.clone(), id, session, params).await,
         "Runtime.enable" => target::runtime_enable(hub.clone(), id, session).await,
@@ -515,16 +583,20 @@ async fn page_method(
             )?;
             let max_total = params::optional_integer(params, "maxTotalBufferSize")?;
             let max_res = params::optional_integer(params, "maxResourceBufferSize")?;
-            let engine = {
+            let (engine, blocked_urls) = {
                 let mut guard = hub.lock().await;
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.network_on = true;
                     slot.max_total_buffer_size = max_total;
                     slot.max_resource_buffer_size = max_res;
                 }
-                page_of(&guard, session)
+                let info = page_of(&guard, session)
                     .ok()
-                    .map(|p| p.engine_session.clone())
+                    .map(|p| (p.engine_session.clone(), p.target_id.clone()));
+                match info {
+                    Some((eng, tid)) => (Some(eng), Some(guard.effective_blocked_urls(&tid))),
+                    None => (None, None),
+                }
             };
             if let Some(engine) = engine {
                 let _ = send_command(&engine, |reply| SessionCommand::Page {
@@ -532,6 +604,13 @@ async fn page_method(
                     reply,
                 })
                 .await;
+                if let Some(urls) = blocked_urls {
+                    let _ = send_command(&engine, |reply| SessionCommand::Page {
+                        op: crate::session::PageOp::BlockedUrls { urls },
+                        reply,
+                    })
+                    .await;
+                }
             }
             Ok(ack(id, session))
         }
@@ -548,10 +627,27 @@ async fn page_method(
             Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
         "Network.disable" => {
-            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
-                slot.network_on = false;
-                slot.max_total_buffer_size = None;
-                slot.max_resource_buffer_size = None;
+            let sync_blocked = {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.network_on = false;
+                    slot.max_total_buffer_size = None;
+                    slot.max_resource_buffer_size = None;
+                    if let Ok(mut seen) = slot.network_seen_ids.lock() {
+                        seen.clear();
+                    }
+                }
+                page_of(&guard, session)
+                    .ok()
+                    .map(|p| (p.engine_session.clone(), p.target_id.clone()))
+                    .map(|(eng, tid)| (eng, guard.effective_blocked_urls(&tid)))
+            };
+            if let Some((engine, urls)) = sync_blocked {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: crate::session::PageOp::BlockedUrls { urls },
+                    reply,
+                })
+                .await;
             }
             Ok(ack(id, session))
         }
@@ -625,23 +721,8 @@ async fn page_method(
     }
 }
 
-/// Restore page-level locale/timezone overrides owned by sessions that just
-/// detached, once the hub lock has been dropped.
-pub(super) async fn apply_detach_emulation_cleanups(cleanups: Vec<(String, bool, bool)>) {
-    for (engine, clear_locale, clear_tz) in cleanups {
-        if clear_locale {
-            let _ =
-                emulation::emulate_run(&engine, "Emulation.setLocaleOverride", &json!({})).await;
-        }
-        if clear_tz {
-            let _ = emulation::emulate_run(
-                &engine,
-                "Emulation.setTimezoneOverride",
-                &json!({ "timezoneId": "" }),
-            )
-            .await;
-        }
-    }
+async fn apply_detach_emulation_cleanups(cleanups: Vec<hub::DetachCleanup>) {
+    hub::apply_detach_cleanups(cleanups).await;
 }
 
 /// Invalidate cached frontend/backend DOM node tables after `document.open()`
@@ -712,7 +793,6 @@ const PAGE_CHANNEL: &[&str] = &[
 const STATELESS: &[&str] = &[
     "Inspector.enable",
     "Inspector.disable",
-    "Performance.enable",
     "Performance.disable",
     "Page.bringToFront",
     "CSS.disable",
@@ -727,7 +807,11 @@ async fn runtime_forward(
     params: &Value,
 ) -> Result<Out, Failure> {
     let mut out = Out::default();
-    let result = forward(hub, session, method, params, &mut out).await?;
+    let result = forward(hub.clone(), session, method, params, &mut out).await?;
+    {
+        let mut guard = hub.lock().await;
+        guard.record_object_ids(session, &result);
+    }
     out.frames.push(ok(id, Some(session), result));
     Ok(out)
 }
@@ -786,7 +870,10 @@ async fn forward(
             None
         };
         let child_init_scripts = if child_frame.is_some() {
-            page.init_scripts.clone()
+            page.init_scripts
+                .iter()
+                .map(|(_, _, eng_id, src)| (eng_id.clone(), src.clone()))
+                .collect()
         } else {
             Vec::new()
         };
@@ -893,7 +980,7 @@ async fn forward(
                 if let Ok(page) = page_of_mut(&mut hub, session) {
                     if let Some(group) = group {
                         page.object_groups
-                            .entry(group.to_string())
+                            .entry(format!("{session}:{group}"))
                             .or_default()
                             .push(oid.to_string());
                     }
@@ -973,7 +1060,7 @@ async fn forward(
                 if let Ok(page) = page_of_mut(&mut hub, session) {
                     if let Some(group) = group {
                         page.object_groups
-                            .entry(group.to_string())
+                            .entry(format!("{session}:{group}"))
                             .or_default()
                             .push(oid.to_string());
                     }
@@ -1024,6 +1111,15 @@ async fn forward(
     // script runs as an `EvalRemote` on the session thread.
     if method.starts_with("Input.") {
         let script = runtime::input_script(method, &params)?;
+        let ignored = {
+            let guard = hub.lock().await;
+            page_of(&guard, session)
+                .map(|p| p.ignore_input_events)
+                .unwrap_or(false)
+        };
+        if ignored && method != "Input.insertText" {
+            return Ok(json!({}));
+        }
         if let Some(script) = script {
             let (value, side) = runtime::input_run(&engine, &script).await?;
             if let Some(side) = side {
@@ -1038,6 +1134,39 @@ async fn forward(
     // The seven `Emulation.*` setters — params become an `EmulateOp`
     // here, the session thread pins the page state.
     if method.starts_with("Emulation.") || method == "Network.setUserAgentOverride" {
+        if method == "Emulation.setLocaleOverride" {
+            let active = params
+                .get("locale")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if active {
+                let guard = hub.lock().await;
+                let conflict = guard
+                    .sessions
+                    .values()
+                    .any(|s| s.id != session && s.on(&frame_id) && s.owns_locale_override);
+                if conflict {
+                    return Err(Failure::from(
+                        "Another locale override is already in effect",
+                    ));
+                }
+            }
+        } else if method == "Emulation.setTimezoneOverride" {
+            let active = params
+                .get("timezoneId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if active {
+                let guard = hub.lock().await;
+                let conflict = guard
+                    .sessions
+                    .values()
+                    .any(|s| s.id != session && s.on(&frame_id) && s.owns_timezone_override);
+                if conflict {
+                    return Err(Failure::from("Timezone override is already in effect"));
+                }
+            }
+        }
         let res = emulation::emulate_run(&engine, method, &params).await?;
         if method == "Emulation.setLocaleOverride" {
             let active = params
@@ -1058,8 +1187,6 @@ async fn forward(
         }
         return Ok(res);
     }
-    // The last page-level commands on the IR: init-script registry,
-    // blocked URLs, extra headers — and the layout-metrics read.
     if matches!(
         method,
         "Page.addScriptToEvaluateOnNewDocument"
@@ -1067,47 +1194,8 @@ async fn forward(
             | "Network.setBlockedURLs"
             | "Network.setExtraHTTPHeaders"
     ) {
-        let res = emulation::page_run(&engine, method, &params).await?;
-        if method == "Page.addScriptToEvaluateOnNewDocument" {
-            if let (Some(ident), Some(src)) = (
-                res.get("identifier").and_then(Value::as_str),
-                params.get("source").and_then(Value::as_str),
-            ) {
-                let world_name = params
-                    .get("worldName")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    if !src.is_empty() {
-                        page.init_scripts.push((ident.to_string(), src.to_string()));
-                    }
-                    if let Some(wn) = world_name {
-                        page.init_worlds.push((ident.to_string(), wn));
-                    }
-                }
-            }
-        } else if method == "Page.removeScriptToEvaluateOnNewDocument" {
-            if let Some(ident) = params.get("identifier").and_then(Value::as_str) {
-                let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    page.init_scripts.retain(|(id, _)| id != ident);
-                    page.init_worlds.retain(|(id, _)| id != ident);
-                }
-            }
-        } else if method == "Network.setExtraHTTPHeaders" {
-            if let Some(map) = params.get("headers").and_then(Value::as_object) {
-                let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    page.extra_headers = map
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect();
-                }
-            }
-        }
-        return Ok(res);
+        return hub::handle_page_registry_op(&hub, session, &frame_id, &engine, method, &params)
+            .await;
     }
     if method == "Page.getLayoutMetrics" {
         return emulation::metrics_run(&engine).await;

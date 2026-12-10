@@ -735,6 +735,7 @@ async fn create_target(
         bindings: std::collections::HashMap::new(),
         init_scripts: Vec::new(),
         init_worlds: Vec::new(),
+        history_id_base: super::hub::alloc_history_id_base(),
         compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
         object_frames: std::collections::HashMap::new(),
@@ -754,6 +755,11 @@ async fn create_target(
         pending_xhr_hints: std::sync::Mutex::new(std::collections::VecDeque::new()),
         push_tx: None,
         mime_type: "text/html".to_string(),
+        deferred_load_loader: None,
+        pause_kind: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        paused_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        resumed_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        log_entries: std::sync::Mutex::new(Vec::new()),
     };
     let mut page = page;
     page.push_tx =
@@ -1436,7 +1442,7 @@ pub(super) fn renew_worlds(page: &mut PageSlot) {
         world.id = page.next_ctx;
         page.next_ctx += 1;
     }
-    let init_worlds: Vec<String> = page.init_worlds.iter().map(|(_, w)| w.clone()).collect();
+    let init_worlds: Vec<String> = page.init_worlds.iter().map(|(_, _, w)| w.clone()).collect();
     for wn in init_worlds {
         if !page
             .worlds

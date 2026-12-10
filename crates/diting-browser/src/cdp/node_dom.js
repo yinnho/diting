@@ -421,7 +421,8 @@
                     visibleKids.push(ch);
                 }
             }
-            var willEmitKids = !!(depth !== null && depth !== undefined && (depth === -1 || depth > 0) && node.childNodes);
+            var singleTextChild = (type === 1 && visibleKids.length === 1 && visibleKids[0].nodeType === 3);
+            var willEmitKids = !!(depth !== null && depth !== undefined && (depth === -1 || depth > 0 || (depth === 0 && singleTextChild)) && node.childNodes);
             if (assignFront && sid && !hiddenWs) dom.markPub(sid, node, willEmitKids);
             var out = {
                 nodeId: nid,
@@ -484,7 +485,7 @@
                 out.shadowRootType = node.mode;
             }
             if (willEmitKids) {
-                var nextDepth = depth === -1 ? -1 : depth - 1;
+                var nextDepth = depth === -1 ? -1 : Math.max(0, depth - 1);
                 var children = [];
                 for (var c = 0; c < visibleKids.length; c++) {
                     children.push(dom.describeTree(visibleKids[c], frameId, nextDepth, pierce, assignFront, undefined, keepWs, sid));

@@ -102,14 +102,10 @@ impl SessionActor {
         if let Some(settled) = self.try_read_settled_await(await_id, return_by_value).await {
             return Some((settled, reply));
         }
-        // Flush same-document history updates ahead of console/binding events so
-        // `Page.navigatedWithinDocument` reaches clients before `Runtime.bindingCalled`.
-        if !self.console_subs.is_empty()
-            && !self.page.inner.has_pending_history_jump()
-            && !self.page.inner.has_pending_navigation()
-        {
-            self.follow_same_document_move();
-        }
+        // Flush pending page-initiated navigations/downloads and same-document
+        // history moves ahead of console/binding events so `Browser.downloadWillBegin`
+        // and `Page.navigatedWithinDocument` fire immediately while the promise stays parked.
+        self.follow_page_navigation().await;
         // Flush console / `Runtime.bindingCalled` and network events NOW so
         // clients waiting on a binding or fetch triggered by the async eval
         // hear them immediately while the promise stays parked.

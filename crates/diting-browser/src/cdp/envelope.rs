@@ -57,7 +57,15 @@ impl SocketDispatcher {
         results_tx: mpsc::UnboundedSender<Out>,
         text: String,
     ) {
-        let (lane, bypass, spawn_inline) = routing_hint(&text);
+        let (lane, bypass, spawn_inline, is_nav_supersede) = routing_hint(&text);
+        if is_nav_supersede {
+            let h = hub.clone();
+            let s = lane.clone().or_else(|| home.clone());
+            tokio::spawn(async move {
+                super::fetch::abort_pending_document_requests_for_session(&h, client, s.as_deref())
+                    .await;
+            });
+        }
         if bypass {
             tokio::spawn(async move {
                 let out = super::dispatch(hub, client, home.as_deref(), &text).await;
@@ -65,7 +73,8 @@ impl SocketDispatcher {
             });
             return;
         }
-        const MAX_LANES_PER_SOCKET: usize = 64;
+        self.lanes.retain(|_, tx| !tx.is_closed());
+        const MAX_LANES_PER_SOCKET: usize = 512;
         if !self.lanes.contains_key(&lane) && self.lanes.len() >= MAX_LANES_PER_SOCKET {
             // Cap persistent lane tasks per socket so a flood of unknown
             // sessionIds cannot grow memory/tasks without bound.
@@ -75,23 +84,80 @@ impl SocketDispatcher {
             });
             return;
         }
+        let lane_key = lane.clone();
         let tx = self.lanes.entry(lane).or_insert_with(|| {
             let (tx, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
             tokio::spawn(async move {
-                while let Some((frame, inline)) = rx.recv().await {
+                loop {
+                    let next =
+                        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                            .await
+                        {
+                            Ok(Some(item)) => item,
+                            Ok(None) => break,
+                            Err(_) => {
+                                if let Some(sid) = lane_key.as_deref() {
+                                    if !hub.lock().await.sessions.contains_key(sid) {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                    let (frame, inline) = next;
                     if inline {
                         let h = hub.clone();
                         let h_home = home.clone();
                         let rtx = results_tx.clone();
-                        tokio::spawn(async move {
-                            let out = super::dispatch(h, client, h_home.as_deref(), &frame).await;
-                            let _ = rtx.send(out);
-                        });
+                        let (enq_tx, enq_rx) = tokio::sync::oneshot::channel();
+                        tokio::spawn(crate::session::pause_eval::ENQUEUED_SIGNAL.scope(
+                            std::sync::Mutex::new(Some(enq_tx)),
+                            async move {
+                                let out =
+                                    super::dispatch(h, client, h_home.as_deref(), &frame).await;
+                                let _ = rtx.send(out);
+                            },
+                        ));
+                        let _ = enq_rx.await;
                     } else {
-                        let out =
-                            super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
-                        if results_tx.send(out).is_err() {
-                            break;
+                        let session_lookup = lane_key.as_deref().or(home.as_deref());
+                        let pause_notify = if let Some(sid) = session_lookup {
+                            let guard = hub.lock().await;
+                            super::page_of(&guard, sid)
+                                .ok()
+                                .map(|p| p.paused_notify.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(notify) = pause_notify {
+                            let h = hub.clone();
+                            let h_home = home.clone();
+                            let mut fut = Box::pin(async move {
+                                super::dispatch(h, client, h_home.as_deref(), &frame).await
+                            });
+                            let paused_sig = notify.notified();
+                            tokio::pin!(paused_sig);
+                            tokio::select! {
+                                biased;
+                                out = &mut fut => {
+                                    if results_tx.send(out).is_err() {
+                                        break;
+                                    }
+                                }
+                                () = &mut paused_sig => {
+                                    let rtx = results_tx.clone();
+                                    tokio::spawn(async move {
+                                        let out = fut.await;
+                                        let _ = rtx.send(out);
+                                    });
+                                }
+                            }
+                        } else {
+                            let out =
+                                super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
+                            if results_tx.send(out).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -102,9 +168,9 @@ impl SocketDispatcher {
     }
 }
 
-fn routing_hint(text: &str) -> (Option<String>, bool, bool) {
+fn routing_hint(text: &str) -> (Option<String>, bool, bool, bool) {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return (None, false, false);
+        return (None, false, false, false);
     };
     let session = val
         .get("sessionId")
@@ -113,7 +179,7 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool) {
         .map(str::to_string);
     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("Tracing.") {
-        return (Some("__tracing__".to_string()), false, false);
+        return (Some("__tracing__".to_string()), false, false, false);
     }
     let spawn_inline = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn")
         && val
@@ -121,6 +187,7 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool) {
             .and_then(|p| p.get("awaitPromise"))
             .and_then(Value::as_bool)
             == Some(true);
+    let is_nav_supersede = matches!(method, "Page.navigate" | "Page.reload");
     let bypass = matches!(
         method,
         "Fetch.continueRequest"
@@ -135,6 +202,8 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool) {
             | "IO.close"
             | "Page.handleJavaScriptDialog"
             | "Page.close"
+            | "Page.stopLoading"
+            | "Performance.getMetrics"
             | "Target.closeTarget"
             | "Target.disposeBrowserContext"
             | "Browser.close"
@@ -142,7 +211,7 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool) {
     ) || method.starts_with("Debugger.")
         || method.starts_with("Profiler.")
         || method == "Runtime.setAsyncCallStackDepth";
-    (session, bypass, spawn_inline)
+    (session, bypass, spawn_inline, is_nav_supersede)
 }
 
 /// A frame as read.
