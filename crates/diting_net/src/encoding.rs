@@ -123,6 +123,8 @@ pub fn decode_devtools_body(bytes: &[u8], content_type: Option<&str>) -> Option<
         || mime == "image/svg+xml"
     {
         Some(DevtoolsFamily::Utf8)
+    } else if mime == "text/vtt" {
+        None
     } else if mime.starts_with("text/") {
         Some(DevtoolsFamily::Plain)
     } else {

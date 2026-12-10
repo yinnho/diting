@@ -6,9 +6,7 @@ use std::collections::HashMap;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{
-    deliver, dialog, download, event, fetch, frames, info_of, new_id, Failure, HOME_PREFIX,
-};
+use super::{deliver, dialog, download, fetch, frames, info_of, new_id, Failure, HOME_PREFIX};
 
 /// Everything the bridge remembers, under one lock: the open sockets, the
 /// pages, and the sessions attached to either.
@@ -27,6 +25,8 @@ pub(super) struct Hub {
     /// Per-browserContext cookie jars so pages in separate
     /// `Target.createBrowserContext` contexts never share cookies.
     pub(super) context_jars: HashMap<String, std::sync::Arc<diting::diting_net::CookieJar>>,
+    /// Per-browserContext proxy URL set by `Target.createBrowserContext({ proxyServer })`.
+    pub(super) context_proxies: HashMap<String, String>,
     /// CDP session id → session. Ids are minted here and mean nothing on
     /// another socket.
     pub(super) sessions: HashMap<String, SessionSlot>,
@@ -44,6 +44,12 @@ pub(super) struct Hub {
     pub(super) self_ref: Option<std::sync::Weak<tokio::sync::Mutex<Hub>>>,
     /// `(opener_target_id, js_popup_id) -> child_target_id` for `window.open` popups.
     pub(super) popup_targets: HashMap<(String, String), String>,
+    /// Currently foreground/active page target id (for `document.visibilityState`
+    /// and `Page.screencastVisibilityChanged`), plus MRU activation stack.
+    pub(super) active_target: Option<String>,
+    pub(super) activation_order: Vec<String>,
+    /// DedicatedWorker CDP targets (`target_id -> WorkerSlot`).
+    pub(super) workers: HashMap<String, super::workers::WorkerSlot>,
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -71,6 +77,7 @@ pub(super) struct PageSlot {
     pub(super) unreachable_url: Option<String>,
     pub(super) opener_id: Option<String>,
     pub(super) opener_frame_id: Option<String>,
+    pub(super) can_access_opener: bool,
     pub(super) pending_popup_url: Option<String>,
     pub(super) title: String,
     pub(super) loader: u64,
@@ -99,7 +106,7 @@ pub(super) struct PageSlot {
     pub(super) dom_next: i64,
     pub(super) worlds: Vec<World>,
     pub(super) child_frames: Vec<frames::ChildFrame>,
-    pub(super) bindings: HashMap<String, Option<String>>,
+    pub(super) bindings: HashMap<String, (Option<i64>, Option<String>)>,
     pub(super) init_scripts: Vec<(String, String)>,
     pub(super) init_worlds: Vec<(String, String)>,
     pub(super) compiled_scripts: HashMap<String, String>,
@@ -147,12 +154,16 @@ pub(super) enum Attached {
     Browser(String),
     Tab(String),
     Page(String),
+    Worker(String),
 }
 
 impl Attached {
     pub(super) fn id(&self) -> &str {
         match self {
-            Attached::Browser(id) | Attached::Tab(id) | Attached::Page(id) => id,
+            Attached::Browser(id)
+            | Attached::Tab(id)
+            | Attached::Page(id)
+            | Attached::Worker(id) => id,
         }
     }
 }
@@ -205,6 +216,15 @@ pub(super) struct SessionSlot {
     /// Whether this session uses flattened (`sessionId`) framing; `false`
     /// wraps events in `Target.receivedMessageFromTarget`.
     pub(super) flat: bool,
+    /// `Page.startScreencast` active on this session.
+    pub(super) screencast_on: bool,
+    /// `Runtime.addBinding` names owned by this session.
+    pub(super) bindings: std::collections::HashSet<String>,
+    /// Page-level `Target.setAutoAttach` state for worker child targets.
+    pub(super) page_auto_attach: bool,
+    pub(super) page_auto_attach_wait: bool,
+    pub(super) page_auto_attach_flatten: bool,
+    pub(super) page_auto_attach_worker: bool,
 }
 
 impl SessionSlot {
@@ -241,6 +261,12 @@ impl SessionSlot {
             dom_doc_published: false,
             dom_gen: 1,
             flat: true,
+            screencast_on: false,
+            bindings: std::collections::HashSet::new(),
+            page_auto_attach: false,
+            page_auto_attach_wait: false,
+            page_auto_attach_flatten: true,
+            page_auto_attach_worker: true,
         }
     }
 
@@ -296,7 +322,7 @@ impl Hub {
         let home = page.map(|target| {
             let mut slot =
                 SessionSlot::new(client, Attached::Page(target.clone()), None, false, true);
-            let id = format!("{HOME_PREFIX}{target}");
+            let id = format!("{HOME_PREFIX}{client}:{target}");
             slot.id = id.clone();
             self.sessions.insert(id.clone(), slot);
             id
@@ -331,21 +357,25 @@ impl Hub {
         for session in sessions {
             cleanups.extend(self.detach(&session, client, &mut out));
         }
-        let owned = self.owned(client);
+        let owned: Vec<String> = self
+            .owned(client)
+            .into_iter()
+            .filter(|tid| {
+                !self
+                    .sessions
+                    .values()
+                    .any(|s| s.on(tid) && !s.home && s.client != client)
+            })
+            .collect();
         let closed_engines = self.close_pages(&owned, client, &mut out);
         cleanups.retain(|(eng, _, _)| !closed_engines.contains(eng));
         (closed_engines, cleanups, std::mem::take(&mut out.spill))
     }
 
-    /// Whether a socket may name a page: it created the page, or the
-    /// session it speaks through is attached to that page.
-    pub(super) fn owns(&self, client: u64, session: Option<&str>, target: &str) -> bool {
-        self.pages
-            .get(target)
-            .is_some_and(|page| page.owner == client || page.owner == 0)
-            || session
-                .and_then(|session| self.sessions.get(session))
-                .is_some_and(|slot| slot.on(target))
+    /// Whether a socket may name a page: any browser/page client on this
+    /// shared browser instance can inspect, attach to, or close live pages.
+    pub(super) fn owns(&self, _client: u64, _session: Option<&str>, target: &str) -> bool {
+        self.pages.contains_key(target)
     }
 
     pub(super) fn owned(&self, client: u64) -> Vec<String> {
@@ -362,10 +392,6 @@ impl Hub {
             .get(&client)
             .map(|slot| (slot.discover, slot.auto_attach, slot.wait_debugger))
             .unwrap_or((false, false, false))
-    }
-
-    pub(super) fn discovering(&self, client: u64) -> bool {
-        self.clients.get(&client).is_some_and(|slot| slot.discover)
     }
 
     /// The level a session's own events are written on: its socket, and the
@@ -399,6 +425,23 @@ impl Hub {
         waiting: bool,
         out: &mut Out,
     ) -> Result<String, Failure> {
+        self.attach_page_from(target, client, client, parent, auto, waiting, out)
+    }
+
+    // Separate `local` (command origin) and `client` (target session owner) ids are
+    // required so cross-client auto-attach delivers `Target.attachedToTarget` on the
+    // right socket while keeping ownership checks scoped to `client`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attach_page_from(
+        &mut self,
+        target: &str,
+        local: u64,
+        client: u64,
+        parent: Option<&str>,
+        auto: bool,
+        waiting: bool,
+        out: &mut Out,
+    ) -> Result<String, Failure> {
         self.pages
             .get(target)
             .filter(|_| self.owns(client, parent, target))
@@ -416,15 +459,18 @@ impl Hub {
         self.sessions.insert(id.clone(), slot);
         // The session is in when the page is described: it says `attached`.
         let info = info_of(self, &self.pages[target]);
-        out.frames.push(event(
-            level.as_deref(),
+        deliver(
+            self,
+            out,
+            local,
+            (client, level),
             "Target.attachedToTarget",
             json!({
                 "sessionId": id,
                 "waitingForDebugger": waiting,
                 "targetInfo": info,
             }),
-        ));
+        );
         Ok(id)
     }
 
@@ -490,7 +536,7 @@ impl Hub {
             }
             let target = match &gone.attached {
                 Attached::Page(tid) | Attached::Tab(tid) => tid.as_str(),
-                Attached::Browser(_) => continue,
+                Attached::Browser(_) | Attached::Worker(_) => continue,
             };
             let Some(page) = self.pages.get(target) else {
                 continue;
@@ -525,10 +571,24 @@ impl Hub {
         out: &mut Out,
     ) -> Vec<String> {
         let mut engine = Vec::new();
+        let mut closed_active = false;
         for target in targets {
+            super::workers::destroy_page_workers(self, target, local, out);
             let Some(page) = self.pages.remove(target) else {
                 continue;
             };
+            if self.active_target.as_deref() == Some(target.as_str()) {
+                self.active_target = None;
+                closed_active = true;
+            }
+            self.activation_order.retain(|id| id != target);
+            // Clear live `openerId` on popups created by this target while
+            // retaining `openerFrameId` (Chromium FrameTreeNode DevTools attribution).
+            for child in self.pages.values_mut() {
+                if child.opener_id.as_deref() == Some(target.as_str()) {
+                    child.opener_id = None;
+                }
+            }
             engine.push(page.engine_session.clone());
             let sessions: Vec<SessionSlot> = self
                 .sessions
@@ -594,6 +654,34 @@ impl Hub {
                     "Target.targetDestroyed",
                     json!({ "targetId": page.target_id }),
                 );
+            }
+        }
+        if closed_active {
+            let next_opt = self
+                .activation_order
+                .iter()
+                .rev()
+                .find(|id| self.pages.contains_key(*id))
+                .cloned()
+                .or_else(|| self.pages.keys().next().cloned());
+            if let Some(next_id) = next_opt {
+                self.active_target = Some(next_id.clone());
+                let screencasts: Vec<(u64, Option<String>)> = self
+                    .sessions
+                    .values()
+                    .filter(|slot| slot.on(&next_id) && slot.screencast_on)
+                    .map(|slot| (slot.client, self.level(Some(slot.id.as_str()))))
+                    .collect();
+                for to in screencasts {
+                    deliver(
+                        self,
+                        out,
+                        local,
+                        to,
+                        "Page.screencastVisibilityChanged",
+                        json!({ "visible": true }),
+                    );
+                }
             }
         }
         engine

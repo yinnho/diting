@@ -187,6 +187,14 @@ pub enum PageOp {
     Offline {
         offline: bool,
     },
+    /// Enable parser-time image/media/track fetches for CDP Network observation.
+    FetchParserMedia {
+        enabled: bool,
+    },
+    /// Per-browserContext proxy server URL (`Target.createBrowserContext({ proxyServer })`).
+    ProxyServer {
+        proxy: Option<String>,
+    },
     ResetNavigationHistory,
     CommitErrorDocument {
         unreachable_url: String,

@@ -112,6 +112,8 @@ pub fn priority(rt: ResourceType) -> &'static str {
         | ResourceType::ModuleScript
         | ResourceType::CorsScript
         | ResourceType::CorsScriptCredentials
+        | ResourceType::Media
+        | ResourceType::TextTrack
         | ResourceType::Fetch => "u=1, i",
     }
 }

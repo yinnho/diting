@@ -98,7 +98,64 @@ pub(super) async fn follow(
                         page_side::page_side_frames(&mut hub_guard, 0, &target, &side, &mut out);
                     }
                     SessionEvent::Network(row) => {
-                        network_frames(&hub_guard, 0, &hub_guard.pages[&target], &[*row], &mut out);
+                        if matches!(
+                            row.failure,
+                            Some(diting::diting_net::NetFailure::UnsafePort)
+                        ) && !hub_guard.pages[&target].announced.contains(&row.request_id)
+                        {
+                            let fetch_tx = hub_guard.pages[&target]
+                                .fetch
+                                .as_ref()
+                                .map(|f| f.tx.clone());
+                            if let Some(tx) = fetch_tx {
+                                let req_id = row.request_id.clone();
+                                let req_url = row.url.clone();
+                                let req_method = row.method.clone();
+                                let req_headers = row.headers.clone();
+                                let req_type = row.resource_type.clone();
+                                drop(hub_guard);
+                                let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                                let req = diting::diting_js::ops::InterceptedRequest {
+                                    url: req_url,
+                                    method: req_method,
+                                    headers: req_headers,
+                                    post_data: None,
+                                    resource_type: req_type,
+                                    request_id: req_id,
+                                    response_status: None,
+                                    response_headers: None,
+                                    response_body: None,
+                                    resolver: res_tx,
+                                };
+                                if tx.send(req).is_ok() {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(5),
+                                        res_rx,
+                                    )
+                                    .await;
+                                }
+                                let hub_guard = hub.lock().await;
+                                if let Some(page) = hub_guard.pages.get(&target) {
+                                    network_frames(&hub_guard, 0, page, &[*row], &mut out);
+                                }
+                            } else {
+                                network_frames(
+                                    &hub_guard,
+                                    0,
+                                    &hub_guard.pages[&target],
+                                    &[*row],
+                                    &mut out,
+                                );
+                            }
+                        } else {
+                            network_frames(
+                                &hub_guard,
+                                0,
+                                &hub_guard.pages[&target],
+                                &[*row],
+                                &mut out,
+                            );
+                        }
                     }
                     SessionEvent::Download(dl) => {
                         super::download::on_download(

@@ -150,6 +150,12 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
         .values()
         .any(|slot| slot.on(&target_id) && slot.audits_on);
     let mut out = Out::default();
+    if nav.is_ok() || err_doc_info.is_some() {
+        super::workers::destroy_page_workers(&mut hub, &target_id, local, &mut out);
+    }
+    // Pre-absorb `__diting_xhr_hint` console signals before emitting network
+    // frames so parser-time `XMLHttpRequest` rows report `type: "XHR"`.
+    absorb_xhr_hints(&hub, &target_id, &calls);
     // The requests come before the navigation: Playwright looks for the
     // document's request when `frameNavigated` arrives.
     super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
@@ -310,6 +316,7 @@ pub(super) async fn navigate_to_entry(
     let target_id = page_of(&hub, session)?.target_id.clone();
     let url = page_of(&hub, session)?.url.clone();
     let mut out = Out::default();
+    absorb_xhr_hints(&hub, &target_id, &calls);
     super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
     if same_document {
         same_document_events(
@@ -523,15 +530,18 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
         "Page.frameStoppedLoading",
         || json!({ "frameId": frame_id }),
     );
-    if hub.discovering(page.owner) {
-        deliver(
-            hub,
-            out,
-            local,
-            (page.owner, None),
-            "Target.targetInfoChanged",
-            json!({ "targetInfo": info_of(hub, page) }),
-        );
+    let info = info_of(hub, page);
+    for (&watcher, slot) in &hub.clients {
+        if slot.discover {
+            deliver(
+                hub,
+                out,
+                local,
+                (watcher, None),
+                "Target.targetInfoChanged",
+                json!({ "targetInfo": info }),
+            );
+        }
     }
 }
 
@@ -657,15 +667,18 @@ fn error_doc_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
         "Page.frameStoppedLoading",
         || json!({ "frameId": frame_id }),
     );
-    if hub.discovering(page.owner) {
-        deliver(
-            hub,
-            out,
-            local,
-            (page.owner, None),
-            "Target.targetInfoChanged",
-            json!({ "targetInfo": info_of(hub, page) }),
-        );
+    let info = info_of(hub, page);
+    for (&watcher, slot) in &hub.clients {
+        if slot.discover {
+            deliver(
+                hub,
+                out,
+                local,
+                (watcher, None),
+                "Target.targetInfoChanged",
+                json!({ "targetInfo": info }),
+            );
+        }
     }
 }
 
@@ -734,5 +747,39 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
     }
     if committed {
         super::trace::maybe_start_page_profiler(&hub, &target_id).await;
+    }
+}
+
+/// Extract `__diting_xhr_hint` entries from navigation console records before
+/// emitting `Network.*` frames so parser-time XHR rows classify as `"XHR"`.
+fn absorb_xhr_hints(hub: &Hub, target_id: &str, calls: &[(String, String, String)]) {
+    let Some(page) = hub.pages.get(target_id) else {
+        return;
+    };
+    let Ok(mut q) = page.pending_xhr_hints.lock() else {
+        return;
+    };
+    for (level, text, _) in calls {
+        if level != "debug" {
+            continue;
+        }
+        let Some(raw) = text.strip_prefix(super::page_side::CDP_EVENT_PREFIX) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if parsed.get("method").and_then(Value::as_str) != Some("__diting_xhr_hint") {
+            continue;
+        }
+        if let (Some(url), Some(m)) = (
+            parsed.pointer("/params/url").and_then(Value::as_str),
+            parsed.pointer("/params/method").and_then(Value::as_str),
+        ) {
+            if q.len() >= 128 {
+                q.pop_front();
+            }
+            q.push_back((url.to_string(), m.to_ascii_uppercase()));
+        }
     }
 }

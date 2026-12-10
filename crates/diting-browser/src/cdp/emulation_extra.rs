@@ -357,9 +357,35 @@ pub(super) async fn handle_page(
         "Page.startScreencast" => {
             let _fmt = optional_string(params, "format")?;
             let _q = optional_number(params, "quality")?;
+            let mut out = Out::default();
+            {
+                let mut guard = hub.lock().await;
+                let target_id = page_of(&guard, session)?.target_id.clone();
+                let visible = guard.active_target.is_none()
+                    || guard.active_target.as_deref() == Some(target_id.as_str());
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.screencast_on = true;
+                }
+                let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
+                let level = guard.level(Some(session));
+                super::deliver(
+                    &guard,
+                    &mut out,
+                    local,
+                    (local, level),
+                    "Page.screencastVisibilityChanged",
+                    json!({ "visible": visible }),
+                );
+            }
+            out.frames.push(ok(id, on, json!({})));
+            Ok(out)
+        }
+        "Page.stopScreencast" => {
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.screencast_on = false;
+            }
             Ok(ack(id, session))
         }
-        "Page.stopScreencast" => Ok(ack(id, session)),
         "Page.screencastFrameAck" => {
             let _sid = number(params, "sessionId")?;
             Ok(ack(id, session))
@@ -644,7 +670,7 @@ pub(super) async fn drain_file_chooser_events(hub: &SharedHub, session: &str, ou
 /// `Browser.setPermission`, `Browser.resetPermissions`.
 pub(super) async fn handle_browser_permissions(
     hub: SharedHub,
-    client: u64,
+    _client: u64,
     id: &Value,
     session: Option<&str>,
     method: &str,
@@ -678,7 +704,6 @@ pub(super) async fn handle_browser_permissions(
                 let engines: Vec<String> = guard
                     .pages
                     .values()
-                    .filter(|p| p.owner == client || p.owner == 0)
                     .map(|p| p.engine_session.clone())
                     .collect();
                 (engines, map_json)
@@ -707,7 +732,6 @@ pub(super) async fn handle_browser_permissions(
                 let engines: Vec<String> = guard
                     .pages
                     .values()
-                    .filter(|p| p.owner == client || p.owner == 0)
                     .map(|p| p.engine_session.clone())
                     .collect();
                 (engines, map_json)
@@ -723,7 +747,6 @@ pub(super) async fn handle_browser_permissions(
                 let engines: Vec<String> = guard
                     .pages
                     .values()
-                    .filter(|p| p.owner == client || p.owner == 0)
                     .map(|p| p.engine_session.clone())
                     .collect();
                 (engines, "{}".to_string())

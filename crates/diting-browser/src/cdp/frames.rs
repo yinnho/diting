@@ -555,19 +555,22 @@ const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds |
         var bag = Object.create(null);\
         var bound = Object.create(null);\
         var bi = globalThis.__diting_builtins;\
+        var isAllowed = function(p) {\
+            if (globalThis.__diting_bindings && globalThis.__diting_bindings[p]) return true;\
+            return bi ? bi.has(p) : (p in globalThis);\
+        };\
         var proxy;\
         proxy = new Proxy(bag, {\
             has: function(t, p) {\
                 if (p === Symbol.unscopables || p === 'eval') return false;\
                 if (p === 'window' || p === 'self' || p === 'globalThis') return true;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return true;\
-                if (bi ? bi.has(p) : (p in globalThis)) return true;\
-                return false;\
+                return isAllowed(p);\
             },\
             get: function(t, p) {\
                 if (p === 'window' || p === 'self' || p === 'globalThis') return proxy;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];\
-                if (bi && !bi.has(p)) return undefined;\
+                if (!isAllowed(p)) return undefined;\
                 var v = Reflect.get(globalThis, p, globalThis);\
                 if (typeof v === 'function' && !('prototype' in v)) {\
                     return bound[p] || (bound[p] = v.bind(globalThis));\
@@ -579,7 +582,7 @@ const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds |
             defineProperty: function(t, p, d) { return Reflect.defineProperty(t, p, d); },\
             getOwnPropertyDescriptor: function(t, p) {\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return Object.getOwnPropertyDescriptor(t, p);\
-                if (bi && !bi.has(p)) return undefined;\
+                if (!isAllowed(p)) return undefined;\
                 return Object.getOwnPropertyDescriptor(globalThis, p);\
             }\
         });\

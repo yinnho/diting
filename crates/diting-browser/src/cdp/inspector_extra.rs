@@ -556,3 +556,38 @@ pub(super) fn attach_tab(
     ));
     Ok(sid)
 }
+
+/// Evaluate a CDP `TargetFilter` array (`[{ type?, exclude? }, ...]`) for a
+/// target type (`"page"`, `"tab"`, etc.). When no filter is supplied, `"page"`
+/// is allowed and `"tab"` is excluded.
+pub(super) fn filter_allows(params: &Value, kind: &str) -> bool {
+    let Some(arr) = params.get("filter").and_then(Value::as_array) else {
+        return kind == "page";
+    };
+    if arr.is_empty() {
+        return kind == "page";
+    }
+    for entry in arr {
+        let t = entry.get("type").and_then(Value::as_str);
+        if t.is_none() || t == Some(kind) {
+            return entry.get("exclude").and_then(Value::as_bool) != Some(true);
+        }
+    }
+    false
+}
+
+/// Update `document.visibilityState` / `document.hidden` on an engine session
+/// to reflect foreground/background target activation.
+pub(super) async fn set_page_visibility(engine: &str, visible: bool) {
+    let state = if visible { "visible" } else { "hidden" };
+    let hidden = if visible { "false" } else { "true" };
+    let script = format!(
+        "(function(){{ try {{ Object.defineProperty(document, 'visibilityState', {{ value: '{state}', configurable: true, enumerable: true }}); Object.defineProperty(document, 'hidden', {{ value: {hidden}, configurable: true, enumerable: true }}); document.dispatchEvent(new Event('visibilitychange')); }} catch (e) {{}} }})()"
+    );
+    let _ = send_command(engine, |reply| SessionCommand::Eval {
+        script,
+        timeout_ms: Some(1000),
+        reply,
+    })
+    .await;
+}

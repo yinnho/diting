@@ -287,8 +287,22 @@ pub(super) fn network_frames(
         // The response frames below still go out: they carry what the pause
         // could not know.
         let already_announced = page.announced.contains(wire_id);
+        let is_proxy_connect_407 = row
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("proxy_connect_407"));
         for (hop_idx, (hop_url, hop_method, redirect_response)) in hops.into_iter().enumerate() {
             if already_announced && hop_idx == 0 {
+                if row.error.is_none() && row.status != 0 {
+                    send(
+                        "Network.requestWillBeSentExtraInfo",
+                        json!({
+                            "requestId": wire_id,
+                            "associatedCookies": [],
+                            "headers": headers(&row.headers),
+                        }),
+                    );
+                }
                 continue;
             }
             let mut req_obj = json!({
@@ -332,6 +346,34 @@ pub(super) fn network_frames(
             );
         }
         if row.error.is_some() || row.status == 0 {
+            if is_proxy_connect_407 {
+                send(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": wire_id,
+                        "loaderId": loader,
+                        "timestamp": row.timestamp,
+                        "type": kind,
+                        "response": {
+                            "url": &row.url,
+                            "status": 407,
+                            "statusText": "Proxy Authentication Required",
+                            "headers": {},
+                            "mimeType": "",
+                            "charset": "",
+                            "fromDiskCache": false,
+                            "fromServiceWorker": false,
+                            "fromPrefetchCache": false,
+                            "connectionReused": false,
+                            "connectionId": 0,
+                            "encodedDataLength": 0,
+                            "securityState": "unknown",
+                        },
+                        "hasExtraInfo": false,
+                        "frameId": target,
+                    }),
+                );
+            }
             let why = failed(row.failure.as_ref().unwrap_or(&NetFailure::Other));
             let error_text = if matches!(row.failure, None | Some(NetFailure::Other)) {
                 if kind != "Document" && row.url.trim().to_ascii_lowercase().starts_with("file:") {
@@ -444,26 +486,39 @@ pub(super) fn network_frames(
                 "resourceIPAddressSpace": "Local",
             }),
         );
-        if row.body_size > 0 {
+        if kind == "Script" && row.status >= 400 {
             send(
-                "Network.dataReceived",
+                "Network.loadingFailed",
                 json!({
                     "requestId": wire_id,
                     "timestamp": row.timestamp,
-                    "dataLength": row.body_size,
+                    "type": kind,
+                    "errorText": "net::ERR_ABORTED",
+                    "canceled": true,
+                }),
+            );
+        } else {
+            if row.body_size > 0 {
+                send(
+                    "Network.dataReceived",
+                    json!({
+                        "requestId": wire_id,
+                        "timestamp": row.timestamp,
+                        "dataLength": row.body_size,
+                        "encodedDataLength": row.body_size,
+                    }),
+                );
+            }
+            send(
+                "Network.loadingFinished",
+                json!({
+                    "requestId": wire_id,
+                    "timestamp": row.timestamp,
                     "encodedDataLength": row.body_size,
+                    "encodedBodyLength": row.body_size,
                 }),
             );
         }
-        send(
-            "Network.loadingFinished",
-            json!({
-                "requestId": wire_id,
-                "timestamp": row.timestamp,
-                "encodedDataLength": row.body_size,
-                "encodedBodyLength": row.body_size,
-            }),
-        );
         if row.status >= 400 {
             to_sessions(
                 hub,

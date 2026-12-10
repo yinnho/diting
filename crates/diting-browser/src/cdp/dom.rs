@@ -48,8 +48,10 @@ pub(super) fn handles(method: &str) -> bool {
             | "DOM.discardSearchResults"
             | "DOM.hideHighlight"
             | "DOM.highlightNode"
+            | "CSS.enable"
             | "CSS.getComputedStyleForNode"
             | "CSS.getInlineStylesForNode"
+            | "CSS.getMatchedStylesForNode"
             | "DOMSnapshot.captureSnapshot"
     )
 }
@@ -1085,6 +1087,95 @@ pub(super) async fn handle(
                     ];\
                     for (var j = 0; j < extra.length; j++) add(extra[j]);\
                     return {{ computedStyle: out, extraFields: {{ isAppearanceBase: false }}, __next: dom.reg.backendNext }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            let val = finish_dom_val(&hub, session, val).await?;
+            (val, side)
+        }
+        "CSS.enable" => {
+            let (frame_id, page_url) = {
+                let guard = hub.lock().await;
+                let p = super::page_of(&guard, session)?;
+                (p.target_id.clone(), p.url.clone())
+            };
+            let fid_lit = serde_json::to_string(&frame_id).unwrap_or_else(|_| "\"\"".into());
+            let url_lit = serde_json::to_string(&page_url).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "(function(){{\
+                    var out = [];\
+                    var nodes = document.querySelectorAll ? document.querySelectorAll('style,link[rel=\"stylesheet\"]') : [];\
+                    for (var i = 0; i < nodes.length; i++) {{\
+                        var el = nodes[i];\
+                        var isInline = el.tagName === 'STYLE';\
+                        var txt = isInline ? (el.textContent || '') : '';\
+                        var src = isInline ? {url_lit} : (el.href || el.getAttribute('href') || '');\
+                        out.push({{\
+                            styleSheetId: 'sheet-' + (i + 1),\
+                            frameId: {fid_lit},\
+                            sourceURL: src,\
+                            origin: 'regular',\
+                            title: el.getAttribute('title') || '',\
+                            disabled: !!el.disabled,\
+                            isInline: isInline,\
+                            isMutable: false,\
+                            isConstructed: false,\
+                            startLine: 0,\
+                            startColumn: 0,\
+                            length: txt.length,\
+                            endLine: 0,\
+                            endColumn: txt.length\
+                        }});\
+                    }}\
+                    return {{ sheets: out }};\
+                }})()"
+            );
+            let (val, side) = eval_dom(&engine, script, params).await?;
+            if let Some(sheets) = val.get("sheets").and_then(Value::as_array) {
+                let guard = hub.lock().await;
+                let level = guard.level(Some(session));
+                for header in sheets {
+                    super::deliver(
+                        &guard,
+                        &mut out,
+                        local,
+                        (local, level.clone()),
+                        "CSS.styleSheetAdded",
+                        json!({ "header": header }),
+                    );
+                }
+            }
+            (json!({}), side)
+        }
+        "CSS.getMatchedStylesForNode" => {
+            let node_id = integer(params, "nodeId")?;
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
+                    if (!node) return {{ {VERDICT}: 'noFront' }};\
+                    if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
+                    var st = node.style;\
+                    var props = [];\
+                    for (var i = 0; st && i < st.length; i++) {{\
+                        var n = st[i];\
+                        props.push({{\
+                            name: n,\
+                            value: st.getPropertyValue(n),\
+                            important: st.getPropertyPriority(n) === 'important'\
+                        }});\
+                    }}\
+                    return {{\
+                        inlineStyle: {{\
+                            cssProperties: props,\
+                            shorthandEntries: [],\
+                            cssText: node.getAttribute('style') || ''\
+                        }},\
+                        matchedCSSRules: [],\
+                        pseudoElements: [],\
+                        inherited: [],\
+                        __next: dom.reg.backendNext\
+                    }};\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;

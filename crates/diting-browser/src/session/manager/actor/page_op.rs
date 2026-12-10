@@ -99,6 +99,14 @@ impl SessionActor {
                 self.page.inner.set_offline(offline);
                 Ok(())
             }
+            PageOp::FetchParserMedia { enabled } => {
+                self.page.inner.fetch_parser_media = enabled;
+                Ok(())
+            }
+            PageOp::ProxyServer { proxy } => {
+                self.page.inner.proxy_url = proxy;
+                Ok(())
+            }
             PageOp::ResetNavigationHistory => {
                 let cur = self.page.url();
                 let js_len = self.page.inner.js.as_mut().and_then(|js| {

@@ -115,7 +115,6 @@ pub(super) async fn browser_method(
                 guard
                     .pages
                     .values()
-                    .filter(|p| p.owner == client || p.owner == 0)
                     .map(|p| p.engine_session.clone())
                     .collect()
             };
@@ -168,6 +167,14 @@ pub(super) async fn browser_method(
         "Target.createTarget" => create_target(hub.clone(), client, id, session, params).await,
         "Target.getBrowserContexts" => {
             let hub = hub.lock().await;
+            if session.is_some_and(|sid| {
+                matches!(
+                    hub.sessions.get(sid).map(|s| &s.attached),
+                    Some(Attached::Tab(_))
+                )
+            }) {
+                return Err(Failure::Refused("Not allowed".to_string()));
+            }
             let mut ids: Vec<&String> = hub.contexts.iter().collect();
             ids.sort();
             Ok(Out::from_frames(vec![ok(
@@ -179,7 +186,86 @@ pub(super) async fn browser_method(
                 }),
             )]))
         }
+        "Target.autoAttachRelated" => {
+            let hub = hub.lock().await;
+            if session.is_some_and(|sid| {
+                matches!(
+                    hub.sessions.get(sid).map(|s| &s.attached),
+                    Some(Attached::Tab(_) | Attached::Page(_))
+                )
+            }) {
+                return Err(Failure::Refused(
+                    "Target.autoAttachRelated is only supported on the Browser target".to_string(),
+                ));
+            }
+            let _target = string(params, "targetId")?;
+            let _wait = boolean(params, "waitForDebuggerOnStart")?;
+            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        }
+        "Target.activateTarget" => {
+            let raw_target = string(params, "targetId")?;
+            let target = raw_target.strip_prefix("tab-").unwrap_or(raw_target);
+            let mut out = Out::default();
+            let (prev_engine, next_engine) = {
+                let mut guard = hub.lock().await;
+                if !guard.pages.contains_key(target) {
+                    return Err(invalid("No target with given id found"));
+                }
+                let prev_id = guard.active_target.replace(target.to_string());
+                guard.activation_order.retain(|id| id != target);
+                guard.activation_order.push(target.to_string());
+                let prev_eng = prev_id.as_deref().filter(|p| *p != target).and_then(|p| {
+                    let sc: Vec<(u64, Option<String>)> = guard
+                        .sessions
+                        .values()
+                        .filter(|s| s.on(p) && s.screencast_on)
+                        .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
+                        .collect();
+                    for to in sc {
+                        super::deliver(
+                            &guard,
+                            &mut out,
+                            client,
+                            to,
+                            "Page.screencastVisibilityChanged",
+                            json!({ "visible": false }),
+                        );
+                    }
+                    guard.pages.get(p).map(|pg| pg.engine_session.clone())
+                });
+                let sc: Vec<(u64, Option<String>)> = guard
+                    .sessions
+                    .values()
+                    .filter(|s| s.on(target) && s.screencast_on)
+                    .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
+                    .collect();
+                for to in sc {
+                    super::deliver(
+                        &guard,
+                        &mut out,
+                        client,
+                        to,
+                        "Page.screencastVisibilityChanged",
+                        json!({ "visible": true }),
+                    );
+                }
+                let next_eng = guard.pages.get(target).map(|pg| pg.engine_session.clone());
+                (prev_eng, next_eng)
+            };
+            if let Some(eng) = prev_engine {
+                super::inspector_extra::set_page_visibility(&eng, false).await;
+            }
+            if let Some(eng) = next_engine {
+                super::inspector_extra::set_page_visibility(&eng, true).await;
+            }
+            out.frames.push(ok(id, session, json!({})));
+            Ok(out)
+        }
         "Target.createBrowserContext" => {
+            let proxy_server = optional_string(params, "proxyServer")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let mut hub = hub.lock().await;
             let context = new_id().to_uppercase();
             hub.contexts.insert(context.clone());
@@ -187,6 +273,9 @@ pub(super) async fn browser_method(
                 context.clone(),
                 std::sync::Arc::new(diting::diting_net::CookieJar::new()),
             );
+            if let Some(proxy) = proxy_server {
+                hub.context_proxies.insert(context.clone(), proxy);
+            }
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
@@ -206,6 +295,7 @@ pub(super) async fn browser_method(
                     )));
                 }
                 hub.context_jars.remove(context);
+                hub.context_proxies.remove(context);
                 // The context's pages go with it, each announced as closed.
                 let doomed: Vec<String> = hub
                     .pages
@@ -227,7 +317,8 @@ pub(super) async fn browser_method(
         }
         "Target.detachFromTarget" => detach(hub.clone(), client, id, session, params).await,
         "Target.closeTarget" => {
-            let target = string(params, "targetId")?;
+            let raw = string(params, "targetId")?;
+            let target = raw.strip_prefix("tab-").unwrap_or(raw);
             close_target(
                 hub.clone(),
                 client,
@@ -259,7 +350,7 @@ pub(super) async fn close_engine(_hub: SharedHub, sessions: Vec<String>) {
 /// `Target.setAutoAttach` at the browser level — a switch on the socket.
 /// On: every page the socket owns gets a session, unless one made the same
 /// way is still live. Off: the sessions it made are taken back.
-use super::inspector_extra::{attach_tab, tab_info_of};
+use super::inspector_extra::{attach_tab, filter_allows, set_page_visibility, tab_info_of};
 
 async fn set_auto_attach(
     hub: SharedHub,
@@ -270,51 +361,52 @@ async fn set_auto_attach(
 ) -> Result<Out, Failure> {
     let auto_attach = boolean(params, "autoAttach")?;
     let waiting = boolean(params, "waitForDebuggerOnStart")?;
-    if optional_boolean(params, "flatten")? == Some(false) {
-        return Err(invalid(
-            "Only flatten protocol is supported with browser level auto-attach",
-        ));
-    }
+    let flatten = optional_boolean(params, "flatten")?;
     let mut hub = hub.lock().await;
-    // Tab-level `Target.setAutoAttach`: attach the underlying page target!
+    // Tab-level `Target.setAutoAttach`: reconcile child page target against `filter`.
     if let Some(sid) = session {
         if let Some(Attached::Tab(page_target)) = hub.sessions.get(sid).map(|s| s.attached.clone())
         {
             let mut out = Out::default();
-            if auto_attach {
-                hub.attach_page(&page_target, client, Some(sid), true, waiting, &mut out)?;
+            if auto_attach && filter_allows(params, "page") {
+                let already = hub.sessions.values().any(|s| {
+                    s.client == client
+                        && s.parent.as_deref() == Some(sid)
+                        && matches!(&s.attached, Attached::Page(tid) if tid == &page_target)
+                });
+                if !already {
+                    hub.attach_page(&page_target, client, Some(sid), true, waiting, &mut out)?;
+                }
             }
             out.frames.push(ok(id, Some(sid), json!({})));
             return Ok(out);
         }
     }
-    let wants_tabs = params
-        .get("filter")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|entry| {
-                entry.get("type").and_then(Value::as_str) == Some("page")
-                    && entry.get("exclude").and_then(Value::as_bool) == Some(true)
-            })
-        });
+    if auto_attach && flatten != Some(true) {
+        return Err(invalid(
+            "Only flatten protocol is supported with browser level auto-attach",
+        ));
+    }
+    let allows_page = filter_allows(params, "page");
+    let allows_tab = filter_allows(params, "tab");
+    let wants_tabs = allows_tab && !allows_page;
     if let Some(slot) = hub.clients.get_mut(&client) {
-        slot.auto_attach = auto_attach;
+        slot.auto_attach = auto_attach && (allows_page || allows_tab);
         slot.auto_attach_tabs = wants_tabs;
         slot.wait_debugger = waiting;
     }
     let mut out = Out::default();
-    if auto_attach {
-        let fresh: Vec<String> =
-            hub.pages
-                .values()
-                .filter(|page| {
-                    (page.owner == client || page.owner == 0)
-                        && !hub.sessions.values().any(|slot| {
-                            slot.client == client && slot.auto && slot.on(&page.target_id)
-                        })
-                })
-                .map(|page| page.target_id.clone())
-                .collect();
+    if auto_attach && (allows_page || allows_tab) {
+        let fresh: Vec<String> = hub
+            .pages
+            .values()
+            .filter(|page| {
+                !hub.sessions
+                    .values()
+                    .any(|slot| slot.client == client && slot.auto && slot.on(&page.target_id))
+            })
+            .map(|page| page.target_id.clone())
+            .collect();
         for target in fresh {
             if wants_tabs {
                 // Already-existing targets are already running — Chrome sets
@@ -338,16 +430,6 @@ async fn set_auto_attach(
     }
     out.frames.push(ok(id, session, json!({})));
     Ok(out)
-}
-
-/// `Target.setAutoAttach` at a page level. Chrome attaches child targets —
-/// iframes, workers — this engine has none of: a frame is part of the
-/// page, not a target. The parameters are read the same way.
-pub(super) fn page_auto_attach(id: &Value, session: &str, params: &Value) -> Result<Out, Failure> {
-    boolean(params, "autoAttach")?;
-    boolean(params, "waitForDebuggerOnStart")?;
-    optional_boolean(params, "flatten")?;
-    Ok(super::ack(id, session))
 }
 
 /// `Target.setDiscoverTargets`: on, the socket hears `Target.targetCreated`
@@ -391,7 +473,6 @@ async fn set_discover(
         let created: Vec<String> = hub
             .pages
             .values()
-            .filter(|page| page.owner == client || page.owner == 0)
             .map(|page| {
                 event(
                     session,
@@ -437,6 +518,13 @@ fn target_info(
                     tab_info_of(page)
                 }
                 Attached::Browser(id) => browser_info(id),
+                Attached::Worker(id) => {
+                    let w = hub
+                        .workers
+                        .get(id)
+                        .ok_or_else(|| format!("no such target {id}"))?;
+                    super::workers::worker_info(w, true)
+                }
             },
             None => browser_info(browser_id()),
         },
@@ -537,7 +625,9 @@ async fn create_target(
         ],
     )?;
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
-    let context_jar = {
+    let background = optional_boolean(params, "background")?.unwrap_or(false);
+    let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
+    let (context_jar, context_proxy) = {
         let hub = hub.lock().await;
         if context != CONTEXT_ID && !hub.contexts.contains(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
@@ -546,22 +636,35 @@ async fn create_target(
                 "Failed to find browser context with id {context}"
             )));
         }
-        hub.context_jars.get(context).cloned()
+        (
+            hub.context_jars.get(context).cloned(),
+            hub.context_proxies.get(context).cloned(),
+        )
     };
-    let url = if url.is_empty() { "about:blank" } else { url };
+    let requested_url = if url.is_empty() { "about:blank" } else { url };
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create_with_cookie_jar(Some(url), context_jar)
+        mgr.create_with_cookie_jar(Some(requested_url), context_jar)
     };
     let nav = send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await;
-    let (url, title) = match nav {
+    let (mut url, title) = match nav {
         Ok(resp) => (resp.url, resp.title.unwrap_or_default()),
         Err(err) => {
             close_session_and_wait(&engine).await;
             return Err(session_msg(err).into());
         }
     };
+    if let Some(frag) = requested_url.strip_prefix("about:blank#") {
+        let frag_lit = serde_json::to_string(&format!("#{frag}")).unwrap_or_else(|_| "\"\"".into());
+        let _ = send_command(&engine, |reply| SessionCommand::Eval {
+            script: format!("try {{ location.hash = {frag_lit}; }} catch (e) {{}}"),
+            timeout_ms: Some(1000),
+            reply,
+        })
+        .await;
+        url = requested_url.to_string();
+    }
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::StoragePartition {
             partition: Some(format!("cdp:{client}:{context}")),
@@ -569,6 +672,13 @@ async fn create_target(
         reply,
     })
     .await;
+    if let Some(proxy) = context_proxy {
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::ProxyServer { proxy: Some(proxy) },
+            reply,
+        })
+        .await;
+    }
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_ti_natives".to_string(),
@@ -581,7 +691,7 @@ async fn create_target(
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_popup_hook".to_string(),
-            source: super::popup::POPUP_HOOK_JS.to_string(),
+            source: super::popup::hook_js(),
             run_immediately: true,
         },
         reply,
@@ -602,6 +712,7 @@ async fn create_target(
         unreachable_url: None,
         opener_id: None,
         opener_frame_id: None,
+        can_access_opener: false,
         pending_popup_url: None,
         title,
         loader: 1,
@@ -650,33 +761,105 @@ async fn create_target(
     let mut out = Out::default();
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
-    let (discover, auto_attach, waiting) = hub.flags(client);
-    let auto_attach_tabs = hub
+    let committed_real_url = !page.url.is_empty() && page.url != "about:blank";
+    let info = info_of(&hub, &page);
+    let discoverers: Vec<u64> = hub
         .clients
-        .get(&client)
-        .is_some_and(|slot| slot.auto_attach_tabs);
-    if discover {
-        out.frames.push(event(
-            session,
+        .iter()
+        .filter(|(_, slot)| slot.discover)
+        .map(|(cid, _)| *cid)
+        .collect();
+    for watcher in &discoverers {
+        let level = if *watcher == client {
+            session.map(str::to_string)
+        } else {
+            None
+        };
+        super::deliver(
+            &hub,
+            &mut out,
+            client,
+            (*watcher, level.clone()),
             "Target.targetCreated",
-            json!({ "targetInfo": info_of(&hub, &page) }),
-        ));
+            json!({ "targetInfo": info }),
+        );
+        if committed_real_url {
+            super::deliver(
+                &hub,
+                &mut out,
+                client,
+                (*watcher, level),
+                "Target.targetInfoChanged",
+                json!({ "targetInfo": info }),
+            );
+        }
     }
     let target_id = page.target_id.clone();
+    let new_engine = page.engine_session.clone();
     hub.pages.insert(target_id.clone(), page);
-    if auto_attach {
-        if auto_attach_tabs {
-            attach_tab(
-                &mut hub, &target_id, client, session, true, waiting, &mut out,
-            )?;
+    let prev_active_engine = if !background && client != 0 {
+        let prev = hub.active_target.replace(target_id.clone());
+        hub.activation_order.retain(|id| id != &target_id);
+        hub.activation_order.push(target_id.clone());
+        prev.as_deref()
+            .filter(|p| *p != target_id.as_str())
+            .and_then(|p| {
+                let sc: Vec<(u64, Option<String>)> = hub
+                    .sessions
+                    .values()
+                    .filter(|s| s.on(p) && s.screencast_on)
+                    .map(|s| (s.client, hub.level(Some(s.id.as_str()))))
+                    .collect();
+                for to in sc {
+                    super::deliver(
+                        &hub,
+                        &mut out,
+                        client,
+                        to,
+                        "Page.screencastVisibilityChanged",
+                        json!({ "visible": false }),
+                    );
+                }
+                hub.pages.get(p).map(|pg| pg.engine_session.clone())
+            })
+    } else if hub.active_target.is_none() && !background {
+        hub.active_target = Some(target_id.clone());
+        hub.activation_order.retain(|id| id != &target_id);
+        hub.activation_order.push(target_id.clone());
+        None
+    } else {
+        None
+    };
+    let auto_clients: Vec<(u64, bool, bool)> = hub
+        .clients
+        .iter()
+        .filter(|(_, slot)| slot.auto_attach)
+        .map(|(cid, slot)| (*cid, slot.auto_attach_tabs, slot.wait_debugger))
+        .collect();
+    for (ac, wants_tabs, waiting) in auto_clients {
+        let parent = if ac == client { session } else { None };
+        if wants_tabs {
+            if ac == client {
+                attach_tab(&mut hub, &target_id, ac, parent, true, waiting, &mut out)?;
+            }
         } else {
-            hub.attach_page(&target_id, client, session, true, waiting, &mut out)?;
+            hub.attach_page_from(&target_id, client, ac, parent, true, waiting, &mut out)?;
         }
     }
     drop(hub);
+    if background {
+        set_page_visibility(&new_engine, false).await;
+    } else if let Some(prev_eng) = prev_active_engine {
+        set_page_visibility(&prev_eng, false).await;
+    }
     super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
+    let wire_target_id = if for_tab {
+        format!("tab-{target_id}")
+    } else {
+        target_id
+    };
     out.frames
-        .push(ok(id, session, json!({ "targetId": target_id })));
+        .push(ok(id, session, json!({ "targetId": wire_target_id })));
     Ok(out)
 }
 
@@ -696,7 +879,11 @@ async fn attach_target(
     }
     let mut hub = hub.lock().await;
     let mut out = Out::default();
-    let new = hub.attach_page(target, client, session, false, false, &mut out)?;
+    let new = if let Some(page_tid) = target.strip_prefix("tab-") {
+        attach_tab(&mut hub, page_tid, client, session, false, false, &mut out)?
+    } else {
+        hub.attach_page(target, client, session, false, false, &mut out)?
+    };
     if let Some(slot) = hub.sessions.get_mut(&new) {
         slot.flat = flat;
     }
@@ -916,7 +1103,7 @@ async fn close_target(
         return Err(invalid("No target with given id found"));
     }
     super::trace::maybe_harvest_page_profiler(&hub, target).await;
-    let engine = {
+    let (engine, next_active_engine) = {
         let mut hub = hub.lock().await;
         if !hub.owns(client, session, target) {
             return Err(invalid("No target with given id found"));
@@ -927,9 +1114,22 @@ async fn close_target(
                 .get(session)
                 .is_some_and(|slot| slot.home && slot.on(target))
         });
-        hub.close_pages(&[target.to_string()], client, &mut out)
+        let was_active = hub.active_target.as_deref() == Some(target);
+        let closed = hub.close_pages(&[target.to_string()], client, &mut out);
+        let next_eng = if was_active {
+            hub.active_target
+                .as_ref()
+                .and_then(|tid| hub.pages.get(tid))
+                .map(|p| p.engine_session.clone())
+        } else {
+            None
+        };
+        (closed, next_eng)
     };
     close_engine(hub, engine).await;
+    if let Some(eng) = next_active_engine {
+        set_page_visibility(&eng, true).await;
+    }
     out.frames.push(ok(id, session, reply));
     Ok(out)
 }
@@ -988,11 +1188,11 @@ pub(super) async fn page_switch(
     let mut out = Out::default();
     {
         let mut guard = hub.lock().await;
-        let was_lifecycle = guard
+        let (was_lifecycle, was_waiting) = guard
             .sessions
             .get(session)
-            .map(|slot| slot.lifecycle_on)
-            .unwrap_or(false);
+            .map(|slot| (slot.lifecycle_on, slot.waiting_for_debugger))
+            .unwrap_or((false, false));
         let slot = guard
             .sessions
             .get_mut(session)
@@ -1006,7 +1206,7 @@ pub(super) async fn page_switch(
             "Audits.disable" => slot.audits_on = false,
             _ => slot.lifecycle_on = lifecycle_flag.unwrap_or(false),
         }
-        if lifecycle_flag == Some(true) && !was_lifecycle {
+        if lifecycle_flag == Some(true) && !was_lifecycle && !was_waiting {
             let local = local_of(&guard, session);
             if let Ok(page) = page_of(&guard, session) {
                 let ts = now_secs();

@@ -1134,6 +1134,9 @@ impl Page {
 
         // Expand `@import` trees across all external stylesheets and inline
         // `<style>` blocks concurrently while preserving exact cascade order.
+        let imported_css_log: std::sync::Arc<
+            std::sync::Mutex<Vec<(String, diting_net::Response)>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let ext_expand_futs =
             accepted_css
                 .into_iter()
@@ -1141,6 +1144,7 @@ impl Page {
                     let css_transport = &css_transport;
                     let doc_url_for_css = &doc_url_for_css;
                     let blocked_snapshot = &blocked_snapshot;
+                    let imported_css_log = &imported_css_log;
                     async move {
                         let mut visited = std::collections::HashSet::new();
                         visited.insert(url_str.clone());
@@ -1156,6 +1160,7 @@ impl Page {
                             0,
                             &visited,
                             blocked_snapshot,
+                            Some(imported_css_log),
                         )
                         .await;
                         (url_str, css)
@@ -1169,6 +1174,7 @@ impl Page {
                     let sheet_base = &sheet_base;
                     let doc_url_for_css = &doc_url_for_css;
                     let blocked_snapshot = &blocked_snapshot;
+                    let imported_css_log = &imported_css_log;
                     async move {
                         let visited = std::collections::HashSet::new();
                         let expanded = super::load::expand_css_imports(
@@ -1182,6 +1188,7 @@ impl Page {
                             0,
                             &visited,
                             blocked_snapshot,
+                            Some(imported_css_log),
                         )
                         .await;
                         (expanded != raw_inline_css).then(|| {
@@ -1197,6 +1204,19 @@ impl Page {
             futures::future::join_all(inline_expand_futs),
         )
         .await;
+        if let Ok(mut imported) = imported_css_log.lock() {
+            for (imp_url, imp_resp) in imported.drain(..) {
+                self.record_network_event_with_body(
+                    &imp_url,
+                    "GET",
+                    "Stylesheet",
+                    imp_resp.status,
+                    &imp_resp.headers,
+                    &imp_resp.request_headers,
+                    &imp_resp.body,
+                );
+            }
+        }
         let inline_expanded_sheets: Vec<(String, String)> =
             inline_expanded_opts.into_iter().flatten().collect();
 
@@ -1272,6 +1292,12 @@ impl Page {
         };
 
         self.lifecycle = LifecycleState::DomContentLoaded;
+
+        // Fetch parser-discovered media/image/track subresources before returning
+        // so CDP `Network.*` / `Fetch.enable` observe them with Chromium types
+        // even when `Page.navigate` waits for `DomContentLoaded`.
+        self.fetch_parser_media_resources(&sheet_base, &doc_url_for_css)
+            .await;
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
             log_nav_timing(0);

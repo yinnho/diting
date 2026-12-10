@@ -55,6 +55,7 @@ pub(super) struct FetchSlot {
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,
     intercept_responses: Arc<RwLock<std::collections::HashSet<String>>>,
+    pub(super) tx: mpsc::UnboundedSender<InterceptedRequest>,
 }
 
 /// `Fetch.enable`: read the patterns, mark the session, arm the page's
@@ -90,6 +91,7 @@ pub(super) async fn enable(
                 (None, None, None)
             }
             None => {
+                let (tx, rx) = mpsc::unbounded_channel();
                 let pending = Arc::new(AsyncMutex::new(HashMap::new()));
                 let handle_auth = Arc::new(AtomicBool::new(auth_flag));
                 let intercept_responses = Arc::new(RwLock::new(std::collections::HashSet::new()));
@@ -98,12 +100,13 @@ pub(super) async fn enable(
                     patterns: patterns.clone(),
                     handle_auth: handle_auth.clone(),
                     intercept_responses: intercept_responses.clone(),
+                    tx: tx.clone(),
                 };
                 page.fetch = Some(slot);
                 (
                     Some(page.engine_session.clone()),
                     Some(page.target_id.clone()),
-                    Some((pending, patterns, handle_auth, intercept_responses)),
+                    Some((tx, rx, pending, patterns, handle_auth, intercept_responses)),
                 )
             }
         }
@@ -111,10 +114,9 @@ pub(super) async fn enable(
     if let (
         Some(engine),
         Some(target),
-        Some((pending, patterns, handle_auth, intercept_responses)),
+        Some((tx, rx, pending, patterns, handle_auth, intercept_responses)),
     ) = (engine, target, spawn)
     {
-        let (tx, rx) = mpsc::unbounded_channel();
         send_command(&engine, |reply| crate::session::SessionCommand::Page {
             op: crate::session::PageOp::FetchIntercept { tx: Some(tx) },
             reply,
@@ -154,7 +156,7 @@ pub(super) async fn disable(
     params: &Value,
 ) -> Result<Out, Failure> {
     kinds(params, &[])?;
-    let (engine, disarm) = {
+    let (engine, disarm, old_pending) = {
         let mut hub = hub.lock().await;
         let slot = hub
             .sessions
@@ -163,7 +165,7 @@ pub(super) async fn disable(
         slot.fetch_on = false;
         let target = match &slot.attached {
             super::Attached::Page(target) => target.clone(),
-            super::Attached::Browser(_) | super::Attached::Tab(_) => {
+            super::Attached::Browser(_) | super::Attached::Tab(_) | super::Attached::Worker(_) => {
                 return Err(Failure::from("Fetch domain needs a page session"));
             }
         };
@@ -172,13 +174,16 @@ pub(super) async fn disable(
             .values()
             .any(|other| other.id != session && other.on(&target) && other.fetch_on);
         if still_on {
-            (None, false)
+            (None, false, None)
         } else {
             let page = page_of_mut(&mut hub, session)?;
-            page.fetch = None;
-            (Some(page.engine_session.clone()), true)
+            let old = page.fetch.take().map(|f| f.pending);
+            (Some(page.engine_session.clone()), true, old)
         }
     };
+    if let Some(pending) = old_pending {
+        pending.lock().await.clear();
+    }
     if disarm {
         if let Some(engine) = engine {
             send_command(&engine, |reply| crate::session::SessionCommand::Page {
@@ -467,8 +472,9 @@ fn drain(
                     }
                     id
                 };
-            // 1. 401 Auth challenge pause (`response_status == Some(401)` and `response_body.is_none()`).
-            if request.response_status == Some(401) && request.response_body.is_none() {
+            // 1. 401/407 Auth challenge pause (`response_status == Some(401 | 407)` and `response_body.is_none()`).
+            if matches!(request.response_status, Some(401 | 407)) && request.response_body.is_none()
+            {
                 if !handle_auth.load(Ordering::Relaxed) {
                     let _ = request.resolver.send(InterceptResolution::Auth {
                         username: None,
@@ -477,17 +483,35 @@ fn drain(
                     });
                     continue;
                 }
+                let is_proxy = request.response_status == Some(407);
                 let request_id = job_id_for(&request.request_id, &mut counter, &mut row_to_job);
-                let origin = url::Url::parse(&request.url)
-                    .ok()
-                    .map(|u| u.origin().ascii_serialization())
-                    .unwrap_or_default();
+                let origin = if is_proxy {
+                    request
+                        .response_headers
+                        .as_ref()
+                        .and_then(|h| {
+                            h.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("x-diting-proxy-origin"))
+                                .map(|(_, v)| v.clone())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    url::Url::parse(&request.url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization())
+                        .unwrap_or_default()
+                };
+                let auth_header_name = if is_proxy {
+                    "proxy-authenticate"
+                } else {
+                    "www-authenticate"
+                };
                 let www_auth = request
                     .response_headers
                     .as_ref()
                     .and_then(|h| {
                         h.iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
+                            .find(|(k, _)| k.eq_ignore_ascii_case(auth_header_name))
                             .map(|(_, v)| v.as_str())
                     })
                     .unwrap_or("");
@@ -524,7 +548,7 @@ fn drain(
                     "frameId": target,
                     "resourceType": auth_rt,
                     "authChallenge": {
-                        "source": "Server",
+                        "source": if is_proxy { "Proxy" } else { "Server" },
                         "origin": origin,
                         "scheme": scheme,
                         "realm": realm,
@@ -589,6 +613,8 @@ fn drain(
             }
             let fetch_resource_type = if is_xhr_bucket(&resource_type) {
                 "XHR"
+            } else if resource_type.eq_ignore_ascii_case("TextTrack") {
+                "Media"
             } else {
                 resource_type.as_str()
             };
@@ -606,6 +632,8 @@ fn drain(
                         && p.resource_type.as_deref().is_none_or(|rt| {
                             rt.eq_ignore_ascii_case(&resource_type)
                                 || (is_xhr_bucket(rt) && is_xhr_bucket(&resource_type))
+                                || (rt.eq_ignore_ascii_case("Media")
+                                    && resource_type.eq_ignore_ascii_case("TextTrack"))
                         })
                 });
             if !matched {

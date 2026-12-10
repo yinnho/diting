@@ -1628,7 +1628,6 @@ async fn a_call_chrome_takes_is_taken() {
 const NOT_ANSWERED: &[(&str, Level)] = &[
     ("Page.setFontFamilies", Level::Page),
     ("Page.addScriptToEvaluateOnLoad", Level::Page),
-    ("Runtime.terminateExecution", Level::Page),
     ("Runtime.getIsolateId", Level::Page),
 ];
 

@@ -307,7 +307,7 @@ impl Page {
         resource_type: &str,
         error: String,
         failure: diting_net::NetFailure,
-    ) {
+    ) -> String {
         self.network_event_counter += 1;
         let request_id = format!("{}.{}", self.id, self.network_event_counter);
         let timestamp = std::time::SystemTime::now()
@@ -317,7 +317,7 @@ impl Page {
         self.network_seq += 1;
         self.network_events.push(NetworkEvent {
             seq: self.network_seq,
-            request_id,
+            request_id: request_id.clone(),
             url: url.to_string(),
             method: method.to_string(),
             resource_type: resource_type.to_string(),
@@ -335,6 +335,7 @@ impl Page {
             from_cache: false,
             post_data: None,
         });
+        request_id
     }
 
     /// Renames a just-recorded row (and its retained body) to the id an
@@ -725,6 +726,7 @@ impl Page {
         let mut req_method = diting_net::wire::Method::GET;
         let mut req_headers: Option<std::collections::HashMap<String, String>> = None;
         let mut req_body: Option<Vec<u8>> = None;
+        let doc_intercept_id = self.callbacks.mint_intercept_row_id();
 
         if let Some(tx) = &self.intercept_tx {
             let (resolver, rx) = tokio::sync::oneshot::channel();
@@ -738,7 +740,7 @@ impl Page {
                 headers,
                 post_data: None,
                 resource_type: "Document".to_string(),
-                request_id: String::new(),
+                request_id: doc_intercept_id.clone(),
                 response_status: None,
                 response_headers: None,
                 response_body: None,
@@ -797,6 +799,17 @@ impl Page {
                     Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
                 }
             }
+        }
+        if let Some(ref proxy_url) = self.proxy_url {
+            return self
+                .fetch_document_via_proxy(
+                    proxy_url,
+                    &req_url,
+                    &req_method,
+                    req_headers.as_ref(),
+                    &doc_intercept_id,
+                )
+                .await;
         }
         let staged_referrer = self.facts().referrer();
         let referrer = if staged_referrer.is_empty() {
