@@ -266,7 +266,7 @@ pub(super) fn network_frames(
                     "url": from,
                     "status": hop.status,
                     "statusText": "",
-                    "headers": {},
+                    "headers": headers(&hop.headers),
                     "mimeType": "",
                     "charset": "",
                     "fromDiskCache": false,

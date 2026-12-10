@@ -400,6 +400,7 @@ pub(crate) fn resolve_redirect(
     redirect_hops.push(RedirectHop {
         url: next_url.to_string(),
         status: status.as_u16(),
+        headers: crate::collect_response_headers(headers),
     });
     let downgrade_to_get = matches!(
         status,

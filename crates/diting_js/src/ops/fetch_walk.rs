@@ -938,6 +938,7 @@ pub(crate) async fn fetch_url_walk(
         redirect_hops.push(diting_net::RedirectHop {
             url: next_url.to_string(),
             status: resp.status().as_u16(),
+            headers: diting_net::collect_response_headers(resp.headers()),
         });
         redirects_followed += 1;
         if redirects_followed > FETCH_REDIRECT_LIMIT {

@@ -63,6 +63,7 @@ pub fn wants_international_language(url: &str, via_proxy: bool) -> bool {
 pub struct RedirectHop {
     pub url: String,
     pub status: u16,
+    pub headers: HashMap<String, String>,
 }
 
 /// A script-initiated fetch()/XHR currently flying (one entry per redirect

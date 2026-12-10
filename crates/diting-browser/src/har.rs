@@ -592,6 +592,7 @@ mod tests {
         bounced.redirects = vec![diting::diting_net::RedirectHop {
             url: "https://error.example.com/error.aspx".to_string(),
             status: 302,
+            headers: Default::default(),
         }];
         let rows = compact_events(
             &[
@@ -651,6 +652,7 @@ mod tests {
         walked.redirects = vec![diting::diting_net::RedirectHop {
             url: "https://error.example.com/error.aspx".to_string(),
             status: 302,
+            headers: Default::default(),
         }];
         let log = har_log(
             "t",
