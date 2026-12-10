@@ -244,10 +244,26 @@ pub(crate) fn diff_shadow_slots(
     let mut signaled: Vec<i32> = Vec::new();
     for (sr, prev_slots) in all_roots {
         let cur_slots = dom.slots_in_shadow_root(sr);
-        for &s in &cur_slots {
-            let now = dom.assigned_nodes(s).unwrap_or_default();
-            let changed = match prev_slots.iter().find(|(ps, _)| *ps == s) {
-                Some((_, prev)) => *prev != now,
+        let cur_with_nodes: Vec<(NodeId, Vec<NodeId>)> = cur_slots
+            .iter()
+            .map(|&s| (s, dom.assigned_nodes(s).unwrap_or_default()))
+            .collect();
+        // WHATWG DOM §4.2.2.3: when a slotable's `slot` attribute changes from
+        // an old slot to a new slot, signal the old slot (which lost a node)
+        // before the new slot (which gained a node).
+        for (s, now) in &cur_with_nodes {
+            let lost = prev_slots
+                .iter()
+                .find(|(ps, _)| *ps == *s)
+                .is_some_and(|(_, prev)| prev.iter().any(|n| !now.contains(n)));
+            let raw = s.raw() as i32;
+            if lost && !signaled.contains(&raw) {
+                signaled.push(raw);
+            }
+        }
+        for (s, now) in &cur_with_nodes {
+            let changed = match prev_slots.iter().find(|(ps, _)| *ps == *s) {
+                Some((_, prev)) => prev != now,
                 None => !now.is_empty(),
             };
             let raw = s.raw() as i32;

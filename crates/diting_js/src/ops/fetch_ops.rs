@@ -447,8 +447,11 @@ pub(crate) async fn op_fetch_url_body(
     // "policy\0init" — bundled to stay under deno_core's async op arg limit.
     referrer: String,
 ) -> Result<String, deno_error::JsErrorBox> {
+    if method == "__DITING_STREAM_READ" || method == "__DITING_STREAM_ABORT" {
+        return super::fetch_stream::handle_stream_op(&state, &url, &method).await;
+    }
     // deno_core async op codegen caps explicit args; the Referer pair rides one slot
-    // (3rd segment: #226 settlement key; 4th segment: RequestRedirect mode).
+    // (3rd segment: #226 settlement key; 4th segment: RequestRedirect mode; 5th: stream flag).
     let mut referrer_segs = referrer.split('\u{0}');
     let referrer_policy = referrer_segs.next().unwrap_or("").to_string();
     let referrer_init = referrer_segs.next().unwrap_or("about:client").to_string();
@@ -457,6 +460,7 @@ pub(crate) async fn op_fetch_url_body(
         "" => "follow".to_string(),
         other => other.to_string(),
     };
+    let allow_stream = referrer_segs.next() == Some("stream");
     // "" = the caller carried no explicit policy (fetch init unset, loaders,
     // XHR): fall back to the document's own policy (Referrer-Policy header or
     // <meta name=referrer>), else fetch_referer applies the spec default.
@@ -723,6 +727,8 @@ pub(crate) async fn op_fetch_url_body(
         // goes out so the HAR face can order concurrent requests by start,
         // not by which response landed first.
         started_unix,
+        allow_stream,
+        live_stream: None,
     };
 
     let mut outcome = match fetch_url_walk(&mut deps).await {
@@ -827,6 +833,9 @@ pub(crate) async fn op_fetch_url_body(
         }
     }
     replay_fetch_failures(&state.borrow(), &deps.failures);
+    if let Some(ls) = deps.live_stream.take() {
+        super::fetch_stream::register_live_stream(&state, ls, &mut outcome.json);
+    }
     if let Some(ev) = outcome.network.as_ref() {
         let request_id = record_fetch_network_event(&state.borrow(), ev);
         if let Some(pre) = &intercept_row_id {
@@ -1316,6 +1325,8 @@ pub(super) fn op_fetch_url_sync(
         // goes out so the HAR face can order concurrent requests by start,
         // not by which response landed first.
         started_unix,
+        allow_stream: false,
+        live_stream: None,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();

@@ -106,6 +106,8 @@ pub(crate) struct FetchWalkDeps {
     /// what lets the HAR face reconstruct wire causality (a request that
     /// left first but answered second must read as started earlier).
     pub(crate) started_unix: f64,
+    pub(crate) allow_stream: bool,
+    pub(crate) live_stream: Option<super::state::LiveFetchStream>,
 }
 
 /// Drop-remove a pushed in-flight entry — the walk returns from a dozen
@@ -717,6 +719,7 @@ pub(crate) async fn fetch_url_walk(
         // redirects).
         let stealth_hop = if redirect_mode != "follow"
             || needs_preflight
+            || (deps.allow_stream && current_url.starts_with("http://"))
             || (!custom_headers.is_empty() && current_url.starts_with("http://"))
         {
             None
@@ -1302,6 +1305,48 @@ pub(crate) async fn fetch_url_walk(
                 len, body_limit
             )));
         }
+    }
+    if deps.allow_stream
+        && buffered_body.is_none()
+        && !manual_redirect_hit
+        && !resp_headers.contains_key("content-length")
+        && (200..300).contains(&status)
+    {
+        if let OpFetchOutcome::Live(live) = response {
+            let event_request_headers = wire_request_headers
+                .as_ref()
+                .filter(|m| !m.is_empty())
+                .cloned()
+                .unwrap_or_else(|| final_hop_headers.clone());
+            let (aborted, _) = tokio::sync::watch::channel(false);
+            deps.live_stream = Some(super::state::LiveFetchStream {
+                resp: tokio::sync::Mutex::new(Some(live)),
+                aborted,
+                recorded: std::sync::atomic::AtomicBool::new(false),
+                bytes: tokio::sync::Mutex::new(Vec::new()),
+                body_limit,
+                url: url.clone(),
+                method: method.clone(),
+                status,
+                response_headers: resp_headers.clone(),
+                request_headers: event_request_headers,
+                final_url: current_url.clone(),
+                redirects: redirect_hops,
+                started: deps.started_unix,
+                post_data: initial_post_data,
+            });
+            return Ok(FetchWalkOutcome {
+                json: serde_json::json!({
+                    "status": status, "body": "", "bodyBase64": "", "url": url,
+                    "final_url": current_url, "redirected": redirects_followed > 0,
+                    "redirect_chain": redirect_chain, "headers": resp_headers,
+                    "corsTainted": response_is_cors_tainted,
+                })
+                .to_string(),
+                network: None,
+            });
+        }
+        unreachable!("buffered bodies never take the streaming path")
     }
     let resp_bytes: Vec<u8> = match buffered_body {
         // The fallback pre-buffered its body; the per-chunk cap the

@@ -272,6 +272,41 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                         }
                     }
                 }
+                if k == 0 && len > 0 {
+                    let mk = v8_str(scope, "multiple");
+                    let mult = call_method(scope, this, "hasAttribute", &[mk.into()])
+                        .map(|v| v.boolean_value(scope))
+                        .unwrap_or(false);
+                    let sel_empty = get_prop(scope, this, "_selEmpty").is_some_and(|v| v.is_true());
+                    let sz = get_prop(scope, this, "size")
+                        .and_then(|v| v.int32_value(scope))
+                        .unwrap_or(0);
+                    if !mult && !sel_empty && sz <= 1 {
+                        let dk = v8_str(scope, "disabled");
+                        let mut pick: Option<Local<v8::Object>> = None;
+                        for i in 0..len {
+                            if let Some(opt) = opts
+                                .get_index(scope, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let dis = call_method(scope, opt, "hasAttribute", &[dk.into()])
+                                    .is_some_and(|v| v.boolean_value(scope));
+                                if !dis {
+                                    pick = Some(opt);
+                                    break;
+                                }
+                            }
+                        }
+                        if pick.is_none() {
+                            pick = opts
+                                .get_index(scope, 0)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                        }
+                        if let Some(opt) = pick {
+                            filtered.set_index(scope, 0, opt.into());
+                        }
+                    }
+                }
             }
             if let Some(col) =
                 call_global(scope, global, "__diting_mkCollection", &[filtered.into()])

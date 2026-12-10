@@ -689,7 +689,7 @@ fn preserve_cdata_wrappers_in_clone(
         };
         let s_list = collect_array_like(scope, sk);
         let d_list = collect_array_like(scope, dk);
-        for (sc, dc) in s_list.into_iter().zip(d_list.into_iter()) {
+        for (sc, dc) in s_list.into_iter().zip(d_list) {
             let s_nid = nid_val(scope, sc);
             if cdata_set.has(scope, s_nid).unwrap_or(false) {
                 let d_nid = nid_val(scope, dc);

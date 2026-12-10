@@ -422,6 +422,62 @@ fn populate_iframe_doc_html(
                 set_prop(scope, this, "_title", tc);
             }
         }
+        reproto_iframe_templates_in(scope, this, root);
+    }
+}
+
+fn iframe_template_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let cw = get_prop(scope, doc, "_win").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ctor = get_prop(scope, cw, "HTMLTemplateElement")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    get_prop(scope, ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn reproto_iframe_template(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    let is_tpl = get_prop(scope, el, "tagName")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| {
+            v.to_rust_string_lossy(scope)
+                .eq_ignore_ascii_case("template")
+        });
+    if !is_tpl {
+        return;
+    }
+    if let Some(proto) = iframe_template_proto(scope, doc) {
+        let _ = el.set_prototype(scope, proto.into());
+    }
+}
+
+fn reproto_iframe_templates_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) {
+    let Some(proto) = iframe_template_proto(scope, doc) else {
+        return;
+    };
+    let sel = v8_str(scope, "template");
+    if let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(el) = list
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = el.set_prototype(scope, proto.into());
+            }
+        }
     }
 }
 
@@ -710,6 +766,7 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                                 .filter(|v| v.is_string())
                                 .is_some_and(|v| v.to_rust_string_lossy(scope) == id)
                             {
+                                reproto_iframe_template(scope, this, el);
                                 rv.set(el.into());
                                 return;
                             }
@@ -729,7 +786,25 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
             if let Some(root) =
                 get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                let root_matches = {
+                    v8::tc_scope!(let tc, scope);
+                    let m = call_method(tc, root, "matches", &[sel])
+                        .is_some_and(|v| v.boolean_value(tc));
+                    if tc.has_caught() {
+                        tc.reset();
+                        false
+                    } else {
+                        m
+                    }
+                };
+                if root_matches {
+                    rv.set(root.into());
+                    return;
+                }
                 if let Some(r) = call_method(scope, root, "querySelector", &[sel]) {
+                    if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                        reproto_iframe_template(scope, this, ro);
+                    }
                     rv.set(r);
                 }
             }
@@ -749,7 +824,52 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
             if let Some(root) =
                 get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                let root_matches = {
+                    v8::tc_scope!(let tc, scope);
+                    let m = call_method(tc, root, "matches", &[sel])
+                        .is_some_and(|v| v.boolean_value(tc));
+                    if tc.has_caught() {
+                        tc.reset();
+                        false
+                    } else {
+                        m
+                    }
+                };
                 if let Some(r) = call_method(scope, root, "querySelectorAll", &[sel]) {
+                    if root_matches {
+                        if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                            let len = get_prop(scope, ro, "length")
+                                .and_then(|v| v.uint32_value(scope))
+                                .unwrap_or(0);
+                            let arr = v8::Array::new(scope, (len + 1) as i32);
+                            arr.set_index(scope, 0, root.into());
+                            for i in 0..len {
+                                if let Some(item) = ro.get_index(scope, i) {
+                                    if let Ok(io) = Local::<v8::Object>::try_from(item) {
+                                        reproto_iframe_template(scope, this, io);
+                                    }
+                                    arr.set_index(scope, i + 1, item);
+                                }
+                            }
+                            if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()])
+                            {
+                                rv.set(nl);
+                                return;
+                            }
+                        }
+                    } else if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                        let len = get_prop(scope, ro, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        for i in 0..len {
+                            if let Some(item) = ro
+                                .get_index(scope, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                reproto_iframe_template(scope, this, item);
+                            }
+                        }
+                    }
                     rv.set(r);
                 }
             }
@@ -778,7 +898,43 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
             if let Some(root) =
                 get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                let tag_s = args.get(0).to_rust_string_lossy(scope);
+                let include_root = tag_s == "*" || tag_s.eq_ignore_ascii_case("html");
                 if let Some(r) = call_method(scope, root, "querySelectorAll", &[args.get(0)]) {
+                    if include_root {
+                        if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                            let len = get_prop(scope, ro, "length")
+                                .and_then(|v| v.uint32_value(scope))
+                                .unwrap_or(0);
+                            let arr = v8::Array::new(scope, (len + 1) as i32);
+                            arr.set_index(scope, 0, root.into());
+                            for i in 0..len {
+                                if let Some(item) = ro.get_index(scope, i) {
+                                    if let Ok(io) = Local::<v8::Object>::try_from(item) {
+                                        reproto_iframe_template(scope, this, io);
+                                    }
+                                    arr.set_index(scope, i + 1, item);
+                                }
+                            }
+                            if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()])
+                            {
+                                rv.set(nl);
+                                return;
+                            }
+                        }
+                    } else if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                        let len = get_prop(scope, ro, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        for i in 0..len {
+                            if let Some(item) = ro
+                                .get_index(scope, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                reproto_iframe_template(scope, this, item);
+                            }
+                        }
+                    }
                     rv.set(r);
                 }
             }
@@ -832,6 +988,9 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                                 });
                             if let Some(m) = od_map {
                                 let _ = call_method(scope, m, "set", &[ro.into(), this.into()]);
+                            }
+                            if op == 7 || op == 8 {
+                                reproto_iframe_template(scope, this, ro);
                             }
                         }
                     }

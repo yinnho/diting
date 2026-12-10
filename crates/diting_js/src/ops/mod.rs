@@ -33,6 +33,7 @@ mod ecdsa;
 mod ed25519;
 mod encoding;
 mod fetch_gate;
+mod fetch_stream;
 mod fetch_walk;
 mod mo;
 mod named_reg;

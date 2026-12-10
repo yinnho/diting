@@ -18,8 +18,8 @@ use super::headers_api::{
 };
 use super::request_api::{cb_req_ctor, cb_req_getter, cb_req_take, get_req_slot};
 use super::value_families::{
-    build_iface, define_method_on, object_create, push_hide_list, reflect_construct, require_args,
-    require_new, seal_iface,
+    build_iface, define_method_on, is_instance_of_global, object_create, push_hide_list,
+    reflect_construct, require_args, require_new, seal_iface,
 };
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
@@ -900,8 +900,14 @@ unsafe extern "C" fn cb_mk_response(info: *const FunctionCallbackInfo) {
         }
     }
     let body_arg = args.get(0);
+    let global = scope.get_current_context().global(scope);
     let body_o = if body_arg.is_null_or_undefined() {
         None
+    } else if is_instance_of_global(scope, global, body_arg, "ReadableStream") {
+        let b = v8::Object::new(scope);
+        let sk = v8::String::new(scope, "stream").unwrap();
+        b.set(scope, sk.into(), body_arg);
+        Some(b)
     } else if body_arg.is_string() {
         let s = body_arg.to_rust_string_lossy(scope);
         let u8a = encode_utf8(scope, &s);

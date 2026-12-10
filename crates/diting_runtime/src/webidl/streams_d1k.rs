@@ -260,14 +260,23 @@ pub(crate) fn ctrl_error_impl(
             }
         }
     }
-    if let Some(rej) = rec
+    if let Some(cbox) = rec
         .get_index(scope, 8)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|b| b.get_index(scope, 2))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        let _ = rej.call(scope, undef, &[err]);
+        if let Some(rej) = cbox
+            .get_index(scope, 2)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let _ = rej.call(scope, undef, &[err]);
+        }
+        if let Some(pr) = cbox
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+        {
+            pr.mark_as_handled();
+        }
     }
 }
 
@@ -326,6 +335,9 @@ pub(crate) fn init_reader_closed_resolver(
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 let _ = rej.call(scope, undef, &[err]);
+            }
+            if let Ok(pr) = Local::<v8::Promise>::try_from(Local::<v8::Value>::from(p)) {
+                pr.mark_as_handled();
             }
         } else if let Some(res) = cbox
             .get_index(scope, 1)

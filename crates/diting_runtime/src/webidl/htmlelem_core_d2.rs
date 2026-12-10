@@ -319,6 +319,22 @@ unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {
         rv.set_bool(false);
         return;
     }
+    if let Some(this_proto) = get_prop(scope, args.this(), "prototype").filter(|v| v.is_object()) {
+        if let Some(obj_proto) = obj
+            .get_prototype(scope)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if !obj_proto.strict_equals(this_proto)
+                && get_prop(scope, obj_proto, "constructor")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| get_prop(scope, c, "_isChildRealmCtor"))
+                    .is_some_and(|v| v.boolean_value(scope))
+            {
+                rv.set_bool(false);
+                return;
+            }
+        }
+    }
     let ns_ok = match get_prop(scope, obj, "namespaceURI") {
         None => true,
         Some(v) if v.is_undefined() => true,

@@ -17,6 +17,7 @@ use super::fetch_helpers_d1j::{
     normalize_multipart_newlines, read_bytes_from_val, serialize_multipart_parts, MultipartPart,
     MultipartPartVal,
 };
+use super::fetch_stream_d1l::{make_streaming_fetch_body, verify_fetch_sri};
 use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
@@ -42,31 +43,6 @@ const REFERRER_POLICIES: &[&str] = &[
 
 // Shared state slot layout (Array len 1):
 // 0: _OPS Object (Deno.core.ops captured at install time)
-
-fn verify_fetch_sri(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    payload: Local<'_, v8::Value>,
-    is_b64: bool,
-    integrity: &str,
-) -> bool {
-    if integrity.trim().is_empty() {
-        return true;
-    }
-    get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ops| {
-            let bv = v8::Boolean::new(scope, is_b64);
-            let iv = v8_str(scope, integrity);
-            call_method(
-                scope,
-                ops,
-                "op_sri_verify",
-                &[payload, bv.into(), iv.into()],
-            )
-        })
-        .is_none_or(|v| v.boolean_value(scope))
-}
 
 fn fetch_ops<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -542,9 +518,14 @@ fn continue_network_fetch<'s>(
     let ov = v8_str(scope, &page_origin);
     let modv = v8_str(scope, &fetch_mode);
     let crv = v8_str(scope, &fetch_creds);
+    let st_flag = if signal.is_some() && fetch_integrity.trim().is_empty() {
+        "\0stream"
+    } else {
+        ""
+    };
     let ref_pack = v8_str(
         scope,
-        &format!("{fetch_ref_pol}\0{fetch_ref}\0{fk_s}\0{fetch_redirect}"),
+        &format!("{fetch_ref_pol}\0{fetch_ref}\0{fk_s}\0{fetch_redirect}{st_flag}"),
     );
 
     let op_call = call_method(
@@ -622,7 +603,7 @@ fn continue_network_fetch<'s>(
         outer
     };
 
-    let res_ctx = v8::Array::new(scope, 8);
+    let res_ctx = v8::Array::new(scope, 10);
     let k4 = v8::Integer::new(scope, 4);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
@@ -635,6 +616,10 @@ fn continue_network_fetch<'s>(
     res_ctx.set_index(scope, 5, modv.into());
     res_ctx.set_index(scope, 6, crv.into());
     res_ctx.set_index(scope, 7, integ_v.into());
+    if let Some(sig) = signal.filter(|v| v.boolean_value(scope)) {
+        res_ctx.set_index(scope, 8, sig);
+    }
+    res_ctx.set_index(scope, 9, ops.into());
     let on_res = mk_fn(scope, cb_fetch_step, "", 1, res_ctx.into());
 
     let thr_ctx = v8::Array::new(scope, 5);
@@ -985,6 +970,11 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
             let status = if is_null_filtered { 0 } else { raw_status };
             let resp_body = if matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
                 v8::null(scope).into()
+            } else if let Some(sid) = get_prop(scope, parsed, "streamId").filter(|v| v.is_number())
+            {
+                let sig = ctx.get_index(scope, 8);
+                let ops_v = ctx.get_index(scope, 9);
+                make_streaming_fetch_body(scope, global, ops_v, sid, sig)
             } else if let Some(b64) =
                 get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
             {

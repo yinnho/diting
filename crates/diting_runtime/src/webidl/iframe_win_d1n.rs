@@ -163,6 +163,34 @@ fn get_or_create_iframe_globals_installer<'s>(
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
     let src = r#"
         const defProp = Object.defineProperty;
+        const hostTpl = hostGlobal.HTMLTemplateElement;
+        const hostHtmlEl = hostGlobal.HTMLElement;
+        if (hostTpl && hostTpl.prototype && hostHtmlEl && hostHtmlEl.prototype) {
+            const childProto = Object.create(hostHtmlEl.prototype);
+            const tkeys = Reflect.ownKeys(hostTpl.prototype);
+            for (let i = 0; i < tkeys.length; i++) {
+                const tk = tkeys[i];
+                if (tk === 'constructor') continue;
+                const td = Object.getOwnPropertyDescriptor(hostTpl.prototype, tk);
+                if (td) { try { defProp(childProto, tk, td); } catch (_) {} }
+            }
+            const childCtor = function HTMLTemplateElement() {
+                throw new TypeError('Illegal constructor');
+            };
+            try {
+                defProp(childCtor, '_isChildRealmCtor', { value: true, writable: false, enumerable: false, configurable: false });
+                defProp(childProto, 'constructor', { value: childCtor, writable: true, enumerable: false, configurable: true });
+                defProp(childCtor, 'prototype', { value: childProto, writable: false, enumerable: false, configurable: false });
+                defProp(win, 'HTMLTemplateElement', { value: childCtor, writable: true, enumerable: false, configurable: true });
+            } catch (_) {}
+            const doc = win.document;
+            if (doc && doc._root && typeof doc._root.querySelectorAll === 'function') {
+                const tpls = doc._root.querySelectorAll('template');
+                for (let i = 0; i < tpls.length; i++) {
+                    try { Object.setPrototypeOf(tpls[i], childProto); } catch (_) {}
+                }
+            }
+        }
         for (let i = 0; i < fg.length; i++) {
             const entry = fg[i];
             const k = entry[0];
@@ -518,6 +546,9 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     };
 
     set_prop(scope, this, "document", doc);
+    if let Ok(dobj) = Local::<v8::Object>::try_from(doc) {
+        set_prop(scope, dobj, "_win", this.into());
+    }
     set_prop(scope, this, "_url", url);
     set_prop(scope, this, "self", this.into());
     set_prop(scope, this, "top", global.into());

@@ -103,6 +103,7 @@ pub mod extras_api_d1i;
 pub mod face_d1q;
 pub mod fetch_d1l;
 pub mod fetch_helpers_d1j;
+pub mod fetch_stream_d1l;
 pub mod fetchapi_api;
 pub mod fetchbody;
 pub mod finalize;

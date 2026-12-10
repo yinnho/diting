@@ -143,6 +143,25 @@ pub struct DocumentScriptPreload {
     pub _abort_guard: Option<Arc<AbortOnDrop>>,
 }
 
+/// Live streaming HTTP response body handed back to JS as a `ReadableStream`
+/// when `fetch(url, { signal })` receives a chunked/unbounded response.
+pub(crate) struct LiveFetchStream {
+    pub(crate) resp: tokio::sync::Mutex<Option<diting_net::wire::Response>>,
+    pub(crate) aborted: tokio::sync::watch::Sender<bool>,
+    pub(crate) recorded: std::sync::atomic::AtomicBool,
+    pub(crate) bytes: tokio::sync::Mutex<Vec<u8>>,
+    pub(crate) body_limit: usize,
+    pub(crate) url: String,
+    pub(crate) method: String,
+    pub(crate) status: u16,
+    pub(crate) response_headers: HashMap<String, String>,
+    pub(crate) request_headers: HashMap<String, String>,
+    pub(crate) final_url: String,
+    pub(crate) redirects: Vec<diting_net::RedirectHop>,
+    pub(crate) started: f64,
+    pub(crate) post_data: Option<String>,
+}
+
 pub struct JsState {
     pub dom: Option<DomTree>,
     /// The document this realm is committed to. The page owns the `Rc` and
@@ -509,6 +528,8 @@ pub struct JsState {
     /// alongside the layout caches in drop_layout. See `sticky_shifts`.
     #[cfg(feature = "screenshot")]
     pub(crate) sticky_shift_cache: std::cell::RefCell<StickyShiftCache>,
+    pub(crate) fetch_streams: RefCell<HashMap<u64, Arc<LiveFetchStream>>>,
+    pub(crate) next_fetch_stream_id: std::cell::Cell<u64>,
 }
 
 /// Source of `JsState::realm_gen` (#189): a fresh stamp per realm, never
@@ -780,6 +801,8 @@ impl JsState {
             js_network_events: Vec::new(),
             ws_registry: Default::default(),
             sse_registry: Default::default(),
+            fetch_streams: RefCell::new(HashMap::new()),
+            next_fetch_stream_id: std::cell::Cell::new(1),
             layout_policy: crate::LayoutPolicy::OnDemand,
             #[cfg(feature = "screenshot")]
             style_cache: std::cell::RefCell::new(None),
