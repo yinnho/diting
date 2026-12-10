@@ -230,6 +230,10 @@ if (typeof EventSource === 'function') {
 }
 })();"#;
 
+pub(super) fn hook_js() -> String {
+    format!("{POPUP_HOOK_JS}\n{}", include_str!("media_hook.js"))
+}
+
 /// Handle internal `__diting_*` popup/self-nav/self-close signals emitted by
 /// `POPUP_HOOK_JS`. Returns `true` when consumed so they never leak to CDP clients.
 pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params: &Value) -> bool {
@@ -238,6 +242,10 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
     };
     let tid = target_id.to_string();
     match method {
+        "__diting_media_load" => {
+            super::media_load::spawn_media_load(shared, tid, params.clone());
+            true
+        }
         "__diting_self_nav" => {
             let url = params
                 .get("url")
@@ -386,7 +394,7 @@ async fn open_popup_target(
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_popup_hook".to_string(),
-            source: POPUP_HOOK_JS.to_string(),
+            source: hook_js(),
             run_immediately: true,
         },
         reply,

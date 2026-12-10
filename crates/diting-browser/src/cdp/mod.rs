@@ -47,6 +47,7 @@ mod frames;
 mod hub;
 mod inspector_extra;
 mod inspector_v8;
+mod media_load;
 mod navigation;
 mod network_events;
 mod objects;

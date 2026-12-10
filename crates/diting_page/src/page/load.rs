@@ -727,6 +727,245 @@ impl super::Page {
             }
         }
     }
+
+    /// Execute a document fetch through an explicit HTTP proxy (for CDP
+    /// `Target.createBrowserContext({ proxyServer })`), handling 407 Proxy
+    /// Authentication Required via `Fetch.authRequired` for both HTTP GET
+    /// retries and HTTPS CONNECT tunnels.
+    pub(super) async fn fetch_document_via_proxy(
+        &self,
+        proxy_url: &str,
+        req_url: &Url,
+        req_method: &diting_net::wire::Method,
+        req_headers: Option<&std::collections::HashMap<String, String>>,
+        intercept_row_id: &str,
+    ) -> Result<Response, NetError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let proxy = Url::parse(proxy_url)
+            .map_err(|e| NetError::Network(format!("invalid proxy url {proxy_url}: {e}")))?;
+        let proxy_host = proxy
+            .host_str()
+            .ok_or_else(|| NetError::Network(format!("proxy missing host: {proxy_url}")))?
+            .to_string();
+        let proxy_port = proxy.port_or_known_default().unwrap_or(8080);
+
+        async fn read_http_response(
+            stream: &mut tokio::net::TcpStream,
+            headers_only: bool,
+        ) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), NetError> {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|e| NetError::Network(format!("proxy read error: {e}")))?;
+                if n == 0 {
+                    return Err(NetError::Network(
+                        "proxy closed connection before headers".to_string(),
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if buf.len() > 65_536 {
+                    return Err(NetError::Network("proxy headers too large".to_string()));
+                }
+            };
+            let head_str = String::from_utf8_lossy(&buf[..header_end]);
+            let mut lines = head_str.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut headers = std::collections::HashMap::new();
+            let mut content_len: Option<usize> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let vv = v.trim().to_string();
+                    if kl == "content-length" {
+                        content_len = vv.parse::<usize>().ok();
+                    }
+                    headers.insert(kl, vv);
+                }
+            }
+            let mut body = buf[header_end + 4..].to_vec();
+            if !headers_only {
+                if let Some(expected) = content_len {
+                    while body.len() < expected {
+                        let n = stream
+                            .read(&mut tmp)
+                            .await
+                            .map_err(|e| NetError::Network(format!("proxy body read: {e}")))?;
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(expected);
+                } else {
+                    loop {
+                        let n = stream
+                            .read(&mut tmp)
+                            .await
+                            .map_err(|e| NetError::Network(format!("proxy body read: {e}")))?;
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
+            Ok((status, headers, body))
+        }
+
+        let target_host = req_url.host_str().unwrap_or("");
+        let is_https = req_url.scheme().eq_ignore_ascii_case("https");
+        let target_port =
+            req_url
+                .port_or_known_default()
+                .unwrap_or(if is_https { 443 } else { 80 });
+        let host_header = if req_url.port().is_some() {
+            format!("{target_host}:{target_port}")
+        } else {
+            target_host.to_string()
+        };
+
+        let mut clean_req_headers: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        clean_req_headers.insert("host".to_string(), host_header.clone());
+        if let Ok(ua) = self.http_client.user_agent.try_read() {
+            clean_req_headers.insert("user-agent".to_string(), ua.clone());
+        }
+        if let Some(ov) = req_headers {
+            for (k, v) in ov {
+                let kl = k.to_ascii_lowercase();
+                if kl != "proxy-authorization" {
+                    clean_req_headers.insert(kl, v.clone());
+                }
+            }
+        }
+
+        let mut proxy_auth_header: Option<String> = None;
+        for attempt in 0..2 {
+            let mut stream = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
+                .await
+                .map_err(|e| NetError::Network(format!("net::ERR_PROXY_CONNECTION_FAILED: {e}")))?;
+            let wire = if is_https {
+                let authority = format!("{target_host}:{target_port}");
+                let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+                if let Some(ref auth) = proxy_auth_header {
+                    req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                }
+                req.push_str("\r\n");
+                req
+            } else {
+                let mut req = format!("{} {} HTTP/1.1\r\n", req_method.as_str(), req_url.as_str());
+                for (k, v) in &clean_req_headers {
+                    req.push_str(&format!("{k}: {v}\r\n"));
+                }
+                if let Some(ref auth) = proxy_auth_header {
+                    req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                }
+                req.push_str("Connection: close\r\n\r\n");
+                req
+            };
+            stream
+                .write_all(wire.as_bytes())
+                .await
+                .map_err(|e| NetError::Network(format!("proxy write error: {e}")))?;
+            let (status, resp_headers, body) = read_http_response(&mut stream, is_https).await?;
+            if status == 407 && attempt == 0 {
+                if let Some(tx) = &self.intercept_tx {
+                    let (resolver, rx) = tokio::sync::oneshot::channel();
+                    let mut auth_headers = resp_headers.clone();
+                    auth_headers.insert(
+                        "x-diting-proxy-origin".to_string(),
+                        proxy_url.trim_end_matches('/').to_string(),
+                    );
+                    let req = diting_js::ops::InterceptedRequest {
+                        url: req_url.to_string(),
+                        method: req_method.as_str().to_string(),
+                        headers: clean_req_headers.clone(),
+                        post_data: None,
+                        resource_type: "Document".to_string(),
+                        request_id: intercept_row_id.to_string(),
+                        response_status: Some(407),
+                        response_headers: Some(auth_headers),
+                        response_body: None,
+                        resolver,
+                    };
+                    if tx.send(req).is_ok() {
+                        let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        match tokio::time::timeout(
+                            tokio::time::Duration::from_millis(timeout_ms),
+                            rx,
+                        )
+                        .await
+                        {
+                            Ok(Ok(diting_js::ops::InterceptResolution::Auth {
+                                username,
+                                password,
+                                cancel: false,
+                            })) if username.is_some() || password.is_some() => {
+                                let creds = format!(
+                                    "{}:{}",
+                                    username.unwrap_or_default(),
+                                    password.unwrap_or_default()
+                                );
+                                proxy_auth_header =
+                                    Some(format!("Basic {}", BASE64.encode(creds.as_bytes())));
+                                continue;
+                            }
+                            Ok(Ok(diting_js::ops::InterceptResolution::Auth {
+                                cancel: true,
+                                ..
+                            })) => {
+                                let tag = if is_https {
+                                    "proxy_connect_407"
+                                } else {
+                                    "proxy_407"
+                                };
+                                return Err(NetError::Network(format!(
+                                    "net::ERR_HTTP_RESPONSE_CODE_FAILURE ({tag})"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if is_https {
+                    return Err(NetError::Network(
+                        "net::ERR_HTTP_RESPONSE_CODE_FAILURE (proxy_connect_407)".to_string(),
+                    ));
+                }
+            }
+            if is_https {
+                return Err(NetError::Network(
+                    "net::ERR_HTTP_RESPONSE_CODE_FAILURE (proxy_connect_407)".to_string(),
+                ));
+            }
+            return Ok(Response {
+                url: req_url.clone(),
+                status,
+                headers: resp_headers,
+                body,
+                redirected_from: Vec::new(),
+                redirect_hops: Vec::new(),
+                request_headers: clean_req_headers,
+                from_cache: false,
+            });
+        }
+        Err(NetError::Network(
+            "net::ERR_HTTP_RESPONSE_CODE_FAILURE".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,8 @@ pub(super) struct Hub {
     /// Per-browserContext cookie jars so pages in separate
     /// `Target.createBrowserContext` contexts never share cookies.
     pub(super) context_jars: HashMap<String, std::sync::Arc<diting::diting_net::CookieJar>>,
+    /// Per-browserContext proxy URL set by `Target.createBrowserContext({ proxyServer })`.
+    pub(super) context_proxies: HashMap<String, String>,
     /// CDP session id → session. Ids are minted here and mean nothing on
     /// another socket.
     pub(super) sessions: HashMap<String, SessionSlot>,

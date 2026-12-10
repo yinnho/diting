@@ -262,6 +262,10 @@ pub(super) async fn browser_method(
             Ok(out)
         }
         "Target.createBrowserContext" => {
+            let proxy_server = optional_string(params, "proxyServer")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let mut hub = hub.lock().await;
             let context = new_id().to_uppercase();
             hub.contexts.insert(context.clone());
@@ -269,6 +273,9 @@ pub(super) async fn browser_method(
                 context.clone(),
                 std::sync::Arc::new(diting::diting_net::CookieJar::new()),
             );
+            if let Some(proxy) = proxy_server {
+                hub.context_proxies.insert(context.clone(), proxy);
+            }
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
@@ -288,6 +295,7 @@ pub(super) async fn browser_method(
                     )));
                 }
                 hub.context_jars.remove(context);
+                hub.context_proxies.remove(context);
                 // The context's pages go with it, each announced as closed.
                 let doomed: Vec<String> = hub
                     .pages
@@ -622,7 +630,7 @@ async fn create_target(
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
     let background = optional_boolean(params, "background")?.unwrap_or(false);
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
-    let context_jar = {
+    let (context_jar, context_proxy) = {
         let hub = hub.lock().await;
         if context != CONTEXT_ID && !hub.contexts.contains(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
@@ -631,7 +639,10 @@ async fn create_target(
                 "Failed to find browser context with id {context}"
             )));
         }
-        hub.context_jars.get(context).cloned()
+        (
+            hub.context_jars.get(context).cloned(),
+            hub.context_proxies.get(context).cloned(),
+        )
     };
     let requested_url = if url.is_empty() { "about:blank" } else { url };
     let engine = {
@@ -664,6 +675,13 @@ async fn create_target(
         reply,
     })
     .await;
+    if let Some(proxy) = context_proxy {
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::ProxyServer { proxy: Some(proxy) },
+            reply,
+        })
+        .await;
+    }
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_ti_natives".to_string(),
@@ -676,7 +694,7 @@ async fn create_target(
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_popup_hook".to_string(),
-            source: super::popup::POPUP_HOOK_JS.to_string(),
+            source: super::popup::hook_js(),
             run_immediately: true,
         },
         reply,

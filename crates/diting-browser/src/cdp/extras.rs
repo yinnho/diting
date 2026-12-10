@@ -623,7 +623,28 @@ pub(super) async fn handle(
             if !is_main && !has_child {
                 return Err(Failure::from("No frame for given id found"));
             }
-            let html_lit = serde_json::to_string(html).map_err(|e| Failure::from(e.to_string()))?;
+            let base_url = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)
+                    .map(|p| p.url.clone())
+                    .unwrap_or_default()
+            };
+            let paused_sheet = if is_main {
+                super::media_load::split_blocking_body_stylesheet(html, &base_url)
+            } else {
+                None
+            };
+            let initial_html = paused_sheet
+                .as_ref()
+                .map(|(prefix, _, _)| prefix.as_str())
+                .unwrap_or(html);
+            let html_lit =
+                serde_json::to_string(initial_html).map_err(|e| Failure::from(e.to_string()))?;
+            let set_loading = if paused_sheet.is_some() {
+                "try { Object.defineProperty(document, 'readyState', { value: 'loading', configurable: true }); } catch (e) {}"
+            } else {
+                "try { delete document.readyState; } catch (e) {}"
+            };
             let script = if is_main {
                 format!(
                     "(function(){{\
@@ -644,6 +665,7 @@ pub(super) async fn handle(
                                 document.appendChild(__fresh);\
                             }} catch (e) {{}}\
                         }}\
+                        {set_loading}\
                         if (!document.title) {{\
                             var __t = document.querySelector && document.querySelector('title');\
                             if (__t && __t.textContent) document.title = __t.textContent;\
@@ -684,7 +706,7 @@ pub(super) async fn handle(
                 .unwrap_or("")
                 .to_string();
             let ts = now_secs();
-            {
+            let (fid, loader) = {
                 let mut guard = hub.lock().await;
                 let (fid, loader, frame_val) = {
                     let page = page_of_mut(&mut guard, session)?;
@@ -742,41 +764,55 @@ pub(super) async fn handle(
                     "DOM.documentUpdated",
                     || json!({}),
                 );
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |slot| slot.page_on,
-                    "Page.domContentEventFired",
-                    || json!({ "timestamp": ts }),
-                );
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |slot| slot.page_on && slot.lifecycle_on,
-                    "Page.lifecycleEvent",
-                    || lifecycle(&fid, &loader, "DOMContentLoaded", ts),
-                );
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |slot| slot.page_on,
-                    "Page.loadEventFired",
-                    || json!({ "timestamp": ts }),
-                );
-                to_sessions(
-                    &guard,
-                    &mut out,
-                    local,
-                    &target_id,
-                    |slot| slot.page_on && slot.lifecycle_on,
-                    "Page.lifecycleEvent",
-                    || lifecycle(&fid, &loader, "load", ts),
+                if paused_sheet.is_none() {
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &target_id,
+                        |slot| slot.page_on,
+                        "Page.domContentEventFired",
+                        || json!({ "timestamp": ts }),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &target_id,
+                        |slot| slot.page_on && slot.lifecycle_on,
+                        "Page.lifecycleEvent",
+                        || lifecycle(&fid, &loader, "DOMContentLoaded", ts),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &target_id,
+                        |slot| slot.page_on,
+                        "Page.loadEventFired",
+                        || json!({ "timestamp": ts }),
+                    );
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &target_id,
+                        |slot| slot.page_on && slot.lifecycle_on,
+                        "Page.lifecycleEvent",
+                        || lifecycle(&fid, &loader, "load", ts),
+                    );
+                }
+                (fid, loader)
+            };
+            if let Some((_, sheet_url, tail_html)) = paused_sheet {
+                super::media_load::spawn_body_stylesheet_resume(
+                    hub.clone(),
+                    target_id.clone(),
+                    engine.clone(),
+                    fid,
+                    loader,
+                    sheet_url,
+                    tail_html,
                 );
             }
             (json!({}), None)

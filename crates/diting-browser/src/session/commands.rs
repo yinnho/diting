@@ -191,6 +191,10 @@ pub enum PageOp {
     FetchParserMedia {
         enabled: bool,
     },
+    /// Per-browserContext proxy server URL (`Target.createBrowserContext({ proxyServer })`).
+    ProxyServer {
+        proxy: Option<String>,
+    },
     ResetNavigationHistory,
     CommitErrorDocument {
         unreachable_url: String,
