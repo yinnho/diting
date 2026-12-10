@@ -285,6 +285,8 @@ pub(super) fn session_thread(
                 let mut drain_budget: u64 = 0;
                 // #276: consecutive quiet 200ms pump slices — the idle-shrink clock.
                 let mut idle_slices: u32 = 0;
+                let mut shrunk_this_idle = false;
+                let mut last_v8_active_ns: u64 = 0;
                 // #278: defer on-demand layout release until the session goes idle
                 // so back-to-back commands (e.g. Playwright locator/innerText bursts)
                 // reuse the warm cascade/layout caches instead of rebuilding per RPC.
@@ -356,7 +358,21 @@ pub(super) fn session_thread(
                             Some(c) => c,
                             None => break,
                         },
-                        _ = actor.page.pump_event_loop_slice(if !actor.pending_awaits.is_empty() { 15 } else if drain_budget > 0 { 1500 } else { 200 }) => {
+                        _ = actor.page.pump_event_loop_slice(if !actor.pending_awaits.is_empty() {
+                            15
+                        } else if drain_budget > 0 {
+                            1500
+                        } else if shrunk_this_idle && actor.console_subs.is_empty() {
+                            2000
+                        } else {
+                            200
+                        }) => {
+                            let v8_now = actor.page.inner.v8_active_ns();
+                            if v8_now != last_v8_active_ns {
+                                last_v8_active_ns = v8_now;
+                                shrunk_this_idle = false;
+                                idle_slices = 0;
+                            }
                             actor.follow_page_navigation().await;
                             // A document.write outside any command — a
                             // timer's, a promise's — is owed its events the
@@ -378,17 +394,19 @@ pub(super) fn session_thread(
                                 actor.page.inner.release_layout();
                                 layout_release_pending = false;
                             }
-                            // #276 idle shrink: once the drain is spent the
-                            // page has had a quiet 200ms slice — five more
-                            // quiet slices (~1s parked) and the accumulated
-                            // garbage goes back via a full GC. Command
-                            // arrivals preempt every slice, so a busy page
-                            // never pays this.
-                            if idle_slices < 5 {
-                                idle_slices += 1;
-                            } else if diting::env_knobs::realm_shrink() {
-                                actor.page.shrink_js_heap();
-                                idle_slices = 0;
+                            // #276 idle shrink: run once per quiet period (~1s
+                            // parked) rather than repeating full V8 GC every 1s
+                            // forever on quiescent tabs.
+                            if !shrunk_this_idle {
+                                if idle_slices < 5 {
+                                    idle_slices += 1;
+                                } else {
+                                    if diting::env_knobs::realm_shrink() {
+                                        actor.page.shrink_js_heap();
+                                    }
+                                    shrunk_this_idle = true;
+                                    last_v8_active_ns = actor.page.inner.v8_active_ns();
+                                }
                             }
                             if background_after > 0 {
                                 let idle = last_command_at.elapsed().as_secs();
@@ -498,6 +516,8 @@ pub(super) fn session_thread(
                     }
                     drain_budget = 1500;
                     idle_slices = 0;
+                    shrunk_this_idle = false;
+                    last_v8_active_ns = actor.page.inner.v8_active_ns();
                     // 11f duty enforcement on the command path. v8_active_ns
                     // is fed by every poll_event_loop — idle slices AND the
                     // pumping a command's eval/navigation afterlife does —
