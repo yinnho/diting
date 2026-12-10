@@ -596,6 +596,15 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     rt_t0: f64,
     rt_init: &str,
 ) -> Option<Local<'s, v8::Value>> {
+    let sw_only = get_prop(scope, init, "__diting_sw_only").is_some_and(|v| v.boolean_value(scope));
+    let sw_miss = |scope: &mut v8::PinScope<'s, '_>| -> Option<Local<'s, v8::Value>> {
+        if sw_only {
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            promise_resolve(scope, global, nv)
+        } else {
+            None
+        }
+    };
     let is_http = url
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
@@ -603,7 +612,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
     if !is_http {
-        return None;
+        return sw_miss(scope);
     }
     if let Some(st) = peek_sw_state(scope, global) {
         if st
@@ -612,7 +621,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
             .unwrap_or(0)
             > 0
         {
-            return None;
+            return sw_miss(scope);
         }
     }
     let flags = ops_obj(scope, global)
@@ -620,23 +629,34 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     if (flags & 1) != 0 {
-        return None;
+        return sw_miss(scope);
     }
     if (flags & 2) != 0 {
         sync_sw_from_host(scope, global);
     }
-    let st = peek_sw_state(scope, global)?;
-    let ctrl = st
+    let Some(st) = peek_sw_state(scope, global) else {
+        return sw_miss(scope);
+    };
+    let Some(ctrl) = st
         .get_index(scope, ST_CONTROLLER)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    let wself = ctrl
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return sw_miss(scope);
+    };
+    let Some(wself) = ctrl
         .get_index(scope, RE_WSELF)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return sw_miss(scope);
+    };
 
-    let req_ctor =
-        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let Some(req_ctor) =
+        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return sw_miss(scope);
+    };
     let uv = v8_str(scope, url);
-    let sw_req: Local<v8::Value> = {
+    let Some(sw_req): Option<Local<v8::Value>> = ({
         v8::tc_scope!(let tc, scope);
         let built = if is_req {
             req_ctor.new_instance(tc, &[input, init.into()])
@@ -666,7 +686,9 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         } else {
             built.map(Into::into)
         }
-    }?;
+    }) else {
+        return sw_miss(scope);
+    };
 
     let (fev, _wait_arr) = make_extendable_event(scope, global, "fetch");
     let cid = v8_str(scope, "client-document-1");
@@ -680,13 +702,15 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let u = v8::undefined(scope);
     rbox.set_index(scope, 0, fv.into());
     rbox.set_index(scope, 1, u.into());
-    let rw_fn = make_native_fn(
+    let Some(rw_fn) = make_native_fn(
         scope,
         cb_sw_respond_with,
         "respondWith",
         1,
         Some(rbox.into()),
-    )?;
+    ) else {
+        return sw_miss(scope);
+    };
     def_own_val(scope, fev, "respondWith", rw_fn.into(), true);
 
     dispatch_wself_event(scope, global, wself, "fetch", fev);
@@ -695,7 +719,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         .get_index(scope, 0)
         .is_some_and(|v| v.boolean_value(scope))
     {
-        return None;
+        return sw_miss(scope);
     }
 
     let resp_arg = rbox.get_index(scope, 1).unwrap_or(u.into());

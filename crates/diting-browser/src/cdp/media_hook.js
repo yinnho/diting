@@ -332,6 +332,14 @@ if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
       var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('sw_' + (++_workerSeq));
       var resolved = String(scriptURL);
       try { resolved = new URL(String(scriptURL), location.href).href; } catch (e) {}
+      _workers[wid] = w;
+      if (!w.__diting_wid) {
+        try {
+          Object.defineProperty(w, '__diting_wid', { value: wid, configurable: true });
+        } catch (e) {
+          w.__diting_wid = wid;
+        }
+      }
       var wname = '';
       if (typeof options === 'string') wname = options;
       else if (options && options.name !== undefined && options.name !== null) wname = String(options.name);
@@ -366,6 +374,7 @@ if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
       };
       ws.self = ws;
       ws.globalThis = ws;
+      w._workerSelf = ws;
     }
     var logs = [];
     var wConsole = {

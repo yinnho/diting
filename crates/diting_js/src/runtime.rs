@@ -552,7 +552,25 @@ impl JsRuntime {
     pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
         self.runtime.inspector_dispatch(call_id, message)
     }
+
+    pub fn inspector_interrupt_handle(
+        &self,
+    ) -> Option<diting_runtime::inspector::InspectorInterruptHandle> {
+        self.runtime.inspector_interrupt_handle()
+    }
+
+    pub fn isolate_interrupt_state(
+        &mut self,
+    ) -> (
+        v8::IsolateHandle,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.runtime.isolate_interrupt_state()
+    }
 }
+
+pub use diting_runtime::inspector::InspectorInterruptHandle;
 
 impl Default for JsRuntime {
     fn default() -> Self {

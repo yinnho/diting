@@ -713,6 +713,9 @@ impl SessionManager {
     }
 
     pub(super) fn close_inner(&mut self, session_id: &str, drop_snapshot: bool) {
+        pause_eval::terminate_execution(session_id);
+        pause_eval::clear_pause_handle(session_id);
+        pause_eval::clear_isolate_handle(session_id);
         self.dormant.remove(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
             let (tx, _rx) = oneshot::channel();
@@ -727,7 +730,9 @@ impl SessionManager {
     /// Close. The returned wait is deliberately separable so global callers
     /// can drop the manager lock before awaiting the thread ack.
     fn begin_close(&mut self, session_id: &str) -> CloseWait {
+        pause_eval::terminate_execution(session_id);
         pause_eval::clear_pause_handle(session_id);
+        pause_eval::clear_isolate_handle(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
             self.snapshots.delete(session_id);
             let (tx, rx) = oneshot::channel();

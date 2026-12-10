@@ -255,6 +255,14 @@ impl JsRuntime {
         self.state.borrow().bypass_service_worker.set(bypass);
     }
 
+    pub fn set_cache_disabled(&self, disabled: bool) {
+        self.state.borrow().cache_disabled.set(disabled);
+    }
+
+    pub fn get_image_bytes(&self, url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.state.borrow().image_bytes.borrow().get(url).cloned()
+    }
+
     pub fn sw_registrations(&self) -> Vec<crate::ops::StoredSwRegistration> {
         self.state.borrow().sw_registrations.borrow().clone()
     }

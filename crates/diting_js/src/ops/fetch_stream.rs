@@ -39,6 +39,115 @@ pub(crate) fn announce_worker_request(
         .push(("debug".to_string(), msg, String::new()));
 }
 
+pub(crate) fn resource_type_sec_fetch_dest(rt: &str) -> Option<&'static str> {
+    if rt.eq_ignore_ascii_case("Font") {
+        Some("font")
+    } else if rt.eq_ignore_ascii_case("Image") {
+        Some("image")
+    } else if rt.eq_ignore_ascii_case("Media") {
+        Some("audio")
+    } else if rt.eq_ignore_ascii_case("TextTrack") {
+        Some("track")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn tag_row_sec_fetch_dest(state: &OpState, request_id: &str, dest: Option<&str>) {
+    let Some(dest) = dest else {
+        return;
+    };
+    let gs = state.borrow::<SharedState>().clone();
+    let mut guard = gs.borrow_mut();
+    if let Some(row) = guard
+        .js_network_events
+        .iter_mut()
+        .rev()
+        .find(|r| r.request_id == request_id)
+    {
+        if !row
+            .request_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))
+        {
+            row.request_headers
+                .insert("sec-fetch-dest".to_string(), dest.to_string());
+        }
+    }
+}
+
+pub(crate) fn handle_sw_record_op(
+    state: &Rc<RefCell<OpState>>,
+    url: &str,
+    method: &str,
+    headers_json: &str,
+    body_b64: &str,
+) -> String {
+    let meta: serde_json::Value = serde_json::from_str(headers_json).unwrap_or_default();
+    let rt = meta
+        .get("__diting_resource_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Fetch");
+    let dest = resource_type_sec_fetch_dest(rt);
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if method == "__DITING_SW_FAIL" {
+        let recorded = record_failed_fetch(
+            &state.borrow(),
+            &FetchFailure {
+                url: url.to_string(),
+                method: "GET".to_string(),
+                reason: "net::ERR_FAILED".to_string(),
+                kind: diting_net::NetFailure::Other,
+                final_url: url.to_string(),
+                redirects: Vec::new(),
+                started,
+            },
+        );
+        tag_row_sec_fetch_dest(&state.borrow(), &recorded, dest);
+        return "{}".to_string();
+    }
+    let status = meta
+        .get("__diting_sw_status")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200) as u16;
+    let mut response_headers = std::collections::HashMap::new();
+    if let Some(obj) = meta.get("__diting_sw_headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                response_headers.insert(k.to_ascii_lowercase(), s.to_string());
+            }
+        }
+    }
+    let mut request_headers = std::collections::HashMap::new();
+    if let Some(d) = dest {
+        request_headers.insert("sec-fetch-dest".to_string(), d.to_string());
+    }
+    let raw_bytes = BASE64.decode(body_b64).unwrap_or_default();
+    let stored_text = diting_net::decode_devtools_body(
+        &raw_bytes,
+        response_headers.get("content-type").map(String::as_str),
+    );
+    let ev = FetchNetworkEvent {
+        url: url.to_string(),
+        method: "GET".to_string(),
+        status,
+        response_headers,
+        request_headers,
+        body_size: raw_bytes.len(),
+        stored_text,
+        resp_body_base64: body_b64.to_string(),
+        final_url: url.to_string(),
+        redirects: Vec::new(),
+        started,
+        post_data: None,
+    };
+    let _ = record_fetch_network_event(&state.borrow(), &ev);
+    "{}".to_string()
+}
+
 pub(crate) fn tag_row_worker_wid(state: &OpState, request_id: &str, worker_wid: Option<&str>) {
     let Some(wid) = worker_wid else {
         return;

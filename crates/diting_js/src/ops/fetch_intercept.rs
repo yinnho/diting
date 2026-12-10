@@ -158,6 +158,7 @@ pub(crate) async fn apply_redirect_hop_interception(
     strip_body_headers: &mut bool,
     strip_credentials: &mut bool,
     tracker: &mut RedirectInterceptState,
+    hop_replaced: &mut bool,
 ) -> RedirectPauseAction {
     let view_headers = build_paused_headers(
         custom_headers,
@@ -235,6 +236,7 @@ pub(crate) async fn apply_redirect_hop_interception(
                 *strip_credentials = false;
                 tracker.downgraded_from_body_method = false;
                 if let Some(h) = new_headers {
+                    *hop_replaced = true;
                     let mut cleaned = HashMap::with_capacity(h.len());
                     for (k, v) in h {
                         if k.eq_ignore_ascii_case("content-length") && current_body.is_empty() {
@@ -246,6 +248,7 @@ pub(crate) async fn apply_redirect_hop_interception(
                 }
                 tracker.record_hop_headers(custom_headers);
             } else if let Some(h) = new_headers {
+                *hop_replaced = true;
                 let is_cross = request_origin(current_url)
                     .map(|o| !page_origin.is_empty() && o != page_origin)
                     .unwrap_or(false);
@@ -309,7 +312,9 @@ pub(crate) fn prune_redirect_headers(
 
 /// Outcome of initial (hop 0) CDP Fetch request-stage interception.
 pub(crate) enum InitialInterceptOutcome {
-    Proceed,
+    Proceed {
+        headers_replaced: bool,
+    },
     Fulfill {
         status: u16,
         headers: HashMap<String, String>,
@@ -350,6 +355,7 @@ pub(crate) async fn pause_initial_hop(
     )
     .await;
     let mut was_rewritten = false;
+    let mut headers_replaced = false;
     match resolution {
         Some(InterceptResolution::Fulfill {
             status,
@@ -398,6 +404,7 @@ pub(crate) async fn pause_initial_hop(
             }
             if let Some(h) = new_headers {
                 *custom_headers = h;
+                headers_replaced = true;
             }
         }
         Some(InterceptResolution::Auth { .. }) | None => {}
@@ -426,7 +433,7 @@ pub(crate) async fn pause_initial_hop(
             };
         }
     }
-    InitialInterceptOutcome::Proceed
+    InitialInterceptOutcome::Proceed { headers_replaced }
 }
 
 /// Run the initial hop-0 CDP Fetch pause (if armed) followed by `fetch_url_walk`
@@ -449,7 +456,9 @@ pub(crate) async fn run_sync_walk_with_intercept(
         )
         .await
         {
-            InitialInterceptOutcome::Proceed => {}
+            InitialInterceptOutcome::Proceed { headers_replaced } => {
+                deps.hop_headers_replaced = headers_replaced;
+            }
             InitialInterceptOutcome::Fulfill {
                 status,
                 headers,
@@ -611,6 +620,32 @@ pub(crate) fn filter_hop_custom_headers(
         .collect()
 }
 
+/// Merge page-level `extra_headers` and `Cache-Control: no-cache` when the
+/// current hop was NOT explicitly header-replaced by `Fetch.continueRequest`.
+pub(crate) async fn apply_page_hop_defaults(
+    hop_headers: &mut HashMap<String, String>,
+    http_client: Option<&std::sync::Arc<diting_net::HttpClient>>,
+    hop_headers_replaced: bool,
+    cache_disabled: bool,
+) {
+    if !hop_headers_replaced {
+        if let Some(hc) = http_client {
+            for (k, v) in hc.extra_headers.read().await.iter() {
+                if !hop_headers.keys().any(|ek| ek.eq_ignore_ascii_case(k)) {
+                    hop_headers.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if cache_disabled
+            && !hop_headers
+                .keys()
+                .any(|ek| ek.eq_ignore_ascii_case("cache-control"))
+        {
+            hop_headers.insert("Cache-Control".to_string(), "no-cache".to_string());
+        }
+    }
+}
+
 /// Convenience wrapper for redirect-hop interception inside `fetch_url_walk`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn maybe_intercept_redirect_hop(
@@ -630,8 +665,14 @@ pub(crate) async fn maybe_intercept_redirect_hop(
     redirect_chain: &[String],
     initial_post_data: &Option<String>,
 ) -> Option<FetchWalkOutcome> {
+    if deps.hop_headers_replaced {
+        *custom_headers = deps.base_custom_headers.clone();
+        prune_redirect_headers(custom_headers, *strip_body_headers, *strip_credentials);
+        deps.hop_headers_replaced = false;
+    }
     let tx = deps.intercept_tx.as_ref()?;
     let row_id = deps.intercept_row_id.as_deref().unwrap_or("");
+    let mut hop_replaced = false;
     let action = apply_redirect_hop_interception(
         tx,
         row_id,
@@ -645,8 +686,10 @@ pub(crate) async fn maybe_intercept_redirect_hop(
         strip_body_headers,
         strip_credentials,
         tracker,
+        &mut hop_replaced,
     )
     .await;
+    deps.hop_headers_replaced = hop_replaced;
     finish_redirect_pause_action(
         action,
         orig_url,

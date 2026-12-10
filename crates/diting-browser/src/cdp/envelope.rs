@@ -46,6 +46,14 @@ use super::{params, Out, SharedHub};
 #[derive(Default)]
 pub(super) struct SocketDispatcher {
     lanes: HashMap<Option<String>, mpsc::UnboundedSender<(String, bool)>>,
+    io_lanes: HashMap<Option<String>, mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchLane {
+    Main,
+    Io,
+    Immediate,
 }
 
 impl SocketDispatcher {
@@ -57,7 +65,7 @@ impl SocketDispatcher {
         results_tx: mpsc::UnboundedSender<Out>,
         text: String,
     ) {
-        let (lane, bypass, spawn_inline, is_nav_supersede) = routing_hint(&text);
+        let (lane, kind, spawn_inline, is_nav_supersede) = routing_hint(&text);
         if is_nav_supersede {
             let h = hub.clone();
             let s = lane.clone().or_else(|| home.clone());
@@ -66,11 +74,56 @@ impl SocketDispatcher {
                     .await;
             });
         }
-        if bypass {
+        if kind == DispatchLane::Immediate {
             tokio::spawn(async move {
                 let out = super::dispatch(hub, client, home.as_deref(), &text).await;
                 let _ = results_tx.send(out);
             });
+            return;
+        }
+        if kind == DispatchLane::Io {
+            self.io_lanes.retain(|_, tx| !tx.is_closed());
+            const MAX_IO_LANES_PER_SOCKET: usize = 512;
+            if !self.io_lanes.contains_key(&lane) && self.io_lanes.len() >= MAX_IO_LANES_PER_SOCKET
+            {
+                tokio::spawn(async move {
+                    let out = super::dispatch(hub, client, home.as_deref(), &text).await;
+                    let _ = results_tx.send(out);
+                });
+                return;
+            }
+            let lane_key = lane.clone();
+            let tx = self.io_lanes.entry(lane).or_insert_with(|| {
+                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                tokio::spawn(async move {
+                    loop {
+                        let frame = match tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            rx.recv(),
+                        )
+                        .await
+                        {
+                            Ok(Some(item)) => item,
+                            Ok(None) => break,
+                            Err(_) => {
+                                if let Some(sid) = lane_key.as_deref() {
+                                    if !hub.lock().await.sessions.contains_key(sid) {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        let out =
+                            super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
+                        if results_tx.send(out).is_err() {
+                            break;
+                        }
+                    }
+                });
+                tx
+            });
+            let _ = tx.send(text);
             return;
         }
         self.lanes.retain(|_, tx| !tx.is_closed());
@@ -168,9 +221,9 @@ impl SocketDispatcher {
     }
 }
 
-fn routing_hint(text: &str) -> (Option<String>, bool, bool, bool) {
+fn routing_hint(text: &str) -> (Option<String>, DispatchLane, bool, bool) {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return (None, false, false, false);
+        return (None, DispatchLane::Main, false, false);
     };
     let session = val
         .get("sessionId")
@@ -179,7 +232,12 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool, bool) {
         .map(str::to_string);
     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("Tracing.") {
-        return (Some("__tracing__".to_string()), false, false, false);
+        return (
+            Some("__tracing__".to_string()),
+            DispatchLane::Main,
+            false,
+            false,
+        );
     }
     let spawn_inline = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn")
         && val
@@ -188,7 +246,7 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool, bool) {
             .and_then(Value::as_bool)
             == Some(true);
     let is_nav_supersede = matches!(method, "Page.navigate" | "Page.reload");
-    let bypass = matches!(
+    let immediate = matches!(
         method,
         "Fetch.continueRequest"
             | "Fetch.continueResponse"
@@ -203,15 +261,30 @@ fn routing_hint(text: &str) -> (Option<String>, bool, bool, bool) {
             | "Page.handleJavaScriptDialog"
             | "Page.close"
             | "Page.stopLoading"
-            | "Performance.getMetrics"
+            | "Page.crash"
             | "Target.closeTarget"
             | "Target.disposeBrowserContext"
+            | "Target.detachFromTarget"
             | "Browser.close"
             | "Browser.cancelDownload"
-    ) || method.starts_with("Debugger.")
+    );
+    let io_lane = method.starts_with("Debugger.")
         || method.starts_with("Profiler.")
-        || method == "Runtime.setAsyncCallStackDepth";
-    (session, bypass, spawn_inline, is_nav_supersede)
+        || matches!(
+            method,
+            "Runtime.setAsyncCallStackDepth"
+                | "Runtime.terminateExecution"
+                | "Performance.getMetrics"
+                | "Emulation.setScriptExecutionDisabled"
+        );
+    let kind = if immediate {
+        DispatchLane::Immediate
+    } else if io_lane {
+        DispatchLane::Io
+    } else {
+        DispatchLane::Main
+    };
+    (session, kind, spawn_inline, is_nav_supersede)
 }
 
 /// A frame as read.
