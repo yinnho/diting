@@ -259,6 +259,7 @@ impl JsRuntime {
         self.state.borrow().cache_disabled.set(disabled);
     }
 
+    #[cfg(feature = "screenshot")]
     pub fn get_image_bytes(&self, url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
         self.state.borrow().image_bytes.borrow().get(url).cloned()
     }
