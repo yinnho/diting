@@ -155,6 +155,47 @@ enum FireMode {
     ChangedOnly,
 }
 
+fn parse_margin_px(raw: &str, vw: f64, vh: f64) -> (f64, f64, f64, f64) {
+    let mut vals = [0.0f64; 4];
+    for (i, tok) in raw.split_whitespace().take(4).enumerate() {
+        let base = if i == 0 || i == 2 { vh } else { vw };
+        if let Some(n) = tok.strip_suffix("px").and_then(|s| s.parse::<f64>().ok()) {
+            vals[i] = n;
+        } else if let Some(p) = tok.strip_suffix('%').and_then(|s| s.parse::<f64>().ok()) {
+            vals[i] = base * (p / 100.0);
+        }
+    }
+    (vals[0], vals[1], vals[2], vals[3])
+}
+
+fn rect_nums(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>) -> (f64, f64, f64, f64) {
+    let xk = v8::String::new(scope, "x").unwrap();
+    let yk = v8::String::new(scope, "y").unwrap();
+    let wk = v8::String::new(scope, "width").unwrap();
+    let hk = v8::String::new(scope, "height").unwrap();
+    let x = obj
+        .get(scope, xk.into())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let y = obj
+        .get(scope, yk.into())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let w = obj
+        .get(scope, wk.into())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let h = obj
+        .get(scope, hk.into())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    (x, y, w, h)
+}
+
 fn fire_observer(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -165,6 +206,7 @@ fn fire_observer(
     mode: FireMode,
 ) {
     let is_initial = mode == FireMode::Initial;
+    let is_burst = mode == FireMode::Burst;
     let changed_only = mode == FireMode::ChangedOnly;
     let ck = v8::String::new(scope, "connected").unwrap();
     if !st
@@ -173,6 +215,16 @@ fn fire_observer(
         || targets.is_empty()
     {
         return;
+    }
+    if is_burst {
+        let bmk = v8::String::new(scope, "burstMutated").unwrap();
+        let mutated = st
+            .get(scope, bmk.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        if !mutated {
+            return;
+        }
+        let _ = st.set(scope, bmk.into(), v8::Boolean::new(scope, false).into());
     }
     let fk = v8::String::new(scope, "fires").unwrap();
     let fires = st
@@ -213,6 +265,45 @@ fn fire_observer(
         .filter(|&n| n != 0.0 && !n.is_nan())
         .unwrap_or(720.0);
 
+    let root_k = v8::String::new(scope, "root").unwrap();
+    let (rb_x, rb_y, rb_w, rb_h) = st
+        .get(scope, root_k.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"))
+        .and_then(|el| call_method(scope, el, "getBoundingClientRect", &[]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| rect_nums(scope, o))
+        .unwrap_or((0.0, 0.0, vw, vh));
+    let rmk = v8::String::new(scope, "rootMargin").unwrap();
+    let rm_str = st
+        .get(scope, rmk.into())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let (mt, mr, mb, ml) = parse_margin_px(&rm_str, rb_w, rb_h);
+    let clip_x0 = rb_x - ml;
+    let clip_y0 = rb_y - mt;
+    let clip_x1 = rb_x + rb_w + mr;
+    let clip_y1 = rb_y + rb_h + mb;
+
+    let mut thresholds: Vec<f64> = Vec::new();
+    let thk = v8::String::new(scope, "thresholds").unwrap();
+    if let Some(th_arr) = st
+        .get(scope, thk.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..th_arr.length() {
+            if let Some(n) = th_arr
+                .get_index(scope, i)
+                .and_then(|v| v.number_value(scope))
+            {
+                thresholds.push(n);
+            }
+        }
+    }
+    if thresholds.is_empty() {
+        thresholds.push(0.0);
+    }
+
     let pk = v8::String::new(scope, "performance").unwrap();
     let now_time = global
         .get(scope, pk.into())
@@ -222,10 +313,7 @@ fn fire_observer(
 
     let records = v8::Array::new(scope, 0);
     let mut rec_count = 0u32;
-    let xk = v8::String::new(scope, "x").unwrap();
-    let yk = v8::String::new(scope, "y").unwrap();
-    let wk = v8::String::new(scope, "width").unwrap();
-    let hk = v8::String::new(scope, "height").unwrap();
+    let conn_k = v8::String::new(scope, "isConnected").unwrap();
 
     let tvk = v8::String::new(scope, "trackVisibility").unwrap();
     let is_vis = st
@@ -233,6 +321,10 @@ fn fire_observer(
         .is_some_and(|v| v.boolean_value(scope));
 
     for &target in targets {
+        let is_connected = Local::<v8::Object>::try_from(target)
+            .ok()
+            .and_then(|to| to.get(scope, conn_k.into()))
+            .is_none_or(|v| v.boolean_value(scope));
         let r_obj: Local<v8::Object> = if let Ok(to) = Local::<v8::Object>::try_from(target) {
             call_method(scope, to, "getBoundingClientRect", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -240,23 +332,34 @@ fn fire_observer(
         } else {
             make_rect_init(scope, 0.0, 0.0, 100.0, 20.0)
         };
-        let rx = r_obj
-            .get(scope, xk.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let ry = r_obj
-            .get(scope, yk.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let rw = r_obj
-            .get(scope, wk.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let rh = r_obj
-            .get(scope, hk.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let key_str = format!("{rx},{ry},{rw},{rh}");
+        let (rx, ry, rw, rh) = rect_nums(scope, r_obj);
+        let ix0 = rx.max(clip_x0);
+        let iy0 = ry.max(clip_y0);
+        let ix1 = (rx + rw).min(clip_x1);
+        let iy1 = (ry + rh).min(clip_y1);
+        let overlaps = is_connected && ix0 <= ix1 && iy0 <= iy1;
+        let iw = if overlaps { (ix1 - ix0).max(0.0) } else { 0.0 };
+        let ih = if overlaps { (iy1 - iy0).max(0.0) } else { 0.0 };
+        let area = rw * rh;
+        let ratio = if !overlaps {
+            0.0
+        } else if area <= 0.0 {
+            1.0
+        } else {
+            ((iw * ih) / area).clamp(0.0, 1.0)
+        };
+        let is_intersecting =
+            overlaps && (ratio > 0.0 || area <= 0.0 || (ix0 <= ix1 && iy0 <= iy1));
+        if is_burst && !is_intersecting {
+            continue;
+        }
+        let mut crossed = 0usize;
+        for &th in &thresholds {
+            if (th == 0.0 && is_intersecting) || (is_intersecting && ratio >= th) {
+                crossed += 1;
+            }
+        }
+        let key_str = format!("{}:{}", u8::from(is_intersecting), crossed);
         if changed_only
             && wm_get(scope, sent_wm, target)
                 .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == key_str)
@@ -269,19 +372,28 @@ fn fire_observer(
         let Some(entry) = object_create(scope, ep) else {
             continue;
         };
-        let root_b = make_rect_init(scope, 0.0, 0.0, vw, vh);
+        let root_b = make_rect_init(scope, rb_x, rb_y, rb_w, rb_h);
         let root_ro = ro_rect(scope, global, root_b.into());
         let bcr_ro = ro_rect(scope, global, r_obj.into());
-        let ir_ro = ro_rect(scope, global, r_obj.into());
+        let ir_init = if is_intersecting {
+            make_rect_init(scope, ix0, iy0, iw, ih)
+        } else {
+            make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)
+        };
+        let ir_ro = ro_rect(scope, global, ir_init.into());
 
         let vals = v8::Array::new(scope, 8);
         vals.set_index(scope, 0, now_time);
         vals.set_index(scope, 1, root_ro);
         vals.set_index(scope, 2, bcr_ro);
         vals.set_index(scope, 3, ir_ro);
-        vals.set_index(scope, 4, v8::Boolean::new(scope, true).into());
-        vals.set_index(scope, 5, v8::Boolean::new(scope, is_vis).into());
-        vals.set_index(scope, 6, v8::Number::new(scope, 1.0).into());
+        vals.set_index(scope, 4, v8::Boolean::new(scope, is_intersecting).into());
+        vals.set_index(
+            scope,
+            5,
+            v8::Boolean::new(scope, is_vis && is_intersecting).into(),
+        );
+        vals.set_index(scope, 6, v8::Number::new(scope, ratio).into());
         vals.set_index(scope, 7, target);
         wm_set(scope, eslots, entry.into(), vals.into());
         records.set_index(scope, rec_count, entry.into());
@@ -947,6 +1059,30 @@ unsafe extern "C" fn cb_io_mo_cb(info: *const FunctionCallbackInfo) {
     let Ok(ctx_arr) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    if let (Some(slots_wm), Some(live_arr)) = (
+        ctx_arr
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ctx_arr
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+    ) {
+        let bmk = v8::String::new(scope, "burstMutated").unwrap();
+        let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        for i in 0..live_arr.length() {
+            if let Some(obs) = live_arr.get_index(scope, i) {
+                if let Some(st) =
+                    wm_get(scope, slots_wm, obs).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let _ = st.set(scope, bmk.into(), tr);
+                }
+            }
+        }
+    }
+    schedule_io_refire(scope, ctx_arr);
+}
+
+fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array>) {
     if ctx_arr
         .get_index(scope, 5)
         .is_some_and(|v| v.boolean_value(scope))
@@ -963,6 +1099,20 @@ unsafe extern "C" fn cb_io_mo_cb(info: *const FunctionCallbackInfo) {
         {
             let _ = resolver.get_promise(scope).then(scope, cb);
         }
+    }
+}
+
+pub(crate) fn schedule_intersection_recheck(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let k = v8::String::new(scope, "__diting_io_ctx").unwrap();
+    let sym = v8::Private::for_api(scope, Some(k));
+    if let Some(ctx_arr) = global
+        .get_private(scope, sym)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        schedule_io_refire(scope, ctx_arr);
     }
 }
 
@@ -1193,6 +1343,9 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     ctx_arr.set_index(scope, 3, eslots_wm.into());
     ctx_arr.set_index(scope, 4, wired_wm.into());
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+    let io_priv_k = v8::String::new(scope, "__diting_io_ctx").unwrap();
+    let io_priv_sym = v8::Private::for_api(scope, Some(io_priv_k));
+    let _ = global.set_private(scope, io_priv_sym, ctx_arr.into());
     let ctx_slot = alloc_patch_slot(scope, global, ctx_arr.into());
     let slots_slot = alloc_patch_slot(scope, global, slots_wm.into());
 

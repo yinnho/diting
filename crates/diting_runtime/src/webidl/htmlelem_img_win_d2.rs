@@ -545,7 +545,7 @@ fn body_window_inline<'s>(
     {
         let is_body = get_prop(scope, body, "localName")
             .and_then(|v| v.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope) == "body");
+            .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "body" | "frameset"));
         if is_body {
             if let Some(res) = call_global(
                 scope,
@@ -771,19 +771,21 @@ pub(super) fn install_image_audio_and_body_win(
         );
     }
 
-    if let Some((_, body_p)) = svg_proto(scope, global, "HTMLBodyElement") {
-        for ev in BODY_WIN_EVENTS {
-            let on_k = format!("on{ev}");
-            let kv = v8_str(scope, &on_k);
-            let slot = alloc_patch_slot(scope, global, kv.into());
-            svg_dacc(
-                scope,
-                body_p,
-                &on_k,
-                cb_body_win_on_get,
-                Some(cb_body_win_on_set),
-                Some(slot),
-            );
+    for iface in ["HTMLBodyElement", "HTMLFrameSetElement"] {
+        if let Some((_, body_p)) = svg_proto(scope, global, iface) {
+            for ev in BODY_WIN_EVENTS {
+                let on_k = format!("on{ev}");
+                let kv = v8_str(scope, &on_k);
+                let slot = alloc_patch_slot(scope, global, kv.into());
+                svg_dacc(
+                    scope,
+                    body_p,
+                    &on_k,
+                    cb_body_win_on_get,
+                    Some(cb_body_win_on_set),
+                    Some(slot),
+                );
+            }
         }
     }
 }

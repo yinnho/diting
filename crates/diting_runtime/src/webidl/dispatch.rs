@@ -114,6 +114,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::event_hooks_d1j::event_hooks_d1j_external_refs());
     refs.extend(super::nav_core_d1j::nav_core_d1j_external_refs());
     refs.extend(super::nav_api_d1j::nav_api_d1j_external_refs());
+    refs.extend(super::world_membrane::world_membrane_external_refs());
     refs.extend(super::fetch_helpers_d1j::fetch_helpers_d1j_external_refs());
     refs.extend(super::ed25519_d1j::ed25519_d1j_external_refs());
     refs.extend(super::videoframe_d1j::videoframe_d1j_external_refs());

@@ -243,6 +243,7 @@ pub mod worker_d1m;
 pub mod worker_loader_d1m;
 pub mod worker_module_d1m;
 pub mod worker_scope_d1m;
+pub mod world_membrane;
 pub mod xhr_d1n;
 pub mod xhr_gate_d1n;
 pub mod xpath_api;

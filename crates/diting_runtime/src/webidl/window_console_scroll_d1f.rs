@@ -501,6 +501,14 @@ fn do_window_scroll(
         (x, y)
     };
 
+    if relative {
+        let dx_req = num_or_zero(scope, Some(left_v));
+        let dy_req = num_or_zero(scope, Some(top_v));
+        if super::event_hooks_d1j::consume_wheel_container_scroll(scope, global, dx_req, dy_req) {
+            return;
+        }
+    }
+
     let tv = v8::Boolean::new(scope, true);
     set_prop(scope, root, "_scrollSuppress", tv.into());
     if !left_v.is_undefined() {
@@ -531,6 +539,7 @@ fn do_window_scroll(
     if after_left == before_left && after_top == before_top {
         return;
     }
+    super::intersection_api::schedule_intersection_recheck(scope, global);
 
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,

@@ -683,6 +683,24 @@ unsafe extern "C" fn cb_nav_hist_wrap(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     let is_frame_recv = super::iframe_nav_d1n::frame_hist_state(scope, args.this()).is_some();
+    if !is_frame_recv && nl != 0 {
+        if let Some(nav) = state
+            .get_index(scope, 3)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let allowed = super::nav_core_d1j::dispatch_history_navigate_event(
+                scope,
+                global,
+                nav,
+                is_replace,
+                args.get(0),
+                args.get(2),
+            );
+            if !allowed {
+                return;
+            }
+        }
+    }
     let from = if !is_frame_recv && (nl != 0 || nel != 0) {
         Some(nav_current_entry(scope, global, slot, state))
     } else {
@@ -903,6 +921,11 @@ pub fn install_navigation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     state.set_index(scope, 14, nhe_proto);
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+    let slot_pk = v8_str(scope, "__diting_nav_state_slot");
+    let slot_sym = v8::Private::for_api(scope, Some(slot_pk));
+    let _ = global.set_private(scope, slot_sym, slot_v);
+    super::world_membrane::install_navigate_event_ctor(scope, global);
+    super::world_membrane::install_world_membrane(scope, global);
 
     let Some(oc) =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())

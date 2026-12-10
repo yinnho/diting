@@ -17,12 +17,17 @@ use super::perf_observer_d1n::po_emit;
 use super::value_families::{build_iface, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn perf_api_external_refs() -> [RawCb; 4] {
+pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
     [
         cb_perf_ctor,
         cb_perf_acc,
         cb_perf_method,
         cb_perf_buf_full_timer,
+        cb_ready_state_get,
+        cb_ready_state_set,
+        cb_popups_get,
+        cb_popups_set,
+        cb_popups_wrap_open,
     ]
 }
 
@@ -170,6 +175,11 @@ fn nav_timing<'s>(
         let v = read_rel(scope, k);
         let nv = v8::Number::new(scope, v);
         set_prop(scope, extra, k, nv.into());
+    }
+    if let Some(t_obj) = t {
+        set_prop(scope, extra, "_liveTiming", t_obj.into());
+        let nav0_v = v8::Number::new(scope, nav0);
+        set_prop(scope, extra, "_liveNav0", nav0_v.into());
     }
     let ct = v8_str(scope, "text/html");
     set_prop(scope, extra, "contentType", ct.into());
@@ -993,5 +1003,320 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 set_prop(scope, global, "performance", p.into());
             }
         }
+    }
+    // Hidden accessor on `globalThis.__documentReadyState__` so real page loads
+    // (which transition loading -> interactive -> complete) update live
+    // PerformanceNavigationTiming / performance.timing timestamps and run
+    // parser-time `<details>` initialization without affecting standalone tests.
+    if let (Some(gf), Some(sf)) = (
+        make_native_fn(scope, cb_ready_state_get, "", 0, None),
+        make_native_fn(scope, cb_ready_state_set, "", 1, None),
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        desc.set_enumerable(false);
+        desc.set_configurable(true);
+        let k: Local<v8::Name> = v8_str(scope, "__documentReadyState__").into();
+        let _ = global.define_property(scope, k, &desc);
+    }
+    // Hidden accessor on `globalThis.__diting_popups` to augment CDP popup
+    // handles with retained `Array`, `performance`, and lazy `onload` timing
+    // without modifying `window.open` on non-CDP realms.
+    if let (Some(gf), Some(sf)) = (
+        make_native_fn(scope, cb_popups_get, "", 0, None),
+        make_native_fn(scope, cb_popups_set, "", 1, None),
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        desc.set_enumerable(false);
+        desc.set_configurable(true);
+        let k: Local<v8::Name> = v8_str(scope, "__diting_popups").into();
+        let _ = global.define_property(scope, k, &desc);
+    }
+}
+
+fn priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(crate) fn set_lifecycle_flag(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+    val: bool,
+) {
+    let sym = priv_sym(scope, name);
+    let bv = v8::Boolean::new(scope, val);
+    let _ = global.set_private(scope, sym, bv.into());
+}
+
+pub(crate) fn has_lifecycle_flag(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+) -> bool {
+    let sym = priv_sym(scope, name);
+    global
+        .get_private(scope, sym)
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(crate) fn take_lifecycle_flag(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+) -> bool {
+    let had = has_lifecycle_flag(scope, global, name);
+    if had {
+        set_lifecycle_flag(scope, global, name, false);
+    }
+    had
+}
+
+fn now_epoch_ms(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
+    get_prop(scope, global, "Date")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| call_method(scope, d, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn stamp_page_lifecycle_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    phase: &str,
+) {
+    let Some(perf) =
+        get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(ps) = perf_slot(scope, global, perf) else {
+        return;
+    };
+    let Some(timing) =
+        get_prop(scope, ps, "_timing").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let timing_store = call_global(scope, global, "__diting_liftSlot", &[timing.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or(timing);
+    let nav0 = get_prop(scope, timing_store, "navigationStart")
+        .and_then(|v| v.number_value(scope))
+        .filter(|&n| n > 0.0 && n.is_finite())
+        .or_else(|| {
+            get_prop(scope, ps, "_timeOrigin")
+                .and_then(|v| v.number_value(scope))
+                .filter(|&n| n > 0.0 && n.is_finite())
+        })
+        .unwrap_or_else(|| now_epoch_ms(scope, global));
+    let now = now_epoch_ms(scope, global).max(nav0 + 1.0);
+    let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
+    match phase {
+        "loading" => {
+            for k in [
+                "domInteractive",
+                "domContentLoadedEventStart",
+                "domContentLoadedEventEnd",
+                "domComplete",
+                "loadEventStart",
+                "loadEventEnd",
+            ] {
+                set_prop(scope, timing_store, k, z);
+            }
+        }
+        "interactive" => {
+            set_prop(scope, timing_store, "domInteractive", nv);
+            set_prop(scope, timing_store, "domContentLoadedEventStart", nv);
+            set_prop(scope, timing_store, "domContentLoadedEventEnd", z);
+            set_prop(scope, timing_store, "domComplete", z);
+            set_prop(scope, timing_store, "loadEventStart", z);
+            set_prop(scope, timing_store, "loadEventEnd", z);
+        }
+        "dcl-end" => {
+            let dcl_start = get_prop(scope, timing_store, "domContentLoadedEventStart")
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(nav0 + 1.0);
+            let end = now.max(dcl_start);
+            let ev: Local<v8::Value> = v8::Number::new(scope, end).into();
+            set_prop(scope, timing_store, "domContentLoadedEventEnd", ev);
+        }
+        "complete" => {
+            let dcl_end = get_prop(scope, timing_store, "domContentLoadedEventEnd")
+                .and_then(|v| v.number_value(scope))
+                .filter(|&n| n > 0.0)
+                .unwrap_or(now);
+            let cur = now.max(dcl_end);
+            let cv: Local<v8::Value> = v8::Number::new(scope, cur).into();
+            set_prop(scope, timing_store, "domComplete", cv);
+            set_prop(scope, timing_store, "loadEventStart", cv);
+            set_prop(scope, timing_store, "loadEventEnd", z);
+        }
+        "load-end" => {
+            let load_start = get_prop(scope, timing_store, "loadEventStart")
+                .and_then(|v| v.number_value(scope))
+                .filter(|&n| n > 0.0)
+                .unwrap_or(now);
+            let end = now.max(load_start);
+            let ev: Local<v8::Value> = v8::Number::new(scope, end).into();
+            set_prop(scope, timing_store, "loadEventEnd", ev);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn cb_ready_state_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let sym = priv_sym(scope, "__diting_readyState_val");
+    if let Some(v) = global.get_private(scope, sym) {
+        rv.set(v);
+    } else {
+        rv.set_undefined();
+    }
+}
+
+unsafe extern "C" fn cb_ready_state_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let val = args.get(0);
+    let sym = priv_sym(scope, "__diting_readyState_val");
+    let _ = global.set_private(scope, sym, val);
+    if !val.is_string() {
+        return;
+    }
+    let state_str = val.to_rust_string_lossy(scope);
+    match state_str.as_str() {
+        "loading" => {
+            stamp_page_lifecycle_timing(scope, global, "loading");
+        }
+        "interactive" => {
+            stamp_page_lifecycle_timing(scope, global, "interactive");
+            set_lifecycle_flag(scope, global, "_pendingDclLifecycle", true);
+            super::dom_shims_d1d::run_details_parser_init(scope, global);
+        }
+        "complete" => {
+            stamp_page_lifecycle_timing(scope, global, "complete");
+            set_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle", true);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn cb_popups_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let sym = priv_sym(scope, "__diting_popups_val");
+    if let Some(v) = global.get_private(scope, sym) {
+        rv.set(v);
+    } else {
+        rv.set_undefined();
+    }
+}
+
+unsafe extern "C" fn cb_popups_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let val = args.get(0);
+    let sym = priv_sym(scope, "__diting_popups_val");
+    let _ = global.set_private(scope, sym, val);
+    if val.is_object() {
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            let _ = resolver.resolve(scope, v8::undefined(scope).into());
+            if let Some(cb) = make_native_fn(scope, cb_popups_wrap_open, "", 0, None) {
+                let _ = resolver.get_promise(scope).then(scope, cb);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn cb_popups_wrap_open(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    v8::tc_scope!(let tc, scope);
+    let src = v8_str(
+        tc,
+        r#"(function(){
+            var origOpen = window.open;
+            if (typeof origOpen !== 'function' || origOpen.__ditingTimingWrapped) return;
+            var wrapped = function open(url, target, features) {
+                var h = origOpen.apply(this, arguments);
+                if (!h || h === window || h.__ditingTimingAttached) return h;
+                h.__ditingTimingAttached = true;
+                var origin = Date.now();
+                var marks = [];
+                var timing = { navigationStart: origin, loadEventStart: 0, loadEventEnd: 0 };
+                var navEntry = {
+                    entryType: 'navigation',
+                    startTime: 0,
+                    get loadEventStart() { return timing.loadEventStart > 0 ? Math.max(0, timing.loadEventStart - origin) : 0; },
+                    get loadEventEnd() { return timing.loadEventEnd > 0 ? Math.max(0, timing.loadEventEnd - origin) : 0; },
+                    get duration() { return this.loadEventEnd; }
+                };
+                var perf = {
+                    get timeOrigin() { return origin; },
+                    get timing() { return timing; },
+                    now: function() { return Math.max(0, Date.now() - origin); },
+                    mark: function(n) { marks.push({ name: String(n), entryType: 'mark', startTime: perf.now(), duration: 0 }); },
+                    getEntriesByName: function(n) { var s = String(n); return marks.filter(function(m){ return m.name === s; }); },
+                    getEntriesByType: function(t) { return t === 'navigation' ? [navEntry] : t === 'mark' ? marks.slice() : []; }
+                };
+                h.Array = Array;
+                h.performance = perf;
+                var onloadCb = null;
+                var loadStarted = false;
+                function startLoadIfNeeded() {
+                    if (loadStarted) return;
+                    var href = h.location && h.location.href;
+                    if (!href || href === 'about:blank') return;
+                    try {
+                        var u = new URL(href, location.href);
+                        if (u.origin !== location.origin) return;
+                    } catch (e) { return; }
+                    loadStarted = true;
+                    fetch(href).then(function(r){ return r.text().catch(function(){}); }, function(){}).then(function(){
+                        if (h.closed) return;
+                        var tStart = Math.max(origin + 1, Date.now());
+                        timing.loadEventStart = tStart;
+                        timing.loadEventEnd = 0;
+                        if (typeof onloadCb === 'function') {
+                            try { onloadCb.call(h, new Event('load')); } catch (e) {}
+                        }
+                        Promise.resolve().then(function(){
+                            timing.loadEventEnd = Math.max(tStart, Date.now());
+                        });
+                    });
+                }
+                Object.defineProperty(h, 'onload', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function() { return onloadCb; },
+                    set: function(fn) {
+                        onloadCb = (typeof fn === 'function') ? fn : null;
+                        if (onloadCb) startLoadIfNeeded();
+                    }
+                });
+                return h;
+            };
+            wrapped.__ditingTimingWrapped = true;
+            window.open = wrapped;
+        })()"#,
+    );
+    if let Some(script) = v8::Script::compile(tc, src, None) {
+        let _ = script.run(tc);
+    }
+    if tc.has_caught() {
+        tc.reset();
     }
 }

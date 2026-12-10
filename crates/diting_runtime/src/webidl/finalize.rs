@@ -692,6 +692,8 @@ pub fn apply_window_order(
         "__diting_ua",
         "__diting_lang",
         "__documentReadyState__",
+        "__diting_popups",
+        "__diting_iso_worlds",
         "__parserScriptOrder",
         "__parserScriptIdx",
         "__parserScriptCeiling",

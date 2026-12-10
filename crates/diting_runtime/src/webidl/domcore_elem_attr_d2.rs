@@ -233,6 +233,9 @@ pub(crate) fn set_element_attr_native(
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
+    if n_str.starts_with("on") {
+        super::domcore_elem_query_d2::invalidate_inline_handler(scope, global, this, &n_str, true);
+    }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }
 
@@ -282,6 +285,9 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     };
     handle_attr_op_result(scope, global, this, ar_v, false);
     let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
+    if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
+        super::domcore_elem_query_d2::invalidate_inline_handler(scope, global, this, &ln, true);
+    }
     if (ln == "class" || ln == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
@@ -306,6 +312,11 @@ pub(crate) fn remove_element_attr_native(
     if n_str == "open" {
         let _ = call_global(scope, global, "__detailsAttr", &[this.into()]);
     }
+    let had_on_attr = if n_str.starts_with("on") {
+        call_method(scope, this, "getAttribute", &[n_v.into()]).is_some_and(|v| !v.is_null())
+    } else {
+        false
+    };
     bump_mutation_epoch(scope, global);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -328,6 +339,15 @@ pub(crate) fn remove_element_attr_native(
     if (n_str == "class" || n_str == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
+    }
+    if n_str.starts_with("on") {
+        super::domcore_elem_query_d2::invalidate_inline_handler(
+            scope,
+            global,
+            this,
+            &n_str,
+            had_on_attr,
+        );
     }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }
@@ -360,6 +380,12 @@ pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackIn
         return;
     };
     let global = scope.get_current_context().global(scope);
+    let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
+    let had_on_attr = if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
+        call_method(scope, this, "getAttribute", &[n_s.into()]).is_some_and(|v| !v.is_null())
+    } else {
+        false
+    };
     bump_mutation_epoch(scope, global);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -375,7 +401,15 @@ pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackIn
         return;
     };
     handle_attr_op_result(scope, global, this, ar_v, false);
-    let ln = n_s.to_rust_string_lossy(scope).to_ascii_lowercase();
+    if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
+        super::domcore_elem_query_d2::invalidate_inline_handler(
+            scope,
+            global,
+            this,
+            &ln,
+            had_on_attr,
+        );
+    }
     if (ln == "class" || ln == "style") && attr_result_connected(scope, ar_v) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
