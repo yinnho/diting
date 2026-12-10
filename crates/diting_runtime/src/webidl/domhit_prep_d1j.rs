@@ -11,13 +11,14 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 pub use super::domhit_d1j::install_domhit;
-use super::domhit_d1j::{cb_hit_candidates, cb_point_args};
+use super::domhit_d1j::{cb_hit_candidates, cb_hit_target, cb_point_args};
 use super::finalize_window::{make_native_fn, RawCb};
 
-pub(crate) fn domhit_prep_d1j_external_refs() -> [RawCb; 12] {
+pub(crate) fn domhit_prep_d1j_external_refs() -> [RawCb; 13] {
     [
         cb_point_args,
         cb_hit_candidates,
+        cb_hit_target,
         cb_prepare_inserted_subtree,
         cb_prepare_inserted_styles_in,
         cb_prepare_inserted_stylesheet_links_in,

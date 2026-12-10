@@ -5,7 +5,7 @@
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_str;
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_node_d2::{nid_val, ops_obj, wrap_elem, wrap_node};
@@ -719,19 +719,92 @@ unsafe extern "C" fn cb_resolve_inline_handler(info: *const FunctionCallbackInfo
         return;
     };
     let global = scope.get_current_context().global(scope);
+    let mut compile_err: Option<Local<v8::Value>> = None;
     let fn_val = {
         v8::tc_scope!(let tc, scope);
-        get_prop(tc, global, "Function")
+        let compiled = get_prop(tc, global, "Function")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             .and_then(|fc| {
                 let ev_p = v8_str(tc, "event");
                 fc.new_instance(tc, &[ev_p.into(), src_v])
             })
-            .map(|o| o.into())
-            .unwrap_or(nl)
+            .map(|o| o.into());
+        if tc.has_caught() {
+            compile_err = tc.exception();
+            tc.reset();
+        }
+        compiled.unwrap_or(nl)
     };
     let _ = cache.set(scope, name_v, fn_val);
+    if let Some(err) = compile_err {
+        v8::tc_scope!(let tc, scope);
+        let msg = Local::<v8::Object>::try_from(err)
+            .ok()
+            .and_then(|o| get_prop(tc, o, "message"))
+            .map(|v| v.to_rust_string_lossy(tc))
+            .unwrap_or_else(|| err.to_rust_string_lossy(tc));
+        if let Some(ee_ctor) =
+            get_prop(tc, global, "ErrorEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let init = v8::Object::new(tc);
+            let mv = v8_str(tc, &msg);
+            let tr = v8::Boolean::new(tc, true);
+            set_prop(tc, init, "message", mv.into());
+            set_prop(tc, init, "error", err);
+            set_prop(tc, init, "cancelable", tr.into());
+            let ty = v8_str(tc, "error");
+            if let Some(ev) = ee_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
     rv.set(fn_val);
+}
+
+pub(crate) fn invalidate_inline_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr_name: &str,
+    was_present: bool,
+) {
+    if !attr_name.starts_with("on") || attr_name.len() <= 2 {
+        return;
+    }
+    let ks = v8_str(scope, attr_name);
+    if let Some(cache) = get_prop(scope, el, "__inlineHandlerCache")
+        .filter(|v| v.boolean_value(scope))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = cache.delete(scope, ks.into());
+    }
+    if !was_present {
+        return;
+    }
+    if let Some(store) =
+        get_prop(scope, el, "__onHandlers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = store.delete(scope, ks.into());
+    }
+    let is_body_or_fs = get_prop(scope, el, "localName")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "body" | "frameset"));
+    if is_body_or_fs {
+        let ev_name = v8_str(scope, &attr_name[2..]);
+        let in_body_set = get_prop(scope, global, "_BODY_WINDOW_EVENT_SET")
+            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            .is_some_and(|set| set.has(scope, ev_name.into()).unwrap_or(false));
+        if in_body_set {
+            if let Some(wstore) = get_prop(scope, global, "__windowOnHandlers")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = wstore.delete(scope, ks.into());
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn cb_refl_str_get(info: *const FunctionCallbackInfo) {

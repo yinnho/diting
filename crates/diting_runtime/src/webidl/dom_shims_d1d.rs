@@ -780,7 +780,19 @@ unsafe extern "C" fn cb_details_attr(info: *const FunctionCallbackInfo) {
         .and_then(|f| f.call(scope, el.into(), &[ok.into()]))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
-    details_notify(scope, global, wm, el, was_open);
+    let rs_loading = {
+        let rsk = v8::String::new(scope, "__documentReadyState__").unwrap();
+        global
+            .get(scope, rsk.into())
+            .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
+    };
+    details_notify(
+        scope,
+        global,
+        wm,
+        el,
+        if rs_loading { false } else { was_open },
+    );
 }
 
 unsafe extern "C" fn cb_details_open_get(info: *const FunctionCallbackInfo) {
@@ -897,7 +909,19 @@ unsafe extern "C" fn cb_details_open_set(info: *const FunctionCallbackInfo) {
     if let Some(wm) =
         read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        details_notify(scope, global, wm, this, was);
+        let rs_loading = {
+            let rsk = v8::String::new(scope, "__documentReadyState__").unwrap();
+            global
+                .get(scope, rsk.into())
+                .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
+        };
+        details_notify(
+            scope,
+            global,
+            wm,
+            this,
+            if rs_loading { false } else { was },
+        );
     }
 }
 
@@ -1049,6 +1073,9 @@ pub fn install_details_summary(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         return;
     };
     let wm_slot = alloc_patch_slot(scope, global, wm.into());
+    let wm_priv_k = v8::String::new(scope, "__diting_details_wm").unwrap();
+    let wm_priv_sym = v8::Private::for_api(scope, Some(wm_priv_k));
+    let _ = global.set_private(scope, wm_priv_sym, wm.into());
     let wsmi = v8::Integer::new(scope, wm_slot);
     if let Some(da) = make_native_fn(
         scope,
@@ -1077,5 +1104,82 @@ pub fn install_details_summary(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     if let Some(sa) = make_native_fn(scope, cb_summary_activation, "__summaryActivation", 1, None) {
         let k = v8::String::new(scope, "__summaryActivation").unwrap();
         global.set(scope, k.into(), sa.into());
+    }
+}
+
+/// Called once when the parser reaches DCL (`__documentReadyState__ = 'interactive'`).
+/// Enforces HTML `<details name="..." open>` mutual exclusivity for non-empty
+/// names (including whitespace-only names like `" "`) and queues the initial
+/// parser-insertion `ToggleEvent` (`closed -> open`) for open `<details>` elements.
+pub(crate) fn run_details_parser_init(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    v8::tc_scope!(let tc, scope);
+    let dk = v8::String::new(tc, "document").unwrap();
+    let Some(doc) = global
+        .get(tc, dk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let qak = v8::String::new(tc, "querySelectorAll").unwrap();
+    let Some(qaf) = doc
+        .get(tc, qak.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let sel = v8::String::new(tc, "details[open]").unwrap();
+    let Some(list) = qaf
+        .call(tc, doc.into(), &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let lk = v8::String::new(tc, "length").unwrap();
+    let len = list
+        .get(tc, lk.into())
+        .and_then(|v| v.uint32_value(tc))
+        .unwrap_or(0);
+    if len == 0 {
+        return;
+    }
+    let wm_priv_k = v8::String::new(tc, "__diting_details_wm").unwrap();
+    let wm_priv_sym = v8::Private::for_api(tc, Some(wm_priv_k));
+    let wm = global
+        .get_private(tc, wm_priv_sym)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let gak = v8::String::new(tc, "getAttribute").unwrap();
+    let rak = v8::String::new(tc, "removeAttribute").unwrap();
+    let nk = v8::String::new(tc, "name").unwrap();
+    let ok = v8::String::new(tc, "open").unwrap();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for i in 0..len {
+        let Some(el) = list
+            .get_index(tc, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let nm = el
+            .get(tc, gak.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|f| f.call(tc, el.into(), &[nk.into()]))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(tc))
+            .unwrap_or_default();
+        if !nm.is_empty() && !seen_names.insert(nm) {
+            if let Some(rf) = el
+                .get(tc, rak.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = rf.call(tc, el.into(), &[ok.into()]);
+            }
+            continue;
+        }
+        if let Some(wm_obj) = wm {
+            details_notify(tc, global, wm_obj, el, false);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
     }
 }

@@ -512,6 +512,80 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
     rv.set(out.into());
 }
 
+pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(x) = args.get(0).number_value(scope).filter(|n| n.is_finite()) else {
+        rv.set_null();
+        return;
+    };
+    let Some(y) = args.get(1).number_value(scope).filter(|n| n.is_finite()) else {
+        rv.set_null();
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(mut doc) =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        rv.set_null();
+        return;
+    };
+    let mut ox = 0.0f64;
+    let mut oy = 0.0f64;
+    let mut hit_el: Option<Local<v8::Object>> = None;
+    for _ in 0..8 {
+        let px = v8::Number::new(scope, x - ox);
+        let py = v8::Number::new(scope, y - oy);
+        v8::tc_scope!(let tc, scope);
+        let el_opt = call_method(tc, doc, "elementFromPoint", &[px.into(), py.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            tc.reset();
+        }
+        let Some(el) = el_opt else {
+            hit_el = None;
+            break;
+        };
+        hit_el = Some(el);
+        let is_iframe = get_prop(tc, el, "localName")
+            .and_then(|v| v.to_string(tc))
+            .is_some_and(|s| s.to_rust_string_lossy(tc) == "iframe");
+        if !is_iframe {
+            break;
+        }
+        let Some(idoc) =
+            get_prop(tc, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        if let Some(r) = call_method(tc, el, "getBoundingClientRect", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            ox += get_prop(tc, r, "left")
+                .and_then(|v| v.number_value(tc))
+                .unwrap_or(0.0);
+            oy += get_prop(tc, r, "top")
+                .and_then(|v| v.number_value(tc))
+                .unwrap_or(0.0);
+        }
+        doc = idoc;
+    }
+    let Some(el) = hit_el else {
+        rv.set_null();
+        return;
+    };
+    let out = v8::Object::new(scope);
+    set_prop(scope, out, "el", el.into());
+    let rx = v8::Number::new(scope, x - ox);
+    let ry = v8::Number::new(scope, y - oy);
+    set_prop(scope, out, "x", rx.into());
+    set_prop(scope, out, "y", ry.into());
+    rv.set(out.into());
+}
+
 pub fn install_domhit(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let cache_box = v8::Array::new(scope, 1);
     let nv = v8::null(scope);
@@ -521,6 +595,9 @@ pub fn install_domhit(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
 
     let fn_cands = mk_fn(scope, cb_hit_candidates, "__ditingHitCandidates", 2, data);
     let fn_args = make_native_fn(scope, cb_point_args, "__ditingPointArgs", 4, None).unwrap();
+    let fn_hit = make_native_fn(scope, cb_hit_target, "__diting_hitTarget", 2, None).unwrap();
     install_hidden_val(scope, global, "__ditingHitCandidates", fn_cands.into());
     install_hidden_val(scope, global, "__ditingPointArgs", fn_args.into());
+    install_hidden_val(scope, global, "__diting_hitTarget", fn_hit.into());
+    super::value_families::push_hide_list(scope, global, "__diting_hitTarget");
 }

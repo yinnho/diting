@@ -867,7 +867,26 @@ unsafe extern "C" fn cb_pnav_acc(info: *const FunctionCallbackInfo) {
         9 => "redirectCount",
         _ => return,
     };
-    let v = prt_num(scope, prt, key, 0.0);
+    let live_v = if (2..=7).contains(&op) {
+        get_prop(scope, prt, "_liveTiming")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|t| {
+                let nav0 = get_prop(scope, prt, "_liveNav0")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let raw = get_prop(scope, t, key)
+                    .filter(|v| v.is_number())
+                    .and_then(|v| v.number_value(scope))?;
+                Some(if raw > 0.0 {
+                    (raw - nav0).max(0.0)
+                } else {
+                    0.0
+                })
+            })
+    } else {
+        None
+    };
+    let v = live_v.unwrap_or_else(|| prt_num(scope, prt, key, 0.0));
     rv.set(v8::Number::new(scope, v).into());
 }
 

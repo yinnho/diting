@@ -888,6 +888,9 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let Some(slots_wm) = new_weak_map(scope, global) else {
         return;
     };
+    let priv_k = v8::String::new(scope, "__diting_uievent_slots").unwrap();
+    let priv_sym = v8::Private::for_api(scope, Some(priv_k));
+    let _ = global.set_private(scope, priv_sym, slots_wm.into());
 
     // Snapshot OLD prototypes BEFORE build_sub_iface overwrites globalThis[name].
     let mut old_protos: Vec<Option<Local<v8::Object>>> = Vec::with_capacity(8);
@@ -1211,4 +1214,22 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         );
         push_hide_list(scope, global, "__diting_uiOffset");
     }
+}
+
+pub(crate) fn internal_uievent_related_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ev_obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let priv_k = v8::String::new(scope, "__diting_uievent_slots").unwrap();
+    let priv_sym = v8::Private::for_api(scope, Some(priv_k));
+    let slots_wm = global
+        .get_private(scope, priv_sym)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let slot = wm_get(scope, slots_wm, ev_obj.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let rtk = v8::String::new(scope, "relatedTarget").unwrap();
+    slot.get(scope, rtk.into())
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }

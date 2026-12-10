@@ -320,9 +320,16 @@ pub(crate) fn should_suppress_related_target_at<'s>(
     orig_target: Local<'s, v8::Object>,
     current_target: Local<'s, v8::Object>,
 ) -> bool {
-    let Some(rel_obj) = get_prop(scope, ev_obj, "relatedTarget")
-        .filter(|v| !v.is_null_or_undefined())
+    let global = scope.get_current_context().global(scope);
+    let rel_from_evx = get_prop(scope, global, "_evx")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|s| get_prop(scope, s, "relatedTarget"))
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let Some(rel_obj) = rel_from_evx
+        .or_else(|| super::uievent_api::internal_uievent_related_target(scope, global, ev_obj))
     else {
         return false;
     };
@@ -596,28 +603,44 @@ unsafe extern "C" fn cb_eh_handler(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    if let Some(hv) = get_prop(scope, target, &key) {
-        if hv.is_function() && is_handler_slot(scope, global, target, &key) {
-            rv.set(hv);
-            return;
-        }
-    }
     let is_node = read_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc));
-    if is_node && get_prop(scope, target, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
-    {
+    if is_node {
+        // For DOM Nodes, read the internal `__onHandlers` slot directly instead
+        // of invoking `target[key]` so author-defined property getters on
+        // `on*` are never triggered during native event dispatch.
         let ks = v8_str(scope, &key);
-        if let Some(inline) = call_global(
-            scope,
-            global,
-            "__diting_resolveInlineHandler",
-            &[target.into(), ks.into()],
-        ) {
-            if inline.is_function() {
-                rv.set(inline);
+        if let Some(store) = get_prop(scope, target, "__onHandlers")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if store.has_own_property(scope, ks.into()) == Some(true) {
+                if let Some(hv) = store.get(scope, ks.into()) {
+                    if hv.is_function() {
+                        rv.set(hv);
+                        return;
+                    }
+                }
             }
+        }
+        if get_prop(scope, target, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+            if let Some(inline) = call_global(
+                scope,
+                global,
+                "__diting_resolveInlineHandler",
+                &[target.into(), ks.into()],
+            ) {
+                if inline.is_function() {
+                    rv.set(inline);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(hv) = get_prop(scope, target, &key) {
+        if hv.is_function() && is_handler_slot(scope, global, target, &key) {
+            rv.set(hv);
         }
     }
 }
@@ -635,6 +658,27 @@ unsafe extern "C" fn cb_eh_origin(info: *const FunctionCallbackInfo) {
     let Ok(ev) = Local::<v8::Object>::try_from(args.get(1)) else {
         return;
     };
+    if target.strict_equals(global.into()) {
+        let ev_type = get_prop(scope, ev, "type")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let set_doc_target = (ev_type == "load"
+            && super::perf_api_d1n::has_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle"))
+            || (ev_type == "pageshow"
+                && super::perf_api_d1n::has_lifecycle_flag(
+                    scope,
+                    global,
+                    "_pendingPageshowLifecycle",
+                ));
+        if set_doc_target {
+            if let Some(doc) = get_prop(scope, global, "document") {
+                if let Some(ev_st) = crate::native::event::state_of(scope, ev) {
+                    ev_st.set_index(scope, crate::native::event::S_TARGET, doc);
+                }
+            }
+        }
+        return;
+    }
     let is_node = read_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -782,6 +826,57 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
     let ty = get_prop(scope, ev, "type")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    if target.strict_equals(global.into()) {
+        if ty == "DOMContentLoaded"
+            && super::perf_api_d1n::take_lifecycle_flag(scope, global, "_pendingDclLifecycle")
+        {
+            super::perf_api_d1n::stamp_page_lifecycle_timing(scope, global, "dcl-end");
+        } else if ty == "load"
+            && super::perf_api_d1n::take_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle")
+        {
+            // Microtasks queued inside `load` handlers must still see
+            // `loadEventEnd === 0` before the load task completes.
+            scope.perform_microtask_checkpoint();
+            super::perf_api_d1n::stamp_page_lifecycle_timing(scope, global, "load-end");
+            super::perf_api_d1n::set_lifecycle_flag(
+                scope,
+                global,
+                "_pendingPageshowLifecycle",
+                true,
+            );
+            {
+                v8::tc_scope!(let tc, scope);
+                let ps_ev = get_prop(tc, global, "PageTransitionEvent")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|ctor| {
+                        let t = v8_str(tc, "pageshow");
+                        let init = v8::Object::new(tc);
+                        let f = v8::Boolean::new(tc, false);
+                        set_prop(tc, init, "persisted", f.into());
+                        ctor.new_instance(tc, &[t.into(), init.into()])
+                    });
+                if let Some(ev_obj) = ps_ev {
+                    let _ = call_method(tc, global, "dispatchEvent", &[ev_obj.into()]);
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            super::perf_api_d1n::set_lifecycle_flag(
+                scope,
+                global,
+                "_pendingPageshowLifecycle",
+                false,
+            );
+        }
+        return;
+    }
+    if ty == "wheel" && !dp {
+        if let Ok(tobj) = Local::<v8::Object>::try_from(target) {
+            try_scroll_overflow_wheel(scope, global, tobj, ev);
+        }
+        return;
+    }
     if ty == "click" && !dp {
         if let Ok(tobj) = Local::<v8::Object>::try_from(target) {
             let in_prog = get_prop(scope, tobj, "_ditingClickInProgress")
@@ -856,6 +951,127 @@ unsafe extern "C" fn cb_eh_registered(info: *const FunctionCallbackInfo) {
             let _ = call_global(scope, global, "_scheduleAnimationCheck", &[root]);
         }
     }
+}
+
+fn wheel_priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "__diting_wheel_consumed");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn try_scroll_overflow_wheel(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+) {
+    let dx = get_prop(scope, ev, "deltaX")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let dy = get_prop(scope, ev, "deltaY")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let doc =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let doc_el = doc.and_then(|d| get_prop(scope, d, "documentElement"));
+    let doc_body = doc.and_then(|d| get_prop(scope, d, "body"));
+    let mut cur: Option<Local<v8::Object>> = Some(target);
+    for _ in 0..64 {
+        let Some(el) = cur else {
+            break;
+        };
+        if doc_el.is_some_and(|v| v.strict_equals(el.into()))
+            || doc_body.is_some_and(|v| v.strict_equals(el.into()))
+        {
+            break;
+        }
+        let cs = call_global(scope, global, "getComputedStyle", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let Some(style) = cs {
+            let ox = get_prop(scope, style, "overflowX")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let oy = get_prop(scope, style, "overflowY")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let scroll_x_ok = matches!(ox.as_str(), "auto" | "scroll" | "overlay");
+            let scroll_y_ok = matches!(oy.as_str(), "auto" | "scroll" | "overlay");
+            if scroll_x_ok || scroll_y_ok {
+                let sw = get_prop(scope, el, "scrollWidth")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let cw = get_prop(scope, el, "clientWidth")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let sh = get_prop(scope, el, "scrollHeight")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let ch = get_prop(scope, el, "clientHeight")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let max_x = (sw - cw).max(0.0);
+                let max_y = (sh - ch).max(0.0);
+                let can_x = scroll_x_ok && max_x > 0.0 && dx != 0.0;
+                let can_y = scroll_y_ok && max_y > 0.0 && dy != 0.0;
+                if can_x || can_y {
+                    if can_x {
+                        let cur_l = get_prop(scope, el, "scrollLeft")
+                            .and_then(|v| v.number_value(scope))
+                            .unwrap_or(0.0);
+                        let next_l = (cur_l + dx).clamp(0.0, max_x);
+                        let nv = v8::Number::new(scope, next_l);
+                        set_prop(scope, el, "scrollLeft", nv.into());
+                    }
+                    if can_y {
+                        let cur_t = get_prop(scope, el, "scrollTop")
+                            .and_then(|v| v.number_value(scope))
+                            .unwrap_or(0.0);
+                        let next_t = (cur_t + dy).clamp(0.0, max_y);
+                        let nv = v8::Number::new(scope, next_t);
+                        set_prop(scope, el, "scrollTop", nv.into());
+                    }
+                    let pair = v8::Array::new(scope, 2);
+                    pair.set_index(scope, 0, v8::Number::new(scope, dx).into());
+                    pair.set_index(scope, 1, v8::Number::new(scope, dy).into());
+                    let sym = wheel_priv_sym(scope);
+                    let _ = global.set_private(scope, sym, pair.into());
+                    super::intersection_api::schedule_intersection_recheck(scope, global);
+                    return;
+                }
+            }
+        }
+        cur = get_prop(scope, el, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+}
+
+pub(crate) fn consume_wheel_container_scroll(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    dx: f64,
+    dy: f64,
+) -> bool {
+    let sym = wheel_priv_sym(scope);
+    let Some(pair) = global
+        .get_private(scope, sym)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let _ = global.delete_private(scope, sym);
+    let cdx = pair
+        .get_index(scope, 0)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(f64::NAN);
+    let cdy = pair
+        .get_index(scope, 1)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(f64::NAN);
+    (cdx - dx).abs() < 1e-6 && (cdy - dy).abs() < 1e-6
 }
 
 unsafe extern "C" fn cb_eh_unregistered(info: *const FunctionCallbackInfo) {

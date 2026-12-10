@@ -337,6 +337,155 @@ unsafe extern "C" fn cb_nav_entry_get_state(info: *const FunctionCallbackInfo) {
     }
 }
 
+pub(crate) fn read_nav_entry_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    entry_obj: Local<'_, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let k = v8_str(scope, "__diting_nav_state_slot");
+    let sym = v8::Private::for_api(scope, Some(k));
+    let Some(slot) = global
+        .get_private(scope, sym)
+        .and_then(|v| v.int32_value(scope))
+    else {
+        return v8::undefined(scope).into();
+    };
+    let Some(state) = read_arr(scope, global, slot) else {
+        return v8::undefined(scope).into();
+    };
+    let Some(e2s) = state
+        .get_index(scope, 2)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return v8::undefined(scope).into();
+    };
+    let Some(entry) =
+        wm_get(scope, e2s, entry_obj).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return v8::undefined(scope).into();
+    };
+    let m = nav_meta_of(scope, global, state, entry);
+    let s = get_prop(scope, m, "state").unwrap_or_else(|| v8::undefined(scope).into());
+    if s.is_undefined() {
+        v8::undefined(scope).into()
+    } else {
+        call_global(scope, global, "structuredClone", &[s])
+            .unwrap_or_else(|| v8::undefined(scope).into())
+    }
+}
+
+/// Fires a cancelable `NavigateEvent` for `history.pushState`/`replaceState`.
+/// Returns `true` if allowed to commit, `false` if canceled via `preventDefault()`.
+pub(crate) fn dispatch_history_navigate_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nav: Local<'_, v8::Object>,
+    is_replace: bool,
+    state_arg: Local<'_, v8::Value>,
+    url_arg: Local<'_, v8::Value>,
+) -> bool {
+    let loc_href = nav_loc_href(scope, global);
+    let target_url_obj = {
+        let Some(url_ctor) =
+            get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return true;
+        };
+        let bs = v8_str(scope, &loc_href);
+        if url_arg.is_null_or_undefined() {
+            v8::tc_scope!(let tc, scope);
+            url_ctor.new_instance(tc, &[bs.into()])
+        } else {
+            let Some(us) = url_arg.to_string(scope) else {
+                return true;
+            };
+            let u_raw = us.to_rust_string_lossy(scope);
+            let rs = v8_str(scope, &u_raw);
+            v8::tc_scope!(let tc, scope);
+            url_ctor.new_instance(tc, &[rs.into(), bs.into()])
+        }
+    };
+    let Some(u_obj) = target_url_obj else {
+        return true;
+    };
+    let loc_origin = get_prop(scope, global, "location")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|l| get_prop(scope, l, "origin"))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let target_origin = get_prop(scope, u_obj, "origin")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !loc_origin.is_empty() && !target_origin.is_empty() && loc_origin != target_origin {
+        // Cross-origin: let History.pushState/replaceState throw SecurityError directly.
+        return true;
+    }
+    let url_href = get_prop(scope, u_obj, "href")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| loc_href.clone());
+    let Some(ac_ctor) = get_prop(scope, global, "AbortController")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let Some(ac) = ac_ctor.new_instance(scope, &[]) else {
+        return true;
+    };
+    let ac_signal = get_prop(scope, ac, "signal").unwrap_or_else(|| v8::null(scope).into());
+    let dest = v8::Object::new(scope);
+    if let Some(p) = get_prop(scope, global, "NavigationDestination")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+    {
+        dest.set_prototype(scope, p);
+    }
+    let hv = v8_str(scope, &url_href);
+    let nv = v8::null(scope);
+    let tv = v8::Boolean::new(scope, true);
+    let fv = v8::Boolean::new(scope, false);
+    let neg1 = v8::Integer::new(scope, -1);
+    set_prop(scope, dest, "url", hv.into());
+    set_prop(scope, dest, "key", nv.into());
+    set_prop(scope, dest, "id", nv.into());
+    set_prop(scope, dest, "index", neg1.into());
+    set_prop(scope, dest, "sameDocument", tv.into());
+    let cloned_st = if state_arg.is_undefined() {
+        v8::undefined(scope).into()
+    } else {
+        call_global(scope, global, "structuredClone", &[state_arg]).unwrap_or(state_arg)
+    };
+    let gs_ctx = v8::Array::new(scope, 2);
+    gs_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
+    gs_ctx.set_index(scope, 1, cloned_st);
+    let dest_gs = mk_fn(scope, cb_nav_runtime_helper, "getState", 0, gs_ctx.into());
+    set_prop(scope, dest, "getState", dest_gs.into());
+
+    let Some(ne_ctor) = get_prop(scope, global, "NavigateEvent")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let init = v8::Object::new(scope);
+    let nt = v8_str(scope, if is_replace { "replace" } else { "push" });
+    let is_hc = nav_is_hash_change(scope, global, u_obj);
+    let hcv = v8::Boolean::new(scope, is_hc);
+    set_prop(scope, init, "cancelable", tv.into());
+    set_prop(scope, init, "navigationType", nt.into());
+    set_prop(scope, init, "destination", dest.into());
+    set_prop(scope, init, "canIntercept", fv.into());
+    set_prop(scope, init, "userInitiated", fv.into());
+    set_prop(scope, init, "hashChange", hcv.into());
+    set_prop(scope, init, "signal", ac_signal);
+    set_prop(scope, init, "formData", nv.into());
+    set_prop(scope, init, "downloadRequest", nv.into());
+    set_prop(scope, init, "sourceElement", nv.into());
+    let ev_name = v8_str(scope, "navigate");
+    let Some(ev) = ne_ctor.new_instance(scope, &[ev_name.into(), init.into()]) else {
+        return true;
+    };
+    call_method(scope, nav, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(scope))
+}
+
 fn nav_fire(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -944,6 +1093,19 @@ where
     def_ro(scope, ev, "info", info_v, true, true);
     def_ro(scope, ev, "hasUAVisualTransition", fv.into(), true, true);
     def_ro(scope, ev, "sourceElement", src_el, true, true);
+    let ev_fields = v8::Object::new(scope);
+    set_prop(scope, ev_fields, "navigationType", ntv.into());
+    set_prop(scope, ev_fields, "destination", dest.into());
+    set_prop(scope, ev_fields, "canIntercept", civ.into());
+    set_prop(scope, ev_fields, "userInitiated", uiv.into());
+    set_prop(scope, ev_fields, "hashChange", hcv.into());
+    set_prop(scope, ev_fields, "signal", ac_signal);
+    set_prop(scope, ev_fields, "formData", nv.into());
+    set_prop(scope, ev_fields, "downloadRequest", nv.into());
+    set_prop(scope, ev_fields, "info", info_v);
+    set_prop(scope, ev_fields, "hasUAVisualTransition", fv.into());
+    set_prop(scope, ev_fields, "sourceElement", src_el);
+    super::world_membrane::store_nav_ev_slot(scope, global, ev, ev_fields);
 
     let ic_ctx = v8::Array::new(scope, 6);
     let k1 = v8::Integer::new(scope, 1);
