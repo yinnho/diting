@@ -432,16 +432,6 @@ async fn set_auto_attach(
     Ok(out)
 }
 
-/// `Target.setAutoAttach` at a page level. Chrome attaches child targets —
-/// iframes, workers — this engine has none of: a frame is part of the
-/// page, not a target. The parameters are read the same way.
-pub(super) fn page_auto_attach(id: &Value, session: &str, params: &Value) -> Result<Out, Failure> {
-    boolean(params, "autoAttach")?;
-    boolean(params, "waitForDebuggerOnStart")?;
-    optional_boolean(params, "flatten")?;
-    Ok(super::ack(id, session))
-}
-
 /// `Target.setDiscoverTargets`: on, the socket hears `Target.targetCreated`
 /// for the pages it owns — the ones there are, then each new one.
 async fn set_discover(
@@ -528,6 +518,13 @@ fn target_info(
                     tab_info_of(page)
                 }
                 Attached::Browser(id) => browser_info(id),
+                Attached::Worker(id) => {
+                    let w = hub
+                        .workers
+                        .get(id)
+                        .ok_or_else(|| format!("no such target {id}"))?;
+                    super::workers::worker_info(w, true)
+                }
             },
             None => browser_info(browser_id()),
         },

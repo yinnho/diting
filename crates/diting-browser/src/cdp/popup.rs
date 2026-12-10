@@ -246,6 +246,14 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             super::media_load::spawn_media_load(shared, tid, params.clone());
             true
         }
+        "__diting_worker_created" => {
+            super::workers::on_worker_created(hub, target_id, params);
+            true
+        }
+        "__diting_worker_destroyed" => {
+            super::workers::on_worker_destroyed(hub, target_id, params);
+            true
+        }
         "__diting_self_nav" => {
             let url = params
                 .get("url")

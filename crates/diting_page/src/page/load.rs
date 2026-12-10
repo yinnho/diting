@@ -367,6 +367,8 @@ fn wrap_imported_css(body: &str, modifiers: &str) -> String {
 /// Cascade L4 §6.2, honoring `@charset` / parent encoding fallback, media
 /// query wrappers, cycle detection, and the WHATWG stylesheet MIME/status gate.
 /// Sibling `@import` fetches run concurrently while splicing back in exact
+pub(super) type ImportedCssLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Response)>>>;
+
 /// cascade source order.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand_css_imports<'a>(
@@ -380,7 +382,7 @@ pub(super) fn expand_css_imports<'a>(
     depth: usize,
     visited: &'a HashSet<String>,
     blocked_urls: &'a [String],
-    imported_log: Option<&'a std::sync::Arc<std::sync::Mutex<Vec<(String, Response)>>>>,
+    imported_log: Option<&'a ImportedCssLog>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
     Box::pin(async move {
         if depth >= MAX_CSS_IMPORT_DEPTH

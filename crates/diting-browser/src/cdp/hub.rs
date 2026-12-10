@@ -48,6 +48,8 @@ pub(super) struct Hub {
     /// and `Page.screencastVisibilityChanged`), plus MRU activation stack.
     pub(super) active_target: Option<String>,
     pub(super) activation_order: Vec<String>,
+    /// DedicatedWorker CDP targets (`target_id -> WorkerSlot`).
+    pub(super) workers: HashMap<String, super::workers::WorkerSlot>,
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -104,7 +106,7 @@ pub(super) struct PageSlot {
     pub(super) dom_next: i64,
     pub(super) worlds: Vec<World>,
     pub(super) child_frames: Vec<frames::ChildFrame>,
-    pub(super) bindings: HashMap<String, Option<String>>,
+    pub(super) bindings: HashMap<String, (Option<i64>, Option<String>)>,
     pub(super) init_scripts: Vec<(String, String)>,
     pub(super) init_worlds: Vec<(String, String)>,
     pub(super) compiled_scripts: HashMap<String, String>,
@@ -152,12 +154,16 @@ pub(super) enum Attached {
     Browser(String),
     Tab(String),
     Page(String),
+    Worker(String),
 }
 
 impl Attached {
     pub(super) fn id(&self) -> &str {
         match self {
-            Attached::Browser(id) | Attached::Tab(id) | Attached::Page(id) => id,
+            Attached::Browser(id)
+            | Attached::Tab(id)
+            | Attached::Page(id)
+            | Attached::Worker(id) => id,
         }
     }
 }
@@ -212,6 +218,13 @@ pub(super) struct SessionSlot {
     pub(super) flat: bool,
     /// `Page.startScreencast` active on this session.
     pub(super) screencast_on: bool,
+    /// `Runtime.addBinding` names owned by this session.
+    pub(super) bindings: std::collections::HashSet<String>,
+    /// Page-level `Target.setAutoAttach` state for worker child targets.
+    pub(super) page_auto_attach: bool,
+    pub(super) page_auto_attach_wait: bool,
+    pub(super) page_auto_attach_flatten: bool,
+    pub(super) page_auto_attach_worker: bool,
 }
 
 impl SessionSlot {
@@ -249,6 +262,11 @@ impl SessionSlot {
             dom_gen: 1,
             flat: true,
             screencast_on: false,
+            bindings: std::collections::HashSet::new(),
+            page_auto_attach: false,
+            page_auto_attach_wait: false,
+            page_auto_attach_flatten: true,
+            page_auto_attach_worker: true,
         }
     }
 
@@ -410,6 +428,10 @@ impl Hub {
         self.attach_page_from(target, client, client, parent, auto, waiting, out)
     }
 
+    // Separate `local` (command origin) and `client` (target session owner) ids are
+    // required so cross-client auto-attach delivers `Target.attachedToTarget` on the
+    // right socket while keeping ownership checks scoped to `client`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attach_page_from(
         &mut self,
         target: &str,
@@ -514,7 +536,7 @@ impl Hub {
             }
             let target = match &gone.attached {
                 Attached::Page(tid) | Attached::Tab(tid) => tid.as_str(),
-                Attached::Browser(_) => continue,
+                Attached::Browser(_) | Attached::Worker(_) => continue,
             };
             let Some(page) = self.pages.get(target) else {
                 continue;
@@ -551,6 +573,7 @@ impl Hub {
         let mut engine = Vec::new();
         let mut closed_active = false;
         for target in targets {
+            super::workers::destroy_page_workers(self, target, local, out);
             let Some(page) = self.pages.remove(target) else {
                 continue;
             };

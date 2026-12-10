@@ -150,6 +150,9 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
         .values()
         .any(|slot| slot.on(&target_id) && slot.audits_on);
     let mut out = Out::default();
+    if nav.is_ok() || err_doc_info.is_some() {
+        super::workers::destroy_page_workers(&mut hub, &target_id, local, &mut out);
+    }
     // Pre-absorb `__diting_xhr_hint` console signals before emitting network
     // frames so parser-time `XMLHttpRequest` rows report `type: "XHR"`.
     absorb_xhr_hints(&hub, &target_id, &calls);

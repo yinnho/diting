@@ -62,6 +62,7 @@ mod screenshot;
 mod target;
 mod text_input;
 mod trace;
+mod workers;
 
 use std::sync::atomic::AtomicU64;
 
@@ -376,7 +377,7 @@ async fn dispatch_method(
 ) -> Result<Out, Failure> {
     // A session is its socket's: an id minted on another socket names
     // nothing here.
-    let on_page = {
+    let route = {
         let hub = hub.lock().await;
         match session.filter(|session| {
             hub.sessions
@@ -384,17 +385,24 @@ async fn dispatch_method(
                 .is_some_and(|slot| slot.client == client)
         }) {
             None if session.is_some() => return Err(Failure::UnknownSession),
-            None => false,
-            // A page websocket's root level takes `Target.setAutoAttach` as a page does.
+            None => 0u8,
             Some(session) => {
                 let slot = &hub.sessions[session];
-                matches!(slot.attached, Attached::Page(_))
-                    && (!browser_domain(method) || method == "Target.setAutoAttach")
+                match &slot.attached {
+                    Attached::Worker(_) => 2u8,
+                    Attached::Page(_)
+                        if !browser_domain(method) || method == "Target.setAutoAttach" =>
+                    {
+                        1u8
+                    }
+                    _ => 0u8,
+                }
             }
         }
     };
-    match session.filter(|_| on_page) {
-        Some(session) => page_method(hub, id, session, method, params).await,
+    match (route, session) {
+        (2, Some(session)) => workers::dispatch(hub, client, id, session, method, params).await,
+        (1, Some(session)) => page_method(hub, id, session, method, params).await,
         _ => target::browser_method(hub, client, id, session, method, params).await,
     }
 }
@@ -455,7 +463,7 @@ async fn page_method(
         "Page.createIsolatedWorld" => target::create_world(hub.clone(), id, session, params).await,
         "Runtime.enable" => target::runtime_enable(hub.clone(), id, session).await,
         "Runtime.disable" => target::runtime_disable(hub.clone(), id, session).await,
-        "Target.setAutoAttach" => target::page_auto_attach(id, session, params),
+        "Target.setAutoAttach" => workers::page_auto_attach(hub, id, session, params).await,
         "Emulation.setFocusEmulationEnabled" => {
             standing_switch(params, "enabled", true, method, FOCUS)?;
             Ok(ack(id, session))
@@ -707,7 +715,6 @@ const STATELESS: &[&str] = &[
     "Performance.enable",
     "Performance.disable",
     "Page.bringToFront",
-    "CSS.enable",
     "CSS.disable",
     "Runtime.terminateExecution",
 ];
@@ -1243,7 +1250,9 @@ fn page_of<'a>(hub: &'a Hub, session: &str) -> Result<&'a PageSlot, String> {
             .pages
             .get(target)
             .ok_or_else(|| format!("no such target {target}")),
-        Attached::Browser(_) | Attached::Tab(_) => Err("not a page session".to_string()),
+        Attached::Browser(_) | Attached::Tab(_) | Attached::Worker(_) => {
+            Err("not a page session".to_string())
+        }
     }
 }
 

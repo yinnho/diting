@@ -459,13 +459,18 @@
                 if (node.tagName === 'TEMPLATE' && node.content) {
                     out.templateContent = dom.describeTree(node.content, null, 0, pierce, assignFront, undefined, keepWs, sid);
                 }
-                if (pierce && node.tagName === 'IFRAME') {
-                    try {
-                        var fdoc = node.contentDocument;
-                        if (fdoc) {
-                            out.contentDocument = dom.describeTree(fdoc, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs, sid);
-                        }
-                    } catch (e) {}
+                if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
+                    if (node._nid !== undefined && node._nid !== null) {
+                        out.frameId = 'iframe-' + node._nid;
+                    }
+                    if (pierce && node.tagName === 'IFRAME') {
+                        try {
+                            var fdoc = node.contentDocument;
+                            if (fdoc) {
+                                out.contentDocument = dom.describeTree(fdoc, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs, sid);
+                            }
+                        } catch (e) {}
+                    }
                 }
             } else if (type === 9) {
                 out.documentURL = node.URL || '';
@@ -475,6 +480,8 @@
             } else if (type === 10) {
                 out.publicId = node.publicId || '';
                 out.systemId = node.systemId || '';
+            } else if (type === 11 && (node.mode === 'open' || node.mode === 'closed')) {
+                out.shadowRootType = node.mode;
             }
             if (willEmitKids) {
                 var nextDepth = depth === -1 ? -1 : depth - 1;
@@ -541,13 +548,18 @@
                 if (node.tagName === 'TEMPLATE' && node.content && dom.isExp(sid, node.content)) {
                     desc.templateContent = dom.describePreserving(node.content, null, includeWs, sid, null);
                 }
-                if (node.tagName === 'IFRAME') {
-                    try {
-                        var fdoc = (forceFrameDoc && forceFrameDoc.frame === node) ? forceFrameDoc.doc : node.contentDocument;
-                        if (fdoc && ((forceFrameDoc && forceFrameDoc.frame === node) || dom.isPub(sid, fdoc))) {
-                            desc.contentDocument = dom.describePreserving(fdoc, null, includeWs, sid, null);
-                        }
-                    } catch (e) {}
+                if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
+                    if (node._nid !== undefined && node._nid !== null) {
+                        desc.frameId = 'iframe-' + node._nid;
+                    }
+                    if (node.tagName === 'IFRAME') {
+                        try {
+                            var fdoc = (forceFrameDoc && forceFrameDoc.frame === node) ? forceFrameDoc.doc : node.contentDocument;
+                            if (fdoc && ((forceFrameDoc && forceFrameDoc.frame === node) || dom.isPub(sid, fdoc))) {
+                                desc.contentDocument = dom.describePreserving(fdoc, null, includeWs, sid, null);
+                            }
+                        } catch (e) {}
+                    }
                 }
             }
             if (dom.isExp(sid, node)) {

@@ -1,6 +1,7 @@
 (function(){
 if (globalThis.__diting_media_hooked) return;
 globalThis.__diting_media_hooked = true;
+try { delete globalThis.__ariaQuerySelector; delete globalThis.__ariaQuerySelectorAll; } catch (e) {}
 var _emit = console.debug.bind(console);
 var _pfx = "\u0000__diting_cdp_ev__:";
 var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p })); };
@@ -282,5 +283,159 @@ if (typeof HTMLTrackElement === 'function' && HTMLTrackElement.prototype) {
     enumerable: true,
     configurable: true
   });
+}
+
+// 2. DedicatedWorker CDP target bridge
+if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
+  globalThis.__diting_worker_hooked = true;
+  var _OrigWorker = Worker;
+  var _workerSeq = 0;
+  var _workers = Object.create(null);
+  function _WrappedWorker(scriptURL, options) {
+    var w = new _OrigWorker(scriptURL, options);
+    var wid = 'w_' + (++_workerSeq);
+    var resolved = String(scriptURL);
+    try { resolved = new URL(String(scriptURL), location.href).href; } catch (e) {}
+    _workers[wid] = w;
+    try {
+      Object.defineProperty(w, '__diting_wid', { value: wid, configurable: true });
+    } catch (e) {
+      w.__diting_wid = wid;
+    }
+    var wname = (options && options.name !== undefined && options.name !== null) ? String(options.name) : '';
+    _send('__diting_worker_created', { wid: wid, url: resolved, name: wname });
+    return w;
+  }
+  _WrappedWorker.prototype = _OrigWorker.prototype;
+  try { Object.setPrototypeOf(_WrappedWorker, _OrigWorker); } catch (e) {}
+  var _origTerminate = _OrigWorker.prototype && _OrigWorker.prototype.terminate;
+  if (typeof _origTerminate === 'function') {
+    _OrigWorker.prototype.terminate = function terminate() {
+      var wid = this && this.__diting_wid;
+      var ret = _origTerminate.apply(this, arguments);
+      if (wid && _workers[wid]) {
+        delete _workers[wid];
+        _send('__diting_worker_destroyed', { wid: wid });
+      }
+      return ret;
+    };
+  }
+  globalThis.Worker = _WrappedWorker;
+
+  globalThis.__diting_worker_eval = function(wid, expr, isCall, args, awaitPromise) {
+    var w = _workers[wid];
+    if (!w) return { ok: false, error: 'Worker terminated', logs: [] };
+    var ws = w._workerSelf;
+    if (!ws) {
+      var u;
+      try { u = new URL(w._url || '', location.href); } catch (e) { u = location; }
+      ws = {
+        name: w._name || '',
+        location: {
+          href: u.href,
+          origin: u.origin,
+          protocol: u.protocol,
+          host: u.host,
+          hostname: u.hostname,
+          port: u.port,
+          pathname: u.pathname,
+          search: u.search,
+          hash: u.hash
+        }
+      };
+      ws.self = ws;
+      ws.globalThis = ws;
+    }
+    var logs = [];
+    var wConsole = {
+      log: function() { logs.push({ type: 'log', args: Array.prototype.slice.call(arguments) }); },
+      info: function() { logs.push({ type: 'info', args: Array.prototype.slice.call(arguments) }); },
+      warn: function() { logs.push({ type: 'warning', args: Array.prototype.slice.call(arguments) }); },
+      error: function() { logs.push({ type: 'error', args: Array.prototype.slice.call(arguments) }); },
+      debug: function() { logs.push({ type: 'debug', args: Array.prototype.slice.call(arguments) }); }
+    };
+    var pack = function(val) {
+      if (val === undefined) return { ok: true, isUndefined: true, logs: logs };
+      return { ok: true, isUndefined: false, value: val, logs: logs };
+    };
+    try {
+      var body = isCall
+        ? 'with (self) { return (function(console, document, window, self, globalThis) { return (' + expr + ').apply(self, __args); })(__wConsole, undefined, undefined, self, self); }'
+        : 'with (self) { return (function(console, document, window, self, globalThis) { return (' + expr + '); })(__wConsole, undefined, undefined, self, self); }';
+      var runner = new Function('self', '__wConsole', 'name', 'location', '__args', body);
+      var res = runner(ws, wConsole, ws.name !== undefined ? ws.name : (w._name || ''), ws.location, args || []);
+      if (awaitPromise && res && typeof res.then === 'function') {
+        return res.then(pack, function(err) {
+          return { ok: false, error: err && err.message ? String(err.message) : String(err), logs: logs };
+        });
+      }
+      return pack(res);
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : String(err), logs: logs };
+    }
+  };
+}
+
+// 3. Console typed argument bridge so object/array arguments round-trip via jsonValue()
+if (typeof console === 'object' && console && !globalThis.__diting_console_wrapped) {
+  globalThis.__diting_console_wrapped = true;
+  var _cMethods = ['log', 'info', 'warn', 'error', 'debug'];
+  var _toRemoteArg = function(a) {
+    if (a === undefined) return { type: 'undefined' };
+    if (a === null) return { type: 'object', subtype: 'null', value: null };
+    var t = typeof a;
+    if (t === 'string' || t === 'boolean') return { type: t, value: a };
+    if (t === 'number') {
+      if (!isFinite(a) || Object.is(a, -0)) {
+        var us = Object.is(a, -0) ? '-0' : String(a);
+        return { type: 'number', unserializableValue: us, description: us };
+      }
+      return { type: 'number', value: a, description: String(a) };
+    }
+    if (t === 'object') {
+      if (typeof a.nodeType === 'number') {
+        return {
+          type: 'object',
+          subtype: 'node',
+          description: a.tagName ? a.tagName.toLowerCase() : (a.nodeName || 'Node')
+        };
+      }
+      var isArr = Array.isArray(a);
+      var out = {
+        type: 'object',
+        className: isArr ? 'Array' : 'Object',
+        description: isArr ? ('Array(' + a.length + ')') : 'Object'
+      };
+      if (isArr) out.subtype = 'array';
+      try {
+        var jsonText = JSON.stringify(a);
+        if (jsonText !== undefined) out.value = JSON.parse(jsonText);
+      } catch (e) {}
+      return out;
+    }
+    return { type: t, description: String(a) };
+  };
+  for (var _ci = 0; _ci < _cMethods.length; _ci++) {
+    (function(m) {
+      var orig = console[m];
+      if (typeof orig !== 'function') return;
+      console[m] = function() {
+        var isInternal = arguments.length === 1 && typeof arguments[0] === 'string' && arguments[0].charCodeAt(0) === 0;
+        if (!isInternal && arguments.length > 0 && globalThis.__diting_cdp_cargs) {
+          var arr = [];
+          for (var j = 0; j < arguments.length; j++) arr.push(_toRemoteArg(arguments[j]));
+          try {
+            if (globalThis._OPS && typeof globalThis._OPS.op_console_msg === 'function') {
+              globalThis._OPS.op_console_msg('debug', '\x00__diting_cargs__:' + JSON.stringify(arr));
+            }
+          } catch (e) {}
+          var prev = globalThis.__diting_cdp_cargs;
+          globalThis.__diting_cdp_cargs = false;
+          try { return orig.apply(this, arguments); } finally { globalThis.__diting_cdp_cargs = prev; }
+        }
+        return orig.apply(this, arguments);
+      };
+    })(_cMethods[_ci]);
+  }
 }
 })();

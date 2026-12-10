@@ -522,6 +522,7 @@ impl Page {
             std::collections::HashMap::new();
         let mut intercept_ids: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
+        type FailedScriptRow = (String, String, diting_net::NetFailure, Option<String>);
         let decode_wave = |entries: Vec<super::preload::ClassicFetchEntry>,
                            fetched: &mut std::collections::HashMap<
             usize,
@@ -530,7 +531,7 @@ impl Page {
                            intercept_ids: &mut std::collections::HashMap<usize, String>|
          -> (
             Vec<diting_js::ops::ResourceTimingRecord>,
-            Vec<(String, String, diting_net::NetFailure, Option<String>)>,
+            Vec<FailedScriptRow>,
         ) {
             let mut script_timings = Vec::new();
             let mut failed_rows = Vec::new();

@@ -50,24 +50,34 @@ fn emit_internal_console(
                     .pages
                     .get(target)
                     .and_then(|page| {
-                        let wanted = page.bindings.get(name).and_then(|w| w.as_deref());
-                        page.worlds
-                            .iter()
-                            .find(|w| {
-                                w.frame_id.as_deref() == call_frame_id
-                                    && w.name.as_deref() == wanted
-                            })
+                        let (wanted_id, wanted) = page
+                            .bindings
+                            .get(name)
+                            .map(|(id, w)| (*id, w.as_deref()))
+                            .unwrap_or((None, None));
+                        wanted_id
+                            .filter(|cid| page.worlds.iter().any(|w| w.id == *cid))
                             .or_else(|| {
                                 page.worlds
                                     .iter()
-                                    .find(|w| w.frame_id.as_deref() == call_frame_id)
+                                    .find(|w| {
+                                        w.frame_id.as_deref() == call_frame_id
+                                            && w.name.as_deref() == wanted
+                                    })
+                                    .or_else(|| {
+                                        page.worlds
+                                            .iter()
+                                            .find(|w| w.frame_id.as_deref() == call_frame_id)
+                                    })
+                                    .or_else(|| {
+                                        wanted.and_then(|wn| {
+                                            page.worlds
+                                                .iter()
+                                                .find(|w| w.name.as_deref() == Some(wn))
+                                        })
+                                    })
+                                    .map(|w| w.id)
                             })
-                            .or_else(|| {
-                                wanted.and_then(|wn| {
-                                    page.worlds.iter().find(|w| w.name.as_deref() == Some(wn))
-                                })
-                            })
-                            .map(|w| w.id)
                     })
                     .unwrap_or(default_ctx);
                 to_sessions(
@@ -75,7 +85,7 @@ fn emit_internal_console(
                     out,
                     local,
                     target,
-                    |slot| slot.runtime_on,
+                    |slot| slot.runtime_on && slot.bindings.contains(name),
                     "Runtime.bindingCalled",
                     || {
                         json!({

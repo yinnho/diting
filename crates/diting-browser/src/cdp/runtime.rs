@@ -665,7 +665,7 @@ pub(super) async fn dom_call(
             var dom = ({NODE_JS})(__fresh);\
             var node = __kind === 'front' ? dom.byFrontId(__id, __sid) : (__kind === 'backend' ? dom.byId(__id) : this);\
             if (!node) return {{ {VERDICT}: __kind === 'front' ? 'noFront' : 'noNumber' }};\
-            if (!(node instanceof Node) && !(node && node.__ditingSynth)) return {{ {VERDICT}: 'notANode' }};\
+            if (!(node instanceof Node) && !(node && node.__ditingSynth) && !(node && node.nodeType === 9 && node.nodeName === '#document')) return {{ {VERDICT}: 'notANode' }};\
             if (__guards > 0 && !dom.attached(node)) return {{ {VERDICT}: 'detached' }};\
             if (__guards > 1 && !dom.laidOut(node)) return {{ {VERDICT}: 'noLayout' }};\
             {body}\
@@ -1044,14 +1044,27 @@ fn exception_details(exception: &ExceptionInfo, thrown: Value) -> Value {
 fn remote_object(info: &RemoteObjectInfo) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("type".into(), json!(info.js_type));
+    let is_iframe_doc = info.js_type == "object"
+        && info.subtype.is_none()
+        && matches!(
+            info.class_name.as_str(),
+            "_IframeDocument" | "HTMLDocument" | "Document" | "XMLDocument"
+        );
     if let Some(subtype) = &info.subtype {
         obj.insert("subtype".into(), json!(subtype));
+    } else if is_iframe_doc {
+        obj.insert("subtype".into(), json!("node"));
     }
-    if !info.class_name.is_empty() {
-        obj.insert("className".into(), json!(info.class_name));
-    }
-    if !info.description.is_empty() {
-        obj.insert("description".into(), json!(info.description));
+    if is_iframe_doc && info.class_name == "_IframeDocument" {
+        obj.insert("className".into(), json!("HTMLDocument"));
+        obj.insert("description".into(), json!("#document"));
+    } else {
+        if !info.class_name.is_empty() {
+            obj.insert("className".into(), json!(info.class_name));
+        }
+        if !info.description.is_empty() {
+            obj.insert("description".into(), json!(info.description));
+        }
     }
     if let Some(id) = &info.object_id {
         obj.insert("objectId".into(), json!(id));

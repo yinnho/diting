@@ -196,6 +196,7 @@ fn binding_install_js(name_lit: &str) -> String {
                 }}\
                 _emit(_pfx + JSON.stringify({{ name: name, payload: payload, frameId: globalThis.__diting_frame_id || null }}));\
             }};\
+            (globalThis.__diting_bindings || (globalThis.__diting_bindings = Object.create(null)))[name] = true;\
         }})();"
     )
 }
@@ -375,20 +376,77 @@ pub(super) async fn handle(
                 })
                 .await
                 .map_err(|err| engine_failure(session_msg(err)))?;
-            let val = value_of(&outcome).map_err(words)?;
+            let mut val = value_of(&outcome).map_err(words)?;
+            if let Some(props) = val.get_mut("result").and_then(Value::as_array_mut) {
+                let mut minted = 0usize;
+                for prop in props.iter_mut() {
+                    if minted >= 64 {
+                        break;
+                    }
+                    let is_own = prop.get("isOwn").and_then(Value::as_bool).unwrap_or(false);
+                    let prop_name = prop.get("name").and_then(Value::as_str).map(str::to_string);
+                    let needs_id = prop.get("value").is_some_and(|v| {
+                        let t = v.get("type").and_then(Value::as_str).unwrap_or("");
+                        let sub = v.get("subtype").and_then(Value::as_str);
+                        ((t == "object" && sub != Some("null")) || t == "function")
+                            && v.get("objectId").is_none()
+                    });
+                    if is_own && needs_id {
+                        if let Some(key) = prop_name {
+                            if let Ok((sub_out, _, _, _)) =
+                                send_command(&engine, |reply| SessionCommand::CallOn {
+                                    args: CallOnRequest {
+                                        declaration: "function(k){ return this[k]; }".to_string(),
+                                        object_id: Some(object_id.to_string()),
+                                        arguments: vec![json!({ "value": key })],
+                                        by_value: false,
+                                        await_promise: false,
+                                        return_by_value: false,
+                                        timeout_ms: Some(2_000),
+                                        receiver: Some(objects::handle_parts(object_id)),
+                                        arg_ids: vec![None],
+                                    },
+                                    reply,
+                                })
+                                .await
+                            {
+                                if let Some(oid) = sub_out.info.object_id {
+                                    if let Some(vobj) =
+                                        prop.get_mut("value").and_then(Value::as_object_mut)
+                                    {
+                                        vobj.insert("objectId".to_string(), json!(oid));
+                                    }
+                                    minted += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             (val, side_value(calls, write_nav, params))
         }
         "Runtime.addBinding" => {
             let name = string(params, "name")?;
-            let _ctx_id = optional_integer(params, "executionContextId")?;
+            let ctx_id = optional_integer(params, "executionContextId")?;
             let ctx_name = optional_string(params, "executionContextName")?.map(str::to_string);
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
             let source = binding_install_js(&name_lit);
             let ident = format!("__binding:{name}");
             {
                 let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.bindings.insert(name.to_string());
+                }
                 if let Ok(page) = page_of_mut(&mut guard, session) {
-                    page.bindings.insert(name.to_string(), ctx_name);
+                    let eff_name = ctx_name.or_else(|| {
+                        ctx_id.and_then(|cid| {
+                            page.worlds
+                                .iter()
+                                .find(|w| w.id == cid)
+                                .and_then(|w| w.name.clone())
+                        })
+                    });
+                    page.bindings.insert(name.to_string(), (ctx_id, eff_name));
                     page.init_scripts.retain(|(id, _)| id != &ident);
                     page.init_scripts.push((ident.clone(), source.clone()));
                 }
@@ -408,27 +466,40 @@ pub(super) async fn handle(
         "Runtime.removeBinding" => {
             let name = string(params, "name")?;
             let ident = format!("__binding:{name}");
-            {
+            let still_owned = {
                 let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    page.bindings.remove(name);
-                    page.init_scripts.retain(|(id, _)| id != &ident);
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.bindings.remove(name);
                 }
+                let still = guard
+                    .sessions
+                    .values()
+                    .any(|s| s.on(&target_id) && s.bindings.contains(name));
+                if !still {
+                    if let Ok(page) = page_of_mut(&mut guard, session) {
+                        page.bindings.remove(name);
+                        page.init_scripts.retain(|(id, _)| id != &ident);
+                    }
+                }
+                still
+            };
+            if !still_owned {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::RemoveInitScript { identifier: ident },
+                    reply,
+                })
+                .await;
+                let name_lit =
+                    serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+                let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script: format!("delete globalThis[{name_lit}]; if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{name_lit}];"),
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await;
             }
-            let _ = send_command(&engine, |reply| SessionCommand::Page {
-                op: PageOp::RemoveInitScript { identifier: ident },
-                reply,
-            })
-            .await;
-            let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
-            let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
-                script: format!("delete globalThis[{name_lit}];"),
-                await_promise: false,
-                return_by_value: true,
-                timeout_ms: None,
-                reply,
-            })
-            .await;
             (json!({}), None)
         }
         "Runtime.compileScript" => {

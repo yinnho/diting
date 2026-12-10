@@ -57,22 +57,173 @@ const AX_JS: &str = r"(function(dom, frameId) {
         textbox:1, time:1, timer:1, toolbar:1, tooltip:1, tree:1, treegrid:1, treeitem:1
     };
 
-    function normSpace(s) {
-        return String(s || '').replace(/\s+/g, ' ').trim();
+    function normAscii(s) {
+        return String(s == null ? '' : s).replace(/[ \t\n\r\f]+/g, ' ').replace(/^ +| +$/g, '');
     }
 
-    function isHiddenEl(el) {
+    function getShadow(el) {
+        return (el && (el.shadowRoot || el._shadowRoot)) || null;
+    }
+
+    function getStyle(el) {
+        try { return getComputedStyle(el); } catch (e) { return null; }
+    }
+
+    function slotAssigned(slotEl) {
+        var root = (typeof slotEl.getRootNode === 'function' ? slotEl.getRootNode() : null);
+        var host = root && root.host;
+        if (!host) return [];
+        var want = slotEl.getAttribute('name') || '';
+        var out = [];
+        for (var i = 0; i < host.childNodes.length; i++) {
+            var c = host.childNodes[i];
+            if (c.nodeType === 1) {
+                if ((c.getAttribute('slot') || '') === want) out.push(c);
+            } else if (c.nodeType === 3 && want === '') {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    function flatChildren(node) {
+        if (!node) return [];
+        if (node.nodeType === 9) {
+            return node._root ? [node._root] : Array.prototype.slice.call(node.childNodes || []);
+        }
+        if (node.nodeType === 11) {
+            return Array.prototype.slice.call(node.childNodes || []);
+        }
+        if (node.nodeType !== 1) return [];
+        if (node.tagName === 'SLOT') {
+            var assigned = slotAssigned(node);
+            return assigned.length ? assigned : Array.prototype.slice.call(node.childNodes || []);
+        }
+        var sr = getShadow(node);
+        if (sr) return Array.prototype.slice.call(sr.childNodes || []);
+        return Array.prototype.slice.call(node.childNodes || []);
+    }
+
+    function flatParent(node) {
+        if (!node) return null;
+        if (node.nodeType === 11) return node.host || null;
+        var p = node.parentNode;
+        if (!p) return null;
+        if (p.nodeType === 1) {
+            var sr = getShadow(p);
+            if (sr) {
+                var want = (node.nodeType === 1 && node.getAttribute('slot')) || '';
+                var slots = sr.querySelectorAll ? sr.querySelectorAll('slot') : [];
+                for (var i = 0; i < slots.length; i++) {
+                    if ((slots[i].getAttribute('name') || '') === want) return slots[i];
+                }
+                return null;
+            }
+        }
+        return p;
+    }
+
+    function shadowRuleDisplay(el) {
+        var root = el && typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+        if (!root || root.nodeType !== 11 || !root.querySelectorAll) return '';
+        var styles = root.querySelectorAll('style');
+        var found = '';
+        for (var i = 0; i < styles.length; i++) {
+            var sheet = styles[i].sheet;
+            if (!sheet || !sheet.cssRules) continue;
+            for (var j = 0; j < sheet.cssRules.length; j++) {
+                var rule = sheet.cssRules[j];
+                if (!rule || !rule.selectorText || !rule.style) continue;
+                var d = rule.style.display;
+                if (!d) continue;
+                try {
+                    if (el.matches && el.matches(rule.selectorText)) found = d;
+                } catch (e) {}
+            }
+        }
+        return found;
+    }
+
+    function isDisplayNoneSelf(el, cs) {
         if (!el || el.nodeType !== 1) return false;
         if (SKIP_TAGS[el.tagName]) return true;
-        if (el.hasAttribute('hidden')) return true;
-        if (el.getAttribute('aria-hidden') === 'true') return true;
         if (el.tagName === 'OPTION' || el.tagName === 'OPTGROUP') return false;
         if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return true;
-        try {
-            var cs = getComputedStyle(el);
-            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;
-        } catch (e) {}
+        var inlineDisp = el.style && el.style.display;
+        if (inlineDisp) return inlineDisp === 'none';
+        var srDisp = shadowRuleDisplay(el);
+        if (srDisp) return srDisp === 'none';
+        var disp = cs && cs.display;
+        if (disp === 'none') return true;
+        if (el.hasAttribute('hidden') && (el.getAttribute('hidden') || '').toLowerCase() !== 'until-found') {
+            if (!disp || disp === 'none') return true;
+        }
         return false;
+    }
+
+    function isContentVisHidden(el, cs) {
+        if (!el || el.nodeType !== 1) return false;
+        var disp = (cs && cs.display) || (el.style && el.style.display) || '';
+        if (disp === 'contents') return false;
+        var inlineCv = el.style && el.style.contentVisibility;
+        if (inlineCv === 'visible') return false;
+        if (inlineCv === 'hidden') return true;
+        if ((el.getAttribute('hidden') || '').toLowerCase() === 'until-found') return true;
+        var compCv = cs && cs.contentVisibility;
+        if (compCv === 'hidden') return true;
+        return false;
+    }
+
+    function isInertSelf(el) {
+        return !!(el && el.nodeType === 1 && el.hasAttribute && el.hasAttribute('inert'));
+    }
+
+    function effectiveVisibility(el, cs, inheritedVis) {
+        var inlineVis = el.style && el.style.visibility;
+        if (inlineVis === 'visible') return 'visible';
+        if (inlineVis === 'hidden' || inlineVis === 'collapse') return 'hidden';
+        var compVis = cs && cs.visibility;
+        if (compVis === 'hidden' || compVis === 'collapse') return 'hidden';
+        if (inheritedVis === 'hidden') return 'hidden';
+        return 'visible';
+    }
+
+    function computeAncestorState(el) {
+        var chain = [];
+        for (var p = flatParent(el); p && p.nodeType !== 9; p = flatParent(p)) {
+            if (p.nodeType === 1) chain.push(p);
+        }
+        var vis = 'visible';
+        var ariaHidden = false;
+        var inert = false;
+        var notRendered = false;
+        for (var i = chain.length - 1; i >= 0; i--) {
+            var a = chain[i];
+            var acs = getStyle(a);
+            if (isDisplayNoneSelf(a, acs) || isContentVisHidden(a, acs)) notRendered = true;
+            if (isInertSelf(a)) inert = true;
+            if (a.getAttribute('aria-hidden') === 'true') ariaHidden = true;
+            vis = effectiveVisibility(a, acs, vis);
+        }
+        return { vis: vis, ariaHidden: ariaHidden, inert: inert, notRendered: notRendered };
+    }
+
+    function isBlockEl(el, cs) {
+        var disp = (cs && cs.display) || '';
+        if (disp === 'block' || disp === 'flex' || disp === 'grid' || disp === 'table' ||
+            disp === 'table-row' || disp === 'table-cell' || disp === 'table-caption' ||
+            disp === 'list-item' || disp === 'flow-root') {
+            return true;
+        }
+        if (disp === 'inline' || disp === 'inline-block' || disp === 'inline-flex' || disp === 'contents') {
+            return false;
+        }
+        var tag = el.tagName;
+        return tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'UL' || tag === 'OL' ||
+               tag === 'SECTION' || tag === 'ARTICLE' || tag === 'HEADER' || tag === 'FOOTER' ||
+               tag === 'NAV' || tag === 'MAIN' || tag === 'ASIDE' || tag === 'BLOCKQUOTE' ||
+               tag === 'PRE' || tag === 'TABLE' || tag === 'TR' || tag === 'TD' || tag === 'TH' ||
+               tag === 'BR' || tag === 'HR' || /^H[1-6]$/.test(tag);
     }
 
     function hasSectionAncestor(el) {
@@ -86,7 +237,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
     function explicitRole(el) {
         var attr = el.getAttribute && el.getAttribute('role');
         if (!attr) return null;
-        var tokens = attr.trim().toLowerCase().split(/\s+/);
+        var tokens = normAscii(attr).toLowerCase().split(' ');
         for (var i = 0; i < tokens.length; i++) {
             if (VALID_ROLES[tokens[i]]) {
                 return tokens[i] === 'img' ? 'image' : tokens[i];
@@ -161,62 +312,164 @@ const AX_JS: &str = r"(function(dom, frameId) {
         if (tag === 'FIGCAPTION') return 'figcaption';
         if (tag === 'OUTPUT') return 'status';
         if (tag === 'MATH') return 'math';
-        if (tag === 'SVG') return 'image';
+        if (tag === 'SVG' || tag === 'svg') return 'image';
         return 'generic';
     }
 
-    function textFromSubtree(node, includeHidden, visited) {
-        if (!node) return '';
-        if (node.nodeType === 3) return node.nodeValue || '';
-        if (node.nodeType !== 1) return '';
-        if (visited && visited.has(node)) return '';
-        if (!includeHidden && isHiddenEl(node)) return '';
-        if (visited) visited.add(node);
-        var ariaLabel = node.getAttribute('aria-label');
-        if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
-        if (node.tagName === 'IMG' && node.hasAttribute('alt')) return node.getAttribute('alt') || '';
-        if (node.tagName === 'INPUT') {
-            var tp = (node.getAttribute('type') || 'text').toLowerCase();
-            if (tp === 'button' || tp === 'submit' || tp === 'reset') return node.value || '';
-            return node.value || '';
+    function appendPiece(acc, text, padBefore, padAfter) {
+        if (!text) {
+            if (padBefore && acc.text && !/[ \t\n\r\f]$/.test(acc.text)) acc.needSpace = true;
+            return;
         }
-        var parts = [];
-        if (node.shadowRoot) {
-            for (var s = 0; s < node.shadowRoot.childNodes.length; s++) {
-                parts.push(textFromSubtree(node.shadowRoot.childNodes[s], includeHidden, visited));
-            }
+        if ((padBefore || acc.needSpace) && acc.text && !/[ \t\n\r\f]$/.test(acc.text) && !/^[ \t\n\r\f]/.test(text)) {
+            acc.text += ' ';
         }
-        for (var i = 0; i < node.childNodes.length; i++) {
-            parts.push(textFromSubtree(node.childNodes[i], includeHidden, visited));
-        }
-        return parts.join(' ');
+        acc.text += text;
+        acc.needSpace = !!padAfter;
     }
 
-    function textFromIds(el, attr) {
-        var ids = el.getAttribute(attr);
+    function resolveByIds(el, attr, outerRoot, consumedText) {
+        var ids = el.getAttribute && el.getAttribute(attr);
         if (!ids) return '';
         var root = (typeof el.getRootNode === 'function' ? el.getRootNode() : document) || document;
-        var list = ids.trim().split(/\s+/);
+        var list = normAscii(ids).split(' ');
         var parts = [];
         for (var i = 0; i < list.length; i++) {
+            if (!list[i]) continue;
             var target = (root.getElementById ? root.getElementById(list[i]) : null) || document.getElementById(list[i]);
             if (target) {
-                var t = normSpace(textFromSubtree(target, true, new Set()));
+                var t = normAscii(textAlt(target, true, true, new Set(), 'visible', outerRoot, consumedText));
                 if (t) parts.push(t);
             }
         }
         return parts.join(' ');
     }
 
+    function textFromDescendants(el, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText, unrendered) {
+        var kids = flatChildren(el);
+        var acc = { text: '', needSpace: false };
+        var isUnrendered = !!(unrendered || (includeHidden && el.nodeType === 1 && isDisplayNoneSelf(el, getStyle(el))));
+        for (var i = 0; i < kids.length; i++) {
+            var c = kids[i];
+            if (c.nodeType === 3) {
+                if (!inLabelledBy && consumedText && consumedText.has(c)) continue;
+                if (!includeHidden && inheritedVis === 'hidden') continue;
+                if (inLabelledBy && consumedText && outerRoot && outerRoot.contains && outerRoot.contains(c)) {
+                    consumedText.add(c);
+                }
+                var tv = c.nodeValue || '';
+                if (tv) appendPiece(acc, tv, false, false);
+                continue;
+            }
+            if (c.nodeType !== 1) continue;
+            if (SKIP_TAGS[c.tagName]) continue;
+            if (c.tagName === 'SLOT') {
+                var scs = getStyle(c);
+                var svis = effectiveVisibility(c, scs, inheritedVis);
+                var st = textFromDescendants(c, inLabelledBy, includeHidden, visited, svis, outerRoot, consumedText, isUnrendered);
+                if (st) appendPiece(acc, st, false, false);
+                continue;
+            }
+            var cs = getStyle(c);
+            if (!includeHidden) {
+                if (isDisplayNoneSelf(c, cs) || isInertSelf(c) || c.getAttribute('aria-hidden') === 'true') {
+                    continue;
+                }
+            }
+            var blk = isUnrendered || isBlockEl(c, cs);
+            var cvis = includeHidden ? 'visible' : effectiveVisibility(c, cs, inheritedVis);
+            var cvHidden = !includeHidden && isContentVisHidden(c, cs);
+            if (visited && visited.has(c)) continue;
+
+            if (cvis === 'hidden') {
+                if (!cvHidden) {
+                    var subVis = textFromDescendants(c, inLabelledBy, false, visited, 'hidden', outerRoot, consumedText, isUnrendered);
+                    if (subVis) appendPiece(acc, subVis, true, true);
+                }
+                continue;
+            }
+
+            // Descendant element is visible (or includeHidden is true)
+            var piece = textAltChild(c, inLabelledBy, includeHidden, visited, cvis, cvHidden, outerRoot, consumedText, isUnrendered);
+            if (piece.text) {
+                var pad = piece.fromAttr || blk;
+                appendPiece(acc, piece.text, pad, pad);
+            } else if (blk) {
+                appendPiece(acc, '', true, true);
+            }
+        }
+        return acc.text;
+    }
+
+    function textAltChild(el, inLabelledBy, includeHidden, visited, vis, cvHidden, outerRoot, consumedText, unrendered) {
+        if (!inLabelledBy && el.hasAttribute && el.hasAttribute('aria-labelledby')) {
+            var lb = resolveByIds(el, 'aria-labelledby', outerRoot, consumedText);
+            if (lb) return { text: lb, fromAttr: true };
+        }
+        var al = el.getAttribute && el.getAttribute('aria-label');
+        if (al != null && normAscii(al)) {
+            return { text: normAscii(al), fromAttr: true };
+        }
+        if ((el.tagName === 'IMG' || el.tagName === 'AREA') && el.hasAttribute('alt')) {
+            var alt = normAscii(el.getAttribute('alt'));
+            return { text: alt, fromAttr: true };
+        }
+        if (el.tagName === 'INPUT') {
+            var tp = (el.getAttribute('type') || 'text').toLowerCase();
+            if (tp === 'button' || tp === 'submit' || tp === 'reset') {
+                return { text: normAscii(el.value || el.getAttribute('value') || ''), fromAttr: true };
+            }
+            return { text: normAscii(el.value || ''), fromAttr: true };
+        }
+        if (el.tagName === 'BR') {
+            return { text: ' ', fromAttr: false };
+        }
+        if (!cvHidden) {
+            if (visited) visited.add(el);
+            var sub = textFromDescendants(el, inLabelledBy, includeHidden, visited, vis, outerRoot, consumedText, unrendered);
+            if (visited) visited.delete(el);
+            if (sub) return { text: sub, fromAttr: false };
+        }
+        if (inLabelledBy) {
+            var ttl = el.getAttribute && el.getAttribute('title');
+            if (ttl != null && normAscii(ttl)) {
+                return { text: normAscii(ttl), fromAttr: true };
+            }
+        }
+        return { text: '', fromAttr: false };
+    }
+
+    function textAlt(node, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText) {
+        if (!node) return '';
+        if (node.nodeType === 3) return node.nodeValue || '';
+        if (node.nodeType !== 1) return '';
+        if (!inLabelledBy && node.hasAttribute('aria-labelledby')) {
+            var lb = resolveByIds(node, 'aria-labelledby', outerRoot, consumedText);
+            if (lb) return lb;
+        }
+        var al = node.getAttribute('aria-label');
+        if (al != null && normAscii(al)) return normAscii(al);
+        if (node.tagName === 'IMG' && node.hasAttribute('alt')) return normAscii(node.getAttribute('alt'));
+        if (node.tagName === 'INPUT') {
+            return normAscii(node.value || node.getAttribute('value') || '');
+        }
+        var sub = textFromDescendants(node, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText);
+        if (normAscii(sub)) return sub;
+        var ttl = node.getAttribute('title');
+        if (ttl != null && normAscii(ttl)) return normAscii(ttl);
+        return '';
+    }
+
     function labelForControl(el) {
         if (!LABELABLE[el.tagName]) return '';
         var id = el.getAttribute('id');
+        var root = (typeof el.getRootNode === 'function' ? el.getRootNode() : document) || document;
         var parts = [];
         if (id) {
-            var labels = document.querySelectorAll('label[for]');
+            var labels = (root.querySelectorAll ? root.querySelectorAll('label[for]') : document.querySelectorAll('label[for]'));
             for (var i = 0; i < labels.length; i++) {
                 if (labels[i].getAttribute('for') === id) {
-                    var t = normSpace(textFromSubtree(labels[i], false, new Set([el])));
+                    var t = normAscii(textFromDescendants(labels[i], false, false, new Set([el]), 'visible', labels[i], new Set()));
                     if (t) parts.push(t);
                 }
             }
@@ -224,58 +477,59 @@ const AX_JS: &str = r"(function(dom, frameId) {
         }
         for (var p = el.parentElement; p; p = p.parentElement) {
             if (p.tagName === 'LABEL') {
-                return normSpace(textFromSubtree(p, false, new Set([el])));
+                return normAscii(textFromDescendants(p, false, false, new Set([el]), 'visible', p, new Set()));
             }
         }
         return '';
     }
 
-    function computeName(el, role) {
-        var byIds = textFromIds(el, 'aria-labelledby');
+    function computeName(el, role, cvHidden) {
+        var consumed = new Set();
+        var byIds = resolveByIds(el, 'aria-labelledby', el, consumed);
         if (byIds) return { value: byIds, source: 'relatedElement' };
         var ariaLabel = el.getAttribute('aria-label');
-        if (ariaLabel && ariaLabel.trim()) return { value: normSpace(ariaLabel), source: 'attribute' };
+        if (ariaLabel != null && normAscii(ariaLabel)) return { value: normAscii(ariaLabel), source: 'attribute' };
         if (LABELABLE[el.tagName]) {
             var lbl = labelForControl(el);
             if (lbl) return { value: lbl, source: 'relatedElement' };
         }
         if (el.tagName === 'IMG' || el.tagName === 'AREA' ||
             (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'image')) {
-            if (el.hasAttribute('alt')) return { value: normSpace(el.getAttribute('alt')), source: 'attribute' };
+            if (el.hasAttribute('alt')) return { value: normAscii(el.getAttribute('alt')), source: 'attribute' };
         }
         if (el.tagName === 'INPUT') {
             var tp = (el.getAttribute('type') || 'text').toLowerCase();
             if (tp === 'button' || tp === 'submit' || tp === 'reset') {
-                var v = normSpace(el.value || el.getAttribute('value') || (tp === 'submit' ? 'Submit' : (tp === 'reset' ? 'Reset' : '')));
+                var v = normAscii(el.value || el.getAttribute('value') || (tp === 'submit' ? 'Submit' : (tp === 'reset' ? 'Reset' : '')));
                 if (v) return { value: v, source: 'attribute' };
             }
             var ph = el.getAttribute('placeholder');
-            if (ph && ph.trim()) return { value: normSpace(ph), source: 'placeholder' };
+            if (ph != null && normAscii(ph)) return { value: normAscii(ph), source: 'placeholder' };
         }
         if (el.tagName === 'TEXTAREA') {
             var tph = el.getAttribute('placeholder');
-            if (tph && tph.trim()) return { value: normSpace(tph), source: 'placeholder' };
+            if (tph != null && normAscii(tph)) return { value: normAscii(tph), source: 'placeholder' };
         }
         if (el.tagName === 'FIELDSET') {
             var leg = el.querySelector('legend');
             if (leg) {
-                var lt = normSpace(textFromSubtree(leg, false, new Set()));
+                var lt = normAscii(textFromDescendants(leg, false, false, new Set(), 'visible', leg, new Set()));
                 if (lt) return { value: lt, source: 'relatedElement' };
             }
         }
         if (el.tagName === 'TABLE') {
             var cap = el.querySelector('caption');
             if (cap) {
-                var ct = normSpace(textFromSubtree(cap, false, new Set()));
+                var ct = normAscii(textFromDescendants(cap, false, false, new Set(), 'visible', cap, new Set()));
                 if (ct) return { value: ct, source: 'relatedElement' };
             }
         }
-        if (NAME_FROM_CONTENT_ROLES[role]) {
-            var content = normSpace(textFromSubtree(el, false, new Set()));
+        if (NAME_FROM_CONTENT_ROLES[role] && !cvHidden) {
+            var content = normAscii(textFromDescendants(el, false, false, new Set(), 'visible', el, consumed));
             if (content) return { value: content, source: 'contents' };
         }
         var title = el.getAttribute('title');
-        if (title && title.trim()) return { value: normSpace(title), source: 'title' };
+        if (title != null && normAscii(title)) return { value: normAscii(title), source: 'title' };
         return { value: '', source: '' };
     }
 
@@ -368,7 +622,15 @@ const AX_JS: &str = r"(function(dom, frameId) {
         return null;
     }
 
-    function makeAXNode(node, parentId, depthLimit, curDepth, list, inAriaHidden) {
+    function makeAXNode(node, parentId, depthLimit, curDepth, list, inAriaHidden, inheritedVis, inInert, inNotRendered) {
+        if (!node) return null;
+        if (node.nodeType === 11) {
+            var srKids = flatChildren(node);
+            for (var s = 0; s < srKids.length; s++) {
+                makeAXNode(srKids[s], parentId, depthLimit, curDepth, list, inAriaHidden, inheritedVis, inInert, inNotRendered);
+            }
+            return null;
+        }
         var bid = dom.id(node);
         var nid = String(bid);
         if (node.nodeType === 9) {
@@ -384,11 +646,11 @@ const AX_JS: &str = r"(function(dom, frameId) {
             };
             list.push(rootObj);
             if (depthLimit === null || depthLimit < 0 || curDepth < depthLimit) {
-                var children = node._root ? [node._root] : (node.childNodes || []);
+                var children = flatChildren(node);
                 for (var i = 0; i < children.length; i++) {
                     var c = children[i];
                     if (c.nodeType === 1 && !SKIP_TAGS[c.tagName]) {
-                        var cid = makeAXNode(c, nid, depthLimit, curDepth + 1, list, false);
+                        var cid = makeAXNode(c, nid, depthLimit, curDepth + 1, list, false, 'visible', false, false);
                         if (cid) rootObj.childIds.push(cid);
                     }
                 }
@@ -396,11 +658,12 @@ const AX_JS: &str = r"(function(dom, frameId) {
             return nid;
         }
         if (node.nodeType === 3) {
-            var txt = normSpace(node.nodeValue);
+            var txt = normAscii(node.nodeValue);
             if (!txt) return null;
+            var tIgnored = !!(inAriaHidden || inInert || inNotRendered || inheritedVis === 'hidden');
             var tObj = {
                 nodeId: nid,
-                ignored: !!inAriaHidden,
+                ignored: tIgnored,
                 role: { type: 'internalRole', value: 'StaticText' },
                 name: { type: 'computedString', value: txt },
                 properties: [],
@@ -408,8 +671,8 @@ const AX_JS: &str = r"(function(dom, frameId) {
                 parentId: parentId,
                 backendDOMNodeId: bid
             };
-            if (inAriaHidden) {
-                tObj.ignoredReasons = [{ name: 'ariaHiddenSubtree', value: { type: 'boolean', value: true } }];
+            if (tIgnored) {
+                tObj.ignoredReasons = [{ name: inAriaHidden ? 'ariaHiddenSubtree' : (inNotRendered ? 'notRendered' : 'notVisible'), value: { type: 'boolean', value: true } }];
             }
             list.push(tObj);
             return nid;
@@ -417,12 +680,36 @@ const AX_JS: &str = r"(function(dom, frameId) {
         if (node.nodeType !== 1) return null;
         if (SKIP_TAGS[node.tagName]) return null;
 
+        var cs = getStyle(node);
+        var vis = effectiveVisibility(node, cs, inheritedVis);
+        var selfDisplayNone = isDisplayNoneSelf(node, cs);
+        var notRendered = !!(inNotRendered || selfDisplayNone);
+        var selfInert = isInertSelf(node);
+        var inert = !!(inInert || selfInert);
         var selfAriaHidden = node.getAttribute('aria-hidden') === 'true';
         var ariaHidden = !!(inAriaHidden || selfAriaHidden);
-        var hidden = isHiddenEl(node);
+        var cvHidden = isContentVisHidden(node, cs);
+
+        if (node.tagName === 'SLOT') {
+            if (!notRendered && !inert && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
+                var slotKids = flatChildren(node);
+                var ids = [];
+                for (var sk = 0; sk < slotKids.length; sk++) {
+                    var scid = makeAXNode(slotKids[sk], parentId, depthLimit, curDepth, list, ariaHidden, vis, inert, notRendered);
+                    if (scid) {
+                        if (Array.isArray(scid)) { for (var j = 0; j < scid.length; j++) ids.push(scid[j]); }
+                        else ids.push(scid);
+                    }
+                }
+                return ids;
+            }
+            return null;
+        }
+
         var expRole = explicitRole(node);
         var role = expRole || implicitRole(node);
-        var ignored = ariaHidden || hidden || role === 'none' || role === 'presentation';
+        var notVisible = (vis === 'hidden');
+        var ignored = notRendered || inert || ariaHidden || notVisible || role === 'none' || role === 'presentation';
         var ax = {
             nodeId: nid,
             ignored: ignored,
@@ -432,28 +719,31 @@ const AX_JS: &str = r"(function(dom, frameId) {
         };
         if (parentId) ax.parentId = parentId;
         if (ignored) {
-            var reason = selfAriaHidden ? 'ariaHiddenElement'
+            var reason = notRendered ? 'notRendered'
+                       : (selfInert ? 'inertElement'
+                       : (inInert ? 'inertSubtree'
+                       : (selfAriaHidden ? 'ariaHiddenElement'
                        : (inAriaHidden ? 'ariaHiddenSubtree'
-                       : (hidden ? 'notRendered' : 'presentationalRole'));
+                       : (notVisible ? 'notVisible' : 'presentationalRole')))));
             ax.ignoredReasons = [{
                 name: reason,
                 value: { type: 'boolean', value: true }
             }];
             list.push(ax);
-            var walkHidden = ariaHidden || (!hidden);
-            if (walkHidden && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
-                collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, ariaHidden);
+            var walkKids = !notRendered && !inert && !cvHidden;
+            if (walkKids && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
+                collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, ariaHidden, vis, inert, notRendered);
             }
             return nid;
         }
 
-        var nm = computeName(node, role);
+        var nm = computeName(node, role, cvHidden);
         if (nm.value || role === 'heading' || role === 'button' || role === 'link' || role === 'textbox' || role === 'image') {
             ax.name = { type: 'computedString', value: nm.value };
         }
-        var desc = textFromIds(node, 'aria-describedby');
+        var desc = resolveByIds(node, 'aria-describedby', node, new Set());
         if (!desc && nm.source !== 'title' && node.getAttribute('title')) {
-            desc = normSpace(node.getAttribute('title'));
+            desc = normAscii(node.getAttribute('title'));
         }
         if (desc) {
             ax.description = { type: 'computedString', value: desc };
@@ -465,36 +755,38 @@ const AX_JS: &str = r"(function(dom, frameId) {
         ax.properties = computeProperties(node, role);
         list.push(ax);
 
-        if (depthLimit === null || depthLimit < 0 || curDepth < depthLimit) {
-            collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, false);
+        if (!cvHidden && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
+            collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, false, vis, false, false);
         }
         return nid;
     }
 
-    function collectChildren(el, parentId, depthLimit, curDepth, list, outIds, inAriaHidden) {
-        if (el.shadowRoot) {
-            var sc = el.shadowRoot.childNodes || [];
-            for (var s = 0; s < sc.length; s++) {
-                var sid = makeAXNode(sc[s], parentId, depthLimit, curDepth + 1, list, inAriaHidden);
-                if (sid) outIds.push(sid);
-            }
-        }
-        var ch = el.childNodes || [];
+    function collectChildren(el, parentId, depthLimit, curDepth, list, outIds, inAriaHidden, vis, inInert, inNotRendered) {
+        var ch = flatChildren(el);
         for (var i = 0; i < ch.length; i++) {
-            var cid = makeAXNode(ch[i], parentId, depthLimit, curDepth + 1, list, inAriaHidden);
-            if (cid) outIds.push(cid);
+            var cid = makeAXNode(ch[i], parentId, depthLimit, curDepth + 1, list, inAriaHidden, vis, inInert, inNotRendered);
+            if (cid) {
+                if (Array.isArray(cid)) {
+                    for (var j = 0; j < cid.length; j++) outIds.push(cid[j]);
+                } else {
+                    outIds.push(cid);
+                }
+            }
         }
     }
 
     return {
         fullTree: function(root, depth) {
             var list = [];
-            makeAXNode(root, null, depth, 0, list, false);
+            var anc = (root && root.nodeType === 1) ? computeAncestorState(root) : { vis: 'visible', ariaHidden: false, inert: false, notRendered: false };
+            makeAXNode(root, null, depth, 0, list, anc.ariaHidden, anc.vis, anc.inert, anc.notRendered);
             return list;
         },
         query: function(root, wantName, wantRole) {
             var list = [];
-            makeAXNode(root, null, -1, 0, list, false);
+            var anc = (root && root.nodeType === 1) ? computeAncestorState(root)
+                    : (root && root.nodeType === 11 && root.host ? computeAncestorState(root.host) : { vis: 'visible', ariaHidden: false, inert: false, notRendered: false });
+            makeAXNode(root, null, -1, 0, list, anc.ariaHidden, anc.vis, anc.inert, anc.notRendered);
             var normWantRole = wantRole ? String(wantRole).toLowerCase() : null;
             if (normWantRole === 'img') normWantRole = 'image';
             return list.filter(function(n) {
