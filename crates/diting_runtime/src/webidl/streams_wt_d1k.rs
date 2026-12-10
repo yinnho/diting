@@ -856,6 +856,12 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
                                     else {
                                         break;
                                     };
+                                    if let Some(qs) = rec
+                                        .get_index(scope, 14)
+                                        .and_then(|x| Local::<v8::Array>::try_from(x).ok())
+                                    {
+                                        let _ = call_method(scope, qs.into(), "shift", &[]);
+                                    }
                                     let chunk_bytes = if let Ok(abv) =
                                         Local::<v8::ArrayBufferView>::try_from(head)
                                     {
@@ -885,8 +891,24 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
                                                 "unshift",
                                                 &[rem_u8.into()],
                                             );
+                                            if let Some(qs) = rec
+                                                .get_index(scope, 14)
+                                                .and_then(|x| Local::<v8::Array>::try_from(x).ok())
+                                            {
+                                                let rsz = v8::Number::new(scope, rem.len() as f64);
+                                                let _ = call_method(
+                                                    scope,
+                                                    qs.into(),
+                                                    "unshift",
+                                                    &[rsz.into()],
+                                                );
+                                            }
                                         }
                                     }
+                                }
+                                if q.length() == 0 {
+                                    let zv = v8::Number::new(scope, 0.0);
+                                    rec.set_index(scope, 15, zv.into());
                                 }
                                 let bs = ab_out.get_backing_store();
                                 for (i, &b) in taken.iter().enumerate() {
@@ -901,7 +923,15 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
                                     if let Some(p) = p_resolve(scope, global, Some(obj.into())) {
                                         rv.set(p);
                                     }
-                                    rs_pull_if_needed(scope, global, rec);
+                                    if q.length() == 0
+                                        && rec
+                                            .get_index(scope, 17)
+                                            .is_some_and(|x| x.boolean_value(scope))
+                                    {
+                                        rs_finalize_close(scope, rec);
+                                    } else {
+                                        rs_pull_if_needed(scope, global, rec);
+                                    }
                                     return;
                                 }
                             }
