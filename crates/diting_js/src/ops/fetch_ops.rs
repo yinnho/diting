@@ -85,6 +85,7 @@ pub(super) struct FetchRequestInit {
     pub(super) callbacks: Option<std::sync::Arc<diting_net::CallbackRegistry>>,
     pub(super) document_url: String,
     pub(super) intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    pub(super) cache_disabled: bool,
 }
 
 /// Shared front half of op_fetch_url and op_fetch_url_sync: the SSRF gate,
@@ -99,6 +100,13 @@ pub(super) fn gather_fetch_parts(
     headers_json: &str,
     started: f64,
 ) -> Result<(FetchRequestInit, bool), String> {
+    let req_dest = serde_json::from_str::<serde_json::Value>(headers_json)
+        .ok()
+        .and_then(|v| {
+            v.get("__diting_resource_type")
+                .and_then(|x| x.as_str())
+                .and_then(super::fetch_stream::resource_type_sec_fetch_dest)
+        });
     let intercept_active = {
         let gs = state.borrow::<SharedState>().clone();
         let gs = gs.borrow();
@@ -206,13 +214,14 @@ pub(super) fn gather_fetch_parts(
             } else {
                 None
             },
+            cache_disabled: gs.cache_disabled.get(),
         };
         (init, blocked_pattern)
     };
     // Recorded after the scope closes — record_failed_fetch re-borrows
     // this state, which cannot nest under the held borrow_mut.
     if let Some(pattern) = blocked_pattern {
-        record_failed_fetch(
+        let rid = record_failed_fetch(
             state,
             &FetchFailure {
                 url: url.to_string(),
@@ -224,6 +233,7 @@ pub(super) fn gather_fetch_parts(
                 started,
             },
         );
+        super::fetch_stream::tag_row_sec_fetch_dest(state, &rid, req_dest);
         return Err(serde_json::json!({
             "status": 0,
             "body": "",
@@ -238,7 +248,7 @@ pub(super) fn gather_fetch_parts(
         && !url.starts_with("blob:")
         && !url.starts_with("file:")
     {
-        record_failed_fetch(
+        let rid = record_failed_fetch(
             state,
             &FetchFailure {
                 url: url.to_string(),
@@ -250,6 +260,7 @@ pub(super) fn gather_fetch_parts(
                 started,
             },
         );
+        super::fetch_stream::tag_row_sec_fetch_dest(state, &rid, req_dest);
         return Err(serde_json::json!({
             "status": 0,
             "body": "",
@@ -464,6 +475,15 @@ pub(crate) async fn op_fetch_url_body(
     if method == "__DITING_STREAM_READ" || method == "__DITING_STREAM_ABORT" {
         return super::fetch_stream::handle_stream_op(&state, &url, &method).await;
     }
+    if method == "__DITING_SW_RECORD" || method == "__DITING_SW_FAIL" {
+        return Ok(super::fetch_stream::handle_sw_record_op(
+            &state,
+            &url,
+            &method,
+            &headers_json,
+            &body,
+        ));
+    }
     // deno_core async op codegen caps explicit args; the Referer pair rides one slot
     // (3rd segment: #226 settlement key; 4th segment: RequestRedirect mode; 5th: stream flag).
     let mut referrer_segs = referrer.split('\u{0}');
@@ -516,6 +536,7 @@ pub(crate) async fn op_fetch_url_body(
         callbacks,
         document_url,
         intercept_tx,
+        cache_disabled,
     } = init;
 
     let mut url = url;
@@ -532,12 +553,14 @@ pub(crate) async fn op_fetch_url_body(
     let preload_dest = custom_headers.remove("__diting_preload_dest");
     let custom_rt = custom_headers.remove("__diting_resource_type");
     let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
-    if fetch_rt == "Font"
-        && !custom_headers
+    let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(fetch_rt);
+    if let Some(dest) = rt_sec_fetch_dest {
+        if !custom_headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))
-    {
-        custom_headers.insert("Sec-Fetch-Dest".to_string(), "font".to_string());
+        {
+            custom_headers.insert("Sec-Fetch-Dest".to_string(), dest.to_string());
+        }
     }
     let sw_initial_hop: Option<(String, u16, String, String)> = custom_headers
         .remove("__diting_sw_hop")
@@ -558,6 +581,8 @@ pub(crate) async fn op_fetch_url_body(
     };
 
     let worker_wid = custom_headers.get("__diting_worker_wid").cloned();
+    let base_custom_headers = custom_headers.clone();
+    let mut hop_headers_replaced = false;
     let mut intercept_row_id: Option<String> = None;
     let intercept_tx_post = intercept_tx.clone();
     if let Some(tx) = intercept_tx.as_ref() {
@@ -575,7 +600,9 @@ pub(crate) async fn op_fetch_url_body(
         )
         .await
         {
-            InitialInterceptOutcome::Proceed => {}
+            InitialInterceptOutcome::Proceed { headers_replaced } => {
+                hop_headers_replaced = headers_replaced;
+            }
             InitialInterceptOutcome::Fulfill {
                 status,
                 headers: h,
@@ -701,6 +728,9 @@ pub(crate) async fn op_fetch_url_body(
         intercept_row_id: intercept_row_id.clone(),
         intercept_resource_type: fetch_rt.to_string(),
         sw_initial_hop,
+        base_custom_headers,
+        hop_headers_replaced,
+        cache_disabled,
     };
 
     let mut outcome = match fetch_url_walk(&mut deps).await {
@@ -815,6 +845,11 @@ pub(crate) async fn op_fetch_url_body(
     }
     if let Some(ev) = outcome.network.as_ref() {
         let request_id = record_fetch_network_event(&state.borrow(), ev);
+        super::fetch_stream::tag_row_sec_fetch_dest(
+            &state.borrow(),
+            &request_id,
+            rt_sec_fetch_dest,
+        );
         super::fetch_stream::tag_row_worker_wid(
             &state.borrow(),
             &request_id,
@@ -1173,6 +1208,7 @@ pub(super) fn op_fetch_url_sync(
         callbacks,
         document_url,
         intercept_tx,
+        cache_disabled,
     } = init;
     let intercept_row_id = intercept_tx.as_ref().map(|_| mint_fetch_row_id(state));
 
@@ -1197,6 +1233,7 @@ pub(super) fn op_fetch_url_sync(
         origin
     };
 
+    let base_custom_headers = custom_headers.clone();
     let mut deps = FetchWalkDeps {
         url,
         method,
@@ -1232,6 +1269,9 @@ pub(super) fn op_fetch_url_sync(
         intercept_row_id: intercept_row_id.clone(),
         intercept_resource_type: "XHR".to_string(),
         sw_initial_hop: None,
+        base_custom_headers,
+        hop_headers_replaced: false,
+        cache_disabled,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();

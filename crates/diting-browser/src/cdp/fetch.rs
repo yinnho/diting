@@ -477,13 +477,8 @@ fn drain(
         };
         while let Some(mut request) = rx.recv().await {
             let worker_wid = request.headers.remove("__diting_worker_wid");
-            let job_id_for =
+            let fresh_job_id =
                 |row_id: &str, counter: &mut u64, map: &mut HashMap<String, String>| -> String {
-                    if !row_id.is_empty() {
-                        if let Some(existing) = map.get(row_id) {
-                            return existing.clone();
-                        }
-                    }
                     *counter += 1;
                     let id = format!("interception-job-{}.0", *counter);
                     if !row_id.is_empty() {
@@ -493,6 +488,15 @@ fn drain(
                         map.insert(row_id.to_string(), id.clone());
                     }
                     id
+                };
+            let auth_job_id =
+                |row_id: &str, counter: &mut u64, map: &mut HashMap<String, String>| -> String {
+                    if !row_id.is_empty() {
+                        if let Some(existing) = map.get(row_id) {
+                            return existing.clone();
+                        }
+                    }
+                    fresh_job_id(row_id, counter, map)
                 };
             // 1. 401/407 Auth challenge pause (`response_status == Some(401 | 407)` and `response_body.is_none()`).
             if matches!(request.response_status, Some(401 | 407)) && request.response_body.is_none()
@@ -506,7 +510,7 @@ fn drain(
                     continue;
                 }
                 let is_proxy = request.response_status == Some(407);
-                let request_id = job_id_for(&request.request_id, &mut counter, &mut row_to_job);
+                let request_id = auth_job_id(&request.request_id, &mut counter, &mut row_to_job);
                 let origin = if is_proxy {
                     request
                         .response_headers
@@ -669,7 +673,11 @@ fn drain(
                 });
                 continue;
             }
-            let request_id = job_id_for(&request.request_id, &mut counter, &mut row_to_job);
+            let request_id = if request.response_status.is_some() {
+                auth_job_id(&request.request_id, &mut counter, &mut row_to_job)
+            } else {
+                fresh_job_id(&request.request_id, &mut counter, &mut row_to_job)
+            };
             let engine_row_id = request.request_id.clone();
             let mut paused = json!({
                 "requestId": request_id,

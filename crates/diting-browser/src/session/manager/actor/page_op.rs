@@ -84,7 +84,11 @@ impl SessionActor {
                 Ok(())
             }
             PageOp::CacheDisabled { disabled } => {
+                self.cache_disabled = disabled;
                 self.page.inner.set_cache_disabled(disabled);
+                if let Some(js) = self.page.inner.js.as_ref() {
+                    js.set_cache_disabled(disabled);
+                }
                 Ok(())
             }
             PageOp::BypassServiceWorker { bypass } => {

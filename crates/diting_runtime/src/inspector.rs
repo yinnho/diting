@@ -4,7 +4,7 @@
 //! protocol dispatch against the live V8 isolate, including synchronous pause/resume
 //! message pumping inside `V8InspectorClientImpl::run_message_loop_on_pause`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -27,8 +27,109 @@ pub struct InspectorCommand {
 /// `Profiler.consoleProfileStarted`, etc.).
 pub type NotificationSink = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Thread-safe handle allowing IO-lane CDP commands (`Debugger.*`, `Profiler.*`,
+/// `Runtime.terminateExecution`) to interrupt active JavaScript via
+/// `v8::IsolateHandle::request_interrupt()` / `terminate_execution()` without
+/// waiting for the session actor's Main command queue.
+#[derive(Clone)]
+pub struct InspectorInterruptHandle {
+    shared: Arc<InspectorShared>,
+}
+
+impl InspectorInterruptHandle {
+    pub fn is_paused(&self) -> bool {
+        self.shared.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_active_js(&self) -> bool {
+        self.shared.active_js.load(Ordering::SeqCst)
+    }
+
+    /// Queue `cmd` for execution on the isolate thread via V8's interrupt hook
+    /// (or directly through the pause channel if V8 is already paused).
+    pub fn dispatch_interrupt(&self, cmd: InspectorCommand) -> Result<(), String> {
+        if self.shared.session_ptr.load(Ordering::SeqCst) == 0 {
+            return Err("V8 Inspector session closed".to_string());
+        }
+        if self.shared.paused.load(Ordering::SeqCst) {
+            return self
+                .shared
+                .pause_tx
+                .send(cmd)
+                .map_err(|_| "V8 Inspector pause channel closed".to_string());
+        }
+        let handle = self
+            .shared
+            .isolate_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "V8 isolate handle closed".to_string())?;
+        {
+            let mut q = self
+                .shared
+                .interrupt_queue
+                .lock()
+                .map_err(|_| "inspector interrupt queue poisoned".to_string())?;
+            q.push_back(cmd);
+        }
+        // Re-check paused after pushing: if V8 entered `run_message_loop_on_pause`
+        // concurrently, drain via a no-op wakeup or let `run_message_loop_on_pause`
+        // pick it up.
+        let raw = Arc::into_raw(self.shared.clone()) as *mut std::ffi::c_void;
+        handle.request_interrupt(inspector_interrupt_cb, raw);
+        Ok(())
+    }
+
+    /// Remove a still-queued interrupt command by `call_id` (used when JS went
+    /// idle before the V8 interrupt fired, guaranteeing at-most-once execution).
+    pub fn take_queued_interrupt(&self, call_id: i32) -> Option<InspectorCommand> {
+        let mut q = self.shared.interrupt_queue.lock().ok()?;
+        let pos = q.iter().position(|c| c.call_id == call_id)?;
+        q.remove(pos)
+    }
+
+    /// Terminate any active JavaScript on the isolate immediately via
+    /// `IsolateHandle::terminate_execution()`.
+    pub fn terminate_execution(&self) -> bool {
+        self.shared.cdp_terminated.store(true, Ordering::SeqCst);
+        let handle = self
+            .shared
+            .isolate_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let ok = if let Some(h) = handle {
+            h.terminate_execution();
+            true
+        } else {
+            false
+        };
+        if self.shared.paused.load(Ordering::SeqCst) {
+            let (tx, _rx) = mpsc::channel();
+            let _ = self.shared.pause_tx.send(InspectorCommand {
+                call_id: -999_999,
+                message: r#"{"id":-999999,"method":"Debugger.resume","params":{}}"#.to_string(),
+                reply: tx,
+            });
+        }
+        ok
+    }
+}
+
+unsafe extern "C" fn inspector_interrupt_cb(
+    _isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    let shared = unsafe { Arc::from_raw(data as *const InspectorShared) };
+    shared.drain_interrupt_queue();
+}
+
 /// Shared state between `Vm`, `ChannelImpl`, `V8InspectorClientImpl`, and the
-/// CDP face's pause bypass channel.
+/// CDP face's pause/interrupt bypass channels.
 pub(crate) struct InspectorShared {
     pending_replies: Mutex<HashMap<i32, mpsc::Sender<String>>>,
     notif_sink: Mutex<Option<NotificationSink>>,
@@ -36,13 +137,21 @@ pub(crate) struct InspectorShared {
     pause_tx: mpsc::Sender<InspectorCommand>,
     paused: Arc<AtomicBool>,
     /// Raw pointer to `V8InspectorSession` owned by `InspectorBridge`.
-    /// ONLY dereferenced synchronously on the isolate's own thread inside
-    /// `run_message_loop_on_pause` while `InspectorBridge` is alive.
+    /// ONLY dereferenced synchronously on the isolate's own thread while
+    /// `InspectorBridge` is alive.
     session_ptr: AtomicUsize,
+    isolate_handle: Mutex<Option<v8::IsolateHandle>>,
+    interrupt_queue: Mutex<VecDeque<InspectorCommand>>,
+    active_js: Arc<AtomicBool>,
+    cdp_terminated: Arc<AtomicBool>,
 }
 
 impl InspectorShared {
-    fn new() -> Self {
+    fn new(
+        isolate_handle: v8::IsolateHandle,
+        active_js: Arc<AtomicBool>,
+        cdp_terminated: Arc<AtomicBool>,
+    ) -> Self {
         let (pause_tx, pause_rx) = mpsc::channel();
         Self {
             pending_replies: Mutex::new(HashMap::new()),
@@ -51,6 +160,10 @@ impl InspectorShared {
             pause_tx,
             paused: Arc::new(AtomicBool::new(false)),
             session_ptr: AtomicUsize::new(0),
+            isolate_handle: Mutex::new(Some(isolate_handle)),
+            interrupt_queue: Mutex::new(VecDeque::new()),
+            active_js,
+            cdp_terminated,
         }
     }
 
@@ -58,6 +171,36 @@ impl InspectorShared {
         let sink = self.notif_sink.lock().ok().and_then(|g| g.clone());
         if let Some(cb) = sink {
             cb(msg);
+        }
+    }
+
+    fn dispatch_cmd_on_isolate_thread(&self, cmd: InspectorCommand) {
+        let ptr = self.session_ptr.load(Ordering::SeqCst);
+        if ptr == 0 {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_replies.lock() {
+            pending.insert(cmd.call_id, cmd.reply);
+        }
+        // SAFETY: `session_ptr` points to the Box-allocated `V8InspectorSession`
+        // owned by `InspectorBridge` on this same isolate thread.
+        let session = unsafe { &*(ptr as *const V8InspectorSession) };
+        let view = StringView::from(cmd.message.as_bytes());
+        session.dispatch_protocol_message(view);
+    }
+
+    pub(crate) fn drain_interrupt_queue(&self) {
+        loop {
+            let cmd = {
+                let Ok(mut q) = self.interrupt_queue.lock() else {
+                    break;
+                };
+                q.pop_front()
+            };
+            let Some(cmd) = cmd else {
+                break;
+            };
+            self.dispatch_cmd_on_isolate_thread(cmd);
         }
     }
 }
@@ -115,23 +258,18 @@ impl V8InspectorClientImpl for BridgeClient {
         // 15-second inactivity guard fires so a vanished client cannot hang
         // the session thread forever.
         while self.shared.paused.load(Ordering::SeqCst) {
-            match rx.recv_timeout(Duration::from_secs(15)) {
+            self.shared.drain_interrupt_queue();
+            if !self.shared.paused.load(Ordering::SeqCst) {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(cmd) => {
-                    if let Ok(mut pending) = self.shared.pending_replies.lock() {
-                        pending.insert(cmd.call_id, cmd.reply);
-                    }
-                    let ptr = self.shared.session_ptr.load(Ordering::SeqCst);
-                    if ptr != 0 {
-                        // SAFETY: `session_ptr` points to the Box-allocated
-                        // `V8InspectorSession` owned by `InspectorBridge` on
-                        // this same isolate thread.
-                        let session = unsafe { &*(ptr as *const V8InspectorSession) };
-                        let view = StringView::from(cmd.message.as_bytes());
-                        session.dispatch_protocol_message(view);
-                    }
+                    self.shared.dispatch_cmd_on_isolate_thread(cmd);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout)
-                | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.shared.paused.store(false, Ordering::SeqCst);
                     break;
                 }
@@ -158,6 +296,12 @@ impl Drop for InspectorBridge {
     fn drop(&mut self) {
         self.shared.session_ptr.store(0, Ordering::SeqCst);
         self.shared.paused.store(false, Ordering::SeqCst);
+        if let Ok(mut h) = self.shared.isolate_handle.lock() {
+            *h = None;
+        }
+        if let Ok(mut q) = self.shared.interrupt_queue.lock() {
+            q.clear();
+        }
     }
 }
 
@@ -167,8 +311,15 @@ impl InspectorBridge {
     pub(crate) fn create(
         isolate: &mut v8::OwnedIsolate,
         context: &v8::Global<v8::Context>,
+        active_js: Arc<AtomicBool>,
+        cdp_terminated: Arc<AtomicBool>,
     ) -> Self {
-        let shared = Arc::new(InspectorShared::new());
+        let isolate_handle = isolate.thread_safe_handle();
+        let shared = Arc::new(InspectorShared::new(
+            isolate_handle,
+            active_js,
+            cdp_terminated,
+        ));
         let client = V8InspectorClient::new(Box::new(BridgeClient {
             shared: shared.clone(),
         }));
@@ -212,8 +363,23 @@ impl InspectorBridge {
         }
         let view = StringView::from(message.as_bytes());
         self.session.dispatch_protocol_message(view);
+        if let Ok(reply) = rx.try_recv() {
+            return Ok(reply);
+        }
+        if self.shared.cdp_terminated.load(Ordering::SeqCst) {
+            if let Ok(mut pending) = self.shared.pending_replies.lock() {
+                pending.remove(&call_id);
+            }
+            return Ok(format!(
+                r#"{{"id":{call_id},"error":{{"code":-32000,"message":"Execution was terminated"}}}}"#
+            ));
+        }
         rx.recv_timeout(Duration::from_secs(10))
             .map_err(|_| "inspector response timeout".to_string())
+    }
+
+    pub(crate) fn drain_interrupt_queue(&self) {
+        self.shared.drain_interrupt_queue();
     }
 
     pub(crate) fn set_notification_sink(&self, sink: NotificationSink) {
@@ -224,5 +390,11 @@ impl InspectorBridge {
 
     pub(crate) fn pause_handle(&self) -> (mpsc::Sender<InspectorCommand>, Arc<AtomicBool>) {
         (self.shared.pause_tx.clone(), self.shared.paused.clone())
+    }
+
+    pub(crate) fn interrupt_handle(&self) -> InspectorInterruptHandle {
+        InspectorInterruptHandle {
+            shared: self.shared.clone(),
+        }
     }
 }

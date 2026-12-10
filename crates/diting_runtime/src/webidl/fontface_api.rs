@@ -166,19 +166,65 @@ const FONT_HELPERS_JS: &str = r#"(function(faceWm) {
             const base = st.baseUrl || (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' && location.href) || 'about:blank';
             const resolved = new URL(raw, base).href;
             let b64 = null;
-            if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
-              const origin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '';
-              const rawRes = await _OPS.op_fetch_url(
-                resolved, 'GET', '{"__diting_resource_type":"Font"}', '', origin, 'cors', 'same-origin', '\0about:client'
-              );
-              const parsed = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
-              if (parsed && parsed.status >= 200 && parsed.status < 300 && typeof parsed.bodyBase64 === 'string') {
-                b64 = parsed.bodyBase64;
+            let swHandled = false;
+            if (typeof fetch === 'function') {
+              try {
+                const swResp = await fetch(resolved, { __diting_sw_only: true, mode: 'cors', credentials: 'same-origin' });
+                if (swResp !== null && swResp !== undefined) {
+                  swHandled = true;
+                  const ab = await swResp.arrayBuffer();
+                  const swB64 = toBase64(ab);
+                  const swHdrs = {};
+                  if (swResp.headers && typeof swResp.headers.forEach === 'function') {
+                    swResp.headers.forEach((v, k) => { swHdrs[k] = v; });
+                  }
+                  if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+                    await _OPS.op_fetch_url(
+                      resolved,
+                      '__DITING_SW_RECORD',
+                      JSON.stringify({ __diting_resource_type: 'Font', __diting_sw_status: swResp.status || 200, __diting_sw_headers: swHdrs }),
+                      swB64,
+                      '',
+                      'cors',
+                      'same-origin',
+                      '\0about:client'
+                    );
+                  }
+                  if (swResp.status >= 200 && swResp.status < 300) {
+                    b64 = swB64;
+                  }
+                }
+              } catch (_) {
+                swHandled = true;
+                if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+                  await _OPS.op_fetch_url(
+                    resolved,
+                    '__DITING_SW_FAIL',
+                    '{"__diting_resource_type":"Font"}',
+                    '',
+                    '',
+                    'cors',
+                    'same-origin',
+                    '\0about:client'
+                  );
+                }
               }
-            } else {
-              const resp = await fetch(resolved);
-              if (resp && resp.ok) {
-                b64 = toBase64(await resp.arrayBuffer());
+            }
+            if (!swHandled) {
+              if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+                const origin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '';
+                const rawRes = await _OPS.op_fetch_url(
+                  resolved, 'GET', '{"__diting_resource_type":"Font"}', '', origin, 'cors', 'same-origin', '\0about:client'
+                );
+                const parsed = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
+                if (parsed && parsed.status >= 200 && parsed.status < 300 && typeof parsed.bodyBase64 === 'string') {
+                  b64 = parsed.bodyBase64;
+                }
+              } else {
+                const resp = await fetch(resolved);
+                if (resp && resp.ok) {
+                  b64 = toBase64(await resp.arrayBuffer());
+                }
               }
             }
             if (b64 !== null && _domRaw('font_validate', String(st.id), b64) === 'ok') {

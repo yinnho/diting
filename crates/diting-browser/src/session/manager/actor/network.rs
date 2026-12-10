@@ -147,12 +147,47 @@ impl SessionActor {
         let _ = reply.send(self.page.inner.load_network_resource(&url).await);
     }
 
+    pub(super) fn sync_isolate_handle(&mut self) {
+        if let Some(js) = self.page.inner.js.as_mut() {
+            let realm_id = js.realm_id();
+            if self.last_registered_realm != Some(realm_id) {
+                let (handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
+                let inspector = js.inspector_interrupt_handle();
+                super::super::pause_eval::register_isolate_handle(
+                    &self.session_id,
+                    realm_id,
+                    handle,
+                    active_js,
+                    cdp_terminated,
+                    inspector,
+                );
+                self.last_registered_realm = Some(realm_id);
+            }
+        }
+    }
+
     pub(super) fn on_attach_inspector(
         &mut self,
         sink: diting::diting_js::NotificationSink,
         reply: oneshot::Sender<Result<crate::session::commands::InspectorHandle, String>>,
     ) {
-        let _ = reply.send(self.page.inner.attach_inspector(sink));
+        let res = self.page.inner.attach_inspector(sink);
+        if res.is_ok() {
+            self.sync_isolate_handle();
+            if let Some(inspector) = self
+                .page
+                .inner
+                .js
+                .as_ref()
+                .and_then(|j| j.inspector_interrupt_handle())
+            {
+                super::super::pause_eval::attach_inspector_interrupt_handle(
+                    &self.session_id,
+                    inspector,
+                );
+            }
+        }
+        let _ = reply.send(res);
     }
 
     pub(super) fn on_v8_inspector(

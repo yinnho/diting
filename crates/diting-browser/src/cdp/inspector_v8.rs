@@ -1,20 +1,37 @@
 //! Native V8 Inspector CDP bridge (`Debugger.*`, `Profiler.*`,
-//! `Runtime.setAsyncCallStackDepth`).
+//! `Runtime.{setAsyncCallStackDepth,terminateExecution,compileScript,runScript}`,
+//! `Performance.getMetrics`, and `Page.crash`).
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::hub::PauseKind;
-use super::{ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub};
+use super::{
+    ack, deliver, now_secs, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
+};
 use crate::session::{send_command, SessionCommand};
 
 static CALL_ID: AtomicI32 = AtomicI32::new(1);
 
 pub(super) fn is_handled(method: &str) -> bool {
+    method.starts_with("Debugger.")
+        || method.starts_with("Profiler.")
+        || matches!(
+            method,
+            "Runtime.setAsyncCallStackDepth"
+                | "Runtime.terminateExecution"
+                | "Runtime.compileScript"
+                | "Runtime.runScript"
+                | "Performance.getMetrics"
+                | "Page.crash"
+        )
+}
+
+fn is_io_interruptible(method: &str) -> bool {
     method.starts_with("Debugger.")
         || method.starts_with("Profiler.")
         || method == "Runtime.setAsyncCallStackDepth"
@@ -68,6 +85,23 @@ async fn ensure_attached_target(
             (None, None, None)
         }
     };
+    // Enable V8 Inspector's Runtime domain once so `Runtime.compileScript` /
+    // `Runtime.runScript` know the default execution context (notifications
+    // starting with `Runtime.` are ignored by the forwarder below).
+    let rt_call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
+    let rt_wire = json!({
+        "id": rt_call_id,
+        "method": "Runtime.enable",
+        "params": {},
+    })
+    .to_string();
+    let _ = send_command(&engine, |reply| SessionCommand::V8Inspector {
+        call_id: rt_call_id,
+        message: rt_wire,
+        reply,
+    })
+    .await;
+
     let hub_clone = hub.clone();
     let tid = target_id.to_string();
     let engine_fwd = engine.clone();
@@ -287,6 +321,186 @@ pub(super) async fn call_target_raw(
     Some(parsed.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
+async fn handle_terminate_execution(
+    hub: &SharedHub,
+    id: &Value,
+    session: &str,
+) -> Result<Out, Failure> {
+    let engine = {
+        let guard = hub.lock().await;
+        page_of(&guard, session)?.engine_session.clone()
+    };
+    crate::session::pause_eval::terminate_execution(&engine);
+    Ok(ack(id, session))
+}
+
+async fn handle_performance_metrics(
+    hub: &SharedHub,
+    id: &Value,
+    session: &str,
+) -> Result<Out, Failure> {
+    let (perf_enabled, frames_count) = {
+        let guard = hub.lock().await;
+        let enabled = guard
+            .sessions
+            .get(session)
+            .map(|s| s.perf_enabled)
+            .ok_or(Failure::UnknownSession)?;
+        let frames = page_of(&guard, session)
+            .map(|p| (p.child_frames.len() + 1) as f64)
+            .unwrap_or(1.0);
+        (enabled, frames)
+    };
+    if !perf_enabled {
+        return Ok(Out::from_frames(vec![ok(
+            id,
+            Some(session),
+            json!({ "metrics": [] }),
+        )]));
+    }
+    let metrics = json!([
+        { "name": "Timestamp", "value": now_secs() },
+        { "name": "Documents", "value": 1.0 },
+        { "name": "Frames", "value": frames_count },
+        { "name": "JSEventListeners", "value": 0.0 },
+        { "name": "Nodes", "value": 1.0 },
+        { "name": "LayoutCount", "value": 1.0 },
+        { "name": "RecalcStyleCount", "value": 1.0 },
+        { "name": "LayoutDuration", "value": 0.0 },
+        { "name": "RecalcStyleDuration", "value": 0.0 },
+        { "name": "ScriptDuration", "value": 0.0 },
+        { "name": "TaskDuration", "value": 0.0 },
+        { "name": "JSHeapUsedSize", "value": 0.0 },
+        { "name": "JSHeapTotalSize", "value": 0.0 }
+    ]);
+    Ok(Out::from_frames(vec![ok(
+        id,
+        Some(session),
+        json!({ "metrics": metrics }),
+    )]))
+}
+
+async fn handle_page_crash(hub: &SharedHub, id: &Value, session: &str) -> Result<Out, Failure> {
+    let mut out = Out::default();
+    let engine = {
+        let mut guard = hub.lock().await;
+        let client = guard
+            .sessions
+            .get(session)
+            .map(|s| s.client)
+            .ok_or(Failure::UnknownSession)?;
+        let (target_id, engine) = {
+            let page = page_of(&guard, session)?;
+            (page.target_id.clone(), page.engine_session.clone())
+        };
+        let watchers: Vec<u64> = guard
+            .clients
+            .iter()
+            .filter(|(_, slot)| slot.discover)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for watcher in watchers {
+            deliver(
+                &guard,
+                &mut out,
+                client,
+                (watcher, None),
+                "Target.targetCrashed",
+                json!({
+                    "targetId": target_id,
+                    "status": "crashed",
+                    "errorCode": 1,
+                }),
+            );
+        }
+        to_sessions(
+            &guard,
+            &mut out,
+            client,
+            &target_id,
+            |_| true,
+            "Inspector.targetCrashed",
+            || json!({}),
+        );
+        crate::session::pause_eval::terminate_execution(&engine);
+        crate::session::pause_eval::clear_pause_handle(&engine);
+        crate::session::pause_eval::clear_isolate_handle(&engine);
+        let _ = guard.close_pages(&[target_id], client, &mut out);
+        engine
+    };
+    tokio::spawn(async move {
+        crate::session::close_session_and_wait(&engine).await;
+    });
+    out.frames.push(ok(id, Some(session), json!({})));
+    Ok(out)
+}
+
+async fn dispatch_interrupt_or_fallback(
+    hub: &SharedHub,
+    session: &str,
+    engine: &str,
+    paused: &Arc<std::sync::atomic::AtomicBool>,
+    call_id: i32,
+    wire: String,
+) -> Result<String, Failure> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let queued = crate::session::pause_eval::dispatch_inspector_interrupt(
+        engine,
+        diting::diting_js::InspectorCommand {
+            call_id,
+            message: wire.clone(),
+            reply: reply_tx,
+        },
+    );
+    if queued.is_ok() {
+        let engine_owned = engine.to_string();
+        let paused_clone = paused.clone();
+        let hub_clone = hub.clone();
+        let session_owned = session.to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match reply_rx.try_recv() {
+                Ok(raw) => return Ok(raw),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(Failure::Refused(
+                        "Inspected target navigated or closed".to_string(),
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if !crate::session::pause_eval::is_active_js(&engine_owned)
+                && !paused_clone.load(Ordering::SeqCst)
+                && crate::session::pause_eval::take_queued_interrupt(&engine_owned, call_id)
+                    .is_some()
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = crate::session::pause_eval::take_queued_interrupt(&engine_owned, call_id);
+                return Err(Failure::Refused(
+                    "Inspected target navigated or closed".to_string(),
+                ));
+            }
+            {
+                let guard = hub_clone.lock().await;
+                if !guard.sessions.contains_key(&session_owned) {
+                    let _ =
+                        crate::session::pause_eval::take_queued_interrupt(&engine_owned, call_id);
+                    return Err(Failure::UnknownSession);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    send_command(engine, |reply| SessionCommand::V8Inspector {
+        call_id,
+        message: wire,
+        reply,
+    })
+    .await
+    .map_err(|_| Failure::Refused("Inspected target navigated or closed".to_string()))
+}
+
 pub(super) async fn handle_page(
     hub: SharedHub,
     id: &Value,
@@ -294,6 +508,13 @@ pub(super) async fn handle_page(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
+    match method {
+        "Runtime.terminateExecution" => return handle_terminate_execution(&hub, id, session).await,
+        "Performance.getMetrics" => return handle_performance_metrics(&hub, id, session).await,
+        "Page.crash" => return handle_page_crash(&hub, id, session).await,
+        _ => {}
+    }
+
     // Track per-session domain enablement BEFORE dispatching so synchronous
     // notifications emitted during `Debugger.enable` (e.g. `Debugger.scriptParsed`)
     // are delivered to this session.
@@ -311,11 +532,20 @@ pub(super) async fn handle_page(
     }
 
     let (engine, pause_tx, paused) = ensure_attached(&hub, session).await?;
+    let mut eff_params = params.clone();
+    if matches!(method, "Runtime.compileScript" | "Runtime.runScript") {
+        if let Some(obj) = eff_params.as_object_mut() {
+            // V8 Inspector only registers context group 1 (id 1); map absent or
+            // page-world executionContextId to 1 so native compilation/execution
+            // succeeds without `ensureDefaultContextInGroup`.
+            obj.insert("executionContextId".to_string(), json!(1));
+        }
+    }
     let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
     let wire = json!({
         "id": call_id,
         "method": method,
-        "params": params,
+        "params": eff_params,
     })
     .to_string();
 
@@ -329,11 +559,13 @@ pub(super) async fn handle_page(
                 message: wire,
                 reply: reply_tx,
             })
-            .map_err(|_| Failure::from("V8 Inspector pause channel closed"))?;
+            .map_err(|_| Failure::Refused("Inspected target navigated or closed".to_string()))?;
         tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(10)))
             .await
             .map_err(|_| Failure::from("V8 Inspector pause wait failed"))?
-            .map_err(|_| Failure::from("V8 Inspector paused response timeout"))?
+            .map_err(|_| Failure::Refused("Inspected target navigated or closed".to_string()))?
+    } else if is_io_interruptible(method) && crate::session::pause_eval::is_active_js(&engine) {
+        dispatch_interrupt_or_fallback(&hub, session, &engine, &paused, call_id, wire).await?
     } else {
         send_command(&engine, |reply| SessionCommand::V8Inspector {
             call_id,
@@ -341,7 +573,14 @@ pub(super) async fn handle_page(
             reply,
         })
         .await
-        .map_err(|err| Failure::from(session_msg(err)))?
+        .map_err(|err| {
+            let msg = session_msg(err);
+            if msg.contains("closed") || msg.contains("not found") || msg.contains("died") {
+                Failure::Refused("Inspected target navigated or closed".to_string())
+            } else {
+                Failure::from(msg)
+            }
+        })?
     };
 
     let parsed: Value = serde_json::from_str(&raw_reply)

@@ -75,6 +75,70 @@ async fn finish_js(engine: &str, req_id: &str, ok: bool, text: &str) {
     .await;
 }
 
+async fn try_sw_media_load(
+    engine: &str,
+    url: &str,
+) -> Option<Result<(u16, HashMap<String, String>, Vec<u8>), String>> {
+    let url_lit = serde_json::to_string(url).ok()?;
+    let script = format!(
+        r#"(async () => {{
+  if (typeof navigator === 'undefined' || !navigator.serviceWorker || !navigator.serviceWorker.controller || typeof fetch !== 'function') return null;
+  try {{
+    const resp = await fetch({url_lit}, {{ __diting_sw_only: true, mode: 'no-cors', credentials: 'same-origin' }});
+    if (resp === null || resp === undefined) return null;
+    const ab = await resp.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }}
+    const hdrs = {{}};
+    if (resp.headers && typeof resp.headers.forEach === 'function') {{
+      resp.headers.forEach((v, k) => {{ hdrs[k] = v; }});
+    }}
+    return {{ ok: true, status: resp.status || 200, headers: hdrs, b64: btoa(bin) }};
+  }} catch (e) {{
+    return {{ ok: false, error: String(e && e.message || 'net::ERR_FAILED') }};
+  }}
+}})()"#
+    );
+    let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
+        script,
+        await_promise: true,
+        return_by_value: true,
+        timeout_ms: Some(5_000),
+        reply,
+    })
+    .await
+    .ok()?;
+    let val = outcome.info.value?;
+    let obj = val.as_object()?;
+    if obj.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = obj
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("net::ERR_FAILED")
+            .to_string();
+        return Some(Err(err));
+    }
+    let status = obj.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+    let mut headers = HashMap::new();
+    if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+        for (k, v) in hmap {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.to_ascii_lowercase(), s.to_string());
+            }
+        }
+    }
+    let b64 = obj.get("b64").and_then(Value::as_str).unwrap_or("");
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap_or_default();
+    Some(Ok((status, headers, bytes)))
+}
+
 async fn run_media_load(
     hub: SharedHub,
     target_id: String,
@@ -82,7 +146,7 @@ async fn run_media_load(
     tag: String,
     url: String,
 ) {
-    let (engine, doc_url, loader, fetch_tx) = {
+    let (engine, doc_url, loader, fetch_tx, page_extra_headers) = {
         let guard = hub.lock().await;
         let Some(page) = guard.pages.get(&target_id) else {
             return;
@@ -93,6 +157,7 @@ async fn run_media_load(
             page.url.clone(),
             format!("{pfx}-ldr{}", page.loader),
             page.fetch.as_ref().map(|f| f.tx.clone()),
+            page.extra_headers.clone(),
         )
     };
 
@@ -112,6 +177,49 @@ async fn run_media_load(
 
     let mut cur_url = url.clone();
     let mut cur_method = "GET".to_string();
+
+    // 0. Service Worker interception first (Chromium dispatches controlled
+    //    subresources to the controlling SW before the network-service hook).
+    if let Some(sw_res) = try_sw_media_load(&engine, &cur_url).await {
+        emit_request_if_needed(
+            &hub,
+            &target_id,
+            &network_id,
+            &loader,
+            &doc_url,
+            &cur_url,
+            &cur_method,
+            &req_headers,
+            net_type,
+        )
+        .await;
+        match sw_res {
+            Ok((status, headers, body)) => {
+                emit_response_and_finish(
+                    &hub,
+                    &target_id,
+                    &network_id,
+                    &loader,
+                    &cur_url,
+                    status,
+                    &headers,
+                    body.len(),
+                    net_type,
+                )
+                .await;
+                let ok = (200..400).contains(&status);
+                let text = String::from_utf8_lossy(&body).into_owned();
+                finish_js(&engine, &req_id, ok, &text).await;
+            }
+            Err(reason) => {
+                emit_failed(&hub, &target_id, &network_id, net_type, &reason).await;
+                finish_js(&engine, &req_id, false, "").await;
+            }
+        }
+        return;
+    }
+
+    let mut headers_replaced = false;
 
     // 1. Request-stage Fetch.enable pause (if armed).
     if let Some(tx) = &fetch_tx {
@@ -196,6 +304,7 @@ async fn run_media_load(
                         }
                         if let Some(h) = new_headers {
                             req_headers = h;
+                            headers_replaced = true;
                         }
                     }
                     InterceptResolution::Auth { .. } => {}
@@ -229,6 +338,11 @@ async fn run_media_load(
     let mut client = HttpClient::new();
     client.allow_private_network = true;
     let mut extra = HashMap::new();
+    if !headers_replaced {
+        for (k, v) in &page_extra_headers {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
     for (k, v) in &req_headers {
         extra.insert(k.clone(), v.clone());
     }

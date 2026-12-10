@@ -18,8 +18,8 @@ use super::cors::{
 use super::fetch_body_byte_limit;
 use super::fetch_gate::validate_fetch_url;
 use super::fetch_intercept::{
-    apply_sw_initial_hop, filter_hop_custom_headers, maybe_intercept_redirect_hop,
-    prune_redirect_headers, RedirectInterceptState,
+    apply_page_hop_defaults, apply_sw_initial_hop, filter_hop_custom_headers,
+    maybe_intercept_redirect_hop, prune_redirect_headers, RedirectInterceptState,
 };
 use super::{fetch_referer, select_request_client, FetchCredentials, FETCH_REDIRECT_LIMIT};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -117,6 +117,9 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) intercept_row_id: Option<String>,
     pub(crate) intercept_resource_type: String,
     pub(crate) sw_initial_hop: Option<(String, u16, String, String)>,
+    pub(crate) base_custom_headers: std::collections::HashMap<String, String>,
+    pub(crate) hop_headers_replaced: bool,
+    pub(crate) cache_disabled: bool,
 }
 
 /// Drop-remove a pushed in-flight entry — the walk returns from a dozen
@@ -386,10 +389,10 @@ pub(crate) async fn fetch_url_walk(
         .unwrap_or_else(|| url::Url::parse("about:blank").unwrap());
     let referrer_policy = deps.referrer_policy.clone();
     let referrer_init = deps.referrer_init.clone();
-    let mut custom_headers = std::mem::take(&mut deps.custom_headers);
+    let mut custom_headers = deps.custom_headers.clone();
     let mut intercept_tracker = RedirectInterceptState::default();
     intercept_tracker.record_hop_headers(&custom_headers);
-    let body_bytes = std::mem::take(&mut deps.body_bytes);
+    let body_bytes = deps.body_bytes.clone();
     let initial_post_data = if body_bytes.is_empty() {
         None
     } else {
@@ -452,7 +455,12 @@ pub(crate) async fn fetch_url_walk(
     }
 
     let unsafe_header_names = if is_cross_origin && mode == "cors" {
-        cors_unsafe_request_header_names(&custom_headers)
+        let preflight_src = if deps.hop_headers_replaced {
+            &deps.base_custom_headers
+        } else {
+            &custom_headers
+        };
+        cors_unsafe_request_header_names(preflight_src)
     } else {
         Vec::new()
     };
@@ -578,13 +586,13 @@ pub(crate) async fn fetch_url_walk(
         // method-downgrading redirect the stripped subset rides instead.
         let mut hop_headers =
             filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
-        if let Some(hc) = http_client.as_ref() {
-            for (k, v) in hc.extra_headers.read().await.iter() {
-                if !header_present(&hop_headers, k) {
-                    hop_headers.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        apply_page_hop_defaults(
+            &mut hop_headers,
+            http_client.as_ref(),
+            deps.hop_headers_replaced,
+            deps.cache_disabled,
+        )
+        .await;
 
         // Build the hop's complete browser-default header set ONCE so both the
         // stealth-first hop and the plain wire request send identical headers.

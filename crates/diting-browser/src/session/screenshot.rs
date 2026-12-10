@@ -27,6 +27,227 @@ pub(crate) fn cached_frame_json(url: &str, width: u32, height: u32, png: &[u8]) 
     .to_string()
 }
 
+/// Demand paint-triggered CSS `background-image: url(...)` resources through the
+/// page's JS realm so active Service Worker `FetchEvent` interception, CDP
+/// `Fetch.enable` (`Request` and `Response` stages), `Network.setExtraHTTPHeaders`,
+/// `Network.setBlockedURLs`, offline mode, and `Network.getResponseBody` all apply
+/// identically to other subresource loads.
+async fn load_demanded_css_background_images(page: &mut Page) -> (bool, Option<String>) {
+    if !page.inner.has_js() {
+        return (false, None);
+    }
+    const BG_LOAD_JS: &str = r#"(async () => {
+  if (typeof document === 'undefined' || !document) return { loaded: [], rootBgUrl: null };
+  const bgUrls = [];
+  const seenBg = globalThis.__diting_css_bg_seen || (globalThis.__diting_css_bg_seen = new Set());
+  const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+  const base = document.baseURI || (typeof location !== 'undefined' && location.href) || 'about:blank';
+  let rootBgUrl = null;
+  const extractFirstUrl = (bg) => {
+    if (!bg || bg === 'none' || bg.indexOf('url(') === -1) return null;
+    urlRe.lastIndex = 0;
+    const m = urlRe.exec(bg);
+    if (!m) return null;
+    const raw = m[1] || m[2] || m[3] || '';
+    if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return null;
+    try {
+      const abs = new URL(raw, base).href;
+      return (abs.startsWith('http://') || abs.startsWith('https://')) ? abs : null;
+    } catch (_) { return null; }
+  };
+  if (document.documentElement) {
+    rootBgUrl = extractFirstUrl(getComputedStyle(document.documentElement)?.backgroundImage);
+  }
+  if (!rootBgUrl && document.body) {
+    rootBgUrl = extractFirstUrl(getComputedStyle(document.body)?.backgroundImage);
+  }
+  const els = document.querySelectorAll('*');
+  for (let i = 0; i < els.length; i++) {
+    const cs = getComputedStyle(els[i]);
+    if (!cs) continue;
+    const bg = cs.backgroundImage;
+    if (bg && bg !== 'none' && bg.indexOf('url(') !== -1) {
+      urlRe.lastIndex = 0;
+      let m;
+      while ((m = urlRe.exec(bg)) !== null) {
+        const raw = m[1] || m[2] || m[3] || '';
+        if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) continue;
+        try {
+          const abs = new URL(raw, base).href;
+          if ((abs.startsWith('http://') || abs.startsWith('https://')) && !seenBg.has(abs)) {
+            seenBg.add(abs);
+            bgUrls.push(abs);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+  if (bgUrls.length === 0) return { loaded: [], rootBgUrl };
+  const toBase64 = (buf) => {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  };
+  const origin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '';
+  const loaded = [];
+  await Promise.all(bgUrls.map(async (abs) => {
+    let swHandled = false;
+    if (typeof fetch === 'function') {
+      try {
+        const swResp = await fetch(abs, { __diting_sw_only: true, mode: 'no-cors', credentials: 'same-origin' });
+        if (swResp !== null && swResp !== undefined) {
+          swHandled = true;
+          const ab = await swResp.arrayBuffer();
+          const swB64 = toBase64(ab);
+          const swHdrs = {};
+          if (swResp.headers && typeof swResp.headers.forEach === 'function') {
+            swResp.headers.forEach((v, k) => { swHdrs[k] = v; });
+          }
+          if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+            await _OPS.op_fetch_url(
+              abs,
+              '__DITING_SW_RECORD',
+              JSON.stringify({ __diting_resource_type: 'Image', __diting_sw_status: swResp.status || 200, __diting_sw_headers: swHdrs }),
+              swB64,
+              origin,
+              'no-cors',
+              'same-origin',
+              '\0about:client'
+            );
+          }
+          if (swResp.status === 200 && swB64) {
+            loaded.push({ url: abs, b64: swB64 });
+          }
+        }
+      } catch (_) {
+        swHandled = true;
+        if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+          await _OPS.op_fetch_url(
+            abs,
+            '__DITING_SW_FAIL',
+            '{"__diting_resource_type":"Image"}',
+            '',
+            origin,
+            'no-cors',
+            'same-origin',
+            '\0about:client'
+          );
+        }
+      }
+    }
+    if (!swHandled && typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+      try {
+        const rawRes = await _OPS.op_fetch_url(
+          abs,
+          'GET',
+          '{"__diting_resource_type":"Image","Sec-Fetch-Dest":"image"}',
+          '',
+          origin,
+          'no-cors',
+          'same-origin',
+          '\0about:client'
+        );
+        const parsed = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
+        if (parsed && parsed.status === 200 && typeof parsed.bodyBase64 === 'string' && parsed.bodyBase64.length > 0) {
+          loaded.push({ url: abs, b64: parsed.bodyBase64 });
+        }
+      } catch (_) {}
+    }
+  }));
+  return { loaded, rootBgUrl };
+})()"#;
+    let info = page.inner.evaluate_remote(BG_LOAD_JS, true, true).await;
+    let mut loaded_any = false;
+    let mut root_bg_url = None;
+    if let Some(obj) = info.value.as_ref().and_then(|v| v.as_object()) {
+        root_bg_url = obj
+            .get("rootBgUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Some(items) = obj.get("loaded").and_then(|v| v.as_array()) {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            for item in items {
+                let Some(u) = item.get("url").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(b64) = item.get("b64").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Ok(bytes) = STANDARD.decode(b64) {
+                    if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                        page.inner.store_band_image(u.to_string(), bytes);
+                        loaded_any = true;
+                    }
+                }
+            }
+        }
+    }
+    (loaded_any, root_bg_url)
+}
+
+fn composite_root_bg_image(
+    page: &Page,
+    root_bg_url: Option<&str>,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+) {
+    let Some(url) = root_bg_url else {
+        return;
+    };
+    let Some(bytes) = page
+        .inner
+        .js
+        .as_ref()
+        .and_then(|js| js.get_image_bytes(url))
+    else {
+        return;
+    };
+    let Some(decoded) = diting::diting_layout::image::decode_bytes(&bytes) else {
+        return;
+    };
+    let (iw, ih) = (decoded.width as usize, decoded.height as usize);
+    if iw == 0 || ih == 0 || decoded.rgba.len() < iw * ih * 4 {
+        return;
+    }
+    let (w, h) = (width as usize, height as usize);
+    for y in 0..h {
+        let sy = y % ih;
+        for x in 0..w {
+            let dst_idx = (y * w + x) * 4;
+            if dst_idx + 3 >= rgba.len() {
+                continue;
+            }
+            // Only paint canvas-white background pixels so foreground text/boxes remain crisp.
+            if rgba[dst_idx] == 255
+                && rgba[dst_idx + 1] == 255
+                && rgba[dst_idx + 2] == 255
+                && rgba[dst_idx + 3] == 255
+            {
+                let sx = x % iw;
+                let src_idx = (sy * iw + sx) * 4;
+                let sa = decoded.rgba[src_idx + 3] as f32 / 255.0;
+                if sa >= 1.0 {
+                    rgba[dst_idx] = decoded.rgba[src_idx];
+                    rgba[dst_idx + 1] = decoded.rgba[src_idx + 1];
+                    rgba[dst_idx + 2] = decoded.rgba[src_idx + 2];
+                    rgba[dst_idx + 3] = 255;
+                } else if sa > 0.0 {
+                    for c in 0..3 {
+                        let v = decoded.rgba[src_idx + c] as f32 * sa + 255.0 * (1.0 - sa);
+                        rgba[dst_idx + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[dst_idx + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
 /// The no-argument default is the hosted live page's frame poll: it paints
 /// the LIVE tree's viewport band. The serialized re-parse below drops
 /// everything Chrome's outerHTML drops — dirty form values first of all:
@@ -58,8 +279,12 @@ pub(super) async fn screenshot(
     // the poll no longer needs the four JS evaluates to size itself).
     if !full_page && selector.is_none() && width.is_none() && height.is_none() {
         // Demand paint-triggered CSS `@font-face` and `background-image`
-        // resources so intercepted loads settle and update layout/bitmaps
+        // resources so intercepted / SW loads settle and update layout/bitmaps
         // before the band signature and raster run.
+        let (loaded_bg, root_bg_url) = load_demanded_css_background_images(page).await;
+        if loaded_bg {
+            page.band_frame_cache = None;
+        }
         page.inner.load_demanded_css_resources().await;
         // Canvas pixels live in the JS realm (#210): push any drawn canvases
         // into the layout bitmap table before the signature is read — a
@@ -95,12 +320,19 @@ pub(super) async fn screenshot(
             // Lazily fetch the images the band found missing and repaint
             // once — a frame with placeholders beats a stall (same deal as
             // the video pump).
-            let frame = if missing.is_empty() {
+            let mut frame = if missing.is_empty() {
                 frame
             } else {
                 page.inner.fetch_band_images(missing).await;
                 grab(scale).map(|(f, _)| f).unwrap_or(frame)
             };
+            composite_root_bg_image(
+                page,
+                root_bg_url.as_deref(),
+                frame.width,
+                frame.height,
+                &mut frame.rgba,
+            );
             if let Ok(png) = diting::diting_layout::image::encode_png_rgba(
                 frame.width.max(1),
                 frame.height.max(1),

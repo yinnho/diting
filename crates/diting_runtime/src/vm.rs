@@ -329,6 +329,13 @@ pub struct Vm {
     /// The registry key (the raw isolate pointer). Drop deregisters — the
     /// key is only unique while the isolate lives.
     fg_key: usize,
+    /// True while this isolate is synchronously executing JS (via
+    /// `execute_script` or `inspector_dispatch`).
+    active_js: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set by CDP `Runtime.terminateExecution` so execution callers distinguish
+    /// intentional CDP interruption from watchdog timeouts and cleanly revive
+    /// the isolate.
+    cdp_terminated: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Vm {
@@ -452,6 +459,8 @@ impl Vm {
             ops: None,
             fg,
             fg_key,
+            active_js: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cdp_terminated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -471,8 +480,12 @@ impl Vm {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         if self.inspector.is_none() {
-            let bridge =
-                crate::inspector::InspectorBridge::create(&mut self.isolate, &self.context);
+            let bridge = crate::inspector::InspectorBridge::create(
+                &mut self.isolate,
+                &self.context,
+                self.active_js.clone(),
+                self.cdp_terminated.clone(),
+            );
             self.inspector = Some(bridge);
         }
         let bridge = self.inspector.as_ref().expect("just created");
@@ -480,16 +493,62 @@ impl Vm {
         bridge.pause_handle()
     }
 
+    /// Thread-safe handle for IO-lane V8 Inspector interrupts & termination.
+    pub fn inspector_interrupt_handle(&self) -> Option<crate::inspector::InspectorInterruptHandle> {
+        self.inspector.as_ref().map(|b| b.interrupt_handle())
+    }
+
+    /// Expose isolate handle + active-JS / CDP-terminated flags even before
+    /// `V8Inspector` is attached so `Runtime.terminateExecution` and target
+    /// teardown can interrupt runaway JS immediately.
+    pub fn isolate_interrupt_state(
+        &mut self,
+    ) -> (
+        v8::IsolateHandle,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        (
+            self.isolate.thread_safe_handle(),
+            self.active_js.clone(),
+            self.cdp_terminated.clone(),
+        )
+    }
+
+    pub fn take_cdp_terminated(&self) -> bool {
+        self.cdp_terminated
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Dispatch a CDP protocol JSON message directly into the V8 Inspector
-    /// session (`Debugger.*`, `Profiler.*`, `Runtime.setAsyncCallStackDepth`).
+    /// session (`Debugger.*`, `Profiler.*`, `Runtime.*`).
     pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
         if self.inspector.is_none() {
-            let bridge =
-                crate::inspector::InspectorBridge::create(&mut self.isolate, &self.context);
+            let bridge = crate::inspector::InspectorBridge::create(
+                &mut self.isolate,
+                &self.context,
+                self.active_js.clone(),
+                self.cdp_terminated.clone(),
+            );
             self.inspector = Some(bridge);
         }
-        let bridge = self.inspector.as_ref().expect("just created");
-        bridge.dispatch(call_id, message)
+        self.active_js
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = {
+            let bridge = self.inspector.as_ref().expect("just created");
+            let r = bridge.dispatch(call_id, message);
+            bridge.drain_interrupt_queue();
+            r
+        };
+        self.active_js
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .cdp_terminated
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.isolate.cancel_terminate_execution();
+        }
+        res
     }
 
     pub fn pending(&self) -> usize {
@@ -811,12 +870,21 @@ impl Vm {
         source: &str,
     ) -> Result<v8::Global<v8::Value>, LoopError> {
         let Vm {
-            isolate, context, ..
+            isolate,
+            context,
+            active_js,
+            inspector,
+            ..
         } = self;
+        active_js.store(true, std::sync::atomic::Ordering::SeqCst);
         // Enter/exit discipline — see eval_string.
         unsafe { isolate.enter() };
         let result = execute_script_impl(isolate, context, name, source);
+        if let Some(ref bridge) = inspector {
+            bridge.drain_interrupt_queue();
+        }
         unsafe { isolate.exit() };
+        active_js.store(false, std::sync::atomic::Ordering::SeqCst);
         result
     }
 

@@ -663,6 +663,33 @@ pub(super) async fn dispatch(
         "Runtime.evaluate" | "Runtime.callFunctionOn" => {
             eval_worker(hub, client, id, session, method, params).await
         }
+        "Runtime.terminateExecution" => {
+            let engine = {
+                let guard = hub.lock().await;
+                let tid = guard
+                    .sessions
+                    .get(session)
+                    .map(|s| s.attached.id().to_string())
+                    .ok_or(Failure::UnknownSession)?;
+                let w = guard
+                    .workers
+                    .get(&tid)
+                    .ok_or_else(|| Failure::from("Worker target gone"))?;
+                guard
+                    .pages
+                    .get(&w.parent_target)
+                    .map(|p| p.engine_session.clone())
+                    .ok_or_else(|| Failure::from("Worker parent page gone"))?
+            };
+            // Delay termination by a few milliseconds so this IO ack frame
+            // flushes onto the client WebSocket strictly ahead of the
+            // terminated active evaluation and its queued Main followers.
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                crate::session::pause_eval::terminate_execution(&engine);
+            });
+            Ok(ack(id, session))
+        }
         "Network.enable" => {
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
                 slot.network_on = true;

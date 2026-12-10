@@ -320,7 +320,10 @@ pub(super) fn session_thread(
                     cdp_init_scripts: Vec::new(),
                     pending_awaits: Vec::new(),
                     next_await_id: 1,
+                    cache_disabled: false,
+                    last_registered_realm: None,
                 };
+                actor.sync_isolate_handle();
                 loop {
                     // hosted-incident 10-14: a realm the heap guard has
                     // terminated three times is unmanageable — each trip
@@ -417,6 +420,7 @@ pub(super) fn session_thread(
                         timer_background = 0;
                     }
                     let duty_before = actor.page.inner.v8_active_ns();
+                    actor.sync_isolate_handle();
                     match cmd {
                         SessionCommand::Navigate { url, reply } => actor.on_navigate(url, reply, &mut cmd_rx).await,
                         SessionCommand::InitialNavigation { reply } => actor.on_initial_navigation(reply).await,
@@ -473,7 +477,13 @@ pub(super) fn session_thread(
                     // submit / link click / location / history), and finished
                     // network rows right at the command boundary so polling
                     // clients cannot starve the idle pump arm.
+                    if actor.cache_disabled {
+                        if let Some(js) = actor.page.inner.js.as_ref() {
+                            js.set_cache_disabled(true);
+                        }
+                    }
                     actor.post_command_flush().await;
+                    actor.sync_isolate_handle();
                     // #278 on-demand layout: at a command boundary the
                     // session owns no live layout tree — idle RAM is the
                     // DOM plus the stamp counters, and the next geometry
@@ -560,6 +570,8 @@ struct SessionActor {
     /// callbacks continue executing on the actor without deadlocking.
     pending_awaits: Vec<eval_remote::PendingAwait>,
     next_await_id: u64,
+    cache_disabled: bool,
+    last_registered_realm: Option<i64>,
 }
 
 impl SessionActor {

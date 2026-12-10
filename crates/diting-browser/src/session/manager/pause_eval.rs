@@ -1,19 +1,29 @@
-//! Paused-V8 Inspector evaluation bypass and FIFO enqueue signaling for the
-//! CDP command lane.
+//! Paused-V8 Inspector evaluation bypass, active-JS isolate interrupt registry,
+//! and FIFO enqueue signaling for the CDP command lane.
 //!
 //! When V8 is synchronously parked inside `run_message_loop_on_pause`, the
 //! session actor thread is blocked pumping `InspectorCommand` messages rather
-//! than its `SessionCommand` channel. Routing read/mutation `Eval` and
-//! `EvalRemote` helpers through the live `V8InspectorSession` via
-//! `Runtime.evaluate` lets `DOM.*`, `CSS.*`, `Accessibility.*`, and paused
-//! page-mutation commands complete in-place without resuming the outer script.
+//! than its `SessionCommand` channel. Routing read/mutation `Eval`,
+//! `EvalRemote`, `CallOn`, and `PageMetrics` helpers through the live
+//! `V8InspectorSession` via `Runtime.evaluate` lets `DOM.*`, `CSS.*`,
+//! `Page.getLayoutMetrics`, `Runtime.getProperties`, `Runtime.callFunctionOn`,
+//! and paused page-mutation commands complete in-place without resuming the
+//! outer script.
+//!
+//! When V8 is actively executing non-yielding JavaScript (`for (;;) {}`), the
+//! per-session `ISOLATE_INTERRUPTS` registry lets IO-lane CDP commands
+//! (`Debugger.*`, `Profiler.*`, `Runtime.terminateExecution`, `Page.crash`,
+//! teardown) interrupt or terminate the isolate via `IsolateHandle` without
+//! queuing behind the blocked session actor.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
-use diting::diting_js::runtime::{EvalOutcome, ExceptionInfo, RemoteObjectInfo};
+use diting::diting_js::runtime::{
+    EvalOutcome, ExceptionInfo, InspectorInterruptHandle, IsolateHandle, RemoteObjectInfo,
+};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
@@ -21,10 +31,36 @@ use super::super::commands::{InspectorHandle, SessionCommand};
 use super::super::state::SessionError;
 
 static PAUSE_EVAL_CALL_ID: AtomicI32 = AtomicI32::new(100_000);
+static PAUSE_OID_SEQ: AtomicU64 = AtomicU64::new(1_000_000);
 
 type PauseEntry = (InspectorHandle, Arc<AtomicBool>);
 static PAUSE_HANDLES: LazyLock<RwLock<HashMap<String, PauseEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+struct IsolateInterruptEntry {
+    realm_id: i64,
+    isolate_handle: IsolateHandle,
+    active_js: Arc<AtomicBool>,
+    cdp_terminated: Arc<AtomicBool>,
+    inspector: Option<InspectorInterruptHandle>,
+}
+
+static ISOLATE_INTERRUPTS: LazyLock<RwLock<HashMap<String, IsolateInterruptEntry>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+const PAUSED_LAYOUT_METRICS: &str = "(function(){\
+    var vv = window.visualViewport || {};\
+    var root = document.documentElement || document.body;\
+    var iw = window.innerWidth || 0, ih = window.innerHeight || 0;\
+    var sx = window.scrollX || 0, sy = window.scrollY || 0;\
+    return {\
+        iw: iw, ih: ih, sx: sx, sy: sy,\
+        vw: vv.width || iw, vh: vv.height || ih,\
+        ox: vv.offsetLeft || 0, oy: vv.offsetTop || 0, scale: vv.scale || 1,\
+        cw: Math.max(iw, root ? root.scrollWidth || 0 : 0),\
+        ch: Math.max(ih, root ? root.scrollHeight || 0 : 0)\
+    };\
+})()";
 
 tokio::task_local! {
     /// Optional one-shot signal fired by [`super::send_command`] immediately
@@ -45,6 +81,122 @@ pub(crate) fn notify_enqueued() {
     });
 }
 
+pub(crate) fn register_isolate_handle(
+    engine_session: &str,
+    realm_id: i64,
+    isolate_handle: IsolateHandle,
+    active_js: Arc<AtomicBool>,
+    cdp_terminated: Arc<AtomicBool>,
+    inspector: Option<InspectorInterruptHandle>,
+) {
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        let preserved = map
+            .get(engine_session)
+            .filter(|e| e.realm_id == realm_id)
+            .and_then(|e| e.inspector.clone());
+        map.insert(
+            engine_session.to_string(),
+            IsolateInterruptEntry {
+                realm_id,
+                isolate_handle,
+                active_js,
+                cdp_terminated,
+                inspector: inspector.or(preserved),
+            },
+        );
+    }
+}
+
+pub(crate) fn attach_inspector_interrupt_handle(
+    engine_session: &str,
+    inspector: InspectorInterruptHandle,
+) {
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        if let Some(entry) = map.get_mut(engine_session) {
+            entry.inspector = Some(inspector);
+        }
+    }
+}
+
+pub(crate) fn clear_isolate_handle(engine_session: &str) {
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        map.remove(engine_session);
+    }
+}
+
+pub(crate) fn is_active_js(engine_session: &str) -> bool {
+    ISOLATE_INTERRUPTS
+        .read()
+        .ok()
+        .and_then(|map| {
+            map.get(engine_session)
+                .map(|e| e.active_js.load(Ordering::SeqCst))
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn terminate_execution(engine_session: &str) -> bool {
+    let entry = ISOLATE_INTERRUPTS.read().ok().and_then(|map| {
+        map.get(engine_session).map(|e| {
+            (
+                e.isolate_handle.clone(),
+                e.cdp_terminated.clone(),
+                e.inspector.clone(),
+            )
+        })
+    });
+    let terminated = if let Some((handle, flag, inspector)) = entry {
+        if let Some(insp) = inspector {
+            insp.terminate_execution()
+        } else {
+            flag.store(true, Ordering::SeqCst);
+            handle.terminate_execution();
+            true
+        }
+    } else {
+        false
+    };
+    if let Ok(map) = PAUSE_HANDLES.read() {
+        if let Some(((tx, paused), _)) = map.get(engine_session) {
+            if paused.load(Ordering::SeqCst) {
+                let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
+                let wire =
+                    json!({ "id": call_id, "method": "Debugger.resume", "params": {} }).to_string();
+                let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+                let _ = tx.send(diting::diting_js::InspectorCommand {
+                    call_id,
+                    message: wire,
+                    reply: reply_tx,
+                });
+            }
+        }
+    }
+    terminated
+}
+
+pub(crate) fn dispatch_inspector_interrupt(
+    engine_session: &str,
+    cmd: diting::diting_js::InspectorCommand,
+) -> Result<(), String> {
+    let inspector = ISOLATE_INTERRUPTS
+        .read()
+        .ok()
+        .and_then(|map| map.get(engine_session).and_then(|e| e.inspector.clone()))
+        .ok_or_else(|| "V8 Inspector interrupt handle not attached".to_string())?;
+    inspector.dispatch_interrupt(cmd)
+}
+
+pub(crate) fn take_queued_interrupt(
+    engine_session: &str,
+    call_id: i32,
+) -> Option<diting::diting_js::InspectorCommand> {
+    let inspector = ISOLATE_INTERRUPTS
+        .read()
+        .ok()
+        .and_then(|map| map.get(engine_session).and_then(|e| e.inspector.clone()))?;
+    inspector.take_queued_interrupt(call_id)
+}
+
 pub(crate) fn register_pause_handle(engine_session: &str, handle: InspectorHandle) {
     if let Ok(mut map) = PAUSE_HANDLES.write() {
         map.insert(
@@ -63,6 +215,11 @@ pub(crate) fn set_normal_paused(engine_session: &str, active: bool) {
 }
 
 pub(crate) fn clear_pause_handle(engine_session: &str) {
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        if let Some(entry) = map.get_mut(engine_session) {
+            entry.inspector = None;
+        }
+    }
     let removed = PAUSE_HANDLES
         .write()
         .ok()
@@ -86,11 +243,19 @@ pub(crate) fn clear_pause_handle(engine_session: &str) {
 
 fn active_pause_tx(
     engine_session: &str,
-) -> Option<std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>> {
+) -> Option<(
+    std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>,
+    i64,
+)> {
     let guard = PAUSE_HANDLES.read().ok()?;
     let ((tx, paused), normal) = guard.get(engine_session)?;
     if paused.load(Ordering::SeqCst) && normal.load(Ordering::SeqCst) {
-        Some(tx.clone())
+        let realm_id = ISOLATE_INTERRUPTS
+            .read()
+            .ok()
+            .and_then(|m| m.get(engine_session).map(|e| e.realm_id))
+            .unwrap_or(1);
+        Some((tx.clone(), realm_id))
     } else {
         None
     }
@@ -195,12 +360,126 @@ fn outcome_from_inspector_eval(parsed: &Value) -> Result<EvalOutcome, String> {
     })
 }
 
+fn outcome_from_packed_remote(packed: &Value) -> Result<EvalOutcome, String> {
+    if packed.get("missing").and_then(Value::as_bool) == Some(true) {
+        return Err("Could not find object with given id".to_string());
+    }
+    if packed.get("threw").and_then(Value::as_bool) == Some(true) {
+        let desc = packed
+            .get("desc")
+            .and_then(Value::as_str)
+            .unwrap_or("Uncaught")
+            .to_string();
+        return Ok(EvalOutcome {
+            info: RemoteObjectInfo {
+                js_type: "object".to_string(),
+                subtype: Some("error".to_string()),
+                class_name: "Error".to_string(),
+                description: desc.clone(),
+                object_id: None,
+                value: None,
+                unserializable_value: None,
+            },
+            exception: Some(ExceptionInfo {
+                in_promise: false,
+                description: desc,
+                frames: Vec::new(),
+                is_error: true,
+            }),
+        });
+    }
+    let js_type = packed
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("undefined")
+        .to_string();
+    let subtype = packed
+        .get("subtype")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let class_name = packed
+        .get("className")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = packed
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let object_id = packed
+        .get("objectId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unserializable_value = packed
+        .get("unserializableValue")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let value = if js_type == "undefined" || object_id.is_some() || unserializable_value.is_some() {
+        None
+    } else if packed.get("value").is_some() {
+        packed.get("value").cloned()
+    } else if subtype.as_deref() == Some("null") {
+        Some(Value::Null)
+    } else {
+        None
+    };
+    Ok(EvalOutcome {
+        info: RemoteObjectInfo {
+            js_type,
+            subtype,
+            class_name,
+            description,
+            object_id,
+            value,
+            unserializable_value,
+        },
+        exception: None,
+    })
+}
+
+const PACK_REMOTE_HELPER: &str = "function __pack(v, oid) {\
+    if (v === undefined) return { type: 'undefined' };\
+    if (v === null) return { type: 'object', subtype: 'null', value: null };\
+    var t = typeof v;\
+    if (t === 'boolean' || t === 'string') return { type: t, value: v, description: String(v) };\
+    if (t === 'number') {\
+        if (!isFinite(v) || Object.is(v, -0)) {\
+            var u = Object.is(v, -0) ? '-0' : String(v);\
+            return { type: 'number', unserializableValue: u, description: u };\
+        }\
+        return { type: 'number', value: v, description: String(v) };\
+    }\
+    if (t === 'bigint') return { type: 'bigint', unserializableValue: v.toString() + 'n', description: v.toString() + 'n' };\
+    var store = globalThis.__diting_objects || (globalThis.__diting_objects = Object.create(null));\
+    store[oid] = v;\
+    var sub = undefined;\
+    var cls = '';\
+    var desc = t === 'function' ? Function.prototype.toString.call(v) : (t === 'symbol' ? String(v) : 'Object');\
+    if (t === 'object') {\
+        if (Array.isArray(v)) { sub = 'array'; cls = 'Array'; desc = 'Array(' + v.length + ')'; }\
+        else if (v instanceof Date) { sub = 'date'; cls = 'Date'; desc = String(v); }\
+        else if (v instanceof RegExp) { sub = 'regexp'; cls = 'RegExp'; desc = String(v); }\
+        else if (v instanceof Error) { sub = 'error'; cls = v.name || 'Error'; desc = v.stack || String(v); }\
+        else if (v instanceof Promise) { sub = 'promise'; cls = 'Promise'; desc = 'Promise'; }\
+        else if (typeof v.nodeType === 'number') { sub = 'node'; cls = (v.constructor && v.constructor.name) || 'Node'; desc = v.nodeName ? String(v.nodeName).toLowerCase() : cls; }\
+        else { cls = (v.constructor && v.constructor.name) || 'Object'; desc = cls; }\
+    } else if (t === 'function') { cls = 'Function'; }\
+    return { type: t, subtype: sub, className: cls, description: desc, objectId: oid };\
+}";
+
+fn mint_paused_oid(realm_id: i64) -> String {
+    let seq = PAUSE_OID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{{\"injectedScriptId\":{realm_id},\"id\":{seq}}}")
+}
+
 /// If `session_id` is currently parked inside V8's pause message loop and
-/// `cmd` is a synchronous `Eval` or `EvalRemote` (`await_promise == false`),
-/// execute it directly through the pause channel and return `None`.
-/// Otherwise return `Some(cmd)` so the caller sends it down the normal channel.
+/// `cmd` is a synchronous `Eval`, `EvalRemote`, `CallOn`, or `PageMetrics`
+/// (`await_promise == false`), execute it directly through the pause channel
+/// and return `None`. Otherwise return `Some(cmd)` so the caller sends it down
+/// the normal channel.
 pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option<SessionCommand> {
-    let Some(tx) = active_pause_tx(session_id) else {
+    let Some((tx, realm_id)) = active_pause_tx(session_id) else {
         return Some(cmd);
     };
     match cmd {
@@ -214,6 +493,20 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
                     Ok(outcome.info.value.unwrap_or(Value::Null))
                 });
                 let _ = reply.send(res.map_err(SessionError::Eval));
+            });
+            None
+        }
+        SessionCommand::PageMetrics { reply } => {
+            tokio::task::spawn_blocking(move || {
+                let res =
+                    dispatch_pause_eval_blocking(&tx, PAUSED_LAYOUT_METRICS).and_then(|parsed| {
+                        let outcome = outcome_from_inspector_eval(&parsed)?;
+                        if let Some(ex) = outcome.exception {
+                            return Err(ex.description);
+                        }
+                        Ok(outcome.info.value.unwrap_or(Value::Null))
+                    });
+                let _ = reply.send(res);
             });
             None
         }
@@ -232,26 +525,108 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             });
             None
         }
-        SessionCommand::CallOn { args, reply }
-            if args.object_id.is_none() && args.by_value && !args.await_promise =>
-        {
-            let arg_lits: Vec<String> = args
-                .arguments
-                .iter()
-                .map(|a| {
-                    a.get("value")
-                        .and_then(|v| serde_json::to_string(v).ok())
-                        .unwrap_or_else(|| "undefined".to_string())
-                })
-                .collect();
+        SessionCommand::EvalRemote {
+            script,
+            await_promise: false,
+            return_by_value: false,
+            reply,
+            ..
+        } => {
+            let oid = mint_paused_oid(realm_id);
+            let script_lit = serde_json::to_string(&script).unwrap_or_else(|_| "\"\"".to_string());
+            let oid_lit = serde_json::to_string(&oid).unwrap_or_else(|_| "\"\"".to_string());
+            let wrapped = format!(
+                "(function(){{\
+                    {PACK_REMOTE_HELPER}\
+                    try {{\
+                        var __v = (0, eval)({script_lit});\
+                        return __pack(__v, {oid_lit});\
+                    }} catch (__e) {{\
+                        return {{ threw: true, desc: (__e && __e.stack) ? String(__e.stack) : String(__e) }};\
+                    }}\
+                }})()"
+            );
+            tokio::task::spawn_blocking(move || {
+                let res = dispatch_pause_eval_blocking(&tx, &wrapped)
+                    .and_then(|parsed| {
+                        let outer = outcome_from_inspector_eval(&parsed)?;
+                        if let Some(ex) = outer.exception {
+                            return Err(ex.description);
+                        }
+                        let packed = outer.info.value.unwrap_or(Value::Null);
+                        outcome_from_packed_remote(&packed)
+                    })
+                    .map(|outcome| (outcome, None, Vec::new(), false));
+                let _ = reply.send(res);
+            });
+            None
+        }
+        SessionCommand::CallOn { args, reply } if !args.await_promise => {
+            let want_value = args.by_value || args.return_by_value;
+            let mut arg_setup = String::new();
+            for (idx, a) in args.arguments.iter().enumerate() {
+                if let Some(arg_oid) = a.get("objectId").and_then(Value::as_str) {
+                    let lit = serde_json::to_string(arg_oid.trim_start())
+                        .unwrap_or_else(|_| "\"\"".to_string());
+                    arg_setup.push_str(&format!(
+                        "if (!({lit} in __store)) return {{ missing: true }};\
+                         __args[{idx}] = __store[{lit}];"
+                    ));
+                } else if let Some(val) = a.get("value") {
+                    let lit =
+                        serde_json::to_string(val).unwrap_or_else(|_| "undefined".to_string());
+                    arg_setup.push_str(&format!("__args[{idx}] = {lit};"));
+                } else {
+                    arg_setup.push_str(&format!("__args[{idx}] = undefined;"));
+                }
+            }
+            let receiver_setup = if let Some(ref oid) = args.object_id {
+                let lit =
+                    serde_json::to_string(oid.trim_start()).unwrap_or_else(|_| "\"\"".to_string());
+                format!(
+                    "if (!({lit} in __store)) return {{ missing: true }};\
+                     var __this = __store[{lit}];"
+                )
+            } else {
+                "var __this = globalThis;".to_string()
+            };
+            let decl = args.declaration;
+            let new_oid = mint_paused_oid(realm_id);
+            let new_oid_lit =
+                serde_json::to_string(&new_oid).unwrap_or_else(|_| "\"\"".to_string());
+            let ret_expr = if want_value {
+                "return { ok: true, byValue: true, type: (__v === undefined ? 'undefined' : (__v === null ? 'object' : typeof __v)), subtype: (__v === null ? 'null' : undefined), value: __v };"
+                    .to_string()
+            } else {
+                format!("return __pack(__v, {new_oid_lit});")
+            };
             let script = format!(
-                "({}).apply(globalThis, [{}])",
-                args.declaration,
-                arg_lits.join(",")
+                "(function(){{\
+                    {PACK_REMOTE_HELPER}\
+                    var __store = globalThis.__diting_objects || {{}};\
+                    {receiver_setup}\
+                    var __args = [];\
+                    {arg_setup}\
+                    try {{\
+                        var __fn = ({decl});\
+                        if (typeof __fn !== 'function') return {{ threw: true, desc: 'Given expression does not evaluate to a function' }};\
+                        var __v = __fn.apply(__this, __args);\
+                        {ret_expr}\
+                    }} catch (__e) {{\
+                        return {{ threw: true, desc: (__e && __e.stack) ? String(__e.stack) : String(__e) }};\
+                    }}\
+                }})()"
             );
             tokio::task::spawn_blocking(move || {
                 let res = dispatch_pause_eval_blocking(&tx, &script)
-                    .and_then(|parsed| outcome_from_inspector_eval(&parsed))
+                    .and_then(|parsed| {
+                        let outer = outcome_from_inspector_eval(&parsed)?;
+                        if let Some(ex) = outer.exception {
+                            return Err(ex.description);
+                        }
+                        let packed = outer.info.value.unwrap_or(Value::Null);
+                        outcome_from_packed_remote(&packed)
+                    })
                     .map(|outcome| (outcome, None, Vec::new(), false));
                 let _ = reply.send(res);
             });

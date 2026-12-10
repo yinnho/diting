@@ -273,6 +273,10 @@ impl JsRuntime {
         let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
         let result = self.runtime.execute_script("<eval-remote>", &meta_code);
         let eval_fired = self.disarm_watchdog(eval_wd);
+        if self.runtime.take_cdp_terminated() {
+            self.runtime.revive();
+            return Err("Execution was terminated".to_string());
+        }
         if eval_fired {
             let secs = Self::eval_watchdog_duration(await_budget_ms).as_secs();
             let preview: String = expression.chars().take(80).collect();
