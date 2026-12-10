@@ -4,9 +4,10 @@
 
 use serde_json::{json, Value};
 
+use super::params::{invalid, kinds, optional_string, string, Kind};
 use super::{
-    frame_of, page_of, page_of_mut, security_origin, to_sessions, unique_id, Failure, Hub, Out,
-    PageSlot, SharedHub, World,
+    frame_of, local_of, ok, page_of, page_of_mut, security_origin, to_sessions, unique_id, Failure,
+    Hub, Out, PageSlot, SharedHub, World,
 };
 use crate::session::{send_command, SessionCommand};
 
@@ -42,23 +43,34 @@ pub(super) fn context_of(page: &PageSlot, world: &World) -> Value {
 }
 
 /// Look up whether a requested `contextId` / `executionContextId` belongs to a
-/// main-frame non-driver isolated world on `page`.
-pub(super) fn isolated_world_id(page: &PageSlot, params: &Value) -> Option<i64> {
+/// non-driver isolated world (main frame or child iframe) on `page`, returning
+/// `(world_id, matching_init_world_scripts)`.
+pub(super) fn isolated_world_info(
+    page: &PageSlot,
+    params: &Value,
+) -> Option<(i64, Vec<(String, String)>)> {
     let ctx_id = params
         .get("contextId")
         .or_else(|| params.get("executionContextId"))
         .and_then(Value::as_i64)?;
-    page.worlds.iter().find_map(|w| {
-        if w.id == ctx_id && w.frame_id.is_none() {
-            let name = w.name.as_deref()?;
-            if name.starts_with("__playwright") || name.starts_with("__puppeteer") {
-                return None;
-            }
-            Some(w.id)
-        } else {
-            None
-        }
-    })
+    let w = page.worlds.iter().find(|w| w.id == ctx_id)?;
+    let name = w.name.as_deref()?;
+    if name.starts_with("__playwright") || name.starts_with("__puppeteer") {
+        return None;
+    }
+    let scripts: Vec<(String, String)> = page
+        .init_world_scripts
+        .iter()
+        .filter(|(owner, _, wn, _)| {
+            wn == name
+                && match &w.owner_session {
+                    Some(os) => os == owner,
+                    None => true,
+                }
+        })
+        .map(|(owner, lid, _, src)| (format!("{owner}:{lid}"), src.clone()))
+        .collect();
+    Some((w.id, scripts))
 }
 
 /// Look up whether a requested `contextId` / `executionContextId` belongs to a
@@ -205,7 +217,7 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
     Ok(frame_tree_value(page_of(&guard, session)?))
 }
 
-fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<Value> {
+fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<(Option<String>, Value)> {
     let mut created = Vec::new();
     if !page
         .worlds
@@ -218,41 +230,47 @@ fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<Value> {
             id: ctx_id,
             name: None,
             frame_id: Some(fid.to_string()),
+            owner_session: None,
         });
         if let Some(w) = page.worlds.last() {
-            created.push(context_of(page, w));
+            created.push((None, context_of(page, w)));
         }
     }
-    let mut world_names: Vec<String> = Vec::new();
-    for (_, _, wn) in &page.init_worlds {
-        if !world_names.contains(wn) {
-            world_names.push(wn.clone());
+    let mut world_specs: Vec<(Option<String>, String)> = Vec::new();
+    for (owner, _, wn) in &page.init_worlds {
+        let spec = (Some(owner.clone()), wn.clone());
+        if !world_specs.contains(&spec) {
+            world_specs.push(spec);
         }
     }
     for w in &page.worlds {
         if w.frame_id.is_none() {
             if let Some(ref wn) = w.name {
-                if !wn.is_empty() && !world_names.contains(wn) {
-                    world_names.push(wn.clone());
+                if !wn.is_empty() {
+                    let spec = (w.owner_session.clone(), wn.clone());
+                    if !world_specs.contains(&spec) {
+                        world_specs.push(spec);
+                    }
                 }
             }
         }
     }
-    for wn in world_names {
-        if !page
-            .worlds
-            .iter()
-            .any(|w| w.frame_id.as_deref() == Some(fid) && w.name.as_deref() == Some(wn.as_str()))
-        {
+    for (owner_sess, wn) in world_specs {
+        if !page.worlds.iter().any(|w| {
+            w.frame_id.as_deref() == Some(fid)
+                && w.name.as_deref() == Some(wn.as_str())
+                && w.owner_session == owner_sess
+        }) {
             let ctx_id = page.next_ctx;
             page.next_ctx += 1;
             page.worlds.push(World {
                 id: ctx_id,
                 name: Some(wn),
                 frame_id: Some(fid.to_string()),
+                owner_session: owner_sess.clone(),
             });
             if let Some(w) = page.worlds.last() {
-                created.push(context_of(page, w));
+                created.push((owner_sess, context_of(page, w)));
             }
         }
     }
@@ -302,7 +320,7 @@ pub(super) fn handle_frame_event(
     match kind {
         "attached" => {
             let mut newly_attached = false;
-            let mut created_ctxs: Vec<Value> = Vec::new();
+            let mut created_ctxs: Vec<(Option<String>, Value)> = Vec::new();
             if let Some(page) = hub.pages.get_mut(target_id) {
                 if !page.child_frames.iter().any(|f| f.id == fid) {
                     page.child_frames.push(ChildFrame {
@@ -326,13 +344,16 @@ pub(super) fn handle_frame_event(
                     "Page.frameAttached",
                     || json!({ "frameId": fid, "parentFrameId": parent_id }),
                 );
-                for ctx_val in created_ctxs {
+                for (owner_sess, ctx_val) in created_ctxs {
                     to_sessions(
                         hub,
                         out,
                         local,
                         target_id,
-                        |slot| slot.runtime_on,
+                        |slot| {
+                            slot.runtime_on
+                                && owner_sess.as_deref().is_none_or(|o| o == slot.id.as_str())
+                        },
                         "Runtime.executionContextCreated",
                         || ctx_val.clone(),
                     );
@@ -434,13 +455,16 @@ pub(super) fn handle_frame_event(
                 "Page.frameNavigated",
                 || json!({ "frame": frame_val, "type": "Navigation" }),
             );
-            for ctx_val in ctx_vals {
+            for (owner_sess, ctx_val) in ctx_vals {
                 to_sessions(
                     hub,
                     out,
                     local,
                     target_id,
-                    |slot| slot.runtime_on,
+                    |slot| {
+                        slot.runtime_on
+                            && owner_sess.as_deref().is_none_or(|o| o == slot.id.as_str())
+                    },
                     "Runtime.executionContextCreated",
                     || ctx_val.clone(),
                 );
@@ -476,20 +500,35 @@ pub(super) fn handle_frame_event(
             super::navigation::emit_deferred_load(hub, target_id, local, out);
         }
         "detached" => {
-            let mut removed = false;
+            fn collect_subtree(root: &str, frames: &[ChildFrame], acc: &mut Vec<String>) {
+                for child in frames {
+                    if child.parent_id == root && !acc.iter().any(|x| x == &child.id) {
+                        collect_subtree(&child.id, frames, acc);
+                    }
+                }
+                if frames.iter().any(|f| f.id == root) && !acc.iter().any(|x| x == root) {
+                    acc.push(root.to_string());
+                }
+            }
+            let mut detached_fids: Vec<String> = Vec::new();
             let mut destroyed_ids: Vec<i64> = Vec::new();
             if let Some(page) = hub.pages.get_mut(target_id) {
-                let before = page.child_frames.len();
-                page.child_frames.retain(|f| f.id != fid);
-                removed = page.child_frames.len() < before;
-                page.worlds.retain(|w| {
-                    if w.frame_id.as_deref() == Some(fid) {
-                        destroyed_ids.push(w.id);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                collect_subtree(fid, &page.child_frames, &mut detached_fids);
+                if !detached_fids.is_empty() {
+                    page.child_frames
+                        .retain(|f| !detached_fids.iter().any(|d| d == &f.id));
+                    page.worlds.retain(|w| {
+                        if w.frame_id
+                            .as_deref()
+                            .is_some_and(|wf| detached_fids.iter().any(|d| d == wf))
+                        {
+                            destroyed_ids.push(w.id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
             }
             for dead in destroyed_ids {
                 to_sessions(
@@ -502,16 +541,18 @@ pub(super) fn handle_frame_event(
                     || json!({ "executionContextId": dead }),
                 );
             }
-            if removed {
-                to_sessions(
-                    hub,
-                    out,
-                    local,
-                    target_id,
-                    |slot| slot.page_on,
-                    "Page.frameDetached",
-                    || json!({ "frameId": fid, "reason": "remove" }),
-                );
+            if !detached_fids.is_empty() {
+                for dfid in &detached_fids {
+                    to_sessions(
+                        hub,
+                        out,
+                        local,
+                        target_id,
+                        |slot| slot.page_on,
+                        "Page.frameDetached",
+                        || json!({ "frameId": dfid, "reason": "remove" }),
+                    );
+                }
                 super::navigation::emit_deferred_load(hub, target_id, local, out);
             }
         }
@@ -601,15 +642,16 @@ pub(super) fn wrap_call_on_for_frame(
     )
 }
 
-const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds || (globalThis.__diting_iso_worlds = Object.create(null));\
-    var __getIso = function(id) {\
+pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds || (globalThis.__diting_iso_worlds = Object.create(null));\
+    var __getIso = function(id, hostWin) {\
         if (__gw[id]) return __gw[id];\
+        var hw = hostWin || globalThis;\
         var bag = Object.create(null);\
         var bound = Object.create(null);\
         var bi = globalThis.__diting_builtins;\
         var isAllowed = function(p) {\
             if (globalThis.__diting_bindings && globalThis.__diting_bindings[p]) return true;\
-            return bi ? bi.has(p) : (p in globalThis);\
+            return bi ? bi.has(p) : (p in hw);\
         };\
         var proxy;\
         proxy = new Proxy(bag, {\
@@ -623,9 +665,9 @@ const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds |
                 if (p === 'window' || p === 'self' || p === 'globalThis') return proxy;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];\
                 if (!isAllowed(p)) return undefined;\
-                var v = Reflect.get(globalThis, p, globalThis);\
+                var v = Reflect.get(hw, p, hw);\
                 if (typeof v === 'function' && !('prototype' in v)) {\
-                    return bound[p] || (bound[p] = v.bind(globalThis));\
+                    return bound[p] || (bound[p] = v.bind(hw));\
                 }\
                 return v;\
             },\
@@ -635,22 +677,74 @@ const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds |
             getOwnPropertyDescriptor: function(t, p) {\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return Object.getOwnPropertyDescriptor(t, p);\
                 if (!isAllowed(p)) return undefined;\
-                return Object.getOwnPropertyDescriptor(globalThis, p);\
+                return Object.getOwnPropertyDescriptor(hw, p);\
             }\
         });\
         __gw[id] = proxy;\
         return proxy;\
     };";
 
-/// Wrap a `Runtime.evaluate` expression for a main-frame isolated world so
-/// user-defined globals stay strictly separated from the main world while
-/// standard DOM/JS builtins delegate cleanly.
-pub(super) fn wrap_eval_for_isolated_world(world_id: i64, script: &str) -> String {
+fn iso_world_init_prelude(world_id: i64, world_scripts: &[(String, String)]) -> String {
+    if world_scripts.is_empty() {
+        return String::new();
+    }
+    let list: Vec<Value> = world_scripts
+        .iter()
+        .map(|(id, src)| json!([id, src]))
+        .collect();
+    let lit = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    format!(
+        "var __wdMap = globalThis.__diting_iso_inits || (globalThis.__diting_iso_inits = Object.create(null));\
+         var __wd = __wdMap[{world_id}] || (__wdMap[{world_id}] = Object.create(null));\
+         var __ws = {lit};\
+         for (var __wi = 0; __wi < __ws.length; __wi++) {{\
+             var __wk = __ws[__wi][0];\
+             if (__wd[__wk]) continue;\
+             __wd[__wk] = true;\
+             try {{\
+                 (function(window, self, globalThis){{\
+                     with (__iso) {{ eval(__ws[__wi][1]); }}\
+                 }}).call(__iso, __iso, __iso, __iso);\
+             }} catch (__we) {{}}\
+         }}"
+    )
+}
+
+/// Wrap a `Runtime.evaluate` expression for an isolated world (main frame or
+/// child iframe) so user-defined globals and `worldName` init scripts stay
+/// strictly isolated per `(session, frame, worldName)`.
+pub(super) fn wrap_eval_for_isolated_world(
+    frame_id: Option<&str>,
+    world_id: i64,
+    script: &str,
+    world_scripts: &[(String, String)],
+) -> String {
     let script_lit = serde_json::to_string(script).unwrap_or_else(|_| "\"\"".into());
+    let prelude = iso_world_init_prelude(world_id, world_scripts);
+    if let Some(fid) = frame_id {
+        let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
+        return format!(
+            "(function(){{\
+                var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+                if (!__f) throw new Error('Execution context was destroyed');\
+                if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
+                var __d = __f._iframeDoc || __f.contentDocument;\
+                var __w = __f._iframeWin || __f.contentWindow;\
+                if (!__w || !__d) throw new Error('Execution context was destroyed');\
+                {ISOLATED_WORLD_HELPER}\
+                var __iso = __getIso({world_id}, __w);\
+                {prelude}\
+                return (function(window, document, self, globalThis){{\
+                    with (__iso) {{ return eval({script_lit}); }}\
+                }}).call(__iso, __iso, __d, __iso, __iso);\
+            }})()"
+        );
+    }
     format!(
         "(function(){{\
             {ISOLATED_WORLD_HELPER}\
-            var __iso = __getIso({world_id});\
+            var __iso = __getIso({world_id}, globalThis);\
+            {prelude}\
             return (function(window, self, globalThis){{\
                 with (__iso) {{ return eval({script_lit}); }}\
             }}).call(__iso, __iso, __iso, __iso);\
@@ -658,16 +752,140 @@ pub(super) fn wrap_eval_for_isolated_world(world_id: i64, script: &str) -> Strin
     )
 }
 
-/// Wrap a `Runtime.callFunctionOn` declaration for a main-frame isolated world.
-pub(super) fn wrap_call_on_for_isolated_world(world_id: i64, declaration: &str) -> String {
+/// Wrap a `Runtime.callFunctionOn` declaration for an isolated world (main
+/// frame or child iframe).
+pub(super) fn wrap_call_on_for_isolated_world(
+    frame_id: Option<&str>,
+    world_id: i64,
+    declaration: &str,
+    world_scripts: &[(String, String)],
+) -> String {
+    let prelude = iso_world_init_prelude(world_id, world_scripts);
+    if let Some(fid) = frame_id {
+        let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
+        return format!(
+            "function(){{\
+                var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+                if (!__f) throw new Error('Execution context was destroyed');\
+                if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
+                var __d = __f._iframeDoc || __f.contentDocument;\
+                var __w = __f._iframeWin || __f.contentWindow;\
+                if (!__w || !__d) throw new Error('Execution context was destroyed');\
+                {ISOLATED_WORLD_HELPER}\
+                var __iso = __getIso({world_id}, __w);\
+                {prelude}\
+                var __fn = (function(window, document, self, globalThis){{\
+                    with (__iso) {{ return ({declaration}); }}\
+                }}).call(__iso, __iso, __d, __iso, __iso);\
+                return __fn.apply(this === globalThis ? __iso : this, arguments);\
+            }}"
+        );
+    }
     format!(
         "function(){{\
             {ISOLATED_WORLD_HELPER}\
-            var __iso = __getIso({world_id});\
+            var __iso = __getIso({world_id}, globalThis);\
+            {prelude}\
             var __fn = (function(window, self, globalThis){{\
                 with (__iso) {{ return ({declaration}); }}\
             }}).call(__iso, __iso, __iso, __iso);\
             return __fn.apply(this === globalThis ? __iso : this, arguments);\
         }}"
     )
+}
+
+/// `Page.createIsolatedWorld`: session-scoped isolated world creation (or reuse
+/// for the same `(session, frameId, worldName)`).
+pub(super) async fn create_world(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let frame = string(params, "frameId")?;
+    let name = optional_string(params, "worldName")?
+        .unwrap_or("")
+        .to_string();
+    kinds(params, &[("grantUniveralAccess", Kind::Bool)])?;
+    let mut hub = hub.lock().await;
+    let local = local_of(&hub, session);
+    let (ctx, created_new) = {
+        let page = page_of_mut(&mut hub, session)?;
+        let is_main = page.target_id == frame;
+        let is_child = !is_main && page.child_frames.iter().any(|f| f.id == frame);
+        if !is_main && !is_child {
+            return Err(invalid("No frame for given id found"));
+        }
+        let target_fid = is_child.then(|| frame.to_string());
+        let existing = page.worlds.iter().find(|w| {
+            w.frame_id == target_fid
+                && w.name.as_deref() == Some(name.as_str())
+                && w.owner_session.as_deref() == Some(session)
+        });
+        if let Some(w) = existing {
+            (w.id, false)
+        } else {
+            let ctx = page.next_ctx;
+            page.next_ctx += 1;
+            page.worlds.push(World {
+                id: ctx,
+                name: Some(name),
+                frame_id: target_fid,
+                owner_session: Some(session.to_string()),
+            });
+            (ctx, true)
+        }
+    };
+    let mut out = Out::default();
+    if created_new {
+        let page = page_of(&hub, session)?;
+        if let Some(params) = page.worlds.last().map(|world| context_of(page, world)) {
+            to_sessions(
+                &hub,
+                &mut out,
+                local,
+                &page.target_id,
+                |slot| slot.runtime_on && slot.id == session,
+                "Runtime.executionContextCreated",
+                || params.clone(),
+            );
+        }
+    }
+    out.frames
+        .push(ok(id, Some(session), json!({ "executionContextId": ctx })));
+    Ok(out)
+}
+
+/// New context ids for the worlds after a navigation, preserving names and
+/// session ownership.
+pub(super) fn renew_worlds(page: &mut PageSlot) {
+    page.child_frames.clear();
+    page.object_groups.clear();
+    page.object_frames.clear();
+    page.worlds.retain(|world| world.frame_id.is_none());
+    for world in &mut page.worlds {
+        world.id = page.next_ctx;
+        page.next_ctx += 1;
+    }
+    let init_worlds: Vec<(String, String)> = page
+        .init_worlds
+        .iter()
+        .map(|(owner, _, w)| (owner.clone(), w.clone()))
+        .collect();
+    for (owner, wn) in init_worlds {
+        if !page.worlds.iter().any(|w| {
+            w.frame_id.is_none()
+                && w.name.as_deref() == Some(wn.as_str())
+                && w.owner_session.as_deref() == Some(owner.as_str())
+        }) {
+            let id = page.next_ctx;
+            page.next_ctx += 1;
+            page.worlds.push(World {
+                id,
+                name: Some(wn),
+                frame_id: None,
+                owner_session: Some(owner),
+            });
+        }
+    }
 }

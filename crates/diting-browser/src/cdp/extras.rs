@@ -22,8 +22,8 @@ use super::params::{
 };
 use super::runtime::{self, engine_failure, side_value, value_of, words};
 use super::{
-    frame_of, lifecycle, loader_of, local_of, now_secs, ok, page_of, page_of_mut, session_msg,
-    side_frames, to_sessions, Failure, Out, SharedHub, CONTEXT_ID, SCRIPT_IDS,
+    lifecycle, loader_of, local_of, now_secs, ok, page_of, page_of_mut, session_msg, side_frames,
+    to_sessions, Failure, Out, SharedHub, CONTEXT_ID, SCRIPT_IDS,
 };
 use crate::session::{send_command, CallOnRequest, CdpCookieOp, PageOp, SessionCommand};
 
@@ -190,13 +190,15 @@ fn binding_install_js(name_lit: &str) -> String {
             var _emit = console.debug.bind(console);\
             var _pfx = {prefix_lit};\
             var name = {name_lit};\
-            globalThis[name] = function(payload) {{\
+            var fn = function(payload) {{\
                 if (arguments.length !== 1 || typeof payload !== 'string') {{\
                     throw new TypeError('Invalid arguments');\
                 }}\
                 _emit(_pfx + JSON.stringify({{ name: name, payload: payload, frameId: globalThis.__diting_frame_id || null }}));\
             }};\
+            globalThis[name] = fn;\
             (globalThis.__diting_bindings || (globalThis.__diting_bindings = Object.create(null)))[name] = true;\
+            (globalThis.__diting_live_bindings || (globalThis.__diting_live_bindings = Object.create(null)))[name] = fn;\
         }})();"
     )
 }
@@ -208,12 +210,16 @@ pub(super) async fn handle(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
+    if matches!(method, "DOMStorage.enable" | "DOMStorage.disable") {
+        let mut guard = hub.lock().await;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            slot.dom_storage_on = method == "DOMStorage.enable";
+        }
+        return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+    }
     if matches!(
         method,
-        "DOMStorage.enable"
-            | "DOMStorage.disable"
-            | "Network.clearBrowserCache"
-            | "Runtime.discardConsoleEntries"
+        "Network.clearBrowserCache" | "Runtime.discardConsoleEntries"
     ) {
         return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
     }
@@ -433,41 +439,96 @@ pub(super) async fn handle(
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
             let source = binding_install_js(&name_lit);
             let ident = format!("__binding:{name}");
-            {
+            let iso_target: Option<(i64, Option<String>)> = {
                 let mut guard = hub.lock().await;
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.bindings.insert(name.to_string());
                 }
                 if let Ok(page) = page_of_mut(&mut guard, session) {
-                    let eff_name = ctx_name.or_else(|| {
-                        ctx_id.and_then(|cid| {
-                            page.worlds
-                                .iter()
-                                .find(|w| w.id == cid)
-                                .and_then(|w| w.name.clone())
+                    let iso = ctx_id.and_then(|cid| {
+                        page.worlds.iter().find(|w| {
+                            w.id == cid
+                                && w.name.as_deref().is_some_and(|n| {
+                                    !n.starts_with("__playwright") && !n.starts_with("__puppeteer")
+                                })
                         })
                     });
-                    page.bindings.insert(name.to_string(), (ctx_id, eff_name));
-                    page.init_scripts
-                        .retain(|(_, _, eng_id, _)| eng_id != &ident);
-                    page.init_scripts.push((
-                        String::new(),
-                        ident.clone(),
-                        ident.clone(),
-                        source.clone(),
-                    ));
+                    if let Some(w) = iso {
+                        let res = (w.id, w.frame_id.clone());
+                        page.bindings
+                            .insert(name.to_string(), (Some(w.id), w.name.clone()));
+                        Some(res)
+                    } else {
+                        let eff_name = ctx_name.or_else(|| {
+                            ctx_id.and_then(|cid| {
+                                page.worlds
+                                    .iter()
+                                    .find(|w| w.id == cid)
+                                    .and_then(|w| w.name.clone())
+                            })
+                        });
+                        page.bindings.insert(name.to_string(), (ctx_id, eff_name));
+                        page.init_scripts
+                            .retain(|(_, _, eng_id, _)| eng_id != &ident);
+                        page.init_scripts.push((
+                            String::new(),
+                            ident.clone(),
+                            ident.clone(),
+                            source.clone(),
+                        ));
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some((wid, frame_id_opt)) = iso_target {
+                let prefix_lit =
+                    serde_json::to_string(BINDING_PREFIX).unwrap_or_else(|_| "\"\"".into());
+                let host_js = if let Some(ref fid) = frame_id_opt {
+                    let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
+                    format!(
+                        "(function(){{ var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit}); return (f && (f._iframeWin || f.contentWindow)) || globalThis; }})()"
+                    )
+                } else {
+                    "globalThis".to_string()
+                };
+                let iso_js = format!(
+                    "(function(){{\
+                        {helper}\
+                        var __iso = __getIso({wid}, {host_js});\
+                        var _emit = console.debug.bind(console);\
+                        var _pfx = {prefix_lit};\
+                        var name = {name_lit};\
+                        __iso[name] = function(payload) {{\
+                            if (arguments.length !== 1 || typeof payload !== 'string') {{\
+                                throw new TypeError('Invalid arguments');\
+                            }}\
+                            _emit(_pfx + JSON.stringify({{ name: name, payload: payload, frameId: null }}));\
+                        }};\
+                    }})()",
+                    helper = super::frames::ISOLATED_WORLD_HELPER,
+                );
+                let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script: iso_js,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await;
+            } else {
+                send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::AddInitScript {
+                        identifier: ident,
+                        source,
+                        run_immediately: true,
+                    },
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
             }
-            send_command(&engine, |reply| SessionCommand::Page {
-                op: PageOp::AddInitScript {
-                    identifier: ident,
-                    source,
-                    run_immediately: true,
-                },
-                reply,
-            })
-            .await
-            .map_err(|err| engine_failure(session_msg(err)))?;
             (json!({}), None)
         }
         "Runtime.removeBinding" => {
@@ -500,7 +561,7 @@ pub(super) async fn handle(
                 let name_lit =
                     serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
                 let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script: format!("delete globalThis[{name_lit}]; if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{name_lit}];"),
+                    script: format!("delete globalThis[{name_lit}]; if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{name_lit}]; if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{name_lit}];"),
                     await_promise: false,
                     return_by_value: true,
                     timeout_ms: None,
@@ -897,80 +958,10 @@ pub(super) async fn handle(
             (json!({}), None)
         }
         "Page.searchInResource" => {
-            let frame_id = string(params, "frameId")?;
-            let _url = string(params, "url")?;
-            let query = string(params, "query")?;
-            let case_sensitive = optional_boolean(params, "caseSensitive")?.unwrap_or(false);
-            let is_regex = optional_boolean(params, "isRegex")?.unwrap_or(false);
-            if frame_id != target_id {
-                return Err(Failure::from("No frame for given id found"));
-            }
-            let q_lit = serde_json::to_string(query).map_err(|e| Failure::from(e.to_string()))?;
-            let script = format!(
-                "(function(){{\
-                    var html = document.documentElement ? document.documentElement.outerHTML : '';\
-                    var lines = html.split(/\\r?\\n/);\
-                    var q = {q_lit};\
-                    var cs = {case_sensitive};\
-                    var rx = {is_regex};\
-                    var re = rx ? new RegExp(q, cs ? '' : 'i') : null;\
-                    var ql = cs ? q : q.toLowerCase();\
-                    var out = [];\
-                    for (var i = 0; i < lines.length; i++) {{\
-                        var line = lines[i];\
-                        var hit = re ? re.test(line) : (cs ? line.indexOf(ql) !== -1 : line.toLowerCase().indexOf(ql) !== -1);\
-                        if (hit) out.push({{ lineNumber: i, lineContent: line }});\
-                    }}\
-                    return {{ result: out }};\
-                }})()"
-            );
-            let (outcome, _, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script,
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: None,
-                    reply,
-                })
-                .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
-            let val = value_of(&outcome).map_err(words)?;
-            (val, side_value(calls, write_nav, params))
+            super::resources::search_in_resource(&hub, session, &engine, &target_id, params).await?
         }
         "Page.getResourceTree" => {
-            let frame = {
-                let guard = hub.lock().await;
-                frame_of(page_of(&guard, session)?)
-            };
-            let (outcome, _, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script: "(function(){\
-                        var out = [];\
-                        var seen = Object.create(null);\
-                        function push(url, type, mime) {\
-                            if (!url || seen[url]) return; seen[url] = 1;\
-                            out.push({ url: String(url), type: type, mimeType: mime });\
-                        }\
-                        var scripts = document.querySelectorAll('script[src]');\
-                        for (var i = 0; i < scripts.length; i++) push(scripts[i].src, 'Script', 'application/javascript');\
-                        var links = document.querySelectorAll('link[rel=\"stylesheet\"][href]');\
-                        for (var j = 0; j < links.length; j++) push(links[j].href, 'Stylesheet', 'text/css');\
-                        var imgs = document.querySelectorAll('img[src]');\
-                        for (var k = 0; k < imgs.length; k++) push(imgs[k].src, 'Image', 'image/*');\
-                        return out;\
-                    })()".into(),
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: None,
-                    reply,
-                })
-                .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
-            let resources = value_of(&outcome).unwrap_or_else(|_| json!([]));
-            (
-                json!({ "frameTree": { "frame": frame, "resources": resources } }),
-                side_value(calls, write_nav, params),
-            )
+            super::resources::get_resource_tree(&hub, session, &engine, params).await?
         }
         "Performance.getMetrics" => {
             let (perf_enabled, is_paused) = {

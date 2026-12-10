@@ -33,10 +33,12 @@
 //! `-32001`.
 
 mod accessibility;
+mod autofill;
 mod dialog;
 mod discovery;
 mod dom;
 mod dom_extra;
+mod dom_storage;
 mod download;
 pub(crate) mod emulation;
 mod emulation_extra;
@@ -44,6 +46,7 @@ mod envelope;
 mod extras;
 mod fetch;
 mod frames;
+mod history_meta;
 mod hub;
 mod input_extra;
 mod inspector_extra;
@@ -57,6 +60,7 @@ mod params;
 mod pdf;
 mod popup;
 mod push;
+mod resources;
 pub(crate) mod runtime;
 mod screencast;
 #[cfg(feature = "screenshot")]
@@ -80,7 +84,7 @@ use tokio::sync::mpsc;
 
 use crate::session::{send_command, CallOnRequest, SessionCommand};
 
-use params::{boolean, kinds, Kind};
+use params::boolean;
 
 use hub::{Attached, Hub, Out, PageSlot, SessionSlot, World};
 #[cfg(test)]
@@ -480,13 +484,21 @@ async fn page_method(
             let tree = frames::get_frame_tree(hub, session).await?;
             Ok(Out::from_frames(vec![ok(id, on, tree)]))
         }
-        "Page.navigate" => target::navigate(hub.clone(), id, session, params).await,
+        "Page.navigate" => {
+            if let Some(u) = params.get("url").and_then(Value::as_str) {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.history_meta.record_typed_navigate(u);
+                }
+            }
+            target::navigate(hub.clone(), id, session, params).await
+        }
         "Page.getNavigationHistory" => {
-            let history = target::navigation_history(hub.clone(), session).await?;
+            let history = history_meta::get_navigation_history(hub.clone(), session).await?;
             Ok(Out::from_frames(vec![ok(id, on, history)]))
         }
         "Page.navigateToHistoryEntry" => {
-            target::navigate_to_entry(hub.clone(), id, session, params).await
+            history_meta::navigate_to_entry(hub.clone(), id, session, params).await
         }
         "Page.reload" => {
             let mut out = target::reload(hub.clone(), id, session, params).await?;
@@ -578,49 +590,8 @@ async fn page_method(
         }
         "Page.handleJavaScriptDialog" => dialog::handle_dialog(hub, id, session, params).await,
         "Runtime.runIfWaitingForDebugger" => target::run_if_waiting(hub, id, session).await,
-        // Its fields are read, though nothing is done with them: the
-        // engine buffers no bodies by size.
-        "Network.enable" => {
-            kinds(
-                params,
-                &[
-                    ("maxTotalBufferSize", Kind::Integer),
-                    ("maxResourceBufferSize", Kind::Integer),
-                    ("maxPostDataSize", Kind::Integer),
-                ],
-            )?;
-            let max_total = params::optional_integer(params, "maxTotalBufferSize")?;
-            let max_res = params::optional_integer(params, "maxResourceBufferSize")?;
-            let (engine, blocked_urls) = {
-                let mut guard = hub.lock().await;
-                if let Some(slot) = guard.sessions.get_mut(session) {
-                    slot.network_on = true;
-                    slot.max_total_buffer_size = max_total;
-                    slot.max_resource_buffer_size = max_res;
-                }
-                let info = page_of(&guard, session)
-                    .ok()
-                    .map(|p| (p.engine_session.clone(), p.target_id.clone()));
-                match info {
-                    Some((eng, tid)) => (Some(eng), Some(guard.effective_blocked_urls(&tid))),
-                    None => (None, None),
-                }
-            };
-            if let Some(engine) = engine {
-                let _ = send_command(&engine, |reply| SessionCommand::Page {
-                    op: crate::session::PageOp::FetchParserMedia { enabled: true },
-                    reply,
-                })
-                .await;
-                if let Some(urls) = blocked_urls {
-                    let _ = send_command(&engine, |reply| SessionCommand::Page {
-                        op: crate::session::PageOp::BlockedUrls { urls },
-                        reply,
-                    })
-                    .await;
-                }
-            }
-            Ok(ack(id, session))
+        "Network.enable" | "Network.disable" | "Network.setCacheDisabled" => {
+            emulation_extra::handle_network_session_op(hub, id, session, method, params).await
         }
         "Network.getResponseBody" => {
             let body = network_events::response_body(hub, session, params).await?;
@@ -634,34 +605,7 @@ async fn page_method(
             let body = network_events::load_network_resource(hub, session, params).await?;
             Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
-        "Network.disable" => {
-            let sync_blocked = {
-                let mut guard = hub.lock().await;
-                if let Some(slot) = guard.sessions.get_mut(session) {
-                    slot.network_on = false;
-                    slot.max_total_buffer_size = None;
-                    slot.max_resource_buffer_size = None;
-                    if let Ok(mut seen) = slot.network_seen_ids.lock() {
-                        seen.clear();
-                    }
-                }
-                page_of(&guard, session)
-                    .ok()
-                    .map(|p| (p.engine_session.clone(), p.target_id.clone()))
-                    .map(|(eng, tid)| (eng, guard.effective_blocked_urls(&tid)))
-            };
-            if let Some((engine, urls)) = sync_blocked {
-                let _ = send_command(&engine, |reply| SessionCommand::Page {
-                    op: crate::session::PageOp::BlockedUrls { urls },
-                    reply,
-                })
-                .await;
-            }
-            Ok(ack(id, session))
-        }
-        "Network.setCacheDisabled"
-        | "Network.emulateNetworkConditions"
-        | "Network.setBypassServiceWorker" => {
+        "Network.emulateNetworkConditions" | "Network.setBypassServiceWorker" => {
             let engine = {
                 let hub = hub.lock().await;
                 page_of(&hub, session)?.engine_session.clone()
@@ -844,6 +788,7 @@ async fn forward(
         include_ws,
         child_init_scripts,
         dom_gen,
+        dom_front_pushed,
     ) = {
         let mut hub = hub.lock().await;
         let local = local_of(&hub, session);
@@ -872,11 +817,7 @@ async fn forward(
                 .flatten()
                 .and_then(|oid| page.object_frames.get(oid).cloned())
         });
-        let isolated_world = if child_frame.is_none() {
-            frames::isolated_world_id(page, params)
-        } else {
-            None
-        };
+        let isolated_world = frames::isolated_world_info(page, params);
         let child_init_scripts = if child_frame.is_some() {
             page.init_scripts
                 .iter()
@@ -896,6 +837,7 @@ async fn forward(
             include_ws,
             child_init_scripts,
             dom_gen,
+            page.dom_front_pushed,
         )
     };
     let mut params = params.clone();
@@ -937,9 +879,13 @@ async fn forward(
     // as `EvalRemote`, and the wire shape is wrapped back here.
     if method == "Runtime.evaluate" {
         let args = runtime::eval_params(&params)?;
-        let script = match (&child_frame, isolated_world) {
-            (Some(fid), _) => frames::wrap_eval_for_frame(fid, &args.script, &child_init_scripts),
-            (None, Some(wid)) => frames::wrap_eval_for_isolated_world(wid, &args.script),
+        let script = match (&child_frame, &isolated_world) {
+            (cf, Some((wid, ws))) => {
+                frames::wrap_eval_for_isolated_world(cf.as_deref(), *wid, &args.script, ws)
+            }
+            (Some(fid), None) => {
+                frames::wrap_eval_for_frame(fid, &args.script, &child_init_scripts)
+            }
             (None, None) => args.script,
         };
         let (outcome, pre_info, calls, write_nav) =
@@ -998,6 +944,9 @@ async fn forward(
                 }
             }
         }
+        if dom_front_pushed {
+            dom_extra::flush_dom_mutations(&hub, &engine, local, session, &params, out).await;
+        }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         flush_push_barrier(&hub, session).await;
@@ -1008,11 +957,13 @@ async fn forward(
     // `CallOn` on the session thread, wire shape wrapped back here.
     if method == "Runtime.callFunctionOn" {
         let args = runtime::call_params(&params)?;
-        let declaration = match (&child_frame, isolated_world) {
-            (Some(fid), _) => {
+        let declaration = match (&child_frame, &isolated_world) {
+            (cf, Some((wid, ws))) => {
+                frames::wrap_call_on_for_isolated_world(cf.as_deref(), *wid, &args.declaration, ws)
+            }
+            (Some(fid), None) => {
                 frames::wrap_call_on_for_frame(fid, &args.declaration, &child_init_scripts)
             }
-            (None, Some(wid)) => frames::wrap_call_on_for_isolated_world(wid, &args.declaration),
             (None, None) => args.declaration,
         };
         let (outcome, pre_info, calls, write_nav) =
@@ -1078,6 +1029,9 @@ async fn forward(
                 }
             }
         }
+        if dom_front_pushed {
+            dom_extra::flush_dom_mutations(&hub, &engine, local, session, &params, out).await;
+        }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         flush_push_barrier(&hub, session).await;
@@ -1142,6 +1096,21 @@ async fn forward(
     // The seven `Emulation.*` setters — params become an `EmulateOp`
     // here, the session thread pins the page state.
     if method.starts_with("Emulation.") || method == "Network.setUserAgentOverride" {
+        if method == "Emulation.setUserAgentOverride" || method == "Network.setUserAgentOverride" {
+            return emulation_extra::handle_ua_override(
+                &hub, session, &frame_id, &engine, method, &params,
+            )
+            .await;
+        }
+        if matches!(
+            method,
+            "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride"
+        ) {
+            return emulation_extra::handle_device_metrics(
+                &hub, session, &frame_id, &engine, method, &params,
+            )
+            .await;
+        }
         if method == "Emulation.setLocaleOverride" {
             let active = params
                 .get("locale")

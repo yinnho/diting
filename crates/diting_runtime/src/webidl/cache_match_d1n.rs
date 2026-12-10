@@ -52,6 +52,13 @@ pub(super) fn normalize_req<'s>(
     r
 }
 
+fn strip_fragment(url: &str) -> &str {
+    match url.find('#') {
+        Some(i) => &url[..i],
+        None => url,
+    }
+}
+
 fn strip_query(url: &str) -> &str {
     match url.find('?') {
         Some(i) => &url[..i],
@@ -108,10 +115,12 @@ pub(super) fn cache_item_matches(
     }
     let qu = req_url(scope, query_req);
     let su = req_url(scope, stored_req);
+    let qu_no_frag = strip_fragment(&qu);
+    let su_no_frag = strip_fragment(&su);
     let url_ok = if opts.ignore_search {
-        strip_query(&qu) == strip_query(&su)
+        strip_query(qu_no_frag) == strip_query(su_no_frag)
     } else {
-        qu == su
+        qu_no_frag == su_no_frag
     };
     if !url_ok {
         return false;

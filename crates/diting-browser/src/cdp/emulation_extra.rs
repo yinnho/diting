@@ -304,16 +304,7 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Page.resetNavigationHistory" => {
-            let engine = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.engine_session.clone()
-            };
-            send_command(&engine, |reply| SessionCommand::Page {
-                op: PageOp::ResetNavigationHistory,
-                reply,
-            })
-            .await
-            .map_err(|err| Failure::from(session_msg(err)))?;
+            super::history_meta::reset_navigation_history(hub, session).await?;
             Ok(ack(id, session))
         }
         "Input.dispatchDragEvent" => {
@@ -813,6 +804,283 @@ async fn sync_permissions_to_pages(engines: &[String], map_json: &str) {
     );
     for engine in engines {
         let _ = eval_silent(engine, &js).await;
+    }
+}
+
+pub(super) async fn handle_ua_override(
+    hub: &SharedHub,
+    session: &str,
+    frame_id: &str,
+    engine: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
+    // Capture baseline native Intl (locale, timezone) once before acceptLanguage
+    // changes navigator.language so ICU defaults stay unchanged on subsequent navigations.
+    let (need_capture, has_explicit_locale, has_explicit_tz) = {
+        let guard = hub.lock().await;
+        let need = page_of(&guard, session)
+            .ok()
+            .is_some_and(|p| p.native_intl.is_none());
+        let hl = guard
+            .sessions
+            .values()
+            .any(|s| s.on(frame_id) && s.owns_locale_override);
+        let ht = guard
+            .sessions
+            .values()
+            .any(|s| s.on(frame_id) && s.owns_timezone_override);
+        (need, hl, ht)
+    };
+    if need_capture && !has_explicit_locale && !has_explicit_tz {
+        if let Ok(val) = eval_silent(
+            engine,
+            "({ locale: Intl.NumberFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone })",
+        )
+        .await
+        {
+            if let (Some(loc), Some(tz)) = (
+                val.get("locale").and_then(Value::as_str),
+                val.get("tz").and_then(Value::as_str),
+            ) {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    if page.native_intl.is_none() {
+                        page.native_intl = Some((loc.to_string(), tz.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate parameters first via emulation::emulate_run on effective params.
+    let ua_is_empty = params
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .is_some_and(str::is_empty)
+        && params
+            .get("acceptLanguage")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        && params
+            .get("platform")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty);
+
+    // Run validation on caller's params first if invalid, then pick attachment-order winner.
+    let effective = {
+        let mut guard = hub.lock().await;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            slot.ua_override = if ua_is_empty {
+                None
+            } else {
+                Some(params.clone())
+            };
+        }
+        guard.effective_ua_override(frame_id)
+    };
+
+    // Validate caller's params even if another session wins by attachment order.
+    let _ = super::emulation::emulate_run(engine, method, params).await?;
+    let res = if effective != *params {
+        super::emulation::emulate_run(engine, method, &effective).await?
+    } else {
+        json!({})
+    };
+
+    let (native_intl, explicit_locale, explicit_tz) = {
+        let guard = hub.lock().await;
+        let ni = page_of(&guard, session)
+            .ok()
+            .and_then(|p| p.native_intl.clone());
+        let hl = guard
+            .sessions
+            .values()
+            .any(|s| s.on(frame_id) && s.owns_locale_override);
+        let ht = guard
+            .sessions
+            .values()
+            .any(|s| s.on(frame_id) && s.owns_timezone_override);
+        (ni, hl, ht)
+    };
+    let effective_has_lang = effective
+        .get("acceptLanguage")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if let Some((base_loc, base_tz)) = native_intl {
+        if !explicit_locale {
+            let loc_arg = if effective_has_lang {
+                json!({ "locale": base_loc })
+            } else {
+                json!({})
+            };
+            let _ = super::emulation::emulate_run(engine, "Emulation.setLocaleOverride", &loc_arg)
+                .await;
+        }
+        if !explicit_tz {
+            let tz_arg = if effective_has_lang {
+                json!({ "timezoneId": base_tz })
+            } else {
+                json!({ "timezoneId": "" })
+            };
+            let _ = super::emulation::emulate_run(engine, "Emulation.setTimezoneOverride", &tz_arg)
+                .await;
+        }
+    }
+    Ok(res)
+}
+
+pub(super) async fn handle_device_metrics(
+    hub: &SharedHub,
+    session: &str,
+    frame_id: &str,
+    engine: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
+    if method == "Emulation.setDeviceMetricsOverride" {
+        let res = super::emulation::emulate_run(engine, method, params).await?;
+        let mut guard = hub.lock().await;
+        guard.next_attach_seq += 1;
+        let seq = guard.next_attach_seq;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            slot.device_metrics = Some((seq, params.clone()));
+        }
+        return Ok(res);
+    }
+    let fallback = {
+        let mut guard = hub.lock().await;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            slot.device_metrics = None;
+        }
+        guard.effective_device_metrics(frame_id)
+    };
+    match fallback {
+        Some(prev) => {
+            super::emulation::emulate_run(engine, "Emulation.setDeviceMetricsOverride", &prev).await
+        }
+        None => super::emulation::emulate_run(engine, method, params).await,
+    }
+}
+
+pub(super) async fn handle_network_session_op(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    use super::params::{boolean, kinds, optional_integer, Kind};
+    match method {
+        "Network.enable" => {
+            kinds(
+                params,
+                &[
+                    ("maxTotalBufferSize", Kind::Integer),
+                    ("maxResourceBufferSize", Kind::Integer),
+                    ("maxPostDataSize", Kind::Integer),
+                ],
+            )?;
+            let max_total = optional_integer(params, "maxTotalBufferSize")?;
+            let max_res = optional_integer(params, "maxResourceBufferSize")?;
+            let (engine, blocked_urls, cache_disabled) = {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.network_on = true;
+                    slot.max_total_buffer_size = max_total;
+                    slot.max_resource_buffer_size = max_res;
+                }
+                let info = page_of(&guard, session)
+                    .ok()
+                    .map(|p| (p.engine_session.clone(), p.target_id.clone()));
+                match info {
+                    Some((eng, tid)) => (
+                        Some(eng),
+                        Some(guard.effective_blocked_urls(&tid)),
+                        Some(guard.effective_cache_disabled(&tid)),
+                    ),
+                    None => (None, None, None),
+                }
+            };
+            if let Some(engine) = engine {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::FetchParserMedia { enabled: true },
+                    reply,
+                })
+                .await;
+                if let Some(urls) = blocked_urls {
+                    let _ = send_command(&engine, |reply| SessionCommand::Page {
+                        op: PageOp::BlockedUrls { urls },
+                        reply,
+                    })
+                    .await;
+                }
+                if let Some(disabled) = cache_disabled {
+                    let _ = super::emulation::page_run(
+                        &engine,
+                        "Network.setCacheDisabled",
+                        &json!({ "cacheDisabled": disabled }),
+                    )
+                    .await;
+                }
+            }
+            Ok(ack(id, session))
+        }
+        "Network.disable" => {
+            let sync_net = {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.network_on = false;
+                    slot.max_total_buffer_size = None;
+                    slot.max_resource_buffer_size = None;
+                    if let Ok(mut seen) = slot.network_seen_ids.lock() {
+                        seen.clear();
+                    }
+                }
+                page_of(&guard, session)
+                    .ok()
+                    .map(|p| (p.engine_session.clone(), p.target_id.clone()))
+                    .map(|(eng, tid)| {
+                        (
+                            eng,
+                            guard.effective_blocked_urls(&tid),
+                            guard.effective_cache_disabled(&tid),
+                        )
+                    })
+            };
+            if let Some((engine, urls, disabled)) = sync_net {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::BlockedUrls { urls },
+                    reply,
+                })
+                .await;
+                let _ = super::emulation::page_run(
+                    &engine,
+                    "Network.setCacheDisabled",
+                    &json!({ "cacheDisabled": disabled }),
+                )
+                .await;
+            }
+            Ok(ack(id, session))
+        }
+        "Network.setCacheDisabled" => {
+            let disabled = boolean(params, "cacheDisabled")?;
+            let (engine, effective) = {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.cache_disabled = disabled;
+                }
+                let page = page_of(&guard, session)?;
+                let eng = page.engine_session.clone();
+                let tid = page.target_id.clone();
+                (eng, guard.effective_cache_disabled(&tid))
+            };
+            let body =
+                super::emulation::page_run(&engine, method, &json!({ "cacheDisabled": effective }))
+                    .await?;
+            Ok(Out::from_frames(vec![ok(id, Some(session), body)]))
+        }
+        _ => Err(Failure::NotFound(method.to_string())),
     }
 }
 

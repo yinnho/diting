@@ -457,7 +457,11 @@ async fn set_discover(
 ) -> Result<Out, Failure> {
     let discover = boolean(params, "discover")?;
     let mut hub = hub.lock().await;
-    if let Some(slot) = hub.clients.get_mut(&client) {
+    if let Some(sid) = session {
+        if let Some(slot) = hub.sessions.get_mut(sid) {
+            slot.discover = discover;
+        }
+    } else if let Some(slot) = hub.clients.get_mut(&client) {
         slot.discover = discover;
     }
     let mut out = Out::default();
@@ -744,12 +748,16 @@ async fn create_target(
             id: base_ctx,
             name: None,
             frame_id: None,
+            owner_session: None,
         }],
         child_frames: Vec::new(),
         bindings: std::collections::HashMap::new(),
         init_scripts: Vec::new(),
         init_worlds: Vec::new(),
+        init_world_scripts: Vec::new(),
+        native_intl: None,
         history_id_base: super::hub::alloc_history_id_base(),
+        history_meta: super::history_meta::HistoryMeta::default(),
         compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
         object_frames: std::collections::HashMap::new(),
@@ -783,23 +791,12 @@ async fn create_target(
     let mut hub = hub.lock().await;
     let committed_real_url = !page.url.is_empty() && page.url != "about:blank";
     let info = info_of(&hub, &page);
-    let discoverers: Vec<u64> = hub
-        .clients
-        .iter()
-        .filter(|(_, slot)| slot.discover)
-        .map(|(cid, _)| *cid)
-        .collect();
-    for watcher in &discoverers {
-        let level = if *watcher == client {
-            session.map(str::to_string)
-        } else {
-            None
-        };
+    for to in hub.discover_targets() {
         super::deliver(
             &hub,
             &mut out,
             client,
-            (*watcher, level.clone()),
+            to.clone(),
             "Target.targetCreated",
             json!({ "targetInfo": info }),
         );
@@ -808,7 +805,7 @@ async fn create_target(
                 &hub,
                 &mut out,
                 client,
-                (*watcher, level),
+                to,
                 "Target.targetInfoChanged",
                 json!({ "targetInfo": info }),
             );
@@ -1353,6 +1350,7 @@ pub(super) async fn runtime_enable(
     let worlds = if turned_on {
         page.worlds
             .iter()
+            .filter(|w| w.owner_session.as_deref().is_none_or(|o| o == session))
             .map(|world| {
                 event(
                     Some(session),
@@ -1394,87 +1392,7 @@ pub(super) async fn runtime_disable(
     Ok(super::ack(id, session))
 }
 
-/// `Page.createIsolatedWorld`. The engine runs one realm: the world is a
-/// name and a context id, which is what Playwright needs of it.
-pub(super) async fn create_world(
-    hub: SharedHub,
-    id: &Value,
-    session: &str,
-    params: &Value,
-) -> Result<Out, Failure> {
-    // Every field is read before any value is looked at, as Chrome reads them.
-    let frame = string(params, "frameId")?;
-    let name = optional_string(params, "worldName")?
-        .unwrap_or("")
-        .to_string();
-    kinds(params, &[("grantUniveralAccess", Kind::Bool)])?;
-    let mut hub = hub.lock().await;
-    let local = local_of(&hub, session);
-    let ctx = {
-        let page = page_of_mut(&mut hub, session)?;
-        let is_main = page.target_id == frame;
-        let is_child = !is_main && page.child_frames.iter().any(|f| f.id == frame);
-        if !is_main && !is_child {
-            return Err(invalid("No frame for given id found"));
-        }
-        let ctx = page.next_ctx;
-        page.next_ctx += 1;
-        page.worlds.push(World {
-            id: ctx,
-            name: Some(name),
-            frame_id: is_child.then(|| frame.to_string()),
-        });
-        ctx
-    };
-    let mut out = Out::default();
-    {
-        let page = page_of(&hub, session)?;
-        let created = page.worlds.last().map(|world| context_of(page, world));
-        if let Some(params) = created {
-            to_sessions(
-                &hub,
-                &mut out,
-                local,
-                &page.target_id,
-                |slot| slot.runtime_on,
-                "Runtime.executionContextCreated",
-                || params.clone(),
-            );
-        }
-    }
-    out.frames
-        .push(ok(id, Some(session), json!({ "executionContextId": ctx })));
-    Ok(out)
-}
-
-/// New context ids for the worlds after a navigation, as Chrome mints them.
-/// The names stay.
-pub(super) fn renew_worlds(page: &mut PageSlot) {
-    page.child_frames.clear();
-    page.object_groups.clear();
-    page.object_frames.clear();
-    page.worlds.retain(|world| world.frame_id.is_none());
-    for world in &mut page.worlds {
-        world.id = page.next_ctx;
-        page.next_ctx += 1;
-    }
-    let init_worlds: Vec<String> = page.init_worlds.iter().map(|(_, _, w)| w.clone()).collect();
-    for wn in init_worlds {
-        if !page
-            .worlds
-            .iter()
-            .any(|w| w.frame_id.is_none() && w.name.as_deref() == Some(wn.as_str()))
-        {
-            let id = page.next_ctx;
-            page.next_ctx += 1;
-            page.worlds.push(World {
-                id,
-                name: Some(wn),
-                frame_id: None,
-            });
-        }
-    }
-}
+pub(super) use super::frames::{create_world, renew_worlds};
 
 fn browser_info(target: &str) -> Value {
     json!({

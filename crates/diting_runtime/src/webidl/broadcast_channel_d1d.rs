@@ -563,6 +563,17 @@ pub(super) unsafe extern "C" fn cb_bc_ctor(info: *const FunctionCallbackInfo) {
         let _ = set.add(scope, this.into());
     }
     call_hide_own(scope, global, this.into());
+    let hook_k = v8::String::new(scope, "__diting_onBroadcastOpen").unwrap();
+    if let Some(hook) = global
+        .get(scope, hook_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = hook.call(tc, global.into(), &[this.into()]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
 }
 
 fn bc_fire(
@@ -753,6 +764,26 @@ pub(super) unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallback
             let _ = run_mt.call(scope, global.into(), &[cb.into()]);
         }
     }
+    let hook_k = v8::String::new(scope, "__diting_onBroadcastPost").unwrap();
+    if let Some(hook) = global
+        .get(scope, hook_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let name_v = this
+            .get(scope, nk.into())
+            .unwrap_or_else(|| v8::String::empty(scope).into());
+        let cross_payload = if !used_first {
+            first_clone
+        } else {
+            super::clone_worker_d1h::structured_clone_value(scope, global, first_clone)
+                .unwrap_or(first_clone)
+        };
+        v8::tc_scope!(let tc, scope);
+        let _ = hook.call(tc, global.into(), &[sender_orig, name_v, cross_payload]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_bc_close(info: *const FunctionCallbackInfo) {
@@ -794,6 +825,17 @@ pub(super) unsafe extern "C" fn cb_bc_close(info: *const FunctionCallbackInfo) {
         let _ = set.delete(scope, this.into());
         if set.size() == 0 {
             let _ = reg.delete(scope, bucket_v);
+        }
+    }
+    let hook_k = v8::String::new(scope, "__diting_onBroadcastClose").unwrap();
+    if let Some(hook) = global
+        .get(scope, hook_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = hook.call(tc, global.into(), &[this.into()]);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
 }

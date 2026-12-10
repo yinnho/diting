@@ -67,7 +67,12 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
             var _emit = console.debug.bind(console);\
             var _pfx = {prefix_lit};\
             var _send = function(m, p) {{ _emit(_pfx + JSON.stringify({{ method: m, params: p }})); }};\
-            dom.reg.obs = new MutationObserver(function(records) {{\
+            var _markTreePub = function(sid, n) {{\
+                if (!n) return;\
+                dom.markPub(sid, n, !!(n.childNodes && n.childNodes.length));\
+                if (n.childNodes) {{ for (var ci = 0; ci < n.childNodes.length; ci++) _markTreePub(sid, n.childNodes[ci]); }}\
+            }};\
+            var _process = function(records) {{\
                 for (var i = 0; i < records.length; i++) {{\
                     var rec = records[i];\
                     var t = rec.target;\
@@ -106,24 +111,44 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                         _send('__diting_ws_cdata', {{ nodeId: tid, parentNodeId: parId, previousNodeId: pvId, characterData: newVal, wasWs: wasWs, isWs: isWs, node: desc, __sids: sids, __parSids: parSids }});\
                     }} else if (rec.type === 'childList') {{\
                         if (!sids.length) continue;\
-                        _send('DOM.childNodeCountUpdated', {{ nodeId: tid, childNodeCount: t.childNodes ? t.childNodes.length : 0, __sids: sids }});\
-                        for (var r = 0; r < rec.removedNodes.length; r++) {{\
-                            var rn = rec.removedNodes[r];\
-                            var rid = dom.reg.frontIds.get(rn);\
-                            var rsids = rid ? dom.publishedSids(rn) : [];\
-                            if (rid && rsids.length) _send('DOM.childNodeRemoved', {{ parentNodeId: tid, nodeId: rid, __sids: rsids }});\
+                        var expSids = [], unexpSids = [];\
+                        for (var si = 0; si < sids.length; si++) {{\
+                            if (dom.isExp(sids[si], t)) expSids.push(sids[si]);\
+                            else unexpSids.push(sids[si]);\
                         }}\
-                        for (var a = 0; a < rec.addedNodes.length; a++) {{\
-                            var added = rec.addedNodes[a];\
-                            var prev = added.previousSibling;\
-                            var prevId = prev ? (dom.reg.frontIds.get(prev) || 0) : 0;\
-                            var desc = dom.describeTree(added, {frame_lit}, -1, false, true);\
-                            for (var si = 0; si < sids.length; si++) dom.markPub(sids[si], added, true);\
-                            _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc, __sids: sids }});\
+                        if (unexpSids.length) {{\
+                            _send('DOM.childNodeCountUpdated', {{ nodeId: tid, childNodeCount: t.childNodes ? t.childNodes.length : 0, __sids: unexpSids }});\
+                        }}\
+                        if (expSids.length) {{\
+                            for (var r = 0; r < rec.removedNodes.length; r++) {{\
+                                var rn = rec.removedNodes[r];\
+                                var rid = dom.reg.frontIds.get(rn);\
+                                var rsids = [];\
+                                if (rid) {{\
+                                    for (var ei = 0; ei < expSids.length; ei++) {{\
+                                        if (dom.isPub(expSids[ei], rn)) rsids.push(expSids[ei]);\
+                                    }}\
+                                }}\
+                                if (rid && rsids.length) _send('DOM.childNodeRemoved', {{ parentNodeId: tid, nodeId: rid, __sids: rsids }});\
+                            }}\
+                            for (var a = 0; a < rec.addedNodes.length; a++) {{\
+                                var added = rec.addedNodes[a];\
+                                var prev = added.previousSibling;\
+                                var prevId = prev ? (dom.reg.frontIds.get(prev) || 0) : 0;\
+                                var desc = dom.describeTree(added, {frame_lit}, -1, false, true);\
+                                for (var ei = 0; ei < expSids.length; ei++) _markTreePub(expSids[ei], added);\
+                                _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc, __sids: expSids }});\
+                            }}\
                         }}\
                     }}\
                 }}\
-            }});\
+            }};\
+            dom.reg.flushObs = function() {{\
+                if (!dom.reg.obs) return;\
+                var recs = dom.reg.obs.takeRecords();\
+                if (recs && recs.length) _process(recs);\
+            }};\
+            dom.reg.obs = new MutationObserver(_process);\
             try {{\
                 dom.reg.obs.observe(document, {{ attributes: true, attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true, subtree: true }});\
             }} catch (e) {{}}\
@@ -621,10 +646,12 @@ pub(super) async fn handle(
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType === 1) {{\
                         node.outerHTML = {html_lit};\
+                        if (dom.reg.flushObs) dom.reg.flushObs();\
                         return {{ __next: dom.reg.backendNext }};\
                     }}\
                     if (node.nodeType === 9 && node.documentElement) {{\
                         node.documentElement.outerHTML = {html_lit};\
+                        if (dom.reg.flushObs) dom.reg.flushObs();\
                         return {{ __next: dom.reg.backendNext }};\
                     }}\
                     return {{ __err: 'Node is not an Element' }};\
@@ -666,6 +693,7 @@ pub(super) async fn handle(
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     try {{ node.setAttribute({name_lit}, {val_lit}); }} catch (e) {{ return {{ __err: String(e) }}; }}\
+                    if (dom.reg.flushObs) dom.reg.flushObs();\
                     return {{ __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -695,6 +723,7 @@ pub(super) async fn handle(
                             node.setAttribute(holder.attributes[i].name, holder.attributes[i].value);\
                         }}\
                     }}\
+                    if (dom.reg.flushObs) dom.reg.flushObs();\
                     return {{ __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -713,6 +742,7 @@ pub(super) async fn handle(
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     node.removeAttribute({name_lit});\
+                    if (dom.reg.flushObs) dom.reg.flushObs();\
                     return {{ __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -729,6 +759,7 @@ pub(super) async fn handle(
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (!node.parentNode) return {{ __err: 'Cannot remove detached node' }};\
                     node.parentNode.removeChild(node);\
+                    if (dom.reg.flushObs) dom.reg.flushObs();\
                     return {{ __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -745,7 +776,11 @@ pub(super) async fn handle(
                     var dom = ({NODE_JS})({dom_next});\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
-                    node.nodeValue = {val_lit};\
+                    var nextVal = {val_lit};\
+                    if (node.nodeValue !== nextVal) {{\
+                        node.nodeValue = nextVal;\
+                        if (dom.reg.flushObs) dom.reg.flushObs();\
+                    }}\
                     return {{ __next: dom.reg.backendNext }};\
                 }})()"
             );
@@ -771,7 +806,9 @@ pub(super) async fn handle(
                         while (node.firstChild) rep.appendChild(node.firstChild);\
                         node.parentNode.replaceChild(rep, node);\
                         dom.id(rep);\
-                        return {{ nodeId: dom.frontId(rep), __next: dom.reg.backendNext }};\
+                        var newFid = dom.frontId(rep);\
+                        if (dom.reg.flushObs) dom.reg.flushObs();\
+                        return {{ nodeId: newFid, __next: dom.reg.backendNext }};\
                     }} catch (e) {{ return {{ __err: String(e) }}; }}\
                 }})()"
             );

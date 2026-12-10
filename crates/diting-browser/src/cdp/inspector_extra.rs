@@ -5,7 +5,7 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use super::params::{integer, optional_boolean, optional_integer, optional_string, string};
+use super::params::{integer, optional_boolean, optional_string, string};
 use super::{
     ack, loader_of, new_id, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
 };
@@ -14,8 +14,7 @@ use crate::session::{send_command, SessionCommand};
 pub(super) fn is_handled(method: &str) -> bool {
     matches!(
         method,
-        "DOM.moveTo"
-            | "DOM.highlightNode"
+        "DOM.highlightNode"
             | "DOM.highlightRect"
             | "DOM.hideHighlight"
             | "CSS.getStyleSheetText"
@@ -149,44 +148,6 @@ pub(super) async fn handle_page(
                 .unwrap_or_default()
                 .to_string();
             Ok(Out::from_frames(vec![ok(id, on, json!({ "text": text }))]))
-        }
-        "DOM.moveTo" => {
-            let node_id = integer(params, "nodeId")?;
-            let target_id = integer(params, "targetNodeId")?;
-            let before_id = optional_integer(params, "insertBeforeNodeId")?.unwrap_or(0);
-            let engine = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.engine_session.clone()
-            };
-            let script = format!(
-                r#"(function(){{
-  var dom = globalThis.__diting_cdp_dom;
-  if (!dom || !dom.byFrontId) throw new Error('DOM not initialized');
-  var src = dom.byFrontId({node_id});
-  var dst = dom.byFrontId({target_id});
-  if (!src || !dst) throw new Error('Could not find node with given id');
-  var before = {before_id} > 0 ? dom.byFrontId({before_id}) : null;
-  if (before && before.parentNode === dst) {{
-    dst.insertBefore(src, before);
-  }} else {{
-    dst.appendChild(src);
-  }}
-  return dom.frontId(src);
-}})()"#
-            );
-            let moved = send_command(&engine, |reply| SessionCommand::Eval {
-                script,
-                timeout_ms: None,
-                reply,
-            })
-            .await
-            .map_err(|err| Failure::from(session_msg(err)))?;
-            let out_id = moved.as_i64().unwrap_or(node_id);
-            Ok(Out::from_frames(vec![ok(
-                id,
-                on,
-                json!({ "nodeId": out_id }),
-            )]))
         }
         "Runtime.awaitPromise" => {
             let promise_id = string(params, "promiseObjectId")?.to_string();
@@ -436,36 +397,7 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Autofill.trigger" => {
-            let field_id = integer(params, "fieldId")?;
-            let card = params.get("card").cloned().unwrap_or_else(|| json!({}));
-            let card_json = serde_json::to_string(&card).unwrap_or_else(|_| "{}".to_string());
-            let engine = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.engine_session.clone()
-            };
-            let script = format!(
-                r#"(function(){{
-  var dom = window.__diting_dom;
-  var el = dom && dom.byId ? dom.byId({field_id}) : null;
-  var card = {card_json};
-  if (el && el.tagName === 'INPUT') {{
-    var ac = (el.getAttribute('autocomplete') || el.name || el.id || '').toLowerCase();
-    var val = card.number || card.name || '';
-    if (ac.indexOf('name') >= 0 && card.name) val = card.name;
-    else if ((ac.indexOf('cvc') >= 0 || ac.indexOf('csc') >= 0) && card.cvc) val = card.cvc;
-    else if (ac.indexOf('exp') >= 0 && card.expiryMonth && card.expiryYear) val = card.expiryMonth + '/' + card.expiryYear;
-    el.value = String(val);
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }}
-}})();"#
-            );
-            let _ = send_command(&engine, |reply| SessionCommand::Eval {
-                script,
-                timeout_ms: None,
-                reply,
-            })
-            .await;
+            super::autofill::trigger(&hub, session, params).await?;
             Ok(ack(id, session))
         }
         _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),

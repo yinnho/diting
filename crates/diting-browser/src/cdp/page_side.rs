@@ -105,6 +105,10 @@ fn emit_internal_console(
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
             ) {
+                if method == "__diting_dom_storage" {
+                    super::dom_storage::handle_storage_mutation(hub, local, target, &params, out);
+                    return true;
+                }
                 if super::popup::maybe_handle(hub, target, method, &params) {
                     return true;
                 }

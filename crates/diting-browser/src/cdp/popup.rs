@@ -81,9 +81,31 @@ window.open = function open(url, target, features) {
   };
   var feat = (features === undefined || features === null) ? '' : String(features).toLowerCase();
   var noopener = /(?:^|[,\s])(?:noopener|noreferrer)(?:$|[,\s=])/.test(feat);
+  var openerOrigin = '';
+  var sessionSnapshot = [];
+  try {
+    openerOrigin = String(location.origin || '');
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      for (var si = 0; si < sessionStorage.length; si++) {
+        var sk = sessionStorage.key(si);
+        if (sk !== null) {
+          var sv = sessionStorage.getItem(sk);
+          if (sv !== null) sessionSnapshot.push([String(sk), String(sv)]);
+        }
+      }
+    }
+  } catch (e) {}
   _popups[pid] = handle;
   if (handle.name) _namedPopups[handle.name] = handle;
-  _send('__diting_window_open', { popupId: pid, url: resolved, target: tgt, noopener: noopener, background: false });
+  _send('__diting_window_open', {
+    popupId: pid,
+    url: resolved,
+    target: tgt,
+    noopener: noopener,
+    background: false,
+    openerOrigin: openerOrigin,
+    sessionSnapshot: sessionSnapshot
+  });
   return noopener ? null : handle;
 };
 if (typeof window.addEventListener === 'function') {
@@ -228,6 +250,144 @@ if (typeof EventSource === 'function') {
   _WrappedES.CONNECTING = 0; _WrappedES.OPEN = 1; _WrappedES.CLOSED = 2;
   globalThis.EventSource = _WrappedES;
 }
+try {
+  Object.defineProperty(globalThis, '__diting_onStorageMutation', {
+    configurable: true,
+    writable: true,
+    enumerable: false,
+    value: function(origin, isLocal, key, oldVal, newVal) {
+      _send('__diting_dom_storage', {
+        securityOrigin: origin || (location && location.origin) || '',
+        isLocalStorage: !!isLocal,
+        key: key === undefined ? null : key,
+        oldValue: oldVal === undefined ? null : oldVal,
+        newValue: newVal === undefined ? null : newVal
+      });
+    }
+  });
+} catch (e) {}
+function _applyXmlViewer() {
+  try {
+    var ct = String((document && document.contentType) || '').toLowerCase();
+    if (ct !== 'application/xml' && ct !== 'text/xml') return;
+    if (document.__diting_xml_viewer_done) return;
+    var pre = document.body && document.body.querySelector && document.body.querySelector('pre');
+    if (!pre) return;
+    document.__diting_xml_viewer_done = true;
+    var raw = String(pre.textContent || '');
+    if (typeof XMLDocument === 'function' && XMLDocument.prototype) {
+      Object.setPrototypeOf(document, XMLDocument.prototype);
+    }
+    if (document.documentElement) {
+      Object.defineProperty(document.documentElement, 'nodeName', {
+        configurable: true,
+        get: function() { return String(this.localName || 'html').toLowerCase(); }
+      });
+    }
+    var srcDiv = document.createElement('div');
+    srcDiv.id = 'webkit-xml-viewer-source-xml';
+    srcDiv.setAttribute('style', 'display: none;');
+    try {
+      var parsed = (typeof DOMParser === 'function')
+        ? new DOMParser().parseFromString(raw, 'application/xml')
+        : null;
+      var root = parsed && parsed.documentElement;
+      if (root) {
+        function cloneXml(n) {
+          if (n.nodeType === 1) {
+            var el = document.createElement(String(n.localName || n.tagName || 'node').toLowerCase());
+            if (n.attributes) {
+              for (var ai = 0; ai < n.attributes.length; ai++) {
+                el.setAttribute(n.attributes[ai].name, n.attributes[ai].value);
+              }
+            }
+            if (n.childNodes) {
+              for (var ci = 0; ci < n.childNodes.length; ci++) {
+                var ch = cloneXml(n.childNodes[ci]);
+                if (ch) el.appendChild(ch);
+              }
+            }
+            return el;
+          }
+          if (n.nodeType === 3) return document.createTextNode(n.nodeValue || '');
+          if (n.nodeType === 8) return document.createComment(n.nodeValue || '');
+          return null;
+        }
+        var cloned = cloneXml(root);
+        if (cloned) srcDiv.appendChild(cloned);
+      }
+    } catch (_) {}
+    var hdr = document.createElement('div');
+    hdr.className = 'header';
+    var sp = document.createElement('span');
+    sp.textContent = 'This XML file does not appear to have any style information associated with it. The document tree is shown below.';
+    hdr.appendChild(sp);
+    var pp = document.createElement('div');
+    pp.className = 'pretty-print';
+    pp.textContent = raw;
+    while (document.body.firstChild) document.body.removeChild(document.body.firstChild);
+    document.body.appendChild(srcDiv);
+    document.body.appendChild(hdr);
+    document.body.appendChild(pp);
+  } catch (e) {}
+}
+_applyXmlViewer();
+try {
+  var _bcs = new Set();
+  Object.defineProperty(globalThis, '__diting_onBroadcastOpen', {
+    configurable: true, writable: true, enumerable: false,
+    value: function(ch) { if (ch) _bcs.add(ch); }
+  });
+  Object.defineProperty(globalThis, '__diting_onBroadcastClose', {
+    configurable: true, writable: true, enumerable: false,
+    value: function(ch) { if (ch) _bcs.delete(ch); }
+  });
+  Object.defineProperty(globalThis, '__diting_onBroadcastPost', {
+    configurable: true, writable: true, enumerable: false,
+    value: function(origin, name, data) {
+      try {
+        _send('__diting_bc_post', {
+          origin: String(origin || (location && location.origin) || ''),
+          name: String(name || ''),
+          payload: JSON.stringify(data)
+        });
+      } catch (_) {}
+    }
+  });
+  Object.defineProperty(globalThis, '__diting_deliverBroadcast', {
+    configurable: true, writable: true, enumerable: false,
+    value: function(origin, name, payloadJson) {
+      var data;
+      try { data = JSON.parse(payloadJson); } catch (_) { return; }
+      _bcs.forEach(function(ch) {
+        if (!ch || ch._closed || ch.name !== name) return;
+        var chOrig = String(ch._origin || (location && location.origin) || '');
+        if (origin && chOrig && chOrig !== origin) return;
+        try {
+          ch.dispatchEvent(new MessageEvent('message', { data: data, origin: origin }));
+        } catch (_) {}
+      });
+    }
+  });
+} catch (e) {}
+if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+  document.addEventListener('DOMContentLoaded', _applyXmlViewer);
+  document.addEventListener('load', function(ev) {
+    var t = ev && ev.target;
+    if (!t || t.tagName !== 'IFRAME') return;
+    try {
+      var cw = t.contentWindow;
+      var live = globalThis.__diting_live_bindings;
+      if (cw && live) {
+        for (var bn in live) {
+          if (Object.prototype.hasOwnProperty.call(live, bn) && typeof cw[bn] !== 'function') {
+            cw[bn] = live[bn];
+          }
+        }
+      }
+    } catch (_) {}
+  }, true);
+}
 })();"#;
 
 pub(super) fn hook_js() -> String {
@@ -291,9 +451,53 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .get("background")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let opener_origin = params
+                .get("openerOrigin")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let session_snapshot: Vec<(String, String)> = params
+                .get("sessionSnapshot")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            let k = pair.first()?.as_str()?;
+                            let v = pair.get(1)?.as_str()?;
+                            Some((k.to_string(), v.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             tokio::spawn(async move {
-                open_popup_target(shared, tid, popup_id, url, noopener, background).await;
+                open_popup_target(
+                    shared,
+                    tid,
+                    popup_id,
+                    url,
+                    noopener,
+                    background,
+                    opener_origin,
+                    session_snapshot,
+                )
+                .await;
             });
+            true
+        }
+        "__diting_popup_session_seeded" => {
+            let engine = hub.pages.get(target_id).map(|p| p.engine_session.clone());
+            if let Some(engine) = engine {
+                tokio::spawn(async move {
+                    let _ = send_command(&engine, |reply| SessionCommand::Page {
+                        op: crate::session::PageOp::RemoveInitScript {
+                            identifier: "__diting_popup_session_seed".to_string(),
+                        },
+                        reply,
+                    })
+                    .await;
+                });
+            }
             true
         }
         "__diting_popup_nav" => {
@@ -346,11 +550,68 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             }
             true
         }
+        "__diting_bc_post" => {
+            let origin = params
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let payload = params
+                .get("payload")
+                .and_then(Value::as_str)
+                .unwrap_or("null")
+                .to_string();
+            if let Some((owner, context)) = hub
+                .pages
+                .get(target_id)
+                .map(|p| (p.owner, p.context.clone()))
+            {
+                let peers: Vec<String> = hub
+                    .pages
+                    .values()
+                    .filter(|p| {
+                        p.target_id != target_id
+                            && p.owner == owner
+                            && p.context == context
+                            && !origin.is_empty()
+                            && super::security_origin(&p.url) == origin
+                    })
+                    .map(|p| p.engine_session.clone())
+                    .collect();
+                if !peers.is_empty() {
+                    tokio::spawn(async move {
+                        let o_lit =
+                            serde_json::to_string(&origin).unwrap_or_else(|_| "\"\"".into());
+                        let n_lit = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into());
+                        let p_lit =
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
+                        let js = format!(
+                            "if (typeof globalThis.__diting_deliverBroadcast === 'function') globalThis.__diting_deliverBroadcast({o_lit}, {n_lit}, {p_lit});"
+                        );
+                        for eng in peers {
+                            let _ = send_command(&eng, |reply| SessionCommand::Eval {
+                                script: js.clone(),
+                                timeout_ms: Some(1500),
+                                reply,
+                            })
+                            .await;
+                        }
+                    });
+                }
+            }
+            true
+        }
         "__diting_popup_postmsg" => true,
         _ => false,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_popup_target(
     hub: SharedHub,
     opener_target_id: String,
@@ -358,6 +619,8 @@ async fn open_popup_target(
     url: String,
     noopener: bool,
     background: bool,
+    opener_origin: String,
+    session_snapshot: Vec<(String, String)>,
 ) {
     let Some((owner, context, base_ctx, context_jar)) = ({
         let mut guard = hub.lock().await;
@@ -412,6 +675,36 @@ async fn open_popup_target(
         reply,
     })
     .await;
+    if !opener_origin.is_empty() && !session_snapshot.is_empty() {
+        let orig_lit = serde_json::to_string(&opener_origin).unwrap_or_else(|_| "\"\"".into());
+        let entries_lit = serde_json::to_string(&session_snapshot).unwrap_or_else(|_| "[]".into());
+        let pfx_lit = serde_json::to_string(CDP_EVENT_PREFIX).unwrap_or_else(|_| "\"\"".into());
+        let seed_src = format!(
+            "(function(){{\
+                try {{\
+                    if (location.origin !== {orig_lit}) return;\
+                    if (globalThis.__diting_popup_session_done) return;\
+                    globalThis.__diting_popup_session_done = true;\
+                    var entries = {entries_lit};\
+                    for (var i = 0; i < entries.length; i++) {{\
+                        if (sessionStorage.getItem(entries[i][0]) === null) {{\
+                            sessionStorage.setItem(entries[i][0], entries[i][1]);\
+                        }}\
+                    }}\
+                    console.debug({pfx_lit} + JSON.stringify({{ method: '__diting_popup_session_seeded', params: {{}} }}));\
+                }} catch (e) {{}}\
+            }})();"
+        );
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::AddInitScript {
+                identifier: "__diting_popup_session_seed".to_string(),
+                source: seed_src,
+                run_immediately: false,
+            },
+            reply,
+        })
+        .await;
+    }
 
     let want_nav = !url.is_empty() && url != "about:blank";
     let child_target_id = new_id();
@@ -440,12 +733,16 @@ async fn open_popup_target(
             id: base_ctx,
             name: None,
             frame_id: None,
+            owner_session: None,
         }],
         child_frames: Vec::new(),
         bindings: std::collections::HashMap::new(),
         init_scripts: Vec::new(),
         init_worlds: Vec::new(),
+        init_world_scripts: Vec::new(),
+        native_intl: None,
         history_id_base: super::hub::alloc_history_id_base(),
+        history_meta: super::history_meta::HistoryMeta::default(),
         compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
         object_frames: std::collections::HashMap::new(),
@@ -518,18 +815,12 @@ async fn open_popup_target(
                 child_target_id.clone(),
             );
         }
-        let watchers: Vec<u64> = guard
-            .clients
-            .iter()
-            .filter(|(_, s)| s.discover)
-            .map(|(cid, _)| *cid)
-            .collect();
-        for watcher in watchers {
+        for to in guard.discover_targets() {
             super::deliver(
                 &guard,
                 &mut out,
                 0,
-                (watcher, None),
+                to,
                 "Target.targetCreated",
                 json!({ "targetInfo": info }),
             );

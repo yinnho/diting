@@ -68,11 +68,172 @@ fn object_create<'s>(
     Local::<v8::Object>::try_from(v).ok()
 }
 
-fn mk_val<'s>(
+fn is_color_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "color"
+            | "background-color"
+            | "fill"
+            | "stroke"
+            | "flood-color"
+            | "lighting-color"
+            | "stop-color"
+            | "caret-color"
+            | "accent-color"
+            | "outline-color"
+            | "column-rule-color"
+            | "text-decoration-color"
+            | "text-emphasis-color"
+            | "text-fill-color"
+            | "text-stroke-color"
+    ) || prop.ends_with("-color")
+}
+
+fn parse_css_unit_val(s: &str) -> Option<(f64, &'static str)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    let num: f64 = s[..i].parse().ok()?;
+    if !num.is_finite() {
+        return None;
+    }
+    let rest = &s[i..];
+    if rest.is_empty() {
+        return Some((num, "number"));
+    }
+    if rest == "%" {
+        return Some((num, "percent"));
+    }
+    let unit = match rest.to_ascii_lowercase().as_str() {
+        "px" => "px",
+        "em" => "em",
+        "rem" => "rem",
+        "vh" => "vh",
+        "vw" => "vw",
+        "vmin" => "vmin",
+        "vmax" => "vmax",
+        "cm" => "cm",
+        "mm" => "mm",
+        "in" => "in",
+        "pt" => "pt",
+        "pc" => "pc",
+        "q" => "q",
+        "ch" => "ch",
+        "ex" => "ex",
+        "deg" => "deg",
+        "rad" => "rad",
+        "grad" => "grad",
+        "turn" => "turn",
+        "s" => "s",
+        "ms" => "ms",
+        "hz" => "hz",
+        "khz" => "khz",
+        "dpi" => "dpi",
+        "dpcm" => "dpcm",
+        "dppx" => "dppx",
+        "fr" => "fr",
+        _ => return None,
+    };
+    Some((num, unit))
+}
+
+fn is_css_keyword(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.starts_with("--") {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '-' || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn mk_typed_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sctx: Local<v8::Array>,
+    prop: Option<&str>,
     s: Local<v8::Value>,
+    is_computed: bool,
 ) -> Option<Local<'s, v8::Value>> {
+    if is_computed {
+        let raw = s.to_rust_string_lossy(scope);
+        let trimmed = raw.trim();
+        let prop_lc = prop.map(str::to_ascii_lowercase).unwrap_or_default();
+        if !trimmed.is_empty() && !is_color_prop(&prop_lc) {
+            let global = scope.get_current_context().global(scope);
+            if let Some((num, unit)) = parse_css_unit_val(trimmed) {
+                let uk = v8::String::new(scope, "CSSUnitValue").unwrap();
+                if let Some(ctor) = global
+                    .get(scope, uk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let nv = v8::Number::new(scope, num);
+                    let uv = v8::String::new(scope, unit).unwrap();
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(inst) = ctor.new_instance(tc, &[nv.into(), uv.into()]) {
+                        if !tc.has_caught() {
+                            return Some(inst.into());
+                        }
+                        tc.reset();
+                    }
+                }
+            } else if is_css_keyword(trimmed) {
+                let kk = v8::String::new(scope, "CSSKeywordValue").unwrap();
+                if let Some(ctor) = global
+                    .get(scope, kk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let sv = v8::String::new(scope, trimmed).unwrap();
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(inst) = ctor.new_instance(tc, &[sv.into()]) {
+                        if !tc.has_caught() {
+                            return Some(inst.into());
+                        }
+                        tc.reset();
+                    }
+                }
+            }
+        }
+    }
     let proto = ctx_obj(scope, sctx, 0)?;
     let val_slots = ctx_obj(scope, sctx, 1)?;
     let obj = object_create(scope, proto)?;
@@ -80,11 +241,67 @@ fn mk_val<'s>(
     Some(obj.into())
 }
 
+fn fill_computed_map(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, map: Local<v8::Map>) {
+    let global = scope.get_current_context().global(scope);
+    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
+    let Some(gcs_fn) = global
+        .get(scope, gcs_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(cs) = gcs_fn
+        .call(scope, global.into(), &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let lk = v8::String::new(scope, "length").unwrap();
+    let gpv_k = v8::String::new(scope, "getPropertyValue").unwrap();
+    let len = cs
+        .get(scope, lk.into())
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let gpv_fn = cs
+        .get(scope, gpv_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    map.clear();
+    for i in 0..len {
+        let Some(prop) = cs.get_index(scope, i) else {
+            continue;
+        };
+        let val = gpv_fn
+            .and_then(|f| f.call(scope, cs.into(), &[prop]))
+            .unwrap_or_else(|| v8::String::empty(scope).into());
+        let _ = map.set(scope, prop, val);
+    }
+}
+
+fn get_computed_prop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<v8::Object>,
+    prop: Local<v8::String>,
+) -> Option<Local<'s, v8::Value>> {
+    let global = scope.get_current_context().global(scope);
+    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
+    let gcs_fn = Local::<v8::Function>::try_from(global.get(scope, gcs_k.into())?).ok()?;
+    let cs =
+        Local::<v8::Object>::try_from(gcs_fn.call(scope, global.into(), &[el.into()])?).ok()?;
+    let gpv_k = v8::String::new(scope, "getPropertyValue").unwrap();
+    let gpv_fn = Local::<v8::Function>::try_from(cs.get(scope, gpv_k.into())?).ok()?;
+    let val = gpv_fn.call(scope, cs.into(), &[prop.into()])?;
+    if val.to_rust_string_lossy(scope).is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
 fn get_inst_data<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sctx: Local<v8::Array>,
     this: Local<v8::Value>,
-) -> Option<(Option<Local<'s, v8::Object>>, Local<'s, v8::Map>)> {
+) -> Option<(Option<Local<'s, v8::Object>>, Local<'s, v8::Map>, bool)> {
     let inst_wm = ctx_obj(scope, sctx, 2)?;
     let d = wm_get(scope, inst_wm, this).and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let Some(d) = d else {
@@ -93,13 +310,17 @@ fn get_inst_data<'s>(
     };
     let ek = v8::String::new(scope, "el").unwrap();
     let mk = v8::String::new(scope, "map").unwrap();
+    let ck = v8::String::new(scope, "computed").unwrap();
     let el = d
         .get(scope, ek.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let map = d
         .get(scope, mk.into())
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
-    Some((el, map))
+    let is_computed = d
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    Some((el, map, is_computed))
 }
 
 fn norm_key<'s>(
@@ -220,38 +441,18 @@ pub(crate) fn stylemap_computed_for<'s>(
             return Some(m);
         }
     }
-    let global = scope.get_current_context().global(scope);
-    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
-    let gcs_fn = Local::<v8::Function>::try_from(global.get(scope, gcs_k.into())?).ok()?;
-    let cs =
-        Local::<v8::Object>::try_from(gcs_fn.call(scope, global.into(), &[el.into()])?).ok()?;
-    let lk = v8::String::new(scope, "length").unwrap();
-    let gpv_k = v8::String::new(scope, "getPropertyValue").unwrap();
-    let len = cs
-        .get(scope, lk.into())
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let gpv_fn = cs
-        .get(scope, gpv_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
     let map = v8::Map::new(scope);
-    for i in 0..len {
-        let Some(prop) = cs.get_index(scope, i) else {
-            continue;
-        };
-        let val = gpv_fn
-            .and_then(|f| f.call(scope, cs.into(), &[prop]))
-            .unwrap_or_else(|| v8::String::empty(scope).into());
-        let _ = map.set(scope, prop, val);
-    }
+    fill_computed_map(scope, el, map);
     let ro_proto = ctx_obj(scope, sctx, 5)?;
     let m = object_create(scope, ro_proto)?;
     let slot = v8::Object::new(scope);
     let ek = v8::String::new(scope, "el").unwrap();
     let mk = v8::String::new(scope, "map").unwrap();
-    let nv = v8::null(scope);
-    slot.set(scope, ek.into(), nv.into());
+    let ck = v8::String::new(scope, "computed").unwrap();
+    let tv = v8::Boolean::new(scope, true);
+    slot.set(scope, ek.into(), el.into());
     slot.set(scope, mk.into(), map.into());
+    slot.set(scope, ck.into(), tv.into());
     let inst_wm = ctx_obj(scope, sctx, 2)?;
     wm_set(scope, inst_wm, m.into(), slot.into());
     wm_set(scope, comp_cache, el.into(), m.into());
@@ -312,9 +513,14 @@ unsafe extern "C" fn cb_ro_size(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
+    if is_computed {
+        if let Some(el_obj) = el {
+            fill_computed_map(scope, el_obj, map);
+        }
+    }
     ReturnValue::from_function_callback_info(info)
         .set(v8::Integer::new_from_unsigned(scope, map.size() as u32).into());
 }
@@ -329,17 +535,23 @@ unsafe extern "C" fn cb_ro_get(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
     let Some(k) = norm_key(scope, map, args.get(0)) else {
         return;
     };
-    let out = match map.get(scope, k.into()) {
-        Some(v) if !v.is_undefined() => {
-            mk_val(scope, sctx, v).unwrap_or_else(|| v8::null(scope).into())
-        }
-        _ => v8::null(scope).into(),
+    let k_str = k.to_rust_string_lossy(scope);
+    let val = if is_computed {
+        el.and_then(|el_obj| get_computed_prop(scope, el_obj, k))
+            .or_else(|| map.get(scope, k.into()).filter(|v| !v.is_undefined()))
+    } else {
+        map.get(scope, k.into()).filter(|v| !v.is_undefined())
+    };
+    let out = match val {
+        Some(v) => mk_typed_val(scope, sctx, Some(&k_str), v, is_computed)
+            .unwrap_or_else(|| v8::null(scope).into()),
+        None => v8::null(scope).into(),
     };
     ReturnValue::from_function_callback_info(info).set(out);
 }
@@ -354,21 +566,28 @@ unsafe extern "C" fn cb_ro_get_all(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
     let Some(k) = norm_key(scope, map, args.get(0)) else {
         return;
     };
-    let out: Local<v8::Value> = match map.get(scope, k.into()) {
-        Some(v) if !v.is_undefined() => {
+    let k_str = k.to_rust_string_lossy(scope);
+    let val = if is_computed {
+        el.and_then(|el_obj| get_computed_prop(scope, el_obj, k))
+            .or_else(|| map.get(scope, k.into()).filter(|v| !v.is_undefined()))
+    } else {
+        map.get(scope, k.into()).filter(|v| !v.is_undefined())
+    };
+    let out: Local<v8::Value> = match val {
+        Some(v) => {
             let arr = v8::Array::new(scope, 1);
-            if let Some(mv) = mk_val(scope, sctx, v) {
+            if let Some(mv) = mk_typed_val(scope, sctx, Some(&k_str), v, is_computed) {
                 arr.set_index(scope, 0, mv);
             }
             arr.into()
         }
-        _ => v8::null(scope).into(),
+        None => v8::null(scope).into(),
     };
     ReturnValue::from_function_callback_info(info).set(out);
 }
@@ -383,13 +602,19 @@ unsafe extern "C" fn cb_ro_has(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
     let Some(k) = norm_key(scope, map, args.get(0)) else {
         return;
     };
-    let hit = map.has(scope, k.into()) == Some(true);
+    let hit = if is_computed {
+        el.and_then(|el_obj| get_computed_prop(scope, el_obj, k))
+            .is_some()
+            || map.has(scope, k.into()) == Some(true)
+    } else {
+        map.has(scope, k.into()) == Some(true)
+    };
     ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, hit).into());
 }
 
@@ -403,9 +628,14 @@ unsafe extern "C" fn cb_ro_entries(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
+    if is_computed {
+        if let Some(el_obj) = el {
+            fill_computed_map(scope, el_obj, map);
+        }
+    }
     let flat = map.as_array(scope);
     let pairs = flat.length() / 2;
     let out = v8::Array::new(scope, pairs as i32);
@@ -416,9 +646,10 @@ unsafe extern "C" fn cb_ro_entries(info: *const FunctionCallbackInfo) {
         let Some(v) = flat.get_index(scope, i * 2 + 1) else {
             continue;
         };
+        let ks = k.to_rust_string_lossy(scope);
         let pair = v8::Array::new(scope, 2);
         pair.set_index(scope, 0, k);
-        if let Some(mv) = mk_val(scope, sctx, v) {
+        if let Some(mv) = mk_typed_val(scope, sctx, Some(&ks), v, is_computed) {
             pair.set_index(scope, 1, mv);
         }
         out.set_index(scope, i, pair.into());
@@ -436,9 +667,14 @@ unsafe extern "C" fn cb_ro_for_each(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
+    if is_computed {
+        if let Some(el_obj) = el {
+            fill_computed_map(scope, el_obj, map);
+        }
+    }
     let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
         fail(scope, "callback is not a function", None);
         return;
@@ -453,7 +689,8 @@ unsafe extern "C" fn cb_ro_for_each(info: *const FunctionCallbackInfo) {
         let Some(v) = flat.get_index(scope, i * 2 + 1) else {
             continue;
         };
-        let Some(mv) = mk_val(scope, sctx, v) else {
+        let ks = k.to_rust_string_lossy(scope);
+        let Some(mv) = mk_typed_val(scope, sctx, Some(&ks), v, is_computed) else {
             return;
         };
         let sz: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, map.size() as u32).into();
@@ -473,9 +710,14 @@ unsafe extern "C" fn cb_ro_keys(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
+    if is_computed {
+        if let Some(el_obj) = el {
+            fill_computed_map(scope, el_obj, map);
+        }
+    }
     let flat = map.as_array(scope);
     let pairs = flat.length() / 2;
     let out = v8::Array::new(scope, pairs as i32);
@@ -497,15 +739,24 @@ unsafe extern "C" fn cb_ro_values(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((_el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
+    if is_computed {
+        if let Some(el_obj) = el {
+            fill_computed_map(scope, el_obj, map);
+        }
+    }
     let flat = map.as_array(scope);
     let pairs = flat.length() / 2;
     let out = v8::Array::new(scope, pairs as i32);
     for i in 0..pairs {
+        let Some(k) = flat.get_index(scope, i * 2) else {
+            continue;
+        };
+        let ks = k.to_rust_string_lossy(scope);
         if let Some(v) = flat.get_index(scope, i * 2 + 1) {
-            if let Some(mv) = mk_val(scope, sctx, v) {
+            if let Some(mv) = mk_typed_val(scope, sctx, Some(&ks), v, is_computed) {
                 out.set_index(scope, i, mv);
             }
         }
@@ -534,7 +785,7 @@ unsafe extern "C" fn cb_mp_mutate(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Some((el, map)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, _is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
         return;
     };
     match op {

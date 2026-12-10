@@ -24,6 +24,9 @@ pub(super) struct DetachCleanup {
     >,
     pub blocked_urls: Option<Vec<String>>,
     pub extra_headers: Option<HashMap<String, String>>,
+    pub cache_disabled: Option<bool>,
+    pub ua_override: Option<serde_json::Value>,
+    pub device_metrics: Option<Option<serde_json::Value>>,
 }
 
 use serde_json::json;
@@ -64,7 +67,53 @@ pub(super) async fn apply_detach_cleanups(cleanups: Vec<DetachCleanup>) {
             .await;
         }
         for bname in c.remove_bindings {
-            let _ = bname;
+            if let Ok(lit) = serde_json::to_string(&bname) {
+                let js = format!("if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{lit}];");
+                let _ = crate::session::send_command(&c.engine, |reply| {
+                    crate::session::SessionCommand::Eval {
+                        script: js,
+                        timeout_ms: Some(1500),
+                        reply,
+                    }
+                })
+                .await;
+            }
+        }
+        if let Some(disabled) = c.cache_disabled {
+            let _ = super::emulation::page_run(
+                &c.engine,
+                "Network.setCacheDisabled",
+                &json!({ "cacheDisabled": disabled }),
+            )
+            .await;
+        }
+        if let Some(ua_params) = c.ua_override {
+            let _ = super::emulation::emulate_run(
+                &c.engine,
+                "Emulation.setUserAgentOverride",
+                &ua_params,
+            )
+            .await;
+        }
+        if let Some(metrics_opt) = c.device_metrics {
+            let _ = match metrics_opt {
+                Some(params) => {
+                    super::emulation::emulate_run(
+                        &c.engine,
+                        "Emulation.setDeviceMetricsOverride",
+                        &params,
+                    )
+                    .await
+                }
+                None => {
+                    super::emulation::emulate_run(
+                        &c.engine,
+                        "Emulation.clearDeviceMetricsOverride",
+                        &json!({}),
+                    )
+                    .await
+                }
+            };
         }
         if let Some(urls) = c.blocked_urls {
             let _ = crate::session::send_command(&c.engine, |reply| {
@@ -131,7 +180,7 @@ pub(super) async fn handle_page_registry_op(
         let world_name = params::optional_string(params, "worldName")?
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let (local_id, engine_id) = {
+        let (local_id, engine_id, is_world_script) = {
             let mut guard = hub.lock().await;
             let slot = guard
                 .sessions
@@ -140,8 +189,20 @@ pub(super) async fn handle_page_registry_op(
             let lid = slot.next_init_script_id.to_string();
             slot.next_init_script_id += 1;
             let eid = format!("{session}:{lid}");
+            let is_world = world_name.is_some();
             if let Ok(page) = page_of_mut(&mut guard, session) {
-                if !source.is_empty() {
+                if let Some(wn) = world_name {
+                    page.init_worlds
+                        .push((session.to_string(), lid.clone(), wn.clone()));
+                    if !source.is_empty() {
+                        page.init_world_scripts.push((
+                            session.to_string(),
+                            lid.clone(),
+                            wn,
+                            source.to_string(),
+                        ));
+                    }
+                } else if !source.is_empty() {
                     page.init_scripts.push((
                         session.to_string(),
                         lid.clone(),
@@ -149,29 +210,27 @@ pub(super) async fn handle_page_registry_op(
                         source.to_string(),
                     ));
                 }
-                if let Some(wn) = world_name {
-                    page.init_worlds
-                        .push((session.to_string(), lid.clone(), wn));
-                }
             }
-            (lid, eid)
+            (lid, eid, is_world)
         };
-        let unique_source = format!("{source}\n//# diting-init-id={engine_id}");
-        send_command(engine, |reply| SessionCommand::Page {
-            op: PageOp::AddInitScript {
-                identifier: engine_id,
-                source: unique_source,
-                run_immediately,
-            },
-            reply,
-        })
-        .await
-        .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        if !is_world_script {
+            let unique_source = format!("{source}\n//# diting-init-id={engine_id}");
+            send_command(engine, |reply| SessionCommand::Page {
+                op: PageOp::AddInitScript {
+                    identifier: engine_id,
+                    source: unique_source,
+                    run_immediately,
+                },
+                reply,
+            })
+            .await
+            .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        }
         return Ok(json!({ "identifier": local_id }));
     }
     if method == "Page.removeScriptToEvaluateOnNewDocument" {
         let ident = params::string(params, "identifier")?;
-        let engine_id = {
+        let (found_eng, had_world) = {
             let mut guard = hub.lock().await;
             let page = page_of_mut(&mut guard, session)?;
             let found_eng = page
@@ -183,7 +242,10 @@ pub(super) async fn handle_page_registry_op(
                 let before = page.init_worlds.len();
                 page.init_worlds
                     .retain(|(owner, lid, _)| !(owner == session && lid == ident));
-                page.init_worlds.len() < before
+                let before_s = page.init_world_scripts.len();
+                page.init_world_scripts
+                    .retain(|(owner, lid, _, _)| !(owner == session && lid == ident));
+                page.init_worlds.len() < before || page.init_world_scripts.len() < before_s
             };
             let still_has_scripts = page
                 .init_scripts
@@ -198,18 +260,20 @@ pub(super) async fn handle_page_registry_op(
                     slot.next_init_script_id = 1;
                 }
             }
-            found_eng.or_else(|| had_world.then(|| format!("{session}:{ident}")))
+            (found_eng, had_world)
         };
-        let Some(engine_id) = engine_id else {
+        if found_eng.is_none() && !had_world {
             return Err(Failure::from("Script not found"));
-        };
-        let _ = send_command(engine, |reply| SessionCommand::Page {
-            op: PageOp::RemoveInitScript {
-                identifier: engine_id,
-            },
-            reply,
-        })
-        .await;
+        }
+        if let Some(engine_id) = found_eng {
+            let _ = send_command(engine, |reply| SessionCommand::Page {
+                op: PageOp::RemoveInitScript {
+                    identifier: engine_id,
+                },
+                reply,
+            })
+            .await;
+        }
         return Ok(json!({}));
     }
     if method == "Network.setBlockedURLs" {
@@ -263,6 +327,7 @@ pub(super) async fn handle_page_registry_op(
 #[derive(Default)]
 pub(super) struct Hub {
     pub(super) next_client: u64,
+    pub(super) next_attach_seq: u64,
     pub(super) next_page_ctx_base: i64,
     pub(super) clients: HashMap<u64, ClientSlot>,
     pub(super) pages: HashMap<String, PageSlot>,
@@ -369,8 +434,14 @@ pub(super) struct PageSlot {
     pub(super) init_scripts: Vec<(String, String, String, String)>,
     /// `(owner_session, local_id, world_name)`.
     pub(super) init_worlds: Vec<(String, String, String)>,
+    /// `(owner_session, local_id, world_name, source)` for `worldName` init scripts.
+    pub(super) init_world_scripts: Vec<(String, String, String, String)>,
+    /// Baseline native `(locale, timezone)` captured before `setUserAgentOverride`
+    /// pins `acceptLanguage`, so ICU defaults stay unchanged without explicit override.
+    pub(super) native_intl: Option<(String, String)>,
     /// Target-local base offset for `Page.getNavigationHistory` entry IDs.
     pub(super) history_id_base: i64,
+    pub(super) history_meta: super::history_meta::HistoryMeta,
     pub(super) compiled_scripts: HashMap<String, String>,
     pub(super) object_groups: HashMap<String, Vec<String>>,
     pub(super) object_frames: HashMap<String, String>,
@@ -416,6 +487,8 @@ pub(super) struct World {
     pub(super) name: Option<String>,
     /// `None` is the main frame (`page.target_id`). `Some` is a child iframe.
     pub(super) frame_id: Option<String>,
+    /// `Some(session_id)` for session-owned isolated worlds; `None` for shared/default worlds.
+    pub(super) owner_session: Option<String>,
 }
 
 /// What a session is attached to. A browser session gets a target id of its
@@ -463,6 +536,9 @@ pub(super) struct SessionSlot {
     pub(super) fetch_on: bool,
     /// `DOM.enable` / `DOM.getDocument`: this session hears `DOM.*` events.
     pub(super) dom_on: bool,
+    pub(super) dom_storage_on: bool,
+    pub(super) cache_disabled: bool,
+    pub(super) discover: bool,
     pub(super) log_on: bool,
     pub(super) audits_on: bool,
     pub(super) debugger_on: bool,
@@ -474,6 +550,9 @@ pub(super) struct SessionSlot {
     /// ownership flags so detaching restores page defaults.
     pub(super) owns_locale_override: bool,
     pub(super) owns_timezone_override: bool,
+    pub(super) attach_seq: u64,
+    pub(super) ua_override: Option<serde_json::Value>,
+    pub(super) device_metrics: Option<(u64, serde_json::Value)>,
     /// `Network.enable` response-body cache limits for this session.
     pub(super) max_resource_buffer_size: Option<i64>,
     pub(super) max_total_buffer_size: Option<i64>,
@@ -539,6 +618,9 @@ impl SessionSlot {
             network_on: false,
             fetch_on: false,
             dom_on: false,
+            dom_storage_on: false,
+            cache_disabled: false,
+            discover: false,
             log_on: false,
             audits_on: false,
             debugger_on: false,
@@ -546,6 +628,9 @@ impl SessionSlot {
             waiting_for_debugger: false,
             owns_locale_override: false,
             owns_timezone_override: false,
+            attach_seq: 0,
+            ua_override: None,
+            device_metrics: None,
             max_resource_buffer_size: None,
             max_total_buffer_size: None,
             dom_whitespace: None,
@@ -696,6 +781,42 @@ impl Hub {
             .unwrap_or((false, false, false))
     }
 
+    /// Every `(client, session_level)` subscribed to `Target.setDiscoverTargets`.
+    pub(super) fn discover_targets(&self) -> Vec<(u64, Option<String>)> {
+        let mut out: Vec<(u64, Option<String>)> = self
+            .clients
+            .iter()
+            .filter(|(_, slot)| slot.discover)
+            .map(|(cid, _)| (*cid, None))
+            .collect();
+        for slot in self.sessions.values() {
+            if slot.discover {
+                out.push((slot.client, self.level(Some(slot.id.as_str()))));
+            }
+        }
+        out
+    }
+
+    /// Effective `Network.setCacheDisabled` state for `target`: OR across
+    /// enabled Network sessions attached to that target.
+    pub(super) fn effective_cache_disabled(&self, target: &str) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.on(target) && s.network_on && s.cache_disabled)
+    }
+
+    /// Effective `Emulation.setUserAgentOverride` params for `target`: latest
+    /// attached session with an override wins; empty UA clears when none remain.
+    pub(super) fn effective_ua_override(&self, target: &str) -> serde_json::Value {
+        self.sessions
+            .values()
+            .filter(|s| s.on(target))
+            .filter_map(|s| s.ua_override.as_ref().map(|u| (s.attach_seq, u)))
+            .max_by_key(|(seq, _)| *seq)
+            .map(|(_, u)| u.clone())
+            .unwrap_or_else(|| json!({ "userAgent": "" }))
+    }
+
     /// The level a session's own events are written on: its socket, and the
     /// session — except a page websocket's root level, which is the socket's.
     pub(super) fn level(&self, session: Option<&str>) -> Option<String> {
@@ -757,6 +878,8 @@ impl Hub {
             false,
         );
         slot.waiting_for_debugger = waiting;
+        self.next_attach_seq += 1;
+        slot.attach_seq = self.next_attach_seq;
         let id = slot.id.clone();
         self.sessions.insert(id.clone(), slot);
         // The session is in when the page is described: it says `attached`.
@@ -877,6 +1000,15 @@ impl Hub {
         }
     }
 
+    pub(super) fn effective_device_metrics(&self, target_id: &str) -> Option<serde_json::Value> {
+        self.sessions
+            .values()
+            .filter(|s| s.on(target_id))
+            .filter_map(|s| s.device_metrics.as_ref().map(|(seq, v)| (*seq, v)))
+            .max_by_key(|(seq, _)| *seq)
+            .map(|(_, v)| v.clone())
+    }
+
     pub(super) fn effective_blocked_urls(&self, target_id: &str) -> Vec<String> {
         let mut union = Vec::new();
         for slot in self.sessions.values() {
@@ -986,6 +1118,21 @@ impl Hub {
             } else {
                 None
             };
+            let cache_disabled = if gone.network_on && gone.cache_disabled {
+                Some(self.effective_cache_disabled(&target))
+            } else {
+                None
+            };
+            let ua_override = if gone.ua_override.is_some() {
+                Some(self.effective_ua_override(&target))
+            } else {
+                None
+            };
+            let device_metrics = if gone.device_metrics.is_some() {
+                Some(self.effective_device_metrics(&target))
+            } else {
+                None
+            };
             let mut remove_init_scripts = Vec::new();
             let mut disarm_fetch = false;
             let mut pending_fetch = None;
@@ -1004,6 +1151,10 @@ impl Hub {
                     }
                 });
                 page.init_worlds.retain(|(owner, _, _)| owner != &gone.id);
+                page.init_world_scripts
+                    .retain(|(owner, _, _, _)| owner != &gone.id);
+                page.worlds
+                    .retain(|w| w.owner_session.as_deref() != Some(gone.id.as_str()));
                 for bname in &remove_bindings {
                     let bident = format!("__binding:{bname}");
                     page.bindings.remove(bname);
@@ -1026,6 +1177,9 @@ impl Hub {
                 || disarm_fetch
                 || blocked_urls.is_some()
                 || extra_headers.is_some()
+                || cache_disabled.is_some()
+                || ua_override.is_some()
+                || device_metrics.is_some()
             {
                 cleanups.push(DetachCleanup {
                     engine,
@@ -1037,6 +1191,9 @@ impl Hub {
                     pending_fetch,
                     blocked_urls,
                     extra_headers,
+                    cache_disabled,
+                    ua_override,
+                    device_metrics,
                 });
             }
         }
@@ -1114,20 +1271,13 @@ impl Hub {
                     json!({ "sessionId": slot.id, "targetId": wire_tid }),
                 );
             }
-            // Every socket that asked to discover targets hears it go, not
-            // only the one that made the page.
-            let watchers: Vec<u64> = self
-                .clients
-                .iter()
-                .filter(|(_, slot)| slot.discover)
-                .map(|(id, _)| *id)
-                .collect();
-            for watcher in watchers {
+            // Every socket or browser session that asked to discover targets hears it go.
+            for to in self.discover_targets() {
                 deliver(
                     self,
                     out,
                     local,
-                    (watcher, None),
+                    to.clone(),
                     "Target.targetInfoChanged",
                     json!({ "targetInfo": info_of(self, &page) }),
                 );
@@ -1135,7 +1285,7 @@ impl Hub {
                     self,
                     out,
                     local,
-                    (watcher, None),
+                    to,
                     "Target.targetDestroyed",
                     json!({ "targetId": page.target_id }),
                 );

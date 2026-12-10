@@ -354,6 +354,23 @@ pub(super) fn storage_notify(
     let n_val = opt_s(tc, new_val);
     let url_v: Local<v8::Value> = v8::String::new(tc, &url_str).unwrap().into();
 
+    let cb_k = v8::String::new(tc, "__diting_onStorageMutation").unwrap();
+    if let Some(cb) = global
+        .get(tc, cb_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let origin_s = source_ident
+            .as_ref()
+            .map(|(orig, _)| orig.as_str())
+            .unwrap_or("");
+        let orig_v: Local<v8::Value> = v8::String::new(tc, origin_s).unwrap().into();
+        let loc_v: Local<v8::Value> = v8::Boolean::new(tc, persistent).into();
+        let _ = cb.call(tc, global.into(), &[orig_v, loc_v, k_val, o_val, n_val]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+
     let sek = v8::String::new(tc, "StorageEvent").unwrap();
     let Some(se_ctor) = global
         .get(tc, sek.into())

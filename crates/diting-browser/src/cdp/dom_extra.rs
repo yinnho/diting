@@ -3,16 +3,45 @@
 
 use serde_json::{json, Value};
 
-use super::params::{boolean, integer};
-use super::runtime::{engine_failure, value_of, words, NODE_JS, VERDICT};
-use super::{ok, page_of, session_msg, Failure, Out, SharedHub};
+use super::params::{boolean, integer, optional_integer};
+use super::runtime::{engine_failure, side_value, value_of, words, NODE_JS, VERDICT};
+use super::{
+    local_of, ok, page_of, page_of_mut, session_msg, side_frames, Failure, Out, SharedHub,
+};
 use crate::session::{send_command, SessionCommand};
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "DOM.setNodeStackTracesEnabled" | "DOM.getNodeStackTraces"
+        "DOM.setNodeStackTracesEnabled" | "DOM.getNodeStackTraces" | "DOM.moveTo"
     )
+}
+
+/// Synchronously drain any pending `MutationObserver` DOM mutation records on
+/// `engine` so `DOM.*` mutation events always precede the response to a
+/// `Runtime.evaluate` or `Runtime.callFunctionOn` command.
+pub(super) async fn flush_dom_mutations(
+    hub: &SharedHub,
+    engine: &str,
+    local: u64,
+    session: &str,
+    params: &Value,
+    out: &mut Out,
+) {
+    let Ok((_, _, calls, write_nav)) = send_command(engine, |reply| SessionCommand::EvalRemote {
+        script: "(function(){ var d = globalThis.__diting_cdp_dom; if (d && d.reg && typeof d.reg.flushObs === 'function') d.reg.flushObs(); })()".to_string(),
+        await_promise: false,
+        return_by_value: true,
+        timeout_ms: Some(1500),
+        reply,
+    })
+    .await else {
+        return;
+    };
+    if let Some(side) = side_value(calls, write_nav, params) {
+        let mut guard = hub.lock().await;
+        side_frames(&mut guard, local, session, &side, out);
+    }
 }
 
 const STACK_HOOK_JS: &str = r#"(function(){
@@ -168,6 +197,76 @@ pub(super) async fn handle(
                 return Err(Failure::from("Could not find node with given id"));
             }
             Ok(Out::from_frames(vec![ok(id, Some(session), val)]))
+        }
+        "DOM.moveTo" => {
+            let node_id = integer(params, "nodeId")?;
+            let target_id = integer(params, "targetNodeId")?;
+            let insert_before = optional_integer(params, "insertBeforeNodeId")?;
+            let (local, dom_gen) = {
+                let guard = hub.lock().await;
+                let local = local_of(&guard, session);
+                let dom_gen = guard.sessions.get(session).map(|s| s.dom_gen).unwrap_or(1);
+                (local, dom_gen)
+            };
+            let skey = format!("{session}:{dom_gen}");
+            let skey_lit = serde_json::to_string(&skey).unwrap_or_else(|_| "\"\"".into());
+            let before_lit = insert_before
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let script = format!(
+                "(function(){{\
+                    var dom = ({NODE_JS})({dom_next});\
+                    var node = dom.byFrontId({node_id}, {skey_lit});\
+                    var target = dom.byFrontId({target_id}, {skey_lit});\
+                    if (!node || !target) return {{ {VERDICT}: 'noFront' }};\
+                    var before = {before_lit} !== null ? dom.byFrontId({before_lit}, {skey_lit}) : null;\
+                    if ({before_lit} !== null && !before) return {{ {VERDICT}: 'noFront' }};\
+                    try {{\
+                        if (node.parentNode) node.parentNode.removeChild(node);\
+                        target.insertBefore(node, before);\
+                        dom.id(node);\
+                        var newFid = dom.frontId(node);\
+                        if (dom.reg.flushObs) dom.reg.flushObs();\
+                        return {{ nodeId: newFid, __next: dom.reg.backendNext }};\
+                    }} catch (e) {{ return {{ __err: String(e) }}; }}\
+                }})()"
+            );
+            let (outcome, _, calls, write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let mut val = value_of(&outcome).map_err(words)?;
+            if let Some(next_id) = val
+                .as_object_mut()
+                .and_then(|o| o.remove("__next"))
+                .and_then(|v| v.as_i64())
+            {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    if next_id > page.dom_next {
+                        page.dom_next = next_id;
+                    }
+                }
+            }
+            if let Some(err) = val.get("__err").and_then(Value::as_str) {
+                return Err(Failure::from(err.to_string()));
+            }
+            if val.get(VERDICT).and_then(Value::as_str) == Some("noFront") {
+                return Err(Failure::from("Could not find node with given id"));
+            }
+            let mut out = Out::default();
+            if let Some(side) = side_value(calls, write_nav, params) {
+                let mut guard = hub.lock().await;
+                side_frames(&mut guard, local, session, &side, &mut out);
+            }
+            out.frames.push(ok(id, Some(session), val));
+            Ok(out)
         }
         _ => Err(Failure::NotFound(method.to_string())),
     }
