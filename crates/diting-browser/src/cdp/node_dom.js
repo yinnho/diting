@@ -461,7 +461,7 @@
                 }
                 if (pierce && node.tagName === 'IFRAME') {
                     try {
-                        var fdoc = node.contentDocument || node._iframeDoc;
+                        var fdoc = node.contentDocument;
                         if (fdoc) {
                             out.contentDocument = dom.describeTree(fdoc, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs, sid);
                         }
@@ -543,7 +543,7 @@
                 }
                 if (node.tagName === 'IFRAME') {
                     try {
-                        var fdoc = (forceFrameDoc && forceFrameDoc.frame === node) ? forceFrameDoc.doc : (node.contentDocument || node._iframeDoc);
+                        var fdoc = (forceFrameDoc && forceFrameDoc.frame === node) ? forceFrameDoc.doc : node.contentDocument;
                         if (fdoc && ((forceFrameDoc && forceFrameDoc.frame === node) || dom.isPub(sid, fdoc))) {
                             desc.contentDocument = dom.describePreserving(fdoc, null, includeWs, sid, null);
                         }
