@@ -142,6 +142,26 @@ fn new_empty_snapshot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Obj
     snap
 }
 
+pub(super) fn refresh_rendered_for_ctx(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+) {
+    let el = ctx
+        .get_index(scope, 0)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let pseudo_opt = ctx
+        .get_index(scope, 2)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    if let Some(snapshot) = ctx
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        refresh_rendered(scope, global, el, pseudo_opt.as_deref(), snapshot);
+    }
+}
+
 fn refresh_rendered(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

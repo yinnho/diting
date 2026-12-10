@@ -172,6 +172,11 @@ pub(crate) fn cors_unsafe_request_header_names(
     let mut safelist_value_size = 0usize;
 
     for (name, value) in headers {
+        // `Origin` is a browser-generated CORS header, never an author header
+        // to be authorized via `Access-Control-Request-Headers`.
+        if name.eq_ignore_ascii_case("origin") {
+            continue;
+        }
         if is_cors_safelisted_request_header(name, value) {
             safelist_value_size = safelist_value_size.saturating_add(value.len());
         } else {

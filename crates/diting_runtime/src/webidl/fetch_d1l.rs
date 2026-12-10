@@ -372,6 +372,9 @@ fn continue_network_fetch<'s>(
         let one = v8_str(scope, "1");
         set_prop(scope, hdr_obj, "__diting_body_b64", one.into());
     }
+    if let Some(sh) = get_prop(scope, init, "__diting_sw_hop").filter(|v| v.is_string()) {
+        set_prop(scope, hdr_obj, "__diting_sw_hop", sh);
+    }
     let hdrs_json =
         v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
 

@@ -714,6 +714,18 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
         if let Some(wm) =
             get_prop(scope, global, "_glAttrs").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
+            let iw = get_prop(scope, this, "width")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(300)
+                .clamp(0, 16384);
+            let ih = get_prop(scope, this, "height")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(150)
+                .clamp(0, 16384);
+            let iwv = v8::Integer::new(scope, iw);
+            let ihv = v8::Integer::new(scope, ih);
+            set_prop(scope, attrs_out, "_initVpW", iwv.into());
+            set_prop(scope, attrs_out, "_initVpH", ihv.into());
             wm_set(scope, wm, base.into(), attrs_out.into());
         }
         let nv = v8_str(scope, ctx_norm);

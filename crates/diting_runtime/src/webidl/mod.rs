@@ -157,6 +157,7 @@ pub mod inner_text_d1i;
 pub mod install;
 pub mod intersection_api;
 pub mod intl_date_d1m;
+mod intl_date_helpers_d1m;
 pub mod media_queries_d1l;
 pub mod media_rtc_values;
 pub mod media_source_d1n;

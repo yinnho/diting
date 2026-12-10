@@ -7,9 +7,9 @@
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::computed_style_d1q::{
-    cb_cs_lookup_fn, get_snapshot_obj, lookup_prop, normalize_pseudo_elt,
+    cb_cs_lookup_fn, get_snapshot_obj, lookup_prop, normalize_pseudo_elt, refresh_rendered_for_ctx,
 };
 use super::computed_style_norm_d1q::{
     cb_cs_get_prop_prio, cb_cs_item, cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint,
@@ -18,6 +18,62 @@ use super::computed_style_tables_d1q::COMPUTED_PROPS_KEBAB;
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
+
+pub(super) fn collect_custom_props(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+) -> Vec<String> {
+    refresh_rendered_for_ctx(scope, global, ctx);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |name: String| {
+        if name.starts_with("--") && seen.insert(name.clone()) {
+            out.push(name);
+        }
+    };
+    if let Some(rend) = ctx
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|s| get_prop(scope, s, "rendered"))
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(names) = rend.get_own_property_names(scope, Default::default()) {
+            for i in 0..names.length() {
+                if let Some(k) = names.get_index(scope, i) {
+                    push(k.to_rust_string_lossy(scope));
+                }
+            }
+        }
+    }
+    let pseudo_is_none = ctx.get_index(scope, 2).is_none_or(|v| !v.is_string());
+    if pseudo_is_none {
+        if let Some(target) = ctx
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc, scope);
+            let len = get_prop(tc, target, "length")
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0);
+            for i in 0..len {
+                let iv = v8::Integer::new_from_unsigned(tc, i);
+                if let Some(pv) = call_method(tc, target, "item", &[iv.into()])
+                    .or_else(|| target.get_index(tc, i))
+                {
+                    if pv.is_string() {
+                        push(pv.to_rust_string_lossy(tc));
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    out
+}
 
 pub(super) unsafe extern "C" fn cb_cs_get_prop_val(info: *const FunctionCallbackInfo) {
     cb_cs_lookup_fn(info);
@@ -97,6 +153,7 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
         }
         "item" => {
             if let Some(f) = v8::Function::builder_raw(cb_cs_item)
+                .data(ctx.into())
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope)
             {
@@ -114,9 +171,11 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
             return;
         }
         "length" => {
+            let extra = collect_custom_props(scope, global, ctx).len();
             return rv.set(
-                v8::Integer::new_from_unsigned(scope, COMPUTED_PROPS_KEBAB.len() as u32).into(),
-            )
+                v8::Integer::new_from_unsigned(scope, (COMPUTED_PROPS_KEBAB.len() + extra) as u32)
+                    .into(),
+            );
         }
         "cssText" => return rv.set(v8_str(scope, "").into()),
         "parentRule" => return rv.set_null(),
@@ -125,13 +184,17 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
 
     if !s.is_empty() && !s.contains('.') {
         if let Ok(n) = s.trim().parse::<f64>() {
-            if n.is_finite()
-                && n.fract() == 0.0
-                && n >= 0.0
-                && (n as usize) < COMPUTED_PROPS_KEBAB.len()
-            {
-                rv.set(v8_str(scope, COMPUTED_PROPS_KEBAB[n as usize]).into());
-                return;
+            if n.is_finite() && n.fract() == 0.0 && n >= 0.0 {
+                let idx = n as usize;
+                if let Some(&kv) = COMPUTED_PROPS_KEBAB.get(idx) {
+                    rv.set(v8_str(scope, kv).into());
+                    return;
+                }
+                let custom = collect_custom_props(scope, global, ctx);
+                if let Some(cv) = custom.get(idx - COMPUTED_PROPS_KEBAB.len()) {
+                    rv.set(v8_str(scope, cv).into());
+                    return;
+                }
             }
         }
     }
@@ -152,15 +215,21 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
 
 pub(super) unsafe extern "C" fn cb_cs_px_own_keys(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let custom_n = Local::<v8::Array>::try_from(args.data())
+        .ok()
+        .map(|ctx| collect_custom_props(scope, global, ctx).len() as u32)
+        .unwrap_or(0);
     let list_opt = get_prop(scope, global, "__diting_cssNames")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|cn| get_prop(scope, cn, "list"))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok());
     let extra_n = list_opt.map(|a| a.length()).unwrap_or(0);
-    let base_n = COMPUTED_PROPS_KEBAB.len() as u32;
+    let base_n = COMPUTED_PROPS_KEBAB.len() as u32 + custom_n;
     let out = v8::Array::new(scope, (base_n + extra_n) as i32);
     for i in 0..base_n {
         let sv = v8_str(scope, &i.to_string());
@@ -193,9 +262,17 @@ pub(super) unsafe extern "C" fn cb_cs_px_gopd(info: *const FunctionCallbackInfo)
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_canonical_uint(&s) {
-            if let Some(&kv) = COMPUTED_PROPS_KEBAB.get(idx) {
+            let prop_name: Option<String> = COMPUTED_PROPS_KEBAB
+                .get(idx)
+                .map(|&s| s.to_string())
+                .or_else(|| {
+                    collect_custom_props(scope, global, ctx)
+                        .get(idx - COMPUTED_PROPS_KEBAB.len())
+                        .cloned()
+                });
+            if let Some(kv) = prop_name {
                 let d = v8::Object::new(scope);
-                set_str(scope, d, "value", kv);
+                set_str(scope, d, "value", &kv);
                 set_bool(scope, d, "writable", false);
                 set_bool(scope, d, "enumerable", true);
                 set_bool(scope, d, "configurable", true);
@@ -237,7 +314,12 @@ pub(super) unsafe extern "C" fn cb_cs_px_has(info: *const FunctionCallbackInfo) 
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_canonical_uint(&s) {
-            rv.set_bool(idx < COMPUTED_PROPS_KEBAB.len());
+            let total = COMPUTED_PROPS_KEBAB.len()
+                + Local::<v8::Array>::try_from(args.data())
+                    .ok()
+                    .map(|ctx| collect_custom_props(scope, global, ctx).len())
+                    .unwrap_or(0);
+            rv.set_bool(idx < total);
             return;
         }
         if css_names_has(scope, global, prop) {

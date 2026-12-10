@@ -154,6 +154,37 @@ pub(super) fn gl_x_state<'s>(
     if let Some(qa) = new_global_instance(scope, global, "WeakSet") {
         set_prop(scope, s, "qAct", qa.into());
     }
+    let (mut vp_w, mut vp_h) = (300i32, 150i32);
+    if let Some(attrs) = st_obj(scope, st, ST_ATTRS)
+        .and_then(|m| wm_get(scope, m, base))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(w) = get_prop(scope, attrs, "_initVpW").and_then(|v| v.int32_value(scope)) {
+            vp_w = w.clamp(0, 16384);
+        }
+        if let Some(h) = get_prop(scope, attrs, "_initVpH").and_then(|v| v.int32_value(scope)) {
+            vp_h = h.clamp(0, 16384);
+        }
+    } else if let Some(c) = st_obj(scope, st, ST_CANVAS_MAP)
+        .and_then(|m| wm_get(scope, m, base))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(w) = get_prop(scope, c, "width").and_then(|v| v.int32_value(scope)) {
+            vp_w = w.clamp(0, 16384);
+        }
+        if let Some(h) = get_prop(scope, c, "height").and_then(|v| v.int32_value(scope)) {
+            vp_h = h.clamp(0, 16384);
+        }
+    }
+    let vp_arr = v8::Array::new(scope, 4);
+    let v0 = v8::Integer::new(scope, 0);
+    let vw = v8::Integer::new(scope, vp_w);
+    let vh = v8::Integer::new(scope, vp_h);
+    vp_arr.set_index(scope, 0, v0.into());
+    vp_arr.set_index(scope, 1, v0.into());
+    vp_arr.set_index(scope, 2, vw.into());
+    vp_arr.set_index(scope, 3, vh.into());
+    set_prop(scope, s, "vp", vp_arr.into());
     wm_set(scope, xst, base, s.into());
     Some(s)
 }

@@ -17,6 +17,10 @@ use super::cors::{
 };
 use super::fetch_body_byte_limit;
 use super::fetch_gate::validate_fetch_url;
+use super::fetch_intercept::{
+    apply_sw_initial_hop, filter_hop_custom_headers, maybe_intercept_redirect_hop,
+    prune_redirect_headers, RedirectInterceptState,
+};
 use super::{fetch_referer, select_request_client, FetchCredentials, FETCH_REDIRECT_LIMIT};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use url::Url;
@@ -108,6 +112,11 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) started_unix: f64,
     pub(crate) allow_stream: bool,
     pub(crate) live_stream: Option<super::state::LiveFetchStream>,
+    pub(crate) intercept_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<super::state::InterceptedRequest>>,
+    pub(crate) intercept_row_id: Option<String>,
+    pub(crate) intercept_resource_type: String,
+    pub(crate) sw_initial_hop: Option<(String, u16, String, String)>,
 }
 
 /// Drop-remove a pushed in-flight entry — the walk returns from a dozen
@@ -377,7 +386,9 @@ pub(crate) async fn fetch_url_walk(
         .unwrap_or_else(|| url::Url::parse("about:blank").unwrap());
     let referrer_policy = deps.referrer_policy.clone();
     let referrer_init = deps.referrer_init.clone();
-    let custom_headers = std::mem::take(&mut deps.custom_headers);
+    let mut custom_headers = std::mem::take(&mut deps.custom_headers);
+    let mut intercept_tracker = RedirectInterceptState::default();
+    intercept_tracker.record_hop_headers(&custom_headers);
     let body_bytes = std::mem::take(&mut deps.body_bytes);
     let initial_post_data = if body_bytes.is_empty() {
         None
@@ -565,34 +576,15 @@ pub(crate) async fn fetch_url_walk(
         // Per-hop effective scripted headers: the first hop sends everything
         // as the script shaped it; after a credential-triggering or
         // method-downgrading redirect the stripped subset rides instead.
-        let mut hop_headers: HashMap<String, String> = custom_headers
-            .iter()
-            .filter(|(k, _)| {
-                let lower = k.to_ascii_lowercase();
-                if strip_credentials
-                    && matches!(
-                        lower.as_str(),
-                        "authorization" | "proxy-authorization" | "cookie"
-                    )
-                {
-                    return false;
+        let mut hop_headers =
+            filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
+        if let Some(hc) = http_client.as_ref() {
+            for (k, v) in hc.extra_headers.read().await.iter() {
+                if !header_present(&hop_headers, k) {
+                    hop_headers.insert(k.clone(), v.clone());
                 }
-                if strip_body_headers
-                    && matches!(
-                        lower.as_str(),
-                        "content-type"
-                            | "content-length"
-                            | "content-encoding"
-                            | "content-language"
-                            | "content-location"
-                    )
-                {
-                    return false;
-                }
-                true
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+            }
+        }
 
         // Build the hop's complete browser-default header set ONCE so both the
         // stealth-first hop and the plain wire request send identical headers.
@@ -719,6 +711,7 @@ pub(crate) async fn fetch_url_walk(
         // redirects).
         let stealth_hop = if redirect_mode != "follow"
             || needs_preflight
+            || deps.intercept_tx.is_some()
             || (deps.allow_stream && current_url.starts_with("http://"))
             || (!custom_headers.is_empty() && current_url.starts_with("http://"))
         {
@@ -1056,48 +1049,42 @@ pub(crate) async fn fetch_url_walk(
             current_method = diting_net::wire::Method::GET;
             current_body.clear();
             strip_body_headers = true;
+            intercept_tracker.downgraded_from_body_method = true;
         }
         let redirect_crosses_origin =
             request_origin(next_url.as_str()) != request_origin(&current_url);
         if redirect_crosses_origin {
             strip_credentials = true;
         }
-
         current_url = next_url.to_string();
+        prune_redirect_headers(&mut custom_headers, strip_body_headers, strip_credentials);
 
-        // Fetch §4.4 HTTP-redirect fetch: if a CORS redirect crosses origins
-        // and still requires preflight (non-safelisted method or CORS-unsafe
-        // headers after redirect stripping), send a fresh OPTIONS preflight to
-        // the redirect target before the follow-up hop.
+        if let Some(outcome) = maybe_intercept_redirect_hop(
+            deps,
+            &url,
+            &page_origin,
+            tainted_origin,
+            &mut current_url,
+            &mut current_method,
+            &mut current_body,
+            &mut custom_headers,
+            &mut strip_body_headers,
+            &mut strip_credentials,
+            &mut intercept_tracker,
+            &final_hop_headers,
+            &redirect_hops,
+            &redirect_chain,
+            &initial_post_data,
+        )
+        .await
+        {
+            return Ok(outcome);
+        }
+
+        // Fetch §4.4 HTTP-redirect fetch: re-preflight cross-origin redirects with unsafe method/headers.
         if mode == "cors" && next_is_cross_origin && redirect_crosses_origin {
-            let hop_custom: HashMap<String, String> = custom_headers
-                .iter()
-                .filter(|(k, _)| {
-                    let lower = k.to_ascii_lowercase();
-                    if strip_credentials
-                        && matches!(
-                            lower.as_str(),
-                            "authorization" | "proxy-authorization" | "cookie"
-                        )
-                    {
-                        return false;
-                    }
-                    if strip_body_headers
-                        && matches!(
-                            lower.as_str(),
-                            "content-type"
-                                | "content-length"
-                                | "content-encoding"
-                                | "content-language"
-                                | "content-location"
-                        )
-                    {
-                        return false;
-                    }
-                    true
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let hop_custom =
+                filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
             let hop_unsafe = cors_unsafe_request_header_names(&hop_custom);
             if !is_cors_safelisted_method(&current_method) || !hop_unsafe.is_empty() {
                 let pf_origin = if tainted_origin {
@@ -1422,9 +1409,11 @@ pub(crate) async fn fetch_url_walk(
     // Hand the success network event to the driver (recorded once the walk
     // returns and OpState is reachable again), then fire the passive
     // on_response observers.
+    let (ev_url, ev_method, ev_redirects) =
+        apply_sw_initial_hop(deps.sw_initial_hop.as_ref(), &url, &method, &redirect_hops);
     let network = FetchNetworkEvent {
-        url: url.clone(),
-        method: method.clone(),
+        url: ev_url,
+        method: ev_method,
         status,
         response_headers: resp_headers.clone(),
         request_headers: event_request_headers.clone(),
@@ -1432,7 +1421,7 @@ pub(crate) async fn fetch_url_walk(
         stored_text: stored_text.clone(),
         resp_body_base64: resp_body_base64.clone(),
         final_url: current_url.clone(),
-        redirects: redirect_hops.clone(),
+        redirects: ev_redirects,
         started: deps.started_unix,
         post_data: initial_post_data,
     };

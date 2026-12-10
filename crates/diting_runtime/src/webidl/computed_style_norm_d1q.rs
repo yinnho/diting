@@ -3,7 +3,7 @@
 use super::blob_form_d1e::v8_str;
 use super::computed_style_tables_d1q::{named_color, COMPUTED_PROPS_KEBAB};
 use super::convert::throw_dom_exception;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, ReturnValue};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 fn js_parse_float_prefix(s: &str) -> Option<f64> {
     let t = s.trim_start();
@@ -715,8 +715,19 @@ pub(super) unsafe extern "C" fn cb_cs_item(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX) as usize;
-    let s = COMPUTED_PROPS_KEBAB.get(idx).copied().unwrap_or("");
-    rv.set(v8_str(scope, s).into());
+    if let Some(&s) = COMPUTED_PROPS_KEBAB.get(idx) {
+        rv.set(v8_str(scope, s).into());
+        return;
+    }
+    if let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) {
+        let global = scope.get_current_context().global(scope);
+        let custom = super::computed_style_proxy_d1q::collect_custom_props(scope, global, ctx);
+        if let Some(s) = custom.get(idx.saturating_sub(COMPUTED_PROPS_KEBAB.len())) {
+            rv.set(v8_str(scope, s).into());
+            return;
+        }
+    }
+    rv.set(v8_str(scope, "").into());
 }
 
 pub(super) fn parse_canonical_uint(s: &str) -> Option<usize> {

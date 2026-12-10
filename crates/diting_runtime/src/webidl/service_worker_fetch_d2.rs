@@ -458,12 +458,71 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                     .ok()
                     .and_then(|b| b.join(&loc_s).ok())
                     .map(|u| u.to_string())
-                    .unwrap_or(loc_s);
+                    .unwrap_or_else(|| loc_s.clone());
                 let nuv = v8_str(scope, &next_url);
-                if let Some(follow_p) = call_global(scope, global, "fetch", &[nuv.into()])
+                let orig_method = fctx
+                    .get_index(scope, 5)
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| "GET".to_string());
+                let downgrade = status_num == 303
+                    || (matches!(status_num, 301 | 302)
+                        && orig_method.eq_ignore_ascii_case("POST"));
+                let follow_init = v8::Object::new(scope);
+                let next_method = if downgrade {
+                    "GET"
+                } else {
+                    orig_method.as_str()
+                };
+                let nm_v = v8_str(scope, next_method);
+                set_prop(scope, follow_init, "method", nm_v.into());
+                if let Some(orig_init) = fctx
+                    .get_index(scope, 6)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    let mctx = v8::Array::new(scope, 5);
+                    for k in [
+                        "mode",
+                        "credentials",
+                        "cache",
+                        "redirect",
+                        "referrer",
+                        "referrerPolicy",
+                    ] {
+                        if let Some(v) = get_prop(scope, orig_init, k).filter(|x| !x.is_undefined())
+                        {
+                            set_prop(scope, follow_init, k, v);
+                        }
+                    }
+                    if !downgrade {
+                        if let Some(bv) =
+                            get_prop(scope, orig_init, "body").filter(|x| !x.is_null_or_undefined())
+                        {
+                            set_prop(scope, follow_init, "body", bv);
+                        }
+                        if let Some(hv) =
+                            get_prop(scope, orig_init, "headers").filter(|x| !x.is_undefined())
+                        {
+                            set_prop(scope, follow_init, "headers", hv);
+                        }
+                    }
+                }
+                let sw_hop_obj = v8::Object::new(scope);
+                let ru_v = v8_str(scope, &req_url);
+                let st_v = v8::Integer::new(scope, status_num);
+                let lc_v = v8_str(scope, &loc_s);
+                let om_v = v8_str(scope, &orig_method);
+                set_prop(scope, sw_hop_obj, "url", ru_v.into());
+                set_prop(scope, sw_hop_obj, "status", st_v.into());
+                set_prop(scope, sw_hop_obj, "location", lc_v.into());
+                set_prop(scope, sw_hop_obj, "method", om_v.into());
+                if let Some(sh_v) = v8::json::stringify(scope, sw_hop_obj.into()) {
+                    set_prop(scope, follow_init, "__diting_sw_hop", sh_v.into());
+                }
+                if let Some(follow_p) =
+                    call_global(scope, global, "fetch", &[nuv.into(), follow_init.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let mctx = v8::Array::new(scope, 7);
                     if let Some(v) = fctx.get_index(scope, 0) {
                         mctx.set_index(scope, 0, v);
                     }
@@ -475,6 +534,8 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                     let tr_v = v8::Boolean::new(scope, true);
                     mctx.set_index(scope, 3, rm_v.into());
                     mctx.set_index(scope, 4, tr_v.into());
+                    mctx.set_index(scope, 5, nm_v.into());
+                    mctx.set_index(scope, 6, follow_init.into());
                     if let Some(on_ok) =
                         make_native_fn(scope, cb_sw_fetch_ok, "", 1, Some(mctx.into()))
                     {
@@ -643,7 +704,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let resolved = call_method(scope, pctor, "resolve", &[resp_arg])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
 
-    let fctx = v8::Array::new(scope, 5);
+    let fctx = v8::Array::new(scope, 7);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
     let redir_v = get_prop(scope, init, "redirect")
@@ -656,11 +717,14 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         })
         .unwrap_or_else(|| v8_str(scope, "follow").into());
     let fl_v = v8::Boolean::new(scope, false);
+    let om_v = v8_str(scope, method);
     fctx.set_index(scope, 0, t0_v.into());
     fctx.set_index(scope, 1, uv.into());
     fctx.set_index(scope, 2, init_v.into());
     fctx.set_index(scope, 3, redir_v);
     fctx.set_index(scope, 4, fl_v.into());
+    fctx.set_index(scope, 5, om_v.into());
+    fctx.set_index(scope, 6, init.into());
 
     let on_ok = make_native_fn(scope, cb_sw_fetch_ok, "", 1, Some(fctx.into()))?;
     let on_err = make_native_fn(scope, cb_sw_fetch_err, "", 1, None)?;

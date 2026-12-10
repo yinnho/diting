@@ -111,7 +111,9 @@ async fn sync_xhr_get_populates_status_and_body_inline() {
             "probe": "yes",
             "allHeaders": true,
             "state": 4,
-            "events": 0,
+            // WPT xhr/send-sync-response-event-order.htm: sync send() skips
+            // loadstart/progress and fires readystatechange(4), load, loadend.
+            "events": 3,
         })
     );
 }
@@ -746,9 +748,8 @@ async fn async_xhr_timeout_delivers_rs4_to_property_handlers() {
     assert_eq!(v["status"], serde_json::json!(0));
 }
 
-/// (#116) Chrome parity: sync XHR with a non-zero timeout throws
-/// InvalidAccessError on send() — there is no event-loop turn to fire
-/// the deadline on.
+/// (#116) Chrome parity: setting a non-zero timeout on a sync XHR in a
+/// document throws InvalidAccessError immediately in the setter (WPT xhr/timeout-sync.htm).
 #[allow(clippy::await_holding_lock)] // the env guard must span the await — that's the serialization
 #[tokio::test(flavor = "current_thread")]
 async fn sync_xhr_with_timeout_throws_invalid_access() {
@@ -758,8 +759,7 @@ async fn sync_xhr_with_timeout_throws_invalid_access() {
             r#"() => {
                     const xhr = new XMLHttpRequest();
                     xhr.open('GET', '/x', false);
-                    xhr.timeout = 1;
-                    try { xhr.send(); return { threw: false }; }
+                    try { xhr.timeout = 1; xhr.send(); return { threw: false }; }
                     catch (e) { return { threw: true, name: e.name }; }
                 }"#,
             None,
@@ -990,11 +990,13 @@ async fn xhr_sync_data_url_base64_and_broken() {
                     b.send();
                     const broken = new XMLHttpRequest();
                     broken.open('GET', 'data:text/plain-nocomma', false);
-                    broken.send();
+                    let brokenErr = '';
+                    try { broken.send(); } catch (e) { brokenErr = e.name; }
                     return {
                         status: String(b.status),
                         body: b.responseText,
                         brokenStatus: String(broken.status),
+                        brokenErr,
                     };
                 }"#,
             None,
@@ -1009,6 +1011,7 @@ async fn xhr_sync_data_url_base64_and_broken() {
     assert_eq!(v["status"], serde_json::json!("200"));
     assert_eq!(v["body"], serde_json::json!("XYZZY"));
     assert_eq!(v["brokenStatus"], serde_json::json!("0"));
+    assert_eq!(v["brokenErr"], serde_json::json!("NetworkError"));
 }
 
 /// (#42) blob: URLs read through the createObjectURL registry with the

@@ -4,8 +4,9 @@
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::xhr_d1n::{
-    date_now, decode_body_with_charset, fire_xhr_event, header_ci, lift_slot, perf_now, read_wm,
-    set_ready_state, set_xhr_response_value, throw_dom_exception, xhr_bag,
+    date_now, decode_body_with_charset, fire_xhr_event, fire_xhr_progress_event, header_ci,
+    lift_slot, perf_now, read_wm, set_ready_state, set_xhr_response_value, throw_dom_exception,
+    xhr_bag,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -465,6 +466,7 @@ pub(super) fn apply_local_xhr(
         set_prop(scope, bag, "responseHeaders", eh.into());
         set_prop(scope, xs, "responseText", emp.into());
         set_prop(scope, xs, "response", emp.into());
+        set_prop(scope, xs, "responseURL", emp.into());
         if is_async {
             set_ready_state(scope, global, xhr, 4);
             fire_xhr_event(scope, global, xhr, "error");
@@ -472,6 +474,12 @@ pub(super) fn apply_local_xhr(
         } else {
             let s4 = v8::Integer::new(scope, 4);
             set_prop(scope, xs, "readyState", s4.into());
+            throw_dom_exception(
+                scope,
+                global,
+                &format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."),
+                "NetworkError",
+            );
         }
         return;
     };
@@ -524,8 +532,9 @@ pub(super) fn apply_local_xhr(
         fire_xhr_event(scope, global, xhr, "load");
         fire_xhr_event(scope, global, xhr, "loadend");
     } else {
-        let s4 = v8::Integer::new(scope, 4);
-        set_prop(scope, xs, "readyState", s4.into());
+        set_ready_state(scope, global, xhr, 4);
+        fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, true);
+        fire_xhr_progress_event(scope, global, xhr, "loadend", blen, blen, true);
     }
 }
 
@@ -554,6 +563,18 @@ pub(super) unsafe extern "C" fn cb_xhr_local_apply(info: *const FunctionCallback
         .get_index(scope, 3)
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
+    let expected_seq = cfg
+        .get_index(scope, 4)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let cur_seq = get_prop(scope, bag, "seq")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if cur_seq != expected_seq
+        || get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
     apply_local_xhr(scope, global, xhr, bag, &url, t0);
 }
 
@@ -578,14 +599,24 @@ pub(super) fn send_sync_xhr(
         );
         return;
     }
+    let method_str = get_prop(scope, bag, "method")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "GET".to_string());
+    let ignore_body =
+        method_str.eq_ignore_ascii_case("GET") || method_str.eq_ignore_ascii_case("HEAD");
+    let mut sync_loaded = 0.0_f64;
+    let mut sync_total = 0.0_f64;
+    let mut sync_computable = false;
     let failed = {
         v8::tc_scope!(let tc, scope);
         let hdrs = v8::Object::new(tc);
         let mut body_str = String::new();
+        let mut body_is_string = false;
         let mut blob_bail = false;
-        if !body.is_null_or_undefined() {
+        if !ignore_body && !body.is_null_or_undefined() {
             if body.is_string() {
                 body_str = body.to_rust_string_lossy(tc);
+                body_is_string = true;
             } else if body.is_array_buffer() {
                 if let Some(u8a) = get_prop(tc, global, "Uint8Array")
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -638,17 +669,24 @@ pub(super) fn send_sync_xhr(
                 blob_bail = true;
             } else {
                 body_str = body.to_rust_string_lossy(tc);
+                body_is_string = true;
             }
         }
         if blob_bail {
             return;
         }
+        let mut has_ct = false;
         if let Some(req_hdrs) =
             get_prop(tc, bag, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             if let Some(keys) = req_hdrs.get_own_property_names(tc, Default::default()) {
                 for i in 0..keys.length() {
                     if let Some(k) = keys.get_index(tc, i) {
+                        if k.to_rust_string_lossy(tc)
+                            .eq_ignore_ascii_case("content-type")
+                        {
+                            has_ct = true;
+                        }
                         if let Some(v) = req_hdrs.get(tc, k) {
                             let vs = v.to_rust_string_lossy(tc);
                             let sv = v8_str(tc, &vs);
@@ -657,6 +695,10 @@ pub(super) fn send_sync_xhr(
                     }
                 }
             }
+        }
+        if body_is_string && !has_ct {
+            let ct = v8_str(tc, "text/plain;charset=UTF-8");
+            set_prop(tc, hdrs, "Content-Type", ct.into());
         }
         let bag_inc = get_prop(tc, bag, "incumbentWin")
             .filter(|v| v.is_object() && !v.is_null())
@@ -748,8 +790,20 @@ pub(super) fn send_sync_xhr(
                         .and_then(|u| get_prop(tc, u, "buffer"))
                         .unwrap_or_else(|| bo.into());
                     set_xhr_response_value(tc, global, xhr, xs, text, buf, bo.into());
-                    let s4 = v8::Integer::new(tc, 4);
-                    set_prop(tc, xs, "readyState", s4.into());
+                    sync_loaded = get_prop(tc, bo, "byteLength")
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0);
+                    let status_num = get_prop(tc, p, "status")
+                        .and_then(|v| v.int32_value(tc))
+                        .unwrap_or(0);
+                    if status_num != 204 {
+                        if let Some(cl) = header_ci(tc, raw_rh, "content-length")
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                        {
+                            sync_computable = true;
+                            sync_total = cl;
+                        }
+                    }
                     tc.has_caught()
                 } else {
                     true
@@ -769,7 +823,33 @@ pub(super) fn send_sync_xhr(
         set_prop(scope, bag, "responseHeaders", eh.into());
         set_prop(scope, xs, "responseText", emp.into());
         set_prop(scope, xs, "response", emp.into());
+        set_prop(scope, xs, "responseURL", emp.into());
         set_prop(scope, xs, "readyState", s4.into());
-        throw_dom_exception(scope, global, "A network error occurred.", "NetworkError");
+        throw_dom_exception(
+            scope,
+            global,
+            &format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."),
+            "NetworkError",
+        );
+    } else {
+        set_ready_state(scope, global, xhr, 4);
+        fire_xhr_progress_event(
+            scope,
+            global,
+            xhr,
+            "load",
+            sync_loaded,
+            sync_total,
+            sync_computable,
+        );
+        fire_xhr_progress_event(
+            scope,
+            global,
+            xhr,
+            "loadend",
+            sync_loaded,
+            sync_total,
+            sync_computable,
+        );
     }
 }

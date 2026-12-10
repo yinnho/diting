@@ -246,6 +246,24 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
+            if pname == 0x0BA2 {
+                // GL_VIEWPORT (2978): return a fresh Int32Array copy of context-local viewport.
+                let mut vals = [0.0, 0.0, 300.0, 150.0];
+                if let Some(vp) =
+                    get_prop(scope, xst, "vp").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for (i, slot_v) in vals.iter_mut().enumerate() {
+                        *slot_v = vp
+                            .get_index(scope, i as u32)
+                            .and_then(|v| v.int32_value(scope))
+                            .unwrap_or(0) as f64;
+                    }
+                }
+                if let Some(ta) = new_typed_array(scope, global, "Int32Array", &vals) {
+                    rv.set(ta);
+                    return;
+                }
+            }
             let val = gl_param(scope, global, pname, is_gl2);
             rv.set(val);
         }
@@ -378,6 +396,68 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
             if let Some(comp) = st_obj(scope, st, ST_SH_COMPILED) {
                 ws_add(scope, comp, shader);
             }
+        }
+        7 => {
+            // viewport(x, y, width, height)
+            let iface_name = if is_gl2 {
+                "WebGL2RenderingContext"
+            } else {
+                "WebGLRenderingContext"
+            };
+            let b = gl_base(scope, st, args.this().into());
+            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
+                return;
+            };
+            if !wm_has(scope, cmap, b) {
+                throw_type_error(scope, "Illegal invocation");
+                return;
+            }
+            if args.length() < 4 {
+                let msg = format!(
+                    "Failed to execute 'viewport' on '{iface_name}': 4 arguments required, but only {} present.",
+                    args.length()
+                );
+                throw_type_error(scope, &msg);
+                return;
+            }
+            let mut iv = [0i32; 4];
+            for (i, out) in iv.iter_mut().enumerate() {
+                let Some(n) = args.get(i as i32).to_int32(scope) else {
+                    return;
+                };
+                *out = n.value();
+            }
+            let Some(xst) = gl_x_state(scope, global, st, b) else {
+                return;
+            };
+            if get_prop(scope, xst, "lost")
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if iv[2] < 0 || iv[3] < 0 {
+                let cur_err = get_prop(scope, xst, "err")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if cur_err == 0 {
+                    let ev = v8::Integer::new(scope, 1281);
+                    set_prop(scope, xst, "err", ev.into());
+                }
+                return;
+            }
+            let w = iv[2].min(16384);
+            let h = iv[3].min(16384);
+            let vp_arr = v8::Array::new(scope, 4);
+            let vx = v8::Integer::new(scope, iv[0]);
+            let vy = v8::Integer::new(scope, iv[1]);
+            let vw = v8::Integer::new(scope, w);
+            let vh = v8::Integer::new(scope, h);
+            vp_arr.set_index(scope, 0, vx.into());
+            vp_arr.set_index(scope, 1, vy.into());
+            vp_arr.set_index(scope, 2, vw.into());
+            vp_arr.set_index(scope, 3, vh.into());
+            set_prop(scope, xst, "vp", vp_arr.into());
         }
         _ => {}
     }
@@ -1122,6 +1202,9 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
         }
         if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 4, "readPixels", 7) {
             set_prop(scope, proto, "readPixels", f.into());
+        }
+        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 7, "viewport", 4) {
+            set_prop(scope, proto, "viewport", f.into());
         }
 
         for &m in methods {

@@ -983,10 +983,6 @@ pub(super) fn is_same_origin_with_host(
     if is_sandboxed_opaque(scope, el) {
         return false;
     }
-    let host_origin = page_origin(scope, global, "");
-    if host_origin == "null" {
-        return false;
-    }
     if get_prop(scope, el, "hasAttribute")
         .map(|v| v.is_function())
         .unwrap_or(false)
@@ -1013,6 +1009,10 @@ pub(super) fn is_same_origin_with_host(
     {
         return true;
     }
+    let host_origin = page_origin(scope, global, "");
+    if host_origin == "null" {
+        return false;
+    }
     let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
         return true;
     };
@@ -1032,20 +1032,48 @@ pub(super) fn is_same_origin_frame(
     }
     let inc = active_incumbent_window(scope, global);
     let caller_origin = window_origin(scope, global, inc, "");
+    let host_origin = page_origin(scope, global, "");
+    let caller_is_host_realm = inc.is_none_or(|w| w.strict_equals(global.into()));
+    let inherits_parent_origin = {
+        let has_srcdoc = get_prop(scope, el, "hasAttribute")
+            .map(|v| v.is_function())
+            .unwrap_or(false)
+            && {
+                let sd = v8_str(scope, "srcdoc");
+                call_method(scope, el, "hasAttribute", &[sd.into()])
+                    .map(|v| v.boolean_value(scope))
+                    .unwrap_or(false)
+            };
+        if has_srcdoc {
+            true
+        } else {
+            let frame_url = get_prop(scope, el, "_iframeDoc")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "_url"))
+                .filter(|v| v.boolean_value(scope))
+                .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            frame_url.is_empty()
+                || frame_url == "about:blank"
+                || frame_url == "about:srcdoc"
+                || !frame_url.contains("://")
+        }
+    };
+    if inherits_parent_origin {
+        if caller_origin == "null" {
+            return host_origin == "null"
+                && (caller_is_host_realm
+                    || inc.is_some_and(|w| {
+                        get_prop(scope, w, "frameElement")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
+                    }));
+        }
+        return caller_origin == host_origin;
+    }
     if caller_origin == "null" {
         return false;
-    }
-    if get_prop(scope, el, "hasAttribute")
-        .map(|v| v.is_function())
-        .unwrap_or(false)
-    {
-        let sd = v8_str(scope, "srcdoc");
-        if call_method(scope, el, "hasAttribute", &[sd.into()])
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
-            return caller_origin == page_origin(scope, global, "");
-        }
     }
     let frame_url = get_prop(scope, el, "_iframeDoc")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1054,13 +1082,6 @@ pub(super) fn is_same_origin_frame(
         .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if frame_url.is_empty()
-        || frame_url == "about:blank"
-        || frame_url == "about:srcdoc"
-        || !frame_url.contains("://")
-    {
-        return caller_origin == page_origin(scope, global, "");
-    }
     let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
         return true;
     };
