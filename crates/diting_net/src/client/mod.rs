@@ -11,6 +11,7 @@ use url::Url;
 use crate::cookies::CookieJar;
 
 mod cache;
+mod doc_intercept;
 pub(crate) mod metadata;
 mod observer;
 pub mod policy;
@@ -19,6 +20,7 @@ mod shared_pool;
 mod ssrf;
 mod stealth;
 
+pub use doc_intercept::map_intercept_fail;
 pub use metadata::ResourceType;
 use metadata::{metadata_for, FetchMetadata};
 pub use observer::{

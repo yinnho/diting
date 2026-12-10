@@ -724,90 +724,99 @@ impl Page {
     }
 
     /// Fetch the main document, honoring CDP `Fetch.enable` interception
-    /// (`Fulfill`, `Fail`, and `Continue` url/method/headers/body overrides).
+    /// (`Request`, 401 `Auth`, and `Response` stages across redirect hops).
     pub(super) async fn fetch_document(
         &self,
         url: &url::Url,
     ) -> Result<diting_net::Response, diting_net::NetError> {
-        let mut req_url = url.clone();
-        let mut req_method = diting_net::wire::Method::GET;
-        let mut req_headers: Option<std::collections::HashMap<String, String>> = None;
-        let mut req_body: Option<Vec<u8>> = None;
-        let doc_intercept_id = self.callbacks.mint_intercept_row_id();
+        self.fetch_document_with_method(url, diting_net::wire::Method::GET, None, None)
+            .await
+    }
 
-        if let Some(tx) = &self.intercept_tx {
-            let (resolver, rx) = tokio::sync::oneshot::channel();
-            let mut headers = std::collections::HashMap::new();
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                headers.insert("User-Agent".to_string(), ua.clone());
-            }
-            let request = diting_js::ops::InterceptedRequest {
-                url: url.to_string(),
-                method: "GET".to_string(),
-                headers,
-                post_data: None,
-                resource_type: "Document".to_string(),
-                request_id: doc_intercept_id.clone(),
-                response_status: None,
-                response_headers: None,
-                response_body: None,
-                resolver,
-            };
-            if tx.send(request).is_ok() {
-                let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
-                    Ok(Ok(diting_js::ops::InterceptResolution::Fulfill {
-                        status,
-                        headers,
-                        body,
-                    })) => {
-                        return Ok(diting_net::Response {
-                            url: url.clone(),
+    pub(super) async fn fetch_document_with_method(
+        &self,
+        url: &url::Url,
+        method: diting_net::wire::Method,
+        body: Option<Vec<u8>>,
+        content_type: Option<&str>,
+    ) -> Result<diting_net::Response, diting_net::NetError> {
+        let doc_intercept_id = self.callbacks.mint_intercept_row_id();
+        if let Some(ref proxy_url) = self.proxy_url {
+            let mut req_url = url.clone();
+            let mut req_method = method;
+            let mut req_headers: Option<std::collections::HashMap<String, String>> = None;
+            if let Some(tx) = &self.intercept_tx {
+                let (resolver, rx) = tokio::sync::oneshot::channel();
+                let mut headers = std::collections::HashMap::new();
+                if let Ok(ua) = self.http_client.user_agent.try_read() {
+                    headers.insert("User-Agent".to_string(), ua.clone());
+                }
+                let request = diting_js::ops::InterceptedRequest {
+                    url: url.to_string(),
+                    method: req_method.as_str().to_string(),
+                    headers,
+                    post_data: body.clone(),
+                    resource_type: "Document".to_string(),
+                    request_id: doc_intercept_id.clone(),
+                    response_status: None,
+                    response_headers: None,
+                    response_body: None,
+                    resolver,
+                };
+                if tx.send(request).is_ok() {
+                    let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx)
+                        .await
+                    {
+                        Ok(Ok(diting_js::ops::InterceptResolution::Fulfill {
                             status,
                             headers,
                             body,
-                            redirected_from: Vec::new(),
-                            redirect_hops: Vec::new(),
-                            request_headers: std::collections::HashMap::new(),
-                            from_cache: false,
-                        });
-                    }
-                    Ok(Ok(diting_js::ops::InterceptResolution::Fail { reason })) => {
-                        return Err(map_intercept_fail(&reason));
-                    }
-                    Ok(Ok(diting_js::ops::InterceptResolution::Continue {
-                        url: new_url,
-                        method: new_method,
-                        headers: new_headers,
-                        body: new_body,
-                    })) => {
-                        if let Some(u) = new_url {
-                            let parsed = url::Url::parse(&u).map_err(|e| {
-                                diting_net::NetError::Network(format!(
-                                    "Intercept rewrite to unparseable URL: {e}"
-                                ))
-                            })?;
-                            diting_net::client::validate_url(
-                                &parsed,
-                                self.http_client.allow_private_network,
-                            )?;
-                            req_url = parsed;
+                        })) => {
+                            return Ok(diting_net::Response {
+                                url: url.clone(),
+                                status,
+                                headers,
+                                body,
+                                redirected_from: Vec::new(),
+                                redirect_hops: Vec::new(),
+                                request_headers: std::collections::HashMap::new(),
+                                from_cache: false,
+                            });
                         }
-                        if let Some(m) = new_method {
-                            if let Ok(parsed) = m.parse() {
-                                req_method = parsed;
+                        Ok(Ok(diting_js::ops::InterceptResolution::Fail { reason })) => {
+                            return Err(diting_net::client::map_intercept_fail(&reason));
+                        }
+                        Ok(Ok(diting_js::ops::InterceptResolution::Continue {
+                            url: new_url,
+                            method: new_method,
+                            headers: new_headers,
+                            ..
+                        })) => {
+                            if let Some(u) = new_url {
+                                let parsed = url::Url::parse(&u).map_err(|e| {
+                                    diting_net::NetError::Network(format!(
+                                        "Intercept rewrite to unparseable URL: {e}"
+                                    ))
+                                })?;
+                                diting_net::client::validate_url(
+                                    &parsed,
+                                    self.http_client.allow_private_network,
+                                )?;
+                                req_url = parsed;
                             }
+                            if let Some(m) = new_method {
+                                if let Ok(parsed) = m.parse() {
+                                    req_method = parsed;
+                                }
+                            }
+                            req_headers = new_headers;
                         }
-                        req_headers = new_headers;
-                        req_body = new_body;
+                        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
                     }
-                    // Auth / dropped resolver / timeout: real request below.
-                    Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
                 }
             }
-        }
-        if let Some(ref proxy_url) = self.proxy_url {
             return self
                 .fetch_document_via_proxy(
                     proxy_url,
@@ -824,24 +833,35 @@ impl Page {
         } else {
             Some(staged_referrer.as_str())
         };
-        if req_method != diting_net::wire::Method::GET
-            || req_headers.is_some()
-            || req_body.is_some()
-        {
+        if self.intercept_tx.is_some() {
+            return self
+                .http_client
+                .fetch_document_intercepted(
+                    method,
+                    url,
+                    body,
+                    content_type,
+                    &self.callbacks,
+                    referrer,
+                    &doc_intercept_id,
+                )
+                .await;
+        }
+        if method == diting_net::wire::Method::POST {
             self.http_client
-                .fetch_document_with_overrides(
-                    req_method,
-                    &req_url,
-                    req_body.as_deref(),
-                    req_headers.as_ref(),
+                .post_body_with_content_type_and_callbacks(
+                    url,
+                    body.unwrap_or_default(),
+                    content_type.unwrap_or("application/x-www-form-urlencoded"),
                     Some(&self.callbacks),
+                    diting_net::ResourceType::Document,
                     referrer,
                 )
                 .await
         } else {
             self.http_client
                 .fetch_with_callbacks(
-                    &req_url,
+                    url,
                     Some(&self.callbacks),
                     diting_net::ResourceType::Document,
                     referrer,
@@ -1040,41 +1060,5 @@ fn classify_css_image_error(msg: &str) -> diting_net::NetFailure {
         diting_net::NetFailure::TimedOut
     } else {
         diting_net::NetFailure::Other
-    }
-}
-
-fn map_intercept_fail(reason: &str) -> diting_net::NetError {
-    match reason {
-        "BlockedByClient" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::BlockedByClient,
-            message: "net::ERR_BLOCKED_BY_CLIENT".to_string(),
-        },
-        "Aborted" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::Aborted,
-            message: "net::ERR_ABORTED".to_string(),
-        },
-        "TimedOut" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::TimedOut,
-            message: "net::ERR_TIMED_OUT".to_string(),
-        },
-        "ConnectionRefused" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::ConnectionRefused,
-            message: "net::ERR_CONNECTION_REFUSED".to_string(),
-        },
-        "ConnectionReset" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::ConnectionReset,
-            message: "net::ERR_CONNECTION_RESET".to_string(),
-        },
-        "InternetDisconnected" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::InternetDisconnected,
-            message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
-        },
-        "NameNotResolved" => diting_net::NetError::Transport {
-            kind: diting_net::NetFailure::NameNotResolved,
-            message: "net::ERR_NAME_NOT_RESOLVED".to_string(),
-        },
-        other => {
-            diting_net::NetError::Network(format!("request blocked by client, reason: {other}"))
-        }
     }
 }

@@ -561,51 +561,77 @@ impl Page {
                 from_cache: false,
             })
         } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
-            let staged_referrer = self.facts().referrer();
-            let doc_referrer = if !staged_referrer.is_empty() {
-                Some(staged_referrer)
-            } else {
-                self.url
-                    .as_ref()
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .map(|u| u.to_string())
-                    .or_else(|| Some(url.to_string()))
-            };
             let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
                 .unwrap_or_else(|_| body.as_bytes().to_vec());
             let content_type = format!("multipart/form-data; boundary={boundary}");
-            self.http_client
-                .post_body_with_content_type_and_callbacks(
+            if self.intercept_tx.is_some() {
+                self.fetch_document_with_method(
                     &url,
-                    raw,
-                    &content_type,
-                    Some(&self.callbacks),
-                    diting_net::ResourceType::Document,
-                    doc_referrer.as_deref(),
+                    diting_net::wire::Method::POST,
+                    Some(raw),
+                    Some(&content_type),
                 )
                 .await
-        } else if method == "POST" {
-            // The submitting document initiates the POST: it is both the
-            // Referer (policy-trimmed per hop) and the Origin source.
-            let staged_referrer = self.facts().referrer();
-            let doc_referrer = if !staged_referrer.is_empty() {
-                Some(staged_referrer)
             } else {
-                self.url
-                    .as_ref()
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .map(|u| u.to_string())
-                    .or_else(|| Some(url.to_string()))
+                let staged_referrer = self.facts().referrer();
+                let doc_referrer = if !staged_referrer.is_empty() {
+                    Some(staged_referrer)
+                } else {
+                    self.url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .map(|u| u.to_string())
+                        .or_else(|| Some(url.to_string()))
+                };
+                self.http_client
+                    .post_body_with_content_type_and_callbacks(
+                        &url,
+                        raw,
+                        &content_type,
+                        Some(&self.callbacks),
+                        diting_net::ResourceType::Document,
+                        doc_referrer.as_deref(),
+                    )
+                    .await
+            }
+        } else if method == "POST" || method == "POST_TEXT_PLAIN" {
+            let ct = if method == "POST_TEXT_PLAIN" {
+                "text/plain"
+            } else {
+                "application/x-www-form-urlencoded"
             };
-            self.http_client
-                .post_form_with_callbacks(
+            if self.intercept_tx.is_some() {
+                self.fetch_document_with_method(
                     &url,
-                    body,
-                    Some(&self.callbacks),
-                    diting_net::ResourceType::Document,
-                    doc_referrer.as_deref(),
+                    diting_net::wire::Method::POST,
+                    Some(body.as_bytes().to_vec()),
+                    Some(ct),
                 )
                 .await
+            } else {
+                // The submitting document initiates the POST: it is both the
+                // Referer (policy-trimmed per hop) and the Origin source.
+                let staged_referrer = self.facts().referrer();
+                let doc_referrer = if !staged_referrer.is_empty() {
+                    Some(staged_referrer)
+                } else {
+                    self.url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .map(|u| u.to_string())
+                        .or_else(|| Some(url.to_string()))
+                };
+                self.http_client
+                    .post_body_with_content_type_and_callbacks(
+                        &url,
+                        body.as_bytes().to_vec(),
+                        ct,
+                        Some(&self.callbacks),
+                        diting_net::ResourceType::Document,
+                        doc_referrer.as_deref(),
+                    )
+                    .await
+            }
         } else if matches!(method, "GET" | "GET_REPLACE" | "GET_TRAVERSE")
             && self.prefetched_document.as_ref().is_some_and(|(u, _)| {
                 u == url.as_str() || Url::parse(u).ok().as_ref() == Some(&url)
@@ -621,7 +647,8 @@ impl Page {
         }
         .map_err(|e| {
             self.lifecycle = LifecycleState::Failed;
-            let log_method = if method.starts_with("POST_MULTIPART:") {
+            let log_method = if method.starts_with("POST_MULTIPART:") || method == "POST_TEXT_PLAIN"
+            {
                 "POST"
             } else if matches!(method, "GET_REPLACE" | "GET_TRAVERSE") {
                 "GET"
@@ -662,7 +689,7 @@ impl Page {
         }
         let t_parse = std::time::Instant::now();
 
-        let log_method = if method.starts_with("POST_MULTIPART:") {
+        let log_method = if method.starts_with("POST_MULTIPART:") || method == "POST_TEXT_PLAIN" {
             "POST"
         } else if method.starts_with("DOWNLOAD:")
             || matches!(method, "GET_REPLACE" | "GET_TRAVERSE")
@@ -693,6 +720,11 @@ impl Page {
             &response.request_headers,
             &response.body,
         );
+        if (method == "POST" || method == "POST_TEXT_PLAIN") && !body.is_empty() {
+            if let Some(row) = self.network_events.last_mut() {
+                row.post_data = Some(body.to_string());
+            }
+        }
         if response.from_cache {
             self.mark_last_network_event_from_cache();
         }
@@ -739,6 +771,20 @@ impl Page {
             }
             self.lifecycle = LifecycleState::Loaded;
             return Ok(());
+        }
+
+        if matches!(response.status, 204 | 205) {
+            if let Some(row) = self.network_events.last_mut() {
+                row.failure = Some(diting_net::NetFailure::Aborted);
+            }
+            if let Some(js) = self.js.as_mut() {
+                let _ = js.evaluate("globalThis.__virtualUrl = null;");
+            }
+            self.lifecycle = LifecycleState::Loaded;
+            return Err(PageError::from(diting_net::NetError::Transport {
+                kind: diting_net::NetFailure::Aborted,
+                message: "net::ERR_ABORTED".to_string(),
+            }));
         }
 
         // Honor the response charset: HTTP Content-Type → <meta charset> sniff

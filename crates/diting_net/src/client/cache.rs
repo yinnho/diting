@@ -246,6 +246,14 @@ impl HttpCache {
         self.maybe_store_with_req(url, req_headers, &cached);
         cached.from_cache = true;
         cached
+            .request_headers
+            .insert("__diting_raw_status".to_string(), "304".to_string());
+        if let Ok(raw_json) = serde_json::to_string(not_modified_headers) {
+            cached
+                .request_headers
+                .insert("__diting_raw_resp_headers".to_string(), raw_json);
+        }
+        cached
     }
 }
 
@@ -736,15 +744,26 @@ mod tests {
         let merged =
             cache.fulfill_not_modified(u_reval, Some(&req_en), cached, &nm_hdrs, req_en.clone());
         assert!(merged.from_cache);
+        assert_eq!(
+            merged
+                .request_headers
+                .get("__diting_raw_status")
+                .map(String::as_str),
+            Some("304")
+        );
+        assert!(merged
+            .request_headers
+            .contains_key("__diting_raw_resp_headers"));
         assert_eq!(merged.body, b"{\"v\":1}");
         assert_eq!(
             merged.headers.get("etag").map(String::as_str),
             Some("\"v2\"")
         );
         assert!(!merged.headers.contains_key("x-hop-temp"));
-        // Subsequent lookup is now Fresh thanks to the 304's max-age=300!
+        // Subsequent lookup is now Fresh thanks to the 304's max-age=300,
+        // and the stored entry does not leak internal raw-304 markers.
         assert!(
-            matches!(cache.lookup(u_reval, Some(&req_en)), CacheLookup::Fresh(r) if r.body == b"{\"v\":1}")
+            matches!(cache.lookup(u_reval, Some(&req_en)), CacheLookup::Fresh(r) if r.body == b"{\"v\":1}" && !r.request_headers.contains_key("__diting_raw_status"))
         );
 
         // 5. A cached no-cors representation (no Origin header) must never
