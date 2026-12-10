@@ -36,6 +36,7 @@ mod accessibility;
 mod dialog;
 mod discovery;
 mod dom;
+mod dom_extra;
 mod download;
 pub(crate) mod emulation;
 mod emulation_extra;
@@ -51,11 +52,14 @@ mod network_events;
 mod objects;
 mod page_side;
 mod params;
+mod pdf;
+mod popup;
 mod push;
 pub(crate) mod runtime;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 mod target;
+mod text_input;
 mod trace;
 
 use std::sync::atomic::AtomicU64;
@@ -105,6 +109,9 @@ pub(crate) fn routes_with_initial_page() -> Router {
 
 fn routes_inner(seed_initial: bool) -> Router {
     let hub: SharedHub = std::sync::Arc::new(tokio::sync::Mutex::new(Hub::default()));
+    if let Ok(mut guard) = hub.try_lock() {
+        guard.self_ref = Some(std::sync::Arc::downgrade(&hub));
+    }
     if seed_initial {
         tokio::spawn(target::seed_initial_page(hub.clone()));
     }
@@ -230,6 +237,7 @@ async fn run_socket(
     let mut dispatcher = envelope::SocketDispatcher::default();
     'outer: loop {
         tokio::select! {
+            biased;
             frame = inbox.recv() => {
                 let Some(frame) = frame else { break };
                 if socket.send(Message::Text(frame)).await.is_err() {
@@ -239,6 +247,18 @@ async fn run_socket(
             out = results_rx.recv() => {
                 let Some(out) = out else { continue };
                 let mut open = true;
+                // Drain any events already queued in `inbox` (e.g. flushed via
+                // `push.rs` before `flush_push_barrier` returned) so they always
+                // precede the command's JSON-RPC response on the wire.
+                while let Ok(frame) = inbox.try_recv() {
+                    if socket.send(Message::Text(frame)).await.is_err() {
+                        open = false;
+                        break;
+                    }
+                }
+                if !open {
+                    break 'outer;
+                }
                 for frame in out.frames {
                     if socket.send(Message::Text(frame)).await.is_err() {
                         open = false;
@@ -561,8 +581,14 @@ async fn page_method(
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
                 slot.dom_on = false;
                 slot.dom_whitespace = None;
+                slot.dom_doc_published = false;
+                slot.dom_gen += 1;
             }
             Ok(ack(id, session))
+        }
+        "Page.printToPDF" => pdf::print_to_pdf(hub, id, session, params).await,
+        _ if dom_extra::handles(method) => {
+            dom_extra::handle(hub, id, session, method, params).await
         }
         _ if dom::handles(method) => dom::handle(hub, id, session, method, params).await,
         _ if accessibility::handles(method) => {
@@ -602,10 +628,14 @@ pub(super) async fn reset_dom_registry_on_write_nav(engine: &str) {
     let script = "(function(){\
         var d = globalThis.__diting_cdp_dom;\
         if (d && d.reg) {\
+            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, d.reg.frontNext || 1);\
+            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, d.reg.backendNext || 1);\
             d.reg.ids = new WeakMap();\
             d.reg.nodes = Object.create(null);\
             d.reg.frontIds = new WeakMap();\
             d.reg.frontNodes = Object.create(null);\
+            d.reg.sessNodes = Object.create(null);\
+            d.reg.sessExpanded = Object.create(null);\
         }\
     })()"
         .to_string();
@@ -689,14 +719,25 @@ async fn forward(
     params: &Value,
     out: &mut Out,
 ) -> Result<Value, Failure> {
-    let (engine, local, frame_id, number, contexts, child_frame, include_ws) = {
+    let (
+        engine,
+        local,
+        frame_id,
+        number,
+        contexts,
+        child_frame,
+        isolated_world,
+        include_ws,
+        child_init_scripts,
+        dom_gen,
+    ) = {
         let mut hub = hub.lock().await;
         let local = local_of(&hub, session);
-        let include_ws = hub
+        let (include_ws, dom_gen) = hub
             .sessions
             .get(session)
-            .and_then(|s| s.dom_whitespace)
-            .unwrap_or(true);
+            .map(|s| (s.dom_whitespace.unwrap_or(true), s.dom_gen))
+            .unwrap_or((true, 1));
         let page = page_of_mut(&mut hub, session)?;
         // A node named by handle takes its number from the hub, which goes
         // on counting where the last document stopped. A number sent with
@@ -711,7 +752,22 @@ async fn forward(
             number
         });
         let contexts = page.worlds.iter().map(|world| world.id).collect::<Vec<_>>();
-        let child_frame = frames::world_frame_id(page, params);
+        let child_frame = frames::world_frame_id(page, params).or_else(|| {
+            (method == "Runtime.callFunctionOn")
+                .then(|| params.get("objectId").and_then(Value::as_str))
+                .flatten()
+                .and_then(|oid| page.object_frames.get(oid).cloned())
+        });
+        let isolated_world = if child_frame.is_none() {
+            frames::isolated_world_id(page, params)
+        } else {
+            None
+        };
+        let child_init_scripts = if child_frame.is_some() {
+            page.init_scripts.clone()
+        } else {
+            Vec::new()
+        };
         (
             page.engine_session.clone(),
             local,
@@ -719,13 +775,29 @@ async fn forward(
             number,
             contexts,
             child_frame,
+            isolated_world,
             include_ws,
+            child_init_scripts,
+            dom_gen,
         )
     };
     let mut params = params.clone();
     // A `params` that is no object goes on as it is, for the session thread
     // to refuse; it has no fields to add to.
     if let Some(fields) = params.as_object_mut() {
+        if matches!(
+            method,
+            "DOM.describeNode"
+                | "DOM.resolveNode"
+                | "DOM.getBoxModel"
+                | "DOM.getContentQuads"
+                | "DOM.scrollIntoViewIfNeeded"
+        ) {
+            fields.insert(
+                "__ditingSessionId".into(),
+                json!(format!("{session}:{dom_gen}")),
+            );
+        }
         if method == "DOM.describeNode" {
             // The frame a document element belongs to, and the number the
             // node takes if it has none. The session thread has no hub to ask.
@@ -748,9 +820,10 @@ async fn forward(
     // as `EvalRemote`, and the wire shape is wrapped back here.
     if method == "Runtime.evaluate" {
         let args = runtime::eval_params(&params)?;
-        let script = match &child_frame {
-            Some(fid) => frames::wrap_eval_for_frame(fid, &args.script),
-            None => args.script,
+        let script = match (&child_frame, isolated_world) {
+            (Some(fid), _) => frames::wrap_eval_for_frame(fid, &args.script, &child_init_scripts),
+            (None, Some(wid)) => frames::wrap_eval_for_isolated_world(wid, &args.script),
+            (None, None) => args.script,
         };
         let (outcome, pre_info, calls, write_nav) =
             send_command(&engine, |reply| SessionCommand::EvalRemote {
@@ -787,23 +860,30 @@ async fn forward(
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        if let (Some(group), Some(oid)) = (
-            params.get("objectGroup").and_then(Value::as_str),
-            value
-                .get("result")
-                .and_then(|r| r.get("objectId"))
-                .and_then(Value::as_str),
-        ) {
-            let mut hub = hub.lock().await;
-            if let Ok(page) = page_of_mut(&mut hub, session) {
-                page.object_groups
-                    .entry(group.to_string())
-                    .or_default()
-                    .push(oid.to_string());
+        if let Some(oid) = value
+            .get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+        {
+            let group = params.get("objectGroup").and_then(Value::as_str);
+            if group.is_some() || child_frame.is_some() {
+                let mut hub = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut hub, session) {
+                    if let Some(group) = group {
+                        page.object_groups
+                            .entry(group.to_string())
+                            .or_default()
+                            .push(oid.to_string());
+                    }
+                    if let Some(ref fid) = child_frame {
+                        page.object_frames.insert(oid.to_string(), fid.clone());
+                    }
+                }
             }
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
+        flush_push_barrier(&hub, session).await;
         return Ok(value);
     }
     // `Runtime.callFunctionOn` is an IR command too — same shape as
@@ -811,9 +891,12 @@ async fn forward(
     // `CallOn` on the session thread, wire shape wrapped back here.
     if method == "Runtime.callFunctionOn" {
         let args = runtime::call_params(&params)?;
-        let declaration = match &child_frame {
-            Some(fid) => frames::wrap_call_on_for_frame(fid, &args.declaration),
-            None => args.declaration,
+        let declaration = match (&child_frame, isolated_world) {
+            (Some(fid), _) => {
+                frames::wrap_call_on_for_frame(fid, &args.declaration, &child_init_scripts)
+            }
+            (None, Some(wid)) => frames::wrap_call_on_for_isolated_world(wid, &args.declaration),
+            (None, None) => args.declaration,
         };
         let (outcome, pre_info, calls, write_nav) =
             send_command(&engine, |reply| SessionCommand::CallOn {
@@ -857,23 +940,30 @@ async fn forward(
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        if let (Some(group), Some(oid)) = (
-            params.get("objectGroup").and_then(Value::as_str),
-            value
-                .get("result")
-                .and_then(|r| r.get("objectId"))
-                .and_then(Value::as_str),
-        ) {
-            let mut hub = hub.lock().await;
-            if let Ok(page) = page_of_mut(&mut hub, session) {
-                page.object_groups
-                    .entry(group.to_string())
-                    .or_default()
-                    .push(oid.to_string());
+        if let Some(oid) = value
+            .get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+        {
+            let group = params.get("objectGroup").and_then(Value::as_str);
+            if group.is_some() || child_frame.is_some() {
+                let mut hub = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut hub, session) {
+                    if let Some(group) = group {
+                        page.object_groups
+                            .entry(group.to_string())
+                            .or_default()
+                            .push(oid.to_string());
+                    }
+                    if let Some(ref fid) = child_frame {
+                        page.object_frames.insert(oid.to_string(), fid.clone());
+                    }
+                }
             }
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
+        flush_push_barrier(&hub, session).await;
         return Ok(value);
     }
     // `Runtime.releaseObject` — the last Runtime-domain command on the
@@ -956,7 +1046,35 @@ async fn forward(
             | "Network.setExtraHTTPHeaders"
     ) {
         let res = emulation::page_run(&engine, method, &params).await?;
-        if method == "Network.setExtraHTTPHeaders" {
+        if method == "Page.addScriptToEvaluateOnNewDocument" {
+            if let (Some(ident), Some(src)) = (
+                res.get("identifier").and_then(Value::as_str),
+                params.get("source").and_then(Value::as_str),
+            ) {
+                let world_name = params
+                    .get("worldName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    if !src.is_empty() {
+                        page.init_scripts.push((ident.to_string(), src.to_string()));
+                    }
+                    if let Some(wn) = world_name {
+                        page.init_worlds.push((ident.to_string(), wn));
+                    }
+                }
+            }
+        } else if method == "Page.removeScriptToEvaluateOnNewDocument" {
+            if let Some(ident) = params.get("identifier").and_then(Value::as_str) {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.init_scripts.retain(|(id, _)| id != ident);
+                    page.init_worlds.retain(|(id, _)| id != ident);
+                }
+            }
+        } else if method == "Network.setExtraHTTPHeaders" {
             if let Some(map) = params.get("headers").and_then(Value::as_object) {
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {
@@ -977,6 +1095,26 @@ async fn forward(
     Err(Failure::from(format!(
         "'{method}' has no handler on the session thread"
     )))
+}
+
+async fn flush_push_barrier(hub: &SharedHub, session: &str) {
+    let push_tx = {
+        let guard = hub.lock().await;
+        page_of(&guard, session)
+            .ok()
+            .and_then(|p| p.push_tx.clone())
+    };
+    if let Some(tx) = push_tx {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(crate::session::SessionEvent::Barrier(std::sync::Arc::new(
+                std::sync::Mutex::new(Some(done_tx)),
+            )))
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx).await;
+        }
+    }
 }
 
 /// Console events first, then the document.write load — for every session
@@ -1108,25 +1246,30 @@ fn page_of_mut<'a>(hub: &'a mut Hub, session: &str) -> Result<&'a mut PageSlot, 
 }
 
 fn loader_of(page: &PageSlot) -> String {
-    format!("ldr{}", page.loader)
+    let pfx = &page.target_id[..page.target_id.len().min(8)];
+    format!("{pfx}-ldr{}", page.loader)
 }
 
 use network_events::remember_doc_rows;
 
 /// The frame a page is: the main frame, with the target's id.
 fn frame_of(page: &PageSlot) -> Value {
-    json!({
+    let mut obj = json!({
         "id": page.target_id,
         "loaderId": loader_of(page),
         "url": page.url,
-        "mimeType": "text/html",
+        "mimeType": page.mime_type,
         "securityOrigin": security_origin(&page.url),
         "domainAndRegistry": "",
         "name": "",
-        "secureContextType": "Secure",
+        "secureContextType": if page.unreachable_url.is_some() { "InsecureScheme" } else { "Secure" },
         "crossOriginIsolatedContextType": "NotIsolated",
         "gatedAPIFeatures": [],
-    })
+    });
+    if let Some(ref unreachable) = page.unreachable_url {
+        obj["unreachableUrl"] = json!(unreachable);
+    }
+    obj
 }
 
 fn security_origin(url: &str) -> String {
@@ -1140,15 +1283,23 @@ fn security_origin(url: &str) -> String {
 
 fn info_of(hub: &Hub, page: &PageSlot) -> Value {
     let attached = hub.sessions.values().any(|slot| slot.on(&page.target_id));
-    json!({
+    let url = page.unreachable_url.as_deref().unwrap_or(&page.url);
+    let mut obj = json!({
         "targetId": page.target_id,
         "type": "page",
         "title": page.title,
-        "url": page.url,
+        "url": url,
         "attached": attached,
-        "canAccessOpener": false,
+        "canAccessOpener": page.opener_id.is_some(),
         "browserContextId": page.context,
-    })
+    });
+    if let Some(ref opener) = page.opener_id {
+        obj["openerId"] = json!(opener);
+    }
+    if let Some(ref opener_frame) = page.opener_frame_id {
+        obj["openerFrameId"] = json!(opener_frame);
+    }
+    obj
 }
 
 /// A world's `uniqueId` as it is announced and as `uniqueContextId` names

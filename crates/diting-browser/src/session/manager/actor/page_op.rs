@@ -101,8 +101,28 @@ impl SessionActor {
             }
             PageOp::ResetNavigationHistory => {
                 let cur = self.page.url();
+                let js_len = self.page.inner.js.as_mut().and_then(|js| {
+                    js.evaluate(
+                        "(function(){ var h = typeof __diting_history === 'function' ? __diting_history() : null; return (h && Array.isArray(h.stack)) ? h.stack.length : 0; })()",
+                    )
+                    .ok()
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                });
                 self.page.inner.history = vec![cur];
                 self.page.inner.history_index = 0;
+                self.page.inner.history_reset_js_len = js_len;
+                Ok(())
+            }
+            PageOp::CommitErrorDocument {
+                unreachable_url,
+                error_text,
+            } => {
+                self.last_nav_error = None;
+                self.page
+                    .inner
+                    .commit_error_document(&unreachable_url, &error_text);
+                self.poll_pending_awaits().await;
                 Ok(())
             }
         };

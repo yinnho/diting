@@ -520,229 +520,6 @@ fn mouse_event_script(params: &Value) -> Result<Option<String>, Failure> {
     Ok(Some(script))
 }
 
-fn insert_text_script(params: &Value) -> Result<Option<String>, Failure> {
-    let text = string(params, "text")?;
-    let literal = serde_json::to_string(text).map_err(|err| err.to_string())?;
-    Ok(Some(insert_text_js(&literal)))
-}
-
-/// The key fields the bridge declares and does not read: a key event here
-/// only inserts its `text` (see [`key_event`]).
-const KEY_UNREAD: &[(&str, Kind)] = &[
-    ("timestamp", Kind::Number),
-    ("unmodifiedText", Kind::Text),
-    ("keyIdentifier", Kind::Text),
-    ("code", Kind::Text),
-    ("nativeVirtualKeyCode", Kind::Integer),
-    ("autoRepeat", Kind::Bool),
-    ("isKeypad", Kind::Bool),
-    ("isSystemKey", Kind::Bool),
-    ("location", Kind::Integer),
-    ("commands", Kind::Texts),
-];
-
-fn key_event_script(params: &Value) -> Result<Option<String>, Failure> {
-    let kind = string(params, "type")?;
-    let key = optional_string(params, "key")?;
-    let code = optional_string(params, "code")?;
-    let text = optional_string(params, "text")?;
-    let modifiers = optional_integer(params, "modifiers")?;
-    let virtual_key = optional_integer(params, "windowsVirtualKeyCode")?;
-    kinds(params, KEY_UNREAD)?;
-    if !matches!(kind, "keyDown" | "keyUp" | "rawKeyDown" | "char") {
-        return Err(invalid(&format!("Unexpected event type '{kind}'")));
-    }
-    let (raw_key, text) = (key.unwrap_or(""), text.unwrap_or(""));
-    let key = if raw_key == "\r" { "Enter" } else { raw_key };
-    let code = code.unwrap_or("");
-    let modifiers = modifiers.unwrap_or(0) as u64;
-    // Chrome 158 (`key-probe.cjs`): every event is a KeyboardEvent on the
-    // focused element. `keyDown` with a text inserts it — keydown, then
-    // keypress, then the insertion and its input; `rawKeyDown` is only the
-    // keydown; `char` is keypress plus the insertion, no keydown at all;
-    // `keyUp` is the keyup. The modifiers bits are CDP's: 1 alt, 2 ctrl,
-    // 4 meta, 8 shift. The legacy trio follows the probe: keydown/keyup
-    // carry the windows virtual key as keyCode and which with charCode 0;
-    // a keypress carries the char's code point in all three.
-    let key_lit = serde_json::to_string(key).map_err(|err| err.to_string())?;
-    let code_lit = serde_json::to_string(code).map_err(|err| err.to_string())?;
-    let vk = virtual_key.unwrap_or(0);
-    let press_code = text.chars().next().map_or(0, |c| c as u32) as i64;
-    let dispatch = |event: &str| {
-        let (key_code, char_code) = if event == "keypress" {
-            (press_code, press_code)
-        } else {
-            (vk, 0)
-        };
-        let which = if event == "keypress" {
-            press_code
-        } else {
-            key_code
-        };
-        format!(
-            "var ev = new KeyboardEvent('{event}', {{key: {key_lit}, code: {code_lit}, bubbles: true, cancelable: true, altKey: {}, ctrlKey: {}, metaKey: {}, shiftKey: {}, keyCode: {key_code}, charCode: {char_code}, which: {which}}});var __ok = (document.activeElement || document.body).dispatchEvent(ev);",
-            modifiers & 1 != 0,
-            modifiers & 2 != 0,
-            modifiers & 4 != 0,
-            modifiers & 8 != 0,
-        )
-    };
-    let select_all = "(function() {var el = document.activeElement;if (!el) return;if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {try { el.setSelectionRange(0, el.value.length); } catch (e) {}} else if (el.isContentEditable) {var range = document.createRange();range.selectNodeContents(el);var sel = window.getSelection();if (sel) { sel.removeAllRanges(); sel.addRange(range); }}})()"
-        .to_string();
-    let text_literal = serde_json::to_string(text).map_err(|err| err.to_string())?;
-    let insert = |out: &mut String| {
-        if !text.is_empty() {
-            out.push_str(&insert_text_js(&text_literal));
-        }
-    };
-    let commands: Vec<&str> = params
-        .get("commands")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let do_backspace = "(function() {\
-        var el = document.activeElement;\
-        if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;\
-        if (el.readOnly || el.disabled) return;\
-        var s = el.selectionStart == null ? el.value.length : el.selectionStart;\
-        var e = el.selectionEnd == null ? s : el.selectionEnd;\
-        if (s === e && s > 0) s -= 1;\
-        if (s === e) return;\
-        var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
-        var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
-        var next = el.value.slice(0, s) + el.value.slice(e);\
-        if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
-        try { el.setSelectionRange(s, s); } catch (err) {}\
-        el.dispatchEvent(new Event('input', {bubbles:true}));\
-    })();";
-    let do_delete = "(function() {\
-        var el = document.activeElement;\
-        if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;\
-        if (el.readOnly || el.disabled) return;\
-        var s = el.selectionStart == null ? el.value.length : el.selectionStart;\
-        var e = el.selectionEnd == null ? s : el.selectionEnd;\
-        if (s === e && e < el.value.length) e += 1;\
-        if (s === e) return;\
-        var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
-        var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
-        var next = el.value.slice(0, s) + el.value.slice(e);\
-        if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
-        try { el.setSelectionRange(s, s); } catch (err) {}\
-        el.dispatchEvent(new Event('input', {bubbles:true}));\
-    })();";
-    let mut script = String::from("(function() {");
-    match kind {
-        "keyUp" => {
-            script.push_str(&dispatch("keyup"));
-        }
-        "rawKeyDown" => {
-            script.push_str(&dispatch("keydown"));
-            script.push_str("if (__ok) {");
-            if (modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a"))
-                || commands.contains(&"selectAll")
-            {
-                script.push_str(&select_all);
-            } else if (key == "Backspace" && modifiers & 0b111 == 0)
-                || commands.contains(&"deleteBackward")
-            {
-                script.push_str(do_backspace);
-            } else if (key == "Delete" && modifiers & 0b111 == 0)
-                || commands.contains(&"deleteForward")
-            {
-                script.push_str(do_delete);
-            }
-            script.push('}');
-        }
-        "keyDown" => {
-            script.push_str(&dispatch("keydown"));
-            script.push_str("if (__ok) {");
-            if (modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a"))
-                || commands.contains(&"selectAll")
-            {
-                script.push_str(&select_all);
-            } else if (key == "Backspace" && modifiers & 0b111 == 0)
-                || commands.contains(&"deleteBackward")
-            {
-                script.push_str(do_backspace);
-            } else if (key == "Delete" && modifiers & 0b111 == 0)
-                || commands.contains(&"deleteForward")
-            {
-                script.push_str(do_delete);
-            } else if !text.is_empty() {
-                script.push_str(&dispatch("keypress"));
-                script.push_str("if (__ok) {");
-                insert(&mut script);
-                if key == "Enter" || text == "\r" || text == "\n" {
-                    script.push_str(
-                        "(function() {\
-                            var el = document.activeElement;\
-                            if (el && el.tagName === 'INPUT' && el.form) {\
-                                var t = (el.getAttribute('type') || 'text').toLowerCase();\
-                                if (t !== 'button' && t !== 'reset') {\
-                                    try { el.form.requestSubmit(); } catch (err) {}\
-                                }\
-                            }\
-                        })();",
-                    );
-                }
-                script.push('}');
-            } else if key == "Enter" {
-                script.push_str(&dispatch("keypress"));
-                script.push_str(
-                    "if (__ok) { (function() {\
-                        var el = document.activeElement;\
-                        if (el && el.tagName === 'INPUT' && el.form) {\
-                            var t = (el.getAttribute('type') || 'text').toLowerCase();\
-                            if (t !== 'button' && t !== 'reset') {\
-                                try { el.form.requestSubmit(); } catch (err) {}\
-                            }\
-                        }\
-                    })(); }",
-                );
-            }
-            script.push('}');
-        }
-        _ => {
-            // `char`: the press and the insertion, no keydown.
-            script.push_str(&dispatch("keypress"));
-            script.push_str("if (__ok) {");
-            insert(&mut script);
-            script.push('}');
-        }
-    }
-    script.push_str("})()");
-    Ok(Some(script))
-}
-
-fn insert_text_js(literal: &str) -> String {
-    format!(
-        "(function() {{\
-            var text = {literal};\
-            var el = document.activeElement;\
-            if (!el || el === document.body || el === document.documentElement) return;\
-            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{\
-                if (el.tagName === 'INPUT') {{\
-                    text = text.replace(/[\\r\\n]/g, '');\
-                    if (!text) return;\
-                }} else {{\
-                    text = text.replace(/\\r\\n?/g, '\\n');\
-                }}\
-                var start = el.selectionStart == null ? el.value.length : el.selectionStart;\
-                var end = el.selectionEnd == null ? start : el.selectionEnd;\
-                var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;\
-                var desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');\
-                var next = el.value.slice(0, start) + text + el.value.slice(end);\
-                if (desc && desc.set) desc.set.call(el, next); else el.value = next;\
-                var pos = start + text.length;\
-                try {{ el.setSelectionRange(pos, pos); }} catch (e) {{}}\
-                el.dispatchEvent(new Event('input', {{bubbles:true}}));\
-                return;\
-            }}\
-            if (el.isContentEditable) document.execCommand('insertText', false, text);\
-        }})()"
-    )
-}
-
 /// The registry and the readers the `DOM.*` commands share, on the page —
 /// one per document. A `backendNodeId` is a number of this page's own: a
 /// node keeps its number for as long as the document does, and the numbers
@@ -879,12 +656,16 @@ pub(super) async fn dom_call(
         return Err(Refusal::Unnamed(unnamed));
     };
     let fresh = params.get("__ditingNodeId").cloned().unwrap_or(Value::Null);
+    let sid = params
+        .get("__ditingSessionId")
+        .cloned()
+        .unwrap_or(Value::Null);
     let declaration = format!(
-        "function(__kind, __id, __guards, __fresh) {{\
+        "function(__kind, __id, __guards, __fresh, __sid) {{\
             var dom = ({NODE_JS})(__fresh);\
-            var node = __kind === 'front' ? dom.byFrontId(__id) : (__kind === 'backend' ? dom.byId(__id) : this);\
+            var node = __kind === 'front' ? dom.byFrontId(__id, __sid) : (__kind === 'backend' ? dom.byId(__id) : this);\
             if (!node) return {{ {VERDICT}: __kind === 'front' ? 'noFront' : 'noNumber' }};\
-            if (!(node instanceof Node)) return {{ {VERDICT}: 'notANode' }};\
+            if (!(node instanceof Node) && !(node && node.__ditingSynth)) return {{ {VERDICT}: 'notANode' }};\
             if (__guards > 0 && !dom.attached(node)) return {{ {VERDICT}: 'detached' }};\
             if (__guards > 1 && !dom.laidOut(node)) return {{ {VERDICT}: 'noLayout' }};\
             {body}\
@@ -895,6 +676,7 @@ pub(super) async fn dom_call(
         json!({ "value": lookup_id }),
         json!({ "value": guards }),
         json!({ "value": fresh }),
+        json!({ "value": sid }),
     ];
     let receiver = handle.as_deref().map(objects::handle_parts);
     let (outcome, _pre, calls, write_nav) = send_command(engine, |reply| SessionCommand::CallOn {
@@ -907,7 +689,7 @@ pub(super) async fn dom_call(
             return_by_value: false,
             timeout_ms: None,
             receiver,
-            arg_ids: vec![None, None, None, None],
+            arg_ids: vec![None, None, None, None, None],
         },
         reply,
     })
@@ -1008,7 +790,7 @@ pub(super) async fn dom_run(
                 true,
                 false,
                 &format!(
-                    "return dom.describe(node, {frame}, __fresh, {depth}, {pierce}, {include_ws});"
+                    "return dom.describe(node, {frame}, __fresh, {depth}, {pierce}, {include_ws}, __sid);"
                 ),
                 EITHER,
             )
@@ -1199,8 +981,8 @@ pub(super) async fn input_run(
 pub(super) fn input_script(method: &str, params: &Value) -> Result<Option<String>, Failure> {
     match method {
         "Input.dispatchMouseEvent" => mouse_event_script(params),
-        "Input.insertText" => insert_text_script(params),
-        "Input.dispatchKeyEvent" => key_event_script(params),
+        "Input.insertText" => super::text_input::insert_text_script(params),
+        "Input.dispatchKeyEvent" => super::text_input::key_event_script(params),
         _ => Err(Failure::from("not an input command")),
     }
 }

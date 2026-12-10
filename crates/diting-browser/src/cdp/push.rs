@@ -15,13 +15,20 @@ use super::{page_side, runtime, target, Out, SharedHub};
 /// Follow `engine`'s events and write them as CDP events for the page
 /// `target`. Best effort: a session that cannot be subscribed to simply
 /// pushes nothing, and the task ends with the session.
-pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
+pub(super) async fn follow(
+    hub: SharedHub,
+    target: String,
+    engine: &str,
+) -> Option<mpsc::UnboundedSender<SessionEvent>> {
     let (sink, mut events) = mpsc::unbounded_channel();
-    if send_command(engine, |reply| SessionCommand::Subscribe { sink, reply })
-        .await
-        .is_err()
+    if send_command(engine, |reply| SessionCommand::Subscribe {
+        sink: sink.clone(),
+        reply,
+    })
+    .await
+    .is_err()
     {
-        return;
+        return None;
     }
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
@@ -66,6 +73,7 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                         target::same_document_events(
                             &hub_guard,
                             &hub_guard.pages[&target],
+                            0,
                             &url,
                             kind,
                             &mut out,
@@ -101,6 +109,13 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
                             &mut out,
                         );
                     }
+                    SessionEvent::Barrier(slot) => {
+                        if let Ok(mut g) = slot.lock() {
+                            if let Some(tx) = g.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
                 }
             }
             if let Some(eng) = write_nav_engine {
@@ -111,4 +126,5 @@ pub(super) async fn follow(hub: SharedHub, target: String, engine: &str) {
             }
         }
     });
+    Some(sink)
 }

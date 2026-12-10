@@ -311,6 +311,8 @@ pub(super) fn session_thread(
                     element_map,
                     pending_replay,
                     cdp_init_scripts: Vec::new(),
+                    pending_awaits: Vec::new(),
+                    next_await_id: 1,
                 };
                 loop {
                     // hosted-incident 10-14: a realm the heap guard has
@@ -344,7 +346,7 @@ pub(super) fn session_thread(
                             Some(c) => c,
                             None => break,
                         },
-                        _ = actor.page.pump_event_loop_slice(if drain_budget > 0 { 1500 } else { 200 }) => {
+                        _ = actor.page.pump_event_loop_slice(if !actor.pending_awaits.is_empty() { 15 } else if drain_budget > 0 { 1500 } else { 200 }) => {
                             actor.follow_page_navigation().await;
                             // A document.write outside any command — a
                             // timer's, a promise's — is owed its events the
@@ -354,6 +356,7 @@ pub(super) fn session_thread(
                             }
                             drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
                             publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs);
+                            actor.poll_pending_awaits().await;
                             drain_budget = 0;
                             // #278 on-demand layout: once the post-command
                             // drain completes with no queued command, release
@@ -545,6 +548,11 @@ struct SessionActor {
     /// (identifier, source). The sources live in the page's registered
     /// document-start group; this is what maps an identifier back to one.
     cdp_init_scripts: Vec<(String, String)>,
+    /// Unsettled `Runtime.evaluate` / `Runtime.callFunctionOn` (`awaitPromise: true`)
+    /// commands parked off the hot path so concurrent sessions and `Runtime.addBinding`
+    /// callbacks continue executing on the actor without deadlocking.
+    pending_awaits: Vec<eval_remote::PendingAwait>,
+    next_await_id: u64,
 }
 
 impl SessionActor {
@@ -589,6 +597,7 @@ impl SessionActor {
             redirected_from,
             preloads: Vec::new(),
             same_document: false,
+            post_load_same_doc: None,
         }));
     }
 
@@ -724,6 +733,7 @@ impl SessionActor {
                             redirected_from: page.inner.navigation_record().redirect_chain,
                             preloads: builtin_preloads.iter().map(|s| s.to_string()).collect(),
                             same_document: false,
+                            post_load_same_doc: None,
                         })
                     }
                     Err(e) => {

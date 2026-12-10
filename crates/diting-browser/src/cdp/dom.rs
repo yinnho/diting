@@ -70,34 +70,77 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                     var t = rec.target;\
                     var tid = dom.reg.frontIds.get(t);\
                     if (!tid) continue;\
+                    var sids = dom.publishedSids(t);\
                     if (rec.type === 'attributes') {{\
+                        if (!sids.length) continue;\
                         var an = rec.attributeName;\
-                        if (t.hasAttribute && t.hasAttribute(an)) {{\
-                            _send('DOM.attributeModified', {{ nodeId: tid, name: an, value: t.getAttribute(an) || '' }});\
+                        var hasNext = false, nextVal = null;\
+                        for (var ni = i + 1; ni < records.length; ni++) {{\
+                            if (records[ni].type === 'attributes' && records[ni].target === t && records[ni].attributeName === an) {{\
+                                hasNext = true; nextVal = records[ni].oldValue; break;\
+                            }}\
+                        }}\
+                        if (hasNext ? (nextVal !== null) : (t.hasAttribute && t.hasAttribute(an))) {{\
+                            var aval = hasNext ? nextVal : (t.getAttribute(an) || '');\
+                            _send('DOM.attributeModified', {{ nodeId: tid, name: an, value: aval, __sids: sids }});\
                         }} else {{\
-                            _send('DOM.attributeRemoved', {{ nodeId: tid, name: an }});\
+                            _send('DOM.attributeRemoved', {{ nodeId: tid, name: an, __sids: sids }});\
                         }}\
                     }} else if (rec.type === 'characterData') {{\
-                        _send('DOM.characterDataModified', {{ nodeId: tid, characterData: t.nodeValue == null ? '' : String(t.nodeValue) }});\
+                        var oldVal = rec.oldValue == null ? '' : String(rec.oldValue);\
+                        var newVal = t.nodeValue == null ? '' : String(t.nodeValue);\
+                        var wasWs = oldVal.trim() === '';\
+                        var isWs = newVal.trim() === '';\
+                        var par = t.parentNode;\
+                        var parId = par ? (dom.reg.frontIds.get(par) || 0) : 0;\
+                        var parSids = par ? dom.publishedSids(par) : sids;\
+                        if (!sids.length && !parSids.length) continue;\
+                        var pv = t.previousSibling;\
+                        while (pv && dom.isWhitespaceText(pv)) pv = pv.previousSibling;\
+                        var pvId = pv ? (dom.reg.frontIds.get(pv) || 0) : 0;\
+                        var desc = (wasWs !== isWs) ? dom.describeTree(t, {frame_lit}, 0, false, true, undefined, true) : null;\
+                        if (wasWs && !isWs) {{ for (var si = 0; si < parSids.length; si++) dom.markPub(parSids[si], t, false); }}\
+                        _send('__diting_ws_cdata', {{ nodeId: tid, parentNodeId: parId, previousNodeId: pvId, characterData: newVal, wasWs: wasWs, isWs: isWs, node: desc, __sids: sids, __parSids: parSids }});\
                     }} else if (rec.type === 'childList') {{\
-                        _send('DOM.childNodeCountUpdated', {{ nodeId: tid, childNodeCount: t.childNodes ? t.childNodes.length : 0 }});\
+                        if (!sids.length) continue;\
+                        _send('DOM.childNodeCountUpdated', {{ nodeId: tid, childNodeCount: t.childNodes ? t.childNodes.length : 0, __sids: sids }});\
                         for (var r = 0; r < rec.removedNodes.length; r++) {{\
-                            var rid = dom.reg.frontIds.get(rec.removedNodes[r]);\
-                            if (rid) _send('DOM.childNodeRemoved', {{ parentNodeId: tid, nodeId: rid }});\
+                            var rn = rec.removedNodes[r];\
+                            var rid = dom.reg.frontIds.get(rn);\
+                            var rsids = rid ? dom.publishedSids(rn) : [];\
+                            if (rid && rsids.length) _send('DOM.childNodeRemoved', {{ parentNodeId: tid, nodeId: rid, __sids: rsids }});\
                         }}\
                         for (var a = 0; a < rec.addedNodes.length; a++) {{\
                             var added = rec.addedNodes[a];\
                             var prev = added.previousSibling;\
                             var prevId = prev ? (dom.reg.frontIds.get(prev) || 0) : 0;\
                             var desc = dom.describeTree(added, {frame_lit}, -1, false, true);\
-                            _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc }});\
+                            for (var si = 0; si < sids.length; si++) dom.markPub(sids[si], added, true);\
+                            _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc, __sids: sids }});\
                         }}\
                     }}\
                 }}\
             }});\
             try {{\
-                dom.reg.obs.observe(document, {{ attributes: true, childList: true, characterData: true, subtree: true }});\
+                dom.reg.obs.observe(document, {{ attributes: true, attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true, subtree: true }});\
             }} catch (e) {{}}\
+            if (!globalThis.__diting_doc_open_hooked && typeof Document !== 'undefined' && typeof Document.prototype.open === 'function') {{\
+                globalThis.__diting_doc_open_hooked = true;\
+                var _origOpen = Document.prototype.open;\
+                Document.prototype.open = function() {{\
+                    var r = _origOpen.apply(this, arguments);\
+                    if (this === document) {{\
+                        var cur = globalThis.__diting_cdp_dom;\
+                        if (cur && cur.reg) {{\
+                            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, cur.reg.frontNext || 1);\
+                            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, cur.reg.backendNext || 1);\
+                        }}\
+                        globalThis.__diting_cdp_dom = null;\
+                        _send('DOM.documentUpdated', {{}});\
+                    }}\
+                    return r;\
+                }};\
+            }}\
         }}"
     )
 }
@@ -155,6 +198,23 @@ async fn finish_dom_val(hub: &SharedHub, session: &str, mut val: Value) -> Resul
     Ok(val)
 }
 
+fn emit_pub_events(val: &mut Value, session: &str, out: &mut Out) {
+    if let Some(events) = val
+        .as_object_mut()
+        .and_then(|o| o.remove("__events"))
+        .and_then(|v| v.as_array().cloned())
+    {
+        for ev in events {
+            if let (Some(method), Some(params)) = (
+                ev.get("method").and_then(Value::as_str),
+                ev.get("params").cloned(),
+            ) {
+                out.frames.push(event(Some(session), method, params));
+            }
+        }
+    }
+}
+
 pub(super) async fn handle(
     hub: SharedHub,
     id: &Value,
@@ -165,14 +225,20 @@ pub(super) async fn handle(
     if matches!(method, "DOM.hideHighlight" | "DOM.highlightNode") {
         return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
     }
-    let (engine, local, frame_id, dom_next, include_ws) = {
+    let (engine, local, frame_id, dom_next, include_ws, doc_published, dom_gen) = {
         let mut guard = hub.lock().await;
         let local = local_of(&guard, session);
-        let include_ws = guard
+        let (include_ws, doc_published, dom_gen) = guard
             .sessions
             .get(session)
-            .and_then(|s| s.dom_whitespace)
-            .unwrap_or(true);
+            .map(|s| {
+                (
+                    s.dom_whitespace.unwrap_or(true),
+                    s.dom_doc_published,
+                    s.dom_gen,
+                )
+            })
+            .unwrap_or((true, false, 1));
         let page = page_of_mut(&mut guard, session)?;
         (
             page.engine_session.clone(),
@@ -180,10 +246,14 @@ pub(super) async fn handle(
             page.target_id.clone(),
             page.dom_next,
             include_ws,
+            doc_published,
+            dom_gen,
         )
     };
     let mut out = Out::default();
     let frame_lit = serde_json::to_string(&frame_id).unwrap_or_else(|_| "\"\"".into());
+    let sid_key = format!("{session}:{dom_gen}");
+    let sid_lit = serde_json::to_string(&sid_key).unwrap_or_else(|_| "\"\"".into());
 
     let (result, side) = match method {
         "DOM.getDocument" => {
@@ -193,7 +263,8 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var root = dom.describeTree(document, {frame_lit}, {depth}, {pierce}, true, undefined, {include_ws});\
+                    dom.resetPub({sid_lit});\
+                    var root = dom.describeTree(document, {frame_lit}, {depth}, {pierce}, true, undefined, {include_ws}, {sid_lit});\
                     {obs_js}\
                     return {{ root: root, __next: dom.reg.backendNext }};\
                 }})()"
@@ -204,6 +275,7 @@ pub(super) async fn handle(
                 let mut guard = hub.lock().await;
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.dom_on = true;
+                    slot.dom_doc_published = true;
                 }
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     page.dom_front_pushed = true;
@@ -218,9 +290,10 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
+                    dom.resetPub({sid_lit});\
                     var out = [];\
                     function walk(node, d) {{\
-                        var desc = dom.describeTree(node, {frame_lit}, 0, false, true, undefined, {include_ws});\
+                        var desc = dom.describeTree(node, {frame_lit}, 0, false, true, undefined, {include_ws}, {sid_lit});\
                         out.push(desc);\
                         if (d === 0) return;\
                         var nd = d === -1 ? -1 : d - 1;\
@@ -244,6 +317,7 @@ pub(super) async fn handle(
                 let mut guard = hub.lock().await;
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.dom_on = true;
+                    slot.dom_doc_published = true;
                 }
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     page.dom_front_pushed = true;
@@ -256,6 +330,7 @@ pub(super) async fn handle(
             let mut enriched = params.clone();
             if let Some(obj) = enriched.as_object_mut() {
                 obj.insert("__ditingNodeId".into(), json!(dom_next));
+                obj.insert("__ditingSessionId".into(), json!(sid_key));
             }
             let body = format!(
                 "\
@@ -263,13 +338,18 @@ pub(super) async fn handle(
                 if (!{include_ws} && dom.isWhitespaceText(node)) {{\
                     return {{ nodeId: 0, __next: dom.reg.backendNext }};\
                 }}\
+                if ({doc_published}) {{\
+                    var p = dom.publishPath({sid_lit}, node, {frame_lit}, {include_ws});\
+                    return {{ nodeId: p.nodeId, __events: p.events, __next: dom.reg.backendNext }};\
+                }}\
                 return {{ nodeId: dom.frontId(node), __next: dom.reg.backendNext }};"
             );
             let dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
                 .await
                 .map_err(words)?;
             let val = value_of(&dom_out.outcome).map_err(words)?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            emit_pub_events(&mut val, session, &mut out);
             (val, side_value(dom_out.calls, dom_out.write_nav, params))
         }
         "DOM.pushNodesByBackendIdsToFrontend" => {
@@ -282,25 +362,32 @@ pub(super) async fn handle(
                 let n = super::params::int32(item).ok_or_else(super::params::invalid_params)?;
                 backend_ids.push(n);
             }
+            if !doc_published {
+                return Err(Failure::from("Document needs to be requested first."));
+            }
             let ids_lit = serde_json::to_string(&backend_ids).unwrap_or_else(|_| "[]".into());
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
                     var bids = {ids_lit};\
                     var out = [];\
+                    var evs = [];\
                     for (var i = 0; i < bids.length; i++) {{\
                         var node = dom.byId(bids[i]);\
                         if (!node || (!{include_ws} && dom.isWhitespaceText(node))) {{\
                             out.push(0);\
                         }} else {{\
-                            out.push(dom.frontId(node));\
+                            var p = dom.publishPath({sid_lit}, node, {frame_lit}, {include_ws});\
+                            out.push(p.nodeId);\
+                            for (var e = 0; e < p.events.length; e++) evs.push(p.events[e]);\
                         }}\
                     }}\
-                    return {{ nodeIds: out, __next: dom.reg.backendNext }};\
+                    return {{ nodeIds: out, __events: evs, __next: dom.reg.backendNext }};\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            emit_pub_events(&mut val, session, &mut out);
             (val, side)
         }
         "DOM.setFileInputFiles" => {
@@ -366,33 +453,28 @@ pub(super) async fn handle(
             let node_id = integer(params, "nodeId")?;
             let depth = optional_integer(params, "depth")?.unwrap_or(1);
             let pierce = optional_boolean(params, "pierce")?.unwrap_or(false);
-            let script = format!(
-                "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
-                    if (!node) return {{ {VERDICT}: 'noFront' }};\
-                    var d = {depth};\
-                    var childDepth = d === -1 ? -1 : Math.max(0, d - 1);\
-                    var nodes = [];\
-                    if (node.childNodes) {{\
-                        for (var i = 0; i < node.childNodes.length; i++) {{\
-                            var ch = node.childNodes[i];\
-                            if (!{include_ws} && dom.isWhitespaceText(ch)) continue;\
-                            nodes.push(dom.describeTree(ch, {frame_lit}, childDepth, {pierce}, true, undefined, {include_ws}));\
-                        }}\
-                    }}\
-                    return {{ nodes: nodes, __next: dom.reg.backendNext }};\
-                }})()"
-            );
-            let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
-            let nodes = val.get("nodes").cloned().unwrap_or_else(|| json!([]));
-            out.frames.push(event(
-                Some(session),
-                "DOM.setChildNodes",
-                json!({ "parentId": node_id, "nodes": nodes }),
-            ));
-            (json!({}), side)
+            if !doc_published {
+                (json!({}), None)
+            } else {
+                let script = format!(
+                    "(function(){{\
+                        var dom = ({NODE_JS})({dom_next});\
+                        var node = dom.byFrontId({node_id}, {sid_lit});\
+                        if (!node) return {{ batches: [], __next: dom.reg.backendNext }};\
+                        var batches = dom.requestChildren({sid_lit}, node, {depth}, {pierce}, {frame_lit}, {include_ws});\
+                        return {{ batches: batches, __next: dom.reg.backendNext }};\
+                    }})()"
+                );
+                let (val, side) = eval_dom(&engine, script, params).await?;
+                let val = finish_dom_val(&hub, session, val).await?;
+                if let Some(batches) = val.get("batches").and_then(Value::as_array) {
+                    for b in batches {
+                        out.frames
+                            .push(event(Some(session), "DOM.setChildNodes", b.clone()));
+                    }
+                }
+                (json!({}), side)
+            }
         }
         "DOM.querySelector" => {
             let node_id = integer(params, "nodeId")?;
@@ -402,31 +484,15 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (typeof node.querySelector !== 'function') return {{ __err: 'DOM Error while querying' }};\
                     try {{\
                         var found = node.querySelector({sel_lit});\
                         if (!found) return {{ nodeId: 0, __next: dom.reg.backendNext }};\
-                        var push = [];\
-                        var chain = [];\
-                        var cur = found;\
-                        while (cur && cur !== node) {{ chain.push(cur); cur = cur.parentNode; }}\
-                        chain.reverse();\
-                        var p = node;\
-                        for (var k = 0; k < chain.length; k++) {{\
-                            var pid = dom.frontId(p);\
-                            var kids = [];\
-                            if (p.childNodes) {{\
-                                for (var c = 0; c < p.childNodes.length; c++) {{\
-                                    kids.push(dom.describeTree(p.childNodes[c], {frame_lit}, 0, false, true));\
-                                }}\
-                            }}\
-                            push.push({{ parentId: pid, nodes: kids }});\
-                            p = chain[k];\
-                        }}\
                         dom.id(found);\
-                        return {{ nodeId: dom.frontId(found), __push: push, __next: dom.reg.backendNext }};\
+                        var p = dom.publishPath({sid_lit}, found, {frame_lit}, {include_ws});\
+                        return {{ nodeId: p.nodeId, __events: p.events, __next: dom.reg.backendNext }};\
                     }} catch (e) {{\
                         return {{ __err: 'DOM Error while querying: ' + (e && e.message || e) }};\
                     }}\
@@ -434,16 +500,7 @@ pub(super) async fn handle(
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
             let mut val = finish_dom_val(&hub, session, val).await?;
-            if let Some(pushes) = val
-                .as_object_mut()
-                .and_then(|o| o.remove("__push"))
-                .and_then(|v| v.as_array().cloned())
-            {
-                for ev in pushes {
-                    out.frames
-                        .push(event(Some(session), "DOM.setChildNodes", ev));
-                }
-            }
+            emit_pub_events(&mut val, session, &mut out);
             (val, side)
         }
         "DOM.querySelectorAll" => {
@@ -454,39 +511,21 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (typeof node.querySelectorAll !== 'function') return {{ __err: 'DOM Error while querying' }};\
                     try {{\
                         var list = node.querySelectorAll({sel_lit});\
                         var ids = [];\
-                        var push = [];\
-                        var seen = Object.create(null);\
+                        var evs = [];\
                         for (var i = 0; i < list.length; i++) {{\
                             var found = list[i];\
-                            var chain = [];\
-                            var cur = found;\
-                            while (cur && cur !== node) {{ chain.push(cur); cur = cur.parentNode; }}\
-                            chain.reverse();\
-                            var p = node;\
-                            for (var k = 0; k < chain.length; k++) {{\
-                                var pid = dom.frontId(p);\
-                                if (!seen[pid]) {{\
-                                    seen[pid] = 1;\
-                                    var kids = [];\
-                                    if (p.childNodes) {{\
-                                        for (var c = 0; c < p.childNodes.length; c++) {{\
-                                            kids.push(dom.describeTree(p.childNodes[c], {frame_lit}, 0, false, true));\
-                                        }}\
-                                    }}\
-                                    push.push({{ parentId: pid, nodes: kids }});\
-                                }}\
-                                p = chain[k];\
-                            }}\
                             dom.id(found);\
-                            ids.push(dom.frontId(found));\
+                            var p = dom.publishPath({sid_lit}, found, {frame_lit}, {include_ws});\
+                            ids.push(p.nodeId);\
+                            for (var e = 0; e < p.events.length; e++) evs.push(p.events[e]);\
                         }}\
-                        return {{ nodeIds: ids, __push: push, __next: dom.reg.backendNext }};\
+                        return {{ nodeIds: ids, __events: evs, __next: dom.reg.backendNext }};\
                     }} catch (e) {{\
                         return {{ __err: 'DOM Error while querying: ' + (e && e.message || e) }};\
                     }}\
@@ -494,16 +533,7 @@ pub(super) async fn handle(
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
             let mut val = finish_dom_val(&hub, session, val).await?;
-            if let Some(pushes) = val
-                .as_object_mut()
-                .and_then(|o| o.remove("__push"))
-                .and_then(|v| v.as_array().cloned())
-            {
-                for ev in pushes {
-                    out.frames
-                        .push(event(Some(session), "DOM.setChildNodes", ev));
-                }
-            }
+            emit_pub_events(&mut val, session, &mut out);
             (val, side)
         }
         "DOM.getOuterHTML" => {
@@ -566,7 +596,11 @@ pub(super) async fn handle(
                 return '';
                 "#
             };
-            let dom_out = dom_call(&engine, params, 0, true, false, body, EITHER)
+            let mut enriched = params.clone();
+            if let Some(obj) = enriched.as_object_mut() {
+                obj.insert("__ditingSessionId".into(), json!(sid_key));
+            }
+            let dom_out = dom_call(&engine, &enriched, 0, true, false, body, EITHER)
                 .await
                 .map_err(words)?;
             let html = value_of(&dom_out.outcome).map_err(words)?;
@@ -580,7 +614,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType === 1) {{\
                         node.outerHTML = {html_lit};\
@@ -602,7 +636,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     var attrs = [];\
@@ -625,7 +659,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     try {{ node.setAttribute({name_lit}, {val_lit}); }} catch (e) {{ return {{ __err: String(e) }}; }}\
@@ -645,7 +679,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     var oldName = {name_lit};\
@@ -672,7 +706,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     node.removeAttribute({name_lit});\
@@ -688,7 +722,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (!node.parentNode) return {{ __err: 'Cannot remove detached node' }};\
                     node.parentNode.removeChild(node);\
@@ -706,7 +740,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     node.nodeValue = {val_lit};\
                     return {{ __next: dom.reg.backendNext }};\
@@ -723,7 +757,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1 || !node.parentNode) return {{ __err: 'Node is not an Element' }};\
                     try {{\
@@ -746,7 +780,11 @@ pub(super) async fn handle(
             const BODY: &str = "\
                 if (typeof node.focus === 'function') node.focus();\
                 return 1;";
-            let dom_out = dom_call(&engine, params, 1, true, false, BODY, EITHER)
+            let mut enriched = params.clone();
+            if let Some(obj) = enriched.as_object_mut() {
+                obj.insert("__ditingSessionId".into(), json!(sid_key));
+            }
+            let dom_out = dom_call(&engine, &enriched, 1, true, false, BODY, EITHER)
                 .await
                 .map_err(words)?;
             value_of(&dom_out.outcome).map_err(words)?;
@@ -786,14 +824,18 @@ pub(super) async fn handle(
                     if (!el) el = document.elementFromPoint(x, y);\
                     if (!el) return {{ __err: 'No node found at given location' }};\
                     var bid = dom.id(el);\
-                    var fid = dom.reg.frontIds.get(el) || 0;\
                     var out = {{ backendNodeId: bid, frameId: {frame_lit}, __next: dom.reg.backendNext }};\
-                    if (fid > 0) out.nodeId = fid;\
+                    if ({doc_published}) {{\
+                        var p = dom.publishPath({sid_lit}, el, {frame_lit}, {include_ws});\
+                        if (p.nodeId > 0) out.nodeId = p.nodeId;\
+                        if (p.events.length) out.__events = p.events;\
+                    }}\
                     return out;\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            emit_pub_events(&mut val, session, &mut out);
             (val, side)
         }
         "DOM.getFrameOwner" => {
@@ -808,75 +850,139 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var byId = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({tf_lit});\
-                    if (byId) {{\
-                        var bid = dom.id(byId);\
-                        var fid = dom.reg.frontIds.get(byId) || 0;\
-                        var out = {{ backendNodeId: bid, __next: dom.reg.backendNext }};\
-                        if (fid > 0) out.nodeId = fid;\
-                        return out;\
-                    }}\
-                    var iframes = document.querySelectorAll('iframe,frame');\
-                    for (var i = 0; i < iframes.length; i++) {{\
-                        var f = iframes[i];\
-                        if (f.id === {tf_lit} || f.name === {tf_lit}) {{\
-                            var bid = dom.id(f);\
-                            var fid = dom.reg.frontIds.get(f) || 0;\
-                            var out = {{ backendNodeId: bid, __next: dom.reg.backendNext }};\
-                            if (fid > 0) out.nodeId = fid;\
-                            return out;\
+                    var found = (globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({tf_lit})) || null;\
+                    if (!found) {{\
+                        var iframes = document.querySelectorAll('iframe,frame');\
+                        for (var i = 0; i < iframes.length; i++) {{\
+                            if (iframes[i].id === {tf_lit} || iframes[i].name === {tf_lit}) {{ found = iframes[i]; break; }}\
                         }}\
                     }}\
-                    return {{ __err: 'Frame with the given id was not found.' }};\
+                    if (!found) return {{ __err: 'Frame with the given id was not found.' }};\
+                    var bid = dom.id(found);\
+                    var out = {{ backendNodeId: bid, __next: dom.reg.backendNext }};\
+                    if ({doc_published}) {{\
+                        var p = dom.publishPath({sid_lit}, found, {frame_lit}, {include_ws});\
+                        if (p.nodeId > 0) out.nodeId = p.nodeId;\
+                        if (p.events.length) out.__events = p.events;\
+                    }}\
+                    return out;\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            emit_pub_events(&mut val, session, &mut out);
             (val, side)
         }
         "DOM.performSearch" => {
             let query = string(params, "query")?;
-            kinds(params, &[("includeUserAgentShadowDOM", Kind::Bool)])?;
+            let include_ua =
+                optional_boolean(params, "includeUserAgentShadowDOM")?.unwrap_or(false);
             let q_lit = serde_json::to_string(query).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
                     var q = {q_lit};\
+                    var incUa = {include_ua};\
                     var matches = [];\
                     var seen = new Set();\
                     function add(n) {{ if (n && !seen.has(n)) {{ seen.add(n); matches.push(n); }} }}\
+                    function synthAttr(sn, k) {{\
+                        var a = sn && sn.attributes;\
+                        if (!a) return null;\
+                        for (var i = 0; i + 1 < a.length; i += 2) {{ if (a[i] === k) return a[i + 1]; }}\
+                        return null;\
+                    }}\
+                    function matchSynthCss(sn, sel) {{\
+                        if (!sn || sn.nodeType !== 1) return false;\
+                        if (sel[0] === '#') return synthAttr(sn, 'id') === sel.slice(1);\
+                        if (sel[0] === '.') {{ var cl = synthAttr(sn, 'class') || ''; return cl.split(/\\s+/).indexOf(sel.slice(1)) !== -1; }}\
+                        if (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(sel)) return String(sn.localName || '').toLowerCase() === sel.toLowerCase();\
+                        return false;\
+                    }}\
+                    function walkSynth(sn, fn) {{\
+                        if (!sn) return;\
+                        fn(sn);\
+                        var kids = sn.children;\
+                        if (kids) {{ for (var i = 0; i < kids.length; i++) walkSynth(kids[i], fn); }}\
+                    }}\
+                    var roots = [];\
+                    var seenRoots = new Set();\
+                    function collectRoots(r) {{\
+                        if (!r || seenRoots.has(r)) return;\
+                        seenRoots.add(r);\
+                        roots.push(r);\
+                        var st = [r];\
+                        while (st.length) {{\
+                            var c = st.pop();\
+                            if (c.nodeType === 1) {{\
+                                var sr = c.shadowRoot || c._shadowRoot;\
+                                if (sr) collectRoots(sr);\
+                                if (c.tagName === 'IFRAME' || c.tagName === 'FRAME') {{\
+                                    try {{ var fd = c.contentDocument || c._iframeDoc; if (fd) collectRoots(fd); }} catch (e) {{}}\
+                                }}\
+                            }}\
+                            if (c.childNodes) {{ for (var i = c.childNodes.length - 1; i >= 0; i--) st.push(c.childNodes[i]); }}\
+                        }}\
+                    }}\
+                    collectRoots(document);\
+                    function walkUa(fn) {{\
+                        if (!incUa) return;\
+                        for (var ri = 0; ri < roots.length; ri++) {{\
+                            var all = roots[ri].querySelectorAll ? roots[ri].querySelectorAll('input,textarea,select,option,optgroup,details,meter,progress') : [];\
+                            for (var i = 0; i < all.length; i++) {{\
+                                var ua = dom.uaShadow(all[i]);\
+                                if (ua) walkSynth(ua, fn);\
+                            }}\
+                        }}\
+                    }}\
+                    var isXpath = q && (q[0] === '/' || q.indexOf('//') === 0 || q.indexOf('./') === 0);\
                     if (q) {{\
-                        try {{\
-                            var css = document.querySelectorAll(q);\
-                            for (var i = 0; i < css.length; i++) add(css[i]);\
-                        }} catch (e) {{}}\
-                        if (matches.length === 0 && (q[0] === '/' || q.indexOf('//') === 0 || q.indexOf('./') === 0) && typeof document.evaluate === 'function') {{\
+                        if (!isXpath) {{\
+                            for (var ri = 0; ri < roots.length; ri++) {{\
+                                try {{\
+                                    var css = roots[ri].querySelectorAll(q);\
+                                    for (var i = 0; i < css.length; i++) add(css[i]);\
+                                }} catch (e) {{}}\
+                            }}\
+                            if (incUa) {{\
+                                walkUa(function(sn) {{ if (matchSynthCss(sn, q)) add(sn); }});\
+                            }}\
+                        }}\
+                        if (matches.length === 0 && isXpath && typeof document.evaluate === 'function') {{\
                             try {{\
                                 var xr = document.evaluate(q, document, null, 7, null);\
                                 for (var j = 0; j < xr.snapshotLength; j++) add(xr.snapshotItem(j));\
                             }} catch (e) {{}}\
                         }}\
-                        if (matches.length === 0) {{\
+                        if (matches.length === 0 && !isXpath) {{\
                             var low = q.toLowerCase();\
-                            var stack = [document];\
-                            while (stack.length) {{\
-                                var cur = stack.pop();\
-                                if (cur.nodeType === 1) {{\
-                                    if (cur.localName && cur.localName.indexOf(low) !== -1) add(cur);\
-                                    else if (cur.attributes) {{\
-                                        for (var a = 0; a < cur.attributes.length; a++) {{\
-                                            if (cur.attributes[a].name.toLowerCase().indexOf(low) !== -1 ||\
-                                                String(cur.attributes[a].value).toLowerCase().indexOf(low) !== -1) {{\
-                                                add(cur); break;\
+                            for (var ri = 0; ri < roots.length; ri++) {{\
+                                var stack = [roots[ri]];\
+                                while (stack.length) {{\
+                                    var cur = stack.pop();\
+                                    if (cur.nodeType === 1) {{\
+                                        if (cur.localName && cur.localName.indexOf(low) !== -1) add(cur);\
+                                        else if (cur.attributes) {{\
+                                            for (var a = 0; a < cur.attributes.length; a++) {{\
+                                                if (cur.attributes[a].name.toLowerCase().indexOf(low) !== -1 ||\
+                                                    String(cur.attributes[a].value).toLowerCase().indexOf(low) !== -1) {{\
+                                                    add(cur); break;\
+                                                }}\
                                             }}\
                                         }}\
+                                    }} else if (cur.nodeType === 3) {{\
+                                        if (String(cur.nodeValue || '').toLowerCase().indexOf(low) !== -1) add(cur);\
                                     }}\
-                                }} else if (cur.nodeType === 3) {{\
-                                    if (String(cur.nodeValue || '').toLowerCase().indexOf(low) !== -1) add(cur);\
+                                    if (cur.childNodes) {{\
+                                        for (var k = cur.childNodes.length - 1; k >= 0; k--) stack.push(cur.childNodes[k]);\
+                                    }}\
                                 }}\
-                                if (cur.childNodes) {{\
-                                    for (var k = cur.childNodes.length - 1; k >= 0; k--) stack.push(cur.childNodes[k]);\
-                                }}\
+                            }}\
+                            if (incUa) {{\
+                                walkUa(function(sn) {{\
+                                    if (sn.nodeType === 3 && String(sn.nodeValue || '').toLowerCase().indexOf(low) !== -1) add(sn);\
+                                    else if (sn.nodeType === 1 && sn.localName && String(sn.localName).toLowerCase().indexOf(low) !== -1) add(sn);\
+                                }});\
                             }}\
                         }}\
                     }}\
@@ -893,30 +999,38 @@ pub(super) async fn handle(
             let search_id = string(params, "searchId")?;
             let from_idx = integer(params, "fromIndex")?;
             let to_idx = integer(params, "toIndex")?;
-            let sid_lit =
+            let sid_lit_search =
                 serde_json::to_string(search_id).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var list = dom.reg.searches[{sid_lit}];\
+                    var list = dom.reg.searches[{sid_lit_search}];\
                     if (!list) return {{ __err: 'No search session with given id found' }};\
                     var from = {from_idx}, to = {to_idx};\
                     if (from < 0 || to > list.length || from > to) return {{ __err: 'Invalid search result range' }};\
                     var ids = [];\
+                    var evs = [];\
                     for (var i = from; i < to; i++) {{\
                         var node = list[i];\
-                        dom.id(node);\
-                        if (!{include_ws} && dom.isWhitespaceText(node)) {{\
+                        if (!{doc_published}) {{ ids.push(0); continue; }}\
+                        var isSynth = !!(node && node.__ditingSynth);\
+                        var isReal = typeof Node !== 'undefined' && node instanceof Node;\
+                        if (!isReal && !isSynth) {{ ids.push(0); continue; }}\
+                        if (isReal) dom.id(node);\
+                        if (isReal && !{include_ws} && dom.isWhitespaceText(node)) {{\
                             ids.push(0);\
                         }} else {{\
-                            ids.push(dom.reg.frontIds.get(node) || 0);\
+                            var p = dom.publishPath({sid_lit}, node, {frame_lit}, {include_ws});\
+                            ids.push(p.nodeId);\
+                            for (var e = 0; e < p.events.length; e++) evs.push(p.events[e]);\
                         }}\
                     }}\
-                    return {{ nodeIds: ids, __next: dom.reg.backendNext }};\
+                    return {{ nodeIds: ids, __events: evs, __next: dom.reg.backendNext }};\
                 }})()"
             );
             let (val, side) = eval_dom(&engine, script, params).await?;
-            let val = finish_dom_val(&hub, session, val).await?;
+            let mut val = finish_dom_val(&hub, session, val).await?;
+            emit_pub_events(&mut val, session, &mut out);
             (val, side)
         }
         "DOM.discardSearchResults" => {
@@ -938,7 +1052,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     var cs = getComputedStyle(node);\
@@ -982,7 +1096,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var node = dom.byFrontId({node_id});\
+                    var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
                     var st = node.style;\

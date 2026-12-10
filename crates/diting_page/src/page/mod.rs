@@ -254,6 +254,10 @@ pub struct Page {
     /// Pushed on every successful navigation; truncated on goBack -> new nav.
     pub history: Vec<String>,
     pub history_index: usize,
+    /// When `Page.resetNavigationHistory` ran, records the JS history stack
+    /// length at the time of reset so `sync_virtual_url` doesn't immediately
+    /// restore pre-reset entries while the URL has not changed.
+    pub history_reset_js_len: Option<usize>,
     /// Downloads captured from `Content-Disposition: attachment` or `<a download>`.
     pub(crate) pending_downloads: Vec<PageDownload>,
     pub(crate) network_events: Vec<NetworkEvent>,
@@ -443,6 +447,7 @@ impl Page {
             pending_document: None,
             history: Vec::new(),
             history_index: 0,
+            history_reset_js_len: None,
             pending_downloads: Vec::new(),
             network_events: Vec::new(),
             carried_network_events: Vec::new(),

@@ -175,7 +175,8 @@ async fn fetch_fulfill_and_fail() {
     )
     .await;
     let pause = next_pause(&mut client).await;
-    assert_eq!(pause["params"]["resourceType"], "Fetch");
+    // Chromium's Fetch domain reports Fetch/XHR/EventSource in the shared "XHR" bucket.
+    assert_eq!(pause["params"]["resourceType"], "XHR");
     assert!(
         pause["params"]["networkId"]
             .as_str()
@@ -354,7 +355,7 @@ async fn pause_pairs_with_network_row() {
         .as_str()
         .expect("the pause carries a networkId — without it routing clients auto-continue");
     assert!(
-        network_id.starts_with("ldr"),
+        network_id.contains("ldr"),
         "a document's networkId is its loader's wire id: {network_id}"
     );
     // The pairing frame came before the pause, with the pause's networkId

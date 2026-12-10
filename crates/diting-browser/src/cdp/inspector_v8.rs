@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::{ok, page_of, page_of_mut, session_msg, to_sessions, Failure, Out, SharedHub};
+use super::{ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
 static CALL_ID: AtomicI32 = AtomicI32::new(1);
@@ -21,9 +21,9 @@ pub(super) fn is_handled(method: &str) -> bool {
 
 /// Ensure the page's live V8 isolate has an attached `V8Inspector` and a
 /// notification forwarder task streaming `Debugger.*`/`Profiler.*` events.
-async fn ensure_attached(
+async fn ensure_attached_target(
     hub: &SharedHub,
-    session: &str,
+    target_id: &str,
 ) -> Result<
     (
         String,
@@ -32,14 +32,13 @@ async fn ensure_attached(
     ),
     Failure,
 > {
-    let (engine, target_id, existing) = {
+    let (engine, existing) = {
         let guard = hub.lock().await;
-        let page = page_of(&guard, session)?;
-        (
-            page.engine_session.clone(),
-            page.target_id.clone(),
-            page.v8_inspector.clone(),
-        )
+        let page = guard
+            .pages
+            .get(target_id)
+            .ok_or_else(|| Failure::from(format!("no such target {target_id}")))?;
+        (page.engine_session.clone(), page.v8_inspector.clone())
     };
     if let Some((tx, paused)) = existing {
         return Ok((engine, tx, paused));
@@ -56,11 +55,12 @@ async fn ensure_attached(
     .map_err(|err| Failure::from(session_msg(err)))?;
     {
         let mut guard = hub.lock().await;
-        if let Ok(page) = page_of_mut(&mut guard, session) {
+        if let Some(page) = guard.pages.get_mut(target_id) {
             page.v8_inspector = Some((pause_tx.clone(), paused.clone()));
         }
     }
     let hub_clone = hub.clone();
+    let tid = target_id.to_string();
     tokio::spawn(async move {
         while let Some(raw) = notif_rx.recv().await {
             let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -73,14 +73,14 @@ async fn ensure_attached(
             let mut out = Out::default();
             {
                 let guard = hub_clone.lock().await;
-                if !guard.pages.contains_key(&target_id) {
+                if !guard.pages.contains_key(&tid) {
                     break;
                 }
                 to_sessions(
                     &guard,
                     &mut out,
                     0,
-                    &target_id,
+                    &tid,
                     |slot| {
                         if method.starts_with("Debugger.") {
                             slot.debugger_on
@@ -100,6 +100,69 @@ async fn ensure_attached(
         }
     });
     Ok((engine, pause_tx, paused))
+}
+
+async fn ensure_attached(
+    hub: &SharedHub,
+    session: &str,
+) -> Result<
+    (
+        String,
+        std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ),
+    Failure,
+> {
+    let target_id = {
+        let guard = hub.lock().await;
+        page_of(&guard, session)?.target_id.clone()
+    };
+    ensure_attached_target(hub, &target_id).await
+}
+
+/// Internal helper for `Tracing` CPU profiling to drive V8's `Profiler.*` on a
+/// page target without requiring a client session to have enabled `Profiler`.
+pub(super) async fn call_target_raw(
+    hub: &SharedHub,
+    target_id: &str,
+    method: &str,
+    params: Value,
+) -> Option<Value> {
+    let (engine, pause_tx, paused) = ensure_attached_target(hub, target_id).await.ok()?;
+    let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
+    let wire = json!({
+        "id": call_id,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let raw_reply = if paused.load(Ordering::SeqCst) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        pause_tx
+            .send(diting::diting_js::InspectorCommand {
+                call_id,
+                message: wire,
+                reply: reply_tx,
+            })
+            .ok()?;
+        tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .ok()?
+            .ok()?
+    } else {
+        send_command(&engine, |reply| SessionCommand::V8Inspector {
+            call_id,
+            message: wire,
+            reply,
+        })
+        .await
+        .ok()?
+    };
+    let parsed: Value = serde_json::from_str(&raw_reply).ok()?;
+    if parsed.get("error").is_some() {
+        return None;
+    }
+    Some(parsed.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
 pub(super) async fn handle_page(

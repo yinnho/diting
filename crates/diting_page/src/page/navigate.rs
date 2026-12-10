@@ -5,7 +5,6 @@
 //! page helpers a navigation calls.
 
 use diting_dom::{parse_html, DomTree};
-use diting_net::{NetError, Response};
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
@@ -111,91 +110,6 @@ pub(super) fn escape_for_js_template_literal(input: &str) -> String {
 use crate::lifecycle::LifecycleState;
 
 impl Page {
-    /// Fetch the main document. Stealth mode bypasses the tracing client —
-    /// the wreq-backed stealth transport has no callback hook (and stealth
-    /// pages are exactly the ones whose observers should not double-fire on
-    /// a side channel); observers still see scripts/stylesheets/fetches.
-    pub(super) async fn fetch_document(&self, url: &Url) -> Result<Response, NetError> {
-        // CDP Fetch interception covers navigation documents too (Playwright
-        // `page.route` / Puppeteer `setRequestInterception`). The document
-        // request parks on the same resolution channel as a script-initiated
-        // fetch; the load task runs spawned off the CDP loop, so the bridge
-        // can answer it from a later command or the idle pump. No answer
-        // inside the shared resolution timeout → fall through to the real
-        // request (Continue semantics). Intercept resolution `Continue`
-        // overrides (url/method/headers rewrites) are not applied to
-        // documents — clients rewrite the bare `route.continue_()` case in
-        // practice, and honored rewrites would need re-running the SSRF gate
-        // on the substituted URL before commit.
-        if let Some(tx) = &self.intercept_tx {
-            let (resolver, rx) = tokio::sync::oneshot::channel();
-            let mut headers = std::collections::HashMap::new();
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                headers.insert("User-Agent".to_string(), ua.clone());
-            }
-            let request = diting_js::ops::InterceptedRequest {
-                url: url.to_string(),
-                method: "GET".to_string(),
-                headers,
-                post_data: None,
-                resource_type: "Document".to_string(),
-                request_id: String::new(),
-                response_status: None,
-                response_headers: None,
-                response_body: None,
-                resolver,
-            };
-            if tx.send(request).is_ok() {
-                let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
-                    Ok(Ok(diting_js::ops::InterceptResolution::Fulfill {
-                        status,
-                        headers,
-                        body,
-                    })) => {
-                        return Ok(Response {
-                            url: url.clone(),
-                            status,
-                            headers,
-                            body,
-                            redirected_from: Vec::new(),
-                            redirect_hops: Vec::new(),
-                            request_headers: std::collections::HashMap::new(),
-                            from_cache: false,
-                        });
-                    }
-                    Ok(Ok(diting_js::ops::InterceptResolution::Fail { reason })) => {
-                        return Err(NetError::Network(format!(
-                            "request blocked by client, reason: {reason}"
-                        )));
-                    }
-                    // Continue / dropped resolver / timeout: real request below.
-                    Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
-                }
-            }
-        }
-        // A JS/link-initiated navigation carries the referring document's
-        // URL per browser semantics; direct automation navigations leave
-        // the staged referrer empty (edb1785) and go out bare. `facts`
-        // prefers the in-flight draft: the live document still belongs to
-        // the outgoing realm.
-        let staged_referrer = self.facts().referrer();
-        let referrer = if staged_referrer.is_empty() {
-            None
-        } else {
-            Some(staged_referrer.as_str())
-        };
-        self.http_client
-            .fetch_with_callbacks(
-                url,
-                Some(&self.callbacks),
-                diting_net::ResourceType::Document,
-                referrer,
-            )
-            .await
-    }
-
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
         if let Some(js) = &self.js {
             js.take_pending_navigation()
@@ -722,6 +636,10 @@ impl Page {
                 e.to_string(),
                 e.failure(),
             );
+            let failed_hops = self.http_client.take_last_failed_redirects();
+            if let Some(last_url) = failed_hops.last().map(|h| h.url.clone()) {
+                self.fill_redirect_trail(last_url, failed_hops);
+            }
             PageError::from(e)
         })?;
         let fetch_ms = t_fetch.elapsed().as_micros();

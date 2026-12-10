@@ -60,10 +60,12 @@ pub(super) async fn reload(
 /// the engine's navigation failures are spelled out and not sorted into
 /// kinds, so the reply says what the engine said.
 async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), Failure> {
-    let engine = {
+    let (engine, pre_target_id) = {
         let hub = hub.lock().await;
-        page_of(&hub, session)?.engine_session.clone()
+        let page = page_of(&hub, session)?;
+        (page.engine_session.clone(), page.target_id.clone())
     };
+    super::trace::maybe_harvest_page_profiler(&hub, &pre_target_id).await;
     let (nav, rows, failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.to_string(),
@@ -80,6 +82,37 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
             ),
         };
     let hub_shared = hub.clone();
+    let is_error_doc = nav.is_err()
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && matches!(
+            failure,
+            diting::diting_net::NetFailure::ConnectionReset
+                | diting::diting_net::NetFailure::EmptyResponse
+                | diting::diting_net::NetFailure::ContentLengthMismatch
+                | diting::diting_net::NetFailure::IncompleteChunkedEncoding
+        );
+    let err_doc_info = if is_error_doc {
+        let err_msg = nav.as_ref().err().map(String::as_str).unwrap_or("");
+        let error_text =
+            super::network_events::navigation_error_with_message(&failure, err_msg, url);
+        let unreachable = rows
+            .iter()
+            .rev()
+            .find(|r| r.resource_type == "Document")
+            .and_then(|r| r.redirects.last().map(|h| h.url.clone()))
+            .unwrap_or_else(|| url.to_string());
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::CommitErrorDocument {
+                unreachable_url: unreachable.clone(),
+                error_text: error_text.clone(),
+            },
+            reply,
+        })
+        .await;
+        Some((unreachable, error_text))
+    } else {
+        None
+    };
     let mut hub = hub.lock().await;
     let local = local_of(&hub, session);
     {
@@ -87,15 +120,27 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
         page.loader += 1;
         if let Ok(resp) = &nav {
             page.url = resp.url.clone();
+            page.unreachable_url = None;
             page.title = resp.title.clone().unwrap_or_default();
-            // A navigation that did not commit keeps the old document —
-            // its state, its realm and so its execution contexts, which a
-            // renewal here orphaned while the realm lived on (measured:
-            // `evaluate` with a context id died "Cannot find context"
-            // after any failed navigation).
             renew_worlds(page);
+            page.v8_inspector = None;
+        } else if let Some((ref unreachable, ref err_text)) = err_doc_info {
+            page.url = "chrome-error://chromewebdata/".to_string();
+            page.unreachable_url = Some(unreachable.clone());
+            page.title = format!("Error: {err_text}");
+            renew_worlds(page);
+            page.v8_inspector = None;
         }
         super::remember_doc_rows(page, &rows);
+    }
+    if nav.is_ok() || err_doc_info.is_some() {
+        let tid = page_of(&hub, session)?.target_id.clone();
+        for slot in hub.sessions.values_mut() {
+            if slot.on(&tid) {
+                slot.dom_doc_published = false;
+                slot.dom_gen += 1;
+            }
+        }
     }
     let target_id = page_of(&hub, session)?.target_id.clone();
     let loader_id = loader_of(page_of(&hub, session)?);
@@ -109,25 +154,41 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
     // document's request when `frameNavigated` arrives.
     super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
     let reply = match &nav {
-        Ok(_) => {
+        Ok(resp) => {
             nav_events(&hub, page_of(&hub, session)?, local, &mut out);
             super::page_side::navigation_console_frames(
                 &mut hub, local, &target_id, &calls, &mut out,
             );
+            if let Some((ref sd_url, kind)) = resp.post_load_same_doc {
+                if let Ok(page) = page_of_mut(&mut hub, session) {
+                    page.url = sd_url.clone();
+                }
+                same_document_events(&hub, page_of(&hub, session)?, local, sd_url, kind, &mut out);
+            }
             json!({
                 "frameId": target_id,
                 "loaderId": loader_id,
                 "isDownload": false,
             })
         }
-        Err(_) => json!({
-            "frameId": target_id,
-            "errorText": super::network_events::navigation_error(&failure),
-            "isDownload": false,
-            "loaderId": loader_id,
-        }),
+        Err(ref err_msg) => {
+            let error_text =
+                super::network_events::navigation_error_with_message(&failure, err_msg, url);
+            if err_doc_info.is_some() {
+                error_doc_events(&hub, page_of(&hub, session)?, local, &mut out);
+            }
+            json!({
+                "frameId": target_id,
+                "errorText": error_text,
+                "isDownload": false,
+                "loaderId": loader_id,
+            })
+        }
     };
     drop(hub);
+    if nav.is_ok() {
+        super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
+    }
     if nav.is_ok() && any_audits {
         if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
             script: "document.compatMode === 'BackCompat'".to_string(),
@@ -187,7 +248,7 @@ pub(super) async fn navigation_history(hub: SharedHub, session: &str) -> Result<
                 "url": url,
                 "userTypedURL": url,
                 "title": "",
-                "transitionType": "link",
+                "transitionType": if position == 0 { "auto_toplevel" } else { "link" },
             })
         })
         .collect();
@@ -254,6 +315,7 @@ pub(super) async fn navigate_to_entry(
         same_document_events(
             &hub,
             page_of(&hub, session)?,
+            local,
             &url,
             crate::session::SameDocumentKind::History,
             &mut out,
@@ -274,6 +336,7 @@ pub(super) async fn navigate_to_entry(
 pub(super) fn same_document_events(
     hub: &Hub,
     page: &PageSlot,
+    local: u64,
     url: &str,
     kind: crate::session::SameDocumentKind,
     out: &mut Out,
@@ -287,7 +350,7 @@ pub(super) fn same_document_events(
     to_sessions(
         hub,
         out,
-        0,
+        local,
         frame_id,
         page_on,
         "Page.frameStartedLoading",
@@ -296,7 +359,7 @@ pub(super) fn same_document_events(
     to_sessions(
         hub,
         out,
-        0,
+        local,
         frame_id,
         page_on,
         "Page.navigatedWithinDocument",
@@ -305,7 +368,7 @@ pub(super) fn same_document_events(
     to_sessions(
         hub,
         out,
-        0,
+        local,
         frame_id,
         page_on,
         "Page.frameStoppedLoading",
@@ -469,5 +532,207 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
             "Target.targetInfoChanged",
             json!({ "targetInfo": info_of(hub, page) }),
         );
+    }
+}
+
+/// Emit CDP events for a committed browser-owned error document
+/// (`chrome-error://chromewebdata/`) in Chromium's exact wire order:
+/// `Network.requestWillBeSent` + `Network.loadingFailed` (already emitted) ->
+/// `Runtime.executionContextsCleared` -> `Page.frameNavigated` ->
+/// `Runtime.executionContextCreated` -> `Network.loadingFinished` ->
+/// `Page.domContentEventFired` -> `Page.loadEventFired` -> `Page.frameStoppedLoading`.
+fn error_doc_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
+    let now = now_secs();
+    let loader = loader_of(page);
+    let frame_id = page.target_id.as_str();
+    let page_on = |slot: &SessionSlot| slot.page_on;
+    let runtime_on = |slot: &SessionSlot| slot.runtime_on;
+    let lifecycle_on = |slot: &SessionSlot| slot.page_on && slot.lifecycle_on;
+    let lifecycle_of = |name: &str| lifecycle(frame_id, &loader, name, now);
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        lifecycle_on,
+        "Page.lifecycleEvent",
+        || lifecycle_of("init"),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        runtime_on,
+        "Runtime.executionContextsCleared",
+        || json!({}),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        page_on,
+        "Page.frameNavigated",
+        || json!({ "frame": frame_of(page), "type": "Navigation" }),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        |slot| slot.dom_on,
+        "DOM.documentUpdated",
+        || json!({}),
+    );
+    for world in &page.worlds {
+        to_sessions(
+            hub,
+            out,
+            local,
+            frame_id,
+            runtime_on,
+            "Runtime.executionContextCreated",
+            || context_of(page, world),
+        );
+    }
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        |slot| slot.network_on,
+        "Network.loadingFinished",
+        || {
+            json!({
+                "requestId": loader,
+                "timestamp": now,
+                "encodedDataLength": 0,
+                "encodedBodyLength": 0,
+            })
+        },
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        page_on,
+        "Page.domContentEventFired",
+        || json!({ "timestamp": now }),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        lifecycle_on,
+        "Page.lifecycleEvent",
+        || lifecycle_of("DOMContentLoaded"),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        page_on,
+        "Page.loadEventFired",
+        || json!({ "timestamp": now }),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        lifecycle_on,
+        "Page.lifecycleEvent",
+        || lifecycle_of("load"),
+    );
+    to_sessions(
+        hub,
+        out,
+        local,
+        frame_id,
+        page_on,
+        "Page.frameStoppedLoading",
+        || json!({ "frameId": frame_id }),
+    );
+    if hub.discovering(page.owner) {
+        deliver(
+            hub,
+            out,
+            local,
+            (page.owner, None),
+            "Target.targetInfoChanged",
+            json!({ "targetInfo": info_of(hub, page) }),
+        );
+    }
+}
+
+/// Perform a script-triggered navigation (`window.open(url, '_self')`,
+/// `popup.location.href = url`, or deferred popup initial URL) on `target_id`
+/// in the background, broadcasting full `Page.*`/`Network.*`/`Runtime.*` events
+/// to every attached session on `target_id`.
+pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: String) {
+    let engine = {
+        let guard = hub.lock().await;
+        let Some(page) = guard.pages.get(&target_id) else {
+            return;
+        };
+        page.engine_session.clone()
+    };
+    super::trace::maybe_harvest_page_profiler(&hub, &target_id).await;
+    let (nav, rows, _failure, calls) =
+        match send_command(&engine, |reply| SessionCommand::NavigateCdp {
+            url: url.clone(),
+            reply,
+        })
+        .await
+        {
+            Ok(answer) => answer,
+            Err(_) => return,
+        };
+    let mut out = Out::default();
+    let committed = nav.is_ok();
+    {
+        let mut guard = hub.lock().await;
+        if let Some(page) = guard.pages.get_mut(&target_id) {
+            page.loader += 1;
+            if let Ok(resp) = &nav {
+                page.url = resp.url.clone();
+                page.unreachable_url = None;
+                page.title = resp.title.clone().unwrap_or_default();
+                renew_worlds(page);
+                page.v8_inspector = None;
+            }
+            super::remember_doc_rows(page, &rows);
+        } else {
+            return;
+        }
+        if committed {
+            for slot in guard.sessions.values_mut() {
+                if slot.on(&target_id) {
+                    slot.dom_doc_published = false;
+                    slot.dom_gen += 1;
+                }
+            }
+        }
+        if let Some(page) = guard.pages.get(&target_id) {
+            super::network_events::network_frames(&guard, 0, page, &rows, &mut out);
+            if committed {
+                nav_events(&guard, page, 0, &mut out);
+            }
+        }
+        if committed {
+            super::page_side::navigation_console_frames(
+                &mut guard, 0, &target_id, &calls, &mut out,
+            );
+        }
+    }
+    for (outbox, frame) in out.spill {
+        let _ = outbox.send(frame);
+    }
+    if committed {
+        super::trace::maybe_start_page_profiler(&hub, &target_id).await;
     }
 }

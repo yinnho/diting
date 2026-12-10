@@ -45,7 +45,7 @@ use super::{params, Out, SharedHub};
 /// deadlocks.
 #[derive(Default)]
 pub(super) struct SocketDispatcher {
-    lanes: HashMap<Option<String>, mpsc::UnboundedSender<String>>,
+    lanes: HashMap<Option<String>, mpsc::UnboundedSender<(String, bool)>>,
 }
 
 impl SocketDispatcher {
@@ -57,7 +57,7 @@ impl SocketDispatcher {
         results_tx: mpsc::UnboundedSender<Out>,
         text: String,
     ) {
-        let (lane, bypass) = routing_hint(&text);
+        let (lane, bypass, spawn_inline) = routing_hint(&text);
         if bypass {
             tokio::spawn(async move {
                 let out = super::dispatch(hub, client, home.as_deref(), &text).await;
@@ -76,24 +76,35 @@ impl SocketDispatcher {
             return;
         }
         let tx = self.lanes.entry(lane).or_insert_with(|| {
-            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            let (tx, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
             tokio::spawn(async move {
-                while let Some(frame) = rx.recv().await {
-                    let out = super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
-                    if results_tx.send(out).is_err() {
-                        break;
+                while let Some((frame, inline)) = rx.recv().await {
+                    if inline {
+                        let h = hub.clone();
+                        let h_home = home.clone();
+                        let rtx = results_tx.clone();
+                        tokio::spawn(async move {
+                            let out = super::dispatch(h, client, h_home.as_deref(), &frame).await;
+                            let _ = rtx.send(out);
+                        });
+                    } else {
+                        let out =
+                            super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
+                        if results_tx.send(out).is_err() {
+                            break;
+                        }
                     }
                 }
             });
             tx
         });
-        let _ = tx.send(text);
+        let _ = tx.send((text, spawn_inline));
     }
 }
 
-fn routing_hint(text: &str) -> (Option<String>, bool) {
+fn routing_hint(text: &str) -> (Option<String>, bool, bool) {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return (None, false);
+        return (None, false, false);
     };
     let session = val
         .get("sessionId")
@@ -102,8 +113,14 @@ fn routing_hint(text: &str) -> (Option<String>, bool) {
         .map(str::to_string);
     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("Tracing.") {
-        return (Some("__tracing__".to_string()), false);
+        return (Some("__tracing__".to_string()), false, false);
     }
+    let spawn_inline = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn")
+        && val
+            .get("params")
+            .and_then(|p| p.get("awaitPromise"))
+            .and_then(Value::as_bool)
+            == Some(true);
     let bypass = matches!(
         method,
         "Fetch.continueRequest"
@@ -117,13 +134,15 @@ fn routing_hint(text: &str) -> (Option<String>, bool) {
             | "IO.read"
             | "IO.close"
             | "Page.handleJavaScriptDialog"
+            | "Page.close"
             | "Target.closeTarget"
+            | "Target.disposeBrowserContext"
             | "Browser.close"
             | "Browser.cancelDownload"
     ) || method.starts_with("Debugger.")
         || method.starts_with("Profiler.")
         || method == "Runtime.setAsyncCallStackDepth";
-    (session, bypass)
+    (session, bypass, spawn_inline)
 }
 
 /// A frame as read.

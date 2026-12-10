@@ -5,21 +5,70 @@
         return dom;
     }
     var doc = document;
+    var prevBackend = Math.max(
+        (fresh && fresh > 0) ? fresh : 1,
+        (dom && dom.reg && dom.reg.backendNext) ? dom.reg.backendNext : 1,
+        globalThis.__diting_cdp_backend_next || 1
+    );
+    var prevFront = Math.max(
+        (dom && dom.reg && dom.reg.frontNext) ? dom.reg.frontNext : 1,
+        globalThis.__diting_cdp_front_next || 1
+    );
     var reg = {
         doc: doc,
         ids: new WeakMap(),
         nodes: Object.create(null),
-        backendNext: (fresh && fresh > 0) ? fresh : 1,
+        backendNext: prevBackend,
         frontIds: new WeakMap(),
         frontNodes: Object.create(null),
-        frontNext: 1,
+        frontNext: prevFront,
         searches: Object.create(null),
         searchNext: 1,
+        uaCache: new WeakMap(),
+        sessNodes: Object.create(null),
+        sessExpanded: Object.create(null),
     };
     dom = globalThis.__diting_cdp_dom = {
         reg: reg,
         byId: function(id) { return reg.nodes[id] || null; },
-        byFrontId: function(id) { return reg.frontNodes[id] || null; },
+        isPub: function(sid, node) {
+            if (!node) return false;
+            if (!sid) return !!reg.frontIds.get(node);
+            var set = reg.sessNodes[sid];
+            return !!(set && set.has(node));
+        },
+        markPub: function(sid, node, expanded) {
+            if (!sid || !node) return;
+            var set = reg.sessNodes[sid] || (reg.sessNodes[sid] = new WeakSet());
+            set.add(node);
+            if (expanded) {
+                var exp = reg.sessExpanded[sid] || (reg.sessExpanded[sid] = new WeakSet());
+                exp.add(node);
+            }
+        },
+        isExp: function(sid, node) {
+            if (!sid || !node) return false;
+            var exp = reg.sessExpanded[sid];
+            return !!(exp && exp.has(node));
+        },
+        resetPub: function(sid) {
+            if (!sid) return;
+            reg.sessNodes[sid] = new WeakSet();
+            reg.sessExpanded[sid] = new WeakSet();
+        },
+        publishedSids: function(node) {
+            var out = [];
+            if (!node) return out;
+            for (var sid in reg.sessNodes) {
+                if (reg.sessNodes[sid] && reg.sessNodes[sid].has(node)) out.push(sid);
+            }
+            return out;
+        },
+        byFrontId: function(id, sid) {
+            var n = reg.frontNodes[id] || null;
+            if (n && sid && !dom.isPub(sid, n)) return null;
+            return n;
+        },
         frontId: function(node) {
             var id = reg.frontIds.get(node);
             if (!id) {
@@ -62,6 +111,11 @@
         },
         // Synthetic nodes of the user-agent shadow trees Chrome publishes for
         // form controls: no node of the page's own stands behind them.
+        markSynth: function(out) {
+            Object.defineProperty(out, '__ditingSynth', { value: true });
+            reg.nodes[out.backendNodeId] = out;
+            return out;
+        },
         synth: function(name, attrs, kids) {
             var attributes = [];
             for (var k in (attrs || {})) attributes.push(k, attrs[k]);
@@ -76,14 +130,53 @@
                 childNodeCount: children.length,
             };
             if (attributes.length) out.attributes = attributes;
-            if (children.length) out.children = children;
-            return out;
+            if (children.length) {
+                out.children = children;
+                for (var ci = 0; ci < children.length; ci++) {
+                    Object.defineProperty(children[ci], '__ditingParent', { value: out, configurable: true });
+                }
+            }
+            return dom.markSynth(out);
         },
         synthText: function(text) {
-            return {
+            return dom.markSynth({
                 nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 3, nodeName: '#text',
                 localName: '', nodeValue: String(text), childNodeCount: 0,
+            });
+        },
+        assignSynthFront: function(sn, sid) {
+            if (!sn) return;
+            sn.nodeId = dom.frontId(sn);
+            if (sid) dom.markPub(sid, sn, !!(sn.children && sn.children.length));
+            if (sn.children) {
+                for (var i = 0; i < sn.children.length; i++) dom.assignSynthFront(sn.children[i], sid);
+            }
+            if (sn.pseudoElements) {
+                for (var j = 0; j < sn.pseudoElements.length; j++) dom.assignSynthFront(sn.pseudoElements[j], sid);
+            }
+        },
+        cloneSynth: function(sn, depth, assignFront, sid) {
+            var willEmitKids = !!(sn.children && (depth === null || depth === undefined || depth === -1 || depth > 0));
+            var nid = assignFront ? dom.frontId(sn) : (dom.isPub(sid, sn) ? (reg.frontIds.get(sn) || 0) : 0);
+            if (assignFront && sid) dom.markPub(sid, sn, willEmitKids);
+            var out = {
+                nodeId: nid,
+                backendNodeId: sn.backendNodeId,
+                nodeType: sn.nodeType,
+                nodeName: sn.nodeName,
+                localName: sn.localName,
+                nodeValue: sn.nodeValue,
+                childNodeCount: sn.childNodeCount,
             };
+            if (sn.attributes) out.attributes = sn.attributes.slice();
+            if (sn.shadowRootType) out.shadowRootType = sn.shadowRootType;
+            if (sn.pseudoType) out.pseudoType = sn.pseudoType;
+            if (sn.pseudoElements) out.pseudoElements = sn.pseudoElements.map(function(p) { return dom.cloneSynth(p, 0, assignFront, sid); });
+            if (willEmitKids) {
+                var nd = (depth === null || depth === undefined || depth === -1) ? -1 : depth - 1;
+                out.children = sn.children.map(function(c) { return dom.cloneSynth(c, nd, assignFront, sid); });
+            }
+            return out;
         },
         optionLabel: function(o) {
             var l = o.getAttribute('label');
@@ -97,13 +190,21 @@
             if (lang === 'ja' || lang.indexOf('ja-') === 0) return '\u8a73\u7d30';
             return 'Details';
         },
-        markerPseudo: function() {
-            return {
+        markerPseudo: function(assignFront, sid) {
+            var out = dom.markSynth({
                 nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 1, nodeName: '::marker',
                 localName: '::marker', nodeValue: '', childNodeCount: 0, pseudoType: 'marker',
-            };
+            });
+            if (assignFront) {
+                out.nodeId = dom.frontId(out);
+                if (sid) dom.markPub(sid, out, false);
+            }
+            return out;
         },
         uaShadow: function(node) {
+            var cacheKey = String(node.tagName || '') + '|' + String(node.type || '') + '|' + String(node.value == null ? '' : node.value) + '|' + String(!!node.open) + '|' + String(node.selectedIndex == null ? '' : node.selectedIndex);
+            var cached = reg.uaCache.get(node);
+            if (cached && cached.key === cacheKey) return cached.root;
             var S = dom.synth, T = dom.synthText;
             var tag = node.tagName;
             var text = function(v) { return v === '' ? [] : [T(v)]; };
@@ -265,13 +366,19 @@
                     S('div', {pseudo: '-webkit-progress-bar'}, [S('div', pattrs)])])];
             }
             if (!root) return null;
-            return {
+            var sr = dom.markSynth({
                 nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 11, nodeName: '#document-fragment',
                 localName: '', nodeValue: '', childNodeCount: root.length, children: root,
                 shadowRootType: 'user-agent',
-            };
+            });
+            Object.defineProperty(sr, '__ditingHost', { value: node, configurable: true });
+            for (var ri = 0; ri < root.length; ri++) {
+                Object.defineProperty(root[ri], '__ditingParent', { value: sr, configurable: true });
+            }
+            reg.uaCache.set(node, { key: cacheKey, root: sr });
+            return sr;
         },
-        pseudoNodes: function(node) {
+        pseudoNodes: function(node, assignFront, sid) {
             var pseudos = [];
             try {
                 if (!dom.laidOut(node)) return pseudos;
@@ -289,7 +396,7 @@
                     var lst = cs.listStyleType;
                     var lsi = cs.listStyleImage;
                     if (!(lst === 'none' && (!lsi || lsi === 'none'))) {
-                        pseudos.push(dom.markerPseudo());
+                        pseudos.push(dom.markerPseudo(assignFront, sid));
                     }
                 }
             } catch (e) {}
@@ -298,11 +405,14 @@
         isWhitespaceText: function(node) {
             return node && node.nodeType === 3 && String(node.nodeValue || '').trim() === '';
         },
-        describeTree: function(node, frameId, depth, pierce, assignFront, fresh, includeWs) {
+        describeTree: function(node, frameId, depth, pierce, assignFront, fresh, includeWs, sid) {
+            if (node && node.__ditingSynth) {
+                return dom.cloneSynth(node, depth, assignFront, sid);
+            }
             var keepWs = includeWs !== false;
             var type = node.nodeType;
             var hiddenWs = !keepWs && dom.isWhitespaceText(node);
-            var nid = hiddenWs ? 0 : (assignFront ? dom.frontId(node) : (reg.frontIds.get(node) || 0));
+            var nid = hiddenWs ? 0 : (assignFront ? dom.frontId(node) : (dom.isPub(sid, node) ? (reg.frontIds.get(node) || 0) : 0));
             var visibleKids = [];
             if (node.childNodes) {
                 for (var k = 0; k < node.childNodes.length; k++) {
@@ -311,6 +421,8 @@
                     visibleKids.push(ch);
                 }
             }
+            var willEmitKids = !!(depth !== null && depth !== undefined && (depth === -1 || depth > 0) && node.childNodes);
+            if (assignFront && sid && !hiddenWs) dom.markPub(sid, node, willEmitKids);
             var out = {
                 nodeId: nid,
                 backendNodeId: dom.id(node, fresh),
@@ -330,24 +442,28 @@
                 if (pierce) {
                     var srNode = node.shadowRoot || node._shadowRoot;
                     if (srNode) {
-                        var sr = dom.describeTree(srNode, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs);
+                        var sr = dom.describeTree(srNode, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs, sid);
                         sr.shadowRootType = srNode.mode || 'open';
                         out.shadowRoots = [sr];
                     }
                 }
                 if (pierce && !out.shadowRoots) {
                     var ua = dom.uaShadow(node);
-                    if (ua) out.shadowRoots = [ua];
+                    if (ua) {
+                        if (assignFront) dom.assignSynthFront(ua, sid);
+                        out.shadowRoots = [dom.cloneSynth(ua, -1, assignFront, sid)];
+                    }
                 }
-                var pe = dom.pseudoNodes(node);
+                var pe = dom.pseudoNodes(node, assignFront, sid);
                 if (pe.length) out.pseudoElements = pe;
                 if (node.tagName === 'TEMPLATE' && node.content) {
-                    out.templateContent = dom.describeTree(node.content, null, 0, pierce, assignFront, undefined, keepWs);
+                    out.templateContent = dom.describeTree(node.content, null, 0, pierce, assignFront, undefined, keepWs, sid);
                 }
                 if (pierce && node.tagName === 'IFRAME') {
                     try {
-                        if (node.contentDocument) {
-                            out.contentDocument = dom.describeTree(node.contentDocument, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs);
+                        var fdoc = node.contentDocument || node._iframeDoc;
+                        if (fdoc) {
+                            out.contentDocument = dom.describeTree(fdoc, null, depth === -1 ? -1 : Math.max(0, depth - 1), pierce, assignFront, undefined, keepWs, sid);
                         }
                     } catch (e) {}
                 }
@@ -360,11 +476,11 @@
                 out.publicId = node.publicId || '';
                 out.systemId = node.systemId || '';
             }
-            if (depth !== null && depth !== undefined && (depth === -1 || depth > 0) && node.childNodes) {
+            if (willEmitKids) {
                 var nextDepth = depth === -1 ? -1 : depth - 1;
                 var children = [];
                 for (var c = 0; c < visibleKids.length; c++) {
-                    children.push(dom.describeTree(visibleKids[c], frameId, nextDepth, pierce, assignFront, undefined, keepWs));
+                    children.push(dom.describeTree(visibleKids[c], frameId, nextDepth, pierce, assignFront, undefined, keepWs, sid));
                 }
                 out.children = children;
             }
@@ -372,8 +488,181 @@
         },
         // `fresh` is the number the hub reserved for this call: a node
         // without one takes it.
-        describe: function(node, frameId, fresh, depth, pierce, includeWs) {
-            return dom.describeTree(node, frameId, depth, !!pierce, false, fresh, includeWs);
+        describe: function(node, frameId, fresh, depth, pierce, includeWs, sid) {
+            return dom.describeTree(node, frameId, depth, !!pierce, false, fresh, includeWs, sid);
+        },
+        visibleChildren: function(node, includeWs) {
+            var keepWs = includeWs !== false;
+            var kids = [];
+            if (node && node.childNodes) {
+                for (var i = 0; i < node.childNodes.length; i++) {
+                    var ch = node.childNodes[i];
+                    if (!keepWs && dom.isWhitespaceText(ch)) continue;
+                    kids.push(ch);
+                }
+            }
+            return kids;
+        },
+        findIframeForDoc: function(targetDoc) {
+            if (!targetDoc || targetDoc === doc) return null;
+            var stack = [doc];
+            while (stack.length) {
+                var cur = stack.pop();
+                if (cur && cur.nodeType === 1) {
+                    if (cur.tagName === 'IFRAME' || cur.tagName === 'FRAME') {
+                        try {
+                            if (cur.contentDocument === targetDoc || cur._iframeDoc === targetDoc) return cur;
+                        } catch (e) {}
+                    }
+                    var sr = cur.shadowRoot || cur._shadowRoot;
+                    if (sr) stack.push(sr);
+                }
+                if (cur && cur.childNodes) {
+                    for (var i = cur.childNodes.length - 1; i >= 0; i--) stack.push(cur.childNodes[i]);
+                }
+            }
+            return null;
+        },
+        describePreserving: function(node, frameId, includeWs, sid, forceFrameDoc) {
+            if (node && node.__ditingSynth) return dom.cloneSynth(node, -1, true, sid);
+            var desc = dom.describeTree(node, frameId, 0, false, true, undefined, includeWs, sid);
+            if (node && node.nodeType === 1) {
+                var sr = node.shadowRoot || node._shadowRoot;
+                if (sr && dom.isPub(sid, sr)) {
+                    var srDesc = dom.describePreserving(sr, null, includeWs, sid, null);
+                    srDesc.shadowRootType = sr.mode || 'open';
+                    desc.shadowRoots = [srDesc];
+                } else {
+                    var cachedUa = reg.uaCache.get(node);
+                    if (cachedUa && dom.isPub(sid, cachedUa.root)) {
+                        desc.shadowRoots = [dom.cloneSynth(cachedUa.root, -1, true, sid)];
+                    }
+                }
+                if (node.tagName === 'TEMPLATE' && node.content && dom.isExp(sid, node.content)) {
+                    desc.templateContent = dom.describePreserving(node.content, null, includeWs, sid, null);
+                }
+                if (node.tagName === 'IFRAME') {
+                    try {
+                        var fdoc = (forceFrameDoc && forceFrameDoc.frame === node) ? forceFrameDoc.doc : (node.contentDocument || node._iframeDoc);
+                        if (fdoc && ((forceFrameDoc && forceFrameDoc.frame === node) || dom.isPub(sid, fdoc))) {
+                            desc.contentDocument = dom.describePreserving(fdoc, null, includeWs, sid, null);
+                        }
+                    } catch (e) {}
+                }
+            }
+            if (dom.isExp(sid, node)) {
+                var kids = dom.visibleChildren(node, includeWs);
+                desc.children = kids.map(function(c) {
+                    return dom.describePreserving(c, frameId, includeWs, sid, forceFrameDoc);
+                });
+                dom.markPub(sid, node, true);
+            }
+            return desc;
+        },
+        publishPath: function(sid, target, frameId, includeWs) {
+            var keepWs = includeWs !== false;
+            if (!target) return { nodeId: 0, events: [] };
+            if (!target.__ditingSynth && !keepWs && dom.isWhitespaceText(target)) {
+                return { nodeId: 0, events: [] };
+            }
+            if (dom.isPub(sid, target)) {
+                return { nodeId: dom.frontId(target), events: [] };
+            }
+            function stepUp(n) {
+                if (!n) return null;
+                if (n.__ditingSynth) {
+                    if (n.__ditingParent) return { parent: n.__ditingParent, kind: 'synthChild' };
+                    if (n.__ditingHost) return { parent: n.__ditingHost, kind: 'uaShadow' };
+                    return null;
+                }
+                if (n.parentNode) return { parent: n.parentNode, kind: 'child' };
+                if (n.nodeType === 11 && n.host) return { parent: n.host, kind: 'shadow' };
+                if (n.nodeType === 9 && n !== doc) {
+                    var fr = dom.findIframeForDoc(n);
+                    if (fr) return { parent: fr, kind: 'frame' };
+                }
+                return null;
+            }
+            var chain = [];
+            var cur = target;
+            var anchor = null;
+            while (cur) {
+                if (dom.isPub(sid, cur)) { anchor = cur; break; }
+                var st = stepUp(cur);
+                if (!st) break;
+                chain.push({ node: cur, parent: st.parent, kind: st.kind });
+                cur = st.parent;
+            }
+            var events = [];
+            if (!anchor) {
+                var det = dom.describeTree(target, frameId, 0, false, true, undefined, keepWs, sid);
+                events.push({ method: 'DOM.setChildNodes', params: { parentId: 0, nodes: [det] } });
+                return { nodeId: dom.frontId(target), events: events };
+            }
+            chain.reverse();
+            for (var i = 0; i < chain.length; i++) {
+                var item = chain[i];
+                if (dom.isPub(sid, item.node)) continue;
+                var p = item.parent;
+                if (item.kind === 'child') {
+                    var kids = dom.visibleChildren(p, keepWs);
+                    var nodes = kids.map(function(c) {
+                        return dom.isPub(sid, c)
+                            ? dom.describePreserving(c, frameId, keepWs, sid, null)
+                            : dom.describeTree(c, frameId, 0, false, true, undefined, keepWs, sid);
+                    });
+                    dom.markPub(sid, p, true);
+                    events.push({ method: 'DOM.setChildNodes', params: { parentId: dom.frontId(p), nodes: nodes } });
+                } else if (item.kind === 'shadow') {
+                    var srDesc = dom.describeTree(item.node, null, 0, false, true, undefined, keepWs, sid);
+                    srDesc.shadowRootType = item.node.mode || 'open';
+                    events.push({ method: 'DOM.shadowRootPushed', params: { hostId: dom.frontId(p), root: srDesc } });
+                } else if (item.kind === 'uaShadow') {
+                    var uaDesc = dom.cloneSynth(item.node, -1, true, sid);
+                    events.push({ method: 'DOM.shadowRootPushed', params: { hostId: dom.frontId(p), root: uaDesc } });
+                } else if (item.kind === 'synthChild') {
+                    var skids = (p.children || []).map(function(c) { return dom.cloneSynth(c, 0, true, sid); });
+                    dom.markPub(sid, p, true);
+                    events.push({ method: 'DOM.setChildNodes', params: { parentId: dom.frontId(p), nodes: skids } });
+                } else if (item.kind === 'frame') {
+                    var gp = p.parentNode;
+                    if (gp && dom.isPub(sid, gp)) {
+                        var gkids = dom.visibleChildren(gp, keepWs);
+                        var gnodes = gkids.map(function(c) {
+                            return dom.describePreserving(c, frameId, keepWs, sid, { frame: p, doc: item.node });
+                        });
+                        dom.markPub(sid, gp, true);
+                        events.push({ method: 'DOM.setChildNodes', params: { parentId: dom.frontId(gp), nodes: gnodes } });
+                    } else {
+                        var fdesc = dom.describeTree(item.node, null, 0, false, true, undefined, keepWs, sid);
+                        events.push({ method: 'DOM.setChildNodes', params: { parentId: 0, nodes: [fdesc] } });
+                    }
+                }
+            }
+            return { nodeId: dom.frontId(target), events: events };
+        },
+        requestChildren: function(sid, node, depth, pierce, frameId, includeWs) {
+            var keepWs = includeWs !== false;
+            var events = [];
+            function walk(cur, d) {
+                if (!cur || !dom.isPub(sid, cur)) return;
+                var kids = dom.visibleChildren(cur, keepWs);
+                if (!dom.isExp(sid, cur)) {
+                    var childDepth = d === -1 ? -1 : Math.max(0, d - 1);
+                    var nodes = kids.map(function(c) {
+                        return dom.describeTree(c, frameId, childDepth, pierce, true, undefined, keepWs, sid);
+                    });
+                    dom.markPub(sid, cur, true);
+                    events.push({ parentId: dom.frontId(cur), nodes: nodes });
+                    return;
+                }
+                if (d === -1 || d > 1) {
+                    var nextD = d === -1 ? -1 : d - 1;
+                    for (var i = 0; i < kids.length; i++) walk(kids[i], nextD);
+                }
+            }
+            walk(node, depth);
+            return events;
         },
         id: function(node, fresh) {
             var id = reg.ids.get(node);

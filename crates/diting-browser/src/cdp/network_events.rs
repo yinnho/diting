@@ -84,6 +84,8 @@ pub(super) fn failed(failure: &NetFailure) -> Failed {
         NetFailure::NameNotResolved => plain("net::ERR_NAME_NOT_RESOLVED"),
         NetFailure::UnsafePort => plain("net::ERR_UNSAFE_PORT"),
         NetFailure::InternetDisconnected => plain("net::ERR_INTERNET_DISCONNECTED"),
+        NetFailure::BlockedByClient => plain("net::ERR_BLOCKED_BY_CLIENT"),
+        NetFailure::Aborted => plain("net::ERR_ABORTED"),
         NetFailure::EmptyResponse => plain("net::ERR_EMPTY_RESPONSE"),
         NetFailure::ConnectionReset => plain("net::ERR_CONNECTION_RESET"),
         NetFailure::ContentLengthMismatch => plain("net::ERR_CONTENT_LENGTH_MISMATCH"),
@@ -103,11 +105,55 @@ pub(super) fn failed(failure: &NetFailure) -> Failed {
 
 /// A failed navigation's `errorText`: always a `net::ERR_*` name, as
 /// Playwright's `page.goto` error carries it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn navigation_error(failure: &NetFailure) -> String {
     match failed(failure).error_text {
         text if text.is_empty() => "net::ERR_FAILED".to_string(),
         text => text,
     }
+}
+
+pub(super) fn navigation_error_with_message(
+    failure: &NetFailure,
+    err_msg: &str,
+    url: &str,
+) -> String {
+    if !matches!(failure, NetFailure::Other) {
+        return navigation_error(failure);
+    }
+    if let Some(code) = extract_net_err_code(err_msg) {
+        return code.to_string();
+    }
+    if url.trim().to_ascii_lowercase().starts_with("file:")
+        && (err_msg.contains("file:// access is disabled")
+            || err_msg.contains("Failed to read file")
+            || err_msg.contains("No such file"))
+    {
+        return "net::ERR_FILE_NOT_FOUND".to_string();
+    }
+    navigation_error(failure)
+}
+
+fn extract_net_err_code(text: &str) -> Option<&str> {
+    if let Some(idx) = text.find("net::ERR_") {
+        let rest = &text[idx..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .unwrap_or(rest.len());
+        return Some(&rest[..end]);
+    }
+    if let Some(idx) = text.find("reason: ") {
+        let reason = text[idx + 8..].trim();
+        return match reason {
+            "BlockedByClient" => Some("net::ERR_BLOCKED_BY_CLIENT"),
+            "Aborted" => Some("net::ERR_ABORTED"),
+            "AccessDenied" => Some("net::ERR_ACCESS_DENIED"),
+            "BlockedByResponse" => Some("net::ERR_BLOCKED_BY_RESPONSE"),
+            "TimedOut" => Some("net::ERR_TIMED_OUT"),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Who asked: a script for what a script fetched, otherwise nothing the
@@ -146,7 +192,29 @@ pub(super) fn network_frames(
         None
     };
     for (idx, row) in rows.iter().enumerate() {
-        let kind = resource_type(row);
+        // WebSocket handshakes use their own `Network.webSocket*` event family
+        // rather than `Network.requestWillBeSent`/`responseReceived`.
+        if row.url.starts_with("ws://") || row.url.starts_with("wss://") {
+            continue;
+        }
+        let mut kind = resource_type(row);
+        if kind == "Fetch" {
+            let is_sse = row.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("accept")
+                    && v.to_ascii_lowercase().contains("text/event-stream")
+            });
+            if is_sse {
+                kind = "EventSource";
+            } else if let Ok(mut q) = page.pending_xhr_hints.lock() {
+                if let Some(pos) = q
+                    .iter()
+                    .position(|(u, m)| u == &row.url && m.eq_ignore_ascii_case(&row.method))
+                {
+                    q.remove(pos);
+                    kind = "XHR";
+                }
+            }
+        }
         // Only the loader's committed main-document row carries
         // `requestId == loaderId` (what Playwright's `page.goto` looks for and
         // `remember_doc_rows` maps for `Network.getResponseBody`). Earlier
@@ -219,9 +287,9 @@ pub(super) fn network_frames(
         // The response frames below still go out: they carry what the pause
         // could not know.
         let already_announced = page.announced.contains(wire_id);
-        for (hop_url, hop_method, redirect_response) in hops {
-            if already_announced {
-                break;
+        for (hop_idx, (hop_url, hop_method, redirect_response)) in hops.into_iter().enumerate() {
+            if already_announced && hop_idx == 0 {
+                continue;
             }
             let mut req_obj = json!({
                 "url": hop_url,
@@ -266,19 +334,25 @@ pub(super) fn network_frames(
         if row.error.is_some() || row.status == 0 {
             let why = failed(row.failure.as_ref().unwrap_or(&NetFailure::Other));
             let error_text = if matches!(row.failure, None | Some(NetFailure::Other)) {
-                row.error
-                    .as_deref()
-                    .filter(|e| e.starts_with("net::ERR_"))
-                    .unwrap_or(&why.error_text)
+                if kind != "Document" && row.url.trim().to_ascii_lowercase().starts_with("file:") {
+                    ""
+                } else {
+                    row.error
+                        .as_deref()
+                        .and_then(extract_net_err_code)
+                        .unwrap_or(&why.error_text)
+                }
             } else {
                 &why.error_text
             };
+            let canceled = error_text == "net::ERR_ABORTED"
+                || matches!(row.failure, Some(NetFailure::Aborted));
             let mut params = json!({
                 "requestId": wire_id,
                 "timestamp": row.timestamp,
                 "type": kind,
                 "errorText": error_text,
-                "canceled": false,
+                "canceled": canceled,
             });
             if let Some(reason) = why.blocked_reason {
                 params["blockedReason"] = json!(reason);
@@ -441,6 +515,7 @@ pub(super) fn network_frames(
 /// `Network.getResponseBody` can translate the wire id back.
 pub(super) fn remember_doc_rows(page: &mut PageSlot, rows: &[NetworkEvent]) {
     let loader = loader_of(page);
+    let mut saw_doc_ct = false;
     for row in rows {
         if row.resource_type == "Document" {
             page.doc_rows.insert(loader.clone(), row.request_id.clone());
@@ -450,13 +525,37 @@ pub(super) fn remember_doc_rows(page: &mut PageSlot, rows: &[NetworkEvent]) {
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
                 .map(|(_, v)| v.clone());
             page.csp_issue_emitted = false;
+            if let Some((_, ct)) = row
+                .response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                let mime = ct.split(';').next().unwrap_or("").trim();
+                if !mime.is_empty() {
+                    page.mime_type = mime.to_ascii_lowercase();
+                    saw_doc_ct = true;
+                }
+            }
+        }
+    }
+    if !saw_doc_ct {
+        if let Some(rest) = page.url.strip_prefix("data:") {
+            let head = rest.split(',').next().unwrap_or("");
+            let mime = head.split(';').next().unwrap_or("").trim();
+            page.mime_type = if mime.is_empty() {
+                "text/plain".to_string()
+            } else {
+                mime.to_ascii_lowercase()
+            };
+        } else {
+            page.mime_type = "text/html".to_string();
         }
     }
     if page.doc_rows.len() > 16 {
         let keep_from = page.loader.saturating_sub(16);
         page.doc_rows.retain(|wire, _| {
-            wire.strip_prefix("ldr")
-                .and_then(|n| n.parse::<u64>().ok())
+            wire.rsplit_once("ldr")
+                .and_then(|(_, n)| n.parse::<u64>().ok())
                 .is_some_and(|n| n >= keep_from)
         });
     }
