@@ -18,6 +18,7 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "DOM.highlightNode"
             | "DOM.highlightRect"
             | "DOM.hideHighlight"
+            | "CSS.getStyleSheetText"
             | "Overlay.enable"
             | "Overlay.disable"
             | "Runtime.awaitPromise"
@@ -110,6 +111,44 @@ pub(super) async fn handle_page(
                 return Err(Failure::Invalid("Invalid parameters".to_string()));
             }
             Ok(ack(id, session))
+        }
+        "CSS.getStyleSheetText" => {
+            let sheet_id = string(params, "styleSheetId")?;
+            let idx: usize = sheet_id
+                .strip_prefix("sheet-")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| Failure::from("No stylesheet with given id found"))?;
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let script = format!(
+                "(function(){{\
+                    var nodes = document.querySelectorAll ? document.querySelectorAll('style,link[rel=\"stylesheet\"]') : [];\
+                    var el = nodes[{}];\
+                    if (!el) return {{ err: 'No stylesheet with given id found' }};\
+                    if (el.tagName === 'STYLE') return {{ text: el.textContent || '' }};\
+                    return {{ text: '' }};\
+                }})()",
+                idx - 1
+            );
+            let val = send_command(&engine, |reply| SessionCommand::Eval {
+                script,
+                timeout_ms: None,
+                reply,
+            })
+            .await
+            .map_err(|err| Failure::from(session_msg(err)))?;
+            if let Some(err) = val.get("err").and_then(Value::as_str) {
+                return Err(Failure::from(err));
+            }
+            let text = val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Ok(Out::from_frames(vec![ok(id, on, json!({ "text": text }))]))
         }
         "DOM.moveTo" => {
             let node_id = integer(params, "nodeId")?;

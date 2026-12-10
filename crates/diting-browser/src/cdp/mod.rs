@@ -45,6 +45,7 @@ mod extras;
 mod fetch;
 mod frames;
 mod hub;
+mod input_extra;
 mod inspector_extra;
 mod inspector_v8;
 mod media_load;
@@ -57,6 +58,7 @@ mod pdf;
 mod popup;
 mod push;
 pub(crate) mod runtime;
+mod screencast;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 mod target;
@@ -541,6 +543,12 @@ async fn page_method(
             Ok(ack(id, session))
         }
         "Security.enable" | "Security.disable" => Ok(ack(id, session)),
+        m if screencast::is_handled(m) => {
+            screencast::handle_page(hub, id, session, m, params).await
+        }
+        m if input_extra::is_handled(m) => {
+            input_extra::handle_page(hub, id, session, m, params).await
+        }
         m if emulation_extra::is_handled(m) => {
             emulation_extra::handle_page(hub, id, session, m, params).await
         }

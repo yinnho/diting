@@ -163,6 +163,22 @@ fn root_scroller<'s>(
     el
 }
 
+fn iframe_vp_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Local<'s, v8::Value> {
+    if is_iframe_doc_fast(scope, global, el) {
+        if let Some(arg) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ivp| get_prop(scope, ivp, "arg"))
+        {
+            return arg;
+        }
+    }
+    v8_str(scope, "").into()
+}
+
 fn el_scroll_extent(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -170,11 +186,11 @@ fn el_scroll_extent(
     axis_w: bool,
 ) -> Option<f64> {
     let ni = nid_i32(scope, el)?;
+    let a2 = iframe_vp_arg(scope, global, el);
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "scroll_extent");
     let a1 = v8_str(tc, &ni.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2]);
     if tc.has_terminated() || !tc.can_continue() {
         tc.rethrow();
         return None;
@@ -404,6 +420,40 @@ fn query_layout_rect_fast(
     Some((x, y, w, h))
 }
 
+fn query_local_rect_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<(f64, f64, f64, f64)> {
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "local_geom");
+    let a1 = v8_str(tc, &nid.to_string());
+    let emp = v8_str(tc, "");
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return None;
+    }
+    let raw = raw?;
+    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
+        v8::json::parse(tc, s)?
+    } else {
+        raw
+    };
+    let arr = Local::<v8::Array>::try_from(val).ok()?;
+    if arr.length() < 4 {
+        return None;
+    }
+    let x = arr.get_index(tc, 0)?.number_value(tc)?;
+    if !x.is_finite() {
+        return None;
+    }
+    let y = arr.get_index(tc, 1)?.number_value(tc)?;
+    let w = arr.get_index(tc, 2)?.number_value(tc)?;
+    let h = arr.get_index(tc, 3)?.number_value(tc)?;
+    Some((x, y, w, h))
+}
+
 fn el_extent(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -431,16 +481,20 @@ fn el_extent(
         return if axis_w { fw } else { fh };
     }
     if is_iframe_doc_fast(scope, global, el) {
-        if let Some(lb) = call_global(scope, global, "_ditingLayoutBox", &[el.into()])
-            .filter(|v| v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope)) {
-                return n.round();
+        for helper in ["_ditingLocalBox", "_ditingLayoutBox"] {
+            if let Some(lb) = call_global(scope, global, helper, &[el.into()])
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope)) {
+                    return n.round();
+                }
             }
         }
     } else if let Some(nid) = nid_i32(scope, el) {
-        if let Some((_, _, w, h)) = query_layout_rect_fast(scope, global, nid) {
+        if let Some((_, _, w, h)) = query_local_rect_fast(scope, global, nid)
+            .or_else(|| query_layout_rect_fast(scope, global, nid))
+        {
             return (if axis_w { w } else { h }).round();
         }
     }
@@ -476,11 +530,11 @@ fn is_native_scroll_container(
     let Some(ni) = nid_i32(scope, el) else {
         return false;
     };
+    let a2 = iframe_vp_arg(scope, global, el);
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "is_scroll_container");
     let a1 = v8_str(tc, &ni.to_string());
-    let emp = v8_str(tc, "");
-    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
+    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2])
         .and_then(|v| v.to_string(tc))
         .is_some_and(|s| s.to_rust_string_lossy(tc) == "1")
 }

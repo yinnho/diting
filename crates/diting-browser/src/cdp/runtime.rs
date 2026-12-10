@@ -504,18 +504,7 @@ fn mouse_event_script(params: &Value) -> Result<Option<String>, Failure> {
         "mousePressed" => mouse_down_js(x, y, code, buttons, click_count, modifiers),
         "mouseReleased" => mouse_up_js(x, y, code, click_count, modifiers),
         "mouseMoved" => mouse_move_js(x, y, buttons, modifiers),
-        _ => format!(
-            "(function() {{\
-                var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget({x},{y}) : null;\
-                var target = (hit && hit.el) || document.body;\
-                if (target) target.dispatchEvent(new WheelEvent('wheel', {{bubbles:true,cancelable:true,clientX:{x},clientY:{y},deltaX:{dx},deltaY:{dy}}}));\
-                window.scrollBy({dx},{dy});\
-            }})()",
-            x = x,
-            y = y,
-            dx = dx,
-            dy = dy,
-        ),
+        _ => super::input_extra::cdp_wheel_script(x, y, dx, dy),
     };
     Ok(Some(script))
 }
@@ -951,9 +940,10 @@ pub(super) async fn input_run(
     engine: &str,
     script: &str,
 ) -> Result<(Value, Option<Value>), Failure> {
+    let cdp_helpers = super::input_extra::CDP_INPUT_HELPERS;
     let (_outcome, _pre, calls, write_nav) =
         send_command(engine, |reply| SessionCommand::EvalRemote {
-            script: format!("{INPUT_HELPERS}\n{script}"),
+            script: format!("{INPUT_HELPERS}\n{cdp_helpers}\n{script}"),
             await_promise: false,
             return_by_value: false,
             timeout_ms: None,

@@ -1136,7 +1136,9 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             }
         }
         7 => {
-            if let Some(r) = call_global(scope, global, "matchMedia", &[args.get(0)]) {
+            if let Some(r) =
+                super::iframe_registry_d1l::iframe_match_media(scope, global, this, args.get(0))
+            {
                 rv.set(r);
             }
         }
@@ -1328,4 +1330,5 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(bl) = make_native_fn(scope, cb_iframe_blank_load, "__iframeBlankLoad", 1, None) {
         install_hidden_val(scope, global, "__iframeBlankLoad", bl.into());
     }
+    super::iframe_registry_d1l::install_iframe_viewport_overrides(scope, global);
 }

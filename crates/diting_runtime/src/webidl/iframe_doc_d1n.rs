@@ -551,7 +551,48 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
                 rv.set(v);
             }
         }
-        3 | 12 => {
+        3 => {
+            if let Some(v) = get_prop(scope, this, "_body") {
+                rv.set(v);
+            }
+        }
+        12 => {
+            if let Some(ae) =
+                get_prop(scope, this, "_activeEl").filter(|v| v.is_object() && !v.is_null())
+            {
+                rv.set(ae);
+                return;
+            }
+            if let Some(focused) = get_prop(scope, global, "__diting_focused")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let my_root = get_prop(scope, this, "_root");
+                let mut cur = Some(focused);
+                let mut hit = Some(focused);
+                for _ in 0..128 {
+                    let Some(c) = cur else { break };
+                    if my_root.is_some_and(|mr| mr.strict_equals(c.into())) {
+                        if let Some(h) = hit {
+                            rv.set(h.into());
+                            return;
+                        }
+                    }
+                    if get_prop(scope, c, "_isIframeDocRoot")
+                        .is_some_and(|v| v.boolean_value(scope))
+                    {
+                        let next_ifr = get_prop(scope, c, "_ownerDoc")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|d| get_prop(scope, d, "_iframeEl"))
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                        hit = next_ifr;
+                        cur = next_ifr;
+                        continue;
+                    }
+                    cur = get_prop(scope, c, "parentNode")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                }
+            }
             if let Some(v) = get_prop(scope, this, "_body") {
                 rv.set(v);
             }
