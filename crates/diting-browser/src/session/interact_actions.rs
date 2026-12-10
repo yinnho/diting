@@ -138,12 +138,17 @@ pub(crate) fn mouse_up_js(
                 target.dispatchEvent(evt);\
                 var rd = globalThis.__diting_range_down; globalThis.__diting_range_down = null;\
                 if (rd && rd.el && String(rd.el.value) !== rd.old) rd.el.dispatchEvent(new Event('change', {{bubbles:true}}));\
-                if (!down || down.button !== {button_code} || {button_code} !== 0) return;\
+                if (!down || down.button !== {button_code}) return;\
                 var clickTarget = down.target;\
                 while (clickTarget && clickTarget !== target && !(clickTarget.contains && clickTarget.contains(target))) {{\
                     clickTarget = clickTarget.parentElement;\
                 }}\
                 if (!clickTarget) return;\
+                if ({button_code} !== 0) {{\
+                    var aux = globalThis.__diting_markTrusted(new MouseEvent('auxclick', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                    clickTarget.dispatchEvent(aux);\
+                    return;\
+                }}\
                 var click = globalThis.__diting_markTrusted(new MouseEvent('click', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                 globalThis.__diting_dispatchTrustedClick(clickTarget, click, {click_count} >= 3);\
                 if ({click_count} === 2) {{\

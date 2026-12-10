@@ -506,10 +506,23 @@ async fn page_method(
             )?;
             let max_total = params::optional_integer(params, "maxTotalBufferSize")?;
             let max_res = params::optional_integer(params, "maxResourceBufferSize")?;
-            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
-                slot.network_on = true;
-                slot.max_total_buffer_size = max_total;
-                slot.max_resource_buffer_size = max_res;
+            let engine = {
+                let mut guard = hub.lock().await;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.network_on = true;
+                    slot.max_total_buffer_size = max_total;
+                    slot.max_resource_buffer_size = max_res;
+                }
+                page_of(&guard, session)
+                    .ok()
+                    .map(|p| p.engine_session.clone())
+            };
+            if let Some(engine) = engine {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: crate::session::PageOp::FetchParserMedia { enabled: true },
+                    reply,
+                })
+                .await;
             }
             Ok(ack(id, session))
         }
@@ -695,6 +708,7 @@ const STATELESS: &[&str] = &[
     "Page.bringToFront",
     "CSS.enable",
     "CSS.disable",
+    "Runtime.terminateExecution",
 ];
 
 async fn runtime_forward(
@@ -1290,7 +1304,7 @@ fn info_of(hub: &Hub, page: &PageSlot) -> Value {
         "title": page.title,
         "url": url,
         "attached": attached,
-        "canAccessOpener": page.opener_id.is_some(),
+        "canAccessOpener": page.can_access_opener,
         "browserContextId": page.context,
     });
     if let Some(ref opener) = page.opener_id {

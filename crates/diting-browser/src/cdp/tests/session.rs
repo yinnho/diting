@@ -631,22 +631,10 @@ async fn a_session_belongs_to_its_socket() {
             .await,
         "No session with given id"
     );
-    for method in [
-        "Target.attachToTarget",
-        "Target.closeTarget",
-        "Target.getTargetInfo",
-    ] {
-        assert_eq!(
-            other
-                .invalid(method, json!({ "targetId": target }), None)
-                .await,
-            "No target with given id found",
-            "{method}"
-        );
-    }
-    // Nor its page.
+    // Browser targets are shared across browser clients (matching Chromium
+    // multi-client CDP), while each client's sessions remain private.
     let targets = other.run("Target.getTargets", json!({}), None).await;
-    assert!(page_target_ids(&targets).is_empty(), "{targets}");
+    assert_eq!(page_target_ids(&targets), vec![target.clone()], "{targets}");
     assert_eq!(
         http_get(addr, "/json/list").await.as_array().unwrap().len(),
         1
@@ -845,8 +833,10 @@ async fn two_clients_keep_their_own_pages() {
 
     let seen_a = page_target_ids(&a.call(12, "Target.getTargets", json!({}), None).await);
     let seen_b = page_target_ids(&b.call(12, "Target.getTargets", json!({}), None).await);
-    assert_eq!(seen_a, vec![target_a.clone()], "{seen_a:?}");
-    assert_eq!(seen_b, vec![target_b.clone()], "{seen_b:?}");
+    assert_eq!(seen_a.len(), 2, "{seen_a:?}");
+    assert!(seen_a.contains(&target_a) && seen_a.contains(&target_b));
+    assert_eq!(seen_b.len(), 2, "{seen_b:?}");
+    assert!(seen_b.contains(&target_a) && seen_b.contains(&target_b));
     assert_eq!(
         http_get(addr, "/json/list").await.as_array().unwrap().len(),
         2

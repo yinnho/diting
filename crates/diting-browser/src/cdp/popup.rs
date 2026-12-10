@@ -79,10 +79,12 @@ window.open = function open(url, target, features) {
       _send('__diting_popup_postmsg', { popupId: pid, msg: msg, origin: location.origin });
     }
   };
+  var feat = (features === undefined || features === null) ? '' : String(features).toLowerCase();
+  var noopener = /(?:^|[,\s])(?:noopener|noreferrer)(?:$|[,\s=])/.test(feat);
   _popups[pid] = handle;
   if (handle.name) _namedPopups[handle.name] = handle;
-  _send('__diting_window_open', { popupId: pid, url: resolved, target: tgt });
-  return handle;
+  _send('__diting_window_open', { popupId: pid, url: resolved, target: tgt, noopener: noopener, background: false });
+  return noopener ? null : handle;
 };
 if (typeof window.addEventListener === 'function') {
   window.addEventListener('click', function(ev) {
@@ -95,7 +97,27 @@ if (typeof window.addEventListener === 'function') {
         var tgt = (el.getAttribute && el.getAttribute('target')) || '';
         if (href && tgt && tgt !== '_self' && tgt !== '_parent' && tgt !== '_top') {
           ev.preventDefault();
-          window.open(href, tgt);
+          var rel = String((el.getAttribute && el.getAttribute('rel')) || '').toLowerCase().split(/\s+/);
+          var implicitNoopener = tgt.toLowerCase() === '_blank' && rel.indexOf('opener') === -1;
+          var explicitNoopener = rel.indexOf('noopener') !== -1 || rel.indexOf('noreferrer') !== -1;
+          window.open(href, tgt, (implicitNoopener || explicitNoopener) ? 'noopener' : '');
+        }
+        break;
+      }
+      el = el.parentNode;
+    }
+  });
+  window.addEventListener('auxclick', function(ev) {
+    if (!ev || ev.defaultPrevented || ev.button !== 1) return;
+    var el = ev.target;
+    while (el && el.nodeType === 1) {
+      var tag = el.tagName && el.tagName.toUpperCase();
+      if (tag === 'A' || tag === 'AREA') {
+        var href = el.getAttribute && el.getAttribute('href');
+        if (href) {
+          ev.preventDefault();
+          var pid = 'popup_' + (++_seq);
+          _send('__diting_window_open', { popupId: pid, url: _resolve(href), target: '_blank', noopener: true, background: true });
         }
         break;
       }
@@ -241,8 +263,16 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank")
                 .to_string();
+            let noopener = params
+                .get("noopener")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let background = params
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             tokio::spawn(async move {
-                open_popup_target(shared, tid, popup_id, url).await;
+                open_popup_target(shared, tid, popup_id, url, noopener, background).await;
             });
             true
         }
@@ -306,6 +336,8 @@ async fn open_popup_target(
     opener_target_id: String,
     popup_id: String,
     url: String,
+    noopener: bool,
+    background: bool,
 ) {
     let Some((owner, context, base_ctx, context_jar)) = ({
         let mut guard = hub.lock().await;
@@ -372,6 +404,7 @@ async fn open_popup_target(
         unreachable_url: None,
         opener_id: Some(opener_target_id.clone()),
         opener_frame_id: Some(opener_target_id.clone()),
+        can_access_opener: !noopener,
         pending_popup_url: None,
         title: String::new(),
         loader: 1,
@@ -417,48 +450,83 @@ async fn open_popup_target(
 
     let mut out = Out::default();
     let defer_for_debugger;
+    let mut prev_active_engine: Option<String> = None;
     {
         let mut guard = hub.lock().await;
-        let (discover, auto_attach, waiting) = guard.flags(owner);
+        let (_, auto_attach, waiting) = guard.flags(owner);
         defer_for_debugger = want_nav && auto_attach && waiting;
         if defer_for_debugger {
             page.pending_popup_url = Some(url.clone());
         }
         let info = info_of(&guard, &page);
         guard.pages.insert(child_target_id.clone(), page);
+        if !background {
+            if let Some(prev_id) = guard.active_target.replace(child_target_id.clone()) {
+                guard.activation_order.retain(|id| id != &child_target_id);
+                guard.activation_order.push(child_target_id.clone());
+                if prev_id != child_target_id {
+                    prev_active_engine =
+                        guard.pages.get(&prev_id).map(|p| p.engine_session.clone());
+                    let sc: Vec<(u64, Option<String>)> = guard
+                        .sessions
+                        .values()
+                        .filter(|s| s.on(&prev_id) && s.screencast_on)
+                        .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
+                        .collect();
+                    for to in sc {
+                        super::deliver(
+                            &guard,
+                            &mut out,
+                            0,
+                            to,
+                            "Page.screencastVisibilityChanged",
+                            json!({ "visible": false }),
+                        );
+                    }
+                }
+            }
+        }
         if !popup_id.is_empty() {
             guard.popup_targets.insert(
                 (opener_target_id.clone(), popup_id),
                 child_target_id.clone(),
             );
         }
-        if discover {
+        let watchers: Vec<u64> = guard
+            .clients
+            .iter()
+            .filter(|(_, s)| s.discover)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for watcher in watchers {
             super::deliver(
                 &guard,
                 &mut out,
                 0,
-                (owner, None),
+                (watcher, None),
                 "Target.targetCreated",
                 json!({ "targetInfo": info }),
             );
         }
         if auto_attach {
-            let _ = guard.attach_page(&child_target_id, owner, None, true, waiting, &mut out);
-        }
-        if !out.frames.is_empty() {
-            if let Some(slot) = guard.clients.get(&owner) {
-                for frame in std::mem::take(&mut out.frames) {
-                    let _ = slot.outbox.send(frame);
-                }
-            }
+            let _ =
+                guard.attach_page_from(&child_target_id, 0, owner, None, true, waiting, &mut out);
         }
     }
     for (outbox, frame) in out.spill {
         let _ = outbox.send(frame);
     }
+    if background {
+        super::inspector_extra::set_page_visibility(&engine, false).await;
+    } else if let Some(prev_eng) = prev_active_engine {
+        super::inspector_extra::set_page_visibility(&prev_eng, false).await;
+    }
     super::trace::maybe_start_page_profiler(&hub, &child_target_id).await;
     if want_nav && !defer_for_debugger {
         super::navigation::navigate_target_bg(hub, child_target_id, url).await;
+        if background {
+            super::inspector_extra::set_page_visibility(&engine, false).await;
+        }
     }
 }
 

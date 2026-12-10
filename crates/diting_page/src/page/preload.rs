@@ -1038,7 +1038,7 @@ pub(super) struct ClassicFetchTask {
 pub(super) type ClassicFetchEntry = (
     Vec<usize>,
     String,
-    Response,
+    Result<Response, (String, diting_net::NetFailure)>,
     Option<(f64, f64)>,
     Option<String>,
 );
@@ -1093,14 +1093,20 @@ pub(super) async fn fetch_classic_script_wave(
                         return Some((
                             task.indices,
                             task.url,
-                            resp,
+                            Ok(resp),
                             Some((rt_start_ms, dur_ms)),
                             None,
                         ));
                     }
                     PreloadOutcome::Failed(reason) => {
                         tracing::warn!("Failed to fetch script {} (preload): {}", task.url, reason);
-                        return None;
+                        return Some((
+                            task.indices,
+                            task.url,
+                            Err((reason, diting_net::NetFailure::Other)),
+                            None,
+                            None,
+                        ));
                     }
                     PreloadOutcome::Aborted => {}
                 }
@@ -1128,7 +1134,7 @@ pub(super) async fn fetch_classic_script_wave(
                     request_headers: HashMap::new(),
                     from_cache: false,
                 };
-                return Some((task.indices, task.url, resp, None, None));
+                return Some((task.indices, task.url, Ok(resp), None, None));
             }
             let rt_t0 = std::time::Instant::now();
             let (fetched, intercept_row_id) = transport
@@ -1144,14 +1150,21 @@ pub(super) async fn fetch_classic_script_wave(
                     Some((
                         task.indices,
                         task.url,
-                        resp,
+                        Ok(resp),
                         Some((rt_start_ms, dur_ms)),
                         intercept_row_id,
                     ))
                 }
                 Err(e) => {
                     tracing::warn!("Failed to fetch script {}: {}", task.url, e);
-                    None
+                    let fail = e.failure();
+                    Some((
+                        task.indices,
+                        task.url,
+                        Err((e.to_string(), fail)),
+                        None,
+                        intercept_row_id,
+                    ))
                 }
             }
         };

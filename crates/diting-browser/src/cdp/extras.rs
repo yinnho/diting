@@ -123,7 +123,7 @@ fn parse_cookie_list(params: &Value) -> Result<Vec<CookieInfo>, Failure> {
 /// forwarded from `target::browser_method` (used by Playwright `context.*Cookies`).
 pub(super) async fn browser_storage_cookies(
     hub: SharedHub,
-    client: u64,
+    _client: u64,
     id: &Value,
     session: Option<&str>,
     method: &str,
@@ -135,7 +135,7 @@ pub(super) async fn browser_storage_cookies(
         guard
             .pages
             .values()
-            .filter(|p| p.owner == client && p.context == ctx)
+            .filter(|p| p.context == ctx)
             .map(|p| p.engine_session.clone())
             .collect()
     };

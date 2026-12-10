@@ -528,9 +528,38 @@ impl Page {
             (String, String, diting_net::Response),
         >,
                            intercept_ids: &mut std::collections::HashMap<usize, String>|
-         -> Vec<diting_js::ops::ResourceTimingRecord> {
+         -> (
+            Vec<diting_js::ops::ResourceTimingRecord>,
+            Vec<(String, String, diting_net::NetFailure, Option<String>)>,
+        ) {
             let mut script_timings = Vec::new();
-            for (indices, url, resp, rt, intercept_id) in entries {
+            let mut failed_rows = Vec::new();
+            for (indices, url, resp_res, rt, intercept_id) in entries {
+                let resp = match resp_res {
+                    Ok(r) => r,
+                    Err((err_msg, mut failure)) => {
+                        if matches!(failure, diting_net::NetFailure::Other) {
+                            let low = err_msg.to_ascii_lowercase();
+                            if low.contains("blockedbyclient") {
+                                failure = diting_net::NetFailure::BlockedByClient;
+                            } else if low.contains("aborted") {
+                                failure = diting_net::NetFailure::Aborted;
+                            } else if low.contains("internetdisconnected") {
+                                failure = diting_net::NetFailure::InternetDisconnected;
+                            } else if low.contains("connectionrefused") {
+                                failure = diting_net::NetFailure::ConnectionRefused;
+                            } else if low.contains("connectionreset") {
+                                failure = diting_net::NetFailure::ConnectionReset;
+                            } else if low.contains("namenotresolved") {
+                                failure = diting_net::NetFailure::NameNotResolved;
+                            } else if low.contains("timedout") {
+                                failure = diting_net::NetFailure::TimedOut;
+                            }
+                        }
+                        failed_rows.push((url, err_msg, failure, intercept_id));
+                        continue;
+                    }
+                };
                 let code = diting_net::decode_non_html(&resp.body, resp.content_type());
                 let total_refs = indices.len();
                 for (pos, idx) in indices.into_iter().enumerate() {
@@ -557,9 +586,16 @@ impl Page {
                     fetched.insert(idx, (url.clone(), code.clone(), resp.clone()));
                 }
             }
-            script_timings
+            (script_timings, failed_rows)
         };
-        let wave1_timings = decode_wave(wave1_results, &mut fetched, &mut intercept_ids);
+        let (wave1_timings, wave1_failed) =
+            decode_wave(wave1_results, &mut fetched, &mut intercept_ids);
+        for (url, err_msg, failure, intercept_id) in wave1_failed {
+            let row_id = self.record_failed_network_event(&url, "GET", "Script", err_msg, failure);
+            if let Some(pre) = intercept_id {
+                self.rekey_network_row(&row_id, &pre);
+            }
+        }
         if let Some(js) = &mut self.js {
             js.push_resource_timings(wave1_timings);
         }
@@ -1120,8 +1156,16 @@ impl Page {
                                 external_total,
                             );
                         }
-                        let wave2_timings =
+                        let (wave2_timings, wave2_failed) =
                             decode_wave(wave2_results, &mut fetched, &mut intercept_ids);
+                        for (url, err_msg, failure, intercept_id) in wave2_failed {
+                            let row_id = self.record_failed_network_event(
+                                &url, "GET", "Script", err_msg, failure,
+                            );
+                            if let Some(pre) = intercept_id {
+                                self.rekey_network_row(&row_id, &pre);
+                            }
+                        }
                         if let Some(js) = &mut self.js {
                             js.push_resource_timings(wave2_timings);
                         }

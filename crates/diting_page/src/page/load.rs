@@ -380,6 +380,7 @@ pub(super) fn expand_css_imports<'a>(
     depth: usize,
     visited: &'a HashSet<String>,
     blocked_urls: &'a [String],
+    imported_log: Option<&'a std::sync::Arc<std::sync::Mutex<Vec<(String, Response)>>>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
     Box::pin(async move {
         if depth >= MAX_CSS_IMPORT_DEPTH
@@ -516,15 +517,22 @@ pub(super) fn expand_css_imports<'a>(
                 )
                 .await;
                 match fetched {
-                    Ok(Ok(resp))
-                        if should_accept_stylesheet_response(&resp, doc_url, is_quirks) =>
-                    {
-                        let (decoded, enc) = diting_net::decode_css_stylesheet(
-                            &resp.body,
-                            resp.content_type(),
-                            Some(parent_encoding),
-                        );
-                        Some((decoded, enc, resp.url))
+                    Ok(Ok(resp)) => {
+                        if let Some(log) = imported_log {
+                            if let Ok(mut guard) = log.lock() {
+                                guard.push((resolved_str.clone(), resp.clone()));
+                            }
+                        }
+                        if should_accept_stylesheet_response(&resp, doc_url, is_quirks) {
+                            let (decoded, enc) = diting_net::decode_css_stylesheet(
+                                &resp.body,
+                                resp.content_type(),
+                                Some(parent_encoding),
+                            );
+                            Some((decoded, enc, resp.url))
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 }
@@ -543,6 +551,7 @@ pub(super) fn expand_css_imports<'a>(
                 depth + 1,
                 &child_visited,
                 blocked_urls,
+                imported_log,
             )
             .await;
             Some(wrap_imported_css(&expanded, modifiers))
@@ -562,6 +571,162 @@ pub(super) fn expand_css_imports<'a>(
         }
         out
     })
+}
+
+/// Collect parser-discovered `<img src>`, `<audio src>`, `<video src>`,
+/// `<audio|video> <source src>`, and `<track default src>` subresources to
+/// fetch before the `load` event so CDP `Network.*` and `Fetch.enable`
+/// observe them with their Chromium resource types (`Image`, `Media`,
+/// `TextTrack`).
+pub(super) fn collect_parser_media_resources(
+    dom: &diting_dom::DomTree,
+    base_url: &Url,
+    doc_url: &Url,
+    blocked_urls: &[String],
+) -> Vec<(String, ResourceType)> {
+    const MAX_ITEMS: usize = 16;
+    let mut out: Vec<(String, ResourceType)> = Vec::new();
+    let mut seen: HashSet<(String, ResourceType)> = HashSet::new();
+    let selectors: &[(&str, ResourceType, bool, bool)] = &[
+        ("img", ResourceType::Image, true, false),
+        ("audio", ResourceType::Media, false, false),
+        ("video", ResourceType::Media, false, false),
+        ("source", ResourceType::Media, false, false),
+        ("track", ResourceType::TextTrack, false, true),
+    ];
+    for &(tag, rt, skip_lazy, require_default) in selectors {
+        let Ok(nids) = dom.query_selector_all(tag) else {
+            continue;
+        };
+        for nid in nids {
+            if out.len() >= MAX_ITEMS {
+                return out;
+            }
+            let Some(node) = dom.get_node(nid) else {
+                continue;
+            };
+            if require_default && node.get_attribute("default").is_none() {
+                continue;
+            }
+            if skip_lazy
+                && node
+                    .get_attribute("loading")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"))
+            {
+                continue;
+            }
+            if tag == "source" {
+                if let Some(pid) = node.parent {
+                    if let Some(parent) = dom.get_node(pid) {
+                        if parent
+                            .get_attribute("src")
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+            let Some(raw) = node.get_attribute("src").map(str::trim) else {
+                continue;
+            };
+            if raw.is_empty()
+                || raw.starts_with("data:")
+                || raw.starts_with("blob:")
+                || raw.starts_with("javascript:")
+            {
+                continue;
+            }
+            let resolved = match base_url.join(raw) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") => u.to_string(),
+                _ => continue,
+            };
+            if !subresource_allowed(Some(doc_url), &resolved) {
+                continue;
+            }
+            if blocked_urls
+                .iter()
+                .any(|pat| diting_net::url_pattern_matches(pat, &resolved))
+            {
+                continue;
+            }
+            if seen.insert((resolved.clone(), rt)) {
+                out.push((resolved, rt));
+            }
+        }
+    }
+    out
+}
+
+impl super::Page {
+    /// Fetch parser-discovered media/image/track subresources so CDP
+    /// `Network.*` and `Fetch.enable` observe them with Chromium resource types.
+    pub(super) async fn fetch_parser_media_resources(&mut self, base_url: &Url, doc_url: &Url) {
+        if !self.fetch_parser_media {
+            return;
+        }
+        let Some(media_items) = self.with_dom(|dom_ref| {
+            collect_parser_media_resources(dom_ref, base_url, doc_url, &self.blocked_urls)
+        }) else {
+            return;
+        };
+        if media_items.is_empty() {
+            return;
+        }
+        let media_transport = self.subresource_transport();
+        let doc_ref = doc_url.as_str().to_string();
+        let futs = media_items.into_iter().map(|(u, rt)| {
+            let t = media_transport.clone();
+            let r = doc_ref.clone();
+            async move {
+                let parsed = Url::parse(&u).ok()?;
+                let res = tokio::time::timeout(
+                    tokio::time::Duration::from_secs(2),
+                    t.fetch_script_with_intercept(&parsed, rt, Some(r.as_str())),
+                )
+                .await
+                .ok()?;
+                Some((u, rt, res.0, res.1))
+            }
+        });
+        for (u, rt, fetched, intercept_id) in
+            futures::future::join_all(futs).await.into_iter().flatten()
+        {
+            match fetched {
+                Ok(resp) => {
+                    let row_id = self.record_network_event_with_body(
+                        &u,
+                        "GET",
+                        rt.as_str(),
+                        resp.status,
+                        &resp.headers,
+                        &resp.request_headers,
+                        &resp.body,
+                    );
+                    if resp.from_cache {
+                        self.mark_last_network_event_from_cache();
+                    }
+                    if let Some(pre) = intercept_id {
+                        self.rekey_network_row(&row_id, &pre);
+                    }
+                }
+                Err(e) => {
+                    let fail = e.failure();
+                    let row_id = self.record_failed_network_event(
+                        &u,
+                        "GET",
+                        rt.as_str(),
+                        e.to_string(),
+                        fail,
+                    );
+                    if let Some(pre) = intercept_id {
+                        self.rekey_network_row(&row_id, &pre);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -590,6 +755,7 @@ body { margin: 0; }"#;
             0,
             &visited,
             &[],
+            None,
         )
         .await;
         let first_idx = expanded.find(".first{color:red}").expect("first import");

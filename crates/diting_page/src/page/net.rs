@@ -307,7 +307,7 @@ impl Page {
         resource_type: &str,
         error: String,
         failure: diting_net::NetFailure,
-    ) {
+    ) -> String {
         self.network_event_counter += 1;
         let request_id = format!("{}.{}", self.id, self.network_event_counter);
         let timestamp = std::time::SystemTime::now()
@@ -317,7 +317,7 @@ impl Page {
         self.network_seq += 1;
         self.network_events.push(NetworkEvent {
             seq: self.network_seq,
-            request_id,
+            request_id: request_id.clone(),
             url: url.to_string(),
             method: method.to_string(),
             resource_type: resource_type.to_string(),
@@ -335,6 +335,7 @@ impl Page {
             from_cache: false,
             post_data: None,
         });
+        request_id
     }
 
     /// Renames a just-recorded row (and its retained body) to the id an

@@ -308,6 +308,7 @@ pub struct Page {
     /// from `Fetch.enable` interception, whose pause flow cannot cover
     /// navigation-time loads on this bridge (see `domains::fetch` docs).
     pub blocked_urls: Vec<String>,
+    pub fetch_parser_media: bool,
     pub bypass_service_worker: bool,
     pub sw_registrations: Vec<diting_js::ops::StoredSwRegistration>,
     /// Fetch-domain interception kernel channel. `Some` means armed — the
@@ -476,6 +477,7 @@ impl Page {
             response_body_order: std::collections::VecDeque::new(),
             response_body_bytes: 0,
             blocked_urls: Vec::new(),
+            fetch_parser_media: false,
             bypass_service_worker: false,
             sw_registrations: Vec::new(),
             intercept_tx: None,

@@ -154,9 +154,15 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
         }),
         "Network.setBlockedURLs" => {
             // Left out, the list is emptied — nothing blocked.
+            // Chromium's `Network.setBlockedURLs` does not block WebSocket
+            // handshakes (`ws:` / `wss:`).
             let urls = texts(params, "urls")?
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|u| {
+                    let low = u.trim_start().to_ascii_lowercase();
+                    !low.starts_with("ws:") && !low.starts_with("wss:")
+                })
                 .map(str::to_string)
                 .collect();
             Ok(PageOp::BlockedUrls { urls })

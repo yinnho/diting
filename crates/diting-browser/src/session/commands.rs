@@ -187,6 +187,10 @@ pub enum PageOp {
     Offline {
         offline: bool,
     },
+    /// Enable parser-time image/media/track fetches for CDP Network observation.
+    FetchParserMedia {
+        enabled: bool,
+    },
     ResetNavigationHistory,
     CommitErrorDocument {
         unreachable_url: String,

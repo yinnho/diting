@@ -444,26 +444,39 @@ pub(super) fn network_frames(
                 "resourceIPAddressSpace": "Local",
             }),
         );
-        if row.body_size > 0 {
+        if kind == "Script" && row.status >= 400 {
             send(
-                "Network.dataReceived",
+                "Network.loadingFailed",
                 json!({
                     "requestId": wire_id,
                     "timestamp": row.timestamp,
-                    "dataLength": row.body_size,
+                    "type": kind,
+                    "errorText": "net::ERR_ABORTED",
+                    "canceled": true,
+                }),
+            );
+        } else {
+            if row.body_size > 0 {
+                send(
+                    "Network.dataReceived",
+                    json!({
+                        "requestId": wire_id,
+                        "timestamp": row.timestamp,
+                        "dataLength": row.body_size,
+                        "encodedDataLength": row.body_size,
+                    }),
+                );
+            }
+            send(
+                "Network.loadingFinished",
+                json!({
+                    "requestId": wire_id,
+                    "timestamp": row.timestamp,
                     "encodedDataLength": row.body_size,
+                    "encodedBodyLength": row.body_size,
                 }),
             );
         }
-        send(
-            "Network.loadingFinished",
-            json!({
-                "requestId": wire_id,
-                "timestamp": row.timestamp,
-                "encodedDataLength": row.body_size,
-                "encodedBodyLength": row.body_size,
-            }),
-        );
         if row.status >= 400 {
             to_sessions(
                 hub,

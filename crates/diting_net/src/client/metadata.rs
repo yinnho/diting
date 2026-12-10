@@ -48,6 +48,16 @@ pub(crate) fn metadata_for(rt: ResourceType) -> FetchMetadata {
             mode: "no-cors",
             default_accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         },
+        ResourceType::Media => FetchMetadata {
+            dest: "audio",
+            mode: "no-cors",
+            default_accept: "*/*",
+        },
+        ResourceType::TextTrack => FetchMetadata {
+            dest: "track",
+            mode: "cors",
+            default_accept: "*/*",
+        },
         ResourceType::Fetch => FetchMetadata {
             dest: "empty",
             mode: "cors",
@@ -99,6 +109,8 @@ pub enum ResourceType {
     CorsStylesheet,
     CorsStylesheetCredentials,
     Image,
+    Media,
+    TextTrack,
     Fetch,
 }
 
@@ -147,6 +159,8 @@ impl ResourceType {
                 "Stylesheet"
             }
             Self::Image => "Image",
+            Self::Media => "Media",
+            Self::TextTrack => "TextTrack",
             Self::Fetch => "Fetch",
         }
     }
