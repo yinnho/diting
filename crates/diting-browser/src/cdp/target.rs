@@ -389,44 +389,58 @@ async fn set_auto_attach(
     }
     let allows_page = filter_allows(params, "page");
     let allows_tab = filter_allows(params, "tab");
+    let allows_shared_worker = filter_allows(params, "shared_worker");
     let wants_tabs = allows_tab && !allows_page;
-    if let Some(slot) = hub.clients.get_mut(&client) {
+    let is_scoped_session = session.is_some();
+    if let Some(sid) = session {
+        if let Some(slot) = hub.sessions.get_mut(sid) {
+            slot.auto_attach_shared_worker = auto_attach && allows_shared_worker;
+            slot.auto_attach_shared_worker_wait = waiting;
+        }
+    } else if let Some(slot) = hub.clients.get_mut(&client) {
         slot.auto_attach = auto_attach && (allows_page || allows_tab);
         slot.auto_attach_tabs = wants_tabs;
+        slot.auto_attach_shared_worker = auto_attach && allows_shared_worker;
+        slot.auto_attach_shared_worker_wait = waiting;
         slot.wait_debugger = waiting;
     }
     let mut out = Out::default();
-    if auto_attach && (allows_page || allows_tab) {
-        let fresh: Vec<String> = hub
-            .pages
-            .values()
-            .filter(|page| {
-                !hub.sessions
-                    .values()
-                    .any(|slot| slot.client == client && slot.auto && slot.on(&page.target_id))
-            })
-            .map(|page| page.target_id.clone())
-            .collect();
-        for target in fresh {
-            if wants_tabs {
-                // Already-existing targets are already running — Chrome sets
-                // `waitingForDebugger: false` on them (only newly-created
-                // targets pause on start).
-                attach_tab(&mut hub, &target, client, session, true, false, &mut out)?;
-            } else {
-                hub.attach_page(&target, client, session, true, waiting, &mut out)?;
+    if auto_attach {
+        if allows_page || allows_tab {
+            let fresh: Vec<String> = hub
+                .pages
+                .values()
+                .filter(|page| {
+                    !hub.sessions.values().any(|slot| {
+                        slot.client == client
+                            && slot.auto
+                            && slot.parent.as_deref() == session
+                            && slot.on(&page.target_id)
+                    })
+                })
+                .map(|page| page.target_id.clone())
+                .collect();
+            for target in fresh {
+                if wants_tabs {
+                    // Already-existing targets are already running — Chrome sets
+                    // `waitingForDebugger: false` on them (only newly-created
+                    // targets pause on start).
+                    attach_tab(&mut hub, &target, client, session, true, false, &mut out)?;
+                } else {
+                    hub.attach_page(&target, client, session, true, waiting, &mut out)?;
+                }
             }
         }
-    } else {
-        let made: Vec<String> = hub
-            .sessions
-            .values()
-            .filter(|slot| slot.client == client && slot.auto)
-            .map(|slot| slot.id.clone())
-            .collect();
-        for session in made {
-            hub.detach(&session, client, &mut out);
+        if allows_shared_worker {
+            super::workers::attach_existing_shared_workers(
+                &mut hub, client, session, waiting, &mut out,
+            );
         }
+        if !is_scoped_session && !allows_page && !allows_tab {
+            super::workers::detach_scoped_auto_sessions(&mut hub, client, None, true, &mut out);
+        }
+    } else {
+        super::workers::detach_scoped_auto_sessions(&mut hub, client, session, false, &mut out);
     }
     out.frames.push(ok(id, session, json!({})));
     Ok(out)
@@ -887,6 +901,8 @@ async fn attach_target(
     let mut out = Out::default();
     let new = if let Some(page_tid) = target.strip_prefix("tab-") {
         attach_tab(&mut hub, page_tid, client, session, false, false, &mut out)?
+    } else if hub.workers.contains_key(target) {
+        super::workers::attach_worker_explicit(&mut hub, target, client, session, flat, &mut out)?
     } else {
         hub.attach_page(target, client, session, false, false, &mut out)?
     };

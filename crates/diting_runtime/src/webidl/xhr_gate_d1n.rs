@@ -590,7 +590,9 @@ pub(super) fn send_sync_xhr(
     let timeout = get_prop(scope, xhr, "timeout")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    if timeout > 0.0 {
+    if timeout > 0.0
+        && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+    {
         throw_dom_exception(
             scope,
             global,
@@ -851,5 +853,55 @@ pub(super) fn send_sync_xhr(
             sync_total,
             sync_computable,
         );
+    }
+}
+
+/// For worker-owned async XHRs, tag the request with `__diting_worker_wid`
+/// and bind an `AbortController` so `xhr.abort()` cancels live HTTP streams.
+pub(super) fn attach_xhr_worker_opts(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+    opts: Local<'_, v8::Object>,
+) {
+    let Some(wid) = get_prop(scope, xhr, "__diting_worker_wid").filter(|v| v.is_string()) else {
+        return;
+    };
+    let cloned_hdrs = v8::Object::new(scope);
+    if let Some(orig_h) =
+        get_prop(scope, opts, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(keys) = orig_h.get_own_property_names(scope, Default::default()) {
+            for i in 0..keys.length() {
+                if let Some(k) = keys.get_index(scope, i) {
+                    if let Some(v) = orig_h.get(scope, k) {
+                        let _ = cloned_hdrs.set(scope, k, v);
+                    }
+                }
+            }
+        }
+    }
+    set_prop(scope, cloned_hdrs, "__diting_worker_wid", wid);
+    set_prop(scope, opts, "headers", cloned_hdrs.into());
+    if let Some(ac_ctor) = get_prop(scope, global, "AbortController")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(ac) = ac_ctor.new_instance(scope, &[]) {
+            set_prop(scope, bag, "abortCtrl", ac.into());
+            if let Some(sig) = get_prop(scope, ac, "signal") {
+                set_prop(scope, opts, "signal", sig);
+            }
+        }
+    }
+}
+
+pub(super) fn abort_xhr_controller(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>) {
+    if let Some(ac) =
+        get_prop(scope, bag, "abortCtrl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let null_v: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, bag, "abortCtrl", null_v);
+        let _ = call_method(scope, ac, "abort", &[]);
     }
 }

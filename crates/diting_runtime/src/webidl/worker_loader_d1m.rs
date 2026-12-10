@@ -191,7 +191,12 @@ pub(super) fn worker_source_for<'s>(
     }
     if abs_low.starts_with("http:") || abs_low.starts_with("https:") {
         let av = v8_str(scope, &abs);
-        if let Some(fp) = call_global(scope, global, "fetch", &[av.into()]) {
+        let init_o = v8::Object::new(scope);
+        let hdrs_o = v8::Object::new(scope);
+        let script_rt = v8_str(scope, "Script");
+        set_prop(scope, hdrs_o, "__diting_resource_type", script_rt.into());
+        set_prop(scope, init_o, "headers", hdrs_o.into());
+        if let Some(fp) = call_global(scope, global, "fetch", &[av.into(), init_o.into()]) {
             if let Ok(fpo) = Local::<v8::Object>::try_from(fp) {
                 let res_box = v8::Array::new(scope, 2);
                 res_box.set_index(scope, 0, av.into());

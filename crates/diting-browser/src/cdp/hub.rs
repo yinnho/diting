@@ -308,6 +308,8 @@ pub(super) struct ClientSlot {
     pub(super) outbox: mpsc::UnboundedSender<String>,
     pub(super) auto_attach: bool,
     pub(super) auto_attach_tabs: bool,
+    pub(super) auto_attach_shared_worker: bool,
+    pub(super) auto_attach_shared_worker_wait: bool,
     pub(super) wait_debugger: bool,
     pub(super) discover: bool,
     pub(super) download: Option<download::DownloadConfig>,
@@ -511,6 +513,9 @@ pub(super) struct SessionSlot {
     pub(super) page_auto_attach_wait: bool,
     pub(super) page_auto_attach_flatten: bool,
     pub(super) page_auto_attach_worker: bool,
+    /// Browser-session `Target.setAutoAttach` state for `shared_worker` targets.
+    pub(super) auto_attach_shared_worker: bool,
+    pub(super) auto_attach_shared_worker_wait: bool,
 }
 
 impl SessionSlot {
@@ -563,6 +568,8 @@ impl SessionSlot {
             page_auto_attach_wait: false,
             page_auto_attach_flatten: true,
             page_auto_attach_worker: true,
+            auto_attach_shared_worker: false,
+            auto_attach_shared_worker_wait: false,
         }
     }
 
@@ -610,6 +617,8 @@ impl Hub {
                 outbox,
                 auto_attach: false,
                 auto_attach_tabs: false,
+                auto_attach_shared_worker: false,
+                auto_attach_shared_worker_wait: false,
                 wait_debugger: false,
                 discover: false,
                 download: None,

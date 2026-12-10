@@ -832,6 +832,12 @@ fn sw_make_scope<'s>(
         &[imp, kind_s.into(), url_v],
     )
     .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if let Some(wid) = get_prop(scope, inst, "wid")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+    {
+        super::worker_scope_d1m::attach_worker_network_wrappers(scope, global, wscope, &wid);
+    }
     let null_v = v8::null(scope);
     set_prop(scope, wscope, "onconnect", null_v.into());
     set_prop(scope, wscope, "onmessage", null_v.into());
@@ -1270,6 +1276,9 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
             schedule_async_error_on(scope, global, this);
             return;
         }
+        if let Some(w_id) = get_prop(scope, existing, "wid") {
+            super::dom_shims_d1c::install_hidden_val(scope, this, "__diting_wid", w_id);
+        }
         if let Some(clients) =
             get_prop(scope, existing, "clients").and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
@@ -1279,6 +1288,10 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         existing
     } else {
         let inst = v8::Object::new(scope);
+        let wid_s = super::worker_d1m::next_worker_wid("sw");
+        let wid_v = v8_str(scope, &wid_s);
+        set_prop(scope, inst, "wid", wid_v.into());
+        super::dom_shims_d1c::install_hidden_val(scope, this, "__diting_wid", wid_v.into());
         let fl = v8::Boolean::new(scope, false);
         let shim = v8::Object::new(scope);
         let imported = v8::Object::new(scope);

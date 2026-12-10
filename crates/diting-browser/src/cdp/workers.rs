@@ -13,20 +13,141 @@ pub(super) struct WorkerSlot {
     pub(super) parent_target: String,
     pub(super) wid: String,
     pub(super) url: String,
+    pub(super) name: String,
     pub(super) context: String,
     pub(super) world_id: i64,
+    pub(super) is_shared: bool,
+    pub(super) clients: std::collections::HashSet<String>,
+    pub(super) client_wids: std::collections::HashMap<String, String>,
 }
 
 pub(super) fn worker_info(w: &WorkerSlot, attached: bool) -> Value {
     json!({
         "targetId": w.target_id,
-        "type": "worker",
+        "type": if w.is_shared { "shared_worker" } else { "worker" },
         "title": w.url,
         "url": w.url,
         "attached": attached,
         "canAccessOpener": false,
         "browserContextId": w.context,
     })
+}
+
+/// Find every worker session with `Network.enable` active that owns requests
+/// tagged with `(parent_target, wid)`.
+pub(super) fn worker_network_sessions(
+    hub: &Hub,
+    parent_target: &str,
+    wid: &str,
+) -> Vec<(u64, Option<String>)> {
+    let matching_tids: Vec<&str> = hub
+        .workers
+        .values()
+        .filter(|w| {
+            (w.parent_target == parent_target && w.wid == wid)
+                || w.client_wids.get(parent_target).is_some_and(|cw| cw == wid)
+        })
+        .map(|w| w.target_id.as_str())
+        .collect();
+    if matching_tids.is_empty() {
+        return Vec::new();
+    }
+    hub.sessions
+        .values()
+        .filter(|slot| {
+            slot.network_on
+                && matches!(&slot.attached, Attached::Worker(tid) if matching_tids.contains(&tid.as_str()))
+        })
+        .map(|slot| (slot.client, hub.level(Some(&slot.id))))
+        .collect()
+}
+
+/// Explicitly attach a worker/shared_worker target via `Target.attachToTarget`.
+pub(super) fn attach_worker_explicit(
+    hub: &mut Hub,
+    worker_tid: &str,
+    client: u64,
+    parent: Option<&str>,
+    flat: bool,
+    out: &mut Out,
+) -> Result<String, Failure> {
+    let Some(worker) = hub.workers.get(worker_tid).cloned() else {
+        return Err(invalid("No target with given id found"));
+    };
+    let mut slot = SessionSlot::new(
+        client,
+        Attached::Worker(worker_tid.to_string()),
+        parent,
+        false,
+        false,
+    );
+    slot.flat = flat;
+    let sid = slot.id.clone();
+    hub.sessions.insert(sid.clone(), slot);
+    let parent_level = hub.level(parent);
+    deliver(
+        hub,
+        out,
+        client,
+        (client, parent_level),
+        "Target.attachedToTarget",
+        json!({
+            "sessionId": sid,
+            "targetInfo": worker_info(&worker, true),
+            "waitingForDebugger": false,
+        }),
+    );
+    Ok(sid)
+}
+
+/// Auto-attach a `shared_worker` target to a browser client or browser session.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attach_shared_worker(
+    hub: &mut Hub,
+    worker_tid: &str,
+    client: u64,
+    parent: Option<&str>,
+    auto: bool,
+    waiting: bool,
+    flat: bool,
+    out: &mut Out,
+) {
+    let Some(worker) = hub.workers.get(worker_tid).cloned() else {
+        return;
+    };
+    let already = hub.sessions.values().any(|s| {
+        s.client == client
+            && s.parent.as_deref() == parent
+            && s.auto == auto
+            && matches!(&s.attached, Attached::Worker(id) if id == worker_tid)
+    });
+    if already {
+        return;
+    }
+    let mut slot = SessionSlot::new(
+        client,
+        Attached::Worker(worker_tid.to_string()),
+        parent,
+        auto,
+        false,
+    );
+    slot.flat = flat;
+    slot.waiting_for_debugger = waiting;
+    let sid = slot.id.clone();
+    hub.sessions.insert(sid.clone(), slot);
+    let parent_level = hub.level(parent);
+    deliver(
+        hub,
+        out,
+        0,
+        (client, parent_level),
+        "Target.attachedToTarget",
+        json!({
+            "sessionId": sid,
+            "targetInfo": worker_info(&worker, true),
+            "waitingForDebugger": waiting,
+        }),
+    );
 }
 
 fn origin_of(url: &str) -> String {
@@ -104,20 +225,50 @@ pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Val
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let is_shared = params
+        .get("shared")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if wid.is_empty() || url.is_empty() {
         return;
     }
     let Some(context) = hub.pages.get(parent_target).map(|p| p.context.clone()) else {
         return;
     };
+    if is_shared {
+        // Deduplicate SharedWorker targets per (context, url, name) so a second
+        // connecting page retains the existing target and its active sessions.
+        if let Some(existing) = hub
+            .workers
+            .values_mut()
+            .find(|w| w.is_shared && w.context == context && w.url == url && w.name == name)
+        {
+            existing.clients.insert(parent_target.to_string());
+            existing.client_wids.insert(parent_target.to_string(), wid);
+            return;
+        }
+    }
     let worker_tid = new_id().to_uppercase();
+    let mut clients = std::collections::HashSet::new();
+    clients.insert(parent_target.to_string());
+    let mut client_wids = std::collections::HashMap::new();
+    client_wids.insert(parent_target.to_string(), wid.clone());
     let slot = WorkerSlot {
         target_id: worker_tid.clone(),
         parent_target: parent_target.to_string(),
         wid,
         url,
+        name,
         context,
         world_id: 1,
+        is_shared,
+        clients,
+        client_wids,
     };
     hub.workers.insert(worker_tid.clone(), slot.clone());
 
@@ -139,22 +290,171 @@ pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Val
         );
     }
 
-    let parent_sids: Vec<String> = hub
-        .sessions
-        .values()
-        .filter(|s| {
-            matches!(&s.attached, Attached::Page(tid) if tid == parent_target)
-                && s.page_auto_attach
-                && s.page_auto_attach_worker
-        })
-        .map(|s| s.id.clone())
-        .collect();
-    for psid in parent_sids {
-        attach_worker_to_session(hub, &worker_tid, &psid, 0, &mut out);
+    if is_shared {
+        let root_watchers: Vec<(u64, bool)> = hub
+            .clients
+            .iter()
+            .filter(|(_, c)| c.auto_attach_shared_worker)
+            .map(|(&cid, c)| (cid, c.auto_attach_shared_worker_wait))
+            .collect();
+        for (cid, wait) in root_watchers {
+            attach_shared_worker(hub, &worker_tid, cid, None, true, wait, true, &mut out);
+        }
+        let session_watchers: Vec<(u64, String, bool)> = hub
+            .sessions
+            .values()
+            .filter(|s| s.auto_attach_shared_worker)
+            .map(|s| (s.client, s.id.clone(), s.auto_attach_shared_worker_wait))
+            .collect();
+        for (cid, sid, wait) in session_watchers {
+            attach_shared_worker(
+                hub,
+                &worker_tid,
+                cid,
+                Some(&sid),
+                true,
+                wait,
+                true,
+                &mut out,
+            );
+        }
+    } else {
+        let parent_sids: Vec<String> = hub
+            .sessions
+            .values()
+            .filter(|s| {
+                matches!(&s.attached, Attached::Page(tid) if tid == parent_target)
+                    && s.page_auto_attach
+                    && s.page_auto_attach_worker
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for psid in parent_sids {
+            attach_worker_to_session(hub, &worker_tid, &psid, 0, &mut out);
+        }
     }
 
     for (outbox, frame) in out.spill {
         let _ = outbox.send(frame);
+    }
+}
+
+/// Handle `__diting_worker_req`: emit an early `Network.requestWillBeSent` on
+/// any worker session with `Network.enable` active so in-flight worker requests
+/// (even when `Fetch.enable` is not armed) appear immediately on the worker target.
+pub(super) fn on_worker_request_will_be_sent(hub: &mut Hub, parent_target: &str, params: &Value) {
+    let wid = params.get("wid").and_then(Value::as_str).unwrap_or("");
+    let request_id = params
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+    let method = params
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET");
+    let resource_type = params
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("Fetch");
+    if wid.is_empty() || request_id.is_empty() || url.is_empty() {
+        return;
+    }
+    let sessions = worker_network_sessions(hub, parent_target, wid);
+    if sessions.is_empty() {
+        return;
+    }
+    let doc_url = {
+        let Some(page) = hub.pages.get_mut(parent_target) else {
+            return;
+        };
+        if !page.announced.insert(request_id.to_string()) {
+            return;
+        }
+        page.announced_order.push_back(request_id.to_string());
+        while page.announced_order.len() > 1024 {
+            if let Some(oldest) = page.announced_order.pop_front() {
+                page.announced.remove(&oldest);
+            }
+        }
+        page.url.clone()
+    };
+    let now = now_secs();
+    let frame = json!({
+        "requestId": request_id,
+        "loaderId": "",
+        "documentURL": doc_url,
+        "request": {
+            "url": url,
+            "method": method,
+            "headers": {},
+            "initialPriority": "High",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+            "mixedContentType": "none",
+        },
+        "timestamp": now,
+        "wallTime": now,
+        "initiator": { "type": "script", "stack": { "callFrames": [] } },
+        "redirectHasExtraInfo": false,
+        "type": resource_type,
+        "hasUserGesture": false,
+    });
+    let mut out = Out::default();
+    for (cid, level) in sessions {
+        deliver(
+            hub,
+            &mut out,
+            0,
+            (cid, level),
+            "Network.requestWillBeSent",
+            frame.clone(),
+        );
+    }
+    for (outbox, frame) in out.spill {
+        let _ = outbox.send(frame);
+    }
+}
+
+/// Auto-attach every live `shared_worker` target to `client`/`session`.
+pub(super) fn attach_existing_shared_workers(
+    hub: &mut Hub,
+    client: u64,
+    session: Option<&str>,
+    waiting: bool,
+    out: &mut Out,
+) {
+    let shared_tids: Vec<String> = hub
+        .workers
+        .values()
+        .filter(|w| w.is_shared)
+        .map(|w| w.target_id.clone())
+        .collect();
+    for wtid in shared_tids {
+        attach_shared_worker(hub, &wtid, client, session, true, waiting, true, out);
+    }
+}
+
+/// Detach auto-attached sessions scoped to `(client, parent)`.
+pub(super) fn detach_scoped_auto_sessions(
+    hub: &mut Hub,
+    client: u64,
+    parent: Option<&str>,
+    pages_only: bool,
+    out: &mut Out,
+) {
+    let made: Vec<String> = hub
+        .sessions
+        .values()
+        .filter(|slot| {
+            slot.client == client
+                && slot.auto
+                && slot.parent.as_deref() == parent
+                && (!pages_only || matches!(slot.attached, Attached::Page(_) | Attached::Tab(_)))
+        })
+        .map(|slot| slot.id.clone())
+        .collect();
+    for sid in made {
+        hub.detach(&sid, client, out);
     }
 }
 
@@ -180,14 +480,22 @@ pub(super) fn on_worker_destroyed(hub: &mut Hub, parent_target: &str, params: &V
     }
 }
 
-/// Destroy all workers belonging to `parent_target` (on page navigation or close).
+/// Destroy all dedicated workers belonging to `parent_target`, and drop
+/// `parent_target` from any SharedWorker's client set (destroying a
+/// SharedWorker only once its last client closes).
 pub(super) fn destroy_page_workers(hub: &mut Hub, parent_target: &str, local: u64, out: &mut Out) {
-    let doomed: Vec<String> = hub
-        .workers
-        .values()
-        .filter(|w| w.parent_target == parent_target)
-        .map(|w| w.target_id.clone())
-        .collect();
+    let mut doomed: Vec<String> = Vec::new();
+    for w in hub.workers.values_mut() {
+        if w.is_shared {
+            w.clients.remove(parent_target);
+            w.client_wids.remove(parent_target);
+            if w.clients.is_empty() {
+                doomed.push(w.target_id.clone());
+            }
+        } else if w.parent_target == parent_target {
+            doomed.push(w.target_id.clone());
+        }
+    }
     if !doomed.is_empty() {
         destroy_workers(hub, &doomed, local, out);
     }
@@ -273,11 +581,21 @@ pub(super) async fn page_auto_attach(
         let existing: Vec<String> = guard
             .workers
             .values()
-            .filter(|w| w.parent_target == target_id)
+            .filter(|w| !w.is_shared && w.parent_target == target_id)
             .map(|w| w.target_id.clone())
             .collect();
         for wtid in existing {
             attach_worker_to_session(&mut guard, &wtid, session, client, &mut out);
+        }
+    } else if !auto_attach {
+        let made: Vec<String> = guard
+            .sessions
+            .values()
+            .filter(|s| s.client == client && s.auto && s.parent.as_deref() == Some(session))
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in made {
+            guard.detach(&sid, client, &mut out);
         }
     }
     out.frames.push(ok(id, Some(session), json!({})));
@@ -345,10 +663,22 @@ pub(super) async fn dispatch(
         "Runtime.evaluate" | "Runtime.callFunctionOn" => {
             eval_worker(hub, client, id, session, method, params).await
         }
+        "Network.enable" => {
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.network_on = true;
+            }
+            Ok(ack(id, session))
+        }
+        "Network.disable" => {
+            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
+                slot.network_on = false;
+            }
+            Ok(ack(id, session))
+        }
         "Runtime.releaseObject"
         | "Runtime.releaseObjectGroup"
-        | "Network.enable"
-        | "Network.disable"
+        | "Fetch.enable"
+        | "Fetch.disable"
         | "Log.enable"
         | "Log.disable"
         | "Debugger.enable"

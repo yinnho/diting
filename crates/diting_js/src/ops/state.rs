@@ -160,6 +160,8 @@ pub(crate) struct LiveFetchStream {
     pub(crate) redirects: Vec<diting_net::RedirectHop>,
     pub(crate) started: f64,
     pub(crate) post_data: Option<String>,
+    pub(crate) intercept_row_id: Option<String>,
+    pub(crate) worker_wid: Option<String>,
 }
 
 pub struct JsState {

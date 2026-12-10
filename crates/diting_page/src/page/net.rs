@@ -849,6 +849,198 @@ impl Page {
                 .await
         }
     }
+
+    /// Demand paint-triggered CSS resources (`@font-face` fonts referenced by
+    /// rendered elements' `font-family` and `background-image: url(...)`
+    /// images) before rasterizing a screenshot. Routes both through the
+    /// page's CDP `Fetch.enable` interception and `Network.*` event log so
+    /// paint-demanded CSS resources share the same interception admission as
+    /// script-initiated loads.
+    #[cfg(feature = "screenshot")]
+    pub async fn load_demanded_css_resources(&mut self) {
+        if self.js.is_none() {
+            return;
+        }
+        const PROBE_AND_LOAD_JS: &str = r#"(async () => {
+  if (typeof document === 'undefined' || !document) return [];
+  const usedFamilies = new Set();
+  const bgUrls = [];
+  const seenBg = globalThis.__diting_css_bg_seen || (globalThis.__diting_css_bg_seen = new Set());
+  const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+  const base = document.baseURI || (typeof location !== 'undefined' && location.href) || 'about:blank';
+  const els = document.querySelectorAll('*');
+  for (let i = 0; i < els.length; i++) {
+    const cs = getComputedStyle(els[i]);
+    if (!cs) continue;
+    const ff = cs.fontFamily;
+    if (ff) {
+      const parts = ff.split(',');
+      for (let j = 0; j < parts.length; j++) {
+        const name = parts[j].trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+        if (name) usedFamilies.add(name);
+      }
+    }
+    const bg = cs.backgroundImage;
+    if (bg && bg !== 'none' && bg.indexOf('url(') !== -1) {
+      urlRe.lastIndex = 0;
+      let m;
+      while ((m = urlRe.exec(bg)) !== null) {
+        const raw = m[1] || m[2] || m[3] || '';
+        if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) continue;
+        try {
+          const abs = new URL(raw, base).href;
+          if ((abs.startsWith('http://') || abs.startsWith('https://')) && !seenBg.has(abs)) {
+            seenBg.add(abs);
+            bgUrls.push(abs);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+  if (document.fonts) {
+    const loads = [];
+    for (const face of document.fonts) {
+      if (face.status !== 'unloaded') continue;
+      const fam = String(face.family || '').trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+      if (fam && usedFamilies.has(fam)) {
+        loads.push(face.load());
+      }
+    }
+    if (loads.length > 0) {
+      await Promise.allSettled(loads);
+    }
+  }
+  return bgUrls;
+})()"#;
+        let info = self.evaluate_remote(PROBE_AND_LOAD_JS, true, true).await;
+        let urls: Vec<String> = info
+            .value
+            .and_then(|v| v.as_array().cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !urls.is_empty() {
+            self.fetch_css_background_images(urls).await;
+        }
+    }
+
+    /// Fetch paint-demanded CSS `background-image` URLs through the page's
+    /// interceptable subresource transport and record correlated `Network.*`
+    /// rows (success or failure).
+    #[cfg(feature = "screenshot")]
+    async fn fetch_css_background_images(&mut self, urls: Vec<String>) {
+        const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+        let per_request_timeout = if self.intercept_tx.is_some() {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(3)
+        };
+        let base = self.url_string();
+        let transport = self.subresource_transport();
+        let mut eligible = Vec::with_capacity(urls.len());
+        for u in urls {
+            if self.url_blocked(&u) {
+                self.record_failed_network_event(
+                    &u,
+                    "GET",
+                    "Image",
+                    "blocked by Network.setBlockedURLs".to_string(),
+                    diting_net::NetFailure::BlockedByInspector,
+                );
+                continue;
+            }
+            let Ok(parsed) = url::Url::parse(&u) else {
+                continue;
+            };
+            if diting_js::ops::validate_fetch_url(&parsed).is_err() {
+                continue;
+            }
+            eligible.push((u, parsed));
+        }
+        let futs = eligible.into_iter().map(|(u, parsed)| {
+            let transport = transport.clone();
+            let base = base.clone();
+            async move {
+                let outcome = tokio::time::timeout(
+                    per_request_timeout,
+                    transport.fetch_script_with_intercept(
+                        &parsed,
+                        diting_net::ResourceType::Image,
+                        Some(base.as_str()),
+                    ),
+                )
+                .await;
+                (u, outcome)
+            }
+        });
+        let results = futures::future::join_all(futs).await;
+        for (u, outcome) in results {
+            match outcome {
+                Ok((Ok(resp), minted)) => {
+                    let rid = self.record_network_event_with_body(
+                        &u,
+                        "GET",
+                        "Image",
+                        resp.status,
+                        &resp.headers,
+                        &resp.request_headers,
+                        &resp.body,
+                    );
+                    if let Some(pre) = minted {
+                        self.rekey_network_row(&rid, &pre);
+                    }
+                    if resp.status == 200
+                        && !resp.body.is_empty()
+                        && resp.body.len() <= MAX_BODY_BYTES
+                    {
+                        self.store_band_image(u, resp.body);
+                    }
+                }
+                Ok((Err(err), minted)) => {
+                    let msg = err.to_string();
+                    let failure = classify_css_image_error(&msg);
+                    let rid = self.record_failed_network_event(&u, "GET", "Image", msg, failure);
+                    if let Some(pre) = minted {
+                        self.rekey_network_row(&rid, &pre);
+                    }
+                }
+                Err(_) => {
+                    self.record_failed_network_event(
+                        &u,
+                        "GET",
+                        "Image",
+                        "net::ERR_TIMED_OUT".to_string(),
+                        diting_net::NetFailure::TimedOut,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn classify_css_image_error(msg: &str) -> diting_net::NetFailure {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("blockedbyclient") {
+        diting_net::NetFailure::BlockedByClient
+    } else if low.contains("aborted") {
+        diting_net::NetFailure::Aborted
+    } else if low.contains("internetdisconnected") {
+        diting_net::NetFailure::InternetDisconnected
+    } else if low.contains("connectionrefused") {
+        diting_net::NetFailure::ConnectionRefused
+    } else if low.contains("connectionreset") {
+        diting_net::NetFailure::ConnectionReset
+    } else if low.contains("namenotresolved") {
+        diting_net::NetFailure::NameNotResolved
+    } else if low.contains("timedout") {
+        diting_net::NetFailure::TimedOut
+    } else {
+        diting_net::NetFailure::Other
+    }
 }
 
 fn map_intercept_fail(reason: &str) -> diting_net::NetError {

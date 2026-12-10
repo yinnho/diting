@@ -429,6 +429,79 @@ fn ensure_worker_ifaces<'s>(
     Some(bag)
 }
 
+pub(super) fn attach_worker_network_wrappers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    surf: Local<'_, v8::Object>,
+    wid: &str,
+) {
+    if wid.is_empty() {
+        return;
+    }
+    let factory = match get_prop(scope, global, "__diting_attachWorkerNet")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        Some(f) => f,
+        None => {
+            let Some(fc) = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let src = r#"
+                const origFetch = surf.fetch || globalThis.fetch;
+                const OrigXHR = surf.XMLHttpRequest || globalThis.XMLHttpRequest;
+                const HeadersCtor = surf.Headers || globalThis.Headers;
+                if (typeof origFetch === 'function') {
+                    surf.fetch = function fetch(input, init) {
+                        const next = init ? Object.assign({}, init) : {};
+                        let baseH = (init && init.headers) || (input && typeof input === 'object' && input.headers) || undefined;
+                        if (typeof HeadersCtor === 'function') {
+                            const h = new HeadersCtor(baseH);
+                            h.set('__diting_worker_wid', wid);
+                            next.headers = h;
+                        } else {
+                            const h = Object.assign({}, baseH || {});
+                            h['__diting_worker_wid'] = wid;
+                            next.headers = h;
+                        }
+                        return origFetch.call(globalThis, input, next);
+                    };
+                }
+                if (typeof OrigXHR === 'function') {
+                    function WorkerXMLHttpRequest() {
+                        const xhr = new OrigXHR();
+                        try {
+                            Object.defineProperty(xhr, '__diting_worker_wid', { value: wid, configurable: true });
+                        } catch (_) {
+                            xhr.__diting_worker_wid = wid;
+                        }
+                        return xhr;
+                    }
+                    WorkerXMLHttpRequest.prototype = OrigXHR.prototype;
+                    try { Object.setPrototypeOf(WorkerXMLHttpRequest, OrigXHR); } catch (_) {}
+                    surf.XMLHttpRequest = WorkerXMLHttpRequest;
+                }
+            "#;
+            let params: [Local<v8::Value>; 3] = [
+                v8_str(scope, "surf").into(),
+                v8_str(scope, "wid").into(),
+                v8_str(scope, src).into(),
+            ];
+            let Some(f) = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            else {
+                return;
+            };
+            install_hidden_val(scope, global, "__diting_attachWorkerNet", f.into());
+            f
+        }
+    };
+    let wv = v8_str(scope, wid);
+    let _ = factory.call(scope, global.into(), &[surf.into(), wv.into()]);
+}
+
 pub(super) fn build_worker_surface<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,

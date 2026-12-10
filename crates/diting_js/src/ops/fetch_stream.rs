@@ -8,9 +8,204 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_runtime::state::OpState;
 
-use super::fetch_ops::{record_failed_fetch, record_fetch_network_event};
+use super::fetch_ops::{
+    push_fetch_settlement, record_failed_fetch, record_fetch_network_event, rekey_js_network_row,
+};
 use super::fetch_walk::{FetchFailure, FetchNetworkEvent};
 use super::state::{LiveFetchStream, SharedState};
+
+pub(crate) fn announce_worker_request(
+    state: &OpState,
+    wid: &str,
+    request_id: &str,
+    url: &str,
+    method: &str,
+    resource_type: &str,
+) {
+    let payload = serde_json::json!({
+        "method": "__diting_worker_req",
+        "params": {
+            "wid": wid,
+            "requestId": request_id,
+            "url": url,
+            "method": method,
+            "type": resource_type,
+        }
+    });
+    let msg = format!("\u{0}__diting_cdp_ev__:{payload}");
+    let gs = state.borrow::<SharedState>().clone();
+    gs.borrow_mut()
+        .pending_console_calls
+        .push(("debug".to_string(), msg, String::new()));
+}
+
+pub(crate) fn tag_row_worker_wid(state: &OpState, request_id: &str, worker_wid: Option<&str>) {
+    let Some(wid) = worker_wid else {
+        return;
+    };
+    let gs = state.borrow::<SharedState>().clone();
+    let mut guard = gs.borrow_mut();
+    if let Some(row) = guard
+        .js_network_events
+        .iter_mut()
+        .rev()
+        .find(|r| r.request_id == request_id)
+    {
+        row.request_headers
+            .insert("__diting_worker_wid".to_string(), wid.to_string());
+    }
+}
+
+pub(crate) fn build_fulfilled_fetch_json(
+    status: u16,
+    body_b64: &str,
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    redirect_mode: &str,
+) -> String {
+    if redirect_mode == "manual" && matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return serde_json::json!({
+            "status": 0,
+            "body": "",
+            "bodyBase64": "",
+            "url": url,
+            "final_url": url,
+            "redirected": false,
+            "headers": {},
+            "responseType": "opaqueredirect",
+        })
+        .to_string();
+    }
+    serde_json::json!({
+        "status": status,
+        "bodyBase64": body_b64,
+        "url": url,
+        "headers": headers,
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_fulfilled_fetch(
+    state: &Rc<RefCell<OpState>>,
+    settle_key: &str,
+    intercept_row_id: Option<&str>,
+    redirect_mode: &str,
+    url: String,
+    method: String,
+    status: u16,
+    headers: std::collections::HashMap<String, String>,
+    request_headers: std::collections::HashMap<String, String>,
+    body: Vec<u8>,
+    started: f64,
+    post_data: Option<String>,
+) -> String {
+    let body_b64 = BASE64.encode(&body);
+    let recorded = record_fetch_network_event(
+        &state.borrow(),
+        &FetchNetworkEvent {
+            url: url.clone(),
+            method,
+            status,
+            response_headers: headers.clone(),
+            request_headers,
+            body_size: body.len(),
+            stored_text: None,
+            resp_body_base64: body_b64.clone(),
+            final_url: url.clone(),
+            redirects: Vec::new(),
+            started,
+            post_data,
+        },
+    );
+    if let Some(pre) = intercept_row_id {
+        rekey_js_network_row(&state.borrow(), &recorded, pre);
+    }
+    let resp = build_fulfilled_fetch_json(status, &body_b64, &url, &headers, redirect_mode);
+    push_fetch_settlement(state, settle_key, resp.clone());
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_blocked_fetch_kind(
+    state: &Rc<RefCell<OpState>>,
+    settle_key: &str,
+    intercept_row_id: Option<&str>,
+    is_font: bool,
+    worker_wid: Option<&str>,
+    url: String,
+    method: String,
+    reason: String,
+    kind: diting_net::NetFailure,
+    started: f64,
+) -> String {
+    let recorded = record_failed_fetch(
+        &state.borrow(),
+        &FetchFailure {
+            url: url.clone(),
+            method,
+            reason: reason.clone(),
+            kind,
+            final_url: url.clone(),
+            redirects: Vec::new(),
+            started,
+        },
+    );
+    if is_font {
+        let gs = state.borrow().borrow::<SharedState>().clone();
+        let mut guard = gs.borrow_mut();
+        if let Some(row) = guard
+            .js_network_events
+            .iter_mut()
+            .rev()
+            .find(|r| r.request_id == recorded)
+        {
+            row.request_headers
+                .insert("sec-fetch-dest".to_string(), "font".to_string());
+        }
+    }
+    tag_row_worker_wid(&state.borrow(), &recorded, worker_wid);
+    if let Some(pre) = intercept_row_id {
+        rekey_js_network_row(&state.borrow(), &recorded, pre);
+    }
+    let resp = serde_json::json!({
+        "status": 0,
+        "body": "",
+        "url": url,
+        "headers": {},
+        "blocked": true,
+        "error": reason,
+    })
+    .to_string();
+    push_fetch_settlement(state, settle_key, resp.clone());
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_blocked_fetch(
+    state: &Rc<RefCell<OpState>>,
+    settle_key: &str,
+    intercept_row_id: Option<&str>,
+    is_font: bool,
+    worker_wid: Option<&str>,
+    url: String,
+    method: String,
+    reason: String,
+    started: f64,
+) -> String {
+    finish_blocked_fetch_kind(
+        state,
+        settle_key,
+        intercept_row_id,
+        is_font,
+        worker_wid,
+        url,
+        method,
+        reason,
+        diting_net::NetFailure::Other,
+        started,
+    )
+}
 
 pub(crate) fn register_live_stream(
     state: &Rc<RefCell<OpState>>,
@@ -54,18 +249,22 @@ pub(crate) async fn handle_stream_op(
         if let Some(stream) = stream_opt {
             let _ = stream.aborted.send(true);
             if !stream.recorded.swap(true, Ordering::AcqRel) {
-                record_failed_fetch(
+                let recorded = record_failed_fetch(
                     &state.borrow(),
                     &FetchFailure {
                         url: stream.url.clone(),
                         method: stream.method.clone(),
                         reason: "net::ERR_ABORTED".to_string(),
-                        kind: diting_net::NetFailure::Other,
+                        kind: diting_net::NetFailure::Aborted,
                         final_url: stream.final_url.clone(),
                         redirects: stream.redirects.clone(),
                         started: stream.started,
                     },
                 );
+                tag_row_worker_wid(&state.borrow(), &recorded, stream.worker_wid.as_deref());
+                if let Some(pre) = stream.intercept_row_id.as_deref() {
+                    rekey_js_network_row(&state.borrow(), &recorded, pre);
+                }
             }
             // Drop the underlying HTTP response to close the socket immediately.
             let mut guard = stream.resp.lock().await;
@@ -149,12 +348,16 @@ pub(crate) async fn handle_stream_op(
                         .map(String::as_str),
                 );
                 let b64 = BASE64.encode(&*bytes);
+                let mut req_headers = stream.request_headers.clone();
+                if let Some(wid) = stream.worker_wid.as_ref() {
+                    req_headers.insert("__diting_worker_wid".to_string(), wid.clone());
+                }
                 let ev = FetchNetworkEvent {
                     url: stream.url.clone(),
                     method: stream.method.clone(),
                     status: stream.status,
                     response_headers: stream.response_headers.clone(),
-                    request_headers: stream.request_headers.clone(),
+                    request_headers: req_headers,
                     body_size: bytes.len(),
                     stored_text,
                     resp_body_base64: b64,
@@ -163,7 +366,10 @@ pub(crate) async fn handle_stream_op(
                     started: stream.started,
                     post_data: stream.post_data.clone(),
                 };
-                let _ = record_fetch_network_event(&state.borrow(), &ev);
+                let recorded = record_fetch_network_event(&state.borrow(), &ev);
+                if let Some(pre) = stream.intercept_row_id.as_deref() {
+                    rekey_js_network_row(&state.borrow(), &recorded, pre);
+                }
             }
             Ok(r#"{"done":true}"#.to_string())
         }
@@ -174,7 +380,7 @@ pub(crate) async fn handle_stream_op(
         Err(Some((reason, kind))) => {
             remove_stream(state, sid);
             if !stream.recorded.swap(true, Ordering::AcqRel) {
-                record_failed_fetch(
+                let recorded = record_failed_fetch(
                     &state.borrow(),
                     &FetchFailure {
                         url: stream.url.clone(),
@@ -186,6 +392,10 @@ pub(crate) async fn handle_stream_op(
                         started: stream.started,
                     },
                 );
+                tag_row_worker_wid(&state.borrow(), &recorded, stream.worker_wid.as_deref());
+                if let Some(pre) = stream.intercept_row_id.as_deref() {
+                    rekey_js_network_row(&state.borrow(), &recorded, pre);
+                }
             }
             Ok(serde_json::json!({ "error": reason }).to_string())
         }

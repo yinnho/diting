@@ -168,6 +168,7 @@ fn initiator(kind: &str) -> Value {
 fn headers(map: &std::collections::HashMap<String, String>) -> Value {
     Value::Object(
         map.iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("__diting_worker_wid"))
             .map(|(name, value)| (name.clone(), json!(value)))
             .collect::<Map<_, _>>(),
     )
@@ -232,16 +233,39 @@ pub(super) fn network_frames(
             row.request_id.as_str()
         };
         let started = row.started.unwrap_or(row.timestamp);
+        let worker_wid = row
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("__diting_worker_wid"))
+            .map(|(_, v)| v.as_str());
+        let worker_sessions = worker_wid
+            .map(|wid| super::workers::worker_network_sessions(hub, target, wid))
+            .unwrap_or_default();
+        let to_worker = !worker_sessions.is_empty();
+        let effective_loader = if to_worker { "" } else { loader.as_str() };
         let mut send = |method: &str, params: Value| {
-            to_sessions(
-                hub,
-                out,
-                local,
-                target,
-                |slot| slot.network_on,
-                method,
-                || params.clone(),
-            );
+            if to_worker {
+                for (cid, level) in &worker_sessions {
+                    super::deliver(
+                        hub,
+                        out,
+                        local,
+                        (*cid, level.clone()),
+                        method,
+                        params.clone(),
+                    );
+                }
+            } else {
+                to_sessions(
+                    hub,
+                    out,
+                    local,
+                    target,
+                    |slot| slot.network_on,
+                    method,
+                    || params.clone(),
+                );
+            }
         };
         // A hop of the chain: the first is the request as it went out,
         // each next one is what the previous hop's redirect sent for, and
@@ -341,7 +365,7 @@ pub(super) fn network_frames(
             }
             let mut frame = json!({
                 "requestId": wire_id,
-                "loaderId": loader,
+                "loaderId": effective_loader,
                 "documentURL": page.url,
                 "request": req_obj,
                 "timestamp": started,
@@ -349,9 +373,11 @@ pub(super) fn network_frames(
                 "initiator": initiator(kind),
                 "redirectHasExtraInfo": has_redirect,
                 "type": kind,
-                "frameId": target,
                 "hasUserGesture": false,
             });
+            if !to_worker {
+                frame["frameId"] = json!(target);
+            }
             if let Some((redirect_response, _, _)) = redirect_info {
                 frame["redirectResponse"] = redirect_response;
             }
@@ -395,7 +421,7 @@ pub(super) fn network_frames(
                 );
             }
             let why = failed(row.failure.as_ref().unwrap_or(&NetFailure::Other));
-            let error_text = if matches!(row.failure, None | Some(NetFailure::Other)) {
+            let base_error_text = if matches!(row.failure, None | Some(NetFailure::Other)) {
                 if kind != "Document" && row.url.trim().to_ascii_lowercase().starts_with("file:") {
                     ""
                 } else {
@@ -406,6 +432,14 @@ pub(super) fn network_frames(
                 }
             } else {
                 &why.error_text
+            };
+            // Chromium DevTools Fetch.failRequest(BlockedByClient) reports
+            // `net::ERR_BLOCKED_BY_CLIENT.Inspector` for Font subresources
+            // while Document navigations report `net::ERR_BLOCKED_BY_CLIENT`.
+            let error_text = if kind == "Font" && base_error_text == "net::ERR_BLOCKED_BY_CLIENT" {
+                "net::ERR_BLOCKED_BY_CLIENT.Inspector"
+            } else {
+                base_error_text
             };
             let canceled = error_text == "net::ERR_ABORTED"
                 || matches!(row.failure, Some(NetFailure::Aborted));
@@ -477,32 +511,32 @@ pub(super) fn network_frames(
                 }
             }
         }
-        send(
-            "Network.responseReceived",
-            json!({
-                "requestId": wire_id,
-                "loaderId": loader,
-                "timestamp": row.timestamp,
-                "type": kind,
-                "response": {
-                    "url": landed,
-                    "status": row.status,
-                    "statusText": "",
-                    "headers": headers(&row.response_headers),
-                    "mimeType": mime,
-                    "charset": charset,
-                    "fromDiskCache": row.from_cache,
-                    "fromServiceWorker": false,
-                    "fromPrefetchCache": false,
-                    "connectionReused": false,
-                    "connectionId": 0,
-                    "encodedDataLength": row.body_size,
-                    "securityState": "unknown",
-                },
-                "hasExtraInfo": true,
-                "frameId": target,
-            }),
-        );
+        let mut resp_frame = json!({
+            "requestId": wire_id,
+            "loaderId": effective_loader,
+            "timestamp": row.timestamp,
+            "type": kind,
+            "response": {
+                "url": landed,
+                "status": row.status,
+                "statusText": "",
+                "headers": headers(&row.response_headers),
+                "mimeType": mime,
+                "charset": charset,
+                "fromDiskCache": row.from_cache,
+                "fromServiceWorker": false,
+                "fromPrefetchCache": false,
+                "connectionReused": false,
+                "connectionId": 0,
+                "encodedDataLength": row.body_size,
+                "securityState": "unknown",
+            },
+            "hasExtraInfo": true,
+        });
+        if !to_worker {
+            resp_frame["frameId"] = json!(target);
+        }
+        send("Network.responseReceived", resp_frame);
         send(
             "Network.responseReceivedExtraInfo",
             json!({

@@ -12,8 +12,8 @@ use super::finalize_window::{
 };
 use super::value_families::{build_sub_iface, seal_iface};
 use super::xhr_gate_d1n::{
-    apply_local_xhr, cb_signer_gate_hold, cb_xhr_local_apply, has_xs_header, send_sync_xhr,
-    signer_gate_hold,
+    abort_xhr_controller, apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold,
+    cb_xhr_local_apply, has_xs_header, send_sync_xhr, signer_gate_hold,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -811,7 +811,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             } else {
                 args.get(2).boolean_value(scope)
             };
-            if !is_async {
+            if !is_async
+                && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+            {
                 let rtype = lift_slot(scope, global, this)
                     .and_then(|xs| get_prop(scope, xs, "responseType"))
                     .map(|v| v.to_rust_string_lossy(scope))
@@ -1212,6 +1214,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 };
                 let cv = v8_str(scope, creds);
                 set_prop(scope, opts, "credentials", cv.into());
+                attach_xhr_worker_opts(scope, global, this, bag, opts);
                 let saved_inc = bag_inc.map(|inc| {
                     super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc.into())
                 });
@@ -1259,6 +1262,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, bag, "aborted", t.into());
             set_prop(scope, bag, "sent", f.into());
             clear_timeout_timer(scope, global, bag);
+            abort_xhr_controller(scope, bag);
             let rs = get_prop(scope, this, "readyState")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
@@ -1305,7 +1309,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
-            if !is_async {
+            if !is_async
+                && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+            {
                 throw_dom_exception(
                     scope,
                     global,
@@ -1336,7 +1342,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         12 => {
             // set timeout
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
-            if !is_async {
+            if !is_async
+                && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+            {
                 throw_dom_exception(
                     scope,
                     global,

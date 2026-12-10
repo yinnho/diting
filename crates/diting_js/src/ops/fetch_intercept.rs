@@ -364,10 +364,20 @@ pub(crate) async fn pause_initial_hop(
             };
         }
         Some(InterceptResolution::Fail { reason }) => {
+            let kind = match reason.as_str() {
+                "BlockedByClient" => diting_net::NetFailure::BlockedByClient,
+                "Aborted" => diting_net::NetFailure::Aborted,
+                "InternetDisconnected" => diting_net::NetFailure::InternetDisconnected,
+                "ConnectionRefused" => diting_net::NetFailure::ConnectionRefused,
+                "ConnectionReset" => diting_net::NetFailure::ConnectionReset,
+                "NameNotResolved" => diting_net::NetFailure::NameNotResolved,
+                "TimedOut" => diting_net::NetFailure::TimedOut,
+                _ => diting_net::NetFailure::Other,
+            };
             return InitialInterceptOutcome::Fail {
                 url: url.clone(),
-                reason,
-                kind: diting_net::NetFailure::Other,
+                reason: format!("request blocked by client, reason: {reason}"),
+                kind,
             };
         }
         Some(InterceptResolution::Continue {
@@ -548,11 +558,26 @@ pub(crate) fn finish_redirect_pause_action(
             })
         }
         RedirectPauseAction::Fail { url: f_url, reason } => {
+            let kind = match reason.as_str() {
+                "BlockedByClient" => diting_net::NetFailure::BlockedByClient,
+                "Aborted" => diting_net::NetFailure::Aborted,
+                "InternetDisconnected" => diting_net::NetFailure::InternetDisconnected,
+                "ConnectionRefused" => diting_net::NetFailure::ConnectionRefused,
+                "ConnectionReset" => diting_net::NetFailure::ConnectionReset,
+                "NameNotResolved" => diting_net::NetFailure::NameNotResolved,
+                "TimedOut" => diting_net::NetFailure::TimedOut,
+                _ => diting_net::NetFailure::Other,
+            };
+            let formatted = if reason.contains("reason: ") {
+                reason
+            } else {
+                format!("request blocked by client, reason: {reason}")
+            };
             failures.push(FetchFailure {
                 url: orig_url.to_string(),
                 method: current_method.to_string(),
-                reason: reason.clone(),
-                kind: diting_net::NetFailure::Other,
+                reason: formatted.clone(),
+                kind,
                 final_url: f_url.clone(),
                 redirects: redirect_hops,
                 started: started_unix,
@@ -560,7 +585,7 @@ pub(crate) fn finish_redirect_pause_action(
             Some(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0, "body": "", "url": f_url, "headers": {},
-                    "blocked": true, "error": reason, "redirect_chain": redirect_chain,
+                    "blocked": true, "error": formatted, "redirect_chain": redirect_chain,
                 })
                 .to_string(),
                 network: None,

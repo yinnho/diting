@@ -293,17 +293,19 @@ if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
   var _workers = Object.create(null);
   function _WrappedWorker(scriptURL, options) {
     var w = new _OrigWorker(scriptURL, options);
-    var wid = 'w_' + (++_workerSeq);
+    var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('w_' + (++_workerSeq));
     var resolved = String(scriptURL);
     try { resolved = new URL(String(scriptURL), location.href).href; } catch (e) {}
     _workers[wid] = w;
-    try {
-      Object.defineProperty(w, '__diting_wid', { value: wid, configurable: true });
-    } catch (e) {
-      w.__diting_wid = wid;
+    if (!w.__diting_wid) {
+      try {
+        Object.defineProperty(w, '__diting_wid', { value: wid, configurable: true });
+      } catch (e) {
+        w.__diting_wid = wid;
+      }
     }
     var wname = (options && options.name !== undefined && options.name !== null) ? String(options.name) : '';
-    _send('__diting_worker_created', { wid: wid, url: resolved, name: wname });
+    _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: false });
     return w;
   }
   _WrappedWorker.prototype = _OrigWorker.prototype;
@@ -321,6 +323,25 @@ if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
     };
   }
   globalThis.Worker = _WrappedWorker;
+
+  if (typeof SharedWorker === 'function' && !globalThis.__diting_shared_worker_hooked) {
+    globalThis.__diting_shared_worker_hooked = true;
+    var _OrigSharedWorker = SharedWorker;
+    function _WrappedSharedWorker(scriptURL, options) {
+      var w = new _OrigSharedWorker(scriptURL, options);
+      var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('sw_' + (++_workerSeq));
+      var resolved = String(scriptURL);
+      try { resolved = new URL(String(scriptURL), location.href).href; } catch (e) {}
+      var wname = '';
+      if (typeof options === 'string') wname = options;
+      else if (options && options.name !== undefined && options.name !== null) wname = String(options.name);
+      _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: true });
+      return w;
+    }
+    _WrappedSharedWorker.prototype = _OrigSharedWorker.prototype;
+    try { Object.setPrototypeOf(_WrappedSharedWorker, _OrigSharedWorker); } catch (e) {}
+    globalThis.SharedWorker = _WrappedSharedWorker;
+  }
 
   globalThis.__diting_worker_eval = function(wid, expr, isCall, args, awaitPromise) {
     var w = _workers[wid];

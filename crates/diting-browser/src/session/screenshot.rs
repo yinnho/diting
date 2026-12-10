@@ -57,6 +57,10 @@ pub(super) async fn screenshot(
     // path uses, so HTTP frames and screencast frames key identically (and
     // the poll no longer needs the four JS evaluates to size itself).
     if !full_page && selector.is_none() && width.is_none() && height.is_none() {
+        // Demand paint-triggered CSS `@font-face` and `background-image`
+        // resources so intercepted loads settle and update layout/bitmaps
+        // before the band signature and raster run.
+        page.inner.load_demanded_css_resources().await;
         // Canvas pixels live in the JS realm (#210): push any drawn canvases
         // into the layout bitmap table before the signature is read — a
         // changed buffer moves layout_rev, which is exactly what the band

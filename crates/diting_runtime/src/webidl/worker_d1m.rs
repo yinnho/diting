@@ -14,10 +14,20 @@ use super::worker_loader_d1m::{cb_async_step, cb_worker_helper, worker_source_fo
 use super::worker_module_d1m::evaluate_worker_module_source;
 pub(super) use super::worker_scope_d1m::make_module_reject_import_scripts;
 use super::worker_scope_d1m::{
-    build_worker_surface, cb_import_scripts_call, cb_mask_toggle, cb_scope_proxy, cb_surface_fn,
-    make_import_scripts_fn, mask_main_thread_globals, unmask_main_thread_globals,
-    worker_scope_chain, worker_self_proxy,
+    attach_worker_network_wrappers, build_worker_surface, cb_import_scripts_call, cb_mask_toggle,
+    cb_scope_proxy, cb_surface_fn, make_import_scripts_fn, mask_main_thread_globals,
+    unmask_main_thread_globals, worker_scope_chain, worker_self_proxy,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WORKER_WID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_worker_wid(prefix: &str) -> String {
+    format!(
+        "{prefix}_{}",
+        WORKER_WID_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 pub(super) fn alloc_slot(
@@ -276,6 +286,12 @@ pub(super) fn boot_worker<'s>(
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty());
     let wself_raw = build_worker_surface(scope, global, imp_val, "dedicated", wurl_opt.as_deref());
+    if let Some(wid) = get_prop(scope, worker, "__diting_wid")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+    {
+        attach_worker_network_wrappers(scope, global, wself_raw, &wid);
+    }
     let wname = get_prop(scope, worker, "_name").unwrap_or_else(|| v8_str(scope, "").into());
     set_prop(scope, wself_raw, "name", wname);
     let null_v = v8::null(scope);
@@ -667,6 +683,9 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, worker, "_type", ty_v.into());
     set_prop(scope, worker, "_credentials", cr_v.into());
     set_prop(scope, worker, "_url", init_url_v.into());
+    let wid_s = next_worker_wid("dw");
+    let wid_v = v8_str(scope, &wid_s);
+    set_prop(scope, worker, "__diting_wid", wid_v.into());
 
     let wctx = v8::Array::new(scope, 2);
     let sv = v8::Integer::new(scope, slot);

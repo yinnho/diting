@@ -17,6 +17,9 @@ use super::fetch_intercept::{
     is_unsafe_port_only_error, pause_initial_hop, run_sync_walk_with_intercept,
     InitialInterceptOutcome,
 };
+use super::fetch_stream::{
+    finish_blocked_fetch, finish_blocked_fetch_kind, finish_fulfilled_fetch,
+};
 use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWalkDeps};
 use super::referrer::resolve_document_referrer_policy;
 use super::state::{
@@ -554,6 +557,7 @@ pub(crate) async fn op_fetch_url_body(
         origin
     };
 
+    let worker_wid = custom_headers.get("__diting_worker_wid").cloned();
     let mut intercept_row_id: Option<String> = None;
     let intercept_tx_post = intercept_tx.clone();
     if let Some(tx) = intercept_tx.as_ref() {
@@ -584,6 +588,7 @@ pub(crate) async fn op_fetch_url_body(
                     &state,
                     &settle_key,
                     intercept_row_id.as_deref(),
+                    &redirect_mode,
                     url,
                     method,
                     status,
@@ -603,6 +608,8 @@ pub(crate) async fn op_fetch_url_body(
                     &state,
                     &settle_key,
                     intercept_row_id.as_deref(),
+                    fetch_rt == "Font",
+                    worker_wid.as_deref(),
                     f_url,
                     method,
                     reason,
@@ -611,7 +618,19 @@ pub(crate) async fn op_fetch_url_body(
                 ));
             }
         }
+    } else if let Some(wid) = worker_wid.as_deref() {
+        let row_id = mint_fetch_row_id(&state.borrow());
+        super::fetch_stream::announce_worker_request(
+            &state.borrow(),
+            wid,
+            &row_id,
+            &url,
+            &method,
+            fetch_rt,
+        );
+        intercept_row_id = Some(row_id);
     }
+    custom_headers.remove("__diting_worker_wid");
 
     // W3C Preload §3: reuse an in-flight or completed document script preload
     // (`<link rel="preload" as="script">` / parser `<script src>`) instead of
@@ -724,6 +743,7 @@ pub(crate) async fn op_fetch_url_body(
                         "Authorization".to_string(),
                         format!("Basic {}", BASE64.encode(creds.as_bytes())),
                     );
+                    deps.allow_stream = false;
                     if let Ok(retried) = fetch_url_walk(&mut deps).await {
                         outcome = retried;
                     }
@@ -759,6 +779,7 @@ pub(crate) async fn op_fetch_url_body(
                             &state,
                             &settle_key,
                             intercept_row_id.as_deref(),
+                            &deps.redirect_mode,
                             ev.final_url.clone(),
                             ev.method.clone(),
                             status,
@@ -774,6 +795,8 @@ pub(crate) async fn op_fetch_url_body(
                             &state,
                             &settle_key,
                             intercept_row_id.as_deref(),
+                            fetch_rt == "Font",
+                            worker_wid.as_deref(),
                             ev.final_url.clone(),
                             ev.method.clone(),
                             format!("request blocked by client, reason: {reason}"),
@@ -786,11 +809,17 @@ pub(crate) async fn op_fetch_url_body(
         }
     }
     replay_fetch_failures(&state.borrow(), &deps.failures);
-    if let Some(ls) = deps.live_stream.take() {
+    if let Some(mut ls) = deps.live_stream.take() {
+        ls.worker_wid = worker_wid.clone();
         super::fetch_stream::register_live_stream(&state, ls, &mut outcome.json);
     }
     if let Some(ev) = outcome.network.as_ref() {
         let request_id = record_fetch_network_event(&state.borrow(), ev);
+        super::fetch_stream::tag_row_worker_wid(
+            &state.borrow(),
+            &request_id,
+            worker_wid.as_deref(),
+        );
         if let Some(pre) = &intercept_row_id {
             rekey_js_network_row(&state.borrow(), &request_id, pre);
         }
@@ -987,112 +1016,6 @@ async fn serve_document_script_preload(
     Some(json)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_fulfilled_fetch(
-    state: &Rc<RefCell<OpState>>,
-    settle_key: &str,
-    intercept_row_id: Option<&str>,
-    url: String,
-    method: String,
-    status: u16,
-    headers: HashMap<String, String>,
-    request_headers: HashMap<String, String>,
-    body: Vec<u8>,
-    started: f64,
-    post_data: Option<String>,
-) -> String {
-    let body_b64 = BASE64.encode(&body);
-    let recorded = record_fetch_network_event(
-        &state.borrow(),
-        &FetchNetworkEvent {
-            url: url.clone(),
-            method,
-            status,
-            response_headers: headers.clone(),
-            request_headers,
-            body_size: body.len(),
-            stored_text: None,
-            resp_body_base64: body_b64.clone(),
-            final_url: url.clone(),
-            redirects: Vec::new(),
-            started,
-            post_data,
-        },
-    );
-    if let Some(pre) = intercept_row_id {
-        rekey_js_network_row(&state.borrow(), &recorded, pre);
-    }
-    let resp = serde_json::json!({
-        "status": status,
-        "bodyBase64": body_b64,
-        "url": url,
-        "headers": headers,
-    })
-    .to_string();
-    push_fetch_settlement(state, settle_key, resp.clone());
-    resp
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_blocked_fetch_kind(
-    state: &Rc<RefCell<OpState>>,
-    settle_key: &str,
-    intercept_row_id: Option<&str>,
-    url: String,
-    method: String,
-    reason: String,
-    kind: diting_net::NetFailure,
-    started: f64,
-) -> String {
-    let recorded = record_failed_fetch(
-        &state.borrow(),
-        &FetchFailure {
-            url: url.clone(),
-            method,
-            reason: reason.clone(),
-            kind,
-            final_url: url.clone(),
-            redirects: Vec::new(),
-            started,
-        },
-    );
-    if let Some(pre) = intercept_row_id {
-        rekey_js_network_row(&state.borrow(), &recorded, pre);
-    }
-    let resp = serde_json::json!({
-        "status": 0,
-        "body": "",
-        "url": url,
-        "headers": {},
-        "blocked": true,
-        "error": reason,
-    })
-    .to_string();
-    push_fetch_settlement(state, settle_key, resp.clone());
-    resp
-}
-
-fn finish_blocked_fetch(
-    state: &Rc<RefCell<OpState>>,
-    settle_key: &str,
-    intercept_row_id: Option<&str>,
-    url: String,
-    method: String,
-    reason: String,
-    started: f64,
-) -> String {
-    finish_blocked_fetch_kind(
-        state,
-        settle_key,
-        intercept_row_id,
-        url,
-        method,
-        reason,
-        diting_net::NetFailure::Other,
-        started,
-    )
-}
-
 /// The seven Referrer Policy tokens ("" is the "unset" marker, not a policy).
 pub(crate) const REFERRER_POLICY_TOKENS: [&str; 7] = [
     "no-referrer",
@@ -1261,6 +1184,7 @@ pub(super) fn op_fetch_url_sync(
     let mut custom_headers: std::collections::HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
     custom_headers.remove("__diting_body_b64");
+    custom_headers.remove("__diting_worker_wid");
     let timeout_cap_ms = custom_headers
         .remove("__diting_sync_timeout_ms")
         .and_then(|s| s.parse::<u64>().ok())

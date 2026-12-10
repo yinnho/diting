@@ -475,7 +475,8 @@ fn drain(
                 || rt.eq_ignore_ascii_case("XHR")
                 || rt.eq_ignore_ascii_case("EventSource")
         };
-        while let Some(request) = rx.recv().await {
+        while let Some(mut request) = rx.recv().await {
+            let worker_wid = request.headers.remove("__diting_worker_wid");
             let job_id_for =
                 |row_id: &str, counter: &mut u64, map: &mut HashMap<String, String>| -> String {
                     if !row_id.is_empty() {
@@ -743,7 +744,14 @@ fn drain(
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs_f64();
-                    let loader = if resource_type == "Document" {
+                    let worker_net_sessions = worker_wid
+                        .as_deref()
+                        .map(|wid| super::workers::worker_network_sessions(&hub, &target, wid))
+                        .unwrap_or_default();
+                    let to_worker = !worker_net_sessions.is_empty();
+                    let loader = if to_worker {
+                        String::new()
+                    } else if resource_type == "Document" {
                         network_id.clone()
                     } else {
                         format!("{pfx}-ldr{}", page.loader)
@@ -765,9 +773,11 @@ fn drain(
                         "initiator": initiator,
                         "redirectHasExtraInfo": false,
                         "type": resource_type,
-                        "frameId": target,
                         "hasUserGesture": false,
                     });
+                    if !to_worker {
+                        will_be_sent["frameId"] = json!(target);
+                    }
                     if let Some(req) = will_be_sent["request"].as_object_mut() {
                         req.insert("initialPriority".to_string(), json!("High"));
                         req.insert(
@@ -787,12 +797,15 @@ fn drain(
                             }
                         }
                     }
-                    let net_sessions: Vec<(u64, Option<String>)> = hub
-                        .sessions
-                        .values()
-                        .filter(|slot| slot.on(&target) && (slot.network_on || slot.fetch_on))
-                        .map(|slot| (slot.client, hub.level(Some(&slot.id))))
-                        .collect();
+                    let net_sessions: Vec<(u64, Option<String>)> = if to_worker {
+                        worker_net_sessions
+                    } else {
+                        hub.sessions
+                            .values()
+                            .filter(|slot| slot.on(&target) && (slot.network_on || slot.fetch_on))
+                            .map(|slot| (slot.client, hub.level(Some(&slot.id))))
+                            .collect()
+                    };
                     if !already_announced {
                         for (client, level) in net_sessions {
                             deliver(

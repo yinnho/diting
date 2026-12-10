@@ -1297,7 +1297,6 @@ pub(crate) async fn fetch_url_walk(
     if deps.allow_stream
         && buffered_body.is_none()
         && !manual_redirect_hit
-        && !resp_headers.contains_key("content-length")
         && (200..300).contains(&status)
     {
         if let OpFetchOutcome::Live(live) = response {
@@ -1322,6 +1321,8 @@ pub(crate) async fn fetch_url_walk(
                 redirects: redirect_hops,
                 started: deps.started_unix,
                 post_data: initial_post_data,
+                intercept_row_id: deps.intercept_row_id.clone(),
+                worker_wid: None,
             });
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
