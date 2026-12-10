@@ -87,7 +87,7 @@ impl SessionActor {
                     None,
                 )
                 .await;
-            let _ = js.release_object(&promise_oid);
+            js.release_object(&promise_oid);
             if hook.is_err() || hook.as_ref().is_ok_and(|h| h.exception.is_some()) {
                 return Some((
                     Err("Failed to attach promise await handler".to_string()),
@@ -101,6 +101,14 @@ impl SessionActor {
         self.page.pump_event_loop_slice(2).await;
         if let Some(settled) = self.try_read_settled_await(await_id, return_by_value).await {
             return Some((settled, reply));
+        }
+        // Flush same-document history updates ahead of console/binding events so
+        // `Page.navigatedWithinDocument` reaches clients before `Runtime.bindingCalled`.
+        if !self.console_subs.is_empty()
+            && !self.page.inner.has_pending_history_jump()
+            && !self.page.inner.has_pending_navigation()
+        {
+            self.follow_same_document_move();
         }
         // Flush console / `Runtime.bindingCalled` and network events NOW so
         // clients waiting on a binding or fetch triggered by the async eval
@@ -163,7 +171,14 @@ impl SessionActor {
             .await
         {
             Err(err) => Err(err),
-            Ok(outcome) => finalize_outcome(js, outcome, return_by_value),
+            Ok(mut outcome) => {
+                if state == 2 {
+                    if let Some(exc) = outcome.exception.as_mut() {
+                        exc.in_promise = true;
+                    }
+                }
+                finalize_outcome(js, outcome, return_by_value)
+            }
         };
         Some(res)
     }
@@ -187,15 +202,17 @@ impl SessionActor {
                 .try_read_settled_await(item.id, item.return_by_value)
                 .await
             {
-                let outcome = settled.map(|(outcome, pre)| {
-                    (
-                        outcome,
-                        pre,
-                        drain_console(&mut self.page, &mut self.console_ring),
-                        self.page.inner.take_pending_write_nav(),
-                    )
-                });
+                let mut calls = drain_console(&mut self.page, &mut self.console_ring);
+                forward_xhr_hints(&mut calls, &mut self.console_subs);
+                let write_nav = self.page.inner.take_pending_write_nav();
+                let outcome = settled.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
                 super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+                if !self.console_subs.is_empty()
+                    && !self.page.inner.has_pending_history_jump()
+                    && !self.page.inner.has_pending_navigation()
+                {
+                    self.follow_same_document_move();
+                }
                 let _ = item.reply.send(outcome);
                 continue;
             }
@@ -271,28 +288,26 @@ impl SessionActor {
                 }
             }
         };
+        if !await_promise {
+            self.page.pump_event_loop_slice(0).await;
+        }
         // The page-side drain a CDP command owes its face — the same two
         // queues `cdp::runtime::dispatch` empties for the Cdp channel.
-        let outcome = outcome.map(|(outcome, pre)| {
-            (
-                outcome,
-                pre,
-                drain_console(&mut self.page, &mut self.console_ring),
-                self.page.inner.take_pending_write_nav(),
-            )
-        });
+        let mut calls = drain_console(&mut self.page, &mut self.console_ring);
+        forward_xhr_hints(&mut calls, &mut self.console_subs);
+        let write_nav = self.page.inner.take_pending_write_nav();
+        let outcome = outcome.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
-        let _ = reply.send(outcome);
         // A pushState the evaluation just ran is the page's move already —
-        // adopt it with the command, as Chrome reports it in the same task,
-        // instead of a pump slice later (measured 1-2.5s late, past what a
-        // client's post-evaluate check waits).
+        // adopt it before replying so `flush_push_barrier` delivers
+        // `Page.navigatedWithinDocument` strictly ahead of the reply.
         if !self.console_subs.is_empty()
             && !self.page.inner.has_pending_history_jump()
             && !self.page.inner.has_pending_navigation()
         {
             self.follow_same_document_move();
         }
+        let _ = reply.send(outcome);
     }
 
     /// `SessionCommand::CallOn`: `Runtime.callFunctionOn` — Chrome's
@@ -390,28 +405,51 @@ impl SessionActor {
                 }
             }
         };
+        if !await_promise {
+            self.page.pump_event_loop_slice(0).await;
+        }
         // The same page-side drain `on_eval_remote` owes the face.
-        let outcome = outcome.map(|(outcome, pre)| {
-            (
-                outcome,
-                pre,
-                drain_console(&mut self.page, &mut self.console_ring),
-                self.page.inner.take_pending_write_nav(),
-            )
-        });
+        let mut calls = drain_console(&mut self.page, &mut self.console_ring);
+        forward_xhr_hints(&mut calls, &mut self.console_subs);
+        let write_nav = self.page.inner.take_pending_write_nav();
+        let outcome = outcome.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
-        let _ = reply.send(outcome);
         // A pushState the evaluation just ran is the page's move already —
-        // adopt it with the command, as Chrome reports it in the same task,
-        // instead of a pump slice later (measured 1-2.5s late, past what a
-        // client's post-evaluate check waits).
+        // adopt it before replying so `flush_push_barrier` delivers
+        // `Page.navigatedWithinDocument` strictly ahead of the reply.
         if !self.console_subs.is_empty()
             && !self.page.inner.has_pending_history_jump()
             && !self.page.inner.has_pending_navigation()
         {
             self.follow_same_document_move();
         }
+        let _ = reply.send(outcome);
     }
+}
+
+fn forward_xhr_hints(
+    calls: &mut Vec<(String, String, String)>,
+    subs: &mut Vec<tokio::sync::mpsc::UnboundedSender<super::super::super::commands::SessionEvent>>,
+) {
+    if subs.is_empty() {
+        return;
+    }
+    let mut keep = Vec::with_capacity(calls.len());
+    for (level, text, url) in std::mem::take(calls) {
+        if text.starts_with("\u{0}__diting_cdp_ev__:") && text.contains("\"__diting_xhr_hint\"") {
+            subs.retain(|sub| {
+                sub.send(super::super::super::commands::SessionEvent::Console {
+                    level: level.clone(),
+                    text: text.clone(),
+                    url: url.clone(),
+                })
+                .is_ok()
+            });
+        } else {
+            keep.push((level, text, url));
+        }
+    }
+    *calls = keep;
 }
 
 fn finalize_outcome(

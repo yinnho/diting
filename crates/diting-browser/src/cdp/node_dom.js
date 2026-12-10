@@ -5,14 +5,23 @@
         return dom;
     }
     var doc = document;
+    var prevBackend = Math.max(
+        (fresh && fresh > 0) ? fresh : 1,
+        (dom && dom.reg && dom.reg.backendNext) ? dom.reg.backendNext : 1,
+        globalThis.__diting_cdp_backend_next || 1
+    );
+    var prevFront = Math.max(
+        (dom && dom.reg && dom.reg.frontNext) ? dom.reg.frontNext : 1,
+        globalThis.__diting_cdp_front_next || 1
+    );
     var reg = {
         doc: doc,
         ids: new WeakMap(),
         nodes: Object.create(null),
-        backendNext: (fresh && fresh > 0) ? fresh : 1,
+        backendNext: prevBackend,
         frontIds: new WeakMap(),
         frontNodes: Object.create(null),
-        frontNext: 1,
+        frontNext: prevFront,
         searches: Object.create(null),
         searchNext: 1,
         uaCache: new WeakMap(),

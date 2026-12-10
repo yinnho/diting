@@ -42,6 +42,26 @@ pub(super) fn context_of(page: &PageSlot, world: &World) -> Value {
 }
 
 /// Look up whether a requested `contextId` / `executionContextId` belongs to a
+/// main-frame non-driver isolated world on `page`.
+pub(super) fn isolated_world_id(page: &PageSlot, params: &Value) -> Option<i64> {
+    let ctx_id = params
+        .get("contextId")
+        .or_else(|| params.get("executionContextId"))
+        .and_then(Value::as_i64)?;
+    page.worlds.iter().find_map(|w| {
+        if w.id == ctx_id && w.frame_id.is_none() {
+            let name = w.name.as_deref()?;
+            if name.starts_with("__playwright") || name.starts_with("__puppeteer") {
+                return None;
+            }
+            Some(w.id)
+        } else {
+            None
+        }
+    })
+}
+
+/// Look up whether a requested `contextId` / `executionContextId` belongs to a
 /// child iframe world on `page`.
 pub(super) fn world_frame_id(page: &PageSlot, params: &Value) -> Option<String> {
     let ctx_id = params
@@ -525,6 +545,74 @@ pub(super) fn wrap_call_on_for_frame(
                 return ({declaration});\
             }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
             return __fn.apply(this === globalThis ? __w : this, arguments);\
+        }}"
+    )
+}
+
+const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds || (globalThis.__diting_iso_worlds = Object.create(null));\
+    var __getIso = function(id) {\
+        if (__gw[id]) return __gw[id];\
+        var bag = Object.create(null);\
+        var bound = Object.create(null);\
+        var bi = globalThis.__diting_builtins;\
+        var proxy;\
+        proxy = new Proxy(bag, {\
+            has: function(t, p) {\
+                if (p === Symbol.unscopables || p === 'eval') return false;\
+                if (p === 'window' || p === 'self' || p === 'globalThis') return true;\
+                if (Object.prototype.hasOwnProperty.call(t, p)) return true;\
+                if (bi ? bi.has(p) : (p in globalThis)) return true;\
+                return false;\
+            },\
+            get: function(t, p) {\
+                if (p === 'window' || p === 'self' || p === 'globalThis') return proxy;\
+                if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];\
+                if (bi && !bi.has(p)) return undefined;\
+                var v = Reflect.get(globalThis, p, globalThis);\
+                if (typeof v === 'function' && !('prototype' in v)) {\
+                    return bound[p] || (bound[p] = v.bind(globalThis));\
+                }\
+                return v;\
+            },\
+            set: function(t, p, v) { t[p] = v; return true; },\
+            deleteProperty: function(t, p) { delete t[p]; return true; },\
+            defineProperty: function(t, p, d) { return Reflect.defineProperty(t, p, d); },\
+            getOwnPropertyDescriptor: function(t, p) {\
+                if (Object.prototype.hasOwnProperty.call(t, p)) return Object.getOwnPropertyDescriptor(t, p);\
+                if (bi && !bi.has(p)) return undefined;\
+                return Object.getOwnPropertyDescriptor(globalThis, p);\
+            }\
+        });\
+        __gw[id] = proxy;\
+        return proxy;\
+    };";
+
+/// Wrap a `Runtime.evaluate` expression for a main-frame isolated world so
+/// user-defined globals stay strictly separated from the main world while
+/// standard DOM/JS builtins delegate cleanly.
+pub(super) fn wrap_eval_for_isolated_world(world_id: i64, script: &str) -> String {
+    let script_lit = serde_json::to_string(script).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(function(){{\
+            {ISOLATED_WORLD_HELPER}\
+            var __iso = __getIso({world_id});\
+            return (function(window, self, globalThis){{\
+                with (__iso) {{ return eval({script_lit}); }}\
+            }}).call(__iso, __iso, __iso, __iso);\
+        }})()"
+    )
+}
+
+/// Wrap a `Runtime.callFunctionOn` declaration for a main-frame isolated world.
+pub(super) fn wrap_call_on_for_isolated_world(world_id: i64, declaration: &str) -> String {
+    format!(
+        "function(){{\
+            {ISOLATED_WORLD_HELPER}\
+            var __iso = __getIso({world_id});\
+            var __fn = (function(window, self, globalThis){{\
+                with (__iso) {{ return ({declaration}); }}\
+            }}).call(__iso, __iso, __iso, __iso);\
+            return __fn.apply(this === globalThis ? __iso : this, arguments);\
         }}"
     )
 }

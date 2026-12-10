@@ -54,6 +54,7 @@ pub(super) struct FetchSlot {
     pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,
+    intercept_responses: Arc<RwLock<std::collections::HashSet<String>>>,
 }
 
 /// `Fetch.enable`: read the patterns, mark the session, arm the page's
@@ -91,22 +92,27 @@ pub(super) async fn enable(
             None => {
                 let pending = Arc::new(AsyncMutex::new(HashMap::new()));
                 let handle_auth = Arc::new(AtomicBool::new(auth_flag));
+                let intercept_responses = Arc::new(RwLock::new(std::collections::HashSet::new()));
                 let slot = FetchSlot {
                     pending: pending.clone(),
                     patterns: patterns.clone(),
                     handle_auth: handle_auth.clone(),
+                    intercept_responses: intercept_responses.clone(),
                 };
                 page.fetch = Some(slot);
                 (
                     Some(page.engine_session.clone()),
                     Some(page.target_id.clone()),
-                    Some((pending, patterns, handle_auth)),
+                    Some((pending, patterns, handle_auth, intercept_responses)),
                 )
             }
         }
     };
-    if let (Some(engine), Some(target), Some((pending, patterns, handle_auth))) =
-        (engine, target, spawn)
+    if let (
+        Some(engine),
+        Some(target),
+        Some((pending, patterns, handle_auth, intercept_responses)),
+    ) = (engine, target, spawn)
     {
         let (tx, rx) = mpsc::unbounded_channel();
         send_command(&engine, |reply| crate::session::SessionCommand::Page {
@@ -115,7 +121,24 @@ pub(super) async fn enable(
         })
         .await
         .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
-        drain(hub.clone(), target, rx, pending, patterns, handle_auth);
+        let _ = send_command(&engine, |reply| crate::session::SessionCommand::Page {
+            op: crate::session::PageOp::AddInitScript {
+                identifier: "__diting_fetch_on".to_string(),
+                source: "globalThis.__diting_fetch_enabled = true;".to_string(),
+                run_immediately: true,
+            },
+            reply,
+        })
+        .await;
+        drain(
+            hub.clone(),
+            target,
+            rx,
+            pending,
+            patterns,
+            handle_auth,
+            intercept_responses,
+        );
     }
     Ok(ack(id, session))
 }
@@ -164,6 +187,19 @@ pub(super) async fn disable(
             })
             .await
             .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
+            let _ = send_command(&engine, |reply| crate::session::SessionCommand::Page {
+                op: crate::session::PageOp::RemoveInitScript {
+                    identifier: "__diting_fetch_on".to_string(),
+                },
+                reply,
+            })
+            .await;
+            let _ = send_command(&engine, |reply| crate::session::SessionCommand::Eval {
+                script: "globalThis.__diting_fetch_enabled = false;".to_string(),
+                timeout_ms: Some(1000),
+                reply,
+            })
+            .await;
         }
     }
     Ok(ack(id, session))
@@ -190,7 +226,9 @@ async fn stream_io(
 ) -> Result<Out, Failure> {
     let handle = string(params, "handle")?;
     if method == "IO.close" {
-        streams.lock().await.remove(handle);
+        if streams.lock().await.remove(handle).is_none() {
+            return Err(Failure::from("Invalid stream handle"));
+        }
         return Ok(Out::from_frames(vec![ok(id, session, json!({}))]));
     }
     let offset = optional_integer(params, "offset")?.map(|v| v.max(0) as usize);
@@ -304,13 +342,15 @@ pub(super) async fn resolve(
         )]));
     }
 
+    let mut want_intercept_response = false;
     let resolution = match method {
         "Fetch.continueRequest" | "Fetch.continueResponse" => {
             optional_string(params, "url")?;
             optional_string(params, "method")?;
             optional_string(params, "postData")?;
             let headers = header_entries(params)?;
-            optional_boolean(params, "interceptResponse")?;
+            want_intercept_response =
+                optional_boolean(params, "interceptResponse")?.unwrap_or(false);
             InterceptResolution::Continue {
                 url: optional_string(params, "url")?.map(str::to_string),
                 method: optional_string(params, "method")?.map(str::to_string),
@@ -364,17 +404,23 @@ pub(super) async fn resolve(
         }
         _ => return Err(Failure::NotFound(method.to_string())),
     };
-    let pending = {
+    let (pending, intercept_responses) = {
         let hub = hub.lock().await;
         page_of(&hub, session)?
             .fetch
             .as_ref()
-            .map(|slot| slot.pending.clone())
+            .map(|slot| (slot.pending.clone(), slot.intercept_responses.clone()))
             .ok_or_else(|| Failure::from("Invalid InterceptionId.".to_string()))?
     };
     let request = pending.lock().await.remove(request_id);
     match request {
         Some(request) => {
+            if want_intercept_response && !request.request_id.is_empty() {
+                intercept_responses
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(request.request_id.clone());
+            }
             let _ = request.resolver.send(resolution);
             Ok(ack(id, session))
         }
@@ -393,10 +439,34 @@ fn drain(
     pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,
+    intercept_responses: Arc<RwLock<std::collections::HashSet<String>>>,
 ) {
     tokio::spawn(async move {
         let mut counter = 0u64;
+        let mut row_to_job: HashMap<String, String> = HashMap::new();
+        let is_xhr_bucket = |rt: &str| {
+            rt.eq_ignore_ascii_case("Fetch")
+                || rt.eq_ignore_ascii_case("XHR")
+                || rt.eq_ignore_ascii_case("EventSource")
+        };
         while let Some(request) = rx.recv().await {
+            let job_id_for =
+                |row_id: &str, counter: &mut u64, map: &mut HashMap<String, String>| -> String {
+                    if !row_id.is_empty() {
+                        if let Some(existing) = map.get(row_id) {
+                            return existing.clone();
+                        }
+                    }
+                    *counter += 1;
+                    let id = format!("interception-job-{}.0", *counter);
+                    if !row_id.is_empty() {
+                        if map.len() > 512 {
+                            map.clear();
+                        }
+                        map.insert(row_id.to_string(), id.clone());
+                    }
+                    id
+                };
             // 1. 401 Auth challenge pause (`response_status == Some(401)` and `response_body.is_none()`).
             if request.response_status == Some(401) && request.response_body.is_none() {
                 if !handle_auth.load(Ordering::Relaxed) {
@@ -407,13 +477,12 @@ fn drain(
                     });
                     continue;
                 }
-                counter += 1;
-                let request_id = format!("interception-job-{counter}.0");
+                let request_id = job_id_for(&request.request_id, &mut counter, &mut row_to_job);
                 let origin = url::Url::parse(&request.url)
                     .ok()
                     .map(|u| u.origin().ascii_serialization())
                     .unwrap_or_default();
-                let realm = request
+                let www_auth = request
                     .response_headers
                     .as_ref()
                     .and_then(|h| {
@@ -421,9 +490,30 @@ fn drain(
                             .find(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
                             .map(|(_, v)| v.as_str())
                     })
-                    .and_then(|v| v.split("realm=").nth(1))
-                    .map(|r| r.trim_matches('"').to_string())
+                    .unwrap_or("");
+                let scheme = www_auth
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("basic")
+                    .to_ascii_lowercase();
+                let realm = www_auth
+                    .split("realm=")
+                    .nth(1)
+                    .map(|r| {
+                        r.split(',')
+                            .next()
+                            .unwrap_or(r)
+                            .trim()
+                            .trim_matches('"')
+                            .to_string()
+                    })
                     .unwrap_or_default();
+                let auth_rt = if is_xhr_bucket(&request.resource_type) {
+                    "XHR"
+                } else {
+                    request.resource_type.as_str()
+                };
                 let auth_ev = json!({
                     "requestId": request_id,
                     "request": {
@@ -432,11 +522,11 @@ fn drain(
                         "headers": request.headers,
                     },
                     "frameId": target,
-                    "resourceType": request.resource_type,
+                    "resourceType": auth_rt,
                     "authChallenge": {
                         "source": "Server",
                         "origin": origin,
-                        "scheme": "Basic",
+                        "scheme": scheme,
                         "realm": realm,
                     },
                 });
@@ -473,14 +563,51 @@ fn drain(
             } else {
                 "Request"
             };
+            let mut resource_type = request.resource_type.clone();
+            if resource_type == "Fetch" {
+                let is_sse = request.headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("accept")
+                        && v.to_ascii_lowercase().contains("text/event-stream")
+                });
+                if is_sse {
+                    resource_type = "EventSource".to_string();
+                } else {
+                    let is_xhr = {
+                        let guard = hub.lock().await;
+                        guard.pages.get(&target).is_some_and(|p| {
+                            p.pending_xhr_hints.lock().ok().is_some_and(|q| {
+                                q.iter().any(|(u, m)| {
+                                    u == &request.url && m.eq_ignore_ascii_case(&request.method)
+                                })
+                            })
+                        })
+                    };
+                    if is_xhr {
+                        resource_type = "XHR".to_string();
+                    }
+                }
+            }
+            let fetch_resource_type = if is_xhr_bucket(&resource_type) {
+                "XHR"
+            } else {
+                resource_type.as_str()
+            };
+            let forced_response = is_response_stage
+                && !request.request_id.is_empty()
+                && intercept_responses
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request.request_id);
             let pats = patterns.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let matched = pats.iter().any(|p| {
-                p.request_stage == stage_name
-                    && url_pattern_matches(&p.url_pattern, &request.url)
-                    && p.resource_type
-                        .as_deref()
-                        .is_none_or(|rt| rt.eq_ignore_ascii_case(&request.resource_type))
-            });
+            let matched = forced_response
+                || pats.iter().any(|p| {
+                    p.request_stage == stage_name
+                        && url_pattern_matches(&p.url_pattern, &request.url)
+                        && p.resource_type.as_deref().is_none_or(|rt| {
+                            rt.eq_ignore_ascii_case(&resource_type)
+                                || (is_xhr_bucket(rt) && is_xhr_bucket(&resource_type))
+                        })
+                });
             if !matched {
                 // Not this client's business: continue untouched, without
                 // ever announcing a pause Chrome would not have sent.
@@ -492,10 +619,8 @@ fn drain(
                 });
                 continue;
             }
-            counter += 1;
-            let request_id = format!("interception-job-{counter}.0");
+            let request_id = job_id_for(&request.request_id, &mut counter, &mut row_to_job);
             let engine_row_id = request.request_id.clone();
-            let resource_type = request.resource_type.clone();
             let mut paused = json!({
                 "requestId": request_id,
                 "request": {
@@ -504,7 +629,7 @@ fn drain(
                     "headers": request.headers,
                 },
                 "frameId": target,
-                "resourceType": resource_type,
+                "resourceType": fetch_resource_type,
                 "requestStage": stage_name,
             });
             if let Some(status) = request.response_status {
@@ -558,8 +683,9 @@ fn drain(
                         }
                     }
                 }
+                let pfx = &page.target_id[..page.target_id.len().min(8)];
                 let network_id = if resource_type == "Document" {
-                    format!("ldr{}", page.loader + 1)
+                    format!("{pfx}-ldr{}", page.loader + 1)
                 } else {
                     engine_row_id.clone()
                 };
@@ -571,7 +697,7 @@ fn drain(
                     let loader = if resource_type == "Document" {
                         network_id.clone()
                     } else {
-                        format!("ldr{}", page.loader)
+                        format!("{pfx}-ldr{}", page.loader)
                     };
                     let document_url = page.url.clone();
                     let initiator = match resource_type.as_str() {

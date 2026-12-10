@@ -51,9 +51,21 @@ impl SessionActor {
         let (tx, rx) = oneshot::channel();
         self.last_nav_failure = None;
         self.on_navigate(url, tx, cmd_rx).await;
-        let nav = rx
+        let mut nav = rx
             .await
             .unwrap_or_else(|_| Err("navigation dropped".to_string()));
+        if let Ok(ref mut resp) = nav {
+            let before = self.page.url();
+            if self.page.inner.sync_virtual_url() {
+                let after = self.page.url();
+                let kind = if without_fragment(&before) == without_fragment(&after) {
+                    SameDocumentKind::Fragment
+                } else {
+                    SameDocumentKind::History
+                };
+                resp.post_load_same_doc = Some((after, kind));
+            }
+        }
         let rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
             self.net_seen = last.seq;
@@ -76,6 +88,7 @@ impl SessionActor {
                 redirected_from: self.page.inner.navigation_record().redirect_chain.clone(),
                 preloads: Vec::new(),
                 same_document: jump == diting::diting_browser::page::HistoryJump::SameDocument,
+                post_load_same_doc: None,
             }),
             Err(e) => {
                 self.last_nav_failure = Some(e.failure());
@@ -216,11 +229,6 @@ impl SessionActor {
     /// and completed network rows at a command boundary so a polling CDP
     /// client cannot starve the idle pump arm.
     pub(super) async fn post_command_flush(&mut self) {
-        super::drain_console_publish(
-            &mut self.page,
-            &mut self.console_ring,
-            &mut self.console_subs,
-        );
         self.follow_page_navigation().await;
         super::drain_console_publish(
             &mut self.page,

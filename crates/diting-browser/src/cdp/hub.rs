@@ -15,6 +15,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct Hub {
     pub(super) next_client: u64,
+    pub(super) next_page_ctx_base: i64,
     pub(super) clients: HashMap<u64, ClientSlot>,
     pub(super) pages: HashMap<String, PageSlot>,
     /// Browser contexts made with `Target.createBrowserContext`. The
@@ -36,6 +37,10 @@ pub(super) struct Hub {
     pub(super) context_blobs: HashMap<String, super::fetch::StreamMap>,
     /// In-flight downloads addressable by `Browser.cancelDownload`.
     pub(super) active_downloads: HashMap<String, download::ActiveDownload>,
+    /// Weak self-handle so synchronous event handlers can spawn background tasks.
+    pub(super) self_ref: Option<std::sync::Weak<tokio::sync::Mutex<Hub>>>,
+    /// `(opener_target_id, js_popup_id) -> child_target_id` for `window.open` popups.
+    pub(super) popup_targets: HashMap<(String, String), String>,
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -60,6 +65,10 @@ pub(super) struct PageSlot {
     /// `createTarget` named none or the default.
     pub(super) context: String,
     pub(super) url: String,
+    pub(super) unreachable_url: Option<String>,
+    pub(super) opener_id: Option<String>,
+    pub(super) opener_frame_id: Option<String>,
+    pub(super) pending_popup_url: Option<String>,
     pub(super) title: String,
     pub(super) loader: u64,
     /// The document row each loader id was told as, for
@@ -105,6 +114,19 @@ pub(super) struct PageSlot {
     pub(super) csp_issue_emitted: bool,
     pub(super) geolocation_script_id: Option<String>,
     pub(super) file_chooser_script_id: Option<String>,
+    /// Active touch gesture state for `Input.dispatchTouchEvent` validation.
+    pub(super) touch_active: bool,
+    /// `(url, method)` hints from `XMLHttpRequest.prototype.send` so CDP reports
+    /// `type: "XHR"` instead of `"Fetch"` on `Network.*` / `Fetch.requestPaused`.
+    pub(super) pending_xhr_hints: std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+    /// Sender side of this page's `push::follow` task, used to flush queued
+    /// `SessionEvent`s (`Network.*`, etc.) before a `Runtime.evaluate` /
+    /// `Runtime.callFunctionOn` reply reaches the wire.
+    pub(super) push_tx: Option<mpsc::UnboundedSender<crate::session::SessionEvent>>,
+    /// Main-frame document MIME type (default `"text/html"`), updated from
+    /// the document response `Content-Type` header for `Page.getFrameTree` /
+    /// `Page.frameNavigated`.
+    pub(super) mime_type: String,
 }
 
 pub(super) struct World {

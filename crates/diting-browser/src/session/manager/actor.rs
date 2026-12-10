@@ -597,6 +597,7 @@ impl SessionActor {
             redirected_from,
             preloads: Vec::new(),
             same_document: false,
+            post_load_same_doc: None,
         }));
     }
 
@@ -732,6 +733,7 @@ impl SessionActor {
                             redirected_from: page.inner.navigation_record().redirect_chain,
                             preloads: builtin_preloads.iter().map(|s| s.to_string()).collect(),
                             same_document: false,
+                            post_load_same_doc: None,
                         })
                     }
                     Err(e) => {

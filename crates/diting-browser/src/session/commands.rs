@@ -103,6 +103,10 @@ pub enum SessionEvent {
     /// A navigation response captured as a file download (`Content-Disposition:
     /// attachment` or `<a download>`).
     Download(Box<diting::diting_browser::page::PageDownload>),
+    /// Synchronization barrier so a CDP command can wait until `push.rs` has
+    /// flushed all queued `SessionEvent`s to the client's outbox before sending
+    /// the command's JSON-RPC response.
+    Barrier(std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>),
 }
 
 /// What moved the page within its document.
@@ -184,6 +188,10 @@ pub enum PageOp {
         offline: bool,
     },
     ResetNavigationHistory,
+    CommitErrorDocument {
+        unreachable_url: String,
+        error_text: String,
+    },
 }
 
 /// CDP `Network.*` / `Storage.*` cookie operations executed against the
@@ -662,6 +670,11 @@ pub struct SessionNavResponse {
     /// entry): no new document, so no new loader or contexts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub same_document: bool,
+    /// Same-document `history.pushState` / fragment move that already happened
+    /// during the navigation's load turn (so `Page.navigatedWithinDocument` is
+    /// emitted strictly after `Page.frameNavigated`, never racing ahead of it).
+    #[serde(skip)]
+    pub post_load_same_doc: Option<(String, SameDocumentKind)>,
 }
 
 #[derive(Debug, Serialize)]

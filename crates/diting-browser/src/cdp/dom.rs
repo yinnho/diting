@@ -130,6 +130,11 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                 Document.prototype.open = function() {{\
                     var r = _origOpen.apply(this, arguments);\
                     if (this === document) {{\
+                        var cur = globalThis.__diting_cdp_dom;\
+                        if (cur && cur.reg) {{\
+                            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, cur.reg.frontNext || 1);\
+                            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, cur.reg.backendNext || 1);\
+                        }}\
                         globalThis.__diting_cdp_dom = null;\
                         _send('DOM.documentUpdated', {{}});\
                     }}\

@@ -21,11 +21,17 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Emulation.setIdleOverride"
             | "Emulation.clearIdleOverride"
             | "Input.dispatchTouchEvent"
+            | "Input.dispatchDragEvent"
             | "Input.synthesizeScrollGesture"
+            | "Input.synthesizeTapGesture"
             | "Input.setIgnoreInputEvents"
             | "Input.cancelDragging"
             | "Page.resetNavigationHistory"
             | "Page.stopLoading"
+            | "Page.captureSnapshot"
+            | "Page.startScreencast"
+            | "Page.stopScreencast"
+            | "Page.screencastFrameAck"
             | "Page.getAppManifest"
             | "Page.setInterceptFileChooserDialog"
     )
@@ -205,8 +211,20 @@ pub(super) async fn handle_page(
                 .and_then(Value::as_array)
                 .ok_or_else(|| Failure::Invalid("touchPoints must be an array".to_string()))?;
             let (engine, ignore) = {
-                let guard = hub.lock().await;
-                let page = page_of(&guard, session)?;
+                let mut guard = hub.lock().await;
+                let page = page_of_mut(&mut guard, session)?;
+                match kind {
+                    "touchStart" => page.touch_active = true,
+                    "touchEnd" | "touchCancel" => {
+                        if !page.touch_active {
+                            return Err(Failure::Invalid(
+                                "Must send a TouchStart first to start a new touch.".to_string(),
+                            ));
+                        }
+                        page.touch_active = false;
+                    }
+                    _ => {}
+                }
                 (page.engine_session.clone(), page.ignore_input_events)
             };
             if !ignore {
@@ -273,6 +291,77 @@ pub(super) async fn handle_page(
             })
             .await
             .map_err(|err| Failure::from(session_msg(err)))?;
+            Ok(ack(id, session))
+        }
+        "Input.dispatchDragEvent" => {
+            let kind = string(params, "type")?;
+            if !matches!(kind, "dragEnter" | "dragOver" | "drop" | "dragCancel") {
+                return Err(Failure::Invalid(format!("Invalid drag event type: {kind}")));
+            }
+            let _x = number(params, "x")?;
+            let _y = number(params, "y")?;
+            if !params.get("data").is_some_and(Value::is_object) {
+                return Err(Failure::Invalid("data must be an object".to_string()));
+            }
+            Ok(ack(id, session))
+        }
+        "Input.synthesizeTapGesture" => {
+            let x = number(params, "x")?;
+            let y = number(params, "y")?;
+            let (engine, ignore) = {
+                let guard = hub.lock().await;
+                let page = page_of(&guard, session)?;
+                (page.engine_session.clone(), page.ignore_input_events)
+            };
+            if !ignore {
+                let js = format!(
+                    r#"(function(){{
+  var el = (document.elementFromPoint && document.elementFromPoint({x}, {y})) || document.body || document.documentElement;
+  if (el) {{
+    el.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, clientX: {x}, clientY: {y} }}));
+  }}
+}})();"#
+                );
+                let _ = eval_silent(&engine, &js).await;
+            }
+            Ok(ack(id, session))
+        }
+        "Page.captureSnapshot" => {
+            let fmt = optional_string(params, "format")?.unwrap_or("mhtml");
+            if fmt != "mhtml" {
+                return Err(Failure::Invalid(format!(
+                    "Unsupported snapshot format: {fmt}"
+                )));
+            }
+            let (engine, page_url) = {
+                let guard = hub.lock().await;
+                let page = page_of(&guard, session)?;
+                (page.engine_session.clone(), page.url.clone())
+            };
+            let html = send_command(&engine, |reply| SessionCommand::Eval {
+                script: "document.documentElement ? document.documentElement.outerHTML : ''"
+                    .to_string(),
+                timeout_ms: None,
+                reply,
+            })
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+            let boundary = "----MultipartBoundary--diting----";
+            let mhtml = format!(
+                "From: <Saved by Blink>\r\nSnapshot-Content-Location: {page_url}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: binary\r\nContent-Location: {page_url}\r\n\r\n{html}\r\n--{boundary}--\r\n"
+            );
+            Ok(Out::from_frames(vec![ok(id, on, json!({ "data": mhtml }))]))
+        }
+        "Page.startScreencast" => {
+            let _fmt = optional_string(params, "format")?;
+            let _q = optional_number(params, "quality")?;
+            Ok(ack(id, session))
+        }
+        "Page.stopScreencast" => Ok(ack(id, session)),
+        "Page.screencastFrameAck" => {
+            let _sid = number(params, "sessionId")?;
             Ok(ack(id, session))
         }
         "Page.stopLoading" => Ok(ack(id, session)),

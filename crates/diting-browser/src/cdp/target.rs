@@ -299,18 +299,17 @@ async fn set_auto_attach(
     }
     let mut out = Out::default();
     if auto_attach {
-        let fresh: Vec<String> = hub
-            .pages
-            .values()
-            .filter(|page| {
-                page.owner == client
-                    && !hub
-                        .sessions
-                        .values()
-                        .any(|slot| slot.auto && slot.on(&page.target_id))
-            })
-            .map(|page| page.target_id.clone())
-            .collect();
+        let fresh: Vec<String> =
+            hub.pages
+                .values()
+                .filter(|page| {
+                    (page.owner == client || page.owner == 0)
+                        && !hub.sessions.values().any(|slot| {
+                            slot.client == client && slot.auto && slot.on(&page.target_id)
+                        })
+                })
+                .map(|page| page.target_id.clone())
+                .collect();
         for target in fresh {
             if wants_tabs {
                 // Already-existing targets are already running — Chrome sets
@@ -387,7 +386,7 @@ async fn set_discover(
         let created: Vec<String> = hub
             .pages
             .values()
-            .filter(|page| page.owner == client)
+            .filter(|page| page.owner == client || page.owner == 0)
             .map(|page| {
                 event(
                     session,
@@ -583,12 +582,31 @@ async fn create_target(
         reply,
     })
     .await;
+    let _ = send_command(&engine, |reply| SessionCommand::Page {
+        op: crate::session::PageOp::AddInitScript {
+            identifier: "__diting_popup_hook".to_string(),
+            source: super::popup::POPUP_HOOK_JS.to_string(),
+            run_immediately: true,
+        },
+        reply,
+    })
+    .await;
+    let base_ctx = {
+        let mut g = hub.lock().await;
+        let b = g.next_page_ctx_base + 1;
+        g.next_page_ctx_base += 1000;
+        b
+    };
     let page = PageSlot {
         owner: client,
         target_id: new_id(),
         engine_session: engine,
         context: context.to_string(),
         url,
+        unreachable_url: None,
+        opener_id: None,
+        opener_frame_id: None,
+        pending_popup_url: None,
         title,
         loader: 1,
         announced: std::collections::HashSet::new(),
@@ -599,10 +617,10 @@ async fn create_target(
         extra_headers: std::collections::HashMap::new(),
         // The main world is there from the start, as in Chrome: a context
         // id names it before any session turns `Runtime` on.
-        next_ctx: 2,
+        next_ctx: base_ctx + 1,
         dom_next: 1,
         worlds: vec![World {
-            id: 1,
+            id: base_ctx,
             name: None,
             frame_id: None,
         }],
@@ -625,8 +643,14 @@ async fn create_target(
         csp_issue_emitted: false,
         geolocation_script_id: None,
         file_chooser_script_id: None,
+        touch_active: false,
+        pending_xhr_hints: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        push_tx: None,
+        mime_type: "text/html".to_string(),
     };
-    super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
+    let mut page = page;
+    page.push_tx =
+        super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
@@ -1025,6 +1049,7 @@ pub(super) async fn run_if_waiting(
     session: &str,
 ) -> Result<Out, Failure> {
     let mut out = Out::default();
+    let mut deferred_popup_nav: Option<(String, String)> = None;
     {
         let mut guard = hub.lock().await;
         let was_waiting = guard
@@ -1034,46 +1059,56 @@ pub(super) async fn run_if_waiting(
             .unwrap_or(false);
         if was_waiting {
             let local = local_of(&guard, session);
-            if let Ok(page) = page_of(&guard, session) {
-                if !page.url.is_empty() && page.url != "about:blank" {
-                    let ts = now_secs();
-                    let loader = loader_of(page);
-                    let fid = page.target_id.clone();
-                    let is_this = |slot: &SessionSlot| slot.id == session;
-                    let page_on = |slot: &SessionSlot| is_this(slot) && slot.page_on;
-                    let life_on = |slot: &SessionSlot| is_this(slot) && slot.lifecycle_on;
-                    for name in ["init", "DOMContentLoaded", "load"] {
+            if let Ok(page) = page_of_mut(&mut guard, session) {
+                if let Some(url) = page.pending_popup_url.take() {
+                    deferred_popup_nav = Some((page.target_id.clone(), url));
+                }
+            }
+            if deferred_popup_nav.is_none() {
+                if let Ok(page) = page_of(&guard, session) {
+                    if !page.url.is_empty() && page.url != "about:blank" {
+                        let ts = now_secs();
+                        let loader = loader_of(page);
+                        let fid = page.target_id.clone();
+                        let is_this = |slot: &SessionSlot| slot.id == session;
+                        let page_on = |slot: &SessionSlot| is_this(slot) && slot.page_on;
+                        let life_on = |slot: &SessionSlot| is_this(slot) && slot.lifecycle_on;
+                        for name in ["init", "DOMContentLoaded", "load"] {
+                            to_sessions(
+                                &guard,
+                                &mut out,
+                                local,
+                                &fid,
+                                life_on,
+                                "Page.lifecycleEvent",
+                                || lifecycle(&fid, &loader, name, ts),
+                            );
+                        }
                         to_sessions(
                             &guard,
                             &mut out,
                             local,
                             &fid,
-                            life_on,
-                            "Page.lifecycleEvent",
-                            || lifecycle(&fid, &loader, name, ts),
+                            page_on,
+                            "Page.domContentEventFired",
+                            || json!({ "timestamp": ts }),
+                        );
+                        to_sessions(
+                            &guard,
+                            &mut out,
+                            local,
+                            &fid,
+                            page_on,
+                            "Page.loadEventFired",
+                            || json!({ "timestamp": ts }),
                         );
                     }
-                    to_sessions(
-                        &guard,
-                        &mut out,
-                        local,
-                        &fid,
-                        page_on,
-                        "Page.domContentEventFired",
-                        || json!({ "timestamp": ts }),
-                    );
-                    to_sessions(
-                        &guard,
-                        &mut out,
-                        local,
-                        &fid,
-                        page_on,
-                        "Page.loadEventFired",
-                        || json!({ "timestamp": ts }),
-                    );
                 }
             }
         }
+    }
+    if let Some((tid, url)) = deferred_popup_nav {
+        super::navigation::navigate_target_bg(hub.clone(), tid, url).await;
     }
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)

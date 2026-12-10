@@ -627,6 +627,11 @@ pub(super) async fn handle(
             let script = if is_main {
                 format!(
                     "(function(){{\
+                        var __curDom = globalThis.__diting_cdp_dom;\
+                        if (__curDom && __curDom.reg) {{\
+                            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, __curDom.reg.frontNext || 1);\
+                            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, __curDom.reg.backendNext || 1);\
+                        }}\
                         globalThis.__diting_cdp_dom = null;\
                         var __old = document.documentElement;\
                         Document.prototype.open.call(document);\
@@ -638,6 +643,10 @@ pub(super) async fn handle(
                                 document.removeChild(__old);\
                                 document.appendChild(__fresh);\
                             }} catch (e) {{}}\
+                        }}\
+                        if (!document.title) {{\
+                            var __t = document.querySelector && document.querySelector('title');\
+                            if (__t && __t.textContent) document.title = __t.textContent;\
                         }}\
                         return document.title || '';\
                     }})()"

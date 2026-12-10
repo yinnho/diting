@@ -95,6 +95,9 @@ fn emit_internal_console(
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
             ) {
+                if super::popup::maybe_handle(hub, target, method, &params) {
+                    return true;
+                }
                 if method == "__diting_ws_cdata" {
                     let node_id = params.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
                     let parent_id = params
@@ -144,8 +147,8 @@ fn emit_internal_console(
                         })
                         .collect();
                     for (client, level, all_ws, skey) in targets {
-                        let has_node = sids.as_ref().map_or(true, |v| v.contains(&skey));
-                        let has_par = par_sids.as_ref().map_or(true, |v| v.contains(&skey));
+                        let has_node = sids.as_ref().is_none_or(|v| v.contains(&skey));
+                        let has_par = par_sids.as_ref().is_none_or(|v| v.contains(&skey));
                         if all_ws {
                             if !has_node {
                                 continue;
