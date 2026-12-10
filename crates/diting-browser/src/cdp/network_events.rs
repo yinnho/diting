@@ -99,7 +99,8 @@ pub(super) fn failed(failure: &NetFailure) -> Failed {
         NetFailure::CorsAllowOriginMismatch(allowed) => {
             cors("AllowOriginMismatch", allowed.clone())
         }
-        NetFailure::TimedOut | NetFailure::Other => plain("net::ERR_FAILED"),
+        NetFailure::TimedOut => plain("net::ERR_TIMED_OUT"),
+        NetFailure::Other => plain("net::ERR_FAILED"),
     }
 }
 
@@ -168,10 +169,57 @@ fn initiator(kind: &str) -> Value {
 fn headers(map: &std::collections::HashMap<String, String>) -> Value {
     Value::Object(
         map.iter()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case("__diting_worker_wid"))
+            .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("__diting_"))
             .map(|(name, value)| (name.clone(), json!(value)))
             .collect::<Map<_, _>>(),
     )
+}
+
+fn browser_visible_request_headers(map: &std::collections::HashMap<String, String>) -> Value {
+    Value::Object(
+        map.iter()
+            .filter(|(name, _)| {
+                let low = name.to_ascii_lowercase();
+                !low.starts_with("__diting_") && low != "cookie"
+            })
+            .map(|(name, value)| (name.clone(), json!(value)))
+            .collect::<Map<_, _>>(),
+    )
+}
+
+fn associated_cookies_json(hub: &Hub, page: &PageSlot, hop_url: &str) -> Value {
+    let Some(jar) = hub.context_jars.get(&page.context) else {
+        return Value::Array(Vec::new());
+    };
+    let Ok(parsed) = url::Url::parse(hop_url) else {
+        return Value::Array(Vec::new());
+    };
+    let items: Vec<Value> = jar
+        .associated_cookies_for(&parsed)
+        .into_iter()
+        .map(|(c, blocked)| {
+            let expires = c
+                .expires_f64
+                .or_else(|| c.expires.map(|e| e as f64))
+                .unwrap_or(-1.0);
+            json!({
+                "blockedReasons": blocked,
+                "cookie": {
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": c.path,
+                    "expires": expires,
+                    "size": c.name.len() + c.value.len(),
+                    "httpOnly": c.http_only,
+                    "secure": c.secure,
+                    "session": c.expires.is_none(),
+                    "sameSite": c.same_site,
+                }
+            })
+        })
+        .collect();
+    Value::Array(items)
 }
 
 /// The events for `rows`, written for the sessions of `page` that have
@@ -322,14 +370,15 @@ pub(super) fn network_frames(
             .as_deref()
             .is_some_and(|e| e.contains("proxy_connect_407"));
         for (hop_idx, (hop_url, hop_method, redirect_info)) in hops.into_iter().enumerate() {
-            let extra_headers = extra_request_headers(hop_url, &row.headers);
+            let extra_headers = extra_request_headers(hop_url, &row.headers, already_announced);
+            let assoc_cookies = associated_cookies_json(hub, page, hop_url);
             if already_announced && hop_idx == 0 {
                 if row.error.is_none() && row.status != 0 {
                     send(
                         "Network.requestWillBeSentExtraInfo",
                         json!({
                             "requestId": wire_id,
-                            "associatedCookies": [],
+                            "associatedCookies": assoc_cookies,
                             "headers": extra_headers,
                         }),
                     );
@@ -352,7 +401,7 @@ pub(super) fn network_frames(
             let mut req_obj = json!({
                 "url": hop_url,
                 "method": hop_method,
-                "headers": headers(&row.headers),
+                "headers": browser_visible_request_headers(&row.headers),
                 "initialPriority": "High",
                 "referrerPolicy": "strict-origin-when-cross-origin",
                 "mixedContentType": "none",
@@ -386,7 +435,7 @@ pub(super) fn network_frames(
                 "Network.requestWillBeSentExtraInfo",
                 json!({
                     "requestId": wire_id,
-                    "associatedCookies": [],
+                    "associatedCookies": assoc_cookies,
                     "headers": extra_headers,
                 }),
             );
@@ -498,7 +547,17 @@ pub(super) fn network_frames(
             .find_map(|part| part.trim().strip_prefix("charset="))
             .unwrap_or("")
             .trim_matches('"');
-        if row.from_cache {
+        let raw_wire_status = row
+            .headers
+            .get("__diting_raw_status")
+            .and_then(|s| s.parse::<u16>().ok());
+        let raw_wire_headers = row
+            .headers
+            .get("__diting_raw_resp_headers")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let is_revalidated_304 = raw_wire_status == Some(304);
+        let from_disk_cache = row.from_cache && !is_revalidated_304;
+        if from_disk_cache {
             send(
                 "Network.requestServedFromCache",
                 json!({ "requestId": wire_id }),
@@ -523,7 +582,7 @@ pub(super) fn network_frames(
                 "headers": headers(&row.response_headers),
                 "mimeType": mime,
                 "charset": charset,
-                "fromDiskCache": row.from_cache,
+                "fromDiskCache": from_disk_cache,
                 "fromServiceWorker": false,
                 "fromPrefetchCache": false,
                 "connectionReused": false,
@@ -542,8 +601,8 @@ pub(super) fn network_frames(
             json!({
                 "requestId": wire_id,
                 "blockedCookies": [],
-                "headers": headers(&row.response_headers),
-                "statusCode": row.status,
+                "headers": raw_wire_headers.unwrap_or_else(|| headers(&row.response_headers)),
+                "statusCode": raw_wire_status.unwrap_or(row.status),
                 "resourceIPAddressSpace": "Local",
             }),
         );
@@ -579,7 +638,9 @@ pub(super) fn network_frames(
         } else {
             None
         };
-        if kind == "Script" && row.status >= 400 {
+        if (kind == "Script" && row.status >= 400)
+            || (kind == "Document" && matches!(row.failure, Some(NetFailure::Aborted)))
+        {
             send(
                 "Network.loadingFailed",
                 json!({
@@ -621,50 +682,6 @@ pub(super) fn network_frames(
                 |s| s.log_on,
                 "Log.entryAdded",
                 || json!({ "entry": entry }),
-            );
-        }
-        if row.status >= 400 {
-            to_sessions(
-                hub,
-                out,
-                local,
-                target,
-                |slot| slot.log_on,
-                "Log.entryAdded",
-                || {
-                    json!({
-                        "entry": {
-                            "source": "network",
-                            "level": "error",
-                            "text": format!("Failed to load resource: the server responded with a status of {} ()", row.status),
-                            "timestamp": row.timestamp * 1000.0,
-                            "url": row.url,
-                            "networkRequestId": wire_id,
-                        }
-                    })
-                },
-            );
-        }
-        if row.status >= 400 {
-            to_sessions(
-                hub,
-                out,
-                local,
-                target,
-                |slot| slot.log_on,
-                "Log.entryAdded",
-                || {
-                    json!({
-                        "entry": {
-                            "source": "network",
-                            "level": "error",
-                            "text": format!("Failed to load resource: the server responded with a status of {}", row.status),
-                            "timestamp": row.timestamp * 1000.0,
-                            "url": landed,
-                            "networkRequestId": wire_id,
-                        }
-                    })
-                },
             );
         }
     }
@@ -860,11 +877,18 @@ pub(super) async fn load_network_resource(
 fn extra_request_headers(
     hop_url: &str,
     pairs: &std::collections::HashMap<String, String>,
+    strip_basic_auth: bool,
 ) -> Value {
     let mut map = match headers(pairs) {
         Value::Object(m) => m,
         _ => serde_json::Map::new(),
     };
+    if strip_basic_auth {
+        map.retain(|k, v| {
+            !(k.eq_ignore_ascii_case("authorization")
+                && v.as_str().is_some_and(|s| s.starts_with("Basic ")))
+        });
+    }
     let has_host = map.keys().any(|k| k.eq_ignore_ascii_case("host"));
     if !has_host {
         if let Ok(parsed) = url::Url::parse(hop_url) {
@@ -943,10 +967,11 @@ mod tests {
         ] {
             assert_eq!(failed(&failure).error_text, chrome, "{failure:?}");
         }
-        // Told apart by the engine, not yet by Chrome's probe.
-        for unread in [NetFailure::TimedOut, NetFailure::Other] {
-            assert_eq!(failed(&unread).error_text, "net::ERR_FAILED", "{unread:?}");
-        }
+        assert_eq!(
+            failed(&NetFailure::TimedOut).error_text,
+            "net::ERR_TIMED_OUT"
+        );
+        assert_eq!(failed(&NetFailure::Other).error_text, "net::ERR_FAILED");
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub(super) async fn navigate(
     if url::Url::parse(url.trim()).is_err() {
         return Err(Failure::from("Cannot navigate to invalid URL"));
     }
-    let (mut out, reply) = load(hub, session, url, referrer.as_deref()).await?;
+    let (mut out, reply) = load(hub, session, url, referrer.as_deref(), None).await?;
     out.frames.push(ok(id, Some(session), reply));
     Ok(out)
 }
@@ -48,11 +48,15 @@ pub(super) async fn reload(
     params: &Value,
 ) -> Result<Out, Failure> {
     kinds(params, &[("ignoreCache", Kind::Bool)])?;
+    let ignore_cache = params
+        .get("ignoreCache")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let url = {
         let hub = hub.lock().await;
         page_of(&hub, session)?.url.clone()
     };
-    let (mut out, _) = load(hub, session, &url, None).await?;
+    let (mut out, _) = load(hub, session, &url, None, Some(ignore_cache)).await?;
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)
 }
@@ -67,6 +71,7 @@ async fn load(
     session: &str,
     url: &str,
     referrer: Option<&str>,
+    reload_ignore_cache: Option<bool>,
 ) -> Result<(Out, Value), Failure> {
     let (engine, pre_target_id, base_extra_headers) = {
         let hub = hub.lock().await;
@@ -78,10 +83,26 @@ async fn load(
         )
     };
     super::trace::maybe_harvest_page_profiler(&hub, &pre_target_id).await;
-    if let Some(ref_val) = referrer {
+    let needs_temp_headers = referrer.is_some() || reload_ignore_cache.is_some();
+    if needs_temp_headers {
         let mut merged = base_extra_headers;
-        merged.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
-        merged.insert("Referer".to_string(), ref_val.to_string());
+        if let Some(ref_val) = referrer {
+            merged.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+            merged.insert("Referer".to_string(), ref_val.to_string());
+        }
+        if let Some(ignore_cache) = reload_ignore_cache {
+            if !merged
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("cache-control"))
+            {
+                let cc = if ignore_cache {
+                    "no-store"
+                } else {
+                    "max-age=0"
+                };
+                merged.insert("Cache-Control".to_string(), cc.to_string());
+            }
+        }
         let _ = send_command(&engine, |reply| SessionCommand::Page {
             op: crate::session::PageOp::ExtraHeaders { headers: merged },
             reply,
@@ -103,7 +124,7 @@ async fn load(
                 Vec::new(),
             ),
         };
-    if referrer.is_some() {
+    if needs_temp_headers {
         let restored = {
             let guard = hub.lock().await;
             guard
@@ -120,6 +141,21 @@ async fn load(
         }
     }
     let hub_shared = hub.clone();
+    let is_download = nav.is_ok()
+        && rows
+            .iter()
+            .rev()
+            .find(|r| r.resource_type == "Document")
+            .is_some_and(|r| {
+                r.response_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+                    .is_some_and(|(_, v)| {
+                        v.trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("attachment")
+                    })
+            });
     let is_error_doc = nav.is_err()
         && (url.starts_with("http://") || url.starts_with("https://"))
         && matches!(
@@ -128,6 +164,8 @@ async fn load(
                 | diting::diting_net::NetFailure::EmptyResponse
                 | diting::diting_net::NetFailure::ContentLengthMismatch
                 | diting::diting_net::NetFailure::IncompleteChunkedEncoding
+                | diting::diting_net::NetFailure::BlockedByClient
+                | diting::diting_net::NetFailure::TimedOut
         );
     let err_doc_info = if is_error_doc {
         let err_msg = nav.as_ref().err().map(String::as_str).unwrap_or("");
@@ -153,23 +191,28 @@ async fn load(
     };
     let mut hub = hub.lock().await;
     let local = local_of(&hub, session);
+    let committed_new_doc = (nav.is_ok() && !is_download) || err_doc_info.is_some();
     {
         let page = page_of_mut(&mut hub, session)?;
         page.loader += 1;
-        page.deferred_load_loader = None;
+        if committed_new_doc {
+            page.deferred_load_loader = None;
+        }
         if let Ok(resp) = &nav {
-            page.url = resp.url.clone();
-            page.unreachable_url = None;
-            page.title = resp.title.clone().unwrap_or_default();
-            renew_worlds(page);
-            page.v8_inspector = None;
-            crate::session::pause_eval::clear_pause_handle(&page.engine_session);
-            if let Ok(mut pk) = page.pause_kind.lock() {
-                *pk = None;
-            }
-            page.resumed_notify.notify_waiters();
-            if resp.has_inflight_iframes {
-                page.deferred_load_loader = Some(page.loader);
+            if !is_download {
+                page.url = resp.url.clone();
+                page.unreachable_url = None;
+                page.title = resp.title.clone().unwrap_or_default();
+                renew_worlds(page);
+                page.v8_inspector = None;
+                crate::session::pause_eval::clear_pause_handle(&page.engine_session);
+                if let Ok(mut pk) = page.pause_kind.lock() {
+                    *pk = None;
+                }
+                page.resumed_notify.notify_waiters();
+                if resp.has_inflight_iframes {
+                    page.deferred_load_loader = Some(page.loader);
+                }
             }
         } else if let Some((ref unreachable, ref err_text)) = err_doc_info {
             page.url = "chrome-error://chromewebdata/".to_string();
@@ -178,9 +221,14 @@ async fn load(
             renew_worlds(page);
             page.v8_inspector = None;
         }
-        super::remember_doc_rows(page, &rows);
+        if committed_new_doc {
+            super::remember_doc_rows(page, &rows);
+        } else if let Some(doc_row) = rows.iter().rev().find(|r| r.resource_type == "Document") {
+            let loader = loader_of(page);
+            page.doc_rows.insert(loader, doc_row.request_id.clone());
+        }
     }
-    if nav.is_ok() || err_doc_info.is_some() {
+    if committed_new_doc {
         let tid = page_of(&hub, session)?.target_id.clone();
         for slot in hub.sessions.values_mut() {
             if slot.on(&tid) {
@@ -197,7 +245,7 @@ async fn load(
         .values()
         .any(|slot| slot.on(&target_id) && slot.audits_on);
     let mut out = Out::default();
-    if nav.is_ok() || err_doc_info.is_some() {
+    if committed_new_doc {
         super::workers::destroy_page_workers(&mut hub, &target_id, local, &mut out);
     }
     // Pre-absorb `__diting_xhr_hint` console signals before emitting network
@@ -207,6 +255,14 @@ async fn load(
     // document's request when `frameNavigated` arrives.
     super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
     let reply = match &nav {
+        Ok(_) if is_download => {
+            json!({
+                "frameId": target_id,
+                "loaderId": loader_id,
+                "isDownload": true,
+                "errorText": "net::ERR_ABORTED",
+            })
+        }
         Ok(resp) => {
             nav_events(&hub, page_of(&hub, session)?, local, &mut out);
             super::page_side::navigation_console_frames(
@@ -239,10 +295,10 @@ async fn load(
         }
     };
     drop(hub);
-    if nav.is_ok() {
+    if nav.is_ok() && !is_download {
         super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
     }
-    if nav.is_ok() && any_audits {
+    if nav.is_ok() && !is_download && any_audits {
         if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
             script: "document.compatMode === 'BackCompat'".to_string(),
             timeout_ms: Some(1000),

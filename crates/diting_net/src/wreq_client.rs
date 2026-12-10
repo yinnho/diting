@@ -193,7 +193,7 @@ async fn send_get_with_connection_reset_retry(
 ) -> Result<diting_wire::Response, diting_wire::Error> {
     let retry = request.try_clone();
     match request.send().await {
-        Err(error) if error.is_connection_reset() => {
+        Err(error) if error.is_connection_reset() && url.scheme() == "https" => {
             let Some(retry) = retry else {
                 return Err(error);
             };

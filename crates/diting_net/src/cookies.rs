@@ -531,6 +531,58 @@ impl CookieJar {
         result
     }
 
+    /// Return all live cookies scoped to `url`'s domain along with their CDP
+    /// `Network.CookieBlockedReason` strings (empty when the cookie was sent).
+    pub fn associated_cookies_for(&self, url: &Url) -> Vec<(CookieInfo, Vec<&'static str>)> {
+        let host = url.host_str().unwrap_or("");
+        if host.is_empty() {
+            return Vec::new();
+        }
+        let path = url.path();
+        let is_secure = is_trustworthy_origin(url);
+        let cookies = self.jar_read();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut out = Vec::new();
+        for (domain, domain_cookies) in cookies.iter() {
+            if !domain_matches(host, domain) {
+                continue;
+            }
+            for entry in domain_cookies.values() {
+                if entry.expires.is_some_and(|exp| exp <= now) {
+                    continue;
+                }
+                let mut blocked = Vec::new();
+                if entry.host_only && !host.eq_ignore_ascii_case(domain) {
+                    blocked.push("DomainMismatch");
+                }
+                if entry.secure && !is_secure {
+                    blocked.push("SecureOnly");
+                }
+                if !path_matches(path, &entry.path) {
+                    blocked.push("NotOnPath");
+                }
+                out.push((
+                    CookieInfo {
+                        name: entry.name.clone(),
+                        value: entry.value.clone(),
+                        domain: entry.domain.clone(),
+                        path: entry.path.clone(),
+                        secure: entry.secure,
+                        http_only: entry.http_only,
+                        same_site: entry.same_site.clone(),
+                        expires: entry.expires.map(|e| e as i64),
+                        expires_f64: entry.expires_f64,
+                    },
+                    blocked,
+                ));
+            }
+        }
+        out
+    }
+
     /// Live unexpired cookies as the export Set-Cookie lines the session
     /// `Cookies` command, account records and snapshots round-trip. Domain
     /// is spelled as the jar stores it, so a sibling-domain cookie keeps
