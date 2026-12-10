@@ -203,6 +203,8 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                     &[cmd.into(), rv_id.into(), payload.into()],
                 );
                 let _ = call_method(tc, by_ctor, "set", &[cls, name_v]);
+                let bt = v8::Boolean::new(tc, true);
+                super::htmlelem_core_d2::def_own_hidden(tc, global, "__diting_ceEver", bt.into());
                 let _ = call_method(tc, this, "_defineInner", &[name_v, cls, opts]);
                 if tc.has_caught() {
                     let ex = tc.exception();

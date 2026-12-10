@@ -17,6 +17,22 @@ fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::Str
 }
 
 #[inline]
+fn ce_ever_fast(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+    let k = istr(scope, b"__diting_ceEver");
+    global.get(scope, k.into()).is_some_and(|v| v.is_true())
+}
+
+#[inline]
+fn has_iframe_docs_fast(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+    let k = istr(scope, b"__diting_iframeDocCount");
+    global
+        .get(scope, k.into())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        > 0
+}
+
+#[inline]
 pub(crate) fn scan_bits_of(
     scope: &mut v8::PinScope<'_, '_>,
     sc: Local<'_, v8::Object>,
@@ -40,15 +56,14 @@ pub(crate) fn post_remove_scan_reactions_ex(
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             .map(|ir| super::iframe_registry_d1l::has_registered_frames_in_state(scope, ir))
             .unwrap_or_else(|| {
-                get_prop(scope, global, "length")
+                let lk = istr(scope, b"length");
+                global
+                    .get(scope, lk.into())
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0)
                     > 0
             })
-            || get_prop(scope, global, "__diting_iframeDocCount")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0)
-                > 0;
+            || has_iframe_docs_fast(scope, global);
         if has_frames {
             let _ = call_global(scope, global, "__diting_pruneRemovedFrames", &[sc.into()]);
         }
@@ -59,12 +74,7 @@ pub(crate) fn post_remove_scan_reactions_ex(
                 "__disconnectCustomElementsIn",
                 &[node_w, sc.into()],
             );
-        } else if get_prop(scope, global, "customElements")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|ce| get_prop(scope, ce, "_registry"))
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            .is_some_and(|m| m.size() > 0)
-        {
+        } else if ce_ever_fast(scope, global) {
             let nv: Local<v8::Value> = v8::null(scope).into();
             let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
         }
@@ -145,12 +155,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
     is_elem_known: bool,
 ) {
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
-        if get_prop(scope, global, "__diting_iframeDocCount")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            > 0
-            && in_iframe_doc_root(scope, node_w)
-        {
+        if has_iframe_docs_fast(scope, global) && in_iframe_doc_root(scope, node_w) {
             if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
                 let nid = nid_val(scope, no);
                 let k_f = istr(scope, b"f");
@@ -186,9 +191,11 @@ pub(crate) fn post_insert_scan_reactions_ex(
                 }
             }
         }
-        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
-            if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
-                super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);
+        if ce_ever_fast(scope, global) {
+            if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+                if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
+                    super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);
+                }
             }
         }
         super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
@@ -223,10 +230,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
     if (bits & 0x040) != 0 {
         let _ = call_global(scope, global, "_registerIframesIn", &[node_w, sc.into()]);
     } else if (bits & 0x001) == 0
-        && get_prop(scope, global, "__diting_iframeDocCount")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            > 0
+        && has_iframe_docs_fast(scope, global)
         && in_iframe_doc_root(scope, node_w)
     {
         if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
@@ -280,7 +284,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
         anim_st,
         is_elem_known,
     );
-    if (bits & 0x020) == 0 {
+    if (bits & 0x001) == 0 && (bits & 0x020) == 0 && ce_ever_fast(scope, global) {
         if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
             if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
                 super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);

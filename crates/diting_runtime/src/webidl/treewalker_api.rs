@@ -811,7 +811,12 @@ unsafe extern "C" fn cb_doc_create_ni(info: *const FunctionCallbackInfo) {
     wm_set(scope, wm, it.into(), st.into());
     // Register live NodeIterator state via WeakRef for WHATWG DOM §6.1 pre-removing steps.
     let global = scope.get_current_context().global(scope);
-    let list_k = v8::String::new(scope, "__diting_activeNodeIters").unwrap();
+    let list_k = v8::String::new_from_one_byte(
+        scope,
+        b"__diting_activeNodeIters",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
     let list = global
         .get(scope, list_k.into())
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -860,7 +865,12 @@ pub(crate) fn pre_remove_node_iterators(
     global: Local<'_, v8::Object>,
     removed: Local<'_, v8::Object>,
 ) {
-    let list_k = v8::String::new(scope, "__diting_activeNodeIters").unwrap();
+    let list_k = v8::String::new_from_one_byte(
+        scope,
+        b"__diting_activeNodeIters",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
     let Some(list) = global
         .get(scope, list_k.into())
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())

@@ -21,8 +21,12 @@ pub(crate) fn is_face(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object
         .is_some_and(|v| v.boolean_value(scope))
 }
 
+#[inline]
 fn face_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
-    get_prop(scope, global, "__diting_faceEver").is_some_and(|v| v.boolean_value(scope))
+    let k =
+        v8::String::new_from_one_byte(scope, b"__diting_faceEver", v8::NewStringType::Internalized)
+            .unwrap();
+    global.get(scope, k.into()).is_some_and(|v| v.is_true())
 }
 
 pub(crate) fn dom_cmd_nid(
