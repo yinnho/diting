@@ -167,7 +167,10 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
         return;
     };
     let get_s = v8_str(scope, "GET");
-    let hdr_s = v8_str(scope, "{}");
+    let hdr_s = v8_str(
+        scope,
+        "{\"__diting_resource_type\":\"Image\",\"Sec-Fetch-Dest\":\"image\"}",
+    );
     let empty_s = v8_str(scope, "");
     let mode_s = v8_str(scope, "no-cors");
     let cred_s = v8_str(scope, "include");

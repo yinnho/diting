@@ -561,6 +561,27 @@ pub(crate) fn build_replaced_leaf(
         )
         | None => LengthPercentageAuto::auto(),
     };
+    let lpa_zero = |v: Option<diting_css::Length>| match v {
+        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px),
+        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
+        Some(diting_css::Length::Calc { percent, .. }) => {
+            LengthPercentageAuto::percent(percent / 100.0)
+        }
+        Some(diting_css::Length::Auto) => LengthPercentageAuto::auto(),
+        _ => LengthPercentageAuto::length(0.0),
+    };
+    if style.margin.top.is_some()
+        || style.margin.right.is_some()
+        || style.margin.bottom.is_some()
+        || style.margin.left.is_some()
+    {
+        s.margin = diting_taffy::geometry::Rect {
+            top: lpa_zero(style.margin.top),
+            right: lpa_zero(style.margin.right),
+            bottom: lpa_zero(style.margin.bottom),
+            left: lpa_zero(style.margin.left),
+        };
+    }
     if style.top.is_some()
         || style.right.is_some()
         || style.bottom.is_some()

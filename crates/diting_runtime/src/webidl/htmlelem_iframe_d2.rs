@@ -553,6 +553,17 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
             .filter(|v| v.is_string())
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
+            .or_else(|| {
+                parsed
+                    .and_then(|p| get_prop(scope, p, "bodyBase64"))
+                    .filter(|v| v.is_string())
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| {
+                        let b64 = s.to_rust_string_lossy(scope);
+                        let bytes = super::fetch_helpers_d1j::decode_base64_clean(&b64);
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    })
+            })
             .unwrap_or_default();
         build_iframe_doc_win(scope, global, el, &html, &fin_url, false);
         let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
