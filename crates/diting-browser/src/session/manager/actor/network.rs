@@ -228,6 +228,7 @@ impl SessionActor {
             &mut self.console_subs,
         );
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        self.poll_pending_awaits().await;
     }
 
     /// Push this session's page events to `sink` from now on.

@@ -162,13 +162,15 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
                         } else {
                             raw_parent.to_string()
                         };
+                        let is_new_fid = fid.to_string();
                         page.child_frames.push(ChildFrame {
-                            id: fid.to_string(),
+                            id: is_new_fid.clone(),
                             parent_id,
                             url: item.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string(),
                             name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                             loader: 1,
                         });
+                        let _ = ensure_child_worlds(page, &is_new_fid);
                     }
                 }
             }
@@ -176,6 +178,60 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
     }
     let guard = hub.lock().await;
     Ok(frame_tree_value(page_of(&guard, session)?))
+}
+
+fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<Value> {
+    let mut created = Vec::new();
+    if !page
+        .worlds
+        .iter()
+        .any(|w| w.frame_id.as_deref() == Some(fid) && w.name.is_none())
+    {
+        let ctx_id = page.next_ctx;
+        page.next_ctx += 1;
+        page.worlds.push(World {
+            id: ctx_id,
+            name: None,
+            frame_id: Some(fid.to_string()),
+        });
+        if let Some(w) = page.worlds.last() {
+            created.push(context_of(page, w));
+        }
+    }
+    let mut world_names: Vec<String> = Vec::new();
+    for (_, wn) in &page.init_worlds {
+        if !world_names.contains(wn) {
+            world_names.push(wn.clone());
+        }
+    }
+    for w in &page.worlds {
+        if w.frame_id.is_none() {
+            if let Some(ref wn) = w.name {
+                if !wn.is_empty() && !world_names.contains(wn) {
+                    world_names.push(wn.clone());
+                }
+            }
+        }
+    }
+    for wn in world_names {
+        if !page
+            .worlds
+            .iter()
+            .any(|w| w.frame_id.as_deref() == Some(fid) && w.name.as_deref() == Some(wn.as_str()))
+        {
+            let ctx_id = page.next_ctx;
+            page.next_ctx += 1;
+            page.worlds.push(World {
+                id: ctx_id,
+                name: Some(wn),
+                frame_id: Some(fid.to_string()),
+            });
+            if let Some(w) = page.worlds.last() {
+                created.push(context_of(page, w));
+            }
+        }
+    }
+    created
 }
 
 /// Process a `FRAME_EVENT_PREFIX` notification from JS (`attached` |
@@ -221,6 +277,7 @@ pub(super) fn handle_frame_event(
     match kind {
         "attached" => {
             let mut newly_attached = false;
+            let mut created_ctxs: Vec<Value> = Vec::new();
             if let Some(page) = hub.pages.get_mut(target_id) {
                 if !page.child_frames.iter().any(|f| f.id == fid) {
                     page.child_frames.push(ChildFrame {
@@ -231,6 +288,7 @@ pub(super) fn handle_frame_event(
                         loader: 1,
                     });
                     newly_attached = true;
+                    created_ctxs = ensure_child_worlds(page, fid);
                 }
             }
             if newly_attached {
@@ -243,12 +301,23 @@ pub(super) fn handle_frame_event(
                     "Page.frameAttached",
                     || json!({ "frameId": fid, "parentFrameId": parent_id }),
                 );
+                for ctx_val in created_ctxs {
+                    to_sessions(
+                        hub,
+                        out,
+                        local,
+                        target_id,
+                        |slot| slot.runtime_on,
+                        "Runtime.executionContextCreated",
+                        || ctx_val.clone(),
+                    );
+                }
             }
         }
         "navigated" => {
             let mut newly_attached = false;
             let mut destroyed_ids: Vec<i64> = Vec::new();
-            let (frame_val, ctx_val) = {
+            let (frame_val, ctx_vals) = {
                 let Some(page) = hub.pages.get_mut(target_id) else {
                     return;
                 };
@@ -280,19 +349,8 @@ pub(super) fn handle_frame_event(
                         true
                     }
                 });
-                let ctx_id = page.next_ctx;
-                page.next_ctx += 1;
-                page.worlds.push(World {
-                    id: ctx_id,
-                    name: None,
-                    frame_id: Some(fid.to_string()),
-                });
-                let ctx_val = page
-                    .worlds
-                    .last()
-                    .map(|w| context_of(page, w))
-                    .unwrap_or_default();
-                (child_frame_object(&frame_clone), ctx_val)
+                let ctx_vals = ensure_child_worlds(page, fid);
+                (child_frame_object(&frame_clone), ctx_vals)
             };
             if newly_attached {
                 to_sessions(
@@ -325,15 +383,17 @@ pub(super) fn handle_frame_event(
                 "Page.frameNavigated",
                 || json!({ "frame": frame_val, "type": "Navigation" }),
             );
-            to_sessions(
-                hub,
-                out,
-                local,
-                target_id,
-                |slot| slot.runtime_on,
-                "Runtime.executionContextCreated",
-                || ctx_val.clone(),
-            );
+            for ctx_val in ctx_vals {
+                to_sessions(
+                    hub,
+                    out,
+                    local,
+                    target_id,
+                    |slot| slot.runtime_on,
+                    "Runtime.executionContextCreated",
+                    || ctx_val.clone(),
+                );
+            }
             to_sessions(
                 hub,
                 out,
@@ -387,19 +447,54 @@ pub(super) fn handle_frame_event(
     }
 }
 
+fn child_init_prelude(init_scripts: &[(String, String)]) -> String {
+    if init_scripts.is_empty() {
+        return String::new();
+    }
+    let list: Vec<Value> = init_scripts
+        .iter()
+        .map(|(id, src)| json!([id, src]))
+        .collect();
+    let lit = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    format!(
+        "var __inits = {lit};\
+         var __done = __w.__diting_frame_inits || (__w.__diting_frame_inits = Object.create(null));\
+         for (var __ii = 0; __ii < __inits.length; __ii++) {{\
+             var __ik = __inits[__ii][0];\
+             if (__done[__ik]) continue;\
+             __done[__ik] = true;\
+             try {{\
+                 (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
+                     eval(__inits[__ii][1]);\
+                 }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
+             }} catch (__ie) {{}}\
+         }}"
+    )
+}
+
 /// Wrap a `Runtime.evaluate` expression so it runs in the lexical scope of
 /// child iframe `frame_id` (`window`, `document`, `self`, `location`, `frames`,
 /// `parent`, `top`, `frameElement`, `globalThis`). Uses direct `eval(...)` so
 /// closures created by Playwright's `UtilityScript` also capture the child
 /// frame's `document`/`window`.
-pub(super) fn wrap_eval_for_frame(frame_id: &str, script: &str) -> String {
+pub(super) fn wrap_eval_for_frame(
+    frame_id: &str,
+    script: &str,
+    init_scripts: &[(String, String)],
+) -> String {
     let fid_lit = serde_json::to_string(frame_id).unwrap_or_else(|_| "\"\"".into());
     let script_lit = serde_json::to_string(script).unwrap_or_else(|_| "\"\"".into());
+    let prelude = child_init_prelude(init_scripts);
     format!(
         "(function(){{\
             var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
-            if (!__f || !__f._iframeWin || !__f._iframeDoc) throw new Error('Execution context was destroyed');\
-            var __w = __f._iframeWin, __d = __f._iframeDoc;\
+            if (!__f) throw new Error('Execution context was destroyed');\
+            if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
+            var __d = __f._iframeDoc || __f.contentDocument;\
+            var __w = __f._iframeWin || __f.contentWindow;\
+            if (!__w || !__d) throw new Error('Execution context was destroyed');\
+            __w.__diting_frame_id = {fid_lit};\
+            {prelude}\
             return (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
                 return eval({script_lit});\
             }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
@@ -409,13 +504,23 @@ pub(super) fn wrap_eval_for_frame(frame_id: &str, script: &str) -> String {
 
 /// Wrap a `Runtime.callFunctionOn` `functionDeclaration` so it runs in the
 /// lexical scope of child iframe `frame_id`.
-pub(super) fn wrap_call_on_for_frame(frame_id: &str, declaration: &str) -> String {
+pub(super) fn wrap_call_on_for_frame(
+    frame_id: &str,
+    declaration: &str,
+    init_scripts: &[(String, String)],
+) -> String {
     let fid_lit = serde_json::to_string(frame_id).unwrap_or_else(|_| "\"\"".into());
+    let prelude = child_init_prelude(init_scripts);
     format!(
         "function(){{\
             var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
-            if (!__f || !__f._iframeWin || !__f._iframeDoc) throw new Error('Execution context was destroyed');\
-            var __w = __f._iframeWin, __d = __f._iframeDoc;\
+            if (!__f) throw new Error('Execution context was destroyed');\
+            if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
+            var __d = __f._iframeDoc || __f.contentDocument;\
+            var __w = __f._iframeWin || __f.contentWindow;\
+            if (!__w || !__d) throw new Error('Execution context was destroyed');\
+            __w.__diting_frame_id = {fid_lit};\
+            {prelude}\
             var __fn = (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
                 return ({declaration});\
             }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\

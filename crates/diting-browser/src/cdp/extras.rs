@@ -194,7 +194,7 @@ fn binding_install_js(name_lit: &str) -> String {
                 if (arguments.length !== 1 || typeof payload !== 'string') {{\
                     throw new TypeError('Invalid arguments');\
                 }}\
-                _emit(_pfx + JSON.stringify({{ name: name, payload: payload }}));\
+                _emit(_pfx + JSON.stringify({{ name: name, payload: payload, frameId: globalThis.__diting_frame_id || null }}));\
             }};\
         }})();"
     )
@@ -389,6 +389,8 @@ pub(super) async fn handle(
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     page.bindings.insert(name.to_string(), ctx_name);
+                    page.init_scripts.retain(|(id, _)| id != &ident);
+                    page.init_scripts.push((ident.clone(), source.clone()));
                 }
             }
             send_command(&engine, |reply| SessionCommand::Page {
@@ -410,6 +412,7 @@ pub(super) async fn handle(
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     page.bindings.remove(name);
+                    page.init_scripts.retain(|(id, _)| id != &ident);
                 }
             }
             let _ = send_command(&engine, |reply| SessionCommand::Page {
@@ -608,77 +611,164 @@ pub(super) async fn handle(
         "Page.setDocumentContent" => {
             let frame_id = string(params, "frameId")?;
             let html = string(params, "html")?;
-            if frame_id != target_id {
+            let is_main = frame_id == target_id;
+            let has_child = if is_main {
+                false
+            } else {
+                let guard = hub.lock().await;
+                page_of(&guard, session)
+                    .map(|p| p.child_frames.iter().any(|f| f.id == frame_id))
+                    .unwrap_or(false)
+            };
+            if !is_main && !has_child {
                 return Err(Failure::from("No frame for given id found"));
             }
-            let set_res = send_command(&engine, |reply| SessionCommand::SetContent {
-                html: html.to_string(),
-                reply,
-            })
-            .await
-            .map_err(|err| engine_failure(session_msg(err)))?;
-            let new_title = set_res
-                .get("title")
+            let html_lit = serde_json::to_string(html).map_err(|e| Failure::from(e.to_string()))?;
+            let script = if is_main {
+                format!(
+                    "(function(){{\
+                        globalThis.__diting_cdp_dom = null;\
+                        var __old = document.documentElement;\
+                        Document.prototype.open.call(document);\
+                        Document.prototype.write.call(document, {html_lit});\
+                        Document.prototype.close.call(document);\
+                        if (__old && document.documentElement === __old) {{\
+                            try {{\
+                                var __fresh = __old.cloneNode(true);\
+                                document.removeChild(__old);\
+                                document.appendChild(__fresh);\
+                            }} catch (e) {{}}\
+                        }}\
+                        return document.title || '';\
+                    }})()"
+                )
+            } else {
+                let fid_lit =
+                    serde_json::to_string(frame_id).map_err(|e| Failure::from(e.to_string()))?;
+                format!(
+                    "(function(){{\
+                        var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+                        if (!f || !f._iframeDoc) throw new Error('No frame for given id found');\
+                        var d = f._iframeDoc;\
+                        Document.prototype.open.call(d);\
+                        Document.prototype.write.call(d, {html_lit});\
+                        Document.prototype.close.call(d);\
+                        return d.title || '';\
+                    }})()"
+                )
+            };
+            let (outcome, _pre, calls, _write_nav) =
+                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                    script,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: None,
+                    reply,
+                })
+                .await
+                .map_err(|err| engine_failure(session_msg(err)))?;
+            let new_title = outcome
+                .info
+                .value
+                .as_ref()
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
             let ts = now_secs();
             {
                 let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    page.title = new_title;
-                    page.loader += 1;
-                    let loader = loader_of(page);
-                    let fid = page.target_id.clone();
-                    let dom_pushed = page.dom_front_pushed;
-                    to_sessions(
-                        &guard,
-                        &mut out,
-                        local,
-                        &fid,
-                        |slot| slot.lifecycle_on,
-                        "Page.lifecycleEvent",
-                        || lifecycle(&fid, &loader, "DOMContentLoaded", ts),
-                    );
-                    to_sessions(
-                        &guard,
-                        &mut out,
-                        local,
-                        &fid,
-                        |slot| slot.page_on,
-                        "Page.domContentEventFired",
-                        || json!({ "timestamp": ts }),
-                    );
-                    to_sessions(
-                        &guard,
-                        &mut out,
-                        local,
-                        &fid,
-                        |slot| slot.lifecycle_on,
-                        "Page.lifecycleEvent",
-                        || lifecycle(&fid, &loader, "load", ts),
-                    );
-                    to_sessions(
-                        &guard,
-                        &mut out,
-                        local,
-                        &fid,
-                        |slot| slot.page_on,
-                        "Page.loadEventFired",
-                        || json!({ "timestamp": ts }),
-                    );
-                    if dom_pushed {
-                        to_sessions(
-                            &guard,
-                            &mut out,
-                            local,
-                            &fid,
-                            |slot| slot.dom_on,
-                            "DOM.documentUpdated",
-                            || json!({}),
-                        );
+                let (fid, loader, frame_val) = {
+                    let page = page_of_mut(&mut guard, session)?;
+                    if is_main {
+                        page.title = new_title;
+                        let fval = super::frame_of(page);
+                        (page.target_id.clone(), loader_of(page), fval)
+                    } else {
+                        let cf = page
+                            .child_frames
+                            .iter()
+                            .find(|f| f.id == frame_id)
+                            .cloned()
+                            .ok_or_else(|| Failure::from("No frame for given id found"))?;
+                        let loader = format!("{}-ldr{}", cf.id, cf.loader);
+                        let fval = super::frames::child_frame_object(&cf);
+                        (cf.id, loader, fval)
+                    }
+                };
+                if is_main {
+                    for slot in guard.sessions.values_mut() {
+                        if slot.on(&target_id) {
+                            slot.dom_doc_published = false;
+                            slot.dom_gen += 1;
+                        }
                     }
                 }
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on,
+                    "Page.documentOpened",
+                    || json!({ "frame": frame_val }),
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on && slot.lifecycle_on,
+                    "Page.lifecycleEvent",
+                    || lifecycle(&fid, &loader, "init", ts),
+                );
+                super::page_side::navigation_console_frames(
+                    &mut guard, local, &target_id, &calls, &mut out,
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.dom_on,
+                    "DOM.documentUpdated",
+                    || json!({}),
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on,
+                    "Page.domContentEventFired",
+                    || json!({ "timestamp": ts }),
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on && slot.lifecycle_on,
+                    "Page.lifecycleEvent",
+                    || lifecycle(&fid, &loader, "DOMContentLoaded", ts),
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on,
+                    "Page.loadEventFired",
+                    || json!({ "timestamp": ts }),
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on && slot.lifecycle_on,
+                    "Page.lifecycleEvent",
+                    || lifecycle(&fid, &loader, "load", ts),
+                );
             }
             (json!({}), None)
         }

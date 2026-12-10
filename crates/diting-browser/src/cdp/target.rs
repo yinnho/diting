@@ -574,6 +574,15 @@ async fn create_target(
         reply,
     })
     .await;
+    let _ = send_command(&engine, |reply| SessionCommand::Page {
+        op: crate::session::PageOp::AddInitScript {
+            identifier: "__diting_ti_natives".to_string(),
+            source: super::text_input::TEXT_INPUT_NATIVES_JS.to_string(),
+            run_immediately: true,
+        },
+        reply,
+    })
+    .await;
     let page = PageSlot {
         owner: client,
         target_id: new_id(),
@@ -599,8 +608,11 @@ async fn create_target(
         }],
         child_frames: Vec::new(),
         bindings: std::collections::HashMap::new(),
+        init_scripts: Vec::new(),
+        init_worlds: Vec::new(),
         compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
+        object_frames: std::collections::HashMap::new(),
         dom_front_pushed: false,
         io_streams: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         ignore_input_events: false,
@@ -616,6 +628,7 @@ async fn create_target(
     };
     super::push::follow(hub.clone(), page.target_id.clone(), &page.engine_session).await;
     let mut out = Out::default();
+    let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
     let (discover, auto_attach, waiting) = hub.flags(client);
     let auto_attach_tabs = hub
@@ -640,6 +653,8 @@ async fn create_target(
             hub.attach_page(&target_id, client, session, true, waiting, &mut out)?;
         }
     }
+    drop(hub);
+    super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
     out.frames
         .push(ok(id, session, json!({ "targetId": target_id })));
     Ok(out)
@@ -873,6 +888,14 @@ async fn close_target(
     reply: Value,
 ) -> Result<Out, Failure> {
     let mut out = Out::default();
+    let owned = {
+        let hub = hub.lock().await;
+        hub.owns(client, session, target)
+    };
+    if !owned {
+        return Err(invalid("No target with given id found"));
+    }
+    super::trace::maybe_harvest_page_profiler(&hub, target).await;
     let engine = {
         let mut hub = hub.lock().await;
         if !hub.owns(client, session, target) {
@@ -1176,10 +1199,27 @@ pub(super) async fn create_world(
 pub(super) fn renew_worlds(page: &mut PageSlot) {
     page.child_frames.clear();
     page.object_groups.clear();
+    page.object_frames.clear();
     page.worlds.retain(|world| world.frame_id.is_none());
     for world in &mut page.worlds {
         world.id = page.next_ctx;
         page.next_ctx += 1;
+    }
+    let init_worlds: Vec<String> = page.init_worlds.iter().map(|(_, w)| w.clone()).collect();
+    for wn in init_worlds {
+        if !page
+            .worlds
+            .iter()
+            .any(|w| w.frame_id.is_none() && w.name.as_deref() == Some(wn.as_str()))
+        {
+            let id = page.next_ctx;
+            page.next_ctx += 1;
+            page.worlds.push(World {
+                id,
+                name: Some(wn),
+                frame_id: None,
+            });
+        }
     }
 }
 

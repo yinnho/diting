@@ -44,20 +44,30 @@ fn emit_internal_console(
         if let Ok(payload) = serde_json::from_str::<Value>(rest) {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
             let body = payload.get("payload").and_then(Value::as_str).unwrap_or("");
+            let call_frame_id = payload.get("frameId").and_then(Value::as_str);
             if !name.is_empty() {
                 let ctx_id = hub
                     .pages
                     .get(target)
                     .and_then(|page| {
-                        page.bindings
-                            .get(name)
-                            .and_then(|wanted| wanted.as_deref())
-                            .and_then(|wanted| {
+                        let wanted = page.bindings.get(name).and_then(|w| w.as_deref());
+                        page.worlds
+                            .iter()
+                            .find(|w| {
+                                w.frame_id.as_deref() == call_frame_id
+                                    && w.name.as_deref() == wanted
+                            })
+                            .or_else(|| {
                                 page.worlds
                                     .iter()
-                                    .find(|w| w.name.as_deref() == Some(wanted))
-                                    .map(|w| w.id)
+                                    .find(|w| w.frame_id.as_deref() == call_frame_id)
                             })
+                            .or_else(|| {
+                                wanted.and_then(|wn| {
+                                    page.worlds.iter().find(|w| w.name.as_deref() == Some(wn))
+                                })
+                            })
+                            .map(|w| w.id)
                     })
                     .unwrap_or(default_ctx);
                 to_sessions(
@@ -85,6 +95,119 @@ fn emit_internal_console(
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
             ) {
+                if method == "__diting_ws_cdata" {
+                    let node_id = params.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+                    let parent_id = params
+                        .get("parentNodeId")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let prev_id = params
+                        .get("previousNodeId")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let cdata = params
+                        .get("characterData")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let was_ws = params
+                        .get("wasWs")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_ws = params.get("isWs").and_then(Value::as_bool).unwrap_or(false);
+                    let node_desc = params.get("node").cloned().unwrap_or(Value::Null);
+                    let sids: Option<Vec<String>> =
+                        params.get("__sids").and_then(Value::as_array).map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        });
+                    let par_sids: Option<Vec<String>> =
+                        params.get("__parSids").and_then(Value::as_array).map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        });
+                    let targets: Vec<(u64, Option<String>, bool, String)> = hub
+                        .sessions
+                        .values()
+                        .filter(|slot| slot.on(target) && slot.dom_on)
+                        .map(|slot| {
+                            (
+                                slot.client,
+                                hub.level(Some(&slot.id)),
+                                slot.dom_whitespace == Some(true),
+                                format!("{}:{}", slot.id, slot.dom_gen),
+                            )
+                        })
+                        .collect();
+                    for (client, level, all_ws, skey) in targets {
+                        let has_node = sids.as_ref().map_or(true, |v| v.contains(&skey));
+                        let has_par = par_sids.as_ref().map_or(true, |v| v.contains(&skey));
+                        if all_ws {
+                            if !has_node {
+                                continue;
+                            }
+                            super::deliver(
+                                hub,
+                                out,
+                                local,
+                                (client, level),
+                                "DOM.characterDataModified",
+                                json!({ "nodeId": node_id, "characterData": cdata }),
+                            );
+                        } else if was_ws && !is_ws && parent_id > 0 && !node_desc.is_null() {
+                            if !has_par {
+                                continue;
+                            }
+                            super::deliver(
+                                hub,
+                                out,
+                                local,
+                                (client, level),
+                                "DOM.childNodeInserted",
+                                json!({ "parentNodeId": parent_id, "previousNodeId": prev_id, "node": node_desc }),
+                            );
+                        } else if !was_ws && is_ws && parent_id > 0 && node_id > 0 {
+                            if !has_node {
+                                continue;
+                            }
+                            super::deliver(
+                                hub,
+                                out,
+                                local,
+                                (client, level),
+                                "DOM.childNodeRemoved",
+                                json!({ "parentNodeId": parent_id, "nodeId": node_id }),
+                            );
+                        } else if !was_ws && !is_ws {
+                            if !has_node {
+                                continue;
+                            }
+                            super::deliver(
+                                hub,
+                                out,
+                                local,
+                                (client, level),
+                                "DOM.characterDataModified",
+                                json!({ "nodeId": node_id, "characterData": cdata }),
+                            );
+                        }
+                    }
+                    return true;
+                }
+                let sids_filter: Option<Vec<String>> = params
+                    .as_object_mut()
+                    .and_then(|o| o.remove("__sids"))
+                    .and_then(|v| v.as_array().cloned())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    });
                 if method == "Page.frameRequestedNavigation" && params.get("frameId").is_none() {
                     params["frameId"] = json!(target);
                 }
@@ -94,7 +217,7 @@ fn emit_internal_console(
                     local,
                     target,
                     |slot| {
-                        if method.starts_with("Page.") {
+                        let domain_ok = if method.starts_with("Page.") {
                             slot.page_on
                         } else if method.starts_with("Network.") {
                             slot.network_on
@@ -106,7 +229,15 @@ fn emit_internal_console(
                             slot.log_on
                         } else {
                             slot.dom_on
+                        };
+                        if !domain_ok {
+                            return false;
                         }
+                        if let Some(ref sids) = sids_filter {
+                            let skey = format!("{}:{}", slot.id, slot.dom_gen);
+                            return sids.contains(&skey);
+                        }
+                        true
                     },
                     method,
                     || params.clone(),

@@ -36,6 +36,7 @@ mod accessibility;
 mod dialog;
 mod discovery;
 mod dom;
+mod dom_extra;
 mod download;
 pub(crate) mod emulation;
 mod emulation_extra;
@@ -51,11 +52,13 @@ mod network_events;
 mod objects;
 mod page_side;
 mod params;
+mod pdf;
 mod push;
 pub(crate) mod runtime;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 mod target;
+mod text_input;
 mod trace;
 
 use std::sync::atomic::AtomicU64;
@@ -561,8 +564,14 @@ async fn page_method(
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
                 slot.dom_on = false;
                 slot.dom_whitespace = None;
+                slot.dom_doc_published = false;
+                slot.dom_gen += 1;
             }
             Ok(ack(id, session))
+        }
+        "Page.printToPDF" => pdf::print_to_pdf(hub, id, session, params).await,
+        _ if dom_extra::handles(method) => {
+            dom_extra::handle(hub, id, session, method, params).await
         }
         _ if dom::handles(method) => dom::handle(hub, id, session, method, params).await,
         _ if accessibility::handles(method) => {
@@ -689,14 +698,24 @@ async fn forward(
     params: &Value,
     out: &mut Out,
 ) -> Result<Value, Failure> {
-    let (engine, local, frame_id, number, contexts, child_frame, include_ws) = {
+    let (
+        engine,
+        local,
+        frame_id,
+        number,
+        contexts,
+        child_frame,
+        include_ws,
+        child_init_scripts,
+        dom_gen,
+    ) = {
         let mut hub = hub.lock().await;
         let local = local_of(&hub, session);
-        let include_ws = hub
+        let (include_ws, dom_gen) = hub
             .sessions
             .get(session)
-            .and_then(|s| s.dom_whitespace)
-            .unwrap_or(true);
+            .map(|s| (s.dom_whitespace.unwrap_or(true), s.dom_gen))
+            .unwrap_or((true, 1));
         let page = page_of_mut(&mut hub, session)?;
         // A node named by handle takes its number from the hub, which goes
         // on counting where the last document stopped. A number sent with
@@ -711,7 +730,17 @@ async fn forward(
             number
         });
         let contexts = page.worlds.iter().map(|world| world.id).collect::<Vec<_>>();
-        let child_frame = frames::world_frame_id(page, params);
+        let child_frame = frames::world_frame_id(page, params).or_else(|| {
+            (method == "Runtime.callFunctionOn")
+                .then(|| params.get("objectId").and_then(Value::as_str))
+                .flatten()
+                .and_then(|oid| page.object_frames.get(oid).cloned())
+        });
+        let child_init_scripts = if child_frame.is_some() {
+            page.init_scripts.clone()
+        } else {
+            Vec::new()
+        };
         (
             page.engine_session.clone(),
             local,
@@ -720,12 +749,27 @@ async fn forward(
             contexts,
             child_frame,
             include_ws,
+            child_init_scripts,
+            dom_gen,
         )
     };
     let mut params = params.clone();
     // A `params` that is no object goes on as it is, for the session thread
     // to refuse; it has no fields to add to.
     if let Some(fields) = params.as_object_mut() {
+        if matches!(
+            method,
+            "DOM.describeNode"
+                | "DOM.resolveNode"
+                | "DOM.getBoxModel"
+                | "DOM.getContentQuads"
+                | "DOM.scrollIntoViewIfNeeded"
+        ) {
+            fields.insert(
+                "__ditingSessionId".into(),
+                json!(format!("{session}:{dom_gen}")),
+            );
+        }
         if method == "DOM.describeNode" {
             // The frame a document element belongs to, and the number the
             // node takes if it has none. The session thread has no hub to ask.
@@ -749,7 +793,7 @@ async fn forward(
     if method == "Runtime.evaluate" {
         let args = runtime::eval_params(&params)?;
         let script = match &child_frame {
-            Some(fid) => frames::wrap_eval_for_frame(fid, &args.script),
+            Some(fid) => frames::wrap_eval_for_frame(fid, &args.script, &child_init_scripts),
             None => args.script,
         };
         let (outcome, pre_info, calls, write_nav) =
@@ -787,19 +831,25 @@ async fn forward(
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        if let (Some(group), Some(oid)) = (
-            params.get("objectGroup").and_then(Value::as_str),
-            value
-                .get("result")
-                .and_then(|r| r.get("objectId"))
-                .and_then(Value::as_str),
-        ) {
-            let mut hub = hub.lock().await;
-            if let Ok(page) = page_of_mut(&mut hub, session) {
-                page.object_groups
-                    .entry(group.to_string())
-                    .or_default()
-                    .push(oid.to_string());
+        if let Some(oid) = value
+            .get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+        {
+            let group = params.get("objectGroup").and_then(Value::as_str);
+            if group.is_some() || child_frame.is_some() {
+                let mut hub = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut hub, session) {
+                    if let Some(group) = group {
+                        page.object_groups
+                            .entry(group.to_string())
+                            .or_default()
+                            .push(oid.to_string());
+                    }
+                    if let Some(ref fid) = child_frame {
+                        page.object_frames.insert(oid.to_string(), fid.clone());
+                    }
+                }
             }
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
@@ -812,7 +862,9 @@ async fn forward(
     if method == "Runtime.callFunctionOn" {
         let args = runtime::call_params(&params)?;
         let declaration = match &child_frame {
-            Some(fid) => frames::wrap_call_on_for_frame(fid, &args.declaration),
+            Some(fid) => {
+                frames::wrap_call_on_for_frame(fid, &args.declaration, &child_init_scripts)
+            }
             None => args.declaration,
         };
         let (outcome, pre_info, calls, write_nav) =
@@ -857,19 +909,25 @@ async fn forward(
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        if let (Some(group), Some(oid)) = (
-            params.get("objectGroup").and_then(Value::as_str),
-            value
-                .get("result")
-                .and_then(|r| r.get("objectId"))
-                .and_then(Value::as_str),
-        ) {
-            let mut hub = hub.lock().await;
-            if let Ok(page) = page_of_mut(&mut hub, session) {
-                page.object_groups
-                    .entry(group.to_string())
-                    .or_default()
-                    .push(oid.to_string());
+        if let Some(oid) = value
+            .get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+        {
+            let group = params.get("objectGroup").and_then(Value::as_str);
+            if group.is_some() || child_frame.is_some() {
+                let mut hub = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut hub, session) {
+                    if let Some(group) = group {
+                        page.object_groups
+                            .entry(group.to_string())
+                            .or_default()
+                            .push(oid.to_string());
+                    }
+                    if let Some(ref fid) = child_frame {
+                        page.object_frames.insert(oid.to_string(), fid.clone());
+                    }
+                }
             }
         }
         emulation_extra::drain_file_chooser_events(&hub, session, out).await;
@@ -956,7 +1014,35 @@ async fn forward(
             | "Network.setExtraHTTPHeaders"
     ) {
         let res = emulation::page_run(&engine, method, &params).await?;
-        if method == "Network.setExtraHTTPHeaders" {
+        if method == "Page.addScriptToEvaluateOnNewDocument" {
+            if let (Some(ident), Some(src)) = (
+                res.get("identifier").and_then(Value::as_str),
+                params.get("source").and_then(Value::as_str),
+            ) {
+                let world_name = params
+                    .get("worldName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    if !src.is_empty() {
+                        page.init_scripts.push((ident.to_string(), src.to_string()));
+                    }
+                    if let Some(wn) = world_name {
+                        page.init_worlds.push((ident.to_string(), wn));
+                    }
+                }
+            }
+        } else if method == "Page.removeScriptToEvaluateOnNewDocument" {
+            if let Some(ident) = params.get("identifier").and_then(Value::as_str) {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.init_scripts.retain(|(id, _)| id != ident);
+                    page.init_worlds.retain(|(id, _)| id != ident);
+                }
+            }
+        } else if method == "Network.setExtraHTTPHeaders" {
             if let Some(map) = params.get("headers").and_then(Value::as_object) {
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {

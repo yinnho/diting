@@ -88,8 +88,11 @@ pub(super) struct PageSlot {
     pub(super) worlds: Vec<World>,
     pub(super) child_frames: Vec<frames::ChildFrame>,
     pub(super) bindings: HashMap<String, Option<String>>,
+    pub(super) init_scripts: Vec<(String, String)>,
+    pub(super) init_worlds: Vec<(String, String)>,
     pub(super) compiled_scripts: HashMap<String, String>,
     pub(super) object_groups: HashMap<String, Vec<String>>,
+    pub(super) object_frames: HashMap<String, String>,
     pub(super) dom_front_pushed: bool,
     pub(super) io_streams: fetch::StreamMap,
     pub(super) ignore_input_events: bool,
@@ -169,6 +172,11 @@ pub(super) struct SessionSlot {
     pub(super) max_total_buffer_size: Option<i64>,
     /// `DOM.enable({ includeWhitespace })` mode locked on first enable (`Some(true)` = `"all"`, `Some(false)` = `"none"`).
     pub(super) dom_whitespace: Option<bool>,
+    /// Whether this session has published the current document via `DOM.getDocument`.
+    pub(super) dom_doc_published: bool,
+    /// Monotonic generation bumped on `DOM.disable` / navigation / `setDocumentContent`
+    /// so stale frontend nodeIds from a prior document or peer session are rejected.
+    pub(super) dom_gen: u64,
     /// Whether this session uses flattened (`sessionId`) framing; `false`
     /// wraps events in `Target.receivedMessageFromTarget`.
     pub(super) flat: bool,
@@ -205,6 +213,8 @@ impl SessionSlot {
             max_resource_buffer_size: None,
             max_total_buffer_size: None,
             dom_whitespace: None,
+            dom_doc_published: false,
+            dom_gen: 1,
             flat: true,
         }
     }
@@ -440,6 +450,16 @@ impl Hub {
         }
         let mut cleanups = Vec::new();
         for gone in removed {
+            if self.recording.as_ref().is_some_and(|rec| {
+                rec.owner() == gone.client
+                    && rec.level_is(if gone.home {
+                        None
+                    } else {
+                        Some(gone.id.as_str())
+                    })
+            }) {
+                self.recording = None;
+            }
             if !gone.owns_locale_override && !gone.owns_timezone_override {
                 continue;
             }

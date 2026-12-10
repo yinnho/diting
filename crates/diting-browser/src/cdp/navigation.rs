@@ -60,10 +60,12 @@ pub(super) async fn reload(
 /// the engine's navigation failures are spelled out and not sorted into
 /// kinds, so the reply says what the engine said.
 async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), Failure> {
-    let engine = {
+    let (engine, pre_target_id) = {
         let hub = hub.lock().await;
-        page_of(&hub, session)?.engine_session.clone()
+        let page = page_of(&hub, session)?;
+        (page.engine_session.clone(), page.target_id.clone())
     };
+    super::trace::maybe_harvest_page_profiler(&hub, &pre_target_id).await;
     let (nav, rows, failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.to_string(),
@@ -94,8 +96,18 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
             // `evaluate` with a context id died "Cannot find context"
             // after any failed navigation).
             renew_worlds(page);
+            page.v8_inspector = None;
         }
         super::remember_doc_rows(page, &rows);
+    }
+    if nav.is_ok() {
+        let tid = page_of(&hub, session)?.target_id.clone();
+        for slot in hub.sessions.values_mut() {
+            if slot.on(&tid) {
+                slot.dom_doc_published = false;
+                slot.dom_gen += 1;
+            }
+        }
     }
     let target_id = page_of(&hub, session)?.target_id.clone();
     let loader_id = loader_of(page_of(&hub, session)?);
@@ -120,14 +132,17 @@ async fn load(hub: SharedHub, session: &str, url: &str) -> Result<(Out, Value), 
                 "isDownload": false,
             })
         }
-        Err(_) => json!({
+        Err(ref err_msg) => json!({
             "frameId": target_id,
-            "errorText": super::network_events::navigation_error(&failure),
+            "errorText": super::network_events::navigation_error_with_message(&failure, err_msg, url),
             "isDownload": false,
             "loaderId": loader_id,
         }),
     };
     drop(hub);
+    if nav.is_ok() {
+        super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
+    }
     if nav.is_ok() && any_audits {
         if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
             script: "document.compatMode === 'BackCompat'".to_string(),
@@ -187,7 +202,7 @@ pub(super) async fn navigation_history(hub: SharedHub, session: &str) -> Result<
                 "url": url,
                 "userTypedURL": url,
                 "title": "",
-                "transitionType": "link",
+                "transitionType": if position == 0 { "auto_toplevel" } else { "link" },
             })
         })
         .collect();

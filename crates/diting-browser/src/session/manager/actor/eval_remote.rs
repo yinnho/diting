@@ -3,17 +3,228 @@
 //! actor.rs for the god-file cap; the by-value settle is the engine half
 //! of what the face's `serialize_by_value` does.
 
+use std::time::{Duration, Instant};
+
 use diting::diting_js::runtime::{
     EvalInput, EvalOutcome, JsRuntime, ObjectIdState, RemoteObjectInfo, BAD_CALL_ARGUMENT,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use super::super::super::commands::{CallOnRequest, HandleParts, RemoteReply};
 use super::super::super::state::drain_console;
 use super::SessionActor;
 
+/// An in-flight `awaitPromise: true` evaluation whose Promise did not settle
+/// synchronously. Polled after every command and on short pump slices so other
+/// sessions and `Runtime.addBinding` callbacks never deadlock behind it.
+pub(super) struct PendingAwait {
+    id: u64,
+    realm_id: i64,
+    return_by_value: bool,
+    deadline: Instant,
+    reply: RemoteReply,
+}
+
+const ATTACH_AWAIT_FN: &str = "function(id) {\
+    var m = globalThis.__diting_pa || (globalThis.__diting_pa = Object.create(null));\
+    var s = { d: false, ok: false, v: undefined };\
+    m[id] = s;\
+    Promise.prototype.then.call(this,\
+        function(v) { s.d = true; s.ok = true; s.v = v; },\
+        function(e) { s.d = true; s.ok = false; s.v = e; }\
+    );\
+    return s.d;\
+}";
+
 impl SessionActor {
+    /// If `outcome` is an unsettled Promise and `await_promise` is true, hook
+    /// its settlement into `globalThis.__diting_pa[id]`, give fast microtasks
+    /// one short slice to finish, and either return the settled outcome right
+    /// away or park it in `self.pending_awaits` (returning `Ok(None)`).
+    async fn maybe_park_promise(
+        &mut self,
+        outcome: EvalOutcome,
+        await_promise: bool,
+        return_by_value: bool,
+        timeout_ms: u64,
+        reply: RemoteReply,
+    ) -> Option<(
+        Result<(EvalOutcome, Option<RemoteObjectInfo>), String>,
+        RemoteReply,
+    )> {
+        if !await_promise
+            || outcome.exception.is_some()
+            || outcome.info.subtype.as_deref() != Some("promise")
+        {
+            let Some(js) = self.page.inner.js.as_mut() else {
+                return Some((Err("page has no JS runtime".to_string()), reply));
+            };
+            let settled = finalize_outcome(js, outcome, return_by_value);
+            return Some((settled, reply));
+        }
+        let Some(promise_oid) = outcome.info.object_id.clone() else {
+            let Some(js) = self.page.inner.js.as_mut() else {
+                return Some((Err("page has no JS runtime".to_string()), reply));
+            };
+            let settled = finalize_outcome(js, outcome, return_by_value);
+            return Some((settled, reply));
+        };
+        let await_id = self.next_await_id;
+        self.next_await_id += 1;
+        let realm_id = {
+            let Some(js) = self.page.inner.js.as_mut() else {
+                return Some((Err("page has no JS runtime".to_string()), reply));
+            };
+            let rid = js.realm_id();
+            let hook = js
+                .call_function_on_remote_outcome(
+                    ATTACH_AWAIT_FN,
+                    Some(&promise_oid),
+                    &[json!({ "value": await_id })],
+                    false,
+                    false,
+                    None,
+                )
+                .await;
+            let _ = js.release_object(&promise_oid);
+            if hook.is_err() || hook.as_ref().is_ok_and(|h| h.exception.is_some()) {
+                return Some((
+                    Err("Failed to attach promise await handler".to_string()),
+                    reply,
+                ));
+            }
+            rid
+        };
+        // Give already-resolved microtasks (e.g. `async () => 1 + 2`) a fast
+        // chance to settle without parking.
+        self.page.pump_event_loop_slice(2).await;
+        if let Some(settled) = self.try_read_settled_await(await_id, return_by_value).await {
+            return Some((settled, reply));
+        }
+        // Flush console / `Runtime.bindingCalled` and network events NOW so
+        // clients waiting on a binding or fetch triggered by the async eval
+        // hear them immediately while the promise stays parked.
+        super::drain_console_publish(
+            &mut self.page,
+            &mut self.console_ring,
+            &mut self.console_subs,
+        );
+        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        self.pending_awaits.push(PendingAwait {
+            id: await_id,
+            realm_id,
+            return_by_value,
+            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+            reply,
+        });
+        None
+    }
+
+    async fn try_read_settled_await(
+        &mut self,
+        id: u64,
+        return_by_value: bool,
+    ) -> Option<Result<(EvalOutcome, Option<RemoteObjectInfo>), String>> {
+        let js = self.page.inner.js.as_mut()?;
+        let probe = js
+            .evaluate_remote_outcome(
+                &format!(
+                    "(function(){{ var m = globalThis.__diting_pa; var s = m && m[{id}]; return s && s.d ? (s.ok ? 1 : 2) : 0; }})()"
+                ),
+                false,
+                false,
+                5_000,
+                None,
+                EvalInput::Script,
+            )
+            .await
+            .ok()?;
+        let state = probe
+            .info
+            .value
+            .as_ref()
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if state == 0 {
+            return None;
+        }
+        let read_script = if state == 1 {
+            format!(
+                "(function(){{ var s = globalThis.__diting_pa[{id}]; delete globalThis.__diting_pa[{id}]; return s.v; }})()"
+            )
+        } else {
+            format!(
+                "(function(){{ var s = globalThis.__diting_pa[{id}]; delete globalThis.__diting_pa[{id}]; throw s.v; }})()"
+            )
+        };
+        let res = match js
+            .evaluate_remote_outcome(&read_script, false, false, 5_000, None, EvalInput::Script)
+            .await
+        {
+            Err(err) => Err(err),
+            Ok(outcome) => finalize_outcome(js, outcome, return_by_value),
+        };
+        Some(res)
+    }
+
+    pub(super) async fn poll_pending_awaits(&mut self) {
+        if self.pending_awaits.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_awaits);
+        let mut still_pending = Vec::with_capacity(pending.len());
+        let now = Instant::now();
+        for item in pending {
+            let current_realm = self.page.inner.js.as_ref().map(|js| js.realm_id());
+            if current_realm != Some(item.realm_id) {
+                let _ = item
+                    .reply
+                    .send(Err("Execution context was destroyed.".to_string()));
+                continue;
+            }
+            if let Some(settled) = self
+                .try_read_settled_await(item.id, item.return_by_value)
+                .await
+            {
+                let outcome = settled.map(|(outcome, pre)| {
+                    (
+                        outcome,
+                        pre,
+                        drain_console(&mut self.page, &mut self.console_ring),
+                        self.page.inner.take_pending_write_nav(),
+                    )
+                });
+                super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+                let _ = item.reply.send(outcome);
+                continue;
+            }
+            if now >= item.deadline {
+                if let Some(js) = self.page.inner.js.as_mut() {
+                    let _ = js
+                        .evaluate_remote_outcome(
+                            &format!(
+                                "if (globalThis.__diting_pa) delete globalThis.__diting_pa[{}];",
+                                item.id
+                            ),
+                            false,
+                            false,
+                            1_000,
+                            None,
+                            EvalInput::Script,
+                        )
+                        .await;
+                }
+                let _ = item
+                    .reply
+                    .send(Err("Promise evaluation timed out".to_string()));
+                continue;
+            }
+            still_pending.push(item);
+        }
+        self.pending_awaits = still_pending;
+    }
+
     /// Same guards as `on_eval`, the outcome itself on the reply, by-value
     /// already read where asked.
     pub(super) async fn on_eval_remote(
@@ -24,52 +235,39 @@ impl SessionActor {
         timeout_ms: Option<u64>,
         reply: RemoteReply,
     ) {
-        let Self {
-            page,
-            last_nav_error,
-            console_ring,
-            ..
-        } = self;
         // A healthy blank page whose realm was deferred materializes on
         // this first JS touch; a failed navigation still reports #80.
-        page.inner.materialize_deferred_realm();
-        let outcome = if !page.inner.has_js() {
-            Err(format!(
+        self.page.inner.materialize_deferred_realm();
+        if !self.page.inner.has_js() {
+            let err = format!(
                 "page has no JS runtime — the last navigation did not \
-                                 complete{}; navigate again",
-                last_nav_error
+                 complete{}; navigate again",
+                self.last_nav_error
                     .as_deref()
                     .map(|nav| format!(" ({})", nav))
                     .unwrap_or_default()
-            ))
-        } else {
-            let Some(js) = page.inner.js.as_mut() else {
+            );
+            let _ = reply.send(Err(err));
+            return;
+        }
+        let timeout = timeout_ms.unwrap_or(30_000);
+        let raw = {
+            let Some(js) = self.page.inner.js.as_mut() else {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
                 return;
             };
-            match js
-                .evaluate_remote_outcome(
-                    &script,
-                    false,
-                    await_promise,
-                    timeout_ms.unwrap_or(30_000),
-                    None,
-                    EvalInput::Script,
-                )
+            js.evaluate_remote_outcome(&script, false, false, timeout, None, EvalInput::Script)
                 .await
-            {
-                Err(err) => Err(err),
-                Ok(mut outcome) => {
-                    // The face shows a thrown value as a handle even when
-                    // the result was asked for by value — keep the info as
-                    // it was before the by-value read.
-                    let pre_info = (return_by_value && outcome.exception.is_some())
-                        .then(|| outcome.info.clone());
-                    if return_by_value {
-                        settle_by_value(js, &mut outcome).map(|()| (outcome, pre_info))
-                    } else {
-                        Ok((outcome, None))
-                    }
+        };
+        let (outcome, reply) = match raw {
+            Err(err) => (Err(err), reply),
+            Ok(outcome) => {
+                match self
+                    .maybe_park_promise(outcome, await_promise, return_by_value, timeout, reply)
+                    .await
+                {
+                    Some(done) => done,
+                    None => return,
                 }
             }
         };
@@ -79,8 +277,8 @@ impl SessionActor {
             (
                 outcome,
                 pre,
-                drain_console(page, console_ring),
-                page.inner.take_pending_write_nav(),
+                drain_console(&mut self.page, &mut self.console_ring),
+                self.page.inner.take_pending_write_nav(),
             )
         });
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
@@ -114,14 +312,14 @@ impl SessionActor {
             receiver,
             arg_ids,
         } = args;
-        let Self {
-            page, console_ring, ..
-        } = self;
-        page.inner.materialize_deferred_realm();
-        let outcome = if !page.inner.has_js() {
-            Err("page has no JS runtime".to_string())
-        } else {
-            let Some(js) = page.inner.js.as_mut() else {
+        self.page.inner.materialize_deferred_realm();
+        if !self.page.inner.has_js() {
+            let _ = reply.send(Err("page has no JS runtime".to_string()));
+            return;
+        }
+        let timeout = timeout_ms.unwrap_or(30_000);
+        let raw = {
+            let Some(js) = self.page.inner.js.as_mut() else {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
                 return;
             };
@@ -149,7 +347,7 @@ impl SessionActor {
                                     text,
                                     false,
                                     false,
-                                    timeout_ms.unwrap_or(30_000),
+                                    timeout,
                                     None,
                                     EvalInput::Script,
                                 )
@@ -168,28 +366,27 @@ impl SessionActor {
                 if let Some(dead) = dead {
                     Err(dead)
                 } else {
-                    match js
-                        .call_function_on_remote_outcome(
-                            &declaration,
-                            object_id.as_deref(),
-                            &arguments,
-                            by_value,
-                            await_promise,
-                            None,
-                        )
-                        .await
-                    {
-                        Err(err) => Err(err),
-                        Ok(mut outcome) => {
-                            let pre_info = (return_by_value && outcome.exception.is_some())
-                                .then(|| outcome.info.clone());
-                            if return_by_value {
-                                settle_by_value(js, &mut outcome).map(|()| (outcome, pre_info))
-                            } else {
-                                Ok((outcome, None))
-                            }
-                        }
-                    }
+                    js.call_function_on_remote_outcome(
+                        &declaration,
+                        object_id.as_deref(),
+                        &arguments,
+                        by_value,
+                        false,
+                        None,
+                    )
+                    .await
+                }
+            }
+        };
+        let (outcome, reply) = match raw {
+            Err(err) => (Err(err), reply),
+            Ok(outcome) => {
+                match self
+                    .maybe_park_promise(outcome, await_promise, return_by_value, timeout, reply)
+                    .await
+                {
+                    Some(done) => done,
+                    None => return,
                 }
             }
         };
@@ -198,8 +395,8 @@ impl SessionActor {
             (
                 outcome,
                 pre,
-                drain_console(page, console_ring),
-                page.inner.take_pending_write_nav(),
+                drain_console(&mut self.page, &mut self.console_ring),
+                self.page.inner.take_pending_write_nav(),
             )
         });
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
@@ -214,6 +411,19 @@ impl SessionActor {
         {
             self.follow_same_document_move();
         }
+    }
+}
+
+fn finalize_outcome(
+    js: &mut JsRuntime,
+    mut outcome: EvalOutcome,
+    return_by_value: bool,
+) -> Result<(EvalOutcome, Option<RemoteObjectInfo>), String> {
+    let pre_info = (return_by_value && outcome.exception.is_some()).then(|| outcome.info.clone());
+    if return_by_value {
+        settle_by_value(js, &mut outcome).map(|()| (outcome, pre_info))
+    } else {
+        Ok((outcome, None))
     }
 }
 

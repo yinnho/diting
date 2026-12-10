@@ -612,23 +612,31 @@ fn drain(
                             }
                         }
                     }
-                    let sessions: Vec<(u64, Option<String>)> = hub
+                    let net_sessions: Vec<(u64, Option<String>)> = hub
+                        .sessions
+                        .values()
+                        .filter(|slot| slot.on(&target) && (slot.network_on || slot.fetch_on))
+                        .map(|slot| (slot.client, hub.level(Some(&slot.id))))
+                        .collect();
+                    if !already_announced {
+                        for (client, level) in net_sessions {
+                            deliver(
+                                &hub,
+                                &mut out,
+                                0,
+                                (client, level),
+                                "Network.requestWillBeSent",
+                                will_be_sent.clone(),
+                            );
+                        }
+                    }
+                    let fetch_sessions: Vec<(u64, Option<String>)> = hub
                         .sessions
                         .values()
                         .filter(|slot| slot.on(&target) && slot.fetch_on)
                         .map(|slot| (slot.client, hub.level(Some(&slot.id))))
                         .collect();
-                    for (client, level) in sessions {
-                        if !already_announced {
-                            deliver(
-                                &hub,
-                                &mut out,
-                                0,
-                                (client, level.clone()),
-                                "Network.requestWillBeSent",
-                                will_be_sent.clone(),
-                            );
-                        }
+                    for (client, level) in fetch_sessions {
                         deliver(
                             &hub,
                             &mut out,
