@@ -40,6 +40,20 @@ fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
 }
 
 #[cfg(feature = "screenshot")]
+fn padding_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
+    let side = |l: Option<diting_css::Length>| match l {
+        Some(diting_css::Length::Px(v)) => v.max(0.0),
+        _ => 0.0,
+    };
+    [
+        side(style.padding.top),
+        side(style.padding.right),
+        side(style.padding.bottom),
+        side(style.padding.left),
+    ]
+}
+
+#[cfg(feature = "screenshot")]
 fn is_non_replaced_inline(dom: &DomTree, nid: NodeId, style: &diting_css::ComputedStyle) -> bool {
     if style.display != Some(diting_css::Display::Inline)
         || style.display_contents
@@ -592,6 +606,69 @@ pub(crate) fn dom_cmd_geometry(
                 None => "null".into(),
             }
         }
+        // Pre-transform content-box + affine paint matrix + border/padding inset
+        // for an <iframe> host element in either the main document (arg2 == "")
+        // or a parent iframe document (arg2 == "pw,ph"):
+        // `[bx, by, cw, ch, a, b, c, d, ex, ey, shx, shy, bl_pl, bt_pt, fixed]`.
+        #[cfg(feature = "screenshot")]
+        "iframe_host_geom" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
+            };
+            let mut root = nid;
+            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+                root = p;
+            }
+            let in_main = root == dom.document();
+            let extract =
+                |run: &super::layout_run::LayoutRun, sh: [f32; 2], fixed: f32| -> String {
+                    let (box_rect, mat) = match run.4.get(&nid) {
+                        Some(&(r, m)) => (r, m),
+                        None => match run.0.get(&nid) {
+                            Some(&r) => (r, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                            None => return "null".into(),
+                        },
+                    };
+                    let [bx, by, bw, bh] = box_rect;
+                    let [bt, br, bb, bl] = run.2.get(&nid).map(border_sides_px).unwrap_or([0.0; 4]);
+                    let [pt, pr, pb, pl] =
+                        run.2.get(&nid).map(padding_sides_px).unwrap_or([0.0; 4]);
+                    let cw = (bw - bl - br - pl - pr).max(0.0);
+                    let ch = (bh - bt - bb - pt - pb).max(0.0);
+                    let [a, b, c, d, ex, ey] = mat;
+                    format!(
+                        "[{bx},{by},{cw},{ch},{a},{b},{c},{d},{ex},{ey},{},{},{},{},{fixed}]",
+                        sh[0],
+                        sh[1],
+                        bl + pl,
+                        bt + pt
+                    )
+                };
+            if in_main {
+                let epoch = dom.layout_epoch();
+                ensure_layout_run(gs, dom, epoch);
+                let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
+                let guard = gs.layout_cache.borrow();
+                match guard.as_ref().filter(|(e, _)| *e == epoch) {
+                    Some((_, run)) => {
+                        let fixed = if is_in_viewport_fixed_subtree(dom, &run.2, nid) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        extract(run, sh, fixed)
+                    }
+                    None => "null".into(),
+                }
+            } else {
+                let (pw, ph) = parse_iframe_viewport(&arg2);
+                let run = iframe_layout_run(gs, dom, root, pw, ph);
+                extract(&run, [0.0, 0.0], 0.0)
+            }
+        }
         // offsetX/offsetY for a hit at a document-space point (arg2
         // "docX,docY" — client + scroll) on element arg1 (blitz #663
         // family): the point inverse-maps through the element's TOTAL
@@ -823,6 +900,30 @@ pub(crate) fn dom_cmd_scroll_style(
                 Some(id) => id,
                 None => return Ok("null".into()),
             };
+            let mut root = nid;
+            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+                root = p;
+            }
+            if root != dom.document() && !arg2.is_empty() {
+                let (vw, vh) = parse_iframe_viewport(&arg2);
+                let run = iframe_layout_run(gs, dom, root, vw, vh);
+                let Some(&[ox, oy, ow, oh]) = run.0.get(&nid) else {
+                    return Ok("null".into());
+                };
+                let (mut max_w, mut max_h) = (ow, oh);
+                let mut stack = dom.children(nid);
+                while let Some(cur) = stack.pop() {
+                    if is_viewport_fixed(dom, &run.2, cur, nid) {
+                        continue;
+                    }
+                    stack.extend(dom.children(cur));
+                    if let Some(&[x, y, w, h]) = run.0.get(&cur) {
+                        max_w = max_w.max((x + w - ox).max(0.0));
+                        max_h = max_h.max((y + h - oy).max(0.0));
+                    }
+                }
+                return Ok(format!("[{max_w},{max_h}]"));
+            }
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
@@ -916,6 +1017,19 @@ pub(crate) fn dom_cmd_scroll_style(
             let Some(nid) = parse_nid(&arg1) else {
                 return Ok("0".into());
             };
+            let mut root = nid;
+            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+                root = p;
+            }
+            if root != dom.document() && !arg2.is_empty() {
+                let (vw, vh) = parse_iframe_viewport(&arg2);
+                let run = iframe_layout_run(gs, dom, root, vw, vh);
+                return Ok(if is_element_scroller(dom, &run.0, &run.2, nid) {
+                    "1".into()
+                } else {
+                    "0".into()
+                });
+            }
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
@@ -1172,6 +1286,8 @@ pub(crate) fn dom_cmd_scroll_style(
         "iframe_layout_rect" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
         "iframe_local_geom" => "null".into(),
+        #[cfg(not(feature = "screenshot"))]
+        "iframe_host_geom" => "null".into(),
         _ => return Err((arg1, arg2)),
     })
 }

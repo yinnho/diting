@@ -4,16 +4,20 @@
 //!
 //! Replaces: `iframe_registry.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{
+    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
+};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::RawCb;
+use super::finalize_window::{
+    alloc_patch_slot as alloc_patch_val, make_native_fn, read_patch_slot as read_patch_val, RawCb,
+};
 use super::iframe_runner_d1l::cb_run_srcdoc_cb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
-pub(crate) fn iframe_registry_d1l_external_refs() -> [RawCb; 8] {
+pub(crate) fn iframe_registry_d1l_external_refs() -> [RawCb; 11] {
     [
         cb_emit_frame_event,
         cb_find_iframe_by_id,
@@ -23,6 +27,9 @@ pub(crate) fn iframe_registry_d1l_external_refs() -> [RawCb; 8] {
         cb_register_iframes_in,
         cb_prune_removed_frames,
         cb_run_srcdoc_cb,
+        cb_iframe_vp_v2,
+        cb_iframe_box_v2,
+        cb_iframe_mql_matches_get,
     ]
 }
 
@@ -785,4 +792,380 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     install_hidden_val(scope, global, "_registerIframe", f_reg.into());
     install_hidden_val(scope, global, "_registerIframesIn", f_reg_in.into());
     install_hidden_val(scope, global, "_runSrcdocScripts", f_srcdoc.into());
+}
+
+fn dom_raw_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    op: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<Local<'s, v8::Array>> {
+    let op_s = v8_str(scope, op);
+    let s1 = v8_str(scope, a1);
+    let s2 = v8_str(scope, a2);
+    let raw = call_global(
+        scope,
+        global,
+        "_domRaw",
+        &[op_s.into(), s1.into(), s2.into()],
+    )?;
+    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
+        v8::json::parse(scope, s)?
+    } else {
+        raw
+    };
+    Local::<v8::Array>::try_from(val).ok()
+}
+
+fn iframe_doc_of_el<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    call_global(scope, global, "_ditingIframeDoc", &[el.into()])
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+/// Recursively resolve an iframe document element's viewport `(w, h)` from its
+/// host `<iframe>`'s pre-transform content box, supporting arbitrarily nested
+/// and CSS-transformed iframes.
+pub(super) fn iframe_vp_wh(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    depth: u8,
+) -> (f64, f64) {
+    if depth >= 8 {
+        return (300.0, 150.0);
+    }
+    if let Some(doc) = iframe_doc_of_el(scope, global, el) {
+        if let Some(ifr) =
+            get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(nid_v) = get_prop(scope, ifr, "_nid").filter(|v| !v.is_null_or_undefined())
+            {
+                let nid = nid_v.int32_value(scope).unwrap_or(0);
+                let parent_arg = if iframe_doc_of_el(scope, global, ifr).is_some() {
+                    let (pw, ph) = iframe_vp_wh(scope, global, ifr, depth + 1);
+                    format!("{pw},{ph}")
+                } else {
+                    String::new()
+                };
+                v8::tc_scope!(let tc, scope);
+                if let Some(arr) = dom_raw_arr(
+                    tc,
+                    global,
+                    "iframe_host_geom",
+                    &nid.to_string(),
+                    &parent_arg,
+                ) {
+                    if arr.length() >= 4 {
+                        let cw = arr
+                            .get_index(tc, 2)
+                            .and_then(|v| v.number_value(tc))
+                            .unwrap_or(0.0);
+                        let ch = arr
+                            .get_index(tc, 3)
+                            .and_then(|v| v.number_value(tc))
+                            .unwrap_or(0.0);
+                        if cw > 0.0 && ch > 0.0 {
+                            return (cw.round(), ch.round());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (300.0, 150.0)
+}
+
+unsafe extern "C" fn cb_iframe_vp_v2(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let (w, h) = match Local::<v8::Object>::try_from(args.get(0)) {
+        Ok(el) => iframe_vp_wh(scope, global, el, 0),
+        Err(_) => (300.0, 150.0),
+    };
+    let out = v8::Object::new(scope);
+    let wv = v8::Number::new(scope, w);
+    let hv = v8::Number::new(scope, h);
+    let av = v8_str(scope, &format!("{w},{h}"));
+    set_prop(scope, out, "w", wv.into());
+    set_prop(scope, out, "h", hv.into());
+    set_prop(scope, out, "arg", av.into());
+    rv.set(out.into());
+}
+
+fn query_box_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+    local: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    v8::tc_scope!(let tc, scope);
+    let nid = get_prop(tc, el, "_nid")
+        .filter(|v| !v.is_null_or_undefined())?
+        .int32_value(tc)?;
+    let in_iframe = iframe_doc_of_el(tc, global, el).is_some();
+    let (op, a2) = if in_iframe {
+        let (w, h) = iframe_vp_wh(tc, global, el, 0);
+        (
+            if local {
+                "iframe_local_geom"
+            } else {
+                "iframe_layout_rect"
+            },
+            format!("{w},{h}"),
+        )
+    } else {
+        (
+            if local { "local_geom" } else { "layout_rect" },
+            String::new(),
+        )
+    };
+    let arr = dom_raw_arr(tc, global, op, &nid.to_string(), &a2)?;
+    if arr.length() < 4 {
+        return None;
+    }
+    let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
+    if !a0.is_finite() {
+        return None;
+    }
+    let a1 = arr.get_index(tc, 1)?.number_value(tc)?;
+    let a2 = arr.get_index(tc, 2)?.number_value(tc)?;
+    let a3 = arr.get_index(tc, 3)?.number_value(tc)?;
+    Some((a0, a1, a2, a3))
+}
+
+unsafe extern "C" fn cb_iframe_box_v2(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let want_local = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let global = scope.get_current_context().global(scope);
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_null();
+        return;
+    };
+    let rect = if want_local {
+        query_box_arr(scope, global, el, true).or_else(|| query_box_arr(scope, global, el, false))
+    } else {
+        query_box_arr(scope, global, el, false)
+    };
+    if let Some((x, y, w, h)) = rect {
+        let out = v8::Object::new(scope);
+        let xv = v8::Number::new(scope, x);
+        let yv = v8::Number::new(scope, y);
+        let wv = v8::Number::new(scope, w);
+        let hv = v8::Number::new(scope, h);
+        set_prop(scope, out, "x", xv.into());
+        set_prop(scope, out, "y", yv.into());
+        set_prop(scope, out, "w", wv.into());
+        set_prop(scope, out, "h", hv.into());
+        rv.set(out.into());
+    } else {
+        rv.set_null();
+    }
+}
+
+fn parse_mq_px(raw: &str) -> Option<f64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(n) = s.strip_suffix("px") {
+        n.trim().parse::<f64>().ok()
+    } else if let Some(n) = s.strip_suffix("rem").or_else(|| s.strip_suffix("em")) {
+        n.trim().parse::<f64>().ok().map(|v| v * 16.0)
+    } else {
+        s.parse::<f64>().ok()
+    }
+}
+
+fn eval_iframe_mq_feature(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    inner: &str,
+    vw: f64,
+    vh: f64,
+) -> bool {
+    let t = inner.trim();
+    if let Some((k_raw, v_raw)) = t.split_once(':') {
+        let k = k_raw.trim().to_ascii_lowercase();
+        let v = v_raw.trim().to_ascii_lowercase();
+        match k.as_str() {
+            "min-width" => return parse_mq_px(&v).is_some_and(|n| vw >= n),
+            "max-width" => return parse_mq_px(&v).is_some_and(|n| vw <= n),
+            "width" => return parse_mq_px(&v).is_some_and(|n| (vw - n).abs() < 0.5),
+            "min-height" => return parse_mq_px(&v).is_some_and(|n| vh >= n),
+            "max-height" => return parse_mq_px(&v).is_some_and(|n| vh <= n),
+            "height" => return parse_mq_px(&v).is_some_and(|n| (vh - n).abs() < 0.5),
+            "orientation" => {
+                return match v.as_str() {
+                    "portrait" => vh >= vw,
+                    "landscape" => vw > vh,
+                    _ => false,
+                };
+            }
+            _ => {}
+        }
+    }
+    let qs = v8_str(scope, &format!("({t})"));
+    call_global(scope, global, "matchMedia", &[qs.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|o| get_prop(scope, o, "matches"))
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+fn eval_iframe_mq(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    query: &str,
+    vw: f64,
+    vh: f64,
+) -> bool {
+    let s = query.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let cur_media = get_prop(scope, global, "__diting_emulatedMedia")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_else(|| "screen".to_string());
+    s.split(',').any(|clause| {
+        let mut c = clause.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let mut invert = false;
+        if let Some(rest) = c.strip_prefix("not ").or_else(|| c.strip_prefix("NOT ")) {
+            invert = true;
+            c = rest.trim_start();
+        } else if let Some(rest) = c.strip_prefix("only ").or_else(|| c.strip_prefix("ONLY ")) {
+            c = rest.trim_start();
+        }
+        let mut matched = true;
+        for part in c.split(" and ") {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if p.starts_with('(') && p.ends_with(')') {
+                if !eval_iframe_mq_feature(scope, global, &p[1..p.len() - 1], vw, vh) {
+                    matched = false;
+                    break;
+                }
+            } else {
+                let mt = p.to_ascii_lowercase();
+                if mt != "all" && mt != cur_media {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if invert {
+            !matched
+        } else {
+            matched
+        }
+    })
+}
+
+unsafe extern "C" fn cb_iframe_mql_matches_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(cfg) =
+        read_patch_val(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        rv.set(v8::Boolean::new(scope, false).into());
+        return;
+    };
+    let (vw, vh) = cfg
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|win| get_prop(scope, win, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|doc| get_prop(scope, doc, "documentElement"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|de| iframe_vp_wh(scope, global, de, 0))
+        .unwrap_or((300.0, 150.0));
+    let q = cfg
+        .get_index(scope, 1)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let ok = eval_iframe_mq(scope, global, &q, vw, vh);
+    rv.set(v8::Boolean::new(scope, ok).into());
+}
+
+pub(super) fn iframe_match_media<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    query_arg: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let mql_v = call_global(scope, global, "matchMedia", &[query_arg])?;
+    let Ok(mql) = Local::<v8::Object>::try_from(mql_v) else {
+        return Some(mql_v);
+    };
+    let cfg = v8::Array::new(scope, 2);
+    cfg.set_index(scope, 0, win.into());
+    cfg.set_index(scope, 1, query_arg);
+    let slot = alloc_patch_val(scope, global, cfg.into());
+    if let Some(getter) = make_native_fn(
+        scope,
+        cb_iframe_mql_matches_get,
+        "get matches",
+        0,
+        Some(slot),
+    ) {
+        let mk = v8_str(scope, "matches");
+        let mut desc =
+            v8::PropertyDescriptor::new_from_get_set(getter.into(), v8::undefined(scope).into());
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let _ = mql.define_property(scope, mk.into(), &desc);
+    }
+    Some(mql.into())
+}
+
+pub(super) fn install_iframe_viewport_overrides(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let replace = |sc: &mut v8::PinScope<'_, '_>, name: &str, f: Local<'_, v8::Function>| {
+        let k = v8_str(sc, name);
+        let _ = global.define_own_property(sc, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    };
+    if let Some(f) = make_native_fn(scope, cb_iframe_vp_v2, "_ditingIframeViewport", 1, None) {
+        replace(scope, "_ditingIframeViewport", f);
+    }
+    let zero = v8::Integer::new(scope, 0);
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_iframe_box_v2,
+        "_ditingLayoutBox",
+        1,
+        Some(zero.into()),
+    ) {
+        replace(scope, "_ditingLayoutBox", f);
+    }
+    let one = v8::Integer::new(scope, 1);
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_iframe_box_v2,
+        "_ditingLocalBox",
+        1,
+        Some(one.into()),
+    ) {
+        replace(scope, "_ditingLocalBox", f);
+    }
 }

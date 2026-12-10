@@ -52,7 +52,7 @@ use serde_json::{json, Value};
 
 use super::params::{invalid, kinds, number, object, optional_boolean, optional_string, Kind};
 use super::{forward, ok, page_of, session_msg, Failure, Out, SharedHub};
-use crate::session::send_screenshot;
+use crate::session::{send_command, send_screenshot, SessionCommand};
 
 const METHOD: &str = "Page.captureScreenshot";
 /// The largest raster the session allocates for (`resolve_dpr` clamps at it).
@@ -184,10 +184,24 @@ pub(super) async fn capture(
     };
     let data = match &take {
         Take::Plain(size) => white_base64(size)?,
-        Take::Viewport => raster(&engine_session, false, scale).await?,
-        Take::Document => raster(&engine_session, true, scale).await?,
-        Take::Cut(cut, true) => cut_base64(&raster(&engine_session, true, scale).await?, cut)?,
-        Take::Cut(cut, false) => cut_base64(&raster(&engine_session, false, scale).await?, cut)?,
+        Take::Viewport => {
+            let base = raster(&engine_session, false, scale).await?;
+            composite_iframes_base64(&engine_session, &base, false, scale).await?
+        }
+        Take::Document => {
+            let base = raster(&engine_session, true, scale).await?;
+            composite_iframes_base64(&engine_session, &base, true, scale).await?
+        }
+        Take::Cut(cut, true) => {
+            let base = raster(&engine_session, true, scale).await?;
+            let comp = composite_iframes_base64(&engine_session, &base, true, scale).await?;
+            cut_base64(&comp, cut)?
+        }
+        Take::Cut(cut, false) => {
+            let base = raster(&engine_session, false, scale).await?;
+            let comp = composite_iframes_base64(&engine_session, &base, false, scale).await?;
+            cut_base64(&comp, cut)?
+        }
     };
     out.frames
         .push(ok(id, Some(session), json!({ "data": data })));
@@ -342,6 +356,238 @@ async fn raster(engine_session: &str, whole_document: bool, scale: f64) -> Resul
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| format!("{METHOD}: the capture came back without an image"))
+}
+
+struct IframeComposite {
+    x: f64,
+    y: f64,
+    cw: f64,
+    ch: f64,
+    scale_x: f64,
+    html: String,
+}
+
+async fn collect_visible_iframes(
+    engine_session: &str,
+    whole_document: bool,
+) -> Vec<IframeComposite> {
+    let whole = if whole_document { "true" } else { "false" };
+    let script = format!(
+        r#"(function(){{
+  var list = document.querySelectorAll ? document.querySelectorAll('iframe') : [];
+  if (!list || !list.length) return [];
+  var out = [];
+  var sx = window.scrollX || 0, sy = window.scrollY || 0;
+  for (var i = 0; i < list.length; i++) {{
+    var f = list[i];
+    var doc = null;
+    try {{ doc = f.contentDocument; }} catch (_) {{}}
+    if (!doc || !doc.documentElement) continue;
+    var nid = f._nid;
+    var g = null;
+    if (nid !== undefined && nid !== null && typeof _domRaw === 'function') {{
+      try {{
+        var raw = _domRaw('iframe_host_geom', String(nid), '');
+        g = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      }} catch (_) {{}}
+    }}
+    var x, y, cw, ch, scx;
+    if (g && g.length >= 15 && g[2] > 0 && g[3] > 0) {{
+      var bx = g[0], by = g[1];
+      cw = Math.round(g[2]); ch = Math.round(g[3]);
+      var a = g[4], b = g[5], c = g[6], d = g[7], ex = g[8], ey = g[9];
+      var shx = g[10], shy = g[11], blpl = g[12], btpt = g[13], fixed = g[14];
+      var lx = bx + blpl, ly = by + btpt;
+      x = a * lx + c * ly + ex + shx - (({whole} || fixed) ? 0 : sx);
+      y = b * lx + d * ly + ey + shy - (({whole} || fixed) ? 0 : sy);
+      scx = Math.hypot(a, b) || 1;
+    }} else {{
+      var r = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+      if (!r || r.width <= 0 || r.height <= 0) continue;
+      x = r.left + ({whole} ? sx : 0);
+      y = r.top + ({whole} ? sy : 0);
+      cw = Math.round(r.width);
+      ch = Math.round(r.height);
+      scx = 1;
+    }}
+    if (cw <= 0 || ch <= 0) continue;
+    var html = doc.documentElement.outerHTML || '';
+    if (!html) continue;
+    out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, html: html }});
+  }}
+  return out;
+}})()"#
+    );
+    let val = send_command(engine_session, |reply| SessionCommand::Eval {
+        script,
+        timeout_ms: Some(2000),
+        reply,
+    })
+    .await
+    .ok();
+    let Some(arr) = val.as_ref().and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            Some(IframeComposite {
+                x: item.get("x")?.as_f64()?,
+                y: item.get("y")?.as_f64()?,
+                cw: item.get("cw")?.as_f64()?,
+                ch: item.get("ch")?.as_f64()?,
+                scale_x: item.get("scx").and_then(Value::as_f64).unwrap_or(1.0),
+                html: item.get("html")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn render_and_blit_iframes(base: &mut DecodedImage, iframes: &[IframeComposite], scale: f64) {
+    let fonts = diting::diting_fonts::font_book();
+    let mut rgba = base.rgba.as_ref().clone();
+    let bw = base.width as usize;
+    let bh = base.height as usize;
+    for ifr in iframes {
+        let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
+        let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
+        let eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
+        let dev_w = ((cw * eff_scale).round() as usize).clamp(1, 4096);
+        let dev_h = ((ch * eff_scale).round() as usize).clamp(1, 4096);
+        let tree = diting::diting_dom::tree_sink::parse_html(&ifr.html);
+        let mut css = String::new();
+        if let Ok(style_els) = tree.query_selector_all("style") {
+            for el in style_els {
+                css.push_str(&tree.text_content(el));
+                css.push('\n');
+            }
+        }
+        let rules = diting::diting_css::parse_stylesheet_for(
+            &css,
+            (cw, ch),
+            diting::diting_css::CssMediaType::Screen,
+        );
+        let styles = diting::diting_layout::compute_styles(&tree, &rules, (cw, ch));
+        let (_rects, items) =
+            diting::diting_layout::layout_dom_with_paint(&tree, &styles, &fonts, cw, ch);
+        let mut canvas =
+            diting::diting_layout::paint::Canvas::new_filled(dev_w, dev_h, [0, 0, 0, 0]);
+        if (eff_scale - 1.0).abs() > f32::EPSILON {
+            let scaled = diting::diting_layout::paint::scale_items(&items, eff_scale);
+            diting::diting_layout::paint::execute(&scaled, &fonts, &mut canvas);
+        } else {
+            diting::diting_layout::paint::execute(&items, &fonts, &mut canvas);
+        }
+        let dst_x0 = (ifr.x * scale).round() as isize;
+        let dst_y0 = (ifr.y * scale).round() as isize;
+        for sy in 0..canvas.height {
+            let dy = dst_y0 + sy as isize;
+            if dy < 0 || (dy as usize) >= bh {
+                continue;
+            }
+            for sx in 0..canvas.width {
+                let dx = dst_x0 + sx as isize;
+                if dx < 0 || (dx as usize) >= bw {
+                    continue;
+                }
+                let si = (sy * canvas.width + sx) * 4;
+                let sa = canvas.data[si + 3] as u16;
+                if sa == 0 {
+                    continue;
+                }
+                let di = (dy as usize * bw + dx as usize) * 4;
+                if sa == 255 {
+                    rgba[di..di + 4].copy_from_slice(&canvas.data[si..si + 4]);
+                } else {
+                    let inv = 255 - sa;
+                    rgba[di] = ((canvas.data[si] as u16 * sa + rgba[di] as u16 * inv) / 255) as u8;
+                    rgba[di + 1] =
+                        ((canvas.data[si + 1] as u16 * sa + rgba[di + 1] as u16 * inv) / 255) as u8;
+                    rgba[di + 2] =
+                        ((canvas.data[si + 2] as u16 * sa + rgba[di + 2] as u16 * inv) / 255) as u8;
+                    rgba[di + 3] = 255;
+                }
+            }
+        }
+    }
+    *base = DecodedImage::new(base.width, base.height, rgba);
+}
+
+async fn composite_iframes_base64(
+    engine_session: &str,
+    base_b64: &str,
+    whole_document: bool,
+    scale: f64,
+) -> Result<String, String> {
+    let iframes = collect_visible_iframes(engine_session, whole_document).await;
+    if iframes.is_empty() {
+        return Ok(base_b64.to_string());
+    }
+    let png = STANDARD
+        .decode(base_b64)
+        .map_err(|err| format!("{METHOD}: the capture is not valid base64: {err}"))?;
+    let mut image =
+        decode_png(&png).ok_or_else(|| format!("{METHOD}: the capture is not a png"))?;
+    render_and_blit_iframes(&mut image, &iframes, scale);
+    encoded(image)
+}
+
+pub(super) struct ScreencastSnapshot {
+    pub image: DecodedImage,
+    pub device_width: f64,
+    pub device_height: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+}
+
+/// Capture the live viewport (with visible iframes composited) as RGBA for
+/// `Page.startScreencast`.
+pub(super) async fn capture_viewport_rgba(
+    hub: SharedHub,
+    session: &str,
+    out: &mut Out,
+) -> Result<ScreencastSnapshot, Failure> {
+    let metrics = forward(
+        hub.clone(),
+        session,
+        "Page.getLayoutMetrics",
+        &json!({}),
+        out,
+    )
+    .await?;
+    let ratio = forward(
+        hub.clone(),
+        session,
+        "Runtime.evaluate",
+        &json!({ "expression": "devicePixelRatio", "returnByValue": true }),
+        out,
+    )
+    .await?;
+    let dpr = ratio["result"]["value"]
+        .as_f64()
+        .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .unwrap_or(1.0);
+    let geom = geometry_of(&metrics, dpr);
+    let engine_session = {
+        let guard = hub.lock().await;
+        page_of(&guard, session)?.engine_session.clone()
+    };
+    let base_b64 = raster(&engine_session, false, dpr).await?;
+    let png = STANDARD
+        .decode(&base_b64)
+        .map_err(|err| Failure::from(format!("{METHOD}: invalid base64: {err}")))?;
+    let mut image =
+        decode_png(&png).ok_or_else(|| Failure::from(format!("{METHOD}: invalid png")))?;
+    let iframes = collect_visible_iframes(&engine_session, false).await;
+    if !iframes.is_empty() {
+        render_and_blit_iframes(&mut image, &iframes, dpr);
+    }
+    Ok(ScreencastSnapshot {
+        image,
+        device_width: geom.view_width,
+        device_height: geom.view_height,
+        scroll_x: geom.scroll_x,
+        scroll_y: geom.scroll_y,
+    })
 }
 
 fn encoded(image: DecodedImage) -> Result<String, String> {
