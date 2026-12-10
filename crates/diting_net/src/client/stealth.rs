@@ -20,6 +20,52 @@ impl HttpClient {
     /// so callbacks fire here with the headers that actually went out, and
     /// the in-flight counter the settle loop reads covers it like the plain
     /// path.
+    /// Fetch a Document with optional `Fetch.continueRequest` overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_document_with_overrides(
+        &self,
+        method: Method,
+        url: &Url,
+        body: Option<&[u8]>,
+        override_headers: Option<&HashMap<String, String>>,
+        callbacks: Option<&CallbackRegistry>,
+        referrer: Option<&str>,
+    ) -> Result<Response, NetError> {
+        if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
+            return Err(NetError::Transport {
+                kind: crate::NetFailure::InternetDisconnected,
+                message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+            });
+        }
+        if self.rides_stealth && url.scheme() != "file" {
+            return self
+                .fetch_via_stealth(
+                    method,
+                    url,
+                    body,
+                    None,
+                    override_headers,
+                    callbacks,
+                    ResourceType::Document,
+                    referrer,
+                    None,
+                )
+                .await;
+        }
+        self.fetch_with_method_traced_inner(
+            method,
+            url,
+            body,
+            None,
+            override_headers,
+            callbacks,
+            ResourceType::Document,
+            referrer,
+            None,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn fetch_via_stealth(
         &self,
@@ -27,6 +73,7 @@ impl HttpClient {
         url: &Url,
         body: Option<&[u8]>,
         content_type: Option<&str>,
+        initial_headers: Option<&HashMap<String, String>>,
         callbacks: Option<&CallbackRegistry>,
         resource_type: ResourceType,
         referrer: Option<&str>,
@@ -35,7 +82,7 @@ impl HttpClient {
         let mut method = method;
         let mut current_url = url.clone();
         let mut body_override: Option<Vec<u8>> = None;
-        let mut header_override: Option<HashMap<String, String>> = None;
+        let mut header_override: Option<HashMap<String, String>> = initial_headers.cloned();
         if resource_type != ResourceType::Document {
             if let Some(cbs) = callbacks {
                 if let Some(resolution) = cbs

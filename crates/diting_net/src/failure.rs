@@ -34,6 +34,10 @@ pub enum NetFailure {
     UnsafePort,
     /// `Network.emulateNetworkConditions(offline=true)` severed connectivity.
     InternetDisconnected,
+    /// `Fetch.failRequest(errorReason: "BlockedByClient")` aborted the request.
+    BlockedByClient,
+    /// Request was aborted (e.g. `AbortController` or `Fetch.failRequest("Aborted")`).
+    Aborted,
     /// Any other failure: the free-text reason is all there is.
     Other,
 }

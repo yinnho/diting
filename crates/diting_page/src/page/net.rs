@@ -678,4 +678,155 @@ impl Page {
         self.identity_defaults = Some(defaults.clone());
         defaults
     }
+
+    /// Fetch the main document, honoring CDP `Fetch.enable` interception
+    /// (`Fulfill`, `Fail`, and `Continue` url/method/headers/body overrides).
+    pub(super) async fn fetch_document(
+        &self,
+        url: &url::Url,
+    ) -> Result<diting_net::Response, diting_net::NetError> {
+        let mut req_url = url.clone();
+        let mut req_method = diting_net::wire::Method::GET;
+        let mut req_headers: Option<std::collections::HashMap<String, String>> = None;
+        let mut req_body: Option<Vec<u8>> = None;
+
+        if let Some(tx) = &self.intercept_tx {
+            let (resolver, rx) = tokio::sync::oneshot::channel();
+            let mut headers = std::collections::HashMap::new();
+            if let Ok(ua) = self.http_client.user_agent.try_read() {
+                headers.insert("User-Agent".to_string(), ua.clone());
+            }
+            let request = diting_js::ops::InterceptedRequest {
+                url: url.to_string(),
+                method: "GET".to_string(),
+                headers,
+                post_data: None,
+                resource_type: "Document".to_string(),
+                request_id: String::new(),
+                response_status: None,
+                response_headers: None,
+                response_body: None,
+                resolver,
+            };
+            if tx.send(request).is_ok() {
+                let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
+                    Ok(Ok(diting_js::ops::InterceptResolution::Fulfill {
+                        status,
+                        headers,
+                        body,
+                    })) => {
+                        return Ok(diting_net::Response {
+                            url: url.clone(),
+                            status,
+                            headers,
+                            body,
+                            redirected_from: Vec::new(),
+                            redirect_hops: Vec::new(),
+                            request_headers: std::collections::HashMap::new(),
+                            from_cache: false,
+                        });
+                    }
+                    Ok(Ok(diting_js::ops::InterceptResolution::Fail { reason })) => {
+                        return Err(map_intercept_fail(&reason));
+                    }
+                    Ok(Ok(diting_js::ops::InterceptResolution::Continue {
+                        url: new_url,
+                        method: new_method,
+                        headers: new_headers,
+                        body: new_body,
+                    })) => {
+                        if let Some(u) = new_url {
+                            let parsed = url::Url::parse(&u).map_err(|e| {
+                                diting_net::NetError::Network(format!(
+                                    "Intercept rewrite to unparseable URL: {e}"
+                                ))
+                            })?;
+                            diting_net::client::validate_url(
+                                &parsed,
+                                self.http_client.allow_private_network,
+                            )?;
+                            req_url = parsed;
+                        }
+                        if let Some(m) = new_method {
+                            if let Ok(parsed) = m.parse() {
+                                req_method = parsed;
+                            }
+                        }
+                        req_headers = new_headers;
+                        req_body = new_body;
+                    }
+                    // Auth / dropped resolver / timeout: real request below.
+                    Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
+                }
+            }
+        }
+        let staged_referrer = self.facts().referrer();
+        let referrer = if staged_referrer.is_empty() {
+            None
+        } else {
+            Some(staged_referrer.as_str())
+        };
+        if req_method != diting_net::wire::Method::GET
+            || req_headers.is_some()
+            || req_body.is_some()
+        {
+            self.http_client
+                .fetch_document_with_overrides(
+                    req_method,
+                    &req_url,
+                    req_body.as_deref(),
+                    req_headers.as_ref(),
+                    Some(&self.callbacks),
+                    referrer,
+                )
+                .await
+        } else {
+            self.http_client
+                .fetch_with_callbacks(
+                    &req_url,
+                    Some(&self.callbacks),
+                    diting_net::ResourceType::Document,
+                    referrer,
+                )
+                .await
+        }
+    }
+}
+
+fn map_intercept_fail(reason: &str) -> diting_net::NetError {
+    match reason {
+        "BlockedByClient" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::BlockedByClient,
+            message: "net::ERR_BLOCKED_BY_CLIENT".to_string(),
+        },
+        "Aborted" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::Aborted,
+            message: "net::ERR_ABORTED".to_string(),
+        },
+        "TimedOut" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::TimedOut,
+            message: "net::ERR_TIMED_OUT".to_string(),
+        },
+        "ConnectionRefused" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::ConnectionRefused,
+            message: "net::ERR_CONNECTION_REFUSED".to_string(),
+        },
+        "ConnectionReset" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::ConnectionReset,
+            message: "net::ERR_CONNECTION_RESET".to_string(),
+        },
+        "InternetDisconnected" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::InternetDisconnected,
+            message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+        },
+        "NameNotResolved" => diting_net::NetError::Transport {
+            kind: diting_net::NetFailure::NameNotResolved,
+            message: "net::ERR_NAME_NOT_RESOLVED".to_string(),
+        },
+        other => {
+            diting_net::NetError::Network(format!("request blocked by client, reason: {other}"))
+        }
+    }
 }

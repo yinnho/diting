@@ -764,6 +764,7 @@ impl HttpClient {
                     url,
                     Some(&body),
                     Some(content_type),
+                    None,
                     callbacks,
                     resource_type,
                     referrer,
@@ -776,6 +777,7 @@ impl HttpClient {
             url,
             Some(&body),
             Some(content_type),
+            None,
             callbacks,
             resource_type,
             referrer,
@@ -826,6 +828,7 @@ impl HttpClient {
                     url,
                     initial_body.as_deref(),
                     None,
+                    None,
                     callbacks,
                     resource_type,
                     referrer,
@@ -838,6 +841,7 @@ impl HttpClient {
             url,
             initial_body.as_deref(),
             None,
+            None,
             callbacks,
             resource_type,
             referrer,
@@ -848,12 +852,13 @@ impl HttpClient {
 
     /// See `fetch_with_method_traced_inner` and `stealth.rs`.
     #[allow(clippy::too_many_arguments)]
-    async fn fetch_with_method_traced_inner(
+    pub(super) async fn fetch_with_method_traced_inner(
         &self,
         initial_method: Method,
         url: &Url,
         initial_body: Option<&[u8]>,
         content_type: Option<&str>,
+        override_headers: Option<&HashMap<String, String>>,
         callbacks: Option<&CallbackRegistry>,
         resource_type: ResourceType,
         referrer: Option<&str>,
@@ -1081,6 +1086,18 @@ impl HttpClient {
                     HeaderValue::from_str(v),
                 ) {
                     headers.insert(name, val);
+                }
+            }
+            if _redirect_count == 0 {
+                if let Some(ov) = override_headers {
+                    for (k, v) in ov {
+                        if let (Ok(name), Ok(val)) = (
+                            HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(v),
+                        ) {
+                            headers.insert(name, val);
+                        }
+                    }
                 }
             }
 
