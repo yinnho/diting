@@ -419,8 +419,17 @@ pub(crate) fn build_replaced_leaf(
         // svg: the viewBox IS the intrinsic size/ratio — the element box
         // maps onto it at paint (that map is the zoom semantics of this
         // batch). Attr w/h override per-axis and back-fill through the
-        // viewBox ratio; no viewBox: attr-or-300×150 like the others.
+        // viewBox ratio; negative SVG lengths clamp to 0 (or defer to the
+        // viewBox ratio when the other axis is positive).
         "svg" => {
+            let fs = style.font_size.unwrap_or(16.0);
+            let svg_attr = |name: &str| {
+                tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
+                    .flatten()
+                    .map(|v| svg::parse_svg_attr_len(&v, fs))
+                    .unwrap_or(svg::SvgAttrLen::Missing)
+            };
+            let (sw, sh) = (svg_attr("width"), svg_attr("height"));
             let vb = tree
                 .with_node(id, |n| n.get_attribute("viewBox").map(|v| v.to_string()))
                 .flatten()
@@ -428,15 +437,28 @@ pub(crate) fn build_replaced_leaf(
             match vb {
                 Some((_, _, vw, vh)) => {
                     let r = vw / vh;
-                    let (w, h) = match (aw, ah) {
-                        (Some(w), Some(h)) if h > 0.0 => (w, h),
-                        (Some(w), None) => (w, w / r),
-                        (None, Some(h)) => (h * r, h),
-                        _ => (vw, vh),
+                    let (w, h) = match (sw, sh) {
+                        (svg::SvgAttrLen::Valid(w), svg::SvgAttrLen::Valid(h)) => (w, h),
+                        (svg::SvgAttrLen::Valid(w), _) => (w, w / r),
+                        (_, svg::SvgAttrLen::Valid(h)) => (h * r, h),
+                        (svg::SvgAttrLen::Missing, svg::SvgAttrLen::Missing) => (vw, vh),
+                        _ => (0.0, 0.0),
                     };
                     (w, h, true)
                 }
-                None => (aw.unwrap_or(300.0), ah.unwrap_or(150.0), false),
+                None => {
+                    let w = match sw {
+                        svg::SvgAttrLen::Valid(v) => v,
+                        svg::SvgAttrLen::Negative => 0.0,
+                        svg::SvgAttrLen::Missing => 300.0,
+                    };
+                    let h = match sh {
+                        svg::SvgAttrLen::Valid(v) => v,
+                        svg::SvgAttrLen::Negative => 0.0,
+                        svg::SvgAttrLen::Missing => 150.0,
+                    };
+                    (w, h, false)
+                }
             }
         }
         // img: attrs override the decoded image per-axis, the image ratio
@@ -469,12 +491,22 @@ pub(crate) fn build_replaced_leaf(
     // presentational-hint DECLARATIONS, so a CSS override of one axis does
     // not re-derive the other (#cssw stays 100×200, not 100×50). Canvas
     // attrs ARE the intrinsic size and never block.
-    let (attr_dw, attr_dh) = if tag == "img" || tag == "svg" {
+    let (attr_dw, attr_dh) = if tag == "img" {
         (aw.is_some(), ah.is_some())
+    } else if tag == "svg" {
+        let fs = style.font_size.unwrap_or(16.0);
+        let has_valid = |name: &str| {
+            tree.with_node(id, |n| n.get_attribute(name).map(|v| v.to_string()))
+                .flatten()
+                .is_some_and(|v| {
+                    matches!(svg::parse_svg_attr_len(&v, fs), svg::SvgAttrLen::Valid(_))
+                })
+        };
+        (has_valid("width"), has_valid("height"))
     } else {
         (false, false)
     };
-    let ratio = ratio_transfer.then(|| nat_w / nat_h);
+    let ratio = (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then(|| nat_w / nat_h);
     let css_w_px = match style.width {
         Some(diting_css::Length::Px(w)) => Some(w),
         _ => None,
@@ -572,14 +604,29 @@ pub(crate) fn build_replaced_leaf(
     // is always the baked definite length — so the compensated ratio only
     // ever feeds the height→width transfer. Block-level callers pass strut
     // 0 and keep the raw natural ratio.
-    s.aspect_ratio = ratio_transfer.then(|| nat_w / (nat_h + strut_descent));
-    // CSS width/height win per axis; missing axis derives from the ratio.
-    // Percent CSS sizes pass through (the CB resolves them; the natural
-    // ratio only backfills auto axes). Px sizes are content-box per the
-    // attribute semantics, so border widths ride on top — except under
-    // authored `box-sizing: border-box`, where the px already measures to
-    // the border edge.
+    s.aspect_ratio =
+        (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then(|| nat_w / (nat_h + strut_descent));
+    // min-width / max-width / min-height / max-height clamp replaced boxes
+    // just like normal boxes (e.g. `<svg width="-80" style="min-width:80px">`).
+    let clamp_dim = |v: Option<diting_css::Length>, extra_b: f32| match v {
+        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px + extra_b),
+        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
+        Some(diting_css::Length::Calc { percent, .. }) => {
+            LengthPercentageAuto::percent(percent / 100.0)
+        }
+        _ => LengthPercentageAuto::auto(),
+    };
     let border_box = matches!(style.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+    let bx_extra = if bline && !border_box { bl + br } else { 0.0 };
+    let by_extra = if bline && !border_box { bt + bb } else { 0.0 };
+    s.min_size = Size {
+        width: clamp_dim(style.min_width, bx_extra),
+        height: clamp_dim(style.min_height, by_extra),
+    };
+    s.max_size = Size {
+        width: clamp_dim(style.max_width, bx_extra),
+        height: clamp_dim(style.max_height, by_extra),
+    };
     // The strut descent (inline atoms only — block-level callers pass 0)
     // extends the LEAF below the element box so the line box spans the
     // strut's full extent; collect subtracts it back from the recorded

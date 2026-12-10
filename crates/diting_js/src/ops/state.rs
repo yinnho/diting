@@ -406,6 +406,7 @@ pub struct JsState {
     /// decoded CSS text). Joined into the cascade by [`layout_run_all`]
     /// and served to the JS side as `document.styleSheets` rule content.
     pub(crate) ext_sheets: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    pub(crate) web_fonts: std::cell::RefCell<super::fonts::WebFontRegistry>,
     /// Document-scoped script preloads (`<link rel="preload" as="script">` and
     /// already-fetched parser `<script src>` responses) keyed by
     /// `(absolute_url, ResourceType)` so `<link rel="preload" as="script">` and
@@ -862,6 +863,7 @@ impl JsState {
             // getComputedStyle answers initial values and every rect-based
             // consumer (gBCR, elementFromPoint) sees unstyled geometry.
             ext_sheets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            web_fonts: std::cell::RefCell::new(super::fonts::WebFontRegistry::new()),
             document_script_preloads: std::cell::RefCell::new(std::collections::HashMap::new()),
             registered_props: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]

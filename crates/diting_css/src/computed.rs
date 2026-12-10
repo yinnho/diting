@@ -8,10 +8,12 @@ use crate::content::{ContentValue, PseudoPair};
 use crate::geom::{Color, Length, LineHeightSpec, Sides, SvgPaint, Transform2D};
 use crate::sheet::ContainerType;
 use crate::style_kw::{
-    AlignContentMode, AlignMode, BorderCollapse, BorderStyle, BoxSizing, ClearSide, DecoStyle,
-    DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, GridTrack, JustifyMode,
-    ListStyleType, ObjectFit, ObjectPositionPart, OutlineStyle, Overflow, PositionMode,
-    TableLayout, TextDecorations, TextOverflow, VerticalAlign, WebkitBoxKind, WhiteSpace,
+    AlignContentMode, AlignMode, BorderCollapse, BorderStyle, BoxSizing, ClearSide, ColumnSpan,
+    DecoStyle, DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, FontStyle,
+    FontVariantEmoji, FontVariantPosition, GridTrack, JustifyMode, ListStyleType, ObjectFit,
+    ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, TableLayout,
+    TextDecorations, TextOverflow, VerticalAlign, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse,
+    WritingMode,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::transition::{add_len, mul_len, AnimationSpec, TransitionSpec};
@@ -141,6 +143,8 @@ pub struct ComputedStyle {
     /// context; here we accept px/em/% where em resolves against parent).
     pub font_size: Option<f32>,
     pub font_weight: Option<u16>,
+    pub font_style: Option<FontStyle>,
+    pub font_stretch: Option<f32>,
     /// Inherited: nearest ancestor's declared value, `None` = `normal`.
     pub line_height: Option<LineHeightSpec>,
     /// Inherited: extra space added to each rendered word-separator (the
@@ -152,6 +156,12 @@ pub struct ComputedStyle {
     /// runs as uppercase glyphs at 70% of the font size (Blink's synthesis
     /// ratio); true capitals and caseless chars keep the full size.
     pub font_variant_caps: Option<bool>,
+    pub font_variant_alternates: Option<String>,
+    pub font_variant_emoji: Option<FontVariantEmoji>,
+    pub font_variant_position: Option<FontVariantPosition>,
+    pub overflow_wrap: Option<OverflowWrap>,
+    pub white_space_collapse: Option<WhiteSpaceCollapse>,
+    pub writing_mode: Option<WritingMode>,
     /// Inherited: `text-transform` case mapping applied to the rendered text
     /// runs — measure and paint both consume the same transformed string,
     /// while the DOM keeps the original (textContent is untouched, Chrome's
@@ -241,6 +251,11 @@ pub struct ComputedStyle {
     pub column_width: Option<Length>,
     /// `column-count`. `None` is `auto`. `Some(n)` is an integer ≥ 1.
     pub column_count: Option<u32>,
+    pub column_span: Option<ColumnSpan>,
+    pub animation_timeline: Option<String>,
+    pub animation_range_start: Option<String>,
+    pub animation_range_end: Option<String>,
+    pub background_position_x: Option<String>,
     /// Track list (px / rem / fr / auto / minmax). `None` = not declared.
     pub grid_template_columns: Option<Vec<GridTrack>>,
     pub grid_template_rows: Option<Vec<GridTrack>>,
@@ -672,6 +687,14 @@ impl ComputedStyle {
         self.scale_prop = None;
         self.transform_origin = None;
         self.animation = None;
+        self.animation_timeline = None;
+        self.animation_range_start = None;
+        self.animation_range_end = None;
+        self.background_position_x = None;
+        self.column_span = None;
+        self.font_variant_alternates = None;
+        self.font_variant_emoji = None;
+        self.font_variant_position = None;
         self.transition = None;
         self.border_radius = None;
         self.corner_radii = None;

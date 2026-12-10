@@ -527,6 +527,15 @@ pub(crate) async fn op_fetch_url_body(
     custom_headers.remove("__diting_body_b64");
     custom_headers.remove("__diting_sync_timeout_ms");
     let preload_dest = custom_headers.remove("__diting_preload_dest");
+    let custom_rt = custom_headers.remove("__diting_resource_type");
+    let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
+    if fetch_rt == "Font"
+        && !custom_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))
+    {
+        custom_headers.insert("Sec-Fetch-Dest".to_string(), "font".to_string());
+    }
     let sw_initial_hop: Option<(String, u16, String, String)> = custom_headers
         .remove("__diting_sw_hop")
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -553,7 +562,7 @@ pub(crate) async fn op_fetch_url_body(
         match pause_initial_hop(
             tx,
             &row_id,
-            "Fetch",
+            fetch_rt,
             &page_origin,
             &mut url,
             &mut method,
@@ -671,7 +680,7 @@ pub(crate) async fn op_fetch_url_body(
         live_stream: None,
         intercept_tx,
         intercept_row_id: intercept_row_id.clone(),
-        intercept_resource_type: "Fetch".to_string(),
+        intercept_resource_type: fetch_rt.to_string(),
         sw_initial_hop,
     };
 
@@ -694,7 +703,7 @@ pub(crate) async fn op_fetch_url_body(
                 method: ev.method.clone(),
                 headers: ev.request_headers.clone(),
                 post_data: None,
-                resource_type: "Fetch".to_string(),
+                resource_type: fetch_rt.to_string(),
                 request_id: intercept_row_id.clone().unwrap_or_default(),
                 response_status: Some(401),
                 response_headers: Some(ev.response_headers.clone()),
@@ -730,7 +739,7 @@ pub(crate) async fn op_fetch_url_body(
                 method: ev.method.clone(),
                 headers: ev.request_headers.clone(),
                 post_data: None,
-                resource_type: "Fetch".to_string(),
+                resource_type: fetch_rt.to_string(),
                 request_id: intercept_row_id.clone().unwrap_or_default(),
                 response_status: Some(ev.status),
                 response_headers: Some(ev.response_headers.clone()),

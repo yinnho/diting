@@ -157,12 +157,32 @@ pub(super) unsafe extern "C" fn cb_svg_root_one(info: *const FunctionCallbackInf
 
 pub(super) unsafe extern "C" fn cb_svg_root_noop(_: *const FunctionCallbackInfo) {}
 
+fn is_real_svg_svg_element(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
+    let nid_k = v8::String::new(scope, "_nid").unwrap();
+    if !this.has_own_property(scope, nid_k.into()).unwrap_or(false) {
+        return false;
+    }
+    let ln = get_prop(scope, this, "localName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope));
+    let ns = get_prop(scope, this, "namespaceURI")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope));
+    ln.as_deref() == Some("svg") && ns.as_deref() == Some("http://www.w3.org/2000/svg")
+}
+
 pub(super) unsafe extern "C" fn cb_svg_root_factory(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !is_real_svg_svg_element(scope, args.this()) {
+        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    }
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let obj = match kind {

@@ -74,6 +74,7 @@ pub(crate) fn build_paused_headers(
     for (k, v) in custom_headers {
         if k == "__diting_body_b64"
             || k == "__diting_preload_dest"
+            || k == "__diting_resource_type"
             || k == "__diting_sync_timeout_ms"
             || k == "__diting_sw_hop"
         {

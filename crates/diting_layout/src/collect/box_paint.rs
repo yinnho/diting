@@ -234,7 +234,58 @@ pub(super) fn paint_replaced(
         .flatten()
         .unwrap_or(false);
     if is_svg {
-        let render = std::sync::Arc::new(svg::compile_svg(tree, styles, *dom_id));
+        let root_zoom = styles
+            .get(dom_id)
+            .map(|s| s.zoom_accum)
+            .filter(|z| z.is_finite() && *z > 0.0)
+            .unwrap_or(1.0);
+        let xf_scale = if prebake {
+            (child_xf.a.abs() * child_xf.d.abs()).sqrt()
+        } else {
+            1.0
+        };
+        let user_scale = root_zoom * xf_scale;
+        let vp_unzoomed = (rect.width / root_zoom, rect.height / root_zoom);
+        let render = std::sync::Arc::new(svg::compile_svg_with_fonts(
+            tree,
+            styles,
+            fonts,
+            *dom_id,
+            user_scale,
+            vp_unzoomed,
+        ));
+        // Publish SVG descendant bounding boxes into layout rects so JS
+        // getBoundingClientRect() / getClientRects() / Range.getClientRects()
+        // see real SVG object geometry in document coordinates.
+        let (s, vbx, vby, ox, oy) = match render.view_box {
+            Some((vx, vy, vw, vh)) if vw > 0.0 && vh > 0.0 => {
+                let s = (bg_rect.width / vw).min(bg_rect.height / vh);
+                (
+                    s,
+                    vx,
+                    vy,
+                    bg_rect.x + (bg_rect.width - vw * s) / 2.0,
+                    bg_rect.y + (bg_rect.height - vh * s) / 2.0,
+                )
+            }
+            _ => (render.user_scale, 0.0, 0.0, bg_rect.x, bg_rect.y),
+        };
+        for &(cid, [ux, uy, uw, uh]) in &render.node_boxes {
+            let local_r = Rect {
+                x: ox + (ux - vbx) * s,
+                y: oy + (uy - vby) * s,
+                width: uw * s,
+                height: uh * s,
+            };
+            let screen_r = if prebake {
+                local_r
+            } else {
+                child_xf.map_rect(local_r)
+            };
+            out.rects.insert(cid, screen_r);
+            out.local_geom
+                .insert(cid, (screen_r, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        }
         out.items.push(PaintItem::Svg {
             rect: bg_rect,
             render,

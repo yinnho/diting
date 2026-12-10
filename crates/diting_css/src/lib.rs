@@ -35,6 +35,7 @@ mod apply_layout;
 mod apply_visual;
 mod cascade;
 mod computed;
+pub mod font_face;
 mod font_shorthand;
 mod geom;
 mod grid_areas;
@@ -56,6 +57,9 @@ pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed
 use apply_decl::{apply_one, css_wide_copy_field};
 pub use cascade::{cascade_element, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT};
 pub use computed::ComputedStyle;
+pub use font_face::{
+    parse_font_face_rules, parse_font_face_sources, CssFontFaceRule, FontFaceSource,
+};
 #[cfg(test)]
 use font_shorthand::parse_font_shorthand;
 /// Test convenience: a calc body with no percentage base — what the 22
@@ -89,10 +93,11 @@ pub use style_kw::{
     align_content_css, align_mode_css, append_origin_z, column_count_css, column_width_css,
     deco_line_css, deco_style_css, deco_thick_css, justify_mode_css, outline_px_css,
     outline_style_css, overflow_name, AlignContentMode, AlignMode, BorderCollapse, BorderStyle,
-    BoxSizing, ClearSide, ContentVisibility, DecoStyle, DecoThick, Display, FlexDirection,
-    FlexWrapMode, FloatSide, GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit,
-    ObjectPositionPart, OutlineStyle, Overflow, PositionMode, TableLayout, TextDecorations,
-    TextOverflow, TrackSize, VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace,
+    BoxSizing, ClearSide, ColumnSpan, ContentVisibility, DecoStyle, DecoThick, Display,
+    FlexDirection, FlexWrapMode, FloatSide, FontStyle, FontVariantEmoji, FontVariantPosition,
+    GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle,
+    Overflow, OverflowWrap, PositionMode, TableLayout, TextDecorations, TextOverflow, TrackSize,
+    VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;

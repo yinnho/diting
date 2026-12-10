@@ -100,6 +100,16 @@ pub(crate) fn build_flow_column(
                 // stays Left here too.
                 let run_ellipsis = false;
                 let run_clamp = None;
+                let tokens = std::cell::RefCell::new(None);
+                if crate::web_fonts::has_active_web_fonts() {
+                    if let Some(target_node) = clip.or_else(|| pending.first().copied()) {
+                        crate::web_fonts::with_node_web_font(tree, target_node, styles, || {
+                            let _ = crate::text_run::run_tokens(
+                                &text, *fs, *bold, fonts, *mono, *wsp, run_ws, &tokens, *sc, *han,
+                            );
+                        });
+                    }
+                }
                 if let Ok(leaf) = taffy_tree.new_leaf_with_context(
                     float_flow::run_style(),
                     TextLeaf::Run {
@@ -117,7 +127,7 @@ pub(crate) fn build_flow_column(
                         align: TextAlign::Left,
                         ellipsis: run_ellipsis,
                         line_clamp: run_clamp,
-                        tokens: std::cell::RefCell::new(None),
+                        tokens,
                         small_caps: *sc,
                         han: *han,
                         clip_src: clip,
@@ -141,10 +151,21 @@ pub(crate) fn build_flow_column(
         for seg in segs {
             match seg {
                 RunSeg::Text(text, fs, bold, color, lh, deco, vs, mono, wsp, _, sc, han) => {
-                    text_src::set_cur(pending_it.next());
-                    leaves.extend(build_word_leaves(
-                        &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts, taffy_tree,
-                    ));
+                    let node_opt = pending_it.next();
+                    text_src::set_cur(node_opt);
+                    if let Some(target_node) = node_opt {
+                        crate::web_fonts::with_node_web_font(tree, target_node, styles, || {
+                            leaves.extend(build_word_leaves(
+                                &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts,
+                                taffy_tree,
+                            ));
+                        });
+                    } else {
+                        leaves.extend(build_word_leaves(
+                            &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts,
+                            taffy_tree,
+                        ));
+                    }
                     text_src::set_cur(None);
                 }
                 RunSeg::Nodes(nodes) => leaves.extend(nodes),

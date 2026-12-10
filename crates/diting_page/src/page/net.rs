@@ -517,12 +517,19 @@ impl Page {
         };
         for ev in events {
             self.network_seq += 1;
+            let resource_type = if ev.request_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("font")
+            }) {
+                "Font".to_string()
+            } else {
+                "Fetch".to_string()
+            };
             self.network_events.push(NetworkEvent {
                 seq: self.network_seq,
                 request_id: ev.request_id,
                 url: ev.url,
                 method: ev.method,
-                resource_type: "Fetch".to_string(),
+                resource_type,
                 // Stamped at drain time with the generation then current:
                 // rows the live realm issued get its epoch, and the drain
                 // at the top of navigate_single (before the epoch bump)
