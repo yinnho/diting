@@ -399,7 +399,7 @@ fn navigate_form_submit(
         return;
     }
 
-    let mut pairs = Vec::new();
+    let mut raw_pairs: Vec<(String, String)> = Vec::new();
     for i in 0..flen {
         let Some(f) = fields
             .get_index(scope, i)
@@ -438,13 +438,55 @@ fn navigate_form_submit(
             }
         }
         let val = read_control_val(scope, f, &tag);
-        pairs.push(format!(
-            "{}={}",
-            form_url_encode(&name),
-            form_url_encode(&val)
-        ));
+        raw_pairs.push((name, val));
     }
-    let encoded = pairs.join("&");
+    if method == "POST" && enctype == "text/plain" {
+        let normalize_crlf = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            let bytes = s.as_bytes();
+            let mut idx = 0;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\r' {
+                    out.push_str("\r\n");
+                    if idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                } else if bytes[idx] == b'\n' {
+                    out.push_str("\r\n");
+                    idx += 1;
+                } else {
+                    let ch = s[idx..].chars().next().unwrap();
+                    out.push(ch);
+                    idx += ch.len_utf8();
+                }
+            }
+            out
+        };
+        let mut plain_body = String::new();
+        for (name, val) in &raw_pairs {
+            plain_body.push_str(&normalize_crlf(name));
+            plain_body.push('=');
+            plain_body.push_str(&normalize_crlf(val));
+            plain_body.push_str("\r\n");
+        }
+        let tu = v8_str(scope, &target_url);
+        let md = v8_str(scope, "POST_TEXT_PLAIN");
+        let bd = v8_str(scope, &plain_body);
+        let _ = call_method(
+            scope,
+            ops,
+            "op_navigate",
+            &[tu.into(), md.into(), bd.into()],
+        );
+        return;
+    }
+    let encoded = raw_pairs
+        .iter()
+        .map(|(name, val)| format!("{}={}", form_url_encode(name), form_url_encode(val)))
+        .collect::<Vec<_>>()
+        .join("&");
     if method == "POST" {
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST");

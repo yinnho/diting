@@ -664,6 +664,11 @@ impl Page {
                 e.to_string(),
                 e.failure(),
             );
+            if (method == "POST" || method == "POST_TEXT_PLAIN") && !body.is_empty() {
+                if let Some(row) = self.network_events.last_mut() {
+                    row.post_data = Some(body.to_string());
+                }
+            }
             let failed_hops = self.http_client.take_last_failed_redirects();
             if let Some(last_url) = failed_hops.last().map(|h| h.url.clone()) {
                 self.fill_redirect_trail(last_url, failed_hops);

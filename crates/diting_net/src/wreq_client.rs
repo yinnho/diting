@@ -1121,6 +1121,13 @@ impl StealthHttpClient {
                 &mut redirects,
                 &mut redirect_hops,
             )? {
+                if let Some(hop) = redirect_hops.last_mut() {
+                    hop.request_method = Some(method.as_str().to_string());
+                    hop.request_headers = Some(wire_headers.clone());
+                    hop.request_post_data = body
+                        .filter(|b| !b.is_empty())
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
+                }
                 tracing::info!("stealth redirect {} -> {}", current_url, redirect.next_url);
                 redirect_pinned_proxy |= actual_via_proxy;
                 current_url = redirect.next_url;

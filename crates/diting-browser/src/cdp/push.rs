@@ -47,14 +47,52 @@ pub(super) async fn follow(
                         // The same order a `Page.navigate` answers in: the
                         // new loader first, then the requests it carried,
                         // then the navigation.
+                        let committed_new_doc = nav.landed.is_some() || nav.error_doc.is_some();
                         if let Some(page) = hub_guard.pages.get_mut(&target) {
-                            page.loader += 1;
+                            let pfx = page.target_id[..page.target_id.len().min(8)].to_string();
+                            let pre_announced_next_loader = page
+                                .announced
+                                .contains(&format!("{pfx}-ldr{}", page.loader + 1));
+                            if committed_new_doc || pre_announced_next_loader {
+                                page.loader += 1;
+                            }
+                            if committed_new_doc {
+                                page.deferred_load_loader = None;
+                            }
                             if let Some((url, title)) = &nav.landed {
                                 page.url = url.clone();
+                                page.unreachable_url = None;
                                 page.title = title.clone();
+                                super::remember_doc_rows(page, &nav.rows);
+                                target::renew_worlds(page);
+                                page.v8_inspector = None;
+                            } else if let Some((unreachable, err_text)) = &nav.error_doc {
+                                page.url = "chrome-error://chromewebdata/".to_string();
+                                page.unreachable_url = Some(unreachable.clone());
+                                page.title = format!("Error: {err_text}");
+                                super::remember_doc_rows(page, &nav.rows);
+                                target::renew_worlds(page);
+                                page.v8_inspector = None;
+                            } else if pre_announced_next_loader {
+                                if let Some(doc_row) = nav
+                                    .rows
+                                    .iter()
+                                    .rev()
+                                    .find(|r| r.resource_type == "Document")
+                                {
+                                    let loader = super::loader_of(page);
+                                    page.doc_rows.insert(loader, doc_row.request_id.clone());
+                                }
                             }
-                            super::remember_doc_rows(page, &nav.rows);
-                            target::renew_worlds(page);
+                        }
+                        if committed_new_doc {
+                            for slot in hub_guard.sessions.values_mut() {
+                                if slot.on(&target) {
+                                    slot.dom_doc_published = false;
+                                    slot.dom_gen += 1;
+                                    slot.dom_breakpoints.clear();
+                                }
+                            }
                         }
                         let page = &hub_guard.pages[&target];
                         // A history step is served from where the browser kept
@@ -64,6 +102,8 @@ pub(super) async fn follow(
                         }
                         if nav.landed.is_some() {
                             target::nav_events(&hub_guard, page, 0, &mut out);
+                        } else if nav.error_doc.is_some() {
+                            super::navigation::error_doc_events(&hub_guard, page, 0, &mut out);
                         }
                     }
                     SessionEvent::SameDocument { url, kind } => {
@@ -122,6 +162,8 @@ pub(super) async fn follow(
                                     post_data: None,
                                     resource_type: req_type,
                                     request_id: req_id,
+                                    initial_url: None,
+                                    redirect_hops: Vec::new(),
                                     response_status: None,
                                     response_headers: None,
                                     response_body: None,

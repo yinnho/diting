@@ -25,8 +25,8 @@ pub use doc_intercept::map_intercept_fail;
 pub use metadata::ResourceType;
 use metadata::{metadata_for, FetchMetadata};
 pub use observer::{
-    CallbackRegistry, InterceptResolution, InterceptedRequest, RequestCallback, RequestInfo,
-    ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    CallbackRegistry, InterceptResolution, InterceptedRequest, RedirectHop, RequestCallback,
+    RequestInfo, ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 
 use policy::custom_cert_store_requested;
@@ -56,18 +56,6 @@ pub const INTERNATIONAL_LANGUAGE: &str = "en-US,en;q=0.9";
 /// over both at the call sites.
 pub fn wants_international_language(url: &str, via_proxy: bool) -> bool {
     via_proxy || diting_env::env_knobs::en_variant_language(url)
-}
-
-/// One hop a redirected request followed: the Location target and the 3xx
-/// status that sent it there. Network rows keep the REQUESTED url in
-/// `url` (#203: a taobao submit bounced to error.taobao.com used to read
-/// as "never issued" because the failure row carried only the final
-/// target), so the hop list is the only place the wander is visible.
-#[derive(Debug, Clone)]
-pub struct RedirectHop {
-    pub url: String,
-    pub status: u16,
-    pub headers: HashMap<String, String>,
 }
 
 /// A script-initiated fetch()/XHR currently flying (one entry per redirect
@@ -216,7 +204,15 @@ impl Response {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(&name.to_lowercase()).map(|s| s.as_str())
+        self.headers
+            .get(&name.to_lowercase())
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })
+            .map(|s| s.as_str())
     }
 
     pub fn content_type(&self) -> Option<&str> {
@@ -1326,6 +1322,13 @@ impl HttpClient {
                 &mut redirects,
                 &mut redirect_hops,
             )? {
+                if let Some(hop) = redirect_hops.last_mut() {
+                    hop.request_method = Some(method.as_str().to_string());
+                    hop.request_headers = Some(wire_headers.clone());
+                    hop.request_post_data = send_body
+                        .filter(|b| !b.is_empty())
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
+                }
                 redirect_pinned_proxy |= actual_via_proxy;
                 current_url = redirect.next_url;
                 if redirect.downgrade_to_get {

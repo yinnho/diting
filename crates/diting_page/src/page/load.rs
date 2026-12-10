@@ -898,6 +898,8 @@ impl super::Page {
                         post_data: None,
                         resource_type: "Document".to_string(),
                         request_id: intercept_row_id.to_string(),
+                        initial_url: None,
+                        redirect_hops: Vec::new(),
                         response_status: Some(407),
                         response_headers: Some(auth_headers),
                         response_body: None,

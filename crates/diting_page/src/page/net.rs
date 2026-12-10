@@ -827,6 +827,8 @@ impl Page {
                     post_data: body.clone(),
                     resource_type: "Document".to_string(),
                     request_id: doc_intercept_id.clone(),
+                    initial_url: None,
+                    redirect_hops: Vec::new(),
                     response_status: None,
                     response_headers: None,
                     response_body: None,

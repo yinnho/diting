@@ -124,6 +124,9 @@ pub enum SameDocumentKind {
 pub struct PageNavigation {
     /// Where the page is now; `None` when the navigation failed.
     pub landed: Option<(String, String)>,
+    /// `(unreachable_url, error_text)` when an HTTP(S) navigation failed and
+    /// committed `chrome-error://chromewebdata/`.
+    pub error_doc: Option<(String, String)>,
     /// The page stepped through its session history, so a browser serves
     /// the document from where it was kept and requests nothing.
     pub history: bool,

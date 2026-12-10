@@ -31,6 +31,8 @@ mod session;
 mod wave6_p0;
 #[cfg(test)]
 mod wave6_p0_debugger;
+#[cfg(test)]
+mod wave6_p1;
 
 use std::time::Duration;
 

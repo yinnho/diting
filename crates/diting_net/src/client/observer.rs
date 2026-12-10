@@ -37,6 +37,18 @@ pub enum InterceptResolution {
     },
 }
 
+/// One hop a redirected request followed: the Location target and the 3xx
+/// status that sent it there, plus optional per-hop outbound request metadata.
+#[derive(Debug, Clone, Default)]
+pub struct RedirectHop {
+    pub url: String,
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub request_method: Option<String>,
+    pub request_headers: Option<HashMap<String, String>>,
+    pub request_post_data: Option<String>,
+}
+
 /// A paused request surfaced to the interception channel (CDP
 /// `Fetch.requestPaused` / `Fetch.authRequired` shape). The resolver answers
 /// with an `InterceptResolution`. Field readers are the CDP layer, which
@@ -60,6 +72,8 @@ pub struct InterceptedRequest {
     /// is impossible. Document pauses leave it empty too: a document's
     /// wire id is its loader's, which the CDP layer numbers itself.
     pub request_id: String,
+    pub initial_url: Option<String>,
+    pub redirect_hops: Vec<RedirectHop>,
     /// Present for Response-stage pauses (and 401 auth challenges when
     /// `response_body` is `None`).
     pub response_status: Option<u16>,
@@ -244,6 +258,8 @@ impl CallbackRegistry {
             post_data,
             resource_type: resource_type.as_str().to_string(),
             request_id,
+            initial_url: None,
+            redirect_hops: Vec::new(),
             response_status: None,
             response_headers: None,
             response_body: None,

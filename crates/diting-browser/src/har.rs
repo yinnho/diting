@@ -593,6 +593,7 @@ mod tests {
             url: "https://error.example.com/error.aspx".to_string(),
             status: 302,
             headers: Default::default(),
+            ..Default::default()
         }];
         let rows = compact_events(
             &[
@@ -653,6 +654,7 @@ mod tests {
             url: "https://error.example.com/error.aspx".to_string(),
             status: 302,
             headers: Default::default(),
+            ..Default::default()
         }];
         let log = har_log(
             "t",

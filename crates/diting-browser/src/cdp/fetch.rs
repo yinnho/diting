@@ -705,7 +705,7 @@ fn drain(
                 "request": {
                     "url": request.url,
                     "method": request.method,
-                    "headers": request.headers,
+                    "headers": super::network_events::browser_visible_request_headers(&request.headers),
                 },
                 "frameId": target,
                 "resourceType": fetch_resource_type,
@@ -721,10 +721,13 @@ fn drain(
                     paused["responseHeaders"] = Value::Array(list);
                 }
             }
-            if let Some(body) = &request.post_data {
+            if let Some(body) = request.post_data.as_ref().filter(|b| !b.is_empty()) {
                 use base64::Engine as _;
-                paused["request"]["postData"] =
-                    json!(base64::engine::general_purpose::STANDARD.encode(body));
+                let text = String::from_utf8_lossy(body);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(body);
+                paused["request"]["hasPostData"] = json!(true);
+                paused["request"]["postData"] = json!(text);
+                paused["request"]["postDataEntries"] = json!([{ "bytes": b64 }]);
             }
             let mut out = Out::default();
             {
@@ -740,21 +743,17 @@ fn drain(
                     });
                     continue;
                 }
-                // Playwright routes a pause only once it can pair it with the
-                // request's `Network.requestWillBeSent` (`networkId` is the
-                // key) — a pause without one is auto-continued, unrouted. The
-                // row that will carry this request is written when the fetch
-                // *lands*, which the pause itself blocks, so the pairing frame
-                // cannot come from the row: it is told here, ahead of the
-                // pause, in the shape `network_frames` would use, and the row
-                // later skips its own copy (its wire id sits in `announced`).
-                // A document's wire id is its loader's — the loader of the
-                // navigation in flight is the page's next, since it numbers
-                // when the navigation completes.
-                let page = &hub.pages[&target];
-                if !page.extra_headers.is_empty() {
+                let page_extra = hub.pages[&target].extra_headers.clone();
+                let merge_extra = |hdrs: &mut HashMap<String, String>| {
+                    for (k, v) in &page_extra {
+                        if !hdrs.keys().any(|ek| ek.eq_ignore_ascii_case(k)) {
+                            hdrs.insert(k.clone(), v.clone());
+                        }
+                    }
+                };
+                if !page_extra.is_empty() {
                     if let Some(hdrs) = paused["request"]["headers"].as_object_mut() {
-                        for (k, v) in &page.extra_headers {
+                        for (k, v) in &page_extra {
                             let exists = hdrs.keys().any(|ek| ek.eq_ignore_ascii_case(k));
                             if !exists {
                                 hdrs.insert(k.clone(), json!(v));
@@ -762,9 +761,13 @@ fn drain(
                         }
                     }
                 }
-                let pfx = &page.target_id[..page.target_id.len().min(8)];
+                let (pfx, next_loader, cur_loader, document_url) = {
+                    let page = &hub.pages[&target];
+                    let pfx = page.target_id[..page.target_id.len().min(8)].to_string();
+                    (pfx, page.loader + 1, page.loader, page.url.clone())
+                };
                 let network_id = if resource_type == "Document" {
-                    format!("{pfx}-ldr{}", page.loader + 1)
+                    format!("{pfx}-ldr{next_loader}")
                 } else {
                     engine_row_id.clone()
                 };
@@ -783,51 +786,16 @@ fn drain(
                     } else if resource_type == "Document" {
                         network_id.clone()
                     } else {
-                        format!("{pfx}-ldr{}", page.loader)
+                        format!("{pfx}-ldr{cur_loader}")
                     };
-                    let document_url = page.url.clone();
                     let initiator = match resource_type.as_str() {
                         "Fetch" | "XHR" => {
                             json!({ "type": "script", "stack": { "callFrames": [] } })
                         }
                         _ => json!({ "type": "other" }),
                     };
-                    let mut will_be_sent = json!({
-                        "requestId": network_id,
-                        "loaderId": loader,
-                        "documentURL": document_url,
-                        "request": paused["request"].clone(),
-                        "timestamp": now,
-                        "wallTime": now,
-                        "initiator": initiator,
-                        "redirectHasExtraInfo": false,
-                        "type": resource_type,
-                        "hasUserGesture": false,
-                    });
-                    if !to_worker {
-                        will_be_sent["frameId"] = json!(target);
-                    }
-                    if let Some(req) = will_be_sent["request"].as_object_mut() {
-                        req.insert("initialPriority".to_string(), json!("High"));
-                        req.insert(
-                            "referrerPolicy".to_string(),
-                            json!("strict-origin-when-cross-origin"),
-                        );
-                        req.insert("mixedContentType".to_string(), json!("none"));
-                    }
                     paused["networkId"] = json!(network_id);
-                    let page = hub.pages.get_mut(&target).expect("checked above");
-                    let already_announced = !page.announced.insert(network_id.clone());
-                    if !already_announced {
-                        page.announced_order.push_back(network_id.clone());
-                        while page.announced_order.len() > 1024 {
-                            if let Some(oldest) = page.announced_order.pop_front() {
-                                page.announced.remove(&oldest);
-                                page.request_extra_announced.remove(&oldest);
-                                page.response_extra_announced.remove(&oldest);
-                            }
-                        }
-                    }
+
                     let net_sessions: Vec<(u64, Option<String>)> = if to_worker {
                         worker_net_sessions.clone()
                     } else {
@@ -837,7 +805,211 @@ fn drain(
                             .map(|slot| (slot.client, hub.level(Some(&slot.id))))
                             .collect()
                     };
-                    if !already_announced {
+                    let extra_net_sessions: Vec<(u64, Option<String>)> = if to_worker {
+                        worker_net_sessions
+                    } else {
+                        hub.sessions
+                            .values()
+                            .filter(|slot| slot.on(&target) && slot.network_on)
+                            .map(|slot| (slot.client, hub.level(Some(&slot.id))))
+                            .collect()
+                    };
+
+                    let (mut sent_req_hops, mut sent_req_extra_hops, mut sent_resp_extra_hops) = {
+                        let page = hub.pages.get_mut(&target).expect("checked above");
+                        if page.announced.insert(network_id.clone()) {
+                            page.announced_order.push_back(network_id.clone());
+                            while page.announced_order.len() > 1024 {
+                                if let Some(oldest) = page.announced_order.pop_front() {
+                                    page.announced.remove(&oldest);
+                                    page.request_extra_announced.remove(&oldest);
+                                    page.response_extra_announced.remove(&oldest);
+                                    page.announced_req_hops.remove(&oldest);
+                                    page.announced_req_extra_hops.remove(&oldest);
+                                    page.announced_resp_extra_hops.remove(&oldest);
+                                }
+                            }
+                        }
+                        (
+                            page.announced_req_hops
+                                .get(&network_id)
+                                .copied()
+                                .unwrap_or(0),
+                            page.announced_req_extra_hops
+                                .get(&network_id)
+                                .copied()
+                                .unwrap_or(0),
+                            page.announced_resp_extra_hops
+                                .get(&network_id)
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                    };
+
+                    let prior_hops = &request.redirect_hops;
+                    let cur_hop_idx = prior_hops.len();
+                    let initial_hop_url = request
+                        .initial_url
+                        .as_deref()
+                        .unwrap_or(request.url.as_str());
+                    let build_redirect_resp = |hop_i: usize| -> Option<Value> {
+                        if hop_i == 0 {
+                            return None;
+                        }
+                        let prev = &prior_hops[hop_i - 1];
+                        let from_url = if hop_i == 1 {
+                            initial_hop_url
+                        } else {
+                            prior_hops[hop_i - 2].url.as_str()
+                        };
+                        Some(json!({
+                            "url": from_url,
+                            "status": prev.status,
+                            "statusText": "",
+                            "headers": super::network_events::headers(&prev.headers),
+                            "mimeType": "",
+                            "charset": "",
+                            "fromDiskCache": false,
+                            "fromServiceWorker": false,
+                            "fromPrefetchCache": false,
+                            "connectionReused": false,
+                            "connectionId": 0,
+                            "encodedDataLength": 0,
+                            "securityState": "unknown",
+                        }))
+                    };
+
+                    // 1. Emit any unannounced prior redirect hops `0..cur_hop_idx`.
+                    for i in 0..cur_hop_idx {
+                        let hop_url = if i == 0 {
+                            initial_hop_url
+                        } else {
+                            prior_hops[i - 1].url.as_str()
+                        };
+                        let hop_method = prior_hops[i].request_method.as_deref().unwrap_or("GET");
+                        let mut hop_hdrs =
+                            prior_hops[i].request_headers.clone().unwrap_or_default();
+                        merge_extra(&mut hop_hdrs);
+                        let hop_pd = prior_hops[i].request_post_data.as_deref();
+
+                        if sent_req_hops < i + 1 {
+                            let mut req_obj = json!({
+                                "url": hop_url,
+                                "method": hop_method,
+                                "headers": super::network_events::browser_visible_request_headers(&hop_hdrs),
+                                "initialPriority": "High",
+                                "referrerPolicy": "strict-origin-when-cross-origin",
+                                "mixedContentType": "none",
+                            });
+                            if !hop_method.eq_ignore_ascii_case("GET")
+                                && !hop_method.eq_ignore_ascii_case("HEAD")
+                            {
+                                if let Some(pd) = hop_pd.filter(|s| !s.is_empty()) {
+                                    req_obj["hasPostData"] = json!(true);
+                                    req_obj["postData"] = json!(pd);
+                                }
+                            }
+                            let redirect_resp = build_redirect_resp(i);
+                            let mut wbs = json!({
+                                "requestId": network_id,
+                                "loaderId": loader,
+                                "documentURL": document_url,
+                                "request": req_obj,
+                                "timestamp": now,
+                                "wallTime": now,
+                                "initiator": initiator,
+                                "redirectHasExtraInfo": redirect_resp.is_some(),
+                                "type": resource_type,
+                                "hasUserGesture": false,
+                            });
+                            if !to_worker {
+                                wbs["frameId"] = json!(target);
+                            }
+                            if let Some(rr) = redirect_resp {
+                                wbs["redirectResponse"] = rr;
+                            }
+                            for (client, level) in &net_sessions {
+                                deliver(
+                                    &hub,
+                                    &mut out,
+                                    0,
+                                    (*client, level.clone()),
+                                    "Network.requestWillBeSent",
+                                    wbs.clone(),
+                                );
+                            }
+                            sent_req_hops = i + 1;
+                        }
+                        if !extra_net_sessions.is_empty() && sent_req_extra_hops < i + 1 {
+                            let page = &hub.pages[&target];
+                            let req_extra = json!({
+                                "requestId": network_id,
+                                "associatedCookies": super::network_events::associated_cookies_json(&hub, page, hop_url),
+                                "headers": super::network_events::extra_request_headers(hop_url, &hop_hdrs, true),
+                            });
+                            for (client, level) in &extra_net_sessions {
+                                deliver(
+                                    &hub,
+                                    &mut out,
+                                    0,
+                                    (*client, level.clone()),
+                                    "Network.requestWillBeSentExtraInfo",
+                                    req_extra.clone(),
+                                );
+                            }
+                            sent_req_extra_hops = i + 1;
+                        }
+                        if !extra_net_sessions.is_empty() && sent_resp_extra_hops < i + 1 {
+                            let resp_extra = json!({
+                                "requestId": network_id,
+                                "blockedCookies": [],
+                                "headers": super::network_events::headers(&prior_hops[i].headers),
+                                "statusCode": prior_hops[i].status,
+                                "resourceIPAddressSpace": "Local",
+                            });
+                            for (client, level) in &extra_net_sessions {
+                                deliver(
+                                    &hub,
+                                    &mut out,
+                                    0,
+                                    (*client, level.clone()),
+                                    "Network.responseReceivedExtraInfo",
+                                    resp_extra.clone(),
+                                );
+                            }
+                            sent_resp_extra_hops = i + 1;
+                        }
+                    }
+
+                    // 2. Emit current hop `cur_hop_idx`'s `Network.requestWillBeSent` (and ExtraInfo at Response stage).
+                    if sent_req_hops < cur_hop_idx + 1 {
+                        let redirect_resp = build_redirect_resp(cur_hop_idx);
+                        let mut will_be_sent = json!({
+                            "requestId": network_id,
+                            "loaderId": loader,
+                            "documentURL": document_url,
+                            "request": paused["request"].clone(),
+                            "timestamp": now,
+                            "wallTime": now,
+                            "initiator": initiator,
+                            "redirectHasExtraInfo": redirect_resp.is_some(),
+                            "type": resource_type,
+                            "hasUserGesture": false,
+                        });
+                        if !to_worker {
+                            will_be_sent["frameId"] = json!(target);
+                        }
+                        if let Some(rr) = redirect_resp {
+                            will_be_sent["redirectResponse"] = rr;
+                        }
+                        if let Some(req) = will_be_sent["request"].as_object_mut() {
+                            req.insert("initialPriority".to_string(), json!("High"));
+                            req.insert(
+                                "referrerPolicy".to_string(),
+                                json!("strict-origin-when-cross-origin"),
+                            );
+                            req.insert("mixedContentType".to_string(), json!("none"));
+                        }
                         for (client, level) in &net_sessions {
                             deliver(
                                 &hub,
@@ -848,79 +1020,74 @@ fn drain(
                                 will_be_sent.clone(),
                             );
                         }
+                        sent_req_hops = cur_hop_idx + 1;
                     }
-                    if is_response_stage {
-                        let extra_net_sessions: Vec<(u64, Option<String>)> = if to_worker {
-                            worker_net_sessions
-                        } else {
-                            hub.sessions
-                                .values()
-                                .filter(|slot| slot.on(&target) && slot.network_on)
-                                .map(|slot| (slot.client, hub.level(Some(&slot.id))))
-                                .collect()
-                        };
-                        if !extra_net_sessions.is_empty() {
-                            let (emit_req_extra, emit_resp_extra) = {
-                                let page = hub.pages.get_mut(&target).expect("checked above");
-                                (
-                                    page.request_extra_announced.insert(network_id.clone()),
-                                    page.response_extra_announced.insert(network_id.clone()),
-                                )
-                            };
+
+                    if is_response_stage && !extra_net_sessions.is_empty() {
+                        let mut cur_hdrs = request.headers.clone();
+                        merge_extra(&mut cur_hdrs);
+                        if sent_req_extra_hops < cur_hop_idx + 1 {
                             let page = &hub.pages[&target];
-                            if emit_req_extra {
-                                let extra_headers = super::network_events::extra_request_headers(
-                                    &request.url,
-                                    &request.headers,
-                                    true,
-                                );
-                                let assoc_cookies = super::network_events::associated_cookies_json(
+                            let req_extra = json!({
+                                "requestId": network_id,
+                                "associatedCookies": super::network_events::associated_cookies_json(&hub, page, &request.url),
+                                "headers": super::network_events::extra_request_headers(&request.url, &cur_hdrs, true),
+                            });
+                            for (client, level) in &extra_net_sessions {
+                                deliver(
                                     &hub,
-                                    page,
-                                    &request.url,
+                                    &mut out,
+                                    0,
+                                    (*client, level.clone()),
+                                    "Network.requestWillBeSentExtraInfo",
+                                    req_extra.clone(),
                                 );
-                                let req_extra = json!({
-                                    "requestId": network_id,
-                                    "associatedCookies": assoc_cookies,
-                                    "headers": extra_headers,
-                                });
-                                for (client, level) in &extra_net_sessions {
-                                    deliver(
-                                        &hub,
-                                        &mut out,
-                                        0,
-                                        (*client, level.clone()),
-                                        "Network.requestWillBeSentExtraInfo",
-                                        req_extra.clone(),
-                                    );
-                                }
                             }
-                            if emit_resp_extra {
-                                let resp_headers = request
-                                    .response_headers
-                                    .as_ref()
-                                    .map(super::network_events::headers)
-                                    .unwrap_or_else(|| json!({}));
-                                let resp_extra = json!({
-                                    "requestId": network_id,
-                                    "blockedCookies": [],
-                                    "headers": resp_headers,
-                                    "statusCode": request.response_status.unwrap_or(200),
-                                    "resourceIPAddressSpace": "Local",
-                                });
-                                for (client, level) in &extra_net_sessions {
-                                    deliver(
-                                        &hub,
-                                        &mut out,
-                                        0,
-                                        (*client, level.clone()),
-                                        "Network.responseReceivedExtraInfo",
-                                        resp_extra.clone(),
-                                    );
-                                }
+                            sent_req_extra_hops = cur_hop_idx + 1;
+                        }
+                        if sent_resp_extra_hops < cur_hop_idx + 1 {
+                            let resp_headers = request
+                                .response_headers
+                                .as_ref()
+                                .map(super::network_events::headers)
+                                .unwrap_or_else(|| json!({}));
+                            let resp_extra = json!({
+                                "requestId": network_id,
+                                "blockedCookies": [],
+                                "headers": resp_headers,
+                                "statusCode": request.response_status.unwrap_or(200),
+                                "resourceIPAddressSpace": "Local",
+                            });
+                            for (client, level) in &extra_net_sessions {
+                                deliver(
+                                    &hub,
+                                    &mut out,
+                                    0,
+                                    (*client, level.clone()),
+                                    "Network.responseReceivedExtraInfo",
+                                    resp_extra.clone(),
+                                );
                             }
+                            sent_resp_extra_hops = cur_hop_idx + 1;
                         }
                     }
+
+                    {
+                        let page = hub.pages.get_mut(&target).expect("checked above");
+                        page.announced_req_hops
+                            .insert(network_id.clone(), sent_req_hops);
+                        page.announced_req_extra_hops
+                            .insert(network_id.clone(), sent_req_extra_hops);
+                        page.announced_resp_extra_hops
+                            .insert(network_id.clone(), sent_resp_extra_hops);
+                        if sent_req_extra_hops > 0 {
+                            page.request_extra_announced.insert(network_id.clone());
+                        }
+                        if sent_resp_extra_hops > cur_hop_idx {
+                            page.response_extra_announced.insert(network_id.clone());
+                        }
+                    }
+
                     let fetch_sessions: Vec<(u64, Option<String>)> = hub
                         .sessions
                         .values()

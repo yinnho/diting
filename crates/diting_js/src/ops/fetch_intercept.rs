@@ -113,6 +113,8 @@ pub(crate) async fn pause_request_hop(
         post_data: body,
         resource_type: resource_type.to_string(),
         request_id: row_id.to_string(),
+        initial_url: None,
+        redirect_hops: Vec::new(),
         response_status: None,
         response_headers: None,
         response_body: None,
@@ -718,6 +720,7 @@ pub(crate) fn apply_sw_initial_hop(
             url: url.to_string(),
             status: *sw_status,
             headers: HashMap::from([("location".to_string(), sw_loc.clone())]),
+            ..Default::default()
         });
         hops.extend(redirect_hops.iter().cloned());
         (sw_url.clone(), sw_method.clone(), hops)

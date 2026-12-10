@@ -716,7 +716,7 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
 /// `Runtime.executionContextsCleared` -> `Page.frameNavigated` ->
 /// `Runtime.executionContextCreated` -> `Network.loadingFinished` ->
 /// `Page.domContentEventFired` -> `Page.loadEventFired` -> `Page.frameStoppedLoading`.
-fn error_doc_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
+pub(super) fn error_doc_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
     let now = now_secs();
     let loader = loader_of(page);
     let frame_id = page.target_id.as_str();

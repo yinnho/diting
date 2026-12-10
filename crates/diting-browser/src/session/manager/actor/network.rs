@@ -239,25 +239,84 @@ impl SessionActor {
             self.net_seen = last.seq;
         }
         if !downloads.is_empty() {
-            for row in rows {
-                let ev = SessionEvent::Network(Box::new(row));
-                self.console_subs.retain(|sub| sub.send(ev.clone()).is_ok());
-            }
+            let nav_ev = SessionEvent::Navigated(Box::new(PageNavigation {
+                landed: None,
+                error_doc: None,
+                history: false,
+                rows,
+            }));
+            self.console_subs
+                .retain(|sub| sub.send(nav_ev.clone()).is_ok());
             for dl in downloads {
                 let ev = SessionEvent::Download(Box::new(dl));
                 self.console_subs.retain(|sub| sub.send(ev.clone()).is_ok());
             }
             return;
         }
+        let mut error_doc = None;
         let landed = match ran {
             Ok(_) => Some((self.page.url(), self.page.inner.title())),
             Err(error) => {
                 tracing::debug!("page-started navigation failed: {error}");
+                let failure = error.failure();
+                let is_err_doc_kind = matches!(
+                    failure,
+                    NetFailure::ConnectionRefused
+                        | NetFailure::NameNotResolved
+                        | NetFailure::UnsafePort
+                        | NetFailure::ConnectionReset
+                        | NetFailure::EmptyResponse
+                        | NetFailure::ContentLengthMismatch
+                        | NetFailure::IncompleteChunkedEncoding
+                        | NetFailure::BlockedByClient
+                        | NetFailure::TimedOut
+                        | NetFailure::InternetDisconnected
+                );
+                if is_err_doc_kind {
+                    if let Some(doc_row) = rows.iter().rev().find(|r| r.resource_type == "Document")
+                    {
+                        if doc_row.url.starts_with("http://") || doc_row.url.starts_with("https://")
+                        {
+                            let unreachable = doc_row
+                                .redirects
+                                .last()
+                                .map(|h| h.url.clone())
+                                .unwrap_or_else(|| doc_row.url.clone());
+                            let err_text = match failure {
+                                NetFailure::ConnectionRefused => "net::ERR_CONNECTION_REFUSED",
+                                NetFailure::NameNotResolved => "net::ERR_NAME_NOT_RESOLVED",
+                                NetFailure::UnsafePort => "net::ERR_UNSAFE_PORT",
+                                NetFailure::ConnectionReset => "net::ERR_CONNECTION_RESET",
+                                NetFailure::EmptyResponse => "net::ERR_EMPTY_RESPONSE",
+                                NetFailure::ContentLengthMismatch => {
+                                    "net::ERR_CONTENT_LENGTH_MISMATCH"
+                                }
+                                NetFailure::IncompleteChunkedEncoding => {
+                                    "net::ERR_INCOMPLETE_CHUNKED_ENCODING"
+                                }
+                                NetFailure::BlockedByClient => "net::ERR_BLOCKED_BY_CLIENT",
+                                NetFailure::TimedOut => "net::ERR_TIMED_OUT",
+                                NetFailure::InternetDisconnected => {
+                                    "net::ERR_INTERNET_DISCONNECTED"
+                                }
+                                _ => "net::ERR_FAILED",
+                            }
+                            .to_string();
+                            self.last_nav_error = None;
+                            self.page
+                                .inner
+                                .commit_error_document(&unreachable, &err_text);
+                            self.sync_isolate_handle();
+                            error_doc = Some((unreachable, err_text));
+                        }
+                    }
+                }
                 None
             }
         };
         let event = SessionEvent::Navigated(Box::new(PageNavigation {
             landed,
+            error_doc,
             history,
             rows,
         }));

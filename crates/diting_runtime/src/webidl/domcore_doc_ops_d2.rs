@@ -286,6 +286,10 @@ unsafe extern "C" fn cb_doc_open(info: *const FunctionCallbackInfo) {
     if dom_checked(scope, global, "document_write_reset", emp.into(), None).is_none() {
         return;
     }
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let fresh_fi = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
+    let fik: Local<Name> = v8_str(scope, "_fileInputs").into();
+    let _ = global.set(scope, fik.into(), fresh_fi.into());
     let z = v8::Integer::new(scope, 0);
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_writeAnchorScript", z.into());

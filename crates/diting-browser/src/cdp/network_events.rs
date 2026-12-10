@@ -175,7 +175,9 @@ pub(super) fn headers(map: &std::collections::HashMap<String, String>) -> Value 
     )
 }
 
-fn browser_visible_request_headers(map: &std::collections::HashMap<String, String>) -> Value {
+pub(super) fn browser_visible_request_headers(
+    map: &std::collections::HashMap<String, String>,
+) -> Value {
     Value::Object(
         map.iter()
             .filter(|(name, _)| {
@@ -235,7 +237,7 @@ pub(super) fn network_frames(
     let target = page.target_id.as_str();
     let loader = loader_of(page);
     let primary_doc_req_id = page.doc_rows.get(&loader).map(String::as_str);
-    let fallback_primary_idx = if primary_doc_req_id.is_none() {
+    let fallback_primary_idx = if primary_doc_req_id.is_none() && page.announced.contains(&loader) {
         rows.iter().rposition(|r| resource_type(r) == "Document")
     } else {
         None
@@ -318,23 +320,66 @@ pub(super) fn network_frames(
         // A hop of the chain: the first is the request as it went out,
         // each next one is what the previous hop's redirect sent for, and
         // carries that response. All share one `requestId`, as Chrome's do.
-        type RedirectHop<'a> = (&'a str, &'a str, Option<(Value, u16, Value)>);
-        let hops: Vec<RedirectHop<'_>> = if row.redirects.is_empty() {
-            vec![(row.url.as_str(), row.method.as_str(), None)]
+        type HopEntry<'a> = (
+            &'a str,
+            &'a str,
+            &'a std::collections::HashMap<String, String>,
+            Option<&'a str>,
+            Option<(Value, u16, Value)>,
+        );
+        let hops: Vec<HopEntry<'_>> = if row.redirects.is_empty() {
+            vec![(
+                row.url.as_str(),
+                row.method.as_str(),
+                &row.headers,
+                row.post_data.as_deref(),
+                None,
+            )]
         } else {
-            let mut cur_method = row.method.as_str();
-            let mut hops = vec![(row.url.as_str(), cur_method, None)];
+            let mut cur_method = row.redirects[0]
+                .request_method
+                .as_deref()
+                .unwrap_or(row.method.as_str());
+            let first_hdrs = row.redirects[0]
+                .request_headers
+                .as_ref()
+                .unwrap_or(&row.headers);
+            let first_pd = row.redirects[0]
+                .request_post_data
+                .as_deref()
+                .or(row.post_data.as_deref());
+            let mut hops = vec![(row.url.as_str(), cur_method, first_hdrs, first_pd, None)];
             for (i, hop) in row.redirects.iter().enumerate() {
                 let from = if i == 0 {
                     row.url.as_str()
                 } else {
                     row.redirects[i - 1].url.as_str()
                 };
-                if hop.status == 303
+                if let Some(next_m) = row
+                    .redirects
+                    .get(i + 1)
+                    .and_then(|nh| nh.request_method.as_deref())
+                {
+                    cur_method = next_m;
+                } else if hop.status == 303
                     || (matches!(hop.status, 301 | 302) && cur_method.eq_ignore_ascii_case("POST"))
                 {
                     cur_method = "GET";
                 }
+                let next_hdrs = row
+                    .redirects
+                    .get(i + 1)
+                    .and_then(|nh| nh.request_headers.as_ref())
+                    .unwrap_or(&row.headers);
+                let next_pd = if i + 1 < row.redirects.len() {
+                    row.redirects[i + 1].request_post_data.as_deref()
+                } else if !cur_method.eq_ignore_ascii_case("GET")
+                    && !cur_method.eq_ignore_ascii_case("HEAD")
+                {
+                    row.post_data.as_deref()
+                } else {
+                    None
+                };
                 let hop_headers = headers(&hop.headers);
                 let redirect_response = json!({
                     "url": from,
@@ -354,94 +399,104 @@ pub(super) fn network_frames(
                 hops.push((
                     hop.url.as_str(),
                     cur_method,
+                    next_hdrs,
+                    next_pd,
                     Some((redirect_response, hop.status, hop_headers)),
                 ));
             }
             hops
         };
-        // A row the Fetch drainer already announced beside its pause must
-        // not be told as a request twice — the pairing frame went out when
-        // the request was still in flight, this one would only duplicate it.
-        // The response frames below still go out: they carry what the pause
-        // could not know.
+        let total_hops = hops.len();
         let already_announced = page.announced.contains(wire_id);
+        let req_sent_count = page
+            .announced_req_hops
+            .get(wire_id)
+            .copied()
+            .unwrap_or(usize::from(already_announced));
+        let req_extra_count = page
+            .announced_req_extra_hops
+            .get(wire_id)
+            .copied()
+            .unwrap_or(usize::from(page.request_extra_announced.contains(wire_id)));
+        let resp_extra_count = page
+            .announced_resp_extra_hops
+            .get(wire_id)
+            .copied()
+            .unwrap_or(usize::from(page.response_extra_announced.contains(wire_id)));
         let is_proxy_connect_407 = row
             .error
             .as_deref()
             .is_some_and(|e| e.contains("proxy_connect_407"));
-        for (hop_idx, (hop_url, hop_method, redirect_info)) in hops.into_iter().enumerate() {
-            let extra_headers = extra_request_headers(hop_url, &row.headers, already_announced);
+        for (hop_idx, (hop_url, hop_method, hop_req_hdrs, hop_pd, redirect_info)) in
+            hops.into_iter().enumerate()
+        {
+            let extra_headers = extra_request_headers(hop_url, hop_req_hdrs, already_announced);
             let assoc_cookies = associated_cookies_json(hub, page, hop_url);
-            if already_announced && hop_idx == 0 {
-                if row.error.is_none()
-                    && row.status != 0
-                    && !page.request_extra_announced.contains(wire_id)
-                {
+            let has_redirect = redirect_info.is_some();
+            if let Some((_, hop_status, ref hop_headers)) = redirect_info {
+                if hop_idx.saturating_sub(1) >= resp_extra_count {
                     send(
-                        "Network.requestWillBeSentExtraInfo",
+                        "Network.responseReceivedExtraInfo",
                         json!({
                             "requestId": wire_id,
-                            "associatedCookies": assoc_cookies,
-                            "headers": extra_headers,
+                            "blockedCookies": [],
+                            "headers": hop_headers,
+                            "statusCode": hop_status,
+                            "resourceIPAddressSpace": "Local",
                         }),
                     );
                 }
-                continue;
             }
-            let has_redirect = redirect_info.is_some();
-            if let Some((_, hop_status, hop_headers)) = &redirect_info {
+            if hop_idx >= req_sent_count {
+                let mut req_obj = json!({
+                    "url": hop_url,
+                    "method": hop_method,
+                    "headers": browser_visible_request_headers(hop_req_hdrs),
+                    "initialPriority": "High",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                    "mixedContentType": "none",
+                });
+                if !hop_method.eq_ignore_ascii_case("GET")
+                    && !hop_method.eq_ignore_ascii_case("HEAD")
+                {
+                    if let Some(pd) = hop_pd.filter(|s| !s.is_empty()) {
+                        req_obj["hasPostData"] = json!(true);
+                        req_obj["postData"] = json!(pd);
+                    }
+                }
+                let mut frame = json!({
+                    "requestId": wire_id,
+                    "loaderId": effective_loader,
+                    "documentURL": page.url,
+                    "request": req_obj,
+                    "timestamp": started,
+                    "wallTime": started,
+                    "initiator": initiator(kind),
+                    "redirectHasExtraInfo": has_redirect,
+                    "type": kind,
+                    "hasUserGesture": false,
+                });
+                if !to_worker {
+                    frame["frameId"] = json!(target);
+                }
+                if let Some((redirect_response, _, _)) = redirect_info {
+                    frame["redirectResponse"] = redirect_response;
+                }
+                send("Network.requestWillBeSent", frame);
+            }
+            let hop_went_to_wire = hop_idx + 1 < total_hops
+                || hop_idx >= req_sent_count
+                || (row.error.is_none() && row.status != 0);
+            if hop_went_to_wire && hop_idx >= req_extra_count {
                 send(
-                    "Network.responseReceivedExtraInfo",
+                    "Network.requestWillBeSentExtraInfo",
                     json!({
                         "requestId": wire_id,
-                        "blockedCookies": [],
-                        "headers": hop_headers,
-                        "statusCode": hop_status,
-                        "resourceIPAddressSpace": "Local",
+                        "associatedCookies": assoc_cookies,
+                        "headers": extra_headers,
                     }),
                 );
             }
-            let mut req_obj = json!({
-                "url": hop_url,
-                "method": hop_method,
-                "headers": browser_visible_request_headers(&row.headers),
-                "initialPriority": "High",
-                "referrerPolicy": "strict-origin-when-cross-origin",
-                "mixedContentType": "none",
-            });
-            if !hop_method.eq_ignore_ascii_case("GET") && !hop_method.eq_ignore_ascii_case("HEAD") {
-                if let Some(ref pd) = row.post_data {
-                    req_obj["hasPostData"] = json!(true);
-                    req_obj["postData"] = json!(pd);
-                }
-            }
-            let mut frame = json!({
-                "requestId": wire_id,
-                "loaderId": effective_loader,
-                "documentURL": page.url,
-                "request": req_obj,
-                "timestamp": started,
-                "wallTime": started,
-                "initiator": initiator(kind),
-                "redirectHasExtraInfo": has_redirect,
-                "type": kind,
-                "hasUserGesture": false,
-            });
-            if !to_worker {
-                frame["frameId"] = json!(target);
-            }
-            if let Some((redirect_response, _, _)) = redirect_info {
-                frame["redirectResponse"] = redirect_response;
-            }
-            send("Network.requestWillBeSent", frame);
-            send(
-                "Network.requestWillBeSentExtraInfo",
-                json!({
-                    "requestId": wire_id,
-                    "associatedCookies": assoc_cookies,
-                    "headers": extra_headers,
-                }),
-            );
         }
         if row.error.is_some() || row.status == 0 {
             if is_proxy_connect_407 {
@@ -599,7 +654,9 @@ pub(super) fn network_frames(
             resp_frame["frameId"] = json!(target);
         }
         send("Network.responseReceived", resp_frame);
-        if !page.response_extra_announced.contains(wire_id) {
+        if total_hops.saturating_sub(1) >= resp_extra_count
+            && !page.response_extra_announced.contains(wire_id)
+        {
             send(
                 "Network.responseReceivedExtraInfo",
                 json!({

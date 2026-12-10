@@ -443,6 +443,9 @@ pub(super) struct PageSlot {
     /// duplicate them after `Fetch.continueResponse`.
     pub(super) request_extra_announced: std::collections::HashSet<String>,
     pub(super) response_extra_announced: std::collections::HashSet<String>,
+    pub(super) announced_req_hops: HashMap<String, usize>,
+    pub(super) announced_req_extra_hops: HashMap<String, usize>,
+    pub(super) announced_resp_extra_hops: HashMap<String, usize>,
     pub(super) next_ctx: i64,
     /// The next number `DOM.describeNode` hands a node that has none.
     /// Counting goes on through a navigation: a number of a document gone

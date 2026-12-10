@@ -940,6 +940,10 @@ pub(crate) async fn fetch_url_walk(
             url: next_url.to_string(),
             status: resp.status().as_u16(),
             headers: diting_net::collect_response_headers(resp.headers()),
+            request_method: Some(current_method.as_str().to_string()),
+            request_headers: Some(final_hop_headers.clone()),
+            request_post_data: (!current_body.is_empty())
+                .then(|| String::from_utf8_lossy(&current_body).into_owned()),
         });
         redirects_followed += 1;
         if redirects_followed > FETCH_REDIRECT_LIMIT {
