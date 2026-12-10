@@ -33,19 +33,36 @@ use super::{FontBook, Rect};
 // — the text/wrap.rs precedent) lives in `svg/measure.rs`. The path-data
 // lexer moved along with it; `parse_path` here consumes it through the
 // re-export below.
+mod geom;
 mod measure;
+mod raster;
 
+pub(crate) use geom::{parse_svg_attr_len, SvgAttrLen};
 pub use measure::{build_path_measure, PathMeasure};
 use measure::{lex_path, Tok};
+use raster::{fill_even_odd, polyline_length, stroke_polyline};
 
 /// A compiled svg: the viewBox (None = user units map 1:1 from the element
 /// box origin) plus the flattened op list in user units. Group transforms
 /// are already baked into every coordinate at compile time, so paint is a
 /// pure affine map away.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SvgRender {
     pub view_box: Option<(f32, f32, f32, f32)>,
+    pub user_scale: f32,
     pub ops: Vec<SvgOp>,
+    pub node_boxes: Vec<(NodeId, [f32; 4])>,
+}
+
+impl Default for SvgRender {
+    fn default() -> Self {
+        Self {
+            view_box: None,
+            user_scale: 1.0,
+            ops: Vec::new(),
+            node_boxes: Vec::new(),
+        }
+    }
 }
 
 /// One paint op, self-contained. Geometry is in viewBox user units with all
@@ -111,6 +128,7 @@ fn is_non_visual(tag: &str) -> bool {
             | "animate"
             | "animateTransform"
             | "use"
+            | "foreignObject"
     )
 }
 
@@ -124,6 +142,22 @@ pub fn compile_svg(
     styles: &HashMap<NodeId, ComputedStyle>,
     root: NodeId,
 ) -> SvgRender {
+    let fonts = crate::diting_fonts::font_book();
+    compile_svg_with_fonts(tree, styles, &fonts, root, 1.0, (300.0, 150.0))
+}
+
+/// Compile `<svg>` with explicit `FontBook`, `user_scale` (zoom × outer
+/// diagonal transform when `viewBox` is absent), and unzoomed viewport extent
+/// `(vp_w, vp_h)` for `%` SVG lengths. Also computes per-node bounding boxes
+/// in SVG user units for `getBoundingClientRect` / `Range.getClientRects`.
+pub fn compile_svg_with_fonts(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    root: NodeId,
+    user_scale: f32,
+    viewport_size: (f32, f32),
+) -> SvgRender {
     let view_box = tree
         .with_node(root, |n| n.get_attribute("viewBox").map(str::to_string))
         .flatten()
@@ -132,25 +166,48 @@ pub fn compile_svg(
     collect_markers(tree, styles, root, &mut markers);
     let mut out = SvgRender {
         view_box,
+        user_scale: if user_scale.is_finite() && user_scale > 0.0 {
+            user_scale
+        } else {
+            1.0
+        },
         ops: Vec::new(),
+        node_boxes: Vec::new(),
     };
-    // Root context: nothing declared = unset (SVG initial values apply at
-    // draw time); font size tracks the CSS cascade through the HTML chain.
+    let root_cs = styles.get(&root);
+    let root_z = root_cs
+        .map(|s| s.zoom_accum)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
+    let root_fs = root_cs
+        .and_then(|s| s.font_size)
+        .map(|fs| fs / root_z)
+        .unwrap_or(16.0);
+    let extent = view_box.map(|(_, _, w, h)| (w, h)).unwrap_or(viewport_size);
     let ctx = Ctx {
         m: IDENTITY,
         fill: None,
         stroke: None,
         stroke_w: None,
         dash: None,
-        view_box_extent: view_box.map(|(_, _, w, h)| (w, h)),
-        font_size: styles.get(&root).and_then(|s| s.font_size).unwrap_or(16.0),
-        bold: styles
-            .get(&root)
+        view_box_extent: Some(extent),
+        font_size: root_fs,
+        bold: root_cs
             .and_then(|s| s.font_weight)
             .is_some_and(|w| w >= 600),
         opacity: 1.0,
     };
-    walk(tree, styles, root, ctx, &markers, &mut out.ops);
+    walk(
+        tree,
+        styles,
+        fonts,
+        root,
+        root,
+        ctx,
+        &markers,
+        &mut out.ops,
+        &mut out.node_boxes,
+    );
     out
 }
 
@@ -248,45 +305,76 @@ fn rgba(p: SvgPaint, cs_color: Option<Color>) -> [u8; 4] {
     [c.0, c.1, c.2, c.3]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    root: NodeId,
     id: NodeId,
     ctx: Ctx,
     markers: &HashMap<String, MarkerDef>,
     ops: &mut Vec<SvgOp>,
-) {
+    node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+) -> Option<[f32; 4]> {
     let cs = styles.get(&id).cloned().unwrap_or_default();
     if cs.display == Some(Display::None) {
-        return;
+        return None;
     }
-    let Some(tag) = tree
+    let tag = tree
         .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
-        .flatten()
-    else {
-        return;
-    };
+        .flatten()?;
     if is_non_visual(&tag) {
-        return;
+        return None;
     }
 
     // Transform attr composes onto the accumulated matrix. A CSS `transform`
     // (the animation sampler's output) composes after the attr per the
-    // cascade-vs-presentation rule. Percentage translates resolve against
-    // the viewBox extent (the svg referencing model's only size truth).
+    // cascade-vs-presentation rule. Skip root's own CSS transform — the
+    // outer layout collect pass already applies it to the `<svg>` box.
     let tf = tree
         .with_node(id, |n| n.get_attribute("transform").map(str::to_string))
         .flatten()
         .and_then(|t| parse_transform(&t))
         .unwrap_or(IDENTITY);
-    let m = if let Some(css_t) = &cs.effective_transform() {
-        let ref_w = ctx.view_box_extent.map(|v| v.0).unwrap_or(0.0);
-        let ref_h = ctx.view_box_extent.map(|v| v.1).unwrap_or(0.0);
-        mul(&mul(&ctx.m, &tf), &css_t.to_matrix_with(ref_w, ref_h))
+    let mut m = if id != root {
+        if let Some(css_t) = &cs.effective_transform() {
+            let ref_w = ctx.view_box_extent.map(|v| v.0).unwrap_or(0.0);
+            let ref_h = ctx.view_box_extent.map(|v| v.1).unwrap_or(0.0);
+            mul(&mul(&ctx.m, &tf), &css_t.to_matrix_with(ref_w, ref_h))
+        } else {
+            mul(&ctx.m, &tf)
+        }
     } else {
         mul(&ctx.m, &tf)
     };
+    let mut view_box_extent = ctx.view_box_extent;
+    if id != root && tag == "svg" {
+        let nx = attr_f(tree, id, "x").unwrap_or(0.0);
+        let ny = attr_f(tree, id, "y").unwrap_or(0.0);
+        if nx != 0.0 || ny != 0.0 {
+            m = mul(&m, &[1.0, 0.0, 0.0, 1.0, nx, ny]);
+        }
+        if let Some((vx, vy, vw, vh)) = tree
+            .with_node(id, |n| n.get_attribute("viewBox").map(str::to_string))
+            .flatten()
+            .and_then(|v| parse_view_box(&v))
+        {
+            let nw = attr_f(tree, id, "width").unwrap_or(vw);
+            let nh = attr_f(tree, id, "height").unwrap_or(vh);
+            if nw > 0.0 && nh > 0.0 {
+                let s = (nw / vw).min(nh / vh);
+                let ox = (nw - vw * s) / 2.0 - vx * s;
+                let oy = (nh - vh * s) / 2.0 - vy * s;
+                m = mul(&m, &[s, 0.0, 0.0, s, ox, oy]);
+            }
+            view_box_extent = Some((vw, vh));
+        }
+    }
     let k = scale_of(&m);
+    let pct_diag = view_box_extent
+        .map(|(w, h)| geom::normalized_diag(w, h))
+        .unwrap_or(0.0);
 
     // Paint priority per spec: own CSS declaration > presentation attr >
     // inherited. The CSS layer keeps svg_* NON-inherited precisely so an
@@ -303,37 +391,42 @@ fn walk(
     });
     let stroke_w = cs
         .svg_stroke_width
-        .or_else(|| attr_f(tree, id, "stroke-width"))
+        .or_else(|| {
+            tree.with_node(id, |n| n.get_attribute("stroke-width").map(str::to_string))
+                .flatten()
+                .and_then(|v| geom::parse_svg_len_pct(&v, pct_diag))
+        })
         .or(ctx.stroke_w);
     let dash = cs.svg_dasharray.or_else(|| {
         tree.with_node(id, |n| {
             n.get_attribute("stroke-dasharray").map(str::to_string)
         })
         .flatten()
-        .and_then(|v| parse_dasharray(&v))
+        .and_then(|v| geom::parse_svg_dasharray_pct(&v, pct_diag))
     });
-    // stroke-dashoffset: CSS declaration > presentation attr, in user units.
-    // `pathLength` renormalizes the dash math: the pattern and offset are
-    // authored against a path length of `pathLength`, so scale = real/flattened
-    // length ÷ pathLength converts them into user units (the self-draw idiom —
-    // pathLength=1 + dasharray:1 + dashoffset animating 1→0 — rides this).
-    let dash_offset = cs
-        .svg_dashoffset
-        .or_else(|| attr_f(tree, id, "stroke-dashoffset"));
+    let dash_offset = cs.svg_dashoffset.or_else(|| {
+        tree.with_node(id, |n| {
+            n.get_attribute("stroke-dashoffset").map(str::to_string)
+        })
+        .flatten()
+        .and_then(|v| geom::parse_svg_len_pct(&v, pct_diag))
+    });
     let path_len_norm = tree
         .with_node(id, |n| n.get_attribute("pathLength").map(str::to_string))
         .flatten()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|pl| pl.is_finite() && *pl > 0.0);
-    // font-size: the ComputedStyle value conflates own-CSS with inherited-CSS,
-    // so the attribute is checked FIRST — spec-wrong only when one element
-    // declares both (authors don't), spec-right for attr-over-inherited.
-    // ctx.font_size already carries ancestor transforms' scale; multiplying
-    // by k applies only this element's incremental transform.
-    let font_size = attr_f(tree, id, "font-size")
-        .or(cs.font_size)
-        .unwrap_or(ctx.font_size)
-        * k;
+    let cs_z = if cs.zoom_accum.is_finite() && cs.zoom_accum > 0.0 {
+        cs.zoom_accum
+    } else {
+        1.0
+    };
+    let unzoomed_cs_fs = cs.font_size.map(|fs| fs / cs_z);
+    let attr_fs = tree
+        .with_node(id, |n| n.get_attribute("font-size").map(str::to_string))
+        .flatten()
+        .and_then(|v| geom::parse_svg_font_size(&v, ctx.font_size, 16.0));
+    let font_size = attr_fs.or(unzoomed_cs_fs).unwrap_or(ctx.font_size) * k;
     let attr_bold = tree
         .with_node(id, |n| {
             n.get_attribute("font-weight").map(|v| {
@@ -361,7 +454,7 @@ fn walk(
         stroke: stroke.or(ctx.stroke),
         stroke_w,
         dash: dash.clone().or(ctx.dash),
-        view_box_extent: ctx.view_box_extent,
+        view_box_extent,
         font_size,
         bold,
         opacity: ctx.opacity * group_op,
@@ -405,7 +498,7 @@ fn walk(
         }
     };
 
-    match tag.as_str() {
+    let bbox: Option<[f32; 4]> = match tag.as_str() {
         "rect" => {
             let (x, y) = (
                 attr_f(tree, id, "x").unwrap_or(0.0),
@@ -416,7 +509,7 @@ fn walk(
                 attr_f(tree, id, "height").unwrap_or(0.0),
             );
             if w <= 0.0 || h <= 0.0 {
-                return;
+                return None;
             }
             let mut rx = attr_f(tree, id, "rx").unwrap_or(0.0);
             let mut ry = attr_f(tree, id, "ry").unwrap_or(rx);
@@ -430,6 +523,7 @@ fn walk(
             ry = ry.clamp(0.0, h / 2.0);
             let poly = rounded_rect_poly(x, y, w, h, rx, ry);
             let mapped = map_all(&poly);
+            let bb = geom::pts_bbox(&mapped);
             let (d, dof) = norm_dash(&mapped, true);
             emit_fill_stroke(
                 mapped,
@@ -441,6 +535,7 @@ fn walk(
                 dof,
                 ops,
             );
+            bb
         }
         "circle" | "ellipse" => {
             let (cx, cy) = (
@@ -457,16 +552,17 @@ fn walk(
                 )
             };
             if rx <= 0.0 || ry <= 0.0 {
-                return;
+                return None;
             }
-            // Unit circle mapped through the shape radii then the transform —
-            // non-uniform group transforms stay correct.
-            let pts: Vec<(f32, f32)> = unit_circle(48)
+            let segs = if rx <= 2.0 && ry <= 2.0 { 12 } else { 48 };
+            let pts: Vec<(f32, f32)> = unit_circle(segs)
                 .iter()
                 .map(|&(ux, uy)| apply(&m, (cx + ux * rx, cy + uy * ry)))
                 .collect();
+            let bb = geom::pts_bbox(&pts);
             let (d, dof) = norm_dash(&pts, true);
             emit_fill_stroke(pts, true, fill_rgba, stroke_rgba, sw, d.as_ref(), dof, ops);
+            bb
         }
         "line" => {
             let p1 = (
@@ -478,9 +574,11 @@ fn walk(
                 attr_f(tree, id, "y2").unwrap_or(0.0),
             );
             let mapped = vec![apply(&m, p1), apply(&m, p2)];
+            let bb = geom::pts_bbox(&mapped);
             let (d, dof) = norm_dash(&mapped, false);
             emit_stroke_if_any(mapped.clone(), false, stroke_rgba, sw, d.as_ref(), dof, ops);
             emit_markers(tree, id, markers, &[mapped], sw, ops);
+            bb
         }
         "polyline" | "polygon" => {
             let closed = tag == "polygon";
@@ -490,9 +588,10 @@ fn walk(
                 .map(|v| parse_points(&v))
                 .unwrap_or_default();
             if pts.len() < 2 {
-                return;
+                return None;
             }
             let mapped = map_all(&pts);
+            let bb = geom::pts_bbox(&mapped);
             let (d, dof) = norm_dash(&mapped, closed);
             if closed {
                 emit_fill_stroke(
@@ -509,6 +608,7 @@ fn walk(
                 emit_stroke_if_any(mapped.clone(), false, stroke_rgba, sw, d.as_ref(), dof, ops);
             }
             emit_markers(tree, id, markers, &[mapped], sw, ops);
+            bb
         }
         "path" => {
             let d = tree
@@ -517,12 +617,10 @@ fn walk(
                 .unwrap_or_default();
             let subpaths = parse_path(&d, &m);
             if subpaths.is_empty() {
-                return;
+                return None;
             }
             let all: Vec<Vec<(f32, f32)>> = subpaths.iter().map(|s| s.pts.clone()).collect();
-            // A stroke-only path (open, 2-point subpaths) has no fillable
-            // area — skip the degenerate Fill op so marker Fills stay
-            // identifiable and the op list stays paint-only.
+            let bb = geom::subpaths_bbox(&all);
             if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
                 if all.iter().any(|p| p.len() >= 3) {
                     ops.push(SvgOp::Fill {
@@ -544,6 +642,7 @@ fn walk(
                 );
             }
             emit_markers(tree, id, markers, &all, sw, ops);
+            bb
         }
         "text" => {
             let (x, y) = (
@@ -561,30 +660,53 @@ fn walk(
                 _ => TextAnchor::Start,
             };
             let content = collect_text(tree, id);
-            let Some(c) = fill_rgba.filter(|c| c[3] > 0) else {
-                return;
-            };
             if content.trim().is_empty() {
-                return;
+                return None;
             }
             let (tx, ty) = apply(&m, (x, y));
-            ops.push(SvgOp::Text {
-                content,
-                x: tx,
-                y: ty,
-                anchor,
-                font_size,
-                bold,
-                color: c,
-            });
-        }
-        // g, svg (nested viewBox out of scope), unknown containers: recurse.
-        _ => {
-            for child in tree.children(id) {
-                walk(tree, styles, child, next.clone(), markers, ops);
+            let bb = Some(geom::text_bbox(
+                fonts, &content, tx, ty, anchor, font_size, bold,
+            ));
+            if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
+                ops.push(SvgOp::Text {
+                    content,
+                    x: tx,
+                    y: ty,
+                    anchor,
+                    font_size,
+                    bold,
+                    color: c,
+                });
             }
+            bb
+        }
+        // g, nested svg, unknown containers: recurse and union child bboxes.
+        _ => {
+            let mut acc: Option<[f32; 4]> = None;
+            for child in tree.children(id) {
+                if let Some(cb) = walk(
+                    tree,
+                    styles,
+                    fonts,
+                    root,
+                    child,
+                    next.clone(),
+                    markers,
+                    ops,
+                    node_boxes,
+                ) {
+                    acc = Some(geom::union_bbox(acc, cb));
+                }
+            }
+            acc
+        }
+    };
+    if id != root {
+        if let Some(bb) = bbox {
+            node_boxes.push((id, bb));
         }
     }
+    bbox
 }
 
 fn unit_circle(segments: usize) -> Vec<(f32, f32)> {
@@ -898,18 +1020,6 @@ fn parse_transform(v: &str) -> Option<[f32; 6]> {
     Some(acc)
 }
 
-fn parse_dasharray(v: &str) -> Option<Vec<f32>> {
-    let list: Option<Vec<f32>> = v
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|t| !t.is_empty())
-        .map(num)
-        .collect();
-    match list {
-        Some(l) if !l.is_empty() && l.iter().any(|n| *n > 0.0) => Some(l),
-        _ => None,
-    }
-}
-
 fn parse_points(v: &str) -> Vec<(f32, f32)> {
     let nums: Vec<f32> = v
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -1142,7 +1252,7 @@ pub fn paint_svg(
                 by + (rect.height - vh * s) / 2.0,
             )
         }
-        None => (1.0, 0.0, 0.0, bx, by),
+        None => (render.user_scale, 0.0, 0.0, bx, by),
     };
     let map = |p: (f32, f32)| (ox + (p.0 - vbx) * s, oy + (p.1 - vby) * s);
 
@@ -1226,171 +1336,6 @@ pub fn paint_svg(
         }
     }
     out.pop_clip();
-}
-
-/// Even-odd scanline fill: per pixel row, sort the polygon crossings, pair
-/// them, and emit one `fill_rect` run per pair — reusing the canvas's whole
-/// clip-stack machinery instead of duplicating it.
-fn fill_even_odd(polys: &[Vec<(f32, f32)>], color: [u8; 4], out: &mut Canvas) {
-    let mut edges: Vec<((f32, f32), (f32, f32))> = Vec::new();
-    let (mut min_y, mut max_y) = (f64::MAX, f64::MIN);
-    for poly in polys {
-        if poly.len() < 3 {
-            continue;
-        }
-        for i in 0..poly.len() {
-            let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
-            if (a.1 - b.1).abs() > f32::EPSILON {
-                edges.push((a, b));
-                min_y = min_y.min(a.1 as f64).min(b.1 as f64);
-                max_y = max_y.max(a.1 as f64).max(b.1 as f64);
-            }
-        }
-    }
-    if edges.is_empty() {
-        return;
-    }
-    let y0 = (min_y.max(0.0).floor() as i64).max(0);
-    let y1 = (max_y.ceil() as i64).min(out.height as i64);
-    let mut xs: Vec<f64> = Vec::new();
-    for gy in y0..y1 {
-        let yc = gy as f64 + 0.5;
-        xs.clear();
-        for (a, b) in &edges {
-            let (ay, by) = (a.1 as f64, b.1 as f64);
-            let (lo, hi) = if ay < by { (ay, by) } else { (by, ay) };
-            if yc >= lo && yc < hi {
-                let t = (yc - ay) / (by - ay);
-                xs.push(a.0 as f64 + t * (b.0 as f64 - a.0 as f64));
-            }
-        }
-        xs.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
-        let mut it = 0;
-        while it + 1 < xs.len() {
-            let run = (xs[it], xs[it + 1]);
-            it += 2;
-            // Pixels whose centers fall strictly inside the run.
-            let px0 = ((run.0 - 0.5).floor() + 1.0).max(0.0) as i64;
-            let px1 = (run.1 - 0.5).ceil().min(out.width as f64) as i64;
-            if px1 > px0 {
-                out.fill_rect(px0, gy, px1 - px0, 1, color);
-            }
-        }
-    }
-}
-
-fn segments_of(poly: &[(f32, f32)], closed: bool) -> Vec<((f32, f32), (f32, f32))> {
-    let mut segs: Vec<((f32, f32), (f32, f32))> = poly.windows(2).map(|w| (w[0], w[1])).collect();
-    if closed && poly.len() >= 2 {
-        segs.push((poly[poly.len() - 1], poly[0]));
-    }
-    segs
-}
-
-/// On-distance runs of a dash pattern (odd-length patterns double up per
-/// spec). Distance 0 is always "on".
-fn dash_on_runs(poly: &[(f32, f32)], closed: bool, pattern: &[f32], phase: f32) -> Vec<(f32, f32)> {
-    let mut pat: Vec<f32> = pattern.to_vec();
-    if pat.len() % 2 == 1 {
-        let orig = pat.clone();
-        pat.extend(orig);
-    }
-    let total = polyline_length(poly, closed);
-    let period: f32 = pat.iter().sum();
-    if period <= 0.0 {
-        return vec![(0.0, total)];
-    }
-    // Phase folds into [0, period): a positive offset starts the pattern
-    // `phase` units in, so the run visible at d=0 may be mid-"on".
-    let phase = phase.rem_euclid(period);
-    let mut idx = 0usize;
-    let mut pat_pos = phase;
-    while pat_pos >= pat[idx] && pat[idx] > 0.0 {
-        pat_pos -= pat[idx];
-        idx = (idx + 1) % pat.len();
-    }
-    let mut runs = Vec::new();
-    let mut d = 0.0f32;
-    let mut on_start: Option<f32> = if idx.is_multiple_of(2) {
-        Some(0.0)
-    } else {
-        None
-    };
-    for (a, b) in segments_of(poly, closed) {
-        let mut remain = (b.0 - a.0).hypot(b.1 - a.1);
-        while remain > f32::EPSILON {
-            let chunk = remain.min(pat[idx] - pat_pos);
-            if idx.is_multiple_of(2) {
-                on_start.get_or_insert(d);
-            } else if let Some(s) = on_start.take() {
-                runs.push((s, d));
-            }
-            d += chunk;
-            pat_pos += chunk;
-            remain -= chunk;
-            if pat_pos >= pat[idx] - f32::EPSILON {
-                idx = (idx + 1) % pat.len();
-                pat_pos = 0.0;
-            }
-        }
-    }
-    if let Some(s) = on_start {
-        runs.push((s, total));
-    }
-    runs
-}
-
-/// Stroke by stamping squares along the polyline every ~0.7px — works for
-/// any angle, collapses to exact rect bands on axis-aligned segments.
-/// Dashes carve the sample set into on-runs.
-fn stroke_polyline(
-    poly: &[(f32, f32)],
-    closed: bool,
-    width: f32,
-    dash: Option<&[f32]>,
-    dash_offset: f32,
-    color: [u8; 4],
-    out: &mut Canvas,
-) {
-    if poly.len() < 2 {
-        return;
-    }
-    let stamp_w = width.max(1.0);
-    let half = stamp_w / 2.0;
-    let size = stamp_w.ceil() as i64;
-    let on_runs = dash.map(|pattern| dash_on_runs(poly, closed, pattern, dash_offset));
-    let in_on = |d: f32| {
-        on_runs
-            .as_ref()
-            .is_none_or(|runs| runs.iter().any(|&(a, b)| d >= a && d < b))
-    };
-
-    let mut d = 0.0f32;
-    for (a, b) in segments_of(poly, closed) {
-        let len = (b.0 - a.0).hypot(b.1 - a.1);
-        if len <= 0.0 {
-            continue;
-        }
-        let steps = ((len / 0.7).ceil() as i32).max(1);
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let dd = d + len * t;
-            if in_on(dd) {
-                let cx = a.0 + (b.0 - a.0) * t - half;
-                let cy = a.1 + (b.1 - a.1) * t - half;
-                out.fill_rect(cx.round() as i64, cy.round() as i64, size, size, color);
-            }
-        }
-        d += len;
-    }
-}
-
-fn polyline_length(poly: &[(f32, f32)], closed: bool) -> f32 {
-    segments_of(poly, closed)
-        .iter()
-        .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
-        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,6 +1671,7 @@ mod tests {
                     color: [0, 128, 0, 255],
                 },
             ],
+            ..Default::default()
         };
         let rect = Rect {
             x: 0.0,
@@ -1753,6 +1699,7 @@ mod tests {
                 polys: vec![vec![(0.0, 0.0), (200.0, 0.0), (200.0, 100.0), (0.0, 100.0)]],
                 color: [0, 0, 0, 255],
             }],
+            ..Default::default()
         };
         let rect = Rect {
             x: 10.0,
@@ -1784,6 +1731,7 @@ mod tests {
                     dash_offset: None,
                     color: [0, 0, 0, 255],
                 }],
+                ..Default::default()
             },
             &Rect {
                 x: 0.0,
@@ -1814,6 +1762,7 @@ mod tests {
                     dash_offset: None,
                     color: [0, 0, 0, 255],
                 }],
+                ..Default::default()
             },
             &Rect {
                 x: 0.0,
@@ -1850,6 +1799,7 @@ mod tests {
                     dash_offset: Some(4.0),
                     color: [0, 0, 0, 255],
                 }],
+                ..Default::default()
             },
             &Rect {
                 x: 0.0,

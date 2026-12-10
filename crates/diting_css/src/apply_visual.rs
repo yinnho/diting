@@ -8,7 +8,9 @@ use crate::calc;
 use crate::color::{self, parse_color};
 use crate::color_modern::ModernColor;
 use crate::computed::ComputedStyle;
-use crate::font_shorthand::{parse_font_shorthand, parse_font_weight};
+use crate::font_shorthand::{
+    parse_font_shorthand, parse_font_stretch_val, parse_font_style_val, parse_font_weight,
+};
 use crate::geom::{
     parse_css_length, parse_line_height, resolve_len, Color, CssLength, FontCtx, Length,
     LineHeightRaw, LineHeightSpec, Sides, SvgPaint,
@@ -20,8 +22,9 @@ use crate::len_parse::{
 use crate::style_kw::{
     border_style_kw, parse_outline_offset_kw, parse_outline_shorthand, parse_outline_style_kw,
     parse_outline_width_kw, parse_text_decoration, parse_text_decoration_shorthand, BorderCollapse,
-    BorderStyle, BorderStyleKw, DecoStyle, DecoThick, Display, OutlineStyleParse,
-    OutlineWidthParse, TableLayout, VerticalAlign, WebkitBoxKind,
+    BorderStyle, BorderStyleKw, DecoStyle, DecoThick, Display, FontVariantEmoji,
+    FontVariantPosition, OutlineStyleParse, OutlineWidthParse, OverflowWrap, TableLayout,
+    VerticalAlign, WebkitBoxKind, WhiteSpaceCollapse, WritingMode,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::ua::parse_list_style_type;
@@ -434,6 +437,8 @@ pub(crate) fn apply_font_image(
         "font" => match parse_font_shorthand(v, fonts) {
             Some(p) => {
                 style.font_weight = Some(p.weight);
+                style.font_style = Some(p.style);
+                style.font_stretch = Some(p.stretch);
                 style.line_height = Some(p.line_height.unwrap_or(LineHeightSpec::Normal));
                 if let Some(px) = p.size_px {
                     style.font_size = Some(px);
@@ -443,6 +448,20 @@ pub(crate) fn apply_font_image(
                 // covers it too: `font: 20px serif` after small-caps drops
                 // the caps like Chrome; `font: small-caps 20px serif` sets it.
                 style.font_variant_caps = Some(p.small_caps);
+                true
+            }
+            None => false,
+        },
+        "font-style" => match parse_font_style_val(v) {
+            Some(st) => {
+                style.font_style = Some(st);
+                true
+            }
+            None => false,
+        },
+        "font-stretch" | "font-width" => match parse_font_stretch_val(v) {
+            Some(st) => {
+                style.font_stretch = Some(st);
                 true
             }
             None => false,
@@ -1015,6 +1034,108 @@ pub(crate) fn apply_text_sizing(
                 _ => return Some(false),
             };
             true
+        }
+        "font-variant-alternates" => {
+            let low = v.to_ascii_lowercase();
+            let ok = low == "normal"
+                || low == "historical-forms"
+                || [
+                    "stylistic(",
+                    "styleset(",
+                    "character-variant(",
+                    "swash(",
+                    "ornaments(",
+                    "annotation(",
+                ]
+                .iter()
+                .any(|p| low.contains(p));
+            if !ok {
+                return Some(false);
+            }
+            style.font_variant_alternates = if low == "normal" {
+                Some("normal".to_string())
+            } else {
+                Some(v.split_whitespace().collect::<Vec<_>>().join(" "))
+            };
+            true
+        }
+        "font-variant-emoji" => {
+            style.font_variant_emoji = match v.to_ascii_lowercase().as_str() {
+                "normal" => Some(FontVariantEmoji::Normal),
+                "text" => Some(FontVariantEmoji::Text),
+                "emoji" => Some(FontVariantEmoji::Emoji),
+                "unicode" => Some(FontVariantEmoji::Unicode),
+                _ => return Some(false),
+            };
+            true
+        }
+        "font-variant-position" => {
+            style.font_variant_position = match v.to_ascii_lowercase().as_str() {
+                "normal" => Some(FontVariantPosition::Normal),
+                "sub" => Some(FontVariantPosition::Sub),
+                "super" => Some(FontVariantPosition::Super),
+                _ => return Some(false),
+            };
+            true
+        }
+        "overflow-wrap" | "word-wrap" => {
+            style.overflow_wrap = match v.to_ascii_lowercase().as_str() {
+                "normal" => Some(OverflowWrap::Normal),
+                "break-word" => Some(OverflowWrap::BreakWord),
+                "anywhere" => Some(OverflowWrap::Anywhere),
+                _ => return Some(false),
+            };
+            true
+        }
+        "white-space-collapse" => {
+            style.white_space_collapse = match v.to_ascii_lowercase().as_str() {
+                "collapse" => Some(WhiteSpaceCollapse::Collapse),
+                "preserve" => Some(WhiteSpaceCollapse::Preserve),
+                "preserve-breaks" => Some(WhiteSpaceCollapse::PreserveBreaks),
+                "preserve-spaces" => Some(WhiteSpaceCollapse::PreserveSpaces),
+                "break-spaces" => Some(WhiteSpaceCollapse::BreakSpaces),
+                _ => return Some(false),
+            };
+            true
+        }
+        "writing-mode" | "-webkit-writing-mode" => {
+            style.writing_mode = match v.to_ascii_lowercase().as_str() {
+                "horizontal-tb" => Some(WritingMode::HorizontalTb),
+                "vertical-rl" => Some(WritingMode::VerticalRl),
+                "vertical-lr" => Some(WritingMode::VerticalLr),
+                "sideways-rl" => Some(WritingMode::SidewaysRl),
+                "sideways-lr" => Some(WritingMode::SidewaysLr),
+                _ => return Some(false),
+            };
+            true
+        }
+        "background-position-x" => {
+            let low = v.to_ascii_lowercase();
+            let norm = match low.as_str() {
+                "left" | "x-start" => Some("0%".to_string()),
+                "center" => Some("50%".to_string()),
+                "right" | "x-end" => Some("100%".to_string()),
+                _ => match len(v) {
+                    Some(Length::Px(px)) => Some(if (px - px.round()).abs() < f32::EPSILON {
+                        format!("{}px", px as i64)
+                    } else {
+                        format!("{px}px")
+                    }),
+                    Some(Length::Percent(p)) => Some(if (p - p.round()).abs() < f32::EPSILON {
+                        format!("{}%", p as i64)
+                    } else {
+                        format!("{p}%")
+                    }),
+                    _ => None,
+                },
+            };
+            match norm {
+                Some(s) => {
+                    style.background_position_x = Some(s);
+                    true
+                }
+                None => false,
+            }
         }
         "text-transform" => {
             style.text_transform = match v {

@@ -55,6 +55,7 @@ mod table_sizing;
 pub mod text;
 pub mod text_geom;
 mod text_src;
+pub mod web_fonts;
 #[cfg(test)]
 pub(crate) use counters::q_quote_pair;
 pub use face_bytes::FaceBytes;

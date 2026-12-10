@@ -395,6 +395,9 @@ impl FontBook {
         if font_size <= 0.0 {
             return 0.0;
         }
+        if let Some(w) = crate::web_fonts::try_advance_width(text, font_size) {
+            return w;
+        }
         let mut total = 0.0f32;
         for (sel, seg) in self.segments(text, bold, mono, han) {
             let bytes = self.face_bytes(sel, bold);

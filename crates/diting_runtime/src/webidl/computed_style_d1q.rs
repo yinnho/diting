@@ -268,6 +268,17 @@ fn rendered_own_prop(
     snapshot: Local<'_, v8::Object>,
     key: &str,
 ) -> Option<String> {
+    if key.starts_with('_') {
+        return None;
+    }
+    rendered_raw_prop(scope, snapshot, key)
+}
+
+fn rendered_raw_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    snapshot: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<String> {
     let rend = get_prop(scope, snapshot, "rendered")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
@@ -344,16 +355,49 @@ pub(super) fn lookup_prop(
         if let Some(used_fn) = get_prop(scope, global, "__usedSize")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
-            let kv = v8_str(scope, &kebab);
+            let used_kebab = match kebab.as_str() {
+                "inline-size" | "block-size" => {
+                    let wm = lookup_prop(scope, global, ctx, "writing-mode");
+                    let vertical = matches!(
+                        wm.as_str(),
+                        "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+                    );
+                    if (kebab == "inline-size") != vertical {
+                        "width"
+                    } else {
+                        "height"
+                    }
+                }
+                other => other,
+            };
+            let kv = v8_str(scope, used_kebab);
             let lfn = ctx
                 .get_index(scope, 4)
                 .unwrap_or_else(|| v8::undefined(scope).into());
             let used_v = used_fn.call(scope, global.into(), &[el, kv.into(), lfn]);
             if let Some(uv) = used_v.filter(|v| !v.is_null_or_undefined()) {
-                return uv
+                let raw_used = uv
                     .to_string(scope)
                     .map(|s| s.to_rust_string_lossy(scope))
                     .unwrap_or_default();
+                if let Some(px_str) = raw_used.strip_suffix("px") {
+                    if let (Ok(px), Some(z)) = (
+                        px_str.parse::<f64>(),
+                        rendered_raw_prop(scope, snapshot, "_zoom_accum")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|z| z.is_finite() && *z > 0.0 && (*z - 1.0).abs() > 1e-6),
+                    ) {
+                        let unzoomed = ((px / z).max(0.0) * 1000.0).round() / 1000.0;
+                        return if unzoomed == 0.0 {
+                            "0px".to_string()
+                        } else if unzoomed.fract() == 0.0 {
+                            format!("{}px", unzoomed as i64)
+                        } else {
+                            format!("{unzoomed}px")
+                        };
+                    }
+                }
+                return raw_used;
             }
         }
     }

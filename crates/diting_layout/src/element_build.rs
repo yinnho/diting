@@ -168,6 +168,15 @@ fn flush_run_into(
             .get(&id)
             .and_then(|s| s.physical_text_align())
             .unwrap_or(TextAlign::Left);
+        let tokens = std::cell::RefCell::new(None);
+        if crate::web_fonts::has_active_web_fonts() {
+            let cs = clip.and_then(|c| styles.get(&c)).or(Some(style));
+            crate::web_fonts::with_style_web_font(cs, || {
+                let _ = crate::text_run::run_tokens(
+                    &text, *fs, *bold, fonts, *mono, *wsp, run_ws, &tokens, *sc, *han,
+                );
+            });
+        }
         if let Ok(leaf) = taffy_tree.new_leaf_with_context(
             float_flow::run_style(),
             TextLeaf::Run {
@@ -189,7 +198,7 @@ fn flush_run_into(
                 align: run_align,
                 ellipsis: run_ellipsis,
                 line_clamp: run_clamp,
-                tokens: std::cell::RefCell::new(None),
+                tokens,
                 small_caps: *sc,
                 han: *han,
                 clip_src: clip,
@@ -255,10 +264,14 @@ fn flush_run_into(
     for seg in segs {
         match seg {
             RunSeg::Text(text, fs, bold, color, lh, deco, vs, mono, wsp, _, sc, han) => {
-                text_src::set_cur(pending_it.next());
-                leaves.extend(build_word_leaves(
-                    &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts, taffy_tree,
-                ));
+                let node_opt = pending_it.next();
+                text_src::set_cur(node_opt);
+                let cs = node_opt.and_then(|n| styles.get(&n)).or(Some(style));
+                crate::web_fonts::with_style_web_font(cs, || {
+                    leaves.extend(build_word_leaves(
+                        &text, fs, bold, color, lh, deco, vs, mono, wsp, sc, han, fonts, taffy_tree,
+                    ));
+                });
                 text_src::set_cur(None);
             }
             RunSeg::Nodes(nodes) => leaves.extend(nodes),
@@ -1137,9 +1150,11 @@ pub(crate) fn build_normal_sibling(
             let sc = small_caps_context(tree, child, styles);
             let han = han_context(tree, child, styles);
             text_src::set_cur(Some(child));
-            leaves.extend(build_word_leaves(
-                &text, fs, b, col, lh, deco, vs, mono, ws, sc, han, fonts, taffy_tree,
-            ));
+            crate::web_fonts::with_node_web_font(tree, child, styles, || {
+                leaves.extend(build_word_leaves(
+                    &text, fs, b, col, lh, deco, vs, mono, ws, sc, han, fonts, taffy_tree,
+                ));
+            });
             text_src::set_cur(None);
         } else {
             let sub = build_element(

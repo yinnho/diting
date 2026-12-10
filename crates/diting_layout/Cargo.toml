@@ -44,6 +44,7 @@ diting_swash = { path = "../diting_swash", default-features = false, features = 
 diting_html5ever = { path = "../diting_html5ever" }
 url = "2"
 base64 = "0.23"
+brotli-decompressor = "6"
 # Memory-mapped system fonts (the 183 MB color-emoji face stays on disk until
 # glyphs are touched).
 memmap2 = "0.9"

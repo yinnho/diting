@@ -265,10 +265,42 @@ fn band_frame_inner(
     } else {
         scale
     };
+    // CSS Backgrounds 3 §2.11.2: propagate the root element's (html) background
+    // color to the viewport canvas; if html has transparent background and no
+    // background-image, fall back to body's background color.
+    let canvas_bg = {
+        let blend_over_white = |c: diting_css::Color| -> [u8; 4] {
+            if c.3 == 255 {
+                [c.0, c.1, c.2, 255]
+            } else {
+                let a = c.3 as f32 / 255.0;
+                let ch =
+                    |v: u8| ((v as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0)) as u8;
+                [ch(c.0), ch(c.1), ch(c.2), 255]
+            }
+        };
+        let root_st = root.and_then(|r| styles.get(&r));
+        if let Some(c) = root_st.and_then(|s| s.background_color).filter(|c| c.3 > 0) {
+            blend_over_white(c)
+        } else if root_st.is_some_and(|s| s.background_image.is_some()) {
+            [255, 255, 255, 255]
+        } else {
+            let body_bg = dom
+                .query_selector_all("body")
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .and_then(|b| styles.get(&b))
+                .and_then(|s| s.background_color)
+                .filter(|c| c.3 > 0);
+            body_bg
+                .map(blend_over_white)
+                .unwrap_or([255, 255, 255, 255])
+        }
+    };
     let mut canvas = diting_layout::paint::Canvas::new_filled(
         (vw * scale) as usize,
         (vh * scale) as usize,
-        [255, 255, 255, 255],
+        canvas_bg,
     );
     let fonts = diting_layout::diting_fonts::font_book();
     // Vector-text collect: the items the PDF layer will redraw as glyphs drop

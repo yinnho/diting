@@ -937,6 +937,17 @@ fn rect_parse_attr(s: &str) -> [f64; 4] {
     out
 }
 
+fn svg_rect_bag<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let bag = svg_bag_get(scope, global, this)?;
+    let has_el = get_prop(scope, bag, "el").is_some_and(|x| !x.is_null_or_undefined());
+    let has_r = get_prop(scope, bag, "r").is_some_and(|x| !x.is_null_or_undefined());
+    (has_el || has_r).then_some(bag)
+}
+
 unsafe extern "C" fn cb_svg_rect_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -945,25 +956,27 @@ unsafe extern "C" fn cb_svg_rect_get(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let global = scope.get_current_context().global(scope);
-    let val = if let Some(bag) = svg_bag_get(scope, global, args.this().into()) {
-        if let Some(el) = get_prop(scope, bag, "el")
-            .filter(|x| !x.is_null_or_undefined())
-            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        {
-            let attr = get_prop(scope, bag, "attr")
-                .and_then(|x| x.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let s = el_get_attr(scope, el, &attr).unwrap_or_default();
-            rect_parse_attr(&s)[idx]
-        } else if let Some(ro) = get_prop(scope, bag, "r")
-            .filter(|x| !x.is_null_or_undefined())
-            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        {
-            get_num(scope, ro, RECT_KEYS[idx]).unwrap_or(0.0)
-        } else {
-            0.0
-        }
+    let Some(bag) = svg_rect_bag(scope, global, args.this().into()) else {
+        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    };
+    let val = if let Some(el) = get_prop(scope, bag, "el")
+        .filter(|x| !x.is_null_or_undefined())
+        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+    {
+        let attr = get_prop(scope, bag, "attr")
+            .and_then(|x| x.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let s = el_get_attr(scope, el, &attr).unwrap_or_default();
+        rect_parse_attr(&s)[idx]
+    } else if let Some(ro) = get_prop(scope, bag, "r")
+        .filter(|x| !x.is_null_or_undefined())
+        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+    {
+        get_num(scope, ro, RECT_KEYS[idx]).unwrap_or(0.0)
     } else {
         0.0
     };
@@ -976,11 +989,32 @@ unsafe extern "C" fn cb_svg_rect_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let Some(nv) = args.get(0).number_value(scope) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(bag) = svg_rect_bag(scope, global, args.this().into()) else {
+        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    let bag = svg_bag_ensure(scope, global, args.this().into());
+    let Some(num) = args.get(0).to_number(scope) else {
+        return;
+    };
+    let raw = num.value();
+    let f32_val = raw as f32;
+    if !raw.is_finite() || !f32_val.is_finite() {
+        let msg = v8::String::new(
+            scope,
+            &format!(
+                "Failed to set the '{}' property on 'SVGRect': The provided float value is non-finite.",
+                RECT_KEYS[idx]
+            ),
+        )
+        .unwrap();
+        let exc = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(exc);
+        return;
+    }
+    let nv = f64::from(f32_val);
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|x| !x.is_null_or_undefined())
         .and_then(|x| Local::<v8::Object>::try_from(x).ok())

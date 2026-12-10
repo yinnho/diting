@@ -1,6 +1,12 @@
 //! Native WebIDL `FontFace` & CSS Fonts validation (Phase C3b).
 
-use super::convert::{dom_string, fail, illegal_invocation, throw_dom_exception};
+#[path = "fontface_match.rs"]
+pub(super) mod match_css;
+
+use super::blob_form_d1e::call_global;
+use super::convert::{
+    dom_string, fail, illegal_invocation, new_dom_exception, throw_dom_exception,
+};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
@@ -13,8 +19,10 @@ use super::fontfaceset_api::{
     cb_ffs_status_get, cb_ffs_values, install_fontfaceset,
 };
 use super::value_families::{
-    build_iface, define_method_on, object_create, require_args, require_new, seal_iface,
+    build_iface, call_method, define_method_on, object_create, require_args, require_new,
+    seal_iface,
 };
+use match_css::{encode_base64, parse_css_src_list, validate_ff_desc};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
 pub(crate) fn fontface_external_refs() -> [RawCb; 22] {
@@ -49,402 +57,10 @@ pub(crate) fn fontface_extra_external_refs() -> [RawCb; 4] {
 }
 
 // ---------------------------------------------------------------------------
-// Pure Rust CSS Fonts descriptor & shorthand validators
+// FontFace defaults & helpers
 // ---------------------------------------------------------------------------
 
-const NAMED_STRETCH: &[&str] = &[
-    "ultra-condensed",
-    "extra-condensed",
-    "condensed",
-    "semi-condensed",
-    "normal",
-    "semi-expanded",
-    "expanded",
-    "extra-expanded",
-    "ultra-expanded",
-];
-
-fn is_unsigned_decimal(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() {
-        return false;
-    }
-    let mut i = 0;
-    let mut has_digit = false;
-    while i < b.len() && b[i].is_ascii_digit() {
-        has_digit = true;
-        i += 1;
-    }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let frac_start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            has_digit = true;
-            i += 1;
-        }
-        if !has_digit || (frac_start == 1 && i == frac_start) {
-            return false;
-        }
-    }
-    has_digit && i == b.len()
-}
-
-fn is_pct(s: &str) -> bool {
-    s.strip_suffix('%').is_some_and(is_unsigned_decimal)
-}
-
-fn validate_ff_desc(slot: &str, raw: &str) -> Option<String> {
-    let t = raw.trim();
-    match slot {
-        "style" => {
-            if t.eq_ignore_ascii_case("normal") || t.eq_ignore_ascii_case("italic") {
-                return Some(t.to_string());
-            }
-            if t.get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("oblique"))
-            {
-                let rest = &t[7..];
-                if rest.is_empty() {
-                    return Some(t.to_string());
-                }
-                if rest.starts_with(char::is_whitespace) {
-                    let deg = rest.trim_start();
-                    if let Some(num) = deg
-                        .strip_suffix("deg")
-                        .or_else(|| deg.strip_suffix("DEG"))
-                        .or_else(|| {
-                            let cut = deg.len().checked_sub(3)?;
-                            if deg
-                                .get(cut..)
-                                .is_some_and(|p| p.eq_ignore_ascii_case("deg"))
-                            {
-                                deg.get(..cut)
-                            } else {
-                                None
-                            }
-                        })
-                    {
-                        let n = num.strip_prefix('-').unwrap_or(num);
-                        if !n.is_empty() && n.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-                            let mut parts = n.split('.');
-                            let p1 = parts.next().unwrap_or("");
-                            let p2 = parts.next();
-                            if parts.next().is_none()
-                                && !p1.is_empty()
-                                && p1.bytes().all(|b| b.is_ascii_digit())
-                                && p2.is_none_or(|x| x.bytes().all(|b| b.is_ascii_digit()))
-                            {
-                                return Some(t.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            None
-        }
-        "weight" => {
-            if matches!(
-                t.to_ascii_lowercase().as_str(),
-                "normal" | "bold" | "bolder" | "lighter"
-            ) {
-                return Some(t.to_string());
-            }
-            let mut parts = t.split('.');
-            let p1 = parts.next().unwrap_or("");
-            let p2 = parts.next();
-            if parts.next().is_none()
-                && !p1.is_empty()
-                && p1.bytes().all(|b| b.is_ascii_digit())
-                && p2.is_none_or(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
-            {
-                if let Ok(n) = t.parse::<f64>() {
-                    if (1.0..=1000.0).contains(&n) {
-                        return Some(t.to_string());
-                    }
-                }
-            }
-            None
-        }
-        "stretch" => {
-            let low = t.to_ascii_lowercase();
-            if NAMED_STRETCH.contains(&low.as_str()) || is_pct(t) {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
-        "display" => {
-            if matches!(
-                t.to_ascii_lowercase().as_str(),
-                "auto" | "block" | "swap" | "fallback" | "optional"
-            ) {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
-        "unicodeRange" => {
-            let mut out = Vec::new();
-            for part in raw.split(',') {
-                let p = part.trim();
-                let rest = if p.get(..2).is_some_and(|q| q.eq_ignore_ascii_case("u+")) {
-                    &p[2..]
-                } else {
-                    return None;
-                };
-                let (lo, hi) = match rest.split_once('-') {
-                    Some((a, b)) => (a, Some(b)),
-                    None => (rest, None),
-                };
-                if lo.is_empty()
-                    || lo.len() > 6
-                    || !lo.bytes().all(|b| b.is_ascii_hexdigit() || b == b'?')
-                {
-                    return None;
-                }
-                let norm = |s: &str| {
-                    let trimmed = s.trim_start_matches('0');
-                    let s2 = if trimmed.is_empty() { "0" } else { trimmed };
-                    s2.to_ascii_uppercase()
-                };
-                if let Some(h) = hi {
-                    if h.is_empty() || h.len() > 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return None;
-                    }
-                    out.push(format!("U+{}-{}", norm(lo), norm(h)));
-                } else {
-                    out.push(format!("U+{}", norm(lo)));
-                }
-            }
-            Some(out.join(", "))
-        }
-        "variant" | "featureSettings" | "variationSettings" => {
-            if !t.is_empty() {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
-        "ascentOverride" | "descentOverride" | "lineGapOverride" => {
-            if t.eq_ignore_ascii_case("normal") || is_pct(t) {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
-        "sizeAdjust" => {
-            if is_pct(t) {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn source_str_ok(src: &str) -> bool {
-    let mut toks = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    for ch in src.chars() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            cur.push(ch);
-            continue;
-        }
-        if ch == '(' {
-            depth += 1;
-        } else if ch == ')' {
-            depth -= 1;
-        }
-        if ch == ',' && depth == 0 {
-            toks.push(cur.trim().to_string());
-            cur.clear();
-            continue;
-        }
-        cur.push(ch);
-    }
-    toks.push(cur.trim().to_string());
-    if depth != 0 || toks.is_empty() {
-        return false;
-    }
-    toks.iter().all(|t| {
-        let low = t.to_ascii_lowercase();
-        let after_fn = if let Some(r) = low.strip_prefix("url(") {
-            r
-        } else if let Some(r) = low.strip_prefix("local(") {
-            r
-        } else {
-            return false;
-        };
-        let Some(close) = after_fn.find(')') else {
-            return false;
-        };
-        let mut tail = after_fn[close + 1..].trim_start();
-        if let Some(r) = tail.strip_prefix("format(") {
-            let Some(c2) = r.find(')') else { return false };
-            tail = r[c2 + 1..].trim_start();
-        }
-        if let Some(r) = tail.strip_prefix("tech(") {
-            let Some(c3) = r.find(')') else { return false };
-            tail = r[c3 + 1..].trim_start();
-        }
-        tail.is_empty()
-    })
-}
-
-fn tokenize_font_shorthand(s: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in s.chars() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            cur.push(ch);
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        cur.push(ch);
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    Some(out)
-}
-
-fn is_style_kw(tok: &str) -> bool {
-    let low = tok.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "normal"
-            | "italic"
-            | "oblique"
-            | "small-caps"
-            | "bold"
-            | "bolder"
-            | "lighter"
-            | "ultra-condensed"
-            | "extra-condensed"
-            | "condensed"
-            | "semi-condensed"
-            | "semi-expanded"
-            | "expanded"
-            | "extra-expanded"
-            | "ultra-expanded"
-    ) {
-        return true;
-    }
-    let b = low.as_bytes();
-    b.len() == 3 && (b'1'..=b'9').contains(&b[0]) && b[1] == b'0' && b[2] == b'0'
-}
-
-fn is_size_tok(tok: &str) -> bool {
-    let low = tok.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "xx-small"
-            | "x-small"
-            | "small"
-            | "medium"
-            | "large"
-            | "x-large"
-            | "xx-large"
-            | "xxx-large"
-            | "smaller"
-            | "larger"
-    ) {
-        return true;
-    }
-    let s = low.strip_prefix('+').unwrap_or(&low);
-    const UNITS: &[&str] = &[
-        "px", "em", "rem", "%", "pt", "pc", "cm", "mm", "in", "q", "ex", "ch", "vw", "vh", "vmin",
-        "vmax",
-    ];
-    for &u in UNITS {
-        if let Some(num) = s.strip_suffix(u) {
-            if is_unsigned_decimal(num) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub(super) fn parse_font_families(font: &str) -> Option<Vec<String>> {
-    let toks = tokenize_font_shorthand(font.trim())?;
-    if toks.is_empty() {
-        return None;
-    }
-    let mut i = 0;
-    while i < toks.len() && is_style_kw(&toks[i]) {
-        i += 1;
-    }
-    if i >= toks.len() {
-        return None;
-    }
-    let size = toks[i].split('/').next().unwrap_or("");
-    if !is_size_tok(size) {
-        return None;
-    }
-    i += 1;
-    if i < toks.len() && toks[i].starts_with('/') {
-        i += 1;
-    }
-    if i >= toks.len() {
-        return None;
-    }
-    let fam_text = toks[i..].join(" ");
-    let fams: Vec<String> = fam_text
-        .split(',')
-        .map(|f| strip_outer_quotes(f.trim()).to_string())
-        .filter(|f| !f.is_empty())
-        .collect();
-    if fams.is_empty() {
-        None
-    } else {
-        Some(fams)
-    }
-}
-
-pub(super) fn strip_outer_quotes(s: &str) -> &str {
-    let s = s
-        .strip_prefix('"')
-        .or_else(|| s.strip_prefix('\''))
-        .unwrap_or(s);
-    s.strip_suffix('"')
-        .or_else(|| s.strip_suffix('\''))
-        .unwrap_or(s)
-}
-
-// ---------------------------------------------------------------------------
-// FontFace
-// ---------------------------------------------------------------------------
-
-const FF_DEFAULTS: &[(&str, &str)] = &[
+pub(super) const FF_DEFAULTS: &[(&str, &str)] = &[
     ("style", "normal"),
     ("weight", "normal"),
     ("stretch", "normal"),
@@ -476,6 +92,243 @@ const FF_DESC_PROPS: &[(&str, &str)] = &[
     ("variationSettings", "variationSettings"),
 ];
 
+const FONT_HELPERS_JS: &str = r#"(function(faceWm) {
+  let seq = 1;
+  function nextId() { return seq++; }
+  function docNidOf(doc) {
+    if (doc && doc._root && typeof doc._root._nid === 'number' && doc._root._nid > 0) {
+      return doc._root._nid;
+    }
+    return 0;
+  }
+  function syncFfs(ffsSt) {
+    if (!ffsSt) return;
+    const out = [];
+    const pushFace = (f, isManual) => {
+      const fst = faceWm.get(f);
+      if (!fst || fst.status !== 'loaded') return;
+      const d = fst.desc;
+      out.push({
+        id: fst.id,
+        cssKey: isManual ? '' : (fst.cssKey || ''),
+        family: fst.family,
+        weight: d.weight,
+        stretch: d.stretch,
+        style: d.style,
+        unicodeRange: d.unicodeRange,
+        isManual,
+        status: 'loaded',
+      });
+    };
+    if (ffsSt.cssList) {
+      for (const f of ffsSt.cssList) pushFace(f, false);
+    }
+    if (ffsSt.faces) {
+      for (const f of ffsSt.faces) pushFace(f, true);
+    }
+    _domRaw('font_sync', String(docNidOf(ffsSt.doc)), JSON.stringify(out));
+  }
+  function syncOwners(st) {
+    if (st && st.owners) {
+      for (const ffsSt of st.owners) syncFfs(ffsSt);
+    }
+  }
+  function toBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+  async function asyncLoad(face, st, sources, startIdx) {
+    for (let i = startIdx; i < sources.length; i++) {
+      const pair = sources[i];
+      const kind = pair[0], raw = pair[1];
+      try {
+        if (kind === 'local') {
+          if (_domRaw('font_validate', String(st.id), 'local:' + raw) === 'ok') {
+            st.status = 'loaded';
+            syncOwners(st);
+            st.resolve(face);
+            return face;
+          }
+        } else if (kind === 'url') {
+          if (raw.startsWith('data:')) {
+            if (_domRaw('font_validate', String(st.id), raw) === 'ok') {
+              st.status = 'loaded';
+              syncOwners(st);
+              st.resolve(face);
+              return face;
+            }
+          } else {
+            const base = st.baseUrl || (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' && location.href) || 'about:blank';
+            const resolved = new URL(raw, base).href;
+            let b64 = null;
+            if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
+              const origin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '';
+              const rawRes = await _OPS.op_fetch_url(
+                resolved, 'GET', '{"__diting_resource_type":"Font"}', '', origin, 'cors', 'same-origin', '\0about:client'
+              );
+              const parsed = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
+              if (parsed && parsed.status >= 200 && parsed.status < 300 && typeof parsed.bodyBase64 === 'string') {
+                b64 = parsed.bodyBase64;
+              }
+            } else {
+              const resp = await fetch(resolved);
+              if (resp && resp.ok) {
+                b64 = toBase64(await resp.arrayBuffer());
+              }
+            }
+            if (b64 !== null && _domRaw('font_validate', String(st.id), b64) === 'ok') {
+              st.status = 'loaded';
+              syncOwners(st);
+              st.resolve(face);
+              return face;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    st.status = 'error';
+    st.reject(new DOMException('A network error occurred.', 'NetworkError'));
+  }
+  return { nextId, docNidOf, syncFfs, syncOwners, asyncLoad };
+})"#;
+
+pub(super) fn read_cfg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    slot_val: Local<'_, v8::Value>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let cfg =
+        read_patch_slot(scope, slot_val).and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let wm = cfg
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let helpers = cfg
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    Some((wm, helpers))
+}
+
+pub(super) fn alloc_face_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    helpers: Local<'_, v8::Object>,
+) -> u64 {
+    call_method(scope, helpers, "nextId", &[])
+        .and_then(|v| v.integer_value(scope))
+        .unwrap_or(1) as u64
+}
+
+pub(super) fn call_sync_owners(
+    scope: &mut v8::PinScope<'_, '_>,
+    helpers: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let _ = call_method(tc, helpers, "syncOwners", &[st.into()]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+pub(super) fn call_sync_ffs(
+    scope: &mut v8::PinScope<'_, '_>,
+    helpers: Local<'_, v8::Object>,
+    ffs_st: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let _ = call_method(tc, helpers, "syncFfs", &[ffs_st.into()]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+pub(super) fn call_font_validate(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    id: u64,
+    payload: &str,
+) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8::String::new(tc, "font_validate").unwrap();
+    let a1 = v8::String::new(tc, &id.to_string()).unwrap();
+    let a2 = v8::String::new(tc, payload).unwrap();
+    let res = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_default();
+    if tc.has_caught() {
+        tc.reset();
+    }
+    res == "ok"
+}
+
+fn current_base_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
+    v8::tc_scope!(let tc, scope);
+    let dk = v8::String::new(tc, "document").unwrap();
+    if let Some(doc) = global
+        .get(tc, dk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let bk = v8::String::new(tc, "baseURI").unwrap();
+        if let Some(v) = doc.get(tc, bk.into()) {
+            let s = v.to_rust_string_lossy(tc);
+            if !s.is_empty() && s != "undefined" {
+                return s;
+            }
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+    "about:blank".to_string()
+}
+
+pub(super) fn create_promise_resolvers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<(
+    Local<'s, v8::Value>,
+    Local<'s, v8::Value>,
+    Local<'s, v8::Value>,
+)> {
+    let pk = v8::String::new(scope, "Promise").unwrap();
+    let p_ctor = global
+        .get(scope, pk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wr_v = call_method(scope, p_ctor, "withResolvers", &[])?;
+    let wr = Local::<v8::Object>::try_from(wr_v).ok()?;
+    let prk = v8::String::new(scope, "promise").unwrap();
+    let rsk = v8::String::new(scope, "resolve").unwrap();
+    let rjk = v8::String::new(scope, "reject").unwrap();
+    let loaded_v = wr.get(scope, prk.into())?;
+    let resolve_v = wr.get(scope, rsk.into())?;
+    let reject_v = wr.get(scope, rjk.into())?;
+    if let Ok(p) = Local::<v8::Promise>::try_from(loaded_v) {
+        p.mark_as_handled();
+    }
+    Some((loaded_v, resolve_v, reject_v))
+}
+
+pub(super) fn make_sources_js_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sources: &[(&str, String)],
+) -> Local<'s, v8::Array> {
+    let arr = v8::Array::new(scope, sources.len() as i32);
+    for (i, (kind, val)) in sources.iter().enumerate() {
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, v8::String::new(scope, kind).unwrap().into());
+        pair.set_index(scope, 1, v8::String::new(scope, val).unwrap().into());
+        arr.set_index(scope, i as u32, pair.into());
+    }
+    arr
+}
+
+// ---------------------------------------------------------------------------
+// FontFace callbacks
+// ---------------------------------------------------------------------------
+
 unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -487,24 +340,46 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 2, PRE) {
         return;
     }
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((wm, helpers)) = read_cfg(scope, args.data()) else {
         return;
     };
     let Some(fam) = dom_string(scope, args.get(0), PRE) else {
         return;
     };
     let src_v = args.get(1);
+    let mut is_buffer = false;
+    let mut buffer_bytes: Option<Vec<u8>> = None;
+    let mut parsed_sources: Option<Vec<(&'static str, String)>> = None;
     let mut ok = if src_v.is_string() {
-        source_str_ok(&src_v.to_rust_string_lossy(scope))
-    } else if src_v.is_array_buffer() || src_v.is_array_buffer_view() {
+        parsed_sources = parse_css_src_list(&src_v.to_rust_string_lossy(scope));
+        parsed_sources.is_some()
+    } else if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(src_v) {
+        is_buffer = true;
+        let byte_len = ab.byte_length();
+        let mut buf = vec![0u8; byte_len];
+        if byte_len > 0 {
+            let store = ab.get_backing_store();
+            for (dst, cell) in buf.iter_mut().zip(store.iter().take(byte_len)) {
+                *dst = cell.get();
+            }
+        }
+        buffer_bytes = Some(buf);
+        true
+    } else if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(src_v) {
+        is_buffer = true;
+        let byte_len = view.byte_length();
+        let mut buf = vec![0u8; byte_len];
+        if byte_len > 0 {
+            view.copy_contents(&mut buf);
+        }
+        buffer_bytes = Some(buf);
         true
     } else {
         let Some(s) = src_v.to_string(scope) else {
             return;
         };
-        source_str_ok(&s.to_rust_string_lossy(scope))
+        parsed_sources = parse_css_src_list(&s.to_rust_string_lossy(scope));
+        parsed_sources.is_some()
     };
 
     let desc_arg = args.get(2);
@@ -577,58 +452,9 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
     }
 
     let global = scope.get_current_context().global(scope);
-    let pk = v8::String::new(scope, "Promise").unwrap();
-    let Some(p_ctor) = global
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((loaded_v, resolve_v, reject_v)) = create_promise_resolvers(scope, global) else {
         return;
     };
-    let Some(wr_v) = super::value_families::call_method(scope, p_ctor, "withResolvers", &[]) else {
-        return;
-    };
-    let Ok(wr) = Local::<v8::Object>::try_from(wr_v) else {
-        return;
-    };
-    let prk = v8::String::new(scope, "promise").unwrap();
-    let rsk = v8::String::new(scope, "resolve").unwrap();
-    let rjk = v8::String::new(scope, "reject").unwrap();
-    let (Some(loaded_v), Some(resolve_v), Some(reject_v)) = (
-        wr.get(scope, prk.into()),
-        wr.get(scope, rsk.into()),
-        wr.get(scope, rjk.into()),
-    ) else {
-        return;
-    };
-    if let Ok(p) = Local::<v8::Promise>::try_from(loaded_v) {
-        p.mark_as_handled();
-    }
-
-    let status = if ok {
-        "unloaded"
-    } else {
-        let err =
-            super::convert::new_dom_exception(scope, "A network error occurred.", "NetworkError");
-        if let Ok(rej_fn) = Local::<v8::Function>::try_from(reject_v) {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            let _ = rej_fn.call(scope, undef, &[err]);
-        }
-        "error"
-    };
-
-    let st = v8::Object::new(scope);
-    let pairs: [(&str, Local<v8::Value>); 6] = [
-        ("family", v8::String::new(scope, &fam).unwrap().into()),
-        ("desc", desc_obj.into()),
-        ("status", v8::String::new(scope, status).unwrap().into()),
-        ("loaded", loaded_v),
-        ("resolve", resolve_v),
-        ("loadP", v8::null(scope).into()),
-    ];
-    for (k, v) in pairs {
-        let ks = v8::String::new(scope, k).unwrap();
-        let _ = st.set(scope, ks.into(), v);
-    }
 
     let proto = Local::<v8::Object>::try_from(args.new_target())
         .ok()
@@ -641,6 +467,69 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
         Some(o) => o,
         None => args.this(),
     };
+
+    let face_id = alloc_face_id(scope, helpers);
+    let status = if !ok {
+        let err = new_dom_exception(
+            scope,
+            "The source provided could not be parsed.",
+            "SyntaxError",
+        );
+        if let Ok(rej_fn) = Local::<v8::Function>::try_from(reject_v) {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let _ = rej_fn.call(scope, undef, &[err]);
+        }
+        "error"
+    } else if is_buffer {
+        let b64 = encode_base64(buffer_bytes.as_deref().unwrap_or(&[]));
+        if call_font_validate(scope, global, face_id, &b64) {
+            if let Ok(res_fn) = Local::<v8::Function>::try_from(resolve_v) {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                let _ = res_fn.call(scope, undef, &[obj.into()]);
+            }
+            "loaded"
+        } else {
+            let err = new_dom_exception(
+                scope,
+                "The font buffer could not be decoded.",
+                "SyntaxError",
+            );
+            if let Ok(rej_fn) = Local::<v8::Function>::try_from(reject_v) {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                let _ = rej_fn.call(scope, undef, &[err]);
+            }
+            "error"
+        }
+    } else {
+        "unloaded"
+    };
+
+    let sources_val: Local<v8::Value> = match parsed_sources {
+        Some(list) => make_sources_js_array(scope, &list).into(),
+        None => v8::null(scope).into(),
+    };
+    let base_url = current_base_url(scope, global);
+    let owners = v8::Set::new(scope);
+
+    let st = v8::Object::new(scope);
+    let pairs: [(&str, Local<v8::Value>); 11] = [
+        ("id", v8::Number::new(scope, face_id as f64).into()),
+        ("family", v8::String::new(scope, &fam).unwrap().into()),
+        ("desc", desc_obj.into()),
+        ("status", v8::String::new(scope, status).unwrap().into()),
+        ("loaded", loaded_v),
+        ("resolve", resolve_v),
+        ("reject", reject_v),
+        ("sources", sources_val),
+        ("baseUrl", v8::String::new(scope, &base_url).unwrap().into()),
+        ("cssKey", v8::null(scope).into()),
+        ("owners", owners.into()),
+    ];
+    for (k, v) in pairs {
+        let ks = v8::String::new(scope, k).unwrap();
+        let _ = st.set(scope, ks.into(), v);
+    }
+
     wm_set(scope, wm, obj.into(), st.into());
     rv.set(obj.into());
 }
@@ -652,9 +541,7 @@ unsafe extern "C" fn cb_ff_family_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((wm, _)) = read_cfg(scope, args.data()) else {
         illegal_invocation(scope);
         return;
     };
@@ -676,9 +563,7 @@ unsafe extern "C" fn cb_ff_family_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((wm, helpers)) = read_cfg(scope, args.data()) else {
         illegal_invocation(scope);
         return;
     };
@@ -697,6 +582,7 @@ unsafe extern "C" fn cb_ff_family_set(info: *const FunctionCallbackInfo) {
     };
     let k = v8::String::new(scope, "family").unwrap();
     let _ = st.set(scope, k.into(), v8::String::new(scope, &s).unwrap().into());
+    call_sync_owners(scope, helpers, st);
 }
 
 unsafe extern "C" fn cb_ff_desc_get(info: *const FunctionCallbackInfo) {
@@ -767,6 +653,9 @@ unsafe extern "C" fn cb_ff_desc_set(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0) as usize;
+    let helpers_opt = data
+        .get_index(scope, 2)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let Some(&(prop, slot)) = FF_DESC_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
@@ -801,6 +690,9 @@ unsafe extern "C" fn cb_ff_desc_set(info: *const FunctionCallbackInfo) {
             v8::String::new(scope, &canon).unwrap().into(),
         );
     }
+    if let Some(helpers) = helpers_opt {
+        call_sync_owners(scope, helpers, st);
+    }
 }
 
 unsafe extern "C" fn cb_ff_status_get(info: *const FunctionCallbackInfo) {
@@ -810,9 +702,7 @@ unsafe extern "C" fn cb_ff_status_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((wm, _)) = read_cfg(scope, args.data()) else {
         illegal_invocation(scope);
         return;
     };
@@ -852,9 +742,7 @@ unsafe extern "C" fn cb_ff_loaded_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((wm, _)) = read_cfg(scope, args.data()) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
@@ -881,9 +769,7 @@ unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some((wm, helpers)) = read_cfg(scope, args.data()) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
@@ -898,37 +784,137 @@ unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
         }
         return;
     };
-    let lpk = v8::String::new(scope, "loadP").unwrap();
-    let lp = st.get(scope, lpk.into());
-    if lp.is_none_or(|v| v.is_null() || v.is_undefined()) {
-        let sk = v8::String::new(scope, "status").unwrap();
-        let status = st
-            .get(scope, sk.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if status == "unloaded" {
+
+    let sk = v8::String::new(scope, "status").unwrap();
+    let status = st
+        .get(scope, sk.into())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+
+    if status == "unloaded" {
+        let id_k = v8::String::new(scope, "id").unwrap();
+        let face_id = st
+            .get(scope, id_k.into())
+            .and_then(|v| v.integer_value(scope))
+            .unwrap_or(0) as u64;
+        let src_k = v8::String::new(scope, "sources").unwrap();
+        let sources_arr = st
+            .get(scope, src_k.into())
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+        let global = scope.get_current_context().global(scope);
+        let mut settled = false;
+        let mut started_async = false;
+
+        if let Some(srcs) = sources_arr {
+            for i in 0..srcs.length() {
+                let Some(pair) = srcs
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let kind = pair
+                    .get_index(scope, 0)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let raw = pair
+                    .get_index(scope, 1)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if kind == "local" {
+                    if call_font_validate(scope, global, face_id, &format!("local:{raw}")) {
+                        let _ = st.set(
+                            scope,
+                            sk.into(),
+                            v8::String::new(scope, "loaded").unwrap().into(),
+                        );
+                        call_sync_owners(scope, helpers, st);
+                        let rk = v8::String::new(scope, "resolve").unwrap();
+                        if let Some(res_fn) = st
+                            .get(scope, rk.into())
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        {
+                            let undef: Local<v8::Value> = v8::undefined(scope).into();
+                            let _ = res_fn.call(scope, undef, &[this.into()]);
+                        }
+                        settled = true;
+                        break;
+                    }
+                } else if kind == "url" {
+                    if raw.starts_with("data:") {
+                        if call_font_validate(scope, global, face_id, &raw) {
+                            let _ = st.set(
+                                scope,
+                                sk.into(),
+                                v8::String::new(scope, "loaded").unwrap().into(),
+                            );
+                            call_sync_owners(scope, helpers, st);
+                            let rk = v8::String::new(scope, "resolve").unwrap();
+                            if let Some(res_fn) = st
+                                .get(scope, rk.into())
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            {
+                                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                                let _ = res_fn.call(scope, undef, &[this.into()]);
+                            }
+                            settled = true;
+                            break;
+                        }
+                    } else {
+                        let _ = st.set(
+                            scope,
+                            sk.into(),
+                            v8::String::new(scope, "loading").unwrap().into(),
+                        );
+                        let start_idx = v8::Integer::new_from_unsigned(scope, i);
+                        let _ = call_method(
+                            scope,
+                            helpers,
+                            "asyncLoad",
+                            &[this.into(), st.into(), srcs.into(), start_idx.into()],
+                        );
+                        started_async = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !settled && !started_async {
             let _ = st.set(
                 scope,
                 sk.into(),
-                v8::String::new(scope, "loaded").unwrap().into(),
+                v8::String::new(scope, "error").unwrap().into(),
             );
-            let rk = v8::String::new(scope, "resolve").unwrap();
-            if let Some(res_fn) = st
-                .get(scope, rk.into())
+            let err = new_dom_exception(scope, "A network error occurred.", "NetworkError");
+            let rjk = v8::String::new(scope, "reject").unwrap();
+            if let Some(rej_fn) = st
+                .get(scope, rjk.into())
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
-                let _ = res_fn.call(scope, undef, &[this.into()]);
+                let _ = rej_fn.call(scope, undef, &[err]);
             }
         }
-        let lk = v8::String::new(scope, "loaded").unwrap();
-        if let Some(loaded) = st.get(scope, lk.into()) {
-            let _ = st.set(scope, lpk.into(), loaded);
-            rv.set(loaded);
-        }
-    } else if let Some(existing) = lp {
-        rv.set(existing);
     }
+
+    let lk = v8::String::new(scope, "loaded").unwrap();
+    if let Some(loaded) = st.get(scope, lk.into()) {
+        rv.set(loaded);
+    }
+}
+
+fn build_font_helpers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    face_wm: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let src = v8::String::new(scope, FONT_HELPERS_JS)?;
+    let script = v8::Script::compile(scope, src, None)?;
+    let factory_v = script.run(scope)?;
+    let factory = Local::<v8::Function>::try_from(factory_v).ok()?;
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let res = factory.call(scope, undef, &[face_wm.into()])?;
+    Local::<v8::Object>::try_from(res).ok()
 }
 
 pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -942,43 +928,53 @@ pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     ) else {
         return;
     };
+    let Some(helpers) = build_font_helpers(scope, face_wm) else {
+        return;
+    };
+
+    let cfg = v8::Array::new(scope, 4);
+    cfg.set_index(scope, 0, face_wm.into());
+    cfg.set_index(scope, 1, helpers.into());
+    cfg.set_index(scope, 3, state_wm.into());
 
     // --- FontFace ---
-    let face_slot = alloc_patch_slot(scope, global, face_wm.into());
+    let cfg_slot = alloc_patch_slot(scope, global, cfg.into());
     if let Some((ctor_obj, ffp)) =
-        build_iface(scope, global, "FontFace", 2, cb_ff_ctor, Some(face_slot))
+        build_iface(scope, global, "FontFace", 2, cb_ff_ctor, Some(cfg_slot))
     {
-        let fg = make_native_fn(scope, cb_ff_family_get, "get family", 0, Some(face_slot));
-        let fs = make_native_fn(scope, cb_ff_family_set, "set family", 1, Some(face_slot));
+        cfg.set_index(scope, 2, ffp.into());
+
+        let fg = make_native_fn(scope, cb_ff_family_get, "get family", 0, Some(cfg_slot));
+        let fs = make_native_fn(scope, cb_ff_family_set, "set family", 1, Some(cfg_slot));
         let fk: Local<Name> = v8::String::new(scope, "family").unwrap().into();
         define_accessor(scope, &h, ffp, fk, fg, fs, true, true);
 
         for (i, &(prop, _)) in FF_DESC_PROPS[..12].iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
+            let pair = v8::Array::new(scope, 3);
             pair.set_index(scope, 0, face_wm.into());
             pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
+            pair.set_index(scope, 2, helpers.into());
             let slot = alloc_patch_slot(scope, global, pair.into());
             let g = make_native_fn(scope, cb_ff_desc_get, &format!("get {prop}"), 0, Some(slot));
             let s = make_native_fn(scope, cb_ff_desc_set, &format!("set {prop}"), 1, Some(slot));
             let pk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
             define_accessor(scope, &h, ffp, pk, g, s, true, true);
         }
-        if let Some(sg) = make_native_fn(scope, cb_ff_status_get, "get status", 0, Some(face_slot))
-        {
+        if let Some(sg) = make_native_fn(scope, cb_ff_status_get, "get status", 0, Some(cfg_slot)) {
             let sk: Local<Name> = v8::String::new(scope, "status").unwrap().into();
             define_accessor(scope, &h, ffp, sk, Some(sg), None, true, true);
         }
-        if let Some(lg) = make_native_fn(scope, cb_ff_loaded_get, "get loaded", 0, Some(face_slot))
-        {
+        if let Some(lg) = make_native_fn(scope, cb_ff_loaded_get, "get loaded", 0, Some(cfg_slot)) {
             let lk: Local<Name> = v8::String::new(scope, "loaded").unwrap().into();
             define_accessor(scope, &h, ffp, lk, Some(lg), None, true, true);
         }
-        define_method_on(scope, ffp, "load", 0, cb_ff_load, Some(face_slot));
+        define_method_on(scope, ffp, "load", 0, cb_ff_load, Some(cfg_slot));
 
         // variationSettings sits after load() in Chrome's own order
-        let vpair = v8::Array::new(scope, 2);
+        let vpair = v8::Array::new(scope, 3);
         vpair.set_index(scope, 0, face_wm.into());
         vpair.set_index(scope, 1, v8::Integer::new(scope, 12).into());
+        vpair.set_index(scope, 2, helpers.into());
         let vslot = alloc_patch_slot(scope, global, vpair.into());
         let vg = make_native_fn(
             scope,
@@ -1000,5 +996,5 @@ pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         seal_iface(scope, ctor_obj, ffp);
     }
 
-    install_fontfaceset(scope, global, &h, face_wm, state_wm, insts_wm);
+    install_fontfaceset(scope, global, &h, cfg, face_wm, state_wm, insts_wm);
 }

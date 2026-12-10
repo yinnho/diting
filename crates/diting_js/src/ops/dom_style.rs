@@ -349,7 +349,13 @@ pub(crate) fn dom_cmd_sheets(
                 "false".to_string()
             }
         }
-        _ => return Err((arg1, arg2)),
+        _ => {
+            if let Some(res) = super::fonts::handle_font_dom_cmd(gs, _dom, cmd, &arg1, &arg2) {
+                res
+            } else {
+                return Err((arg1, arg2));
+            }
+        }
     })
 }
 
@@ -1079,6 +1085,12 @@ pub(crate) fn dom_cmd_scroll_style(
                     }
                     for (k, v) in diting_css::props::missing_initials(&target.custom) {
                         obj.insert(k, serde_json::Value::String(v));
+                    }
+                    if pseudo_kind == 0 && (target.zoom_accum - 1.0).abs() > 1e-6 {
+                        obj.insert(
+                            "_zoom_accum".to_string(),
+                            serde_json::Value::String(target.zoom_accum.to_string()),
+                        );
                     }
                     // Insets and a resolved transform-origin. Pseudos have no
                     // box of their own, so they keep the specified spelling.

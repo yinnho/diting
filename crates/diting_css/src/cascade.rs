@@ -196,6 +196,8 @@ pub fn cascade_element(
         // own declaration carries None here.
         style.font_family = parent.font_family.clone();
         style.font_weight = style.font_weight.or(parent.font_weight);
+        style.font_style = style.font_style.or(parent.font_style);
+        style.font_stretch = style.font_stretch.or(parent.font_stretch);
         // `.or` (not overwrite): the element's own UA declaration beats an
         // inherited value — a th stays centered inside a text-align:right
         // ancestor, matching every browser UA sheet.
@@ -220,6 +222,14 @@ pub fn cascade_element(
         style.white_space = style.white_space.or(parent.white_space);
         // font-variant-caps inherits (small-caps synthesis flows down).
         style.font_variant_caps = style.font_variant_caps.or(parent.font_variant_caps);
+        style.font_variant_alternates = style
+            .font_variant_alternates
+            .or_else(|| parent.font_variant_alternates.clone());
+        style.font_variant_emoji = style.font_variant_emoji.or(parent.font_variant_emoji);
+        style.font_variant_position = style.font_variant_position.or(parent.font_variant_position);
+        style.overflow_wrap = style.overflow_wrap.or(parent.overflow_wrap);
+        style.white_space_collapse = style.white_space_collapse.or(parent.white_space_collapse);
+        style.writing_mode = style.writing_mode.or(parent.writing_mode);
         // `quotes` inherits so a pseudo's open-quote picks up an ancestor's
         // declared pairs.
         style.quotes = style.quotes.or(parent.quotes.clone());

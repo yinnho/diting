@@ -11,7 +11,7 @@ use crate::len_parse::{
 };
 use crate::style_kw::{
     parse_column_count_token, parse_column_width_token, parse_columns_shorthand, AlignContentMode,
-    AlignMode, ColCount, ColWidth, FlexDirection, FlexWrapMode, GridTrack, JustifyMode,
+    AlignMode, ColCount, ColWidth, ColumnSpan, FlexDirection, FlexWrapMode, GridTrack, JustifyMode,
 };
 
 struct ParsedGridShorthand {
@@ -741,6 +741,80 @@ pub(crate) fn apply_flex_grid(
             }
             None => false,
         },
+        "column-span" => match v.to_ascii_lowercase().as_str() {
+            "none" => {
+                style.column_span = Some(ColumnSpan::None);
+                true
+            }
+            "all" => {
+                style.column_span = Some(ColumnSpan::All);
+                true
+            }
+            _ => false,
+        },
+        "animation-timeline" => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Some(false);
+            }
+            let low = trimmed.to_ascii_lowercase();
+            let ok = low == "auto"
+                || low == "none"
+                || trimmed.starts_with("--")
+                || low.starts_with("scroll(")
+                || low.starts_with("view(");
+            if !ok {
+                return Some(false);
+            }
+            style.animation_timeline =
+                Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "));
+            true
+        }
+        "animation-range-start" | "animation-range-end" => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Some(false);
+            }
+            let norm = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            let parts: Vec<&str> = norm.split_whitespace().collect();
+            let is_range_name = |s: &str| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "cover" | "contain" | "entry" | "exit" | "entry-crossing" | "exit-crossing"
+                )
+            };
+            let is_offset = |s: &str| css_len(s, fonts).is_some();
+            let valid = match parts.as_slice() {
+                [one] => one.eq_ignore_ascii_case("normal") || is_range_name(one) || is_offset(one),
+                [first, second] => is_range_name(first) && is_offset(second),
+                _ => false,
+            };
+            if !valid {
+                return Some(false);
+            }
+            let spelled = if parts.len() == 1 && parts[0].eq_ignore_ascii_case("normal") {
+                "normal".to_string()
+            } else {
+                parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if i == 0 && is_range_name(p) {
+                            p.to_ascii_lowercase()
+                        } else {
+                            (*p).to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            if name == "animation-range-start" {
+                style.animation_range_start = Some(spelled);
+            } else {
+                style.animation_range_end = Some(spelled);
+            }
+            true
+        }
         "columns" => match parse_columns_shorthand(v, fonts) {
             Some((width, count)) => {
                 style.column_width = match width {

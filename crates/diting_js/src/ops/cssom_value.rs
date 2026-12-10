@@ -109,7 +109,15 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "word-spacing",
     "text-transform",
     "font-variant-caps",
+    "font-variant-alternates",
+    "font-variant-emoji",
+    "font-variant-position",
     "font-variant",
+    "overflow-wrap",
+    "white-space-collapse",
+    "writing-mode",
+    "object-fit",
+    "background-position-x",
     "container-type",
     "container-name",
     "white-space",
@@ -168,6 +176,7 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "column-gap",
     "column-width",
     "column-count",
+    "column-span",
     "grid-template-rows",
     "grid-template-columns",
     "grid-template-areas",
@@ -195,6 +204,9 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "animation-iteration-count",
     "animation-direction",
     "animation-play-state",
+    "animation-timeline",
+    "animation-range-start",
+    "animation-range-end",
     "transition-property",
     "transition-duration",
     "transition-delay",
@@ -964,6 +976,78 @@ fn computed_flex_grid(
         // shorthand is row then column (CSS gap grammar).
         "column-width" => Some(diting_css::column_width_css(s.column_width)),
         "column-count" => Some(diting_css::column_count_css(s.column_count)),
+        "column-span" => Some(
+            match s.column_span {
+                Some(ColumnSpan::All) => "all",
+                _ => "none",
+            }
+            .into(),
+        ),
+        "object-fit" => Some(
+            match s.object_fit {
+                Some(ObjectFit::Contain) => "contain",
+                Some(ObjectFit::Cover) => "cover",
+                Some(ObjectFit::None) => "none",
+                Some(ObjectFit::ScaleDown) => "scale-down",
+                _ => "fill",
+            }
+            .into(),
+        ),
+        "background-position-x" => Some(
+            s.background_position_x
+                .clone()
+                .unwrap_or_else(|| "0%".into()),
+        ),
+        "font-variant-alternates" => Some(
+            s.font_variant_alternates
+                .clone()
+                .unwrap_or_else(|| "normal".into()),
+        ),
+        "font-variant-emoji" => Some(
+            match s.font_variant_emoji {
+                Some(FontVariantEmoji::Text) => "text",
+                Some(FontVariantEmoji::Emoji) => "emoji",
+                Some(FontVariantEmoji::Unicode) => "unicode",
+                _ => "normal",
+            }
+            .into(),
+        ),
+        "font-variant-position" => Some(
+            match s.font_variant_position {
+                Some(FontVariantPosition::Sub) => "sub",
+                Some(FontVariantPosition::Super) => "super",
+                _ => "normal",
+            }
+            .into(),
+        ),
+        "overflow-wrap" => Some(
+            match s.overflow_wrap {
+                Some(OverflowWrap::BreakWord) => "break-word",
+                Some(OverflowWrap::Anywhere) => "anywhere",
+                _ => "normal",
+            }
+            .into(),
+        ),
+        "white-space-collapse" => Some(
+            match s.white_space_collapse {
+                Some(WhiteSpaceCollapse::Preserve) => "preserve",
+                Some(WhiteSpaceCollapse::PreserveBreaks) => "preserve-breaks",
+                Some(WhiteSpaceCollapse::PreserveSpaces) => "preserve-spaces",
+                Some(WhiteSpaceCollapse::BreakSpaces) => "break-spaces",
+                _ => "collapse",
+            }
+            .into(),
+        ),
+        "writing-mode" => Some(
+            match s.writing_mode {
+                Some(WritingMode::VerticalRl) => "vertical-rl",
+                Some(WritingMode::VerticalLr) => "vertical-lr",
+                Some(WritingMode::SidewaysRl) => "sideways-rl",
+                Some(WritingMode::SidewaysLr) => "sideways-lr",
+                _ => "horizontal-tb",
+            }
+            .into(),
+        ),
         "grid-template-rows"
         | "grid-template-columns"
         | "grid-template-areas"
@@ -1086,6 +1170,21 @@ fn computed_transform_motion(
         }),
         "animation-direction" => Some("normal".into()),
         "animation-play-state" => Some("running".into()),
+        "animation-timeline" => Some(
+            s.animation_timeline
+                .clone()
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        "animation-range-start" => Some(
+            s.animation_range_start
+                .clone()
+                .unwrap_or_else(|| "normal".into()),
+        ),
+        "animation-range-end" => Some(
+            s.animation_range_end
+                .clone()
+                .unwrap_or_else(|| "normal".into()),
+        ),
         // CSS transition longhands from the shorthand's TransitionSpec. Chrome
         // spells an unset transition-property "all" (the initial), and the
         // spec table's "none" keyword only appears when declared.

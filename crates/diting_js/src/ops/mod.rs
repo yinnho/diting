@@ -36,6 +36,7 @@ mod fetch_gate;
 mod fetch_intercept;
 mod fetch_stream;
 mod fetch_walk;
+mod fonts;
 mod mo;
 mod named_reg;
 mod node_order;

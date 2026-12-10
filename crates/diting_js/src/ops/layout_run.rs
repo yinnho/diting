@@ -500,63 +500,57 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         .as_ref()
         .is_some_and(|(e, _, key)| *e == epoch && *key == ident);
     let solve_src = if reuse { "cached" } else { "full" };
-    let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) = if reuse {
-        // Borrow held only across layout_collect, which never touches
-        // JsState — nothing else can interleave on this single thread.
-        let guard = gs.geometry_cache.borrow();
-        let (_, solved, _) = guard.as_ref().expect("freshness checked above");
-        let canvases = gs.canvas_images.borrow();
-        diting_layout::layout_collect_with_images(
-            dom,
-            &styles_map,
-            &fonts,
-            solved,
-            viewport_width,
-            Some(&canvases),
-        )
-    } else {
-        // The byte table the run resolves http(s) img sources against.
-        // Empty → None keeps the all-placeholder path byte-identical to
-        // before (and lets the caller decide when rasters are worth
-        // fetching).
-        let bytes_map = gs.image_bytes.borrow();
-        let network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>> =
-            if bytes_map.is_empty() {
-                None
+    let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
+        super::fonts::with_doc_web_fonts(gs, dom, 0, || {
+            if reuse {
+                let guard = gs.geometry_cache.borrow();
+                let (_, solved, _) = guard.as_ref().expect("freshness checked above");
+                let canvases = gs.canvas_images.borrow();
+                diting_layout::layout_collect_with_images(
+                    dom,
+                    &styles_map,
+                    &fonts,
+                    solved,
+                    viewport_width,
+                    Some(&canvases),
+                )
             } else {
-                Some(&bytes_map)
-            };
-        let doc_url = gs.document.url();
-        // The container probe solved exactly these inputs. When it gated no
-        // extra rules into the cascade the final solve is bit-identical, so
-        // hand the probe forward instead of paying a second full-page solve.
-        let solved = match probe_solved.take() {
-            Some(probe) if !container_extended => probe,
-            _ => diting_layout::layout_solve(
-                dom,
-                &styles_map,
-                &fonts,
-                viewport_width,
-                viewport_height,
-                network_bytes,
-                Some(doc_url.as_str()),
-            ),
-        };
-        drop(bytes_map);
-        gs.solves.set(gs.solves.get() + 1);
-        let canvases = gs.canvas_images.borrow();
-        let run = diting_layout::layout_collect_with_images(
-            dom,
-            &styles_map,
-            &fonts,
-            &solved,
-            viewport_width,
-            Some(&canvases),
-        );
-        drop(canvases);
-        *gs.geometry_cache.borrow_mut() = Some((epoch, solved, ident));
-        run
-    };
+                let bytes_map = gs.image_bytes.borrow();
+                let network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>> =
+                    if bytes_map.is_empty() {
+                        None
+                    } else {
+                        Some(&bytes_map)
+                    };
+                let doc_url = gs.document.url();
+                let solved = match probe_solved.take() {
+                    Some(probe) if !container_extended => probe,
+                    _ => diting_layout::layout_solve(
+                        dom,
+                        &styles_map,
+                        &fonts,
+                        viewport_width,
+                        viewport_height,
+                        network_bytes,
+                        Some(doc_url.as_str()),
+                    ),
+                };
+                drop(bytes_map);
+                gs.solves.set(gs.solves.get() + 1);
+                let canvases = gs.canvas_images.borrow();
+                let run = diting_layout::layout_collect_with_images(
+                    dom,
+                    &styles_map,
+                    &fonts,
+                    &solved,
+                    viewport_width,
+                    Some(&canvases),
+                );
+                drop(canvases);
+                *gs.geometry_cache.borrow_mut() = Some((epoch, solved, ident));
+                run
+            }
+        });
     if trace {
         let t_layout = t0.elapsed();
         eprintln!(
@@ -837,27 +831,30 @@ pub(crate) fn iframe_layout_run(
     );
     diting_css::props::restore_snapshot(&saved_props);
     let fonts = diting_layout::diting_fonts::font_book();
-    let solved = diting_layout::layout_solve_rooted(
-        dom,
-        &styles_map,
-        &fonts,
-        vw,
-        vh,
-        None,
-        None,
-        Some(root),
-    );
-    let canvases = gs.canvas_images.borrow();
     let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
-        diting_layout::layout_collect_with_images(
-            dom,
-            &styles_map,
-            &fonts,
-            &solved,
-            vw,
-            Some(&canvases),
-        );
-    drop(canvases);
+        super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
+            let solved = diting_layout::layout_solve_rooted(
+                dom,
+                &styles_map,
+                &fonts,
+                vw,
+                vh,
+                None,
+                None,
+                Some(root),
+            );
+            let canvases = gs.canvas_images.borrow();
+            let res = diting_layout::layout_collect_with_images(
+                dom,
+                &styles_map,
+                &fonts,
+                &solved,
+                vw,
+                Some(&canvases),
+            );
+            drop(canvases);
+            res
+        });
     let run = std::rc::Rc::new((
         rects
             .into_iter()
