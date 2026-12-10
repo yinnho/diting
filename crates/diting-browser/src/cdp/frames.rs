@@ -643,9 +643,10 @@ pub(super) fn wrap_call_on_for_frame(
 }
 
 pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds || (globalThis.__diting_iso_worlds = Object.create(null));\
-    var __getIso = function(id, hostWin) {\
+    var __getIso = function(id, hostWin, hostDoc) {\
         if (__gw[id]) return __gw[id];\
         var hw = hostWin || globalThis;\
+        var hd = hostDoc || null;\
         var bag = Object.create(null);\
         var bound = Object.create(null);\
         var bi = globalThis.__diting_builtins;\
@@ -658,11 +659,13 @@ pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_i
             has: function(t, p) {\
                 if (p === Symbol.unscopables || p === 'eval') return false;\
                 if (p === 'window' || p === 'self' || p === 'globalThis') return true;\
+                if (p === 'document' && hd) return true;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return true;\
                 return isAllowed(p);\
             },\
             get: function(t, p) {\
                 if (p === 'window' || p === 'self' || p === 'globalThis') return proxy;\
+                if (p === 'document' && hd) return hd;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];\
                 if (!isAllowed(p)) return undefined;\
                 var v = Reflect.get(hw, p, hw);\
@@ -732,7 +735,7 @@ pub(super) fn wrap_eval_for_isolated_world(
                 var __w = __f._iframeWin || __f.contentWindow;\
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
-                var __iso = __getIso({world_id}, __w);\
+                var __iso = __getIso({world_id}, __w, __d);\
                 {prelude}\
                 return (function(window, document, self, globalThis){{\
                     with (__iso) {{ return eval({script_lit}); }}\
@@ -772,7 +775,7 @@ pub(super) fn wrap_call_on_for_isolated_world(
                 var __w = __f._iframeWin || __f.contentWindow;\
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
-                var __iso = __getIso({world_id}, __w);\
+                var __iso = __getIso({world_id}, __w, __d);\
                 {prelude}\
                 var __fn = (function(window, document, self, globalThis){{\
                     with (__iso) {{ return ({declaration}); }}\

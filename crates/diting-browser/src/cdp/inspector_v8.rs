@@ -1,6 +1,6 @@
 //! Native V8 Inspector CDP bridge (`Debugger.*`, `Profiler.*`,
 //! `Runtime.{setAsyncCallStackDepth,terminateExecution,compileScript,runScript}`,
-//! `Performance.getMetrics`, and `Page.crash`).
+//! and `Page.crash`).
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -10,9 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::hub::PauseKind;
-use super::{
-    ack, deliver, now_secs, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
-};
+use super::{ack, deliver, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
 static CALL_ID: AtomicI32 = AtomicI32::new(1);
@@ -26,7 +24,6 @@ pub(super) fn is_handled(method: &str) -> bool {
                 | "Runtime.terminateExecution"
                 | "Runtime.compileScript"
                 | "Runtime.runScript"
-                | "Performance.getMetrics"
                 | "Page.crash"
         )
 }
@@ -334,52 +331,6 @@ async fn handle_terminate_execution(
     Ok(ack(id, session))
 }
 
-async fn handle_performance_metrics(
-    hub: &SharedHub,
-    id: &Value,
-    session: &str,
-) -> Result<Out, Failure> {
-    let (perf_enabled, frames_count) = {
-        let guard = hub.lock().await;
-        let enabled = guard
-            .sessions
-            .get(session)
-            .map(|s| s.perf_enabled)
-            .ok_or(Failure::UnknownSession)?;
-        let frames = page_of(&guard, session)
-            .map(|p| (p.child_frames.len() + 1) as f64)
-            .unwrap_or(1.0);
-        (enabled, frames)
-    };
-    if !perf_enabled {
-        return Ok(Out::from_frames(vec![ok(
-            id,
-            Some(session),
-            json!({ "metrics": [] }),
-        )]));
-    }
-    let metrics = json!([
-        { "name": "Timestamp", "value": now_secs() },
-        { "name": "Documents", "value": 1.0 },
-        { "name": "Frames", "value": frames_count },
-        { "name": "JSEventListeners", "value": 0.0 },
-        { "name": "Nodes", "value": 1.0 },
-        { "name": "LayoutCount", "value": 1.0 },
-        { "name": "RecalcStyleCount", "value": 1.0 },
-        { "name": "LayoutDuration", "value": 0.0 },
-        { "name": "RecalcStyleDuration", "value": 0.0 },
-        { "name": "ScriptDuration", "value": 0.0 },
-        { "name": "TaskDuration", "value": 0.0 },
-        { "name": "JSHeapUsedSize", "value": 0.0 },
-        { "name": "JSHeapTotalSize", "value": 0.0 }
-    ]);
-    Ok(Out::from_frames(vec![ok(
-        id,
-        Some(session),
-        json!({ "metrics": metrics }),
-    )]))
-}
-
 async fn handle_page_crash(hub: &SharedHub, id: &Value, session: &str) -> Result<Out, Failure> {
     let mut out = Out::default();
     let engine = {
@@ -510,7 +461,6 @@ pub(super) async fn handle_page(
 ) -> Result<Out, Failure> {
     match method {
         "Runtime.terminateExecution" => return handle_terminate_execution(&hub, id, session).await,
-        "Performance.getMetrics" => return handle_performance_metrics(&hub, id, session).await,
         "Page.crash" => return handle_page_crash(&hub, id, session).await,
         _ => {}
     }

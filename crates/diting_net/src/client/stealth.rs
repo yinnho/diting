@@ -406,9 +406,13 @@ impl HttpClient {
                 hdrs.insert("origin".to_string(), origin);
             }
         }
+        let is_nav = super::metadata::is_navigation(resource_type);
         for (k, v) in self.extra_headers.read().await.iter() {
-            if !has_ci(&hdrs, k) {
-                hdrs.insert(k.clone(), v.clone());
+            let Some(wire_k) = super::metadata::extra_header_wire_name(k, is_nav) else {
+                continue;
+            };
+            if !has_ci(&hdrs, wire_k) {
+                hdrs.insert(wire_k.to_string(), v.clone());
             }
         }
         if !has_ci(&hdrs, "user-agent") {

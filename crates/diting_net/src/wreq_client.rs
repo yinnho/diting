@@ -905,9 +905,14 @@ impl StealthHttpClient {
                 req = req.header("Cookie", &cookie_header);
             }
 
+            let is_nav = crate::client::metadata::is_navigation(resource_type);
             for (k, v) in extra.iter() {
-                if !request_local(k) {
-                    req = req.header(k.as_str(), v.as_str());
+                let Some(wire_k) = crate::client::metadata::extra_header_wire_name(k, is_nav)
+                else {
+                    continue;
+                };
+                if !request_local(wire_k) {
+                    req = req.header(wire_k, v.as_str());
                 }
             }
             // Request-local headers ride the first hop only: they were

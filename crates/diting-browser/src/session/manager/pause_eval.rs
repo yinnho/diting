@@ -136,17 +136,28 @@ pub(crate) fn is_active_js(engine_session: &str) -> bool {
 }
 
 pub(crate) fn terminate_execution(engine_session: &str) -> bool {
+    let is_paused = PAUSE_HANDLES
+        .read()
+        .ok()
+        .and_then(|map| {
+            map.get(engine_session)
+                .map(|((_, p), _)| p.load(Ordering::SeqCst))
+        })
+        .unwrap_or(false);
     let entry = ISOLATE_INTERRUPTS.read().ok().and_then(|map| {
         map.get(engine_session).map(|e| {
             (
                 e.isolate_handle.clone(),
+                e.active_js.clone(),
                 e.cdp_terminated.clone(),
                 e.inspector.clone(),
             )
         })
     });
-    let terminated = if let Some((handle, flag, inspector)) = entry {
-        if let Some(insp) = inspector {
+    let terminated = if let Some((handle, active_js, flag, inspector)) = entry {
+        if !active_js.load(Ordering::SeqCst) && !is_paused {
+            false
+        } else if let Some(insp) = inspector {
             insp.terminate_execution()
         } else {
             flag.store(true, Ordering::SeqCst);

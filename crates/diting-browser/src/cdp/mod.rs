@@ -826,10 +826,17 @@ async fn forward(
         } else {
             Vec::new()
         };
+        let engine = page.engine_session.clone();
+        let target_id = page.target_id.clone();
+        let dom_front = page.dom_front_pushed;
+        let debugger_active = hub
+            .sessions
+            .values()
+            .any(|s| s.attached.id() == target_id && s.debugger_on);
         (
-            page.engine_session.clone(),
+            engine,
             local,
-            page.target_id.clone(),
+            target_id,
             number,
             contexts,
             child_frame,
@@ -837,7 +844,7 @@ async fn forward(
             include_ws,
             child_init_scripts,
             dom_gen,
-            page.dom_front_pushed,
+            dom_front && !debugger_active,
         )
     };
     let mut params = params.clone();

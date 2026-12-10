@@ -95,12 +95,17 @@ async fn load(
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("cache-control"))
             {
-                let cc = if ignore_cache {
-                    "no-store"
+                if ignore_cache {
+                    merged.insert("Cache-Control".to_string(), "no-store".to_string());
                 } else {
-                    "max-age=0"
-                };
-                merged.insert("Cache-Control".to_string(), cc.to_string());
+                    // Normal reload revalidates the main document (`max-age=0`)
+                    // while allowing fresh cacheable subresources (e.g. scripts)
+                    // to be served directly from the HTTP cache.
+                    merged.insert(
+                        "__diting_doc_cache_control".to_string(),
+                        "max-age=0".to_string(),
+                    );
+                }
             }
         }
         let _ = send_command(&engine, |reply| SessionCommand::Page {

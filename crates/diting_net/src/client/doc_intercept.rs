@@ -339,8 +339,11 @@ impl HttpClient {
                     }
                 }
                 for (k, v) in self.extra_headers.read().await.iter() {
+                    let Some(wire_k) = super::metadata::extra_header_wire_name(k, true) else {
+                        continue;
+                    };
                     if let (Ok(name), Ok(val)) = (
-                        HeaderName::from_bytes(k.as_bytes()),
+                        HeaderName::from_bytes(wire_k.as_bytes()),
                         HeaderValue::from_str(v),
                     ) {
                         headers.insert(name, val);

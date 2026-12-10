@@ -984,7 +984,7 @@ pub(super) async fn handle(
                     json!({ "metrics": [] }),
                 )]));
             }
-            if is_paused {
+            if is_paused || crate::session::pause_eval::is_active_js(&engine) {
                 let frames_count = {
                     let guard = hub.lock().await;
                     page_of(&guard, session)

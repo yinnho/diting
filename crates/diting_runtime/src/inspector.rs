@@ -91,7 +91,15 @@ impl InspectorInterruptHandle {
 
     /// Terminate any active JavaScript on the isolate immediately via
     /// `IsolateHandle::terminate_execution()`.
+    ///
+    /// No-op when the isolate is idle (neither executing JS nor paused):
+    /// calling V8's `terminate_execution()` on an idle isolate leaves the
+    /// termination flag armed and kills the next unrelated `Runtime.evaluate`.
     pub fn terminate_execution(&self) -> bool {
+        let is_paused = self.shared.paused.load(Ordering::SeqCst);
+        if !self.shared.active_js.load(Ordering::SeqCst) && !is_paused {
+            return false;
+        }
         self.shared.cdp_terminated.store(true, Ordering::SeqCst);
         let handle = self
             .shared
@@ -105,7 +113,7 @@ impl InspectorInterruptHandle {
         } else {
             false
         };
-        if self.shared.paused.load(Ordering::SeqCst) {
+        if is_paused {
             let (tx, _rx) = mpsc::channel();
             let _ = self.shared.pause_tx.send(InspectorCommand {
                 call_id: -999_999,

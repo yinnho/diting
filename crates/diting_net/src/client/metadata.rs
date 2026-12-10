@@ -165,3 +165,15 @@ impl ResourceType {
         }
     }
 }
+
+/// Map an `extra_headers` entry key to its wire header name for a request hop.
+/// Internal navigation-only reload directives (`__diting_doc_cache_control`)
+/// translate to `Cache-Control` on navigation hops and are skipped on
+/// subresources so fresh cacheable subresources can still hit HTTP cache.
+pub(crate) fn extra_header_wire_name(name: &str, is_navigation: bool) -> Option<&str> {
+    if name == "__diting_doc_cache_control" {
+        is_navigation.then_some("Cache-Control")
+    } else {
+        Some(name)
+    }
+}
