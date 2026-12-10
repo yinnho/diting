@@ -190,11 +190,24 @@ pub fn resolve_local_font(name: &str) -> Option<DecodedFont> {
         "arial" => &[
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ],
-        "helvetica" => &["/System/Library/Fonts/Helvetica.ttc"],
+        "helvetica" => &[
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+        "liberation sans" => &[
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        ],
         "times new roman" => &[
             "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
             "/Library/Fonts/Times New Roman.ttf",
+            "/usr/share/fonts/truetype/msttcorefonts/Times_New_Roman.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         ],
         "dejavu sans mono" => &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -219,7 +232,17 @@ pub fn resolve_local_font(name: &str) -> Option<DecodedFont> {
             }
         }
     }
-    None
+    // Minimal Linux/container environments often ship without desktop font
+    // packages; fall back to our bundled sans/mono TTF for core web-safe names.
+    match low.as_str() {
+        "arial" | "helvetica" | "liberation sans" | "dejavu sans" => {
+            decode_font_bytes(crate::diting_fonts::bundled_regular_bytes())
+        }
+        "courier" | "courier new" | "liberation mono" | "dejavu sans mono" => {
+            decode_font_bytes(crate::diting_fonts::bundled_mono_bytes())
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------

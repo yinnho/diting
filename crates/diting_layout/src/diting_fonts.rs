@@ -87,6 +87,14 @@ fn faces_in_dir(dir: &std::path::Path) -> Vec<Vec<u8>> {
 /// to the pair above per-character.
 const MONO: &[u8] = include_bytes!("diting_fonts/diting-mono-regular.ttf");
 
+pub(crate) fn bundled_regular_bytes() -> &'static [u8] {
+    REGULAR
+}
+
+pub(crate) fn bundled_mono_bytes() -> &'static [u8] {
+    MONO
+}
+
 /// The same bundle as a [`FontBook`] for the diting layout/paint stack,
 /// with the monospace face installed (mono batch) and the platform's
 /// color-emoji face (when present) appended as a single-weight fallback —
