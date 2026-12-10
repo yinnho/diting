@@ -633,7 +633,6 @@ pub(crate) fn ensure_styles_needed(
     const LAYOUT_BURST_FREEZE_NODES: usize = 600;
     const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
     const LAYOUT_BURST_THRESHOLD: u32 = 2;
-    const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
 
     let prev = gs.last_layout_solve_at.get();
     let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
@@ -682,9 +681,7 @@ pub(crate) fn ensure_styles_needed(
         (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => count.saturating_add(1),
         _ => 1,
     };
-    let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD
-        || (dom.len() > LAYOUT_BURST_FREEZE_NODES && solve_elapsed >= HEAVY_SOLVE_COOLDOWN_FLOOR)
-    {
+    let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
         solve_elapsed.saturating_mul(8).clamp(
             std::time::Duration::from_millis(80),
             std::time::Duration::from_millis(1200),
@@ -711,7 +708,6 @@ pub(crate) fn ensure_layout_run_needed(
     const LAYOUT_BURST_FREEZE_NODES: usize = 600;
     const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
     const LAYOUT_BURST_THRESHOLD: u32 = 2;
-    const HEAVY_SOLVE_COOLDOWN_FLOOR: std::time::Duration = std::time::Duration::from_millis(80);
     if !gs.layout_policy.uses_real_layout() {
         ensure_styles_needed(gs, dom, epoch, needed_style);
         return;
@@ -749,10 +745,7 @@ pub(crate) fn ensure_layout_run_needed(
             }
             _ => 1,
         };
-        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD
-            || (dom.len() > LAYOUT_BURST_FREEZE_NODES
-                && solve_elapsed >= HEAVY_SOLVE_COOLDOWN_FLOOR)
-        {
+        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
             solve_elapsed.saturating_mul(8).clamp(
                 std::time::Duration::from_millis(80),
                 std::time::Duration::from_millis(1200),
