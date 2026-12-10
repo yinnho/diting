@@ -195,6 +195,7 @@ impl SessionManager {
             // account store instead), so a revived session is anonymous.
             None,
             None,
+            None,
         );
 
         // Non-default dialog policy rides along (enqueue-ahead, same as the

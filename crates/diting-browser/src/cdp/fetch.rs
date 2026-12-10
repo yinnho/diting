@@ -356,7 +356,7 @@ pub(super) async fn resolve(
 
     let mut want_intercept_response = false;
     let resolution = match method {
-        "Fetch.continueRequest" | "Fetch.continueResponse" => {
+        "Fetch.continueRequest" => {
             optional_string(params, "url")?;
             optional_string(params, "method")?;
             optional_string(params, "postData")?;
@@ -368,6 +368,27 @@ pub(super) async fn resolve(
                 method: optional_string(params, "method")?.map(str::to_string),
                 headers,
                 body: post_data(params)?,
+            }
+        }
+        "Fetch.continueResponse" => {
+            let code = optional_integer(params, "responseCode")?;
+            if let Some(c) = code {
+                if !(100..=999).contains(&c) {
+                    return Err(invalid("Invalid parameters"));
+                }
+            }
+            optional_string(params, "responsePhrase")?;
+            let mut headers = header_entries(params)?;
+            if let Some(c) = code {
+                headers
+                    .get_or_insert_with(HashMap::new)
+                    .insert("__diting_override_status".to_string(), c.to_string());
+            }
+            InterceptResolution::Continue {
+                url: None,
+                method: None,
+                headers,
+                body: None,
             }
         }
         "Fetch.continueWithAuth" => {
@@ -802,11 +823,13 @@ fn drain(
                         while page.announced_order.len() > 1024 {
                             if let Some(oldest) = page.announced_order.pop_front() {
                                 page.announced.remove(&oldest);
+                                page.request_extra_announced.remove(&oldest);
+                                page.response_extra_announced.remove(&oldest);
                             }
                         }
                     }
                     let net_sessions: Vec<(u64, Option<String>)> = if to_worker {
-                        worker_net_sessions
+                        worker_net_sessions.clone()
                     } else {
                         hub.sessions
                             .values()
@@ -815,15 +838,87 @@ fn drain(
                             .collect()
                     };
                     if !already_announced {
-                        for (client, level) in net_sessions {
+                        for (client, level) in &net_sessions {
                             deliver(
                                 &hub,
                                 &mut out,
                                 0,
-                                (client, level),
+                                (*client, level.clone()),
                                 "Network.requestWillBeSent",
                                 will_be_sent.clone(),
                             );
+                        }
+                    }
+                    if is_response_stage {
+                        let extra_net_sessions: Vec<(u64, Option<String>)> = if to_worker {
+                            worker_net_sessions
+                        } else {
+                            hub.sessions
+                                .values()
+                                .filter(|slot| slot.on(&target) && slot.network_on)
+                                .map(|slot| (slot.client, hub.level(Some(&slot.id))))
+                                .collect()
+                        };
+                        if !extra_net_sessions.is_empty() {
+                            let (emit_req_extra, emit_resp_extra) = {
+                                let page = hub.pages.get_mut(&target).expect("checked above");
+                                (
+                                    page.request_extra_announced.insert(network_id.clone()),
+                                    page.response_extra_announced.insert(network_id.clone()),
+                                )
+                            };
+                            let page = &hub.pages[&target];
+                            if emit_req_extra {
+                                let extra_headers = super::network_events::extra_request_headers(
+                                    &request.url,
+                                    &request.headers,
+                                    true,
+                                );
+                                let assoc_cookies = super::network_events::associated_cookies_json(
+                                    &hub,
+                                    page,
+                                    &request.url,
+                                );
+                                let req_extra = json!({
+                                    "requestId": network_id,
+                                    "associatedCookies": assoc_cookies,
+                                    "headers": extra_headers,
+                                });
+                                for (client, level) in &extra_net_sessions {
+                                    deliver(
+                                        &hub,
+                                        &mut out,
+                                        0,
+                                        (*client, level.clone()),
+                                        "Network.requestWillBeSentExtraInfo",
+                                        req_extra.clone(),
+                                    );
+                                }
+                            }
+                            if emit_resp_extra {
+                                let resp_headers = request
+                                    .response_headers
+                                    .as_ref()
+                                    .map(super::network_events::headers)
+                                    .unwrap_or_else(|| json!({}));
+                                let resp_extra = json!({
+                                    "requestId": network_id,
+                                    "blockedCookies": [],
+                                    "headers": resp_headers,
+                                    "statusCode": request.response_status.unwrap_or(200),
+                                    "resourceIPAddressSpace": "Local",
+                                });
+                                for (client, level) in &extra_net_sessions {
+                                    deliver(
+                                        &hub,
+                                        &mut out,
+                                        0,
+                                        (*client, level.clone()),
+                                        "Network.responseReceivedExtraInfo",
+                                        resp_extra.clone(),
+                                    );
+                                }
+                            }
                         }
                     }
                     let fetch_sessions: Vec<(u64, Option<String>)> = hub
@@ -989,6 +1084,32 @@ pub(super) async fn abort_pending_document_requests(hub: &SharedHub, target_id: 
             .into_iter()
             .filter_map(|k| map.remove(&k))
             .collect()
+    };
+    for req in aborted {
+        let _ = req.resolver.send(InterceptResolution::Fail {
+            reason: "Aborted".to_string(),
+        });
+    }
+}
+
+/// Abort every pending paused request (Document and subresources alike) on
+/// `target_id` — used by `Page.stopLoading` so paused subresources fail with
+/// `net::ERR_ABORTED` (`canceled: true`) and their interception IDs retire.
+pub(super) async fn abort_all_pending_requests(hub: &SharedHub, target_id: &str) {
+    let pending = {
+        let guard = hub.lock().await;
+        guard
+            .pages
+            .get(target_id)
+            .and_then(|p| p.fetch.as_ref())
+            .map(|slot| slot.pending.clone())
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    let aborted: Vec<InterceptedRequest> = {
+        let mut map = pending.lock().await;
+        map.drain().map(|(_, req)| req).collect()
     };
     for req in aborted {
         let _ = req.resolver.send(InterceptResolution::Fail {

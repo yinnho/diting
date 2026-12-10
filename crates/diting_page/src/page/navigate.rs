@@ -528,6 +528,7 @@ impl Page {
         // epoch.
         self.navigation_epoch += 1;
         self.lifecycle = LifecycleState::Loading;
+        self.pending_parser_media.clear();
 
         if url.scheme() == "about" {
             self.redirect_chain.clear();
@@ -1309,6 +1310,19 @@ impl Page {
             );
         }
 
+        if self.fetch_parser_media {
+            if let Some(items) = self.with_dom(|dom_ref| {
+                super::load::collect_parser_media_resources(
+                    dom_ref,
+                    &sheet_base,
+                    &doc_url_for_css,
+                    &self.blocked_urls,
+                )
+            }) {
+                self.pending_parser_media = items;
+            }
+        }
+
         // Spec: DOMContentLoaded fires AFTER parser-blocking scripts run,
         // not before. Skipping execute_scripts() on the DCL path meant
         // every inline <script> in the page was silently dropped: form
@@ -1338,12 +1352,6 @@ impl Page {
         };
 
         self.lifecycle = LifecycleState::DomContentLoaded;
-
-        // Fetch parser-discovered media/image/track subresources before returning
-        // so CDP `Network.*` / `Fetch.enable` observe them with Chromium types
-        // even when `Page.navigate` waits for `DomContentLoaded`.
-        self.fetch_parser_media_resources(&sheet_base, &doc_url_for_css)
-            .await;
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
             log_nav_timing(0);
@@ -1418,6 +1426,7 @@ impl Page {
     }
 
     pub fn navigate_blank(&mut self) {
+        self.pending_parser_media.clear();
         self.snapshot_session_storage();
         if let Some(js) = self.js.as_mut() {
             let calls = js.take_pending_console_calls();

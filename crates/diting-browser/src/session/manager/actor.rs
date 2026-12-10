@@ -71,6 +71,7 @@ pub(super) fn session_thread(
     storage: Option<Value>,
     account: Option<(String, String)>,
     cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
+    http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
     nav_shared: std::sync::Arc<NavFrameShared>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
@@ -111,13 +112,14 @@ pub(super) fn session_thread(
                         )
                     }
                     None => (
-                        match cookie_jar {
-                            Some(jar) => crate::server::build_browser_for_account(
-                                use_proxy, "", None, jar, None,
+                        if cookie_jar.is_some() || http_cache.is_some() {
+                            crate::server::build_browser_for_context(
+                                use_proxy, cookie_jar, http_cache,
                             )
-                            .expect("failed to build session browser"),
-                            None => crate::server::build_browser(use_proxy, "", None)
-                                .expect("failed to build session browser"),
+                            .expect("failed to build session browser")
+                        } else {
+                            crate::server::build_browser(use_proxy, "", None)
+                                .expect("failed to build session browser")
                         },
                         None,
                     ),
@@ -352,21 +354,26 @@ pub(super) fn session_thread(
                     let cmd = if let Some(replay) = actor.pending_replay.pop_front() {
                         replay
                     } else {
+                        let slice_ms = if !actor.pending_awaits.is_empty() {
+                            15
+                        } else if drain_budget > 0 {
+                            if !actor.console_subs.is_empty() {
+                                drain_budget.min(50)
+                            } else {
+                                drain_budget
+                            }
+                        } else if shrunk_this_idle && actor.console_subs.is_empty() {
+                            2000
+                        } else {
+                            200
+                        };
                         let cmd = tokio::select! {
                         biased;
                         cmd = cmd_rx.recv() => match cmd {
                             Some(c) => c,
                             None => break,
                         },
-                        _ = actor.page.pump_event_loop_slice(if !actor.pending_awaits.is_empty() {
-                            15
-                        } else if drain_budget > 0 {
-                            1500
-                        } else if shrunk_this_idle && actor.console_subs.is_empty() {
-                            2000
-                        } else {
-                            200
-                        }) => {
+                        _ = actor.page.pump_event_loop_slice(slice_ms) => {
                             let v8_now = actor.page.inner.v8_active_ns();
                             if v8_now != last_v8_active_ns {
                                 last_v8_active_ns = v8_now;
@@ -383,21 +390,21 @@ pub(super) fn session_thread(
                             drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
                             publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs);
                             actor.poll_pending_awaits().await;
-                            drain_budget = 0;
+                            drain_budget = drain_budget.saturating_sub(slice_ms);
                             // #278 on-demand layout: once the post-command
                             // drain completes with no queued command, release
                             // the memoized layout/style trees (rev-quiet so
                             // the #189 band frame cache keeps hitting) so idle
                             // RAM returns to DOM + stamp counters.
                             #[cfg(feature = "screenshot")]
-                            if layout_release_pending && diting::env_knobs::layout_release() {
+                            if drain_budget == 0 && layout_release_pending && diting::env_knobs::layout_release() {
                                 actor.page.inner.release_layout();
                                 layout_release_pending = false;
                             }
                             // #276 idle shrink: run once per quiet period (~1s
                             // parked) rather than repeating full V8 GC every 1s
                             // forever on quiescent tabs.
-                            if !shrunk_this_idle {
+                            if drain_budget == 0 && !shrunk_this_idle {
                                 if idle_slices < 5 {
                                     idle_slices += 1;
                                 } else {
@@ -465,6 +472,7 @@ pub(super) fn session_thread(
                         SessionCommand::ResponseBody { request_id, reply } => actor.on_response_body(request_id, reply),
                         SessionCommand::RequestPostData { request_id, reply } => actor.on_request_post_data(request_id, reply),
                         SessionCommand::LoadNetworkResource { url, reply } => actor.on_load_network_resource(url, reply).await,
+                        SessionCommand::LoadAppManifest { url, reply } => actor.on_load_app_manifest(url, reply).await,
                         SessionCommand::AttachInspector { sink, reply } => actor.on_attach_inspector(sink, reply),
                         SessionCommand::V8Inspector { call_id, message, reply } => actor.on_v8_inspector(call_id, message, reply),
                         SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
@@ -638,6 +646,7 @@ impl SessionActor {
             same_document: false,
             post_load_same_doc: None,
             has_inflight_iframes: false,
+            pending_parser_media: Vec::new(),
         }));
     }
 
@@ -775,6 +784,7 @@ impl SessionActor {
                             same_document: false,
                             post_load_same_doc: None,
                             has_inflight_iframes: false,
+                            pending_parser_media: Vec::new(),
                         })
                     }
                     Err(e) => {

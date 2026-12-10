@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use diting::diting_browser::BrowserContext;
-use diting::diting_net::CookieJar;
+use diting::diting_net::{CookieJar, HttpCache};
 
 use crate::config::BrowserConfig;
 use crate::cookie::CookieStore;
@@ -18,8 +18,8 @@ pub struct Browser {
 
 impl Browser {
     pub fn build(config: BrowserConfig) -> Result<Self, Error> {
-        let context = match config.shared_cookie_jar.clone() {
-            Some(jar) => BrowserContext::with_shared_cookie_jar(
+        let context = if config.shared_cookie_jar.is_some() || config.shared_http_cache.is_some() {
+            BrowserContext::with_shared_network_state(
                 "api".to_string(),
                 config.proxy,
                 config.stealth,
@@ -27,9 +27,11 @@ impl Browser {
                 config.storage_dir.clone(),
                 false,
                 config.tls_fingerprint.clone(),
-                jar,
-            ),
-            None => BrowserContext::with_storage_and_network(
+                config.shared_cookie_jar.clone(),
+                config.shared_http_cache.clone(),
+            )
+        } else {
+            BrowserContext::with_storage_and_network(
                 "api".to_string(),
                 config.proxy,
                 config.stealth,
@@ -37,7 +39,7 @@ impl Browser {
                 config.storage_dir.clone(),
                 false,
                 config.tls_fingerprint.clone(),
-            ),
+            )
         };
 
         let context = Arc::new(context);
@@ -94,6 +96,11 @@ impl BrowserBuilder {
     /// Share a process-global cookie jar across browser instances.
     pub fn shared_cookie_jar(mut self, jar: Arc<CookieJar>) -> Self {
         self.config.shared_cookie_jar = Some(jar);
+        self
+    }
+    /// Share a BrowserContext-scoped HTTP cache across sibling targets.
+    pub fn shared_http_cache(mut self, cache: Arc<HttpCache>) -> Self {
+        self.config.shared_http_cache = Some(cache);
         self
     }
     pub fn build(self) -> Result<Browser, Error> {

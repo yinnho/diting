@@ -744,8 +744,11 @@ pub(crate) async fn op_fetch_url_body(
     // CDP Fetch 401 auth challenge + Response-stage interception.
     if let Some(tx) = intercept_tx_post {
         let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
-        // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`).
-        if let Some(ev) = outcome.network.as_ref().filter(|e| e.status == 401) {
+        // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`), up to 5 rounds.
+        for _ in 0..5 {
+            let Some(ev) = outcome.network.as_ref().filter(|e| e.status == 401) else {
+                break;
+            };
             let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
             let req = InterceptedRequest {
                 url: ev.final_url.clone(),
@@ -759,25 +762,29 @@ pub(crate) async fn op_fetch_url_body(
                 response_body: None,
                 resolver: resolve_tx,
             };
-            if tx.send(req).is_ok() {
-                if let Ok(Ok(InterceptResolution::Auth {
+            if tx.send(req).is_err() {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx)
+                .await
+            {
+                Ok(Ok(InterceptResolution::Auth {
                     username: Some(user),
                     password,
                     cancel: false,
-                })) =
-                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx)
-                        .await
-                {
+                })) => {
                     let creds = format!("{user}:{}", password.unwrap_or_default());
                     deps.custom_headers.insert(
                         "Authorization".to_string(),
                         format!("Basic {}", BASE64.encode(creds.as_bytes())),
                     );
                     deps.allow_stream = false;
-                    if let Ok(retried) = fetch_url_walk(&mut deps).await {
-                        outcome = retried;
+                    match fetch_url_walk(&mut deps).await {
+                        Ok(retried) => outcome = retried,
+                        Err(_) => break,
                     }
                 }
+                _ => break,
             }
         }
         // 2. Response-stage pause (`requestStage: "Response"`).

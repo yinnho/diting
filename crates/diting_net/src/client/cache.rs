@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::Response;
+use super::{HttpClient, ResourceType, Response};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_VARIANTS_PER_URL: usize = 4;
@@ -43,25 +43,25 @@ struct ParsedCachePolicy {
 /// `Pragma: no-cache`, `Set-Cookie` exclusion, `Expires`/`Date`/`Age` freshness,
 /// `Vary` header matching (`Vary: *` rejection), and `ETag`/`Last-Modified`
 /// conditional `304 Not Modified` revalidation.
-pub(crate) struct HttpCache {
-    disabled: AtomicBool,
+pub struct HttpCache {
     total_bytes: AtomicUsize,
     entry_count: AtomicUsize,
     entries: Mutex<HashMap<String, Vec<CachedEntry>>>,
 }
 
+impl Default for HttpCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HttpCache {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            disabled: AtomicBool::new(false),
             total_bytes: AtomicUsize::new(0),
             entry_count: AtomicUsize::new(0),
             entries: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub(crate) fn set_disabled(&self, disabled: bool) {
-        self.disabled.store(disabled, Ordering::Relaxed);
     }
 
     pub(crate) fn get(&self, url: &str) -> Option<Response> {
@@ -76,7 +76,7 @@ impl HttpCache {
         url: &str,
         req_headers: Option<&HashMap<String, String>>,
     ) -> CacheLookup {
-        if self.disabled.load(Ordering::Relaxed) || request_forbids_cache_lookup(req_headers) {
+        if request_forbids_cache_lookup(req_headers) {
             return CacheLookup::Miss;
         }
         let force_validate = request_requires_validation(req_headers);
@@ -122,7 +122,7 @@ impl HttpCache {
         req_headers: Option<&HashMap<String, String>>,
         response: &Response,
     ) {
-        if self.disabled.load(Ordering::Relaxed) || request_forbids_cache_storage(req_headers) {
+        if request_forbids_cache_storage(req_headers) {
             return;
         }
         if !(200..300).contains(&response.status)
@@ -254,6 +254,92 @@ impl HttpCache {
                 .insert("__diting_raw_resp_headers".to_string(), raw_json);
         }
         cached
+    }
+}
+
+impl HttpClient {
+    /// Replace this client's shared context HTTP cache while keeping its page-local memory cache.
+    pub fn set_shared_http_cache(&mut self, cache: Arc<HttpCache>) {
+        self.http_cache = cache;
+    }
+
+    pub fn set_cache_disabled(&self, disabled: bool) {
+        self.cache_disabled.store(disabled, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_cache_disabled(&self) -> bool {
+        self.cache_disabled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn cache_lookup(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+        resource_type: ResourceType,
+    ) -> CacheLookup {
+        if self.is_cache_disabled() {
+            return CacheLookup::Miss;
+        }
+        if resource_type != ResourceType::Document {
+            if let CacheLookup::Fresh(resp) = self.memory_cache.lookup(url, req_headers) {
+                return CacheLookup::Fresh(resp);
+            }
+        }
+        let lookup = self.http_cache.lookup(url, req_headers);
+        if let CacheLookup::Fresh(ref resp) = lookup {
+            if resource_type != ResourceType::Document {
+                self.memory_cache
+                    .maybe_store_with_req(url, req_headers, resp);
+            }
+        }
+        lookup
+    }
+
+    pub(super) fn cache_store(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+        response: &Response,
+        resource_type: ResourceType,
+    ) {
+        self.http_cache
+            .maybe_store_with_req(url, req_headers, response);
+        if resource_type != ResourceType::Document {
+            self.memory_cache
+                .maybe_store_with_req(url, req_headers, response);
+        }
+    }
+
+    pub(super) fn cache_fulfill_not_modified(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+        cached: Response,
+        not_modified_headers: &HashMap<String, String>,
+        wire_request_headers: HashMap<String, String>,
+        resource_type: ResourceType,
+    ) -> Response {
+        let merged = self.http_cache.fulfill_not_modified(
+            url,
+            req_headers,
+            cached,
+            not_modified_headers,
+            wire_request_headers,
+        );
+        if resource_type != ResourceType::Document {
+            self.memory_cache
+                .maybe_store_with_req(url, req_headers, &merged);
+        }
+        merged
+    }
+
+    pub fn cache_get(&self, url: &str) -> Option<Response> {
+        if self.is_cache_disabled() {
+            return None;
+        }
+        self.memory_cache
+            .get(url)
+            .or_else(|| self.http_cache.get(url))
     }
 }
 

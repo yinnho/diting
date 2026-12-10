@@ -2,6 +2,7 @@
 //! `Runtime.{setAsyncCallStackDepth,terminateExecution,compileScript,runScript}`,
 //! and `Page.crash`).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +15,19 @@ use super::{ack, deliver, ok, page_of, session_msg, to_sessions, Failure, Out, S
 use crate::session::{send_command, SessionCommand};
 
 static CALL_ID: AtomicI32 = AtomicI32::new(1);
+
+fn frame_for_session(session_key: &str, payload: &str) -> String {
+    format!("\x00S:{session_key}\n{payload}")
+}
+
+fn split_session_frame(raw: &str) -> (Option<&str>, &str) {
+    if let Some(rest) = raw.strip_prefix("\x00S:") {
+        if let Some((sid, body)) = rest.split_once('\n') {
+            return (Some(sid), body);
+        }
+    }
+    (None, raw)
+}
 
 pub(super) fn is_handled(method: &str) -> bool {
     method.starts_with("Debugger.")
@@ -35,7 +49,8 @@ fn is_io_interruptible(method: &str) -> bool {
 }
 
 /// Ensure the page's live V8 isolate has an attached `V8Inspector` and a
-/// notification forwarder task streaming `Debugger.*`/`Profiler.*` events.
+/// notification forwarder task streaming `Debugger.*`/`Profiler.*` (and
+/// pre-pause `DOM.*`) events.
 async fn ensure_attached_target(
     hub: &SharedHub,
     target_id: &str,
@@ -82,9 +97,8 @@ async fn ensure_attached_target(
             (None, None, None)
         }
     };
-    // Enable V8 Inspector's Runtime domain once so `Runtime.compileScript` /
-    // `Runtime.runScript` know the default execution context (notifications
-    // starting with `Runtime.` are ignored by the forwarder below).
+    // Enable V8 Inspector's default session once so paused `Runtime.evaluate`
+    // in `pause_eval.rs` can address default execution context 1.
     let rt_call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
     let rt_wire = json!({
         "id": rt_call_id,
@@ -104,11 +118,11 @@ async fn ensure_attached_target(
     let engine_fwd = engine.clone();
     let pause_tx_fwd = pause_tx.clone();
     tokio::spawn(async move {
-        let mut suppress_next_resumed = false;
-        let mut internal_eval_scripts: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut suppress_resumed_sids: HashSet<String> = HashSet::new();
+        let mut internal_eval_scripts: HashSet<String> = HashSet::new();
         while let Some(raw) = notif_rx.recv().await {
-            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            let (target_sid, json_text) = split_session_frame(&raw);
+            let Ok(parsed) = serde_json::from_str::<Value>(json_text) else {
                 continue;
             };
             let Some(method) = parsed.get("method").and_then(Value::as_str) else {
@@ -126,12 +140,7 @@ async fn ensure_attached_target(
                     }
                 }
             }
-            // `diting_js` evaluates `Runtime.evaluate` inside small internal
-            // helper scripts (`<eval>`, `<eval-remote>`, `<readMeta>`,
-            // `<release>`, `<host-wait>`, etc.) and its `<eval>` preflight.
-            // Under `beforeScriptExecution` instrumentation breakpoints, V8
-            // pauses on those internal scripts as well as the user script;
-            // auto-resume them so clients observe only the user script pause.
+            let sid_key = target_sid.unwrap_or("default").to_string();
             let data_url = params
                 .pointer("/data/url")
                 .and_then(Value::as_str)
@@ -146,7 +155,7 @@ async fn ensure_attached_target(
                 && params.get("reason").and_then(Value::as_str) == Some("instrumentation")
                 && is_internal_script
             {
-                suppress_next_resumed = true;
+                suppress_resumed_sids.insert(sid_key.clone());
                 let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
                 let wire = json!({
                     "id": call_id,
@@ -157,31 +166,39 @@ async fn ensure_attached_target(
                 let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
                 let _ = pause_tx_fwd.send(diting::diting_js::InspectorCommand {
                     call_id,
-                    message: wire,
+                    message: frame_for_session(&sid_key, &wire),
                     reply: reply_tx,
                 });
                 continue;
             }
-            if method == "Debugger.resumed" && suppress_next_resumed {
-                suppress_next_resumed = false;
+            if method == "Debugger.resumed" && suppress_resumed_sids.remove(&sid_key) {
                 continue;
             }
             if method == "Debugger.paused" {
-                let kind =
+                let incoming =
                     if params.get("reason").and_then(Value::as_str) == Some("instrumentation") {
                         PauseKind::Instrumentation
                     } else {
                         PauseKind::Normal
                     };
+                let eff_kind = if let Some(pk) = &pause_kind {
+                    if let Ok(mut g) = pk.lock() {
+                        let next = match *g {
+                            Some(PauseKind::Instrumentation) => PauseKind::Instrumentation,
+                            _ => incoming,
+                        };
+                        *g = Some(next);
+                        next
+                    } else {
+                        incoming
+                    }
+                } else {
+                    incoming
+                };
                 crate::session::pause_eval::set_normal_paused(
                     &engine_fwd,
-                    kind == PauseKind::Normal,
+                    eff_kind == PauseKind::Normal,
                 );
-                if let Some(pk) = &pause_kind {
-                    if let Ok(mut g) = pk.lock() {
-                        *g = Some(kind);
-                    }
-                }
             } else if method == "Debugger.resumed" {
                 crate::session::pause_eval::set_normal_paused(&engine_fwd, false);
                 if let Some(pk) = &pause_kind {
@@ -195,6 +212,30 @@ async fn ensure_attached_target(
                 let guard = hub_clone.lock().await;
                 if !guard.pages.contains_key(&tid) {
                     false
+                } else if let Some(only_sid) = target_sid {
+                    if let Some(slot) = guard.sessions.get(only_sid) {
+                        let wants = slot.on(&tid)
+                            && if method.starts_with("Debugger.") {
+                                slot.debugger_on
+                            } else if method.starts_with("Profiler.") {
+                                slot.profiler_on
+                            } else if method.starts_with("DOM.") {
+                                slot.dom_on
+                            } else {
+                                false
+                            };
+                        if wants {
+                            deliver(
+                                &guard,
+                                &mut out,
+                                0,
+                                (slot.client, guard.level(Some(&slot.id))),
+                                method,
+                                params.clone(),
+                            );
+                        }
+                    }
+                    true
                 } else {
                     to_sessions(
                         &guard,
@@ -206,6 +247,8 @@ async fn ensure_attached_target(
                                 slot.debugger_on
                             } else if method.starts_with("Profiler.") {
                                 slot.profiler_on
+                            } else if method.starts_with("DOM.") {
+                                slot.dom_on
                             } else {
                                 false
                             }
@@ -217,10 +260,6 @@ async fn ensure_attached_target(
                 }
             };
             if !page_alive {
-                // Target is closing while V8 may still hit a residual
-                // breakpoint during shutdown (e.g. `<host-wait>` under
-                // `beforeScriptExecution`): auto-resume so the actor thread
-                // exits `run_message_loop_on_pause` and processes `Close`.
                 if method == "Debugger.paused" {
                     let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
                     let wire = json!({
@@ -232,7 +271,7 @@ async fn ensure_attached_target(
                     let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
                     let _ = pause_tx_fwd.send(diting::diting_js::InspectorCommand {
                         call_id,
-                        message: wire,
+                        message: frame_for_session(&sid_key, &wire),
                         reply: reply_tx,
                     });
                 }
@@ -273,15 +312,14 @@ async fn ensure_attached(
     ensure_attached_target(hub, &target_id).await
 }
 
-/// Internal helper for `Tracing` CPU profiling to drive V8's `Profiler.*` on a
-/// page target without requiring a client session to have enabled `Profiler`.
-pub(super) async fn call_target_raw(
-    hub: &SharedHub,
-    target_id: &str,
+async fn send_session_raw(
+    engine: &str,
+    pause_tx: &std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>,
+    paused: &Arc<std::sync::atomic::AtomicBool>,
+    session_key: &str,
     method: &str,
     params: Value,
 ) -> Option<Value> {
-    let (engine, pause_tx, paused) = ensure_attached_target(hub, target_id).await.ok()?;
     let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
     let wire = json!({
         "id": call_id,
@@ -289,12 +327,13 @@ pub(super) async fn call_target_raw(
         "params": params,
     })
     .to_string();
+    let framed = frame_for_session(session_key, &wire);
     let raw_reply = if paused.load(Ordering::SeqCst) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         pause_tx
             .send(diting::diting_js::InspectorCommand {
                 call_id,
-                message: wire,
+                message: framed,
                 reply: reply_tx,
             })
             .ok()?;
@@ -303,9 +342,9 @@ pub(super) async fn call_target_raw(
             .ok()?
             .ok()?
     } else {
-        send_command(&engine, |reply| SessionCommand::V8Inspector {
+        send_command(engine, |reply| SessionCommand::V8Inspector {
             call_id,
-            message: wire,
+            message: framed,
             reply,
         })
         .await
@@ -316,6 +355,146 @@ pub(super) async fn call_target_raw(
         return None;
     }
     Some(parsed.get("result").cloned().unwrap_or_else(|| json!({})))
+}
+
+/// Internal helper for `Tracing` CPU profiling to drive V8's `Profiler.*` on a
+/// dedicated `"__trace__"` `V8InspectorSession` isolated from client sessions.
+pub(super) async fn call_target_raw(
+    hub: &SharedHub,
+    target_id: &str,
+    method: &str,
+    params: Value,
+) -> Option<Value> {
+    let (engine, pause_tx, paused) = ensure_attached_target(hub, target_id).await.ok()?;
+    send_session_raw(&engine, &pause_tx, &paused, "__trace__", method, params).await
+}
+
+/// Disconnect detached CDP sessions' `V8InspectorSession` instances on `engine`.
+pub(super) async fn disconnect_sessions(
+    engine: &str,
+    inspector: Option<&crate::session::InspectorHandle>,
+    sessions: &[String],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    for sid in sessions {
+        let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
+        let framed = frame_for_session(sid, "__DISCONNECT__");
+        if let Some((pause_tx, paused)) = inspector {
+            if paused.load(Ordering::SeqCst) {
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                if pause_tx
+                    .send(diting::diting_js::InspectorCommand {
+                        call_id,
+                        message: framed,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        reply_rx.recv_timeout(Duration::from_secs(2))
+                    })
+                    .await;
+                }
+                continue;
+            }
+        }
+        let _ = send_command(engine, |reply| SessionCommand::V8Inspector {
+            call_id,
+            message: framed,
+            reply,
+        })
+        .await;
+    }
+}
+
+/// Restore per-session `Debugger.enable` and `Profiler` (`setSamplingInterval`,
+/// `enable`, `start`) state onto a replacement isolate committed by navigation.
+pub(super) async fn restore_after_navigation(hub: &SharedHub, target_id: &str) {
+    let to_restore: Vec<(String, bool, bool, Option<i64>, bool)> = {
+        let guard = hub.lock().await;
+        let mut slots: Vec<_> = guard
+            .sessions
+            .values()
+            .filter(|s| {
+                s.on(target_id)
+                    && (s.debugger_on
+                        || s.profiler_on
+                        || s.profiler_sampling_interval.is_some()
+                        || s.profiler_recording)
+            })
+            .collect();
+        slots.sort_by(|a, b| {
+            a.attach_seq
+                .cmp(&b.attach_seq)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        slots
+            .into_iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.debugger_on,
+                    s.profiler_on,
+                    s.profiler_sampling_interval,
+                    s.profiler_recording,
+                )
+            })
+            .collect()
+    };
+    if to_restore.is_empty() {
+        return;
+    }
+    let Ok((engine, pause_tx, paused)) = ensure_attached_target(hub, target_id).await else {
+        return;
+    };
+    for (sid, dbg_on, prof_on, interval_opt, recording) in to_restore {
+        if dbg_on {
+            let _ = send_session_raw(
+                &engine,
+                &pause_tx,
+                &paused,
+                &sid,
+                "Debugger.enable",
+                json!({}),
+            )
+            .await;
+        }
+        if let Some(interval) = interval_opt {
+            let _ = send_session_raw(
+                &engine,
+                &pause_tx,
+                &paused,
+                &sid,
+                "Profiler.setSamplingInterval",
+                json!({ "interval": interval }),
+            )
+            .await;
+        }
+        if prof_on {
+            let _ = send_session_raw(
+                &engine,
+                &pause_tx,
+                &paused,
+                &sid,
+                "Profiler.enable",
+                json!({}),
+            )
+            .await;
+        }
+        if recording {
+            let _ = send_session_raw(
+                &engine,
+                &pause_tx,
+                &paused,
+                &sid,
+                "Profiler.start",
+                json!({}),
+            )
+            .await;
+        }
+    }
 }
 
 async fn handle_terminate_execution(
@@ -392,14 +571,14 @@ async fn dispatch_interrupt_or_fallback(
     engine: &str,
     paused: &Arc<std::sync::atomic::AtomicBool>,
     call_id: i32,
-    wire: String,
+    framed_wire: String,
 ) -> Result<String, Failure> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let queued = crate::session::pause_eval::dispatch_inspector_interrupt(
         engine,
         diting::diting_js::InspectorCommand {
             call_id,
-            message: wire.clone(),
+            message: framed_wire.clone(),
             reply: reply_tx,
         },
     );
@@ -445,7 +624,7 @@ async fn dispatch_interrupt_or_fallback(
     }
     send_command(engine, |reply| SessionCommand::V8Inspector {
         call_id,
-        message: wire,
+        message: framed_wire,
         reply,
     })
     .await
@@ -465,29 +644,31 @@ pub(super) async fn handle_page(
         _ => {}
     }
 
-    // Track per-session domain enablement BEFORE dispatching so synchronous
-    // notifications emitted during `Debugger.enable` (e.g. `Debugger.scriptParsed`)
-    // are delivered to this session.
-    {
+    // Track per-session domain enablement BEFORE dispatching `enable` so
+    // synchronous notifications emitted during `Debugger.enable` (e.g.
+    // `Debugger.scriptParsed`) are delivered immediately to this session.
+    let (prev_dbg, prev_prof, target_id) = {
         let mut guard = hub.lock().await;
-        if let Some(slot) = guard.sessions.get_mut(session) {
+        let tid = page_of(&guard, session)?.target_id.clone();
+        let (pd, pp) = if let Some(slot) = guard.sessions.get_mut(session) {
+            let pd = slot.debugger_on;
+            let pp = slot.profiler_on;
             match method {
                 "Debugger.enable" => slot.debugger_on = true,
-                "Debugger.disable" => slot.debugger_on = false,
                 "Profiler.enable" => slot.profiler_on = true,
-                "Profiler.disable" => slot.profiler_on = false,
                 _ => {}
             }
-        }
-    }
+            (pd, pp)
+        } else {
+            (false, false)
+        };
+        (pd, pp, tid)
+    };
 
     let (engine, pause_tx, paused) = ensure_attached(&hub, session).await?;
     let mut eff_params = params.clone();
     if matches!(method, "Runtime.compileScript" | "Runtime.runScript") {
         if let Some(obj) = eff_params.as_object_mut() {
-            // V8 Inspector only registers context group 1 (id 1); map absent or
-            // page-world executionContextId to 1 so native compilation/execution
-            // succeeds without `ensureDefaultContextInGroup`.
             obj.insert("executionContextId".to_string(), json!(1));
         }
     }
@@ -498,15 +679,14 @@ pub(super) async fn handle_page(
         "params": eff_params,
     })
     .to_string();
+    let framed_wire = frame_for_session(session, &wire);
 
     let raw_reply = if paused.load(Ordering::SeqCst) {
-        // V8 is synchronously parked inside `run_message_loop_on_pause` on the
-        // session actor thread — deliver directly through the pause channel!
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         pause_tx
             .send(diting::diting_js::InspectorCommand {
                 call_id,
-                message: wire,
+                message: framed_wire,
                 reply: reply_tx,
             })
             .map_err(|_| Failure::Refused("Inspected target navigated or closed".to_string()))?;
@@ -515,11 +695,12 @@ pub(super) async fn handle_page(
             .map_err(|_| Failure::from("V8 Inspector pause wait failed"))?
             .map_err(|_| Failure::Refused("Inspected target navigated or closed".to_string()))?
     } else if is_io_interruptible(method) && crate::session::pause_eval::is_active_js(&engine) {
-        dispatch_interrupt_or_fallback(&hub, session, &engine, &paused, call_id, wire).await?
+        dispatch_interrupt_or_fallback(&hub, session, &engine, &paused, call_id, framed_wire)
+            .await?
     } else {
         send_command(&engine, |reply| SessionCommand::V8Inspector {
             call_id,
-            message: wire,
+            message: framed_wire,
             reply,
         })
         .await
@@ -536,6 +717,16 @@ pub(super) async fn handle_page(
     let parsed: Value = serde_json::from_str(&raw_reply)
         .map_err(|err| Failure::Internal(format!("Invalid V8 Inspector JSON: {err}")))?;
     if let Some(err) = parsed.get("error") {
+        if matches!(method, "Debugger.enable" | "Profiler.enable") {
+            let mut guard = hub.lock().await;
+            if let Some(slot) = guard.sessions.get_mut(session) {
+                if method == "Debugger.enable" {
+                    slot.debugger_on = prev_dbg;
+                } else {
+                    slot.profiler_on = prev_prof;
+                }
+            }
+        }
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
         let msg = err
             .get("message")
@@ -548,6 +739,44 @@ pub(super) async fn handle_page(
             _ => Failure::Refused(msg),
         });
     }
+
+    let mut need_dom_dbg_sync = false;
+    {
+        let mut guard = hub.lock().await;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            match method {
+                "Debugger.enable" => {
+                    slot.debugger_on = true;
+                    need_dom_dbg_sync = !slot.dom_breakpoints.is_empty()
+                        || !slot.event_breakpoints.is_empty()
+                        || !slot.xhr_breakpoints.is_empty();
+                }
+                "Debugger.disable" => {
+                    slot.debugger_on = false;
+                    need_dom_dbg_sync = !slot.dom_breakpoints.is_empty()
+                        || !slot.event_breakpoints.is_empty()
+                        || !slot.xhr_breakpoints.is_empty();
+                }
+                "Profiler.enable" => slot.profiler_on = true,
+                "Profiler.disable" => {
+                    slot.profiler_on = false;
+                    slot.profiler_recording = false;
+                }
+                "Profiler.setSamplingInterval" => {
+                    if let Some(iv) = params.get("interval").and_then(Value::as_i64) {
+                        slot.profiler_sampling_interval = Some(iv);
+                    }
+                }
+                "Profiler.start" => slot.profiler_recording = true,
+                "Profiler.stop" => slot.profiler_recording = false,
+                _ => {}
+            }
+        }
+    }
+    if need_dom_dbg_sync {
+        super::dom_debugger::sync_target(&hub, &target_id).await;
+    }
+
     let result = parsed.get("result").cloned().unwrap_or_else(|| json!({}));
     Ok(Out::from_frames(vec![ok(id, Some(session), result)]))
 }

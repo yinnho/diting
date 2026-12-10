@@ -168,10 +168,7 @@ impl HttpClient {
                     cors_origin,
                 )
                 .await;
-            match self
-                .http_cache
-                .lookup(current_url.as_str(), Some(&lookup_hdrs))
-            {
+            match self.cache_lookup(current_url.as_str(), Some(&lookup_hdrs), resource_type) {
                 super::cache::CacheLookup::Fresh(cached) => return Ok(cached),
                 super::cache::CacheLookup::Revalidate { cached, validators } => {
                     let hdrs = header_override.get_or_insert_with(HashMap::new);
@@ -210,19 +207,21 @@ impl HttpClient {
         if resp.status == 304 {
             if let Some(cached) = revalidate_cached.take() {
                 let wire_req = resp.request_headers.clone();
-                resp = self.http_cache.fulfill_not_modified(
+                resp = self.cache_fulfill_not_modified(
                     current_url.as_str(),
                     Some(&resp.request_headers),
                     cached,
                     &resp.headers,
                     wire_req,
+                    resource_type,
                 );
             }
         } else if is_cacheable_get {
-            self.http_cache.maybe_store_with_req(
+            self.cache_store(
                 current_url.as_str(),
                 Some(&resp.request_headers),
                 &resp,
+                resource_type,
             );
         }
         if let Some(cbs) = callbacks {
@@ -333,7 +332,7 @@ impl HttpClient {
             let lookup_hdrs = self
                 .stealth_cache_lookup_headers(url, request_headers, ResourceType::Fetch, None)
                 .await;
-            match self.http_cache.lookup(url.as_str(), Some(&lookup_hdrs)) {
+            match self.cache_lookup(url.as_str(), Some(&lookup_hdrs), ResourceType::Fetch) {
                 super::cache::CacheLookup::Fresh(cached) => return Some(Ok(cached)),
                 super::cache::CacheLookup::Revalidate { cached, validators } => {
                     let mut merged = request_headers.cloned().unwrap_or_default();
@@ -367,19 +366,21 @@ impl HttpClient {
                 if let Some(cached) = revalidate_cached.take() {
                     let wire_req = resp.request_headers.clone();
                     let lookup_req = eff_req_headers.unwrap_or(&resp.request_headers);
-                    *resp = self.http_cache.fulfill_not_modified(
+                    *resp = self.cache_fulfill_not_modified(
                         url.as_str(),
                         Some(lookup_req),
                         cached,
                         &resp.headers,
                         wire_req,
+                        ResourceType::Fetch,
                     );
                 }
             } else if is_cacheable_get {
-                self.http_cache.maybe_store_with_req(
+                self.cache_store(
                     url.as_str(),
                     Some(&resp.request_headers),
                     resp,
+                    ResourceType::Fetch,
                 );
             }
         }

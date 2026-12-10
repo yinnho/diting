@@ -1317,32 +1317,34 @@ impl Page {
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
         self.settle_pending_work_until(pre_load_ceil).await;
 
-        if let Some(js) = &mut self.js {
-            // (#44) Now that the settle loop has let dynamically-inserted
-            // scripts land and execute, the load lifecycle closes: readyState
-            // flips to complete and load fires. The dispatch fires every
-            // handler path exactly once, with a real Event: the window.onload
-            // property via __windowOnHandlers, and the `<body onload="...">`
-            // content attribute via the body-reflecting fallback in the
-            // window dispatch wrapper (the #37 contract — byte-WAF challenge
-            // pages drive their whole PoW from `<body onload="readygo()">`).
-            // A load listener can spin exactly like a script can, so the 5s
-            // watchdog bound carries over.
-            let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
-            let _ = js.execute_script("<load-events>",
-                "globalThis.__documentReadyState__ = 'complete';\n\
-                 try { window.dispatchEvent(new Event('load', {bubbles:false,cancelable:false})); } catch(e) {}");
-            js.disarm_watchdog(load_wd);
-        }
+        if self.pending_parser_media.is_empty() {
+            if let Some(js) = &mut self.js {
+                // (#44) Now that the settle loop has let dynamically-inserted
+                // scripts land and execute, the load lifecycle closes: readyState
+                // flips to complete and load fires. The dispatch fires every
+                // handler path exactly once, with a real Event: the window.onload
+                // property via __windowOnHandlers, and the `<body onload="...">`
+                // content attribute via the body-reflecting fallback in the
+                // window dispatch wrapper (the #37 contract — byte-WAF challenge
+                // pages drive their whole PoW from `<body onload="readygo()">`).
+                // A load listener can spin exactly like a script can, so the 5s
+                // watchdog bound carries over.
+                let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+                let _ = js.execute_script("<load-events>",
+                    "globalThis.__documentReadyState__ = 'complete';\n\
+                     try { window.dispatchEvent(new Event('load', {bubbles:false,cancelable:false})); } catch(e) {}");
+                js.disarm_watchdog(load_wd);
+            }
 
-        // Load handlers routinely kick off their own async work: the
-        // byte-WAF PoW spins a setInterval from `<body onload="readygo()">`
-        // that ends in a location.reload(), analytics fire fetches. Before
-        // the #44 reorder this work was pumped by the settle loop above
-        // (load fired first); now it needs its own bounded window or the
-        // JS-triggered navigation chain started from a load handler never
-        // lands before the navigation call returns.
-        let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
-        self.settle_pending_work_until(post_load_ceil).await;
+            // Load handlers routinely kick off their own async work: the
+            // byte-WAF PoW spins a setInterval from `<body onload="readygo()">`
+            // that ends in a location.reload(), analytics fire fetches. Before
+            // the #44 reorder this work was pumped by the settle loop above
+            // (load fired first); now it needs its own bounded window or the
+            // JS-triggered navigation chain started from a load handler never
+            // lands before the navigation call returns.
+            let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
+            self.settle_pending_work_until(post_load_ceil).await;
+        }
     }
 }

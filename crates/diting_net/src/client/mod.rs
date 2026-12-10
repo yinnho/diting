@@ -20,6 +20,7 @@ mod shared_pool;
 mod ssrf;
 mod stealth;
 
+pub use cache::HttpCache;
 pub use doc_intercept::map_intercept_fail;
 pub use metadata::ResourceType;
 use metadata::{metadata_for, FetchMetadata};
@@ -29,6 +30,7 @@ pub use observer::{
 };
 
 use policy::custom_cert_store_requested;
+pub(crate) use policy::fetch_file_url;
 pub use policy::{
     allow_file_access, env_allows_private_network, parse_scoped_cidrs, set_allow_file_access,
     set_allow_network, set_allow_private_network, validate_url, ScopedCidr,
@@ -228,51 +230,6 @@ impl Response {
     }
 }
 
-pub(crate) async fn fetch_file_url(url: &Url) -> Result<Response, NetError> {
-    if !allow_file_access() {
-        return Err(NetError::Network(
-            "file:// access is disabled. Restart with --allow-file-access or set \
-             DITING_ALLOW_FILE_ACCESS=1 to enable."
-                .to_string(),
-        ));
-    }
-    let path = url
-        .to_file_path()
-        .map_err(|_| NetError::Network("Invalid file URL".to_string()))?;
-    let body = tokio::fs::read(&path)
-        .await
-        .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;
-
-    let mut headers = HashMap::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ct = match ext.to_lowercase().as_str() {
-            "html" | "htm" => "text/html",
-            "css" => "text/css",
-            "js" | "mjs" => "application/javascript",
-            "json" => "application/json",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            _ => "application/octet-stream",
-        };
-        headers.insert("content-type".to_string(), ct.to_string());
-    }
-
-    Ok(Response {
-        url: url.clone(),
-        status: 200,
-        headers,
-        body,
-        redirected_from: Vec::new(),
-        redirect_hops: Vec::new(),
-        request_headers: HashMap::new(),
-        from_cache: false,
-    })
-}
-
 pub struct HttpClient {
     client: tokio::sync::OnceCell<Arc<Client>>,
     /// Direct-connect client (no proxy). Built once on first use.
@@ -330,7 +287,11 @@ pub struct HttpClient {
     /// once on first need, sharing this client's cookie jar and proxy
     /// posture.
     stealth_transport: tokio::sync::OnceCell<Arc<crate::StealthHttpClient>>,
-    http_cache: Arc<cache::HttpCache>,
+    /// Shared context-level HTTP cache.
+    pub(super) http_cache: Arc<cache::HttpCache>,
+    /// Page-local subresource memory cache checked before `http_cache`.
+    pub(super) memory_cache: Arc<cache::HttpCache>,
+    pub(super) cache_disabled: std::sync::atomic::AtomicBool,
     pub(super) last_failed_redirects: Arc<std::sync::Mutex<Vec<RedirectHop>>>,
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
@@ -384,6 +345,8 @@ impl HttpClient {
             emulate_chrome: false,
             stealth_transport: tokio::sync::OnceCell::new(),
             http_cache: Arc::new(cache::HttpCache::new()),
+            memory_cache: Arc::new(cache::HttpCache::new()),
+            cache_disabled: std::sync::atomic::AtomicBool::new(false),
             last_failed_redirects: Arc::new(std::sync::Mutex::new(Vec::new())),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
@@ -435,6 +398,11 @@ impl HttpClient {
             emulate_chrome: self.emulate_chrome,
             stealth_transport: tokio::sync::OnceCell::new(),
             http_cache: self.http_cache.clone(),
+            memory_cache: self.memory_cache.clone(),
+            cache_disabled: std::sync::atomic::AtomicBool::new(
+                self.cache_disabled
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
             last_failed_redirects: Arc::new(std::sync::Mutex::new(Vec::new())),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(
                 self.ignore_cert_errors
@@ -460,14 +428,6 @@ impl HttpClient {
 
     pub fn is_offline(&self) -> bool {
         self.offline.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn set_cache_disabled(&self, disabled: bool) {
-        self.http_cache.set_disabled(disabled);
-    }
-
-    pub fn cache_get(&self, url: &str) -> Option<Response> {
-        self.http_cache.get(url)
     }
 
     fn base_builder(&self) -> diting_wire::ClientBuilder {
@@ -1116,7 +1076,7 @@ impl HttpClient {
             let mut revalidate_state: Option<(Response, HashMap<String, String>)> = None;
             if can_use_cache && _redirect_count == 0 {
                 let lookup_hdrs = crate::pipeline::snapshot_wire_headers(&headers);
-                match self.http_cache.lookup(url.as_str(), Some(&lookup_hdrs)) {
+                match self.cache_lookup(url.as_str(), Some(&lookup_hdrs), resource_type) {
                     cache::CacheLookup::Fresh(cached) => return Ok(cached),
                     cache::CacheLookup::Revalidate { cached, validators } => {
                         for (v_name, v_val) in validators {
@@ -1335,12 +1295,13 @@ impl HttpClient {
 
             if status.as_u16() == 304 {
                 if let Some((cached, req_hdrs)) = revalidate_state.take() {
-                    let response = self.http_cache.fulfill_not_modified(
+                    let response = self.cache_fulfill_not_modified(
                         url.as_str(),
                         Some(&req_hdrs),
                         cached,
                         &response_headers,
                         wire_headers,
+                        resource_type,
                     );
                     if let Some(cbs) = callbacks {
                         if cbs.has_response_callbacks().await {
@@ -1404,10 +1365,11 @@ impl HttpClient {
                 from_cache: false,
             };
             if is_plain_get {
-                self.http_cache.maybe_store_with_req(
+                self.cache_store(
                     url.as_str(),
                     Some(&response.request_headers),
                     &response,
+                    resource_type,
                 );
             }
 

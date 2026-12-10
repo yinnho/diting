@@ -66,11 +66,26 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
 
 // ---- small helpers -------------------------------------------------------
 
-fn s<'a>(scope: &mut v8::PinScope<'a, '_, ()>, text: &str) -> Local<'a, v8::String> {
+pub(super) use super::event_target_cdp::sync_on_handler_listener as sync_on_handler_inner;
+use super::event_target_cdp::{get_listeners, maybe_pause_event_listener, order_map};
+
+pub(crate) fn sync_on_handler_listener<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+    ev_name: &str,
+    stored: Local<'a, v8::Value>,
+) {
+    sync_on_handler_inner(scope, this, ev_name, stored);
+}
+
+pub(super) fn s<'a>(scope: &mut v8::PinScope<'a, '_, ()>, text: &str) -> Local<'a, v8::String> {
     v8::String::new(scope, text).unwrap()
 }
 
-fn private<'a>(scope: &mut v8::PinScope<'a, '_, ()>, name: &str) -> Local<'a, v8::Private> {
+pub(super) fn private<'a>(
+    scope: &mut v8::PinScope<'a, '_, ()>,
+    name: &str,
+) -> Local<'a, v8::Private> {
     let n = s(scope, name);
     v8::Private::for_api(scope, Some(n))
 }
@@ -120,7 +135,7 @@ fn hook_fn<'a>(
 /// `this` for the EventTarget methods: undefined/null -> the global (a bare
 /// `addEventListener(...)` in a classic script); an object must have
 /// EventTarget.prototype in its chain (so `{}` is an illegal invocation).
-fn receiver<'a>(
+pub(super) fn receiver<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     this: Local<'a, v8::Value>,
 ) -> Option<Local<'a, v8::Object>> {
@@ -175,14 +190,27 @@ fn receiver<'a>(
 
 // ---- listener store ------------------------------------------------------
 
-const E_CB: u32 = 0;
-const E_CAPTURE: u32 = 1;
-const E_PASSIVE: u32 = 2;
-const E_ONCE: u32 = 3;
-const E_REMOVED: u32 = 4;
+pub(super) const E_CB: u32 = 0;
+pub(super) const E_CAPTURE: u32 = 1;
+pub(super) const E_PASSIVE: u32 = 2;
+pub(super) const E_ONCE: u32 = 3;
+pub(super) const E_REMOVED: u32 = 4;
 const E_INCUMBENT: u32 = 5;
+pub(super) const E_WORLD: u32 = 6;
+pub(super) const E_ON_PROP: u32 = 7;
 
-fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Value> {
+pub(super) fn current_iso_world(scope: &mut v8::PinScope<'_, '_>) -> i32 {
+    let global = scope.get_current_context().global(scope);
+    let k = s(scope, "__diting_current_iso_world");
+    global
+        .get(scope, k.into())
+        .filter(|v| v.is_number())
+        .and_then(|v| v.int32_value(scope))
+        .filter(|&w| w > 0)
+        .unwrap_or(0)
+}
+
+pub(super) fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Value> {
     let global = scope.get_current_context().global(scope);
     let cont = scope.get_continuation_preserved_embedder_data();
     if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
@@ -234,7 +262,7 @@ fn handler_incumbent<'a>(
     None
 }
 
-fn store<'a>(
+pub(super) fn store<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     target: Local<'a, v8::Object>,
     create: bool,
@@ -254,7 +282,7 @@ fn store<'a>(
     Some(o)
 }
 
-fn list<'a>(
+pub(super) fn list<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     st: Local<'a, v8::Object>,
     ty: Local<'a, v8::String>,
@@ -274,7 +302,11 @@ fn list<'a>(
     Some(a)
 }
 
-fn flag<'a>(scope: &mut v8::PinScope<'a, '_>, entry: Local<'a, v8::Array>, i: u32) -> bool {
+pub(super) fn flag<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    entry: Local<'a, v8::Array>,
+    i: u32,
+) -> bool {
     entry
         .get_index(scope, i)
         .map(|v| v.is_true())
@@ -354,22 +386,31 @@ fn add_entry<'a>(
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            if same_cb(scope, e, cb, o.capture) {
+            if !flag(scope, e, E_ON_PROP) && same_cb(scope, e, cb, o.capture) {
                 return None;
             }
+        }
+    }
+    if let Some(om) = order_map(scope, target, true) {
+        if !om.has(scope, ty.into()).unwrap_or(false) {
+            let tv = v8::Boolean::new(scope, true);
+            let _ = om.set(scope, ty.into(), tv.into());
         }
     }
     let b = |scope: &mut v8::PinScope<'a, '_>, x: bool| -> Local<'a, v8::Value> {
         v8::Boolean::new(scope, x).into()
     };
-    let (cap, pas, onc, rem, inc) = (
+    let iso_world = current_iso_world(scope);
+    let world: Local<'a, v8::Value> = v8::Integer::new(scope, iso_world).into();
+    let (cap, pas, onc, rem, inc, on_p) = (
         b(scope, o.capture),
         b(scope, o.passive),
         b(scope, o.once),
         b(scope, false),
         current_incumbent(scope),
+        b(scope, false),
     );
-    let entry = v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem, inc]);
+    let entry = v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem, inc, world, on_p]);
     let n = l.length();
     l.set_index(scope, n, entry.into());
     Some(entry)
@@ -395,7 +436,7 @@ fn remove_entry<'a>(
         else {
             continue;
         };
-        if same_cb(scope, e, cb, capture) {
+        if !flag(scope, e, E_ON_PROP) && same_cb(scope, e, cb, capture) {
             let t = v8::Boolean::new(scope, true);
             e.set_index(scope, E_REMOVED, t.into());
             // rebuild without the removed entry (in-flight dispatch iterates a snapshot)
@@ -410,7 +451,14 @@ fn remove_entry<'a>(
                     n += 1;
                 }
             }
-            st.set(scope, ty.into(), keep.into());
+            if n == 0 {
+                let _ = st.delete(scope, ty.into());
+                if let Some(om) = order_map(scope, target, false) {
+                    let _ = om.delete(scope, ty.into());
+                }
+            } else {
+                st.set(scope, ty.into(), keep.into());
+            }
             // Host mirror of `registered` (M4 刀56): every removal path funnels
             // through here — explicit removeEventListener, once-drain during a
             // dispatch, abort-signal cleanup — so JS-side listener liveness
@@ -730,6 +778,7 @@ fn invoke<'a>(
                 });
                 {
                     v8::tc_scope!(let tc, scope);
+                    maybe_pause_event_listener(tc, target, ty, handler.into());
                     let ret = handler.call(tc, target.into(), &[evv]);
                     // Legacy event-handler semantics: `return false` from an
                     // on*/inline handler cancels a cancelable event (the inline
@@ -764,7 +813,10 @@ fn invoke<'a>(
         }
     }
     for e in snapshot {
-        if flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass {
+        if flag(scope, e, E_ON_PROP)
+            || flag(scope, e, E_REMOVED)
+            || flag(scope, e, E_CAPTURE) != capture_pass
+        {
             continue;
         }
         if flag(scope, e, E_ONCE) {
@@ -803,6 +855,7 @@ fn invoke<'a>(
             // engine-internal storage and must never leak into page hands.
             let evv: Local<v8::Value> = ev.obj.into();
             if let Ok(f) = Local::<v8::Function>::try_from(cb) {
+                maybe_pause_event_listener(tc, target, ty, cb);
                 f.call(tc, recv, &[evv]);
             } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
                 let k = s(tc, "handleEvent");
@@ -811,6 +864,7 @@ fn invoke<'a>(
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                 {
                     Some(hf) => {
+                        maybe_pause_event_listener(tc, target, ty, cb);
                         hf.call(tc, o.into(), &[evv]);
                     }
                     None => {
@@ -1260,81 +1314,6 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let gl = v8::Function::new_raw(scope, get_listeners as Cb).unwrap();
     let gk = s(scope, "__diting_getEventListeners");
     global.define_own_property(scope, gk.into(), gl.into(), PropertyAttribute::DONT_ENUM);
-}
-
-unsafe extern "C" fn get_listeners(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let out = v8::Array::new(scope, 0);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
-        rv.set(out.into());
-        return;
-    };
-    let Some(st) = store(scope, target, false) else {
-        rv.set(out.into());
-        return;
-    };
-    let Some(names) = st.get_own_property_names(scope, Default::default()) else {
-        rv.set(out.into());
-        return;
-    };
-    let mut idx = 0u32;
-    let k_type = s(scope, "type");
-    let k_cap = s(scope, "useCapture");
-    let k_pas = s(scope, "passive");
-    let k_once = s(scope, "once");
-    for i in 0..names.length() {
-        let Some(ty_val) = names.get_index(scope, i) else {
-            continue;
-        };
-        let Some(arr_val) = st.get(scope, ty_val) else {
-            continue;
-        };
-        let Ok(arr) = Local::<v8::Array>::try_from(arr_val) else {
-            continue;
-        };
-        for j in 0..arr.length() {
-            let Some(ent_val) = arr.get_index(scope, j) else {
-                continue;
-            };
-            let Ok(ent) = Local::<v8::Array>::try_from(ent_val) else {
-                continue;
-            };
-            let removed = ent
-                .get_index(scope, E_REMOVED)
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            if removed {
-                continue;
-            }
-            let obj = v8::Object::new(scope);
-            obj.set(scope, k_type.into(), ty_val);
-            let cap = ent
-                .get_index(scope, E_CAPTURE)
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            let pas = ent
-                .get_index(scope, E_PASSIVE)
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            let once = ent
-                .get_index(scope, E_ONCE)
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            let v_cap = v8::Boolean::new(scope, cap);
-            let v_pas = v8::Boolean::new(scope, pas);
-            let v_once = v8::Boolean::new(scope, once);
-            obj.set(scope, k_cap.into(), v_cap.into());
-            obj.set(scope, k_pas.into(), v_pas.into());
-            obj.set(scope, k_once.into(), v_once.into());
-            out.set_index(scope, idx, obj.into());
-            idx += 1;
-        }
-    }
-    rv.set(out.into());
 }
 
 /// Called by `install` after the other interfaces exist: remember the native

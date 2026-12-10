@@ -311,6 +311,7 @@ unsafe extern "C" fn cb_dg_on_set(info: *const FunctionCallbackInfo) {
     };
     let this = args.this();
     let val: Local<v8::Value> = if args.get(0).is_function() {
+        crate::native::event_target::stamp_incumbent_on_handler(scope, args.get(0));
         args.get(0)
     } else {
         v8::null(scope).into()
@@ -323,6 +324,9 @@ unsafe extern "C" fn cb_dg_on_set(info: *const FunctionCallbackInfo) {
             s
         });
     set_prop(scope, store, name, val);
+    if let Some(ev_name) = name.strip_prefix("on") {
+        crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, val);
+    }
 }
 
 fn fp_ok(

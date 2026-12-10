@@ -39,7 +39,8 @@ mod search;
 // this file itself does not mention them again.
 #[allow(unused_imports)]
 pub use browser::{
-    build_browser, build_browser_for_account, build_browser_with_jar, persist_shared_cookies,
+    build_browser, build_browser_for_account, build_browser_for_context, build_browser_with_jar,
+    persist_shared_cookies,
 };
 pub(crate) use browser::{
     cookie_list_from_json, inject_cookies, normalize_cookie_entry, run_on_local_runtime,

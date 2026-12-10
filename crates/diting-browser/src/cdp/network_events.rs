@@ -166,7 +166,7 @@ fn initiator(kind: &str) -> Value {
     }
 }
 
-fn headers(map: &std::collections::HashMap<String, String>) -> Value {
+pub(super) fn headers(map: &std::collections::HashMap<String, String>) -> Value {
     Value::Object(
         map.iter()
             .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("__diting_"))
@@ -187,7 +187,7 @@ fn browser_visible_request_headers(map: &std::collections::HashMap<String, Strin
     )
 }
 
-fn associated_cookies_json(hub: &Hub, page: &PageSlot, hop_url: &str) -> Value {
+pub(super) fn associated_cookies_json(hub: &Hub, page: &PageSlot, hop_url: &str) -> Value {
     let Some(jar) = hub.context_jars.get(&page.context) else {
         return Value::Array(Vec::new());
     };
@@ -373,7 +373,10 @@ pub(super) fn network_frames(
             let extra_headers = extra_request_headers(hop_url, &row.headers, already_announced);
             let assoc_cookies = associated_cookies_json(hub, page, hop_url);
             if already_announced && hop_idx == 0 {
-                if row.error.is_none() && row.status != 0 {
+                if row.error.is_none()
+                    && row.status != 0
+                    && !page.request_extra_announced.contains(wire_id)
+                {
                     send(
                         "Network.requestWillBeSentExtraInfo",
                         json!({
@@ -596,16 +599,18 @@ pub(super) fn network_frames(
             resp_frame["frameId"] = json!(target);
         }
         send("Network.responseReceived", resp_frame);
-        send(
-            "Network.responseReceivedExtraInfo",
-            json!({
-                "requestId": wire_id,
-                "blockedCookies": [],
-                "headers": raw_wire_headers.unwrap_or_else(|| headers(&row.response_headers)),
-                "statusCode": raw_wire_status.unwrap_or(row.status),
-                "resourceIPAddressSpace": "Local",
-            }),
-        );
+        if !page.response_extra_announced.contains(wire_id) {
+            send(
+                "Network.responseReceivedExtraInfo",
+                json!({
+                    "requestId": wire_id,
+                    "blockedCookies": [],
+                    "headers": raw_wire_headers.unwrap_or_else(|| headers(&row.response_headers)),
+                    "statusCode": raw_wire_status.unwrap_or(row.status),
+                    "resourceIPAddressSpace": "Local",
+                }),
+            );
+        }
         let log_entry_to_emit = if row.status >= 400 {
             let reason = http_status_reason(row.status);
             let text = if reason.is_empty() {
@@ -701,6 +706,8 @@ pub(super) fn remember_doc_rows(page: &mut PageSlot, rows: &[NetworkEvent]) {
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
                 .map(|(_, v)| v.clone());
             page.csp_issue_emitted = false;
+            page.audit_issues.clear();
+            page.manifest_cache = None;
             if let Some((_, ct)) = row
                 .response_headers
                 .iter()
@@ -874,7 +881,7 @@ pub(super) async fn load_network_resource(
 
 /// Build `Network.requestWillBeSentExtraInfo` headers, ensuring transport-level
 /// headers (`Host`, `Accept-Encoding`) are present for HTTP/HTTPS requests.
-fn extra_request_headers(
+pub(super) fn extra_request_headers(
     hop_url: &str,
     pairs: &std::collections::HashMap<String, String>,
     strip_basic_auth: bool,

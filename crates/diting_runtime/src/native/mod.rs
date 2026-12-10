@@ -10,6 +10,7 @@ pub(crate) mod builtin_registry;
 pub(crate) mod convert;
 pub(crate) mod event;
 pub(crate) mod event_target;
+mod event_target_cdp;
 pub(crate) mod matmath;
 pub(crate) mod matrix;
 mod matrix_conv;

@@ -37,6 +37,7 @@ mod autofill;
 mod dialog;
 mod discovery;
 mod dom;
+mod dom_debugger;
 mod dom_extra;
 mod dom_storage;
 mod download;
@@ -51,6 +52,7 @@ mod hub;
 mod input_extra;
 mod inspector_extra;
 mod inspector_v8;
+mod manifest;
 mod media_load;
 mod navigation;
 mod network_events;
@@ -534,7 +536,7 @@ async fn page_method(
                 prev
             };
             if !already {
-                inspector_extra::emit_quirks_audit_if_needed(&hub, session, &mut out).await;
+                inspector_extra::enable_audits_and_replay(&hub, session, &mut out).await;
             }
             out.frames.push(ok(id, on, json!({})));
             Ok(out)
@@ -563,6 +565,9 @@ async fn page_method(
         }
         m if emulation_extra::is_handled(m) => {
             emulation_extra::handle_page(hub, id, session, m, params).await
+        }
+        m if dom_debugger::is_handled(m) => {
+            dom_debugger::handle_page(hub, id, session, m, params).await
         }
         m if inspector_extra::is_handled(m) => {
             inspector_extra::handle_page(hub, id, session, m, params).await
@@ -648,11 +653,25 @@ async fn page_method(
             Ok(ack(id, session))
         }
         "DOM.disable" => {
-            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
-                slot.dom_on = false;
-                slot.dom_whitespace = None;
-                slot.dom_doc_published = false;
-                slot.dom_gen += 1;
+            let sync_tid = {
+                let mut guard = hub.lock().await;
+                let mut had_dom_bps = false;
+                let mut tid = None;
+                if let Some(slot) = guard.sessions.get_mut(session) {
+                    slot.dom_on = false;
+                    slot.dom_whitespace = None;
+                    slot.dom_doc_published = false;
+                    slot.dom_gen += 1;
+                    if !slot.dom_breakpoints.is_empty() {
+                        slot.dom_breakpoints.clear();
+                        had_dom_bps = true;
+                        tid = Some(slot.attached.id().to_string());
+                    }
+                }
+                tid.filter(|_| had_dom_bps)
+            };
+            if let Some(tid) = sync_tid {
+                dom_debugger::sync_target(&hub, &tid).await;
             }
             Ok(ack(id, session))
         }

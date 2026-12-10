@@ -5,7 +5,7 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use super::params::{integer, optional_boolean, optional_string, string};
+use super::params::{optional_boolean, optional_string, string};
 use super::{
     ack, loader_of, new_id, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
 };
@@ -27,13 +27,6 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Log.clear"
             | "Log.startViolationsReport"
             | "Log.stopViolationsReport"
-            | "DOMDebugger.getEventListeners"
-            | "DOMDebugger.setDOMBreakpoint"
-            | "DOMDebugger.removeDOMBreakpoint"
-            | "DOMDebugger.setEventListenerBreakpoint"
-            | "DOMDebugger.removeEventListenerBreakpoint"
-            | "DOMDebugger.setXHRBreakpoint"
-            | "DOMDebugger.removeXHRBreakpoint"
             | "Autofill.trigger"
     )
 }
@@ -291,116 +284,87 @@ pub(super) async fn handle_page(
             out.frames.push(ok(id, on, json!({ "uuid": uuid })));
             Ok(out)
         }
-        "DOMDebugger.getEventListeners" => {
-            let object_id = string(params, "objectId")?.to_string();
-            let fn_decl = r#"function() {
-  var list = (typeof window.__diting_getEventListeners === 'function')
-    ? window.__diting_getEventListeners(this)
-    : [];
-  var out = [];
-  for (var i = 0; i < list.length; i++) {
-    var l = list[i];
-    out.push({
-      type: String(l.type || ''),
-      useCapture: !!l.useCapture,
-      passive: !!l.passive,
-      once: !!l.once,
-      scriptId: '0',
-      lineNumber: 0,
-      columnNumber: 0
-    });
-  }
-  if (this && this.attributes) {
-    for (var j = 0; j < this.attributes.length; j++) {
-      var attr = this.attributes[j];
-      if (attr && attr.name && attr.name.indexOf('on') === 0 && attr.name.length > 2) {
-        out.push({
-          type: attr.name.slice(2),
-          useCapture: false,
-          passive: false,
-          once: false,
-          scriptId: '0',
-          lineNumber: 0,
-          columnNumber: 0
-        });
-      }
-    }
-  }
-  return out;
-}"#;
-            let call_params = json!({
-                "objectId": object_id,
-                "functionDeclaration": fn_decl,
-                "returnByValue": true,
-            });
-            let mut out = Out::default();
-            let value = super::forward(
-                hub,
-                session,
-                "Runtime.callFunctionOn",
-                &call_params,
-                &mut out,
-            )
-            .await?;
-            let listeners = value
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            out.frames
-                .push(ok(id, on, json!({ "listeners": listeners })));
-            Ok(out)
-        }
-        "DOMDebugger.setDOMBreakpoint" | "DOMDebugger.removeDOMBreakpoint" => {
-            let node_id = integer(params, "nodeId")?;
-            let kind = string(params, "type")?;
-            if !matches!(
-                kind,
-                "subtree-modified" | "attribute-modified" | "node-removed"
-            ) {
-                return Err(Failure::Invalid(format!(
-                    "Invalid DOM breakpoint type: {kind}"
-                )));
-            }
-            let mut guard = hub.lock().await;
-            let page = super::page_of_mut(&mut guard, session)?;
-            let key = (node_id, kind.to_string());
-            if method == "DOMDebugger.setDOMBreakpoint" {
-                page.dom_breakpoints.insert(key);
-            } else {
-                page.dom_breakpoints.remove(&key);
-            }
-            Ok(ack(id, session))
-        }
-        "DOMDebugger.setEventListenerBreakpoint" | "DOMDebugger.removeEventListenerBreakpoint" => {
-            let event_name = string(params, "eventName")?.to_string();
-            let target_name = optional_string(params, "targetName")?.map(str::to_string);
-            let mut guard = hub.lock().await;
-            let page = super::page_of_mut(&mut guard, session)?;
-            let key = (event_name, target_name);
-            if method == "DOMDebugger.setEventListenerBreakpoint" {
-                page.event_breakpoints.insert(key);
-            } else {
-                page.event_breakpoints.remove(&key);
-            }
-            Ok(ack(id, session))
-        }
-        "DOMDebugger.setXHRBreakpoint" | "DOMDebugger.removeXHRBreakpoint" => {
-            let url = string(params, "url")?.to_string();
-            let mut guard = hub.lock().await;
-            let page = super::page_of_mut(&mut guard, session)?;
-            if method == "DOMDebugger.setXHRBreakpoint" {
-                page.xhr_breakpoints.insert(url);
-            } else {
-                page.xhr_breakpoints.remove(&url);
-            }
-            Ok(ack(id, session))
-        }
         "Autofill.trigger" => {
             super::autofill::trigger(&hub, session, params).await?;
             Ok(ack(id, session))
         }
         _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),
+    }
+}
+
+/// Replay the current document's buffered `Audits.issueAdded` storage to a
+/// newly enabled session (without broadcasting to other sessions). If the
+/// current document is in quirks mode and has not yet recorded a
+/// `QuirksModeIssue`, record it first.
+pub(super) async fn enable_audits_and_replay(hub: &SharedHub, session: &str, out: &mut Out) {
+    let (engine, target_id, url, loader, local, has_quirks) = {
+        let guard = hub.lock().await;
+        let Ok(page) = page_of(&guard, session) else {
+            return;
+        };
+        let has_quirks = page
+            .audit_issues
+            .iter()
+            .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")));
+        let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
+        (
+            page.engine_session.clone(),
+            page.target_id.clone(),
+            page.url.clone(),
+            loader_of(page),
+            local,
+            has_quirks,
+        )
+    };
+    if !has_quirks {
+        let compat = send_command(&engine, |reply| SessionCommand::Eval {
+            script: "(document.compatMode === 'BackCompat' || document.doctype === null) ? 'BackCompat' : (document.compatMode || '')".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+        if compat == "BackCompat" {
+            let issue = json!({
+                "code": "QuirksModeIssue",
+                "details": {
+                    "quirksModeIssueDetails": {
+                        "isLimitedQuirksMode": false,
+                        "documentNodeId": 1,
+                        "url": url,
+                        "frameId": target_id,
+                        "loaderId": loader,
+                    }
+                }
+            });
+            let mut guard = hub.lock().await;
+            if let Some(page) = guard.pages.get_mut(&target_id) {
+                if !page
+                    .audit_issues
+                    .iter()
+                    .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+                {
+                    page.audit_issues.push(issue);
+                }
+            }
+        }
+    }
+    let guard = hub.lock().await;
+    let Ok(page) = page_of(&guard, session) else {
+        return;
+    };
+    let level = guard.level(Some(session));
+    for issue in &page.audit_issues {
+        super::deliver(
+            &guard,
+            out,
+            local,
+            (local, level.clone()),
+            "Audits.issueAdded",
+            json!({ "issue": issue }),
+        );
     }
 }
 
@@ -439,7 +403,29 @@ pub(super) async fn emit_quirks_audit_if_needed(hub: &SharedHub, session: &str, 
     .and_then(|v| v.as_str().map(str::to_string))
     .unwrap_or_default();
     if compat == "BackCompat" {
-        let guard = hub.lock().await;
+        let issue = json!({
+            "code": "QuirksModeIssue",
+            "details": {
+                "quirksModeIssueDetails": {
+                    "isLimitedQuirksMode": false,
+                    "documentNodeId": 1,
+                    "url": url,
+                    "frameId": target_id,
+                    "loaderId": loader,
+                }
+            }
+        });
+        let mut guard = hub.lock().await;
+        if let Some(page) = guard.pages.get_mut(&target_id) {
+            if page
+                .audit_issues
+                .iter()
+                .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+            {
+                return;
+            }
+            page.audit_issues.push(issue.clone());
+        }
         to_sessions(
             &guard,
             out,
@@ -447,31 +433,17 @@ pub(super) async fn emit_quirks_audit_if_needed(hub: &SharedHub, session: &str, 
             &target_id,
             |slot| slot.audits_on,
             "Audits.issueAdded",
-            || {
-                json!({
-                    "issue": {
-                        "code": "QuirksModeIssue",
-                        "details": {
-                            "quirksModeIssueDetails": {
-                                "isLimitedQuirksMode": false,
-                                "documentNodeId": 1,
-                                "url": url,
-                                "frameId": target_id,
-                                "loaderId": loader,
-                            }
-                        }
-                    }
-                })
-            },
+            || json!({ "issue": issue.clone() }),
         );
     }
 }
 
 /// Emit `Audits.issueAdded` (`ContentSecurityPolicyIssue`) when the document's
-/// `Content-Security-Policy` header restricts `script-src` (without `'unsafe-inline'`)
-/// and an unnonced inline `<script>` is present.
+/// `Content-Security-Policy` (HTTP header or `<meta http-equiv>`) restricts
+/// `script-src` / `default-src` (without `'unsafe-inline'`) and an unnonced
+/// inline `<script>` is present.
 pub(super) async fn emit_csp_audit_if_needed(hub: &SharedHub, session: &str, out: &mut Out) {
-    let (engine, target_id, local, csp) = {
+    let (engine, target_id, local, header_csp) = {
         let guard = hub.lock().await;
         let Ok(page) = page_of(&guard, session) else {
             return;
@@ -479,9 +451,6 @@ pub(super) async fn emit_csp_audit_if_needed(hub: &SharedHub, session: &str, out
         if page.csp_issue_emitted {
             return;
         }
-        let Some(ref csp) = page.main_csp else {
-            return;
-        };
         let target_id = page.target_id.clone();
         let any_audits = guard.sessions.values().any(|s| {
             s.audits_on && matches!(&s.attached, super::Attached::Page(tid) if tid == &target_id)
@@ -490,41 +459,76 @@ pub(super) async fn emit_csp_audit_if_needed(hub: &SharedHub, session: &str, out
             return;
         }
         let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
-        (page.engine_session.clone(), target_id, local, csp.clone())
+        (
+            page.engine_session.clone(),
+            target_id,
+            local,
+            page.main_csp.clone().unwrap_or_default(),
+        )
     };
-    let lower = csp.to_ascii_lowercase();
-    let allows_inline = lower.contains(concat!("'un", "safe-inline'"));
-    let restricts_inline_script =
-        (lower.contains("script-src") || lower.contains("default-src")) && !allows_inline;
-    if !restricts_inline_script {
-        return;
-    }
-    let has_inline = send_command(&engine, |reply| SessionCommand::Eval {
-        script: r#"(function(){
-  var list = document.querySelectorAll('script');
-  for (var i = 0; i < list.length; i++) {
+    let header_csp_lit = serde_json::to_string(&header_csp).unwrap_or_else(|_| "\"\"".into());
+    let script = format!(
+        r#"(function(){{
+  var policies = [];
+  var hdr = {header_csp_lit};
+  if (hdr) policies.push(hdr);
+  var metas = document.querySelectorAll ? document.querySelectorAll('meta[http-equiv]') : [];
+  for (var m = 0; m < metas.length; m++) {{
+    var eq = (metas[m].getAttribute('http-equiv') || '').toLowerCase();
+    if (eq === 'content-security-policy') {{
+      var c = metas[m].getAttribute('content') || '';
+      if (c) policies.push(c);
+    }}
+  }}
+  var restricts = false;
+  var unsafeInline = "'un" + "safe-inline'";
+  for (var p = 0; p < policies.length; p++) {{
+    var low = policies[p].toLowerCase();
+    if ((low.indexOf('script-src') !== -1 || low.indexOf('default-src') !== -1) && low.indexOf(unsafeInline) === -1) {{
+      restricts = true;
+      break;
+    }}
+  }}
+  if (!restricts) return 0;
+  var list = document.querySelectorAll ? document.querySelectorAll('script') : [];
+  for (var i = 0; i < list.length; i++) {{
     var s = list[i];
-    if (!s.getAttribute('src') && !s.getAttribute('nonce') && ((s.text || s.textContent || '').trim().length > 0)) {
-      return true;
-    }
-  }
-  return false;
-})()"#
-            .to_string(),
+    if (!s.getAttribute('src') && !s.getAttribute('nonce') && ((s.text || s.textContent || '').trim().length > 0)) {{
+      return i + 2;
+    }}
+  }}
+  return 0;
+}})()"#
+    );
+    let violating_node_id = send_command(&engine, |reply| SessionCommand::Eval {
+        script,
         timeout_ms: None,
         reply,
     })
     .await
     .ok()
-    .and_then(|v| v.as_bool())
-    .unwrap_or(false);
-    if has_inline {
+    .and_then(|v| v.as_i64())
+    .unwrap_or(0);
+    if violating_node_id > 0 {
+        let issue = json!({
+            "code": "ContentSecurityPolicyIssue",
+            "details": {
+                "contentSecurityPolicyIssueDetails": {
+                    "violatedDirective": "script-src-elem",
+                    "isReportOnly": false,
+                    "contentSecurityPolicyViolationType": "kInlineViolation",
+                    "violatingNodeId": violating_node_id,
+                    "frameAncestor": { "frameId": target_id },
+                }
+            }
+        });
         let mut guard = hub.lock().await;
         if let Ok(page) = super::page_of_mut(&mut guard, session) {
             if page.csp_issue_emitted {
                 return;
             }
             page.csp_issue_emitted = true;
+            page.audit_issues.push(issue.clone());
         }
         to_sessions(
             &guard,
@@ -533,21 +537,7 @@ pub(super) async fn emit_csp_audit_if_needed(hub: &SharedHub, session: &str, out
             &target_id,
             |slot| slot.audits_on,
             "Audits.issueAdded",
-            || {
-                json!({
-                    "issue": {
-                        "code": "ContentSecurityPolicyIssue",
-                        "details": {
-                            "contentSecurityPolicyIssueDetails": {
-                                "violatedDirective": "script-src",
-                                "isReportOnly": false,
-                                "contentSecurityPolicyViolationType": "kInlineViolation",
-                                "frameAncestor": { "frameId": target_id },
-                            }
-                        }
-                    }
-                })
-            },
+            || json!({ "issue": issue.clone() }),
         );
     }
 }

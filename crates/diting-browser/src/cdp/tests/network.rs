@@ -692,21 +692,64 @@ async fn a_navigation_that_fails_keeps_the_documents_contexts() {
         )
         .await;
     assert_eq!(before["result"]["value"], 2, "{before}");
-    let dead = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let reply = client
+    client
         .run(
-            "Page.navigate",
-            json!({ "url": format!("http://127.0.0.1:{dead}/") }),
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "**/aborted-nav" }] }),
             on,
         )
         .await;
-    assert_eq!(reply["errorText"], "net::ERR_CONNECTION_REFUSED");
-    // The navigation never committed: the document — and so its execution
-    // contexts — is the one that was there. Chrome 158 answers `evaluate`
-    // in it; a renewal here orphaned the ids while the realm lived on.
+    let nav_id = 777u64;
+    client
+        .ws
+        .send(Message::Text(
+            json!({
+                "id": nav_id,
+                "method": "Page.navigate",
+                "params": { "url": format!("http://{addr}/aborted-nav") },
+                "sessionId": session,
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("send navigate");
+    let paused = client
+        .events_until("Fetch.requestPaused", Duration::from_secs(5))
+        .await
+        .into_iter()
+        .find(|ev| ev["method"] == "Fetch.requestPaused")
+        .expect("Fetch.requestPaused");
+    let req_id = paused["params"]["requestId"].as_str().unwrap().to_string();
+    client
+        .run(
+            "Fetch.failRequest",
+            json!({ "requestId": req_id, "errorReason": "Aborted" }),
+            on,
+        )
+        .await;
+    let reply = if let Some(pos) = client
+        .events
+        .iter()
+        .position(|f| f.get("id").and_then(|v| v.as_u64()) == Some(nav_id))
+    {
+        client.events.remove(pos)["result"].clone()
+    } else {
+        loop {
+            let frame = client
+                .next_frame(Duration::from_secs(5))
+                .await
+                .expect("navigate reply");
+            if frame.get("id").and_then(|v| v.as_u64()) == Some(nav_id) {
+                break frame["result"].clone();
+            }
+            client.events.push(frame);
+        }
+    };
+    assert_eq!(reply["errorText"], "net::ERR_ABORTED");
+    // A navigation aborted before commit (`ERR_ABORTED`, unlike transport
+    // failures such as `ERR_CONNECTION_REFUSED` or `ERR_UNSAFE_PORT` which
+    // commit `chrome-error://chromewebdata/`) keeps the existing document and
+    // its execution contexts.
     let after = client
         .run(
             "Runtime.evaluate",

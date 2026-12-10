@@ -27,6 +27,10 @@ mod runtime;
 mod screenshot;
 #[cfg(test)]
 mod session;
+#[cfg(test)]
+mod wave6_p0;
+#[cfg(test)]
+mod wave6_p0_debugger;
 
 use std::time::Duration;
 

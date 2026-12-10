@@ -12,6 +12,9 @@ pub(super) fn alloc_history_id_base() -> i64 {
 
 pub(super) struct DetachCleanup {
     pub engine: String,
+    pub v8_inspector: Option<crate::session::InspectorHandle>,
+    pub disconnect_inspector_sessions: Vec<String>,
+    pub dom_dbg_sync: Option<(serde_json::Value, bool, bool)>,
     pub clear_locale: bool,
     pub clear_tz: bool,
     pub remove_init_scripts: Vec<String>,
@@ -36,6 +39,15 @@ use super::{deliver, dialog, download, fetch, frames, info_of, new_id, Failure, 
 
 pub(super) async fn apply_detach_cleanups(cleanups: Vec<DetachCleanup>) {
     for c in cleanups {
+        super::inspector_v8::disconnect_sessions(
+            &c.engine,
+            c.v8_inspector.as_ref(),
+            &c.disconnect_inspector_sessions,
+        )
+        .await;
+        if let Some((cfg, has_any, has_pers)) = c.dom_dbg_sync {
+            super::dom_debugger::sync_engine(&c.engine, &cfg, has_any, has_pers).await;
+        }
         if let Some(pending) = c.pending_fetch {
             pending.lock().await.clear();
         }
@@ -340,6 +352,10 @@ pub(super) struct Hub {
     /// Per-browserContext cookie jars so pages in separate
     /// `Target.createBrowserContext` contexts never share cookies.
     pub(super) context_jars: HashMap<String, std::sync::Arc<diting::diting_net::CookieJar>>,
+    /// Per-browserContext HTTP caches shared across sibling targets in the
+    /// same BrowserContext (while each target keeps its own memory cache and
+    /// `Network.setCacheDisabled` switch).
+    pub(super) context_caches: HashMap<String, std::sync::Arc<diting::diting_net::HttpCache>>,
     /// Per-browserContext proxy URL set by `Target.createBrowserContext({ proxyServer })`.
     pub(super) context_proxies: HashMap<String, String>,
     /// CDP session id → session. Ids are minted here and mean nothing on
@@ -421,6 +437,12 @@ pub(super) struct PageSlot {
     /// FIFO eviction.
     pub(super) announced: std::collections::HashSet<String>,
     pub(super) announced_order: std::collections::VecDeque<String>,
+    /// Wire ids whose `Network.requestWillBeSentExtraInfo` or
+    /// `Network.responseReceivedExtraInfo` was already emitted ahead of a
+    /// Response-stage `Fetch.requestPaused` so `network_frames` does not
+    /// duplicate them after `Fetch.continueResponse`.
+    pub(super) request_extra_announced: std::collections::HashSet<String>,
+    pub(super) response_extra_announced: std::collections::HashSet<String>,
     pub(super) next_ctx: i64,
     /// The next number `DOM.describeNode` hands a node that has none.
     /// Counting goes on through a navigation: a number of a document gone
@@ -450,11 +472,10 @@ pub(super) struct PageSlot {
     pub(super) ignore_input_events: bool,
     pub(super) intercept_file_chooser: bool,
     pub(super) v8_inspector: Option<crate::session::InspectorHandle>,
-    pub(super) dom_breakpoints: std::collections::HashSet<(i64, String)>,
-    pub(super) event_breakpoints: std::collections::HashSet<(String, Option<String>)>,
-    pub(super) xhr_breakpoints: std::collections::HashSet<String>,
     pub(super) main_csp: Option<String>,
     pub(super) csp_issue_emitted: bool,
+    pub(super) audit_issues: Vec<serde_json::Value>,
+    pub(super) manifest_cache: Option<super::manifest::CachedManifest>,
     pub(super) geolocation_script_id: Option<String>,
     pub(super) file_chooser_script_id: Option<String>,
     /// Active touch gesture state for `Input.dispatchTouchEvent` validation.
@@ -543,6 +564,11 @@ pub(super) struct SessionSlot {
     pub(super) audits_on: bool,
     pub(super) debugger_on: bool,
     pub(super) profiler_on: bool,
+    pub(super) profiler_sampling_interval: Option<i64>,
+    pub(super) profiler_recording: bool,
+    pub(super) dom_breakpoints: HashMap<(i64, String), u64>,
+    pub(super) event_breakpoints: std::collections::HashSet<(String, String)>,
+    pub(super) xhr_breakpoints: std::collections::BTreeSet<String>,
     /// `Target.setAutoAttach({ waitForDebuggerOnStart: true })` attached this
     /// session; cleared on `Runtime.runIfWaitingForDebugger`.
     pub(super) waiting_for_debugger: bool,
@@ -625,6 +651,11 @@ impl SessionSlot {
             audits_on: false,
             debugger_on: false,
             profiler_on: false,
+            profiler_sampling_interval: None,
+            profiler_recording: false,
+            dom_breakpoints: HashMap::new(),
+            event_breakpoints: std::collections::HashSet::new(),
+            xhr_breakpoints: std::collections::BTreeSet::new(),
             waiting_for_debugger: false,
             owns_locale_override: false,
             owns_timezone_override: false,
@@ -1133,10 +1164,18 @@ impl Hub {
             } else {
                 None
             };
+            let dom_dbg_sync = if !gone.dom_breakpoints.is_empty()
+                || !gone.event_breakpoints.is_empty()
+                || !gone.xhr_breakpoints.is_empty()
+            {
+                Some(super::dom_debugger::build_target_config(self, &target))
+            } else {
+                None
+            };
             let mut remove_init_scripts = Vec::new();
             let mut disarm_fetch = false;
             let mut pending_fetch = None;
-            let engine = {
+            let (engine, v8_inspector) = {
                 let page = self.pages.get_mut(&target).expect("checked above");
                 page.ignore_input_events = still_ignore_input;
                 if let Some(ref hdrs) = extra_headers {
@@ -1168,9 +1207,16 @@ impl Hub {
                         pending_fetch = Some(fslot.pending);
                     }
                 }
-                page.engine_session.clone()
+                (page.engine_session.clone(), page.v8_inspector.clone())
             };
-            if clear_locale
+            let disconnect_inspector_sessions = if v8_inspector.is_some() {
+                vec![gone.id.clone()]
+            } else {
+                Vec::new()
+            };
+            if !disconnect_inspector_sessions.is_empty()
+                || dom_dbg_sync.is_some()
+                || clear_locale
                 || clear_tz
                 || !remove_init_scripts.is_empty()
                 || !remove_bindings.is_empty()
@@ -1183,6 +1229,9 @@ impl Hub {
             {
                 cleanups.push(DetachCleanup {
                     engine,
+                    v8_inspector,
+                    disconnect_inspector_sessions,
+                    dom_dbg_sync,
                     clear_locale,
                     clear_tz,
                     remove_init_scripts,

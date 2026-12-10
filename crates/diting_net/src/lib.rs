@@ -18,7 +18,7 @@ pub mod wreq_client;
 pub use diting_wire as wire;
 
 pub use client::{
-    env_allows_private_network, CallbackRegistry, HttpClient, InFlightScripted,
+    env_allows_private_network, CallbackRegistry, HttpCache, HttpClient, InFlightScripted,
     InterceptResolution, InterceptedRequest, NetError, RedirectHop, RequestCallback, RequestInfo,
     ResourceType, Response, ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };

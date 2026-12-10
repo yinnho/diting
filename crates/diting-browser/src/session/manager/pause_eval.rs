@@ -171,12 +171,10 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
         if let Some(((tx, paused), _)) = map.get(engine_session) {
             if paused.load(Ordering::SeqCst) {
                 let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
-                let wire =
-                    json!({ "id": call_id, "method": "Debugger.resume", "params": {} }).to_string();
                 let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
                 let _ = tx.send(diting::diting_js::InspectorCommand {
                     call_id,
-                    message: wire,
+                    message: "\x00S:__all__\n__RESUME_ALL__".to_string(),
                     reply: reply_tx,
                 });
             }
@@ -225,6 +223,10 @@ pub(crate) fn set_normal_paused(engine_session: &str, active: bool) {
     }
 }
 
+pub(crate) fn is_normal_paused(engine_session: &str) -> bool {
+    active_pause_tx(engine_session).is_some()
+}
+
 pub(crate) fn clear_pause_handle(engine_session: &str) {
     if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
         if let Some(entry) = map.get_mut(engine_session) {
@@ -238,16 +240,13 @@ pub(crate) fn clear_pause_handle(engine_session: &str) {
     if let Some(((tx, paused), normal)) = removed {
         normal.store(false, Ordering::SeqCst);
         if paused.load(Ordering::SeqCst) {
-            for method in ["Debugger.disable", "Debugger.resume"] {
-                let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
-                let wire = json!({ "id": call_id, "method": method, "params": {} }).to_string();
-                let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
-                let _ = tx.send(diting::diting_js::InspectorCommand {
-                    call_id,
-                    message: wire,
-                    reply: reply_tx,
-                });
-            }
+            let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
+            let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+            let _ = tx.send(diting::diting_js::InspectorCommand {
+                call_id,
+                message: "\x00S:__all__\n__RESUME_ALL__".to_string(),
+                reply: reply_tx,
+            });
         }
     }
 }

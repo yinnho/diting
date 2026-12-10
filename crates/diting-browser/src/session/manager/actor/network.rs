@@ -70,6 +70,10 @@ impl SessionActor {
                 .evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
                 .as_bool()
                 .unwrap_or(false);
+            resp.pending_parser_media = std::mem::take(&mut self.page.inner.pending_parser_media)
+                .into_iter()
+                .map(|(u, rt)| (u, rt.as_str().to_string()))
+                .collect();
         }
         let rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
@@ -95,6 +99,7 @@ impl SessionActor {
                 same_document: jump == diting::diting_browser::page::HistoryJump::SameDocument,
                 post_load_same_doc: None,
                 has_inflight_iframes: false,
+                pending_parser_media: Vec::new(),
             }),
             Err(e) => {
                 self.last_nav_failure = Some(e.failure());
@@ -145,6 +150,20 @@ impl SessionActor {
         reply: oneshot::Sender<Result<crate::session::commands::LoadedNetworkResource, String>>,
     ) {
         let _ = reply.send(self.page.inner.load_network_resource(&url).await);
+    }
+
+    pub(super) async fn on_load_app_manifest(
+        &mut self,
+        url: String,
+        reply: oneshot::Sender<Result<crate::session::commands::LoadedManifestResource, String>>,
+    ) {
+        let res = self.page.inner.load_app_manifest(&url).await;
+        if let Ok((_, _, _, _, Some(ref row))) = res {
+            if row.seq > self.net_seen {
+                self.net_seen = row.seq;
+            }
+        }
+        let _ = reply.send(res);
     }
 
     pub(super) fn sync_isolate_handle(&mut self) {

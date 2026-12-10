@@ -309,6 +309,10 @@ pub struct Page {
     /// navigation-time loads on this bridge (see `domains::fetch` docs).
     pub blocked_urls: Vec<String>,
     pub fetch_parser_media: bool,
+    /// Parser-discovered media/image/track subresources deferred to CDP's
+    /// background loader so `DOMContentLoaded` is not blocked by paused or
+    /// slow subresources.
+    pub pending_parser_media: Vec<(String, diting_net::ResourceType)>,
     pub proxy_url: Option<String>,
     pub bypass_service_worker: bool,
     pub sw_registrations: Vec<diting_js::ops::StoredSwRegistration>,
@@ -479,6 +483,7 @@ impl Page {
             response_body_bytes: 0,
             blocked_urls: Vec::new(),
             fetch_parser_media: false,
+            pending_parser_media: Vec::new(),
             proxy_url: None,
             bypass_service_worker: false,
             sw_registrations: Vec::new(),

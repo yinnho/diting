@@ -608,9 +608,15 @@ pub(super) fn wrap_eval_for_frame(
             if (!__w || !__d) throw new Error('Execution context was destroyed');\
             __w.__diting_frame_id = {fid_lit};\
             {prelude}\
-            return (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
-                return eval({script_lit});\
-            }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
+            var __prevWin = globalThis.__diting_current_win;\
+            globalThis.__diting_current_win = __w;\
+            try {{\
+                return (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
+                    return eval({script_lit});\
+                }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
+            }} finally {{\
+                globalThis.__diting_current_win = __prevWin;\
+            }}\
         }})()"
     )
 }
@@ -634,10 +640,16 @@ pub(super) fn wrap_call_on_for_frame(
             if (!__w || !__d) throw new Error('Execution context was destroyed');\
             __w.__diting_frame_id = {fid_lit};\
             {prelude}\
-            var __fn = (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
-                return ({declaration});\
-            }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
-            return __fn.apply(this === globalThis ? __w : this, arguments);\
+            var __prevWin = globalThis.__diting_current_win;\
+            globalThis.__diting_current_win = __w;\
+            try {{\
+                var __fn = (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
+                    return ({declaration});\
+                }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
+                return __fn.apply(this === globalThis ? __w : this, arguments);\
+            }} finally {{\
+                globalThis.__diting_current_win = __prevWin;\
+            }}\
         }}"
     )
 }
@@ -737,9 +749,18 @@ pub(super) fn wrap_eval_for_isolated_world(
                 {ISOLATED_WORLD_HELPER}\
                 var __iso = __getIso({world_id}, __w, __d);\
                 {prelude}\
-                return (function(window, document, self, globalThis){{\
-                    with (__iso) {{ return eval({script_lit}); }}\
-                }}).call(__iso, __iso, __d, __iso, __iso);\
+                var __prevWin = globalThis.__diting_current_win;\
+                var __prevIso = globalThis.__diting_current_iso_world;\
+                globalThis.__diting_current_win = __w;\
+                globalThis.__diting_current_iso_world = {world_id};\
+                try {{\
+                    return (function(window, document, self, globalThis){{\
+                        with (__iso) {{ return eval({script_lit}); }}\
+                    }}).call(__iso, __iso, __d, __iso, __iso);\
+                }} finally {{\
+                    globalThis.__diting_current_win = __prevWin;\
+                    globalThis.__diting_current_iso_world = __prevIso;\
+                }}\
             }})()"
         );
     }
@@ -748,9 +769,15 @@ pub(super) fn wrap_eval_for_isolated_world(
             {ISOLATED_WORLD_HELPER}\
             var __iso = __getIso({world_id}, globalThis);\
             {prelude}\
-            return (function(window, self, globalThis){{\
-                with (__iso) {{ return eval({script_lit}); }}\
-            }}).call(__iso, __iso, __iso, __iso);\
+            var __prevIso = globalThis.__diting_current_iso_world;\
+            globalThis.__diting_current_iso_world = {world_id};\
+            try {{\
+                return (function(window, self, globalThis){{\
+                    with (__iso) {{ return eval({script_lit}); }}\
+                }}).call(__iso, __iso, __iso, __iso);\
+            }} finally {{\
+                globalThis.__diting_current_iso_world = __prevIso;\
+            }}\
         }})()"
     )
 }
@@ -777,10 +804,19 @@ pub(super) fn wrap_call_on_for_isolated_world(
                 {ISOLATED_WORLD_HELPER}\
                 var __iso = __getIso({world_id}, __w, __d);\
                 {prelude}\
-                var __fn = (function(window, document, self, globalThis){{\
-                    with (__iso) {{ return ({declaration}); }}\
-                }}).call(__iso, __iso, __d, __iso, __iso);\
-                return __fn.apply(this === globalThis ? __iso : this, arguments);\
+                var __prevWin = globalThis.__diting_current_win;\
+                var __prevIso = globalThis.__diting_current_iso_world;\
+                globalThis.__diting_current_win = __w;\
+                globalThis.__diting_current_iso_world = {world_id};\
+                try {{\
+                    var __fn = (function(window, document, self, globalThis){{\
+                        with (__iso) {{ return ({declaration}); }}\
+                    }}).call(__iso, __iso, __d, __iso, __iso);\
+                    return __fn.apply(this === globalThis ? __iso : this, arguments);\
+                }} finally {{\
+                    globalThis.__diting_current_win = __prevWin;\
+                    globalThis.__diting_current_iso_world = __prevIso;\
+                }}\
             }}"
         );
     }
@@ -789,10 +825,16 @@ pub(super) fn wrap_call_on_for_isolated_world(
             {ISOLATED_WORLD_HELPER}\
             var __iso = __getIso({world_id}, globalThis);\
             {prelude}\
-            var __fn = (function(window, self, globalThis){{\
-                with (__iso) {{ return ({declaration}); }}\
-            }}).call(__iso, __iso, __iso, __iso);\
-            return __fn.apply(this === globalThis ? __iso : this, arguments);\
+            var __prevIso = globalThis.__diting_current_iso_world;\
+            globalThis.__diting_current_iso_world = {world_id};\
+            try {{\
+                var __fn = (function(window, self, globalThis){{\
+                    with (__iso) {{ return ({declaration}); }}\
+                }}).call(__iso, __iso, __iso, __iso);\
+                return __fn.apply(this === globalThis ? __iso : this, arguments);\
+            }} finally {{\
+                globalThis.__diting_current_iso_world = __prevIso;\
+            }}\
         }}"
     )
 }

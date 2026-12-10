@@ -213,6 +213,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::domcore_doc_ops_d2::domcore_doc_ops_external_refs());
     refs.extend(super::domcore_sub_d2::domcore_sub_external_refs());
     refs.extend(super::domcore_sub_d2::domcore_sub_extra_external_refs());
+    refs.extend(super::idle_detector::idle_detector_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

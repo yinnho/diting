@@ -283,6 +283,75 @@ impl Page {
         Ok((resp.status, resp.headers, resp.body))
     }
 
+    /// Fetch a Web App Manifest through the page's HTTP client, recording a
+    /// `Manifest` network event (including redirects and stored response body)
+    /// and returning `(final_url, status, headers, body, network_event)`.
+    pub async fn load_app_manifest(
+        &mut self,
+        raw_url: &str,
+    ) -> Result<
+        (
+            String,
+            u16,
+            std::collections::HashMap<String, String>,
+            Vec<u8>,
+            Option<NetworkEvent>,
+        ),
+        String,
+    > {
+        let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        let referrer = self.url_string();
+        let ref_opt = if referrer.is_empty() {
+            None
+        } else {
+            Some(referrer.as_str())
+        };
+        match self
+            .http_client
+            .fetch_with_callbacks(
+                &parsed,
+                Some(&self.callbacks),
+                diting_net::ResourceType::Fetch,
+                ref_opt,
+            )
+            .await
+        {
+            Ok(resp) => {
+                self.record_network_event_with_body(
+                    raw_url,
+                    "GET",
+                    "Manifest",
+                    resp.status,
+                    &resp.headers,
+                    &resp.request_headers,
+                    &resp.body,
+                );
+                let final_url = resp.url.to_string();
+                self.fill_redirect_trail(final_url.clone(), resp.redirect_hops);
+                let row = self.network_events.last().cloned();
+                Ok((final_url, resp.status, resp.headers, resp.body, row))
+            }
+            Err(err) => {
+                let failure = err.failure();
+                self.record_failed_network_event(
+                    raw_url,
+                    "GET",
+                    "Manifest",
+                    err.to_string(),
+                    failure,
+                );
+                let row = self.network_events.last().cloned();
+                Ok((
+                    raw_url.to_string(),
+                    0,
+                    std::collections::HashMap::new(),
+                    Vec::new(),
+                    row,
+                ))
+            }
+        }
+    }
+
     /// Fill the hops of the row just filed: a redirect chain is known
     /// only when the final response lands, after the row exists.
     pub(super) fn fill_redirect_trail(

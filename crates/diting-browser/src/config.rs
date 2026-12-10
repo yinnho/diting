@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use diting::diting_net::CookieJar;
+use diting::diting_net::{CookieJar, HttpCache};
 
 // Runtime knobs (DITING_* env) moved into the engine with the
 // workspace split — the engine reads its own knobs (ARCHITECTURE.md §2 R2).
@@ -33,4 +33,7 @@ pub struct BrowserConfig {
     /// Caller-owned cookie jar shared across browser instances (the stateless
     /// HTTP handlers pass the process-global jar here).
     pub shared_cookie_jar: Option<Arc<CookieJar>>,
+    /// Caller-owned context HTTP cache shared across pages in the same CDP
+    /// browser context.
+    pub shared_http_cache: Option<Arc<HttpCache>>,
 }

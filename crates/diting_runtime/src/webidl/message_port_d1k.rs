@@ -808,6 +808,13 @@ unsafe extern "C" fn cb_mp_on_set(info: *const FunctionCallbackInfo) {
             mp_start(scope, global, this, rec);
         }
     }
+    let stored: Local<v8::Value> = if val.is_function() {
+        val
+    } else {
+        v8::null(scope).into()
+    };
+    let ev_name = if is_err { "messageerror" } else { "message" };
+    crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
 }
 
 unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {

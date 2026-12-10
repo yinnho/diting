@@ -273,6 +273,10 @@ pub(super) async fn browser_method(
                 context.clone(),
                 std::sync::Arc::new(diting::diting_net::CookieJar::new()),
             );
+            hub.context_caches.insert(
+                context.clone(),
+                std::sync::Arc::new(diting::diting_net::HttpCache::new()),
+            );
             if let Some(proxy) = proxy_server {
                 hub.context_proxies.insert(context.clone(), proxy);
             }
@@ -295,6 +299,7 @@ pub(super) async fn browser_method(
                     )));
                 }
                 hub.context_jars.remove(context);
+                hub.context_caches.remove(context);
                 hub.context_proxies.remove(context);
                 // The context's pages go with it, each announced as closed.
                 let doomed: Vec<String> = hub
@@ -645,8 +650,8 @@ async fn create_target(
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
     let background = optional_boolean(params, "background")?.unwrap_or(false);
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
-    let (context_jar, context_proxy) = {
-        let hub = hub.lock().await;
+    let (context_jar, context_cache, context_proxy) = {
+        let mut hub = hub.lock().await;
         if context != CONTEXT_ID && !hub.contexts.contains(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
             // protocol error, spelt exactly so.
@@ -654,8 +659,14 @@ async fn create_target(
                 "Failed to find browser context with id {context}"
             )));
         }
+        let cache = hub
+            .context_caches
+            .entry(context.to_string())
+            .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
+            .clone();
         (
             hub.context_jars.get(context).cloned(),
+            cache,
             hub.context_proxies.get(context).cloned(),
         )
     };
@@ -663,7 +674,7 @@ async fn create_target(
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create_with_cookie_jar(Some(requested_url), context_jar)
+        mgr.create_with_cookie_jar(Some(requested_url), context_jar, Some(context_cache))
     };
     let nav = send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await;
     let (mut url, title) = match nav {
@@ -736,6 +747,8 @@ async fn create_target(
         loader: 1,
         announced: std::collections::HashSet::new(),
         announced_order: std::collections::VecDeque::new(),
+        request_extra_announced: std::collections::HashSet::new(),
+        response_extra_announced: std::collections::HashSet::new(),
         doc_rows: std::collections::HashMap::new(),
         fetch: None,
         dialog: None,
@@ -766,11 +779,10 @@ async fn create_target(
         ignore_input_events: false,
         intercept_file_chooser: false,
         v8_inspector: None,
-        dom_breakpoints: std::collections::HashSet::new(),
-        event_breakpoints: std::collections::HashSet::new(),
-        xhr_breakpoints: std::collections::HashSet::new(),
         main_csp: None,
         csp_issue_emitted: false,
+        audit_issues: Vec::new(),
+        manifest_cache: None,
         geolocation_script_id: None,
         file_chooser_script_id: None,
         touch_active: false,

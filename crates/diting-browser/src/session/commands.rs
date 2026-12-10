@@ -268,6 +268,15 @@ pub struct CallOnRequest {
 /// `(status, headers, body)` returned by `Network.loadNetworkResource`.
 pub type LoadedNetworkResource = (u16, std::collections::HashMap<String, String>, Vec<u8>);
 
+/// `(final_url, status, headers, body, network_event)` returned by `Page.getAppManifest`.
+pub type LoadedManifestResource = (
+    String,
+    u16,
+    std::collections::HashMap<String, String>,
+    Vec<u8>,
+    Option<diting::diting_browser::page::NetworkEvent>,
+);
+
 /// `(pause_tx, paused_flag)` returned when attaching the native V8 Inspector.
 pub type InspectorHandle = (
     std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>,
@@ -604,6 +613,11 @@ pub enum SessionCommand {
         url: String,
         reply: oneshot::Sender<Result<LoadedNetworkResource, String>>,
     },
+    /// Fetch a Web App Manifest through the page's HTTP client and record a `Manifest` network row.
+    LoadAppManifest {
+        url: String,
+        reply: oneshot::Sender<Result<LoadedManifestResource, String>>,
+    },
     /// Attach the native V8 Inspector to the page's live isolate.
     AttachInspector {
         sink: diting::diting_js::NotificationSink,
@@ -689,6 +703,11 @@ pub struct SessionNavResponse {
     /// until the subframe completes.
     #[serde(skip)]
     pub has_inflight_iframes: bool,
+    /// Parser-discovered media/image/track subresources `(url, resource_type)`
+    /// deferred to CDP's background loader so `DOMContentLoaded` returns
+    /// immediately and `Page.stopLoading` can cancel them cleanly.
+    #[serde(skip)]
+    pub pending_parser_media: Vec<(String, String)>,
 }
 
 #[derive(Debug, Serialize)]

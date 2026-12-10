@@ -123,10 +123,13 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                             for (var r = 0; r < rec.removedNodes.length; r++) {{\
                                 var rn = rec.removedNodes[r];\
                                 var rid = dom.reg.frontIds.get(rn);\
+                                var preSet = dom.reg.preRemoved && dom.reg.preRemoved.get(rn);\
                                 var rsids = [];\
                                 if (rid) {{\
                                     for (var ei = 0; ei < expSids.length; ei++) {{\
-                                        if (dom.isPub(expSids[ei], rn)) rsids.push(expSids[ei]);\
+                                        var esid = expSids[ei];\
+                                        if (preSet && preSet.has(esid)) {{ preSet.delete(esid); continue; }}\
+                                        if (dom.isPub(esid, rn)) rsids.push(esid);\
                                     }}\
                                 }}\
                                 if (rid && rsids.length) _send('DOM.childNodeRemoved', {{ parentNodeId: tid, nodeId: rid, __sids: rsids }});\

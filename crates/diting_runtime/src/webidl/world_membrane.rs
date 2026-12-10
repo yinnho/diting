@@ -727,6 +727,7 @@ const MEMBRANE_JS: &str = r#"(function(evFields, evSetTarget, entryGetState) {
     if (cached) return cached;
     var proto = Object.getPrototypeOf(realEl);
     var target = Object.create(proto);
+    var fnWraps = new WeakMap();
     var proxy = new Proxy(target, {
       get: function(t, p, recv) {
         if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];
@@ -742,7 +743,15 @@ const MEMBRANE_JS: &str = r#"(function(evFields, evSetTarget, entryGetState) {
             var args = Array.prototype.map.call(arguments, unwrap);
             if (p === 'addEventListener' && typeof args[1] === 'function') {
               var userFn = args[1];
-              args[1] = function(e) { return userFn.call(proxy, e); };
+              var wrapped = fnWraps.get(userFn);
+              if (!wrapped) {
+                wrapped = function(e) { return userFn.call(proxy, e); };
+                Object.defineProperty(wrapped, '__diting_orig_listener', { value: userFn });
+                fnWraps.set(userFn, wrapped);
+              }
+              args[1] = wrapped;
+            } else if (p === 'removeEventListener' && typeof args[1] === 'function') {
+              args[1] = fnWraps.get(args[1]) || args[1];
             }
             var r = d.value.apply(realEl, args);
             if (r && typeof r === 'object' && r instanceof Element) return wrapElement(w, r);
@@ -883,6 +892,7 @@ const MEMBRANE_JS: &str = r#"(function(evFields, evSetTarget, entryGetState) {
         }
       }
     };
+    Object.defineProperty(disp, '__diting_orig_listener', { value: listener });
     w.listenerWraps.set(listener, disp);
     return disp;
   }

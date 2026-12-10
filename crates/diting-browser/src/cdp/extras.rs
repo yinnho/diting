@@ -788,29 +788,34 @@ pub(super) async fn handle(
             let script = if is_main {
                 format!(
                     "(function(){{\
-                        var __curDom = globalThis.__diting_cdp_dom;\
-                        if (__curDom && __curDom.reg) {{\
-                            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, __curDom.reg.frontNext || 1);\
-                            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, __curDom.reg.backendNext || 1);\
+                        globalThis.__diting_in_parser_mutation = true;\
+                        try {{\
+                            var __curDom = globalThis.__diting_cdp_dom;\
+                            if (__curDom && __curDom.reg) {{\
+                                globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, __curDom.reg.frontNext || 1);\
+                                globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, __curDom.reg.backendNext || 1);\
+                            }}\
+                            globalThis.__diting_cdp_dom = null;\
+                            var __old = document.documentElement;\
+                            Document.prototype.open.call(document);\
+                            Document.prototype.write.call(document, {html_lit});\
+                            Document.prototype.close.call(document);\
+                            if (__old && document.documentElement === __old) {{\
+                                try {{\
+                                    var __fresh = __old.cloneNode(true);\
+                                    document.removeChild(__old);\
+                                    document.appendChild(__fresh);\
+                                }} catch (e) {{}}\
+                            }}\
+                            {set_loading}\
+                            if (!document.title) {{\
+                                var __t = document.querySelector && document.querySelector('title');\
+                                if (__t && __t.textContent) document.title = __t.textContent;\
+                            }}\
+                            return document.title || '';\
+                        }} finally {{\
+                            globalThis.__diting_in_parser_mutation = false;\
                         }}\
-                        globalThis.__diting_cdp_dom = null;\
-                        var __old = document.documentElement;\
-                        Document.prototype.open.call(document);\
-                        Document.prototype.write.call(document, {html_lit});\
-                        Document.prototype.close.call(document);\
-                        if (__old && document.documentElement === __old) {{\
-                            try {{\
-                                var __fresh = __old.cloneNode(true);\
-                                document.removeChild(__old);\
-                                document.appendChild(__fresh);\
-                            }} catch (e) {{}}\
-                        }}\
-                        {set_loading}\
-                        if (!document.title) {{\
-                            var __t = document.querySelector && document.querySelector('title');\
-                            if (__t && __t.textContent) document.title = __t.textContent;\
-                        }}\
-                        return document.title || '';\
                     }})()"
                 )
             } else {
@@ -821,9 +826,14 @@ pub(super) async fn handle(
                         var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
                         if (!f || !f._iframeDoc) throw new Error('No frame for given id found');\
                         var d = f._iframeDoc;\
-                        Document.prototype.open.call(d);\
-                        Document.prototype.write.call(d, {html_lit});\
-                        Document.prototype.close.call(d);\
+                        globalThis.__diting_in_parser_mutation = true;\
+                        try {{\
+                            Document.prototype.open.call(d);\
+                            Document.prototype.write.call(d, {html_lit});\
+                            Document.prototype.close.call(d);\
+                        }} finally {{\
+                            globalThis.__diting_in_parser_mutation = false;\
+                        }}\
                         return d.title || '';\
                     }})()"
                 )
@@ -846,7 +856,7 @@ pub(super) async fn handle(
                 .unwrap_or("")
                 .to_string();
             let ts = now_secs();
-            let (fid, loader) = {
+            let (fid, loader, had_dom_bps) = {
                 let mut guard = hub.lock().await;
                 let (fid, loader, frame_val) = {
                     let page = page_of_mut(&mut guard, session)?;
@@ -866,11 +876,16 @@ pub(super) async fn handle(
                         (cf.id, loader, fval)
                     }
                 };
+                let mut had_dom_bps = false;
                 if is_main {
                     for slot in guard.sessions.values_mut() {
                         if slot.on(&target_id) {
                             slot.dom_doc_published = false;
                             slot.dom_gen += 1;
+                            if !slot.dom_breakpoints.is_empty() {
+                                slot.dom_breakpoints.clear();
+                                had_dom_bps = true;
+                            }
                         }
                     }
                 }
@@ -942,8 +957,11 @@ pub(super) async fn handle(
                         || lifecycle(&fid, &loader, "load", ts),
                     );
                 }
-                (fid, loader)
+                (fid, loader, had_dom_bps)
             };
+            if had_dom_bps {
+                super::dom_debugger::sync_target(&hub, &target_id).await;
+            }
             if let Some((_, sheet_url, tail_html)) = paused_sheet {
                 super::media_load::spawn_body_stylesheet_resume(
                     hub.clone(),

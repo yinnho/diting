@@ -549,12 +549,14 @@ async fn emit_failed(
     if !guard.pages.contains_key(target_id) {
         return;
     }
-    let err_text = if reason.starts_with("net::") {
-        reason.to_string()
+    let (err_text, canceled) = if reason.starts_with("net::") {
+        (reason.to_string(), reason == "net::ERR_ABORTED")
+    } else if reason.eq_ignore_ascii_case("Aborted") {
+        ("net::ERR_ABORTED".to_string(), true)
     } else if reason.eq_ignore_ascii_case("BlockedByClient") {
-        "net::ERR_BLOCKED_BY_CLIENT".to_string()
+        ("net::ERR_BLOCKED_BY_CLIENT".to_string(), false)
     } else {
-        "net::ERR_FAILED".to_string()
+        ("net::ERR_FAILED".to_string(), false)
     };
     broadcast_net(
         &guard,
@@ -565,9 +567,333 @@ async fn emit_failed(
             "timestamp": now_secs(),
             "type": net_type,
             "errorText": err_text,
-            "canceled": false,
+            "canceled": canceled,
         }),
     );
+}
+
+/// Fetch parser-discovered media/image/track subresources asynchronously after
+/// `DOMContentLoaded` so paused or slow subresources never block `Page.navigate`
+/// and `Page.stopLoading` can cancel them cleanly. Once all items settle (and
+/// the navigation was neither superseded nor stopped), transitions
+/// `document.readyState` to `"complete"`, dispatches `window` `load`, and emits
+/// the deferred `Page.loadEventFired` / `Page.frameStoppedLoading`.
+pub(super) fn spawn_parser_media_loads(
+    hub: SharedHub,
+    target_id: String,
+    nav_loader: u64,
+    items: Vec<(String, String)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (engine, doc_url, loader, fetch_tx, page_extra_headers) = {
+            let guard = hub.lock().await;
+            let Some(page) = guard.pages.get(&target_id) else {
+                return;
+            };
+            if page.loader != nav_loader || page.deferred_load_loader != Some(nav_loader) {
+                return;
+            }
+            let pfx = &page.target_id[..page.target_id.len().min(8)];
+            (
+                page.engine_session.clone(),
+                page.url.clone(),
+                format!("{pfx}-ldr{}", page.loader),
+                page.fetch.as_ref().map(|f| f.tx.clone()),
+                page.extra_headers.clone(),
+            )
+        };
+
+        let futs = items.into_iter().map(|(url, net_type)| {
+            let hub = hub.clone();
+            let target_id = target_id.clone();
+            let doc_url = doc_url.clone();
+            let loader = loader.clone();
+            let fetch_tx = fetch_tx.clone();
+            let page_extra_headers = page_extra_headers.clone();
+            async move {
+                run_parser_media_item(
+                    hub,
+                    target_id,
+                    doc_url,
+                    loader,
+                    fetch_tx,
+                    page_extra_headers,
+                    url,
+                    net_type,
+                )
+                .await;
+            }
+        });
+        futures::future::join_all(futs).await;
+
+        let still_active = {
+            let guard = hub.lock().await;
+            guard.pages.get(&target_id).is_some_and(|p| {
+                p.loader == nav_loader && p.deferred_load_loader == Some(nav_loader)
+            })
+        };
+        if !still_active {
+            return;
+        }
+        let _ = send_command(&engine, |reply| SessionCommand::Eval {
+            script: "globalThis.__documentReadyState__ = 'complete';\n\
+                     try { window.dispatchEvent(new Event('load', {bubbles:false,cancelable:false})); } catch(e) {}"
+                .to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await;
+
+        let mut out = Out::default();
+        {
+            let mut guard = hub.lock().await;
+            if guard.pages.get(&target_id).is_some_and(|p| {
+                p.loader == nav_loader && p.deferred_load_loader == Some(nav_loader)
+            }) {
+                super::navigation::emit_deferred_load(&mut guard, &target_id, 0, &mut out);
+            }
+        }
+        for (outbox, frame) in out.spill {
+            let _ = outbox.send(frame);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_parser_media_item(
+    hub: SharedHub,
+    target_id: String,
+    doc_url: String,
+    loader: String,
+    fetch_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    page_extra_headers: HashMap<String, String>,
+    url: String,
+    net_type: String,
+) {
+    let network_id = format!("media-{}", MEDIA_NET_SEQ.fetch_add(1, Ordering::Relaxed));
+    let (sec_fetch_dest, rt) = match net_type.as_str() {
+        "Image" => ("image", ResourceType::Image),
+        "TextTrack" => ("track", ResourceType::TextTrack),
+        _ => ("video", ResourceType::Media),
+    };
+
+    let mut req_headers: HashMap<String, String> = HashMap::new();
+    req_headers.insert("sec-fetch-dest".to_string(), sec_fetch_dest.to_string());
+    if !doc_url.is_empty() && doc_url.starts_with("http") {
+        req_headers.insert("referer".to_string(), doc_url.clone());
+    }
+
+    let mut cur_url = url;
+    let mut cur_method = "GET".to_string();
+    let mut headers_replaced = false;
+
+    if let Some(tx) = &fetch_tx {
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        let req = InterceptedRequest {
+            url: cur_url.clone(),
+            method: cur_method.clone(),
+            headers: req_headers.clone(),
+            post_data: None,
+            resource_type: net_type.clone(),
+            request_id: network_id.clone(),
+            response_status: None,
+            response_headers: None,
+            response_body: None,
+            resolver: res_tx,
+        };
+        if tx.send(req).is_ok() {
+            if let Ok(resolution) = res_rx.await {
+                match resolution {
+                    InterceptResolution::Fulfill {
+                        status,
+                        headers,
+                        body,
+                    } => {
+                        emit_request_if_needed(
+                            &hub,
+                            &target_id,
+                            &network_id,
+                            &loader,
+                            &doc_url,
+                            &cur_url,
+                            &cur_method,
+                            &req_headers,
+                            &net_type,
+                        )
+                        .await;
+                        emit_response_and_finish(
+                            &hub,
+                            &target_id,
+                            &network_id,
+                            &loader,
+                            &cur_url,
+                            status,
+                            &headers,
+                            body.len(),
+                            &net_type,
+                        )
+                        .await;
+                        return;
+                    }
+                    InterceptResolution::Fail { reason } => {
+                        emit_request_if_needed(
+                            &hub,
+                            &target_id,
+                            &network_id,
+                            &loader,
+                            &doc_url,
+                            &cur_url,
+                            &cur_method,
+                            &req_headers,
+                            &net_type,
+                        )
+                        .await;
+                        emit_failed(&hub, &target_id, &network_id, &net_type, &reason).await;
+                        return;
+                    }
+                    InterceptResolution::Continue {
+                        url: new_url,
+                        method: new_method,
+                        headers: new_headers,
+                        ..
+                    } => {
+                        if let Some(u) = new_url {
+                            cur_url = u;
+                        }
+                        if let Some(m) = new_method {
+                            cur_method = m;
+                        }
+                        if let Some(h) = new_headers {
+                            req_headers = h;
+                            headers_replaced = true;
+                        }
+                    }
+                    InterceptResolution::Auth { .. } => {}
+                }
+            }
+        }
+    }
+
+    emit_request_if_needed(
+        &hub,
+        &target_id,
+        &network_id,
+        &loader,
+        &doc_url,
+        &cur_url,
+        &cur_method,
+        &req_headers,
+        &net_type,
+    )
+    .await;
+
+    let parsed = match url::Url::parse(&cur_url) {
+        Ok(u) => u,
+        Err(_) => {
+            emit_failed(&hub, &target_id, &network_id, &net_type, "InvalidURL").await;
+            return;
+        }
+    };
+    let mut client = HttpClient::new();
+    client.allow_private_network = true;
+    let mut extra = HashMap::new();
+    if !headers_replaced {
+        for (k, v) in &page_extra_headers {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &req_headers {
+        extra.insert(k.clone(), v.clone());
+    }
+    extra.insert("sec-fetch-dest".to_string(), sec_fetch_dest.to_string());
+    client.set_extra_headers(extra).await;
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.fetch_with_callbacks(&parsed, None, rt, Some(doc_url.as_str())),
+    )
+    .await;
+    let resp = match fetched {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            emit_failed(&hub, &target_id, &network_id, &net_type, &e.to_string()).await;
+            return;
+        }
+        Err(_) => {
+            emit_failed(
+                &hub,
+                &target_id,
+                &network_id,
+                &net_type,
+                "net::ERR_TIMED_OUT",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut final_status = resp.status;
+    let mut final_headers = resp.headers.clone();
+    let mut final_body = resp.body.clone();
+
+    let live_tx = {
+        let guard = hub.lock().await;
+        guard
+            .pages
+            .get(&target_id)
+            .and_then(|p| p.fetch.as_ref().map(|f| f.tx.clone()))
+    };
+    if let Some(tx) = live_tx {
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        let req = InterceptedRequest {
+            url: cur_url.clone(),
+            method: cur_method.clone(),
+            headers: req_headers.clone(),
+            post_data: None,
+            resource_type: net_type.clone(),
+            request_id: network_id.clone(),
+            response_status: Some(final_status),
+            response_headers: Some(final_headers.clone()),
+            response_body: Some(final_body.clone()),
+            resolver: res_tx,
+        };
+        if tx.send(req).is_ok() {
+            if let Ok(resolution) = res_rx.await {
+                match resolution {
+                    InterceptResolution::Fulfill {
+                        status,
+                        headers,
+                        body,
+                    } => {
+                        final_status = status;
+                        final_headers = headers;
+                        final_body = body;
+                    }
+                    InterceptResolution::Fail { reason } => {
+                        emit_failed(&hub, &target_id, &network_id, &net_type, &reason).await;
+                        return;
+                    }
+                    InterceptResolution::Continue { .. } | InterceptResolution::Auth { .. } => {}
+                }
+            }
+        }
+    }
+
+    emit_response_and_finish(
+        &hub,
+        &target_id,
+        &network_id,
+        &loader,
+        &cur_url,
+        final_status,
+        &final_headers,
+        final_body.len(),
+        &net_type,
+    )
+    .await;
 }
 
 /// If `html` contains an external `<link rel="stylesheet" href="http...">`

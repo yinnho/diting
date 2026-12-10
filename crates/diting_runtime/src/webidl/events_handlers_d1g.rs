@@ -363,6 +363,7 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     };
     let prop_name = format!("on{ev_name}");
     set_prop(scope, store, &prop_name, stored);
+    crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
 }
 
 fn install_on_handlers_on(

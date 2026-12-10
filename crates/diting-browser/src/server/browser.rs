@@ -136,6 +136,29 @@ pub fn build_browser_for_account(
     Ok(builder.build()?)
 }
 
+/// Build a browser bound to a CDP browser context's optional shared cookie jar
+/// and context-level HTTP cache.
+pub fn build_browser_for_context(
+    use_proxy: bool,
+    jar: Option<std::sync::Arc<CookieJar>>,
+    http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+) -> Result<Browser> {
+    let stealth = diting::env_knobs::stealth_enabled();
+    let mut builder = Browser::builder().stealth(stealth);
+    if let Some(jar) = jar {
+        builder = builder.shared_cookie_jar(jar);
+    }
+    if let Some(cache) = http_cache {
+        builder = builder.shared_http_cache(cache);
+    }
+    if use_proxy {
+        if let Some(proxy) = crate::config::proxy_from_env() {
+            builder = builder.proxy(&proxy);
+        }
+    }
+    Ok(builder.build()?)
+}
+
 /// Shared handle on the process-global cookie jar so Tier-1 HTTP probes and
 /// Tier-2 browser sessions share cookies without double-fetching.
 pub(crate) fn shared_cookie_jar() -> std::sync::Arc<CookieJar> {

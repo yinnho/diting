@@ -717,6 +717,7 @@ unsafe extern "C" fn cb_sr_onslotchange_set(info: *const FunctionCallbackInfo) {
         return;
     }
     let fn_v: Local<v8::Value> = if args.get(0).is_function() {
+        crate::native::event_target::stamp_incumbent_on_handler(scope, args.get(0));
         args.get(0)
     } else {
         v8::null(scope).into()
@@ -730,6 +731,7 @@ unsafe extern "C" fn cb_sr_onslotchange_set(info: *const FunctionCallbackInfo) {
             o
         });
     set_prop(scope, st, "onslotchange", fn_v);
+    crate::native::event_target::sync_on_handler_listener(scope, this, "slotchange", fn_v);
 }
 
 unsafe extern "C" fn cb_sr_get_selection(info: *const FunctionCallbackInfo) {

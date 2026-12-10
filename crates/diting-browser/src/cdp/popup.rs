@@ -108,8 +108,12 @@ window.open = function open(url, target, features) {
   });
   return noopener ? null : handle;
 };
+function _intL(fn) {
+  try { Object.defineProperty(fn, '__diting_internal_listener', { value: true }); } catch (e) {}
+  return fn;
+}
 if (typeof window.addEventListener === 'function') {
-  window.addEventListener('click', function(ev) {
+  window.addEventListener('click', _intL(function(ev) {
     if (!ev || ev.defaultPrevented) return;
     var el = ev.target;
     while (el && el.nodeType === 1) {
@@ -128,8 +132,8 @@ if (typeof window.addEventListener === 'function') {
       }
       el = el.parentNode;
     }
-  });
-  window.addEventListener('auxclick', function(ev) {
+  }));
+  window.addEventListener('auxclick', _intL(function(ev) {
     if (!ev || ev.defaultPrevented || ev.button !== 1) return;
     var el = ev.target;
     while (el && el.nodeType === 1) {
@@ -145,7 +149,7 @@ if (typeof window.addEventListener === 'function') {
       }
       el = el.parentNode;
     }
-  });
+  }));
 }
 window.close = function close() {
   _send('__diting_window_close', {});
@@ -371,8 +375,8 @@ try {
   });
 } catch (e) {}
 if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
-  document.addEventListener('DOMContentLoaded', _applyXmlViewer);
-  document.addEventListener('load', function(ev) {
+  document.addEventListener('DOMContentLoaded', _intL(_applyXmlViewer));
+  document.addEventListener('load', _intL(function(ev) {
     var t = ev && ev.target;
     if (!t || t.tagName !== 'IFRAME') return;
     try {
@@ -386,7 +390,7 @@ if (typeof document !== 'undefined' && document && typeof document.addEventListe
         }
       }
     } catch (_) {}
-  }, true);
+  }), true);
 }
 })();"#;
 
@@ -622,7 +626,7 @@ async fn open_popup_target(
     opener_origin: String,
     session_snapshot: Vec<(String, String)>,
 ) {
-    let Some((owner, context, base_ctx, context_jar)) = ({
+    let Some((owner, context, base_ctx, context_jar, context_cache)) = ({
         let mut guard = hub.lock().await;
         let info = guard
             .pages
@@ -632,7 +636,12 @@ async fn open_popup_target(
             let b = guard.next_page_ctx_base + 1;
             guard.next_page_ctx_base += 1000;
             let jar = guard.context_jars.get(&ctx).cloned();
-            (owner, ctx, b, jar)
+            let cache = guard
+                .context_caches
+                .entry(ctx.clone())
+                .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
+                .clone();
+            (owner, ctx, b, jar, cache)
         })
     }) else {
         return;
@@ -641,7 +650,7 @@ async fn open_popup_target(
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create_with_cookie_jar(Some("about:blank"), context_jar)
+        mgr.create_with_cookie_jar(Some("about:blank"), context_jar, Some(context_cache))
     };
     if send_command(&engine, |reply| SessionCommand::InitialNavigation { reply })
         .await
@@ -723,6 +732,8 @@ async fn open_popup_target(
         loader: 1,
         announced: std::collections::HashSet::new(),
         announced_order: std::collections::VecDeque::new(),
+        request_extra_announced: std::collections::HashSet::new(),
+        response_extra_announced: std::collections::HashSet::new(),
         doc_rows: std::collections::HashMap::new(),
         fetch: None,
         dialog: None,
@@ -751,11 +762,10 @@ async fn open_popup_target(
         ignore_input_events: false,
         intercept_file_chooser: false,
         v8_inspector: None,
-        dom_breakpoints: std::collections::HashSet::new(),
-        event_breakpoints: std::collections::HashSet::new(),
-        xhr_breakpoints: std::collections::HashSet::new(),
         main_csp: None,
         csp_issue_emitted: false,
+        audit_issues: Vec::new(),
+        manifest_cache: None,
         geolocation_script_id: None,
         file_chooser_script_id: None,
         touch_active: false,

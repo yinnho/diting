@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use diting_net::{CookieJar, HttpClient};
+use diting_net::{CookieJar, HttpCache, HttpClient};
 
 pub struct BrowserContext {
     /// Context label (upstream names contexts for CDP Target.setAutoAttach
@@ -76,6 +76,7 @@ impl BrowserContext {
             allow_private_network,
             tls_fingerprint,
             None,
+            None,
         )
     }
 
@@ -104,6 +105,35 @@ impl BrowserContext {
             allow_private_network,
             tls_fingerprint,
             Some(cookie_jar),
+            None,
+        )
+    }
+
+    /// Like `with_shared_cookie_jar` but also allows sharing a BrowserContext-scoped
+    /// HTTP cache across sibling pages while keeping per-page memory cache and
+    /// `Network.setCacheDisabled` state isolated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_shared_network_state(
+        id: String,
+        proxy_url: Option<String>,
+        stealth: bool,
+        user_agent: Option<String>,
+        storage_dir: Option<PathBuf>,
+        allow_private_network: bool,
+        tls_fingerprint: Option<String>,
+        cookie_jar: Option<Arc<CookieJar>>,
+        http_cache: Option<Arc<HttpCache>>,
+    ) -> Self {
+        Self::_new_with_jar(
+            id,
+            proxy_url,
+            stealth,
+            user_agent,
+            storage_dir,
+            allow_private_network,
+            tls_fingerprint,
+            cookie_jar,
+            http_cache,
         )
     }
 
@@ -117,6 +147,7 @@ impl BrowserContext {
         allow_private_network: bool,
         tls_fingerprint: Option<String>,
         cookie_jar: Option<Arc<CookieJar>>,
+        http_cache: Option<Arc<HttpCache>>,
     ) -> Self {
         let cookie_jar = cookie_jar.unwrap_or_else(|| Arc::new(CookieJar::new()));
 
@@ -145,6 +176,9 @@ impl BrowserContext {
             proxy_url.as_deref(),
             allow_private_network,
         );
+        if let Some(cache) = http_cache {
+            client.set_shared_http_cache(cache);
+        }
         if stealth {
             // DITING_BLOCK_TRACKERS=0 unwelds tracker blocking from
             // stealth on both transports (obscura#995); unset keeps the

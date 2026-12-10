@@ -177,11 +177,30 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Emulation.setIdleOverride" => {
-            let _active = boolean(params, "isUserActive")?;
-            let _unlocked = boolean(params, "isScreenUnlocked")?;
+            let active = boolean(params, "isUserActive")?;
+            let unlocked = boolean(params, "isScreenUnlocked")?;
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let js = format!(
+                "globalThis.__diting_setIdleOverride && globalThis.__diting_setIdleOverride({active}, {unlocked});"
+            );
+            let _ = eval_silent(&engine, &js).await;
             Ok(ack(id, session))
         }
-        "Emulation.clearIdleOverride" => Ok(ack(id, session)),
+        "Emulation.clearIdleOverride" => {
+            let engine = {
+                let guard = hub.lock().await;
+                page_of(&guard, session)?.engine_session.clone()
+            };
+            let _ = eval_silent(
+                &engine,
+                "globalThis.__diting_clearIdleOverride && globalThis.__diting_clearIdleOverride();",
+            )
+            .await;
+            Ok(ack(id, session))
+        }
         "Emulation.setHardwareConcurrencyOverride" => {
             let hc = super::params::integer(params, "hardwareConcurrency")?;
             if hc < 1 {
@@ -405,132 +424,45 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Page.stopLoading" => {
-            let target_id = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.target_id.clone()
+            let (target_id, engine, had_deferred_load, is_paused) = {
+                let mut guard = hub.lock().await;
+                let page = page_of_mut(&mut guard, session)?;
+                let had_deferred = page.deferred_load_loader == Some(page.loader);
+                if had_deferred {
+                    page.deferred_load_loader = None;
+                }
+                let paused = page.pause_kind.lock().ok().is_some_and(|pk| pk.is_some());
+                (
+                    page.target_id.clone(),
+                    page.engine_session.clone(),
+                    had_deferred,
+                    paused,
+                )
             };
-            super::fetch::abort_pending_document_requests(&hub, &target_id).await;
-            Ok(ack(id, session))
+            super::fetch::abort_all_pending_requests(&hub, &target_id).await;
+            let mut out = Out::default();
+            if had_deferred_load {
+                if !is_paused {
+                    let _ = eval_silent(&engine, "globalThis.__documentReadyState__ = 'complete';")
+                        .await;
+                }
+                let guard = hub.lock().await;
+                let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &target_id,
+                    |slot| slot.page_on,
+                    "Page.frameStoppedLoading",
+                    || json!({ "frameId": target_id }),
+                );
+            }
+            out.frames.push(ok(id, on, json!({})));
+            Ok(out)
         }
         "Page.getAppManifest" => {
-            let _manifest_id = optional_string(params, "manifestId")?;
-            let engine = {
-                let guard = hub.lock().await;
-                page_of(&guard, session)?.engine_session.clone()
-            };
-            let href = send_command(&engine, |reply| SessionCommand::Eval {
-                script: r#"(function(){
-  var link = document.querySelector('link[rel="manifest"]');
-  if (!link) return '';
-  try { return new URL(link.getAttribute('href') || '', location.href).href; } catch(e) { return link.getAttribute('href') || ''; }
-})()"#
-                    .to_string(),
-                timeout_ms: None,
-                reply,
-            })
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
-            if href.is_empty() {
-                let page_url = {
-                    let guard = hub.lock().await;
-                    page_of(&guard, session)
-                        .map(|p| p.url.clone())
-                        .unwrap_or_default()
-                };
-                let scope = url::Url::parse(&page_url)
-                    .ok()
-                    .and_then(|u| u.join("./").ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| "/".to_string());
-                return Ok(Out::from_frames(vec![ok(
-                    id,
-                    on,
-                    json!({
-                        "url": "",
-                        "errors": [],
-                        "data": "",
-                        "parsed": {
-                            "scope": scope,
-                        },
-                        "manifest": {
-                            "display": "kUndefined",
-                            "id": page_url,
-                            "orientation": "DEFAULT",
-                            "preferRelatedApplications": false,
-                            "scope": scope,
-                            "startUrl": page_url,
-                        }
-                    }),
-                )]));
-            }
-            match send_command(&engine, |reply| SessionCommand::LoadNetworkResource {
-                url: href.clone(),
-                reply,
-            })
-            .await
-            {
-                Ok((status, _hdrs, bytes)) if (200..400).contains(&status) => {
-                    let raw = String::from_utf8_lossy(&bytes).into_owned();
-                    let parsed_json: Value =
-                        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-                    let base = url::Url::parse(&href).ok();
-                    let start_url = parsed_json
-                        .get("start_url")
-                        .and_then(Value::as_str)
-                        .and_then(|s| base.as_ref().and_then(|b| b.join(s).ok()))
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| href.clone());
-                    let scope = parsed_json
-                        .get("scope")
-                        .and_then(Value::as_str)
-                        .and_then(|s| base.as_ref().and_then(|b| b.join(s).ok()))
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| {
-                            url::Url::parse(&start_url)
-                                .ok()
-                                .and_then(|u| u.join("./").ok())
-                                .map(|u| u.to_string())
-                                .unwrap_or_else(|| "/".to_string())
-                        });
-                    let manifest_id_val = parsed_json
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| start_url.clone());
-                    let mut parsed = json!({
-                        "id": manifest_id_val,
-                        "startUrl": start_url,
-                        "scope": scope,
-                    });
-                    if let Some(name) = parsed_json.get("name").and_then(Value::as_str) {
-                        parsed["shortName"] = json!(name);
-                        parsed["name"] = json!(name);
-                    }
-                    if let Some(sn) = parsed_json.get("short_name").and_then(Value::as_str) {
-                        parsed["shortName"] = json!(sn);
-                    }
-                    if let Some(display) = parsed_json.get("display").and_then(Value::as_str) {
-                        parsed["display"] = json!(display);
-                    }
-                    Ok(Out::from_frames(vec![ok(
-                        id,
-                        on,
-                        json!({
-                            "url": href,
-                            "errors": [],
-                            "data": raw,
-                            "parsed": parsed,
-                        }),
-                    )]))
-                }
-                _ => Ok(Out::from_frames(vec![ok(
-                    id,
-                    on,
-                    json!({ "url": href, "errors": [{ "message": "Failed to fetch manifest", "critical": 1, "line": 0, "column": 0 }] }),
-                )])),
-            }
+            super::manifest::handle_get_app_manifest(hub, id, session, params).await
         }
         "Page.setInterceptFileChooserDialog" => {
             let enabled = boolean(params, "enabled")?;

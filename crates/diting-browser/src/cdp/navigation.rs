@@ -165,12 +165,16 @@ async fn load(
         && (url.starts_with("http://") || url.starts_with("https://"))
         && matches!(
             failure,
-            diting::diting_net::NetFailure::ConnectionReset
+            diting::diting_net::NetFailure::ConnectionRefused
+                | diting::diting_net::NetFailure::NameNotResolved
+                | diting::diting_net::NetFailure::UnsafePort
+                | diting::diting_net::NetFailure::ConnectionReset
                 | diting::diting_net::NetFailure::EmptyResponse
                 | diting::diting_net::NetFailure::ContentLengthMismatch
                 | diting::diting_net::NetFailure::IncompleteChunkedEncoding
                 | diting::diting_net::NetFailure::BlockedByClient
                 | diting::diting_net::NetFailure::TimedOut
+                | diting::diting_net::NetFailure::InternetDisconnected
         );
     let err_doc_info = if is_error_doc {
         let err_msg = nav.as_ref().err().map(String::as_str).unwrap_or("");
@@ -215,7 +219,7 @@ async fn load(
                     *pk = None;
                 }
                 page.resumed_notify.notify_waiters();
-                if resp.has_inflight_iframes {
+                if resp.has_inflight_iframes || !resp.pending_parser_media.is_empty() {
                     page.deferred_load_loader = Some(page.loader);
                 }
             }
@@ -239,10 +243,12 @@ async fn load(
             if slot.on(&tid) {
                 slot.dom_doc_published = false;
                 slot.dom_gen += 1;
+                slot.dom_breakpoints.clear();
             }
         }
     }
     let target_id = page_of(&hub, session)?.target_id.clone();
+    let nav_loader = page_of(&hub, session)?.loader;
     let loader_id = loader_of(page_of(&hub, session)?);
     let page_url = page_of(&hub, session)?.url.clone();
     let any_audits = hub
@@ -299,9 +305,28 @@ async fn load(
             })
         }
     };
+    let parser_media = if !is_download {
+        nav.as_ref()
+            .map(|resp| resp.pending_parser_media.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     drop(hub);
+    if committed_new_doc {
+        super::inspector_v8::restore_after_navigation(&hub_shared, &target_id).await;
+        super::dom_debugger::sync_target(&hub_shared, &target_id).await;
+    }
     if nav.is_ok() && !is_download {
         super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
+        if !parser_media.is_empty() {
+            super::media_load::spawn_parser_media_loads(
+                hub_shared.clone(),
+                target_id.clone(),
+                nav_loader,
+                parser_media,
+            );
+        }
     }
     if nav.is_ok() && !is_download && any_audits {
         if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
@@ -311,7 +336,28 @@ async fn load(
         })
         .await
         {
-            let guard = hub_shared.lock().await;
+            let issue = json!({
+                "code": "QuirksModeIssue",
+                "details": {
+                    "quirksModeIssueDetails": {
+                        "isLimitedQuirksMode": false,
+                        "documentNodeId": 1,
+                        "url": page_url,
+                        "frameId": target_id,
+                        "loaderId": loader_id,
+                    }
+                }
+            });
+            let mut guard = hub_shared.lock().await;
+            if let Some(page) = guard.pages.get_mut(&target_id) {
+                if !page
+                    .audit_issues
+                    .iter()
+                    .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+                {
+                    page.audit_issues.push(issue.clone());
+                }
+            }
             to_sessions(
                 &guard,
                 &mut out,
@@ -319,22 +365,7 @@ async fn load(
                 &target_id,
                 |slot| slot.audits_on,
                 "Audits.issueAdded",
-                || {
-                    json!({
-                        "issue": {
-                            "code": "QuirksModeIssue",
-                            "details": {
-                                "quirksModeIssueDetails": {
-                                    "isLimitedQuirksMode": false,
-                                    "documentNodeId": 1,
-                                    "url": page_url,
-                                    "frameId": target_id,
-                                    "loaderId": loader_id,
-                                }
-                            }
-                        }
-                    })
-                },
+                || json!({ "issue": issue.clone() }),
             );
         }
     }
@@ -401,9 +432,11 @@ pub(super) async fn navigate_to_entry(
             Vec::new(),
         ),
     };
+    let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
     let local = local_of(&hub, session);
     let same_document = matches!(&nav, Ok(resp) if resp.same_document);
+    let committed_cross_doc = !same_document && nav.is_ok();
     {
         let page = page_of_mut(&mut hub, session)?;
         if !same_document {
@@ -419,11 +452,26 @@ pub(super) async fn navigate_to_entry(
             // after any failed navigation).
             if !same_document {
                 renew_worlds(page);
+                page.v8_inspector = None;
+                crate::session::pause_eval::clear_pause_handle(&page.engine_session);
+                if let Ok(mut pk) = page.pause_kind.lock() {
+                    *pk = None;
+                }
+                page.resumed_notify.notify_waiters();
             }
         }
         super::remember_doc_rows(page, &rows);
     }
     let target_id = page_of(&hub, session)?.target_id.clone();
+    if committed_cross_doc {
+        for slot in hub.sessions.values_mut() {
+            if slot.on(&target_id) {
+                slot.dom_doc_published = false;
+                slot.dom_gen += 1;
+                slot.dom_breakpoints.clear();
+            }
+        }
+    }
     let url = page_of(&hub, session)?.url.clone();
     let mut out = Out::default();
     absorb_xhr_hints(&hub, &target_id, &calls);
@@ -443,6 +491,11 @@ pub(super) async fn navigate_to_entry(
         super::page_side::navigation_console_frames(&mut hub, local, &target_id, &calls, &mut out);
     }
     let _ = failure;
+    drop(hub);
+    if committed_cross_doc {
+        super::inspector_v8::restore_after_navigation(&hub_shared, &target_id).await;
+        super::dom_debugger::sync_target(&hub_shared, &target_id).await;
+    }
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)
 }
@@ -876,6 +929,11 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
                 page.title = resp.title.clone().unwrap_or_default();
                 renew_worlds(page);
                 page.v8_inspector = None;
+                crate::session::pause_eval::clear_pause_handle(&page.engine_session);
+                if let Ok(mut pk) = page.pause_kind.lock() {
+                    *pk = None;
+                }
+                page.resumed_notify.notify_waiters();
             }
             super::remember_doc_rows(page, &rows);
         } else {
@@ -886,6 +944,7 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
                 if slot.on(&target_id) {
                     slot.dom_doc_published = false;
                     slot.dom_gen += 1;
+                    slot.dom_breakpoints.clear();
                 }
             }
         }
@@ -905,6 +964,8 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
         let _ = outbox.send(frame);
     }
     if committed {
+        super::inspector_v8::restore_after_navigation(&hub, &target_id).await;
+        super::dom_debugger::sync_target(&hub, &target_id).await;
         super::trace::maybe_start_page_profiler(&hub, &target_id).await;
     }
 }

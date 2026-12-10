@@ -306,16 +306,19 @@ impl SessionManager {
             persistent,
             account,
             None,
+            None,
         );
         session_id
     }
 
     /// Create a CDP-backed session pinned to a browser-context-scoped cookie jar
-    /// so separate `Target.createBrowserContext` contexts never share cookies.
+    /// and HTTP cache so sibling targets in the same context share HTTP cache
+    /// while separate `Target.createBrowserContext` contexts stay isolated.
     pub fn create_with_cookie_jar(
         &mut self,
         start_url: Option<&str>,
         cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
+        http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
     ) -> String {
         let session_id = loop {
             let id = format!("s_{}", SESSION_COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -338,6 +341,7 @@ impl SessionManager {
             false,
             None,
             cookie_jar,
+            http_cache,
         );
         session_id
     }
@@ -358,6 +362,7 @@ impl SessionManager {
         persistent: bool,
         account: Option<(String, String)>,
         cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
+        http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
     ) {
         // Bound live 32 MB-stack session threads (DITING_MAX_SESSIONS, default
         // 64): reap expired/dead sessions first, then evict the LRU session so
@@ -414,6 +419,7 @@ impl SessionManager {
                     storage,
                     thread_account,
                     cookie_jar,
+                    http_cache,
                     thread_nav,
                     cmd_rx,
                 );

@@ -664,6 +664,7 @@ pub(super) fn collect_parser_media_resources(
 impl super::Page {
     /// Fetch parser-discovered media/image/track subresources so CDP
     /// `Network.*` and `Fetch.enable` observe them with Chromium resource types.
+    #[allow(dead_code)]
     pub(super) async fn fetch_parser_media_resources(&mut self, base_url: &Url, doc_url: &Url) {
         if !self.fetch_parser_media {
             return;

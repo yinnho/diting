@@ -635,6 +635,7 @@ pub(super) unsafe extern "C" fn cb_body_win_on_set(info: *const FunctionCallback
         return;
     };
     let fn_v: Local<v8::Value> = if args.get(0).is_function() {
+        crate::native::event_target::stamp_incumbent_on_handler(scope, args.get(0));
         args.get(0)
     } else {
         v8::null(scope).into()
@@ -648,6 +649,10 @@ pub(super) unsafe extern "C" fn cb_body_win_on_set(info: *const FunctionCallback
             s
         });
     let _ = store.set(scope, key_v, fn_v);
+    let prop = key_v.to_rust_string_lossy(scope);
+    if let Some(ev_name) = prop.strip_prefix("on") {
+        crate::native::event_target::sync_on_handler_listener(scope, global, ev_name, fn_v);
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_install_win_on_handlers(info: *const FunctionCallbackInfo) {
