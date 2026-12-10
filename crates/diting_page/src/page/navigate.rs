@@ -636,6 +636,10 @@ impl Page {
                 e.to_string(),
                 e.failure(),
             );
+            let failed_hops = self.http_client.take_last_failed_redirects();
+            if let Some(last_url) = failed_hops.last().map(|h| h.url.clone()) {
+                self.fill_redirect_trail(last_url, failed_hops);
+            }
             PageError::from(e)
         })?;
         let fetch_ms = t_fetch.elapsed().as_micros();

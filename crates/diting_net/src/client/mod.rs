@@ -328,6 +328,7 @@ pub struct HttpClient {
     /// posture.
     stealth_transport: tokio::sync::OnceCell<Arc<crate::StealthHttpClient>>,
     http_cache: Arc<cache::HttpCache>,
+    pub(super) last_failed_redirects: Arc<std::sync::Mutex<Vec<RedirectHop>>>,
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
@@ -380,6 +381,7 @@ impl HttpClient {
             emulate_chrome: false,
             stealth_transport: tokio::sync::OnceCell::new(),
             http_cache: Arc::new(cache::HttpCache::new()),
+            last_failed_redirects: Arc::new(std::sync::Mutex::new(Vec::new())),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
             insecure_client: tokio::sync::OnceCell::new(),
@@ -430,6 +432,7 @@ impl HttpClient {
             emulate_chrome: self.emulate_chrome,
             stealth_transport: tokio::sync::OnceCell::new(),
             http_cache: self.http_cache.clone(),
+            last_failed_redirects: Arc::new(std::sync::Mutex::new(Vec::new())),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(
                 self.ignore_cert_errors
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -886,6 +889,9 @@ impl HttpClient {
         // face shape, so a scripted walk served by this client can adopt
         // the whole trail without re-deriving it.
         let mut redirect_hops: Vec<RedirectHop> = Vec::new();
+        if let Ok(mut slot) = self.last_failed_redirects.lock() {
+            slot.clear();
+        }
         let max_redirects = 20;
 
         // Fetch-Metadata + SameSite context, fixed for the whole redirect
@@ -1293,6 +1299,11 @@ impl HttpClient {
                         continue;
                     }
                     let kind = crate::classify_transport(&e);
+                    if !redirect_hops.is_empty() {
+                        if let Ok(mut slot) = self.last_failed_redirects.lock() {
+                            *slot = redirect_hops;
+                        }
+                    }
                     return Err(crate::pipeline::transport_error(
                         &e,
                         kind,

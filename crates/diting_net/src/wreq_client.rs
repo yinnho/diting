@@ -253,6 +253,7 @@ pub struct StealthHttpClient {
     /// for every one of the page's own retries. std Mutex, never held
     /// across an await — the critical sections are table lookups.
     pub host_gate: Mutex<crate::host_gate::HostGate>,
+    pub last_failed_redirects: Mutex<Vec<crate::RedirectHop>>,
 }
 
 impl StealthHttpClient {
@@ -466,6 +467,7 @@ impl StealthHttpClient {
             allow_private_network: allow_flag,
             block_trackers: crate::blocklist::block_trackers_from_env(),
             host_gate: Mutex::new(crate::host_gate::HostGate::new()),
+            last_failed_redirects: Mutex::new(Vec::new()),
         }
     }
 
@@ -692,6 +694,9 @@ impl StealthHttpClient {
         // #231: hop targets with status, mirroring the plain walk so the
         // scripted-fetch face gets the same trail whichever transport served.
         let mut redirect_hops: Vec<crate::RedirectHop> = Vec::new();
+        if let Ok(mut slot) = self.last_failed_redirects.lock() {
+            slot.clear();
+        }
         let mut method = method;
         let mut body = body;
         let mut content_type = content_type;
@@ -1073,6 +1078,11 @@ impl StealthHttpClient {
                                 host = %key,
                                 "connect-failure circuit closed — host fast-fails for the backoff window"
                             );
+                        }
+                    }
+                    if !redirect_hops.is_empty() {
+                        if let Ok(mut slot) = self.last_failed_redirects.lock() {
+                            *slot = redirect_hops;
                         }
                     }
                     return Err(crate::pipeline::transport_error(

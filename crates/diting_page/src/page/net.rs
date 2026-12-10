@@ -679,6 +679,42 @@ impl Page {
         defaults
     }
 
+    /// Commit a browser-owned error document (`chrome-error://chromewebdata/`)
+    /// after a main-document transport failure, replacing the live JS realm and
+    /// advancing session history with `unreachable_url` (as Chromium does).
+    pub fn commit_error_document(&mut self, unreachable_url: &str, error_text: &str) {
+        self.snapshot_session_storage();
+        if let Some(js) = self.js.as_mut() {
+            let calls = js.take_pending_console_calls();
+            self.push_suspended_console(calls);
+        }
+        self.js = None;
+        self.clear_response_bodies();
+        let error_url = "chrome-error://chromewebdata/";
+        let title = format!("Error: {error_text}");
+        let html = format!(
+            "<!DOCTYPE html><html><head><title>{title}</title></head><body><h1>{error_text}</h1></body></html>"
+        );
+        self.url = url::Url::parse(error_url).ok();
+        self.dom = Some(diting_dom::parse_html(&html));
+        self.document.set_title(&title);
+        self.document.set_content_type("text/html");
+        self.document.set_url(error_url);
+        self.lifecycle = super::LifecycleState::Loaded;
+        if self.history.is_empty() {
+            self.history.push(unreachable_url.to_string());
+            self.history_index = 0;
+        } else {
+            self.history.truncate(self.history_index + 1);
+            self.history.push(unreachable_url.to_string());
+            self.history_index = self.history.len() - 1;
+        }
+        self.init_js();
+        if let Some(js) = self.js.as_mut() {
+            let _ = js.evaluate("try { Object.defineProperty(document, 'readyState', { value: 'complete', configurable: true }); } catch (e) {}");
+        }
+    }
+
     /// Fetch the main document, honoring CDP `Fetch.enable` interception
     /// (`Fulfill`, `Fail`, and `Continue` url/method/headers/body overrides).
     pub(super) async fn fetch_document(

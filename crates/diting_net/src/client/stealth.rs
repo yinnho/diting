@@ -447,7 +447,23 @@ impl HttpClient {
 
     /// Build the stealth transport on first need, mirroring this client's
     /// cookie jar, proxy, private-network and tracker-blocking posture. It bakes the page's
-    /// own handshake posture — the context `tls_fingerprint` profile and the
+    pub fn take_last_failed_redirects(&self) -> Vec<crate::RedirectHop> {
+        let mut hops = self
+            .last_failed_redirects
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        if hops.is_empty() {
+            if let Some(stealth) = self.stealth_transport.get() {
+                if let Ok(mut slot) = stealth.last_failed_redirects.lock() {
+                    hops = std::mem::take(&mut *slot);
+                }
+            }
+        }
+        hops
+    }
+
+    /// Own handshake posture — the context `tls_fingerprint` profile and the
     /// UA-derived platform — instead of the stock chrome-target default, so
     /// the scripted hop never swaps one JA3-mismatch tell for another (#116).
     async fn stealth_transport(&self) -> &Arc<crate::StealthHttpClient> {

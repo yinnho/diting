@@ -45,11 +45,16 @@ impl Page {
             return false;
         };
         if let Some(arr) = snap.get("s").and_then(|s| s.as_array()) {
+            if self.history_reset_js_len == Some(arr.len()) && self.url.as_ref() == Some(&parsed) {
+                return false;
+            }
+            self.history_reset_js_len = None;
             let entries: Vec<Option<String>> =
                 arr.iter().map(|v| v.as_str().map(str::to_string)).collect();
             let idx = snap.get("i").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
             self.sync_history_from_js_entries(entries, idx, &prev_doc_url);
         } else if self.url.as_ref() != Some(&parsed) {
+            self.history_reset_js_len = None;
             self.push_history(parsed.to_string());
         }
         if self.url.as_ref() == Some(&parsed) {
