@@ -286,6 +286,39 @@ impl SessionManager {
             keepalive,
             persistent,
             account,
+            None,
+        );
+        session_id
+    }
+
+    /// Create a CDP-backed session pinned to a browser-context-scoped cookie jar
+    /// so separate `Target.createBrowserContext` contexts never share cookies.
+    pub fn create_with_cookie_jar(
+        &mut self,
+        start_url: Option<&str>,
+        cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
+    ) -> String {
+        let session_id = loop {
+            let id = format!("s_{}", SESSION_COUNTER.fetch_add(1, Ordering::Relaxed));
+            if !self.sessions.contains_key(&id)
+                && !self.dormant.contains_key(&id)
+                && self.snapshots.load(&id).is_none()
+            {
+                break id;
+            }
+        };
+        self.spawn_session(
+            &session_id,
+            start_url,
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            true,
+            false,
+            None,
+            cookie_jar,
         );
         session_id
     }
@@ -305,6 +338,7 @@ impl SessionManager {
         keepalive: bool,
         persistent: bool,
         account: Option<(String, String)>,
+        cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
     ) {
         // Bound live 32 MB-stack session threads (DITING_MAX_SESSIONS, default
         // 64): reap expired/dead sessions first, then evict the LRU session so
@@ -360,6 +394,7 @@ impl SessionManager {
                     cookies,
                     storage,
                     thread_account,
+                    cookie_jar,
                     thread_nav,
                     cmd_rx,
                 );

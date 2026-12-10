@@ -307,7 +307,7 @@ async fn open_popup_target(
     popup_id: String,
     url: String,
 ) {
-    let Some((owner, context, base_ctx)) = ({
+    let Some((owner, context, base_ctx, context_jar)) = ({
         let mut guard = hub.lock().await;
         let info = guard
             .pages
@@ -316,7 +316,8 @@ async fn open_popup_target(
         info.map(|(owner, ctx)| {
             let b = guard.next_page_ctx_base + 1;
             guard.next_page_ctx_base += 1000;
-            (owner, ctx, b)
+            let jar = guard.context_jars.get(&ctx).cloned();
+            (owner, ctx, b, jar)
         })
     }) else {
         return;
@@ -325,17 +326,7 @@ async fn open_popup_target(
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create(
-            Some("about:blank"),
-            false,
-            Vec::new(),
-            None,
-            None,
-            None,
-            true,
-            false,
-            None,
-        )
+        mgr.create_with_cookie_jar(Some("about:blank"), context_jar)
     };
     if send_command(&engine, |reply| SessionCommand::InitialNavigation { reply })
         .await

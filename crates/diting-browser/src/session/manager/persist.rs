@@ -194,6 +194,7 @@ impl SessionManager {
             // Snapshots are never from account sessions (they write to the
             // account store instead), so a revived session is anonymous.
             None,
+            None,
         );
 
         // Non-default dialog policy rides along (enqueue-ahead, same as the

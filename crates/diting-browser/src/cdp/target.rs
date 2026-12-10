@@ -183,6 +183,10 @@ pub(super) async fn browser_method(
             let mut hub = hub.lock().await;
             let context = new_id().to_uppercase();
             hub.contexts.insert(context.clone());
+            hub.context_jars.insert(
+                context.clone(),
+                std::sync::Arc::new(diting::diting_net::CookieJar::new()),
+            );
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
@@ -201,6 +205,7 @@ pub(super) async fn browser_method(
                         "Failed to find context with id {context}"
                     )));
                 }
+                hub.context_jars.remove(context);
                 // The context's pages go with it, each announced as closed.
                 let doomed: Vec<String> = hub
                     .pages
@@ -532,7 +537,7 @@ async fn create_target(
         ],
     )?;
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
-    {
+    let context_jar = {
         let hub = hub.lock().await;
         if context != CONTEXT_ID && !hub.contexts.contains(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
@@ -541,22 +546,13 @@ async fn create_target(
                 "Failed to find browser context with id {context}"
             )));
         }
-    }
+        hub.context_jars.get(context).cloned()
+    };
     let url = if url.is_empty() { "about:blank" } else { url };
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create(
-            Some(url),
-            false,
-            Vec::new(),
-            None,
-            None,
-            None,
-            true,
-            false,
-            None,
-        )
+        mgr.create_with_cookie_jar(Some(url), context_jar)
     };
     let nav = send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await;
     let (url, title) = match nav {

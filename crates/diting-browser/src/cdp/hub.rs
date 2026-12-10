@@ -24,6 +24,9 @@ pub(super) struct Hub {
     /// engine isolates every page's storage already, so the label is
     /// all the isolation there is to name.
     pub(super) contexts: std::collections::HashSet<String>,
+    /// Per-browserContext cookie jars so pages in separate
+    /// `Target.createBrowserContext` contexts never share cookies.
+    pub(super) context_jars: HashMap<String, std::sync::Arc<diting::diting_net::CookieJar>>,
     /// CDP session id → session. Ids are minted here and mean nothing on
     /// another socket.
     pub(super) sessions: HashMap<String, SessionSlot>,

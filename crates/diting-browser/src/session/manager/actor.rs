@@ -70,6 +70,7 @@ pub(super) fn session_thread(
     cookies: Vec<String>,
     storage: Option<Value>,
     account: Option<(String, String)>,
+    cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
     nav_shared: std::sync::Arc<NavFrameShared>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
@@ -110,8 +111,14 @@ pub(super) fn session_thread(
                         )
                     }
                     None => (
-                        crate::server::build_browser(use_proxy, "", None)
+                        match cookie_jar {
+                            Some(jar) => crate::server::build_browser_for_account(
+                                use_proxy, "", None, jar, None,
+                            )
                             .expect("failed to build session browser"),
+                            None => crate::server::build_browser(use_proxy, "", None)
+                                .expect("failed to build session browser"),
+                        },
                         None,
                     ),
                 };
