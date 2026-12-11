@@ -4,8 +4,8 @@
 
 use serde_json::Value;
 
-use super::params::{number, string};
-use super::{ack, page_of, page_of_mut, Failure, Out, SharedHub};
+use super::params::string;
+use super::{ack, page_of_mut, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand, INPUT_HELPERS};
 
 /// Appended after `INPUT_HELPERS` for CDP `Input.*` commands. Upgrades
@@ -540,7 +540,7 @@ pub(super) async fn handle_page(
 ) -> Result<Out, Failure> {
     match method {
         "Input.dispatchTouchEvent" => handle_touch(hub, id, session, params).await,
-        "Input.dispatchDragEvent" => handle_drag(hub, id, session, params).await,
+        "Input.dispatchDragEvent" => super::drag_extra::handle_drag(hub, id, session, params).await,
         _ => Err(Failure::NotFound(method.to_string())),
     }
 }
@@ -604,56 +604,6 @@ async fn handle_touch(
         let kind_lit = serde_json::to_string(kind).unwrap_or_else(|_| "\"touchStart\"".into());
         let script = format!(
             "{INPUT_HELPERS}\n{CDP_INPUT_HELPERS}\nglobalThis.__diting_cdpTouch({kind_lit}, {pts_lit});"
-        );
-        let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
-            script,
-            await_promise: false,
-            return_by_value: false,
-            timeout_ms: None,
-            reply,
-        })
-        .await;
-    }
-    Ok(ack(id, session))
-}
-
-async fn handle_drag(
-    hub: SharedHub,
-    id: &Value,
-    session: &str,
-    params: &Value,
-) -> Result<Out, Failure> {
-    let kind = string(params, "type")?;
-    let dom_type = match kind {
-        "dragEnter" => "dragenter",
-        "dragOver" => "dragover",
-        "drop" => "drop",
-        "dragCancel" => "dragleave",
-        other => {
-            return Err(Failure::Invalid(format!(
-                "Invalid drag event type: {other}"
-            )))
-        }
-    };
-    let x = number(params, "x")?;
-    let y = number(params, "y")?;
-    let data = params
-        .get("data")
-        .filter(|v| v.is_object())
-        .ok_or_else(|| Failure::Invalid("data must be an object".to_string()))?;
-    let (engine, ignore) = {
-        let guard = hub.lock().await;
-        let page = page_of(&guard, session)?;
-        (page.engine_session.clone(), page.ignore_input_events)
-    };
-    if !ignore {
-        let items = data
-            .get("items")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let items_lit = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
-        let script = format!(
-            "{INPUT_HELPERS}\n{CDP_INPUT_HELPERS}\nglobalThis.__diting_cdpDrag({dom_type:?}, {x}, {y}, {items_lit});"
         );
         let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
             script,

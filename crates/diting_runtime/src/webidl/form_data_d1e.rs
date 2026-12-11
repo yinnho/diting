@@ -6,9 +6,10 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 use super::blob_form_d1e::{
     call_global, call_method, collect_iterable, get_prop, make_pair_iterator, set_prop, v8_str,
 };
-use super::convert::throw_type_error;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::make_native_fn;
 use super::form_validation_d1k::fieldset_disabled;
+use super::notification_api::call_event_state_trusted;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
 use super::value_families::is_instance_of_global;
@@ -29,8 +30,20 @@ fn form_data_coerce_val<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'s, v8::Value>,
     filename: Local<'_, v8::Value>,
+    has_filename: bool,
+    meth: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    if val.is_object() && is_instance_of_global(scope, global, val, "Blob") {
+    let is_blob = val.is_object() && is_instance_of_global(scope, global, val, "Blob");
+    if has_filename && !is_blob {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute '{meth}' on 'FormData': parameter 2 is not of type 'Blob'."
+            ),
+        );
+        return None;
+    }
+    if is_blob {
         if !filename.is_undefined() {
             let file_ctor_v = get_prop(scope, global, "File")?;
             let file_ctor = Local::<v8::Function>::try_from(file_ctor_v).ok()?;
@@ -48,6 +61,29 @@ fn form_data_coerce_val<'s>(
         return Some(val);
     }
     Some(val.to_string(scope)?.into())
+}
+
+fn clone_fd_pairs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    src: Local<'_, v8::Array>,
+) -> Local<'s, v8::Array> {
+    let len = src.length();
+    let out = v8::Array::new(scope, len as i32);
+    for i in 0..len {
+        if let Some(p_v) = src.get_index(scope, i) {
+            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+                let k = p
+                    .get_index(scope, 0)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let v = p
+                    .get_index(scope, 1)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let pair = v8::Array::new_with_elements(scope, &[k, v]);
+                let _ = out.set_index(scope, i, pair.into());
+            }
+        }
+    }
+    out
 }
 
 pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackInfo) {
@@ -72,6 +108,21 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
     if !form_v.boolean_value(scope) {
         rv.set(this.into());
         return;
+    }
+    let ck_name = v8_str(scope, "__diting_form_constructing_entry_list");
+    let constructing_key = v8::Private::for_api(scope, Some(ck_name));
+    if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
+        if form_obj
+            .get_private(scope, constructing_key)
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'FormData': The form is already constructing the entry list.",
+                "InvalidStateError",
+            );
+            return;
+        }
     }
     if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
         if let Some(els_v) = get_prop(scope, form_obj, "elements") {
@@ -219,18 +270,43 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
     }
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
-        if let Some(fde_ctor) = get_prop(scope, global, "FormDataEvent")
+        let t_val = v8::Boolean::new(scope, true);
+        let f_val = v8::Boolean::new(scope, false);
+        let _ = form_obj.set_private(scope, constructing_key, t_val.into());
+
+        // HTML spec "construct the entry list": fire a trusted FormDataEvent
+        // carrying an independent FormData instance, then copy its entries out.
+        let ev_fd_opt = get_prop(scope, global, "FormData")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+            .and_then(|fd_ctor| fd_ctor.new_instance(scope, &[]));
+        if let (Some(ev_fd), Some(fde_ctor)) = (
+            ev_fd_opt,
+            get_prop(scope, global, "FormDataEvent")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        ) {
+            let copied = clone_fd_pairs(scope, d);
+            set_prop(scope, ev_fd, "_d", copied.into());
+            let _ = call_global(scope, global, "__hideOwn", &[ev_fd.into()]);
+
             let ev_type = v8_str(scope, "formdata");
             let init = v8::Object::new(scope);
             let bubbles = v8::Boolean::new(scope, true);
+            let cancelable = v8::Boolean::new(scope, false);
             set_prop(scope, init, "bubbles", bubbles.into());
-            set_prop(scope, init, "formData", this.into());
+            set_prop(scope, init, "cancelable", cancelable.into());
+            set_prop(scope, init, "formData", ev_fd.into());
             if let Some(ev) = fde_ctor.new_instance(scope, &[ev_type.into(), init.into()]) {
+                call_event_state_trusted(scope, global, ev.into());
                 let _ = call_method(scope, form_obj, "dispatchEvent", &[ev.into()]);
             }
+            if let Some(ev_d) =
+                get_prop(scope, ev_fd, "_d").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let final_d = clone_fd_pairs(scope, ev_d);
+                set_prop(scope, this, "_d", final_d.into());
+            }
         }
+        let _ = form_obj.set_private(scope, constructing_key, f_val.into());
     }
     rv.set(this.into());
 }
@@ -281,7 +357,14 @@ pub(super) unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) 
     let Some(k) = args.get(0).to_string(scope) else {
         return;
     };
-    let Some(v) = form_data_coerce_val(scope, global, args.get(1), args.get(2)) else {
+    let Some(v) = form_data_coerce_val(
+        scope,
+        global,
+        args.get(1),
+        args.get(2),
+        args.length() >= 3,
+        "append",
+    ) else {
         return;
     };
     form_data_push_pair(scope, d, k.into(), v);
@@ -304,7 +387,14 @@ pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
         return;
     };
     let k_rs = k.to_rust_string_lossy(scope);
-    let Some(v) = form_data_coerce_val(scope, global, args.get(1), args.get(2)) else {
+    let Some(v) = form_data_coerce_val(
+        scope,
+        global,
+        args.get(1),
+        args.get(2),
+        args.length() >= 3,
+        "set",
+    ) else {
         return;
     };
     let len = d.length();

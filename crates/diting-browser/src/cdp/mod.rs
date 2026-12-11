@@ -41,6 +41,7 @@ mod dom_debugger;
 mod dom_extra;
 mod dom_storage;
 mod download;
+mod drag_extra;
 pub(crate) mod emulation;
 mod emulation_extra;
 mod envelope;

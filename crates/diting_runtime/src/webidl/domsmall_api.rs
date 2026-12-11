@@ -506,6 +506,9 @@ unsafe extern "C" fn cb_dt_clear_data(info: *const FunctionCallbackInfo) {
     let Some(items) = get_dt_items(scope, args.this()) else {
         return;
     };
+    if super::datatransfer_fs::dt_mode(scope, args.this()) != "readwrite" {
+        return;
+    }
     let filter = if args.length() == 0 {
         None
     } else {
@@ -566,6 +569,12 @@ unsafe extern "C" fn cb_dt_get_data(info: *const FunctionCallbackInfo) {
     let Some(raw) = dom_string(scope, args.get(0), pre) else {
         return;
     };
+    let mode = super::datatransfer_fs::dt_mode(scope, args.this());
+    if mode == "disabled" || mode == "protected" {
+        let mut rv = ReturnValue::from_function_callback_info(info);
+        rv.set(v8::String::empty(scope).into());
+        return;
+    }
     let fmt = dt_format(&raw);
     let kk = v8::String::new(scope, "kind").unwrap();
     let tk = v8::String::new(scope, "type").unwrap();
@@ -632,6 +641,9 @@ unsafe extern "C" fn cb_dt_set_data(info: *const FunctionCallbackInfo) {
     let Some(data_s) = dom_string(scope, args.get(1), pre) else {
         return;
     };
+    if super::datatransfer_fs::dt_mode(scope, args.this()) != "readwrite" {
+        return;
+    }
     let fmt = dt_format(&fmt_raw);
     let kk = v8::String::new(scope, "kind").unwrap();
     let tk = v8::String::new(scope, "type").unwrap();
