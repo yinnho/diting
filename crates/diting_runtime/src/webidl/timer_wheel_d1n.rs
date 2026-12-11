@@ -1102,8 +1102,8 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
             let sv = v8_str(scope, "");
             let zv = v8::Integer::new(scope, 0);
             let mut handled = false;
-            if let Some(oe) = get_prop(scope, rw, "onerror")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            if let Some(oe) =
+                get_prop(scope, rw, "onerror").and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 v8::tc_scope!(let tc, scope);
                 if let Some(r) = oe.call(

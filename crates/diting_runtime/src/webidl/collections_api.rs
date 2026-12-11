@@ -1023,13 +1023,15 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
                                         let len = arr.length();
                                         if idx >= len {
                                             let doc = {
-                                                let odk = v8::String::new(scope, "ownerDocument").unwrap();
-                                                owner
-                                                    .get(scope, odk.into())
-                                                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                                                let odk = v8::String::new(scope, "ownerDocument")
+                                                    .unwrap();
+                                                owner.get(scope, odk.into()).and_then(|x| {
+                                                    Local::<v8::Object>::try_from(x).ok()
+                                                })
                                             };
                                             if let Some(d) = doc {
-                                                let opt_tag = v8::String::new(scope, "option").unwrap();
+                                                let opt_tag =
+                                                    v8::String::new(scope, "option").unwrap();
                                                 let pad = (idx - len).min(100_000);
                                                 for _ in 0..pad {
                                                     if let Some(blank) = call_method(

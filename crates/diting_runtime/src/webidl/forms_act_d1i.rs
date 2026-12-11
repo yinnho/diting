@@ -734,7 +734,11 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
             cur = get_prop(scope, node, "parentElement")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         }
-        if blocked { None } else { found_label }
+        if blocked {
+            None
+        } else {
+            found_label
+        }
     };
     if let Some(lh) = label_host {
         let ctrl_v = labeled_control_impl(scope, global, lh.into());

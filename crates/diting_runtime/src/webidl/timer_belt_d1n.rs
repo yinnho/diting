@@ -620,7 +620,11 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
                 let Some(d) = args.get(1).int32_value(scope) else {
                     return;
                 };
-                if d > 0 { f64::from(d) } else { 0.0 }
+                if d > 0 {
+                    f64::from(d)
+                } else {
+                    0.0
+                }
             };
             let id = sc_f64(scope, sc, "tid") + 1.0;
             sc_set_f64(scope, sc, "tid", id);

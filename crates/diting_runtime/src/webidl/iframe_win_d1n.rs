@@ -454,7 +454,12 @@ unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
     let code = v8_str(scope, &src);
     if let Some(res) = eval_code_in_iframe_window(scope, global, w, code.into()) {
         if let Ok(fn_obj) = Local::<v8::Object>::try_from(res) {
-            super::htmlelem_core_d2::def_own_hidden(scope, fn_obj, "__diting_realmGlobal", w.into());
+            super::htmlelem_core_d2::def_own_hidden(
+                scope,
+                fn_obj,
+                "__diting_realmGlobal",
+                w.into(),
+            );
         }
         rv.set(res);
     }

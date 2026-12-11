@@ -209,8 +209,8 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             if matches!(ln.as_str(), "input" | "select" | "textarea" | "button") {
-                let wv = get_prop(scope, this, "willValidate")
-                    .is_some_and(|v| v.boolean_value(scope));
+                let wv =
+                    get_prop(scope, this, "willValidate").is_some_and(|v| v.boolean_value(scope));
                 let matched = if !wv {
                     false
                 } else {
@@ -218,7 +218,11 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         .and_then(|vs| get_prop(scope, vs, "valid"))
                         .is_some_and(|v| v.boolean_value(scope));
-                    if st == ":valid" { valid } else { !valid }
+                    if st == ":valid" {
+                        valid
+                    } else {
+                        !valid
+                    }
                 };
                 rv.set_bool(matched);
                 return;

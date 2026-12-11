@@ -163,8 +163,8 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
             .map(|v| v.to_rust_string_lossy(scope))
             .is_some_and(|d| d.eq_ignore_ascii_case("none"));
         if !has_valid_tabindex || is_hidden {
-            if let Some(ctrl) = get_prop(scope, this, "control")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(ctrl) =
+                get_prop(scope, this, "control").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
             }

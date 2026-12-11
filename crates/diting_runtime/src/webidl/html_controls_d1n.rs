@@ -47,8 +47,8 @@ unsafe extern "C" fn cb_select_px_get(info: *const FunctionCallbackInfo) {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_select_idx(&ks) {
-            if let Some(opts) =
-                get_prop(scope, target, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(opts) = get_prop(scope, target, "options")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 if let Some(v) = opts.get_index(scope, idx) {
                     rv.set(v);
@@ -84,8 +84,8 @@ unsafe extern "C" fn cb_select_px_set(info: *const FunctionCallbackInfo) {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         if parse_select_idx(&ks).is_some() {
-            if let Some(opts) =
-                get_prop(scope, target, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(opts) = get_prop(scope, target, "options")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let ok = opts.set(scope, prop, val).unwrap_or(false);
                 rv.set_bool(ok);

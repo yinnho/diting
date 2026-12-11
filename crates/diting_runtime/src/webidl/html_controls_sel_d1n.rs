@@ -32,7 +32,11 @@ fn strip_collapse_ascii_ws(s: &str) -> String {
     out
 }
 
-fn collect_option_text(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object>, out: &mut String) {
+fn collect_option_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    out: &mut String,
+) {
     let Some(cn) =
         get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -52,7 +56,9 @@ fn collect_option_text(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Obj
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
         if nt == 3 {
-            if let Some(dv) = get_prop(scope, child, "data").or_else(|| get_prop(scope, child, "nodeValue")) {
+            if let Some(dv) =
+                get_prop(scope, child, "data").or_else(|| get_prop(scope, child, "nodeValue"))
+            {
                 if !dv.is_null_or_undefined() {
                     out.push_str(&dv.to_rust_string_lossy(scope));
                 }
@@ -75,7 +81,10 @@ fn collect_option_text(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Obj
     }
 }
 
-pub(crate) fn option_text_content(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+pub(crate) fn option_text_content(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> String {
     let mut raw = String::new();
     collect_option_text(scope, el, &mut raw);
     strip_collapse_ascii_ws(&raw)
@@ -126,8 +135,8 @@ pub(crate) fn eval_select_options<'s>(
         };
         // Skip options inside nested <select> elements.
         let mut nested = false;
-        let mut cur = get_prop(scope, opt, "parentNode")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut cur =
+            get_prop(scope, opt, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
         while let Some(p) = cur {
             if p.strict_equals(select_el.into()) {
                 break;
@@ -162,8 +171,7 @@ fn option_raw_selected(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Obje
         }
     }
     let sk = v8_str(scope, "selected");
-    call_method(scope, opt, "hasAttribute", &[sk.into()])
-        .is_some_and(|v| v.boolean_value(scope))
+    call_method(scope, opt, "hasAttribute", &[sk.into()]).is_some_and(|v| v.boolean_value(scope))
 }
 
 pub(crate) fn eval_select_selected_options<'s>(

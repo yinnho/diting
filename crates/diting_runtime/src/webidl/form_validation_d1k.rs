@@ -665,9 +665,9 @@ fn compute_validity<'s>(
             let group_req = elem_has(scope, el, "required")
                 || members.iter().any(|&r| elem_has(scope, r, "required"));
             if group_req {
-                let any_chk = members
-                    .iter()
-                    .any(|&r| get_prop(scope, r, "checked").is_some_and(|x| x.boolean_value(scope)));
+                let any_chk = members.iter().any(|&r| {
+                    get_prop(scope, r, "checked").is_some_and(|x| x.boolean_value(scope))
+                });
                 out.value_missing = !any_chk;
             }
         }
@@ -732,12 +732,16 @@ fn compute_validity<'s>(
                 let full = v8_str(scope, &format!("^(?:{pat})$"));
                 let flg = v8_str(scope, "v");
                 v8::tc_scope!(let tc, scope);
-                if re_ctor.new_instance(tc, &[raw_pat.into(), flg.into()]).is_some() {
+                if re_ctor
+                    .new_instance(tc, &[raw_pat.into(), flg.into()])
+                    .is_some()
+                {
                     if let Some(re) = re_ctor.new_instance(tc, &[full.into(), flg.into()]) {
                         if t == "email" && elem_has(tc, el, "multiple") {
                             let mut mismatch = false;
                             for part in v.split(',') {
-                                let pv = v8_str(tc, part.trim_matches([' ', '\t', '\n', '\x0c', '\r']));
+                                let pv =
+                                    v8_str(tc, part.trim_matches([' ', '\t', '\n', '\x0c', '\r']));
                                 if let Some(m) = call_method(tc, re, "test", &[pv.into()]) {
                                     if !m.boolean_value(tc) {
                                         mismatch = true;

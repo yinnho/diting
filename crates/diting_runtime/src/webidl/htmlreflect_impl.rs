@@ -370,10 +370,7 @@ fn prog_val(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> f64 {
 pub(super) fn impl_get_tag(key: &str) -> i32 {
     match key {
         "Script.async" => 0,
-        "Title.text"
-        | "Script.text"
-        | "Script.textContent"
-        | "Script.innerText"
+        "Title.text" | "Script.text" | "Script.textContent" | "Script.innerText"
         | "Output.value" => 1,
         "TextArea.defaultValue" => 31,
         "Style.disabled" => 2,

@@ -132,8 +132,7 @@ fn nl_owner<'s>(
 
 fn nl_is_labels(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
     let kk = priv_key(scope, "diting#nl-kind");
-    obj.get_private(scope, kk)
-        .is_some_and(|v| v.is_true())
+    obj.get_private(scope, kk).is_some_and(|v| v.is_true())
 }
 
 fn live_nl_items<'s>(

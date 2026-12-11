@@ -95,8 +95,7 @@ pub(crate) fn collect_form_associated_controls<'s>(
             .map(|v| v.to_rust_string_lossy(scope))
             .as_deref()
             == Some("input")
-            && el_get_attr(scope, ctrl, "type")
-                .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+            && el_get_attr(scope, ctrl, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
         {
             continue;
         }
@@ -322,7 +321,9 @@ fn navigate_form_submit(
         .to_ascii_lowercase();
     let doc_obj = get_prop(scope, el, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok()));
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
     let doc_url = doc_obj
         .and_then(|d| get_prop(scope, d, "URL"))
         .filter(|v| v.is_string() && v.boolean_value(scope))
@@ -577,18 +578,9 @@ fn navigate_form_submit(
     } else {
         let target_url_plain = target_url.clone();
         // HTML §4.10.21.3 mutate action URL: strip existing query & fragment before appending `?encoded`.
-        let base_no_frag = target_url
-            .split('#')
-            .next()
-            .unwrap_or(&target_url);
-        let base_no_query = base_no_frag
-            .split('?')
-            .next()
-            .unwrap_or(base_no_frag);
-        let frag = target_url
-            .find('#')
-            .map(|i| &target_url[i..])
-            .unwrap_or("");
+        let base_no_frag = target_url.split('#').next().unwrap_or(&target_url);
+        let base_no_query = base_no_frag.split('?').next().unwrap_or(base_no_frag);
+        let frag = target_url.find('#').map(|i| &target_url[i..]).unwrap_or("");
         let full = if encoded.is_empty() {
             format!("{base_no_query}{frag}")
         } else {
@@ -1026,8 +1018,8 @@ fn form_named_lookup<'s>(
         {
             if let Ok(po) = Local::<v8::Object>::try_from(past) {
                 let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
-                let pf = get_prop(scope, po, "form")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                let pf =
+                    get_prop(scope, po, "form").and_then(|v| Local::<v8::Object>::try_from(v).ok());
                 let same = pf.is_some_and(|f| {
                     f.strict_equals(target.into())
                         || (fnid.is_some()
@@ -1174,9 +1166,12 @@ unsafe extern "C" fn cb_form_px_gopd(info: *const FunctionCallbackInfo) {
         if let Some(refl) =
             get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(own) =
-                call_method(scope, refl, "getOwnPropertyDescriptor", &[target.into(), prop])
-            {
+            if let Some(own) = call_method(
+                scope,
+                refl,
+                "getOwnPropertyDescriptor",
+                &[target.into(), prop],
+            ) {
                 if !own.is_undefined() {
                     rv.set(own);
                     return;
@@ -1202,9 +1197,12 @@ unsafe extern "C" fn cb_form_px_gopd(info: *const FunctionCallbackInfo) {
     if let Some(refl) =
         get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        if let Some(own) =
-            call_method(scope, refl, "getOwnPropertyDescriptor", &[target.into(), prop])
-        {
+        if let Some(own) = call_method(
+            scope,
+            refl,
+            "getOwnPropertyDescriptor",
+            &[target.into(), prop],
+        ) {
             rv.set(own);
         }
     }
