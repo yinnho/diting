@@ -160,3 +160,65 @@ pub(super) fn make_streaming_fetch_body<'s>(
         .call(scope, global.into(), &[ops_v, stream_id, sig_v])
         .unwrap_or_else(|| v8::null(scope).into())
 }
+
+/// Validate `RequestInit.priority` enum and `GET`/`HEAD` body prohibition for `fetch()`.
+/// Returns `Some(TypeError)` when invalid.
+pub(super) fn validate_fetch_priority_and_body<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    init: Local<'_, v8::Object>,
+    req_obj: Option<Local<'_, v8::Object>>,
+    method: &str,
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(pv) = get_prop(scope, init, "priority").filter(|v| !v.is_undefined()) {
+        let ps = pv.to_rust_string_lossy(scope);
+        if !matches!(ps.as_str(), "high" | "low" | "auto") {
+            let m = v8_str(
+                scope,
+                &format!("Failed to execute 'fetch': Failed to read the 'priority' property from 'RequestInit': The provided value '{ps}' is not a valid enum value of type FetchPriority."),
+            );
+            return Some(v8::Exception::type_error(scope, m));
+        }
+    }
+    if matches!(method, "GET" | "HEAD") {
+        let has_init_body =
+            get_prop(scope, init, "body").is_some_and(|v| !v.is_null_or_undefined());
+        let has_req_body = !has_init_body
+            && req_obj.is_some_and(|r| {
+                get_prop(scope, r, "body").is_some_and(|v| !v.is_null_or_undefined())
+            });
+        if has_init_body || has_req_body {
+            let m = v8_str(
+                scope,
+                "Failed to execute 'fetch': Request with GET/HEAD method cannot have body.",
+            );
+            return Some(v8::Exception::type_error(scope, m));
+        }
+    }
+    None
+}
+
+pub(super) fn make_boundary(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> String {
+    let rand_hex = get_prop(scope, global, "Math")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|m| call_method(scope, m, "random", &[]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|n| {
+            let r16 = v8::Integer::new(scope, 16);
+            call_method(scope, n, "toString", &[r16.into()])
+        })
+        .map(|v| {
+            let s = v.to_rust_string_lossy(scope);
+            s.get(2..).unwrap_or(&s).to_string()
+        })
+        .unwrap_or_else(|| "a1b2c3".to_string());
+    let now_hex = get_prop(scope, global, "Date")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| call_method(scope, d, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .map(|n| format!("{:x}", n as u64))
+        .unwrap_or_else(|| "0".to_string());
+    format!("----ditingFormBoundary{rand_hex}{now_hex}")
+}

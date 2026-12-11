@@ -191,7 +191,7 @@ unsafe extern "C" fn cb_as_signal_abort(info: *const FunctionCallbackInfo) {
     let reason: Local<'_, v8::Value> = if !reason_arg.is_undefined() {
         reason_arg
     } else {
-        new_dom_exception(scope, "signal is aborted without reason", "AbortError")
+        new_dom_exception(scope, "The operation was aborted.", "AbortError")
     };
     set_prop(scope, this, "_reason", reason);
     if let Some(ev_ctor_v) = get_prop(scope, global, "Event") {

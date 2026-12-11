@@ -617,16 +617,11 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
                 .filter(|v| !v.is_undefined())
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
-            let reason_s = o
-                .and_then(|obj| get_prop(scope, obj, "reason"))
-                .filter(|v| !v.is_undefined())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let reason_v = opt_or_empty(scope, o, "reason");
             let cv = v8::Integer::new(scope, code);
-            let rv_s = v8_str(scope, &reason_s);
             set_prop(scope, s, "wasClean", wc);
             set_prop(scope, s, "code", cv.into());
-            set_prop(scope, s, "reason", rv_s.into());
+            set_prop(scope, s, "reason", reason_v);
         }
         14 => {
             let os = o

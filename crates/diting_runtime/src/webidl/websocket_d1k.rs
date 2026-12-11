@@ -320,6 +320,12 @@ unsafe extern "C" fn cb_ws_pump_step(info: *const FunctionCallbackInfo) {
         "open" => {
             let s1 = v8::Integer::new(scope, 1);
             rec.set_index(scope, 1, s1.into());
+            if let Some(pv) = get_prop(scope, ev, "protocol").filter(|v| v.is_string()) {
+                rec.set_index(scope, 5, pv);
+            }
+            if let Some(xv) = get_prop(scope, ev, "extensions").filter(|v| v.is_string()) {
+                rec.set_index(scope, 4, xv);
+            }
             let ts = ws_now_secs(scope, global);
             let p = v8::Object::new(scope);
             let tsv = v8::Number::new(scope, ts);
@@ -455,6 +461,18 @@ unsafe extern "C" fn cb_ws_pump_step(info: *const FunctionCallbackInfo) {
             {
                 let init = v8::Object::new(scope);
                 set_prop(scope, init, "data", data);
+                if let (Some(url_v), Some(url_ctor)) = (
+                    rec.get_index(scope, 0),
+                    get_prop(scope, global, "URL")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                ) {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(u_obj) = url_ctor.new_instance(tc, &[url_v]) {
+                        if let Some(orig) = get_prop(tc, u_obj, "origin") {
+                            set_prop(tc, init, "origin", orig);
+                        }
+                    }
+                }
                 let ty = v8_str(scope, "message");
                 if let Some(me) = me_ctor.new_instance(scope, &[ty.into(), init.into()]) {
                     ws_emit(scope, ws, me.into());
@@ -463,6 +481,8 @@ unsafe extern "C" fn cb_ws_pump_step(info: *const FunctionCallbackInfo) {
             ws_schedule_pump(scope, global, ws, rec, id);
         }
         "error" => {
+            let s3 = v8::Integer::new(scope, 3);
+            rec.set_index(scope, 1, s3.into());
             let msg = get_prop(scope, ev, "message")
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -494,7 +514,11 @@ unsafe extern "C" fn cb_ws_pump_step(info: *const FunctionCallbackInfo) {
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            ws_finish(scope, global, ws, rec, code, &reason, code != 1006);
+            let was_clean = get_prop(scope, ev, "wasClean")
+                .filter(|v| v.is_boolean())
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(code != 1006);
+            ws_finish(scope, global, ws, rec, code, &reason, was_clean);
         }
         _ => {}
     }
@@ -562,9 +586,14 @@ unsafe extern "C" fn cb_ws_open_then(info: *const FunctionCallbackInfo) {
         return;
     }
     let id = get_prop(scope, res, "id").unwrap_or_else(|| v8::undefined(scope).into());
+    let cur_rs = rec
+        .get_index(scope, 1)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(3);
     if rec
         .get_index(scope, 11)
         .is_some_and(|v| v.boolean_value(scope))
+        || cur_rs >= 2
     {
         if let Some(ops) =
             get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -573,6 +602,18 @@ unsafe extern "C" fn cb_ws_open_then(info: *const FunctionCallbackInfo) {
             let emp = v8_str(scope, "");
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, ops, "op_ws_close", &[id, c1000.into(), emp.into()]);
+        }
+        if !rec
+            .get_index(scope, 11)
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            ws_fail(
+                scope,
+                global,
+                ws,
+                rec,
+                "WebSocket is closed before the connection is established.",
+            );
         }
         return;
     }
@@ -598,6 +639,20 @@ unsafe extern "C" fn cb_ws_open_kick(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
+    let cur_rs = rec
+        .get_index(scope, 1)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(3);
+    if cur_rs >= 2 {
+        ws_fail(
+            scope,
+            global,
+            ws,
+            rec,
+            "WebSocket is closed before the connection is established.",
+        );
+        return;
+    }
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -694,7 +749,10 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let url_arg = args.get(0);
-    let url_s = url_arg.to_rust_string_lossy(scope);
+    let Some(url_str_v) = url_arg.to_string(scope) else {
+        return;
+    };
+    let url_s = url_str_v.to_rust_string_lossy(scope);
     let Some(url_ctor) =
         get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
@@ -708,9 +766,9 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     let parsed_opt = {
         v8::tc_scope!(let tc, scope);
         if base.is_undefined() {
-            url_ctor.new_instance(tc, &[url_arg])
+            url_ctor.new_instance(tc, &[url_str_v.into()])
         } else {
-            url_ctor.new_instance(tc, &[url_arg, base])
+            url_ctor.new_instance(tc, &[url_str_v.into(), base])
         }
     };
     let Some(mut parsed) = parsed_opt else {
@@ -760,15 +818,76 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
 
     let mut list: Vec<String> = Vec::new();
     let protos_arg = args.get(1);
-    if !protos_arg.is_null_or_undefined() {
-        if let Ok(arr) = Local::<v8::Array>::try_from(protos_arg) {
-            for i in 0..arr.length() {
-                if let Some(v) = arr.get_index(scope, i) {
-                    list.push(v.to_rust_string_lossy(scope));
+    if !protos_arg.is_undefined() {
+        let mut used_iter = false;
+        if protos_arg.is_object() && !protos_arg.is_null() {
+            if let Ok(obj) = Local::<v8::Object>::try_from(protos_arg) {
+                let sym_iter = v8::Symbol::get_iterator(scope);
+                let Some(iter_fn_v) = obj.get(scope, sym_iter.into()) else {
+                    return;
+                };
+                if !iter_fn_v.is_null_or_undefined() {
+                    let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+                        throw_type_error(
+                            scope,
+                            "Failed to construct 'WebSocket': The provided value cannot be converted to a sequence.",
+                        );
+                        return;
+                    };
+                    let Some(iter_v) = iter_fn.call(scope, obj.into(), &[]) else {
+                        return;
+                    };
+                    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+                        throw_type_error(
+                            scope,
+                            "Failed to construct 'WebSocket': Iterator result is not an object.",
+                        );
+                        return;
+                    };
+                    loop {
+                        let Some(next_fn_v) = get_prop(scope, iter_obj, "next") else {
+                            return;
+                        };
+                        let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
+                            throw_type_error(
+                                scope,
+                                "Failed to construct 'WebSocket': Iterator next is not callable.",
+                            );
+                            return;
+                        };
+                        let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
+                            return;
+                        };
+                        let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
+                            throw_type_error(
+                                scope,
+                                "Failed to construct 'WebSocket': Iterator result is not an object.",
+                            );
+                            return;
+                        };
+                        let Some(done_v) = get_prop(scope, step_obj, "done") else {
+                            return;
+                        };
+                        if done_v.boolean_value(scope) {
+                            break;
+                        }
+                        let Some(val_v) = get_prop(scope, step_obj, "value") else {
+                            return;
+                        };
+                        let Some(val_s) = val_v.to_string(scope) else {
+                            return;
+                        };
+                        list.push(val_s.to_rust_string_lossy(scope));
+                    }
+                    used_iter = true;
                 }
             }
-        } else {
-            list.push(protos_arg.to_rust_string_lossy(scope));
+        }
+        if !used_iter {
+            let Some(ps) = protos_arg.to_string(scope) else {
+                return;
+            };
+            list.push(ps.to_rust_string_lossy(scope));
         }
         let mut seen = HashSet::new();
         for p in &list {
@@ -778,7 +897,7 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
                 throw_dom_exception(scope, &msg, "SyntaxError");
                 return;
             }
-            if !seen.insert(p.clone()) {
+            if !seen.insert(p.to_ascii_lowercase()) {
                 let msg = format!(
                     "Failed to construct 'WebSocket': The subprotocol '{p}' is duplicated."
                 );
@@ -807,7 +926,7 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     let z = v8::Integer::new(scope, 0);
     let bt = v8_str(scope, "blob");
     let emp = v8_str(scope, "");
-    let proto0 = v8_str(scope, list.first().map(|s| s.as_str()).unwrap_or(""));
+    let proto0 = v8_str(scope, "");
     let nv = v8::null(scope);
     let undef = v8::undefined(scope);
     let fv = v8::Boolean::new(scope, false);
@@ -934,6 +1053,32 @@ unsafe extern "C" fn cb_ws_acc_set(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
+    if idx == 3 {
+        let Some(sv) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let s = sv.to_rust_string_lossy(scope);
+        if s == "blob" || s == "arraybuffer" {
+            rec.set_index(scope, 3, sv.into());
+        }
+        return;
+    }
+    if (6..=9).contains(&idx) {
+        let val: Local<'_, v8::Value> = if args.get(0).is_function() {
+            args.get(0)
+        } else {
+            v8::null(scope).into()
+        };
+        rec.set_index(scope, idx, val);
+        let ev_name = match idx {
+            6 => "open",
+            7 => "message",
+            8 => "error",
+            _ => "close",
+        };
+        crate::native::event_target::sync_on_handler_listener(scope, args.this(), ev_name, val);
+        return;
+    }
     rec.set_index(scope, idx, args.get(0));
 }
 
@@ -952,6 +1097,14 @@ unsafe extern "C" fn cb_ws_send(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(3);
+    if rs == 0 {
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
+            "InvalidStateError",
+        );
+        return;
+    }
     if rs >= 2 {
         throw_dom_exception(
             scope,
@@ -1060,11 +1213,13 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
         return;
     }
     let code_arg = args.get(0);
-    let code = if code_arg.is_null_or_undefined() {
+    let code = if args.length() == 0 || code_arg.is_undefined() {
         1000i32
     } else {
-        let c = code_arg.number_value(scope).unwrap_or(f64::NAN);
-        if c != 1000.0 && !(3000.0..=4999.0).contains(&c) {
+        let Some(c) = code_arg.number_value(scope) else {
+            return;
+        };
+        if !c.is_finite() || c.trunc() != c || (c != 1000.0 && !(3000.0..=4999.0).contains(&c)) {
             let msg = format!(
                 "Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999. {c} is neither."
             );
@@ -1074,12 +1229,15 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
         c as i32
     };
     let r_arg = args.get(1);
-    let reason = if r_arg.is_null_or_undefined() {
+    let reason = if args.length() < 2 || r_arg.is_undefined() {
         String::new()
     } else {
-        r_arg.to_rust_string_lossy(scope)
+        let Some(rs_v) = r_arg.to_string(scope) else {
+            return;
+        };
+        rs_v.to_rust_string_lossy(scope)
     };
-    if reason.encode_utf16().count() > 123 {
+    if reason.len() > 123 {
         throw_dom_exception(
             scope,
             "Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.",
@@ -1087,6 +1245,8 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    let s2 = v8::Integer::new(scope, 2);
+    rec.set_index(scope, 1, s2.into());
     if let Some(id) = rec.get_index(scope, 10).filter(|v| !v.is_undefined()) {
         if let Some(ops) =
             get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1097,12 +1257,6 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
             let _ = call_method(tc, ops, "op_ws_close", &[id, cv.into(), rv_s.into()]);
         }
     }
-    if rs == 0 {
-        ws_finish(scope, global, this, rec, code, &reason, true);
-        return;
-    }
-    let s2 = v8::Integer::new(scope, 2);
-    rec.set_index(scope, 1, s2.into());
 }
 
 pub(super) fn close_iframe_owned_websockets(
@@ -1139,10 +1293,26 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
-    let ctor = mk_ctor(scope, cb_ws_ctor, "WebSocket", 2, slot_v);
+    let ctor = mk_ctor(scope, cb_ws_ctor, "WebSocket", 1, slot_v);
     let proto = get_prop(scope, ctor.into(), "prototype")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap();
+    let pk = v8_str(scope, "prototype");
+    let _ = ctor.define_own_property(
+        scope,
+        pk.into(),
+        proto.into(),
+        v8::PropertyAttribute::READ_ONLY
+            | v8::PropertyAttribute::DONT_ENUM
+            | v8::PropertyAttribute::DONT_DELETE,
+    );
+    let ck = v8_str(scope, "constructor");
+    let _ = proto.define_own_property(
+        scope,
+        ck.into(),
+        ctor.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
 
     for (name, idx) in [
         ("url", 0),
@@ -1183,7 +1353,19 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         ("CLOSED", 3),
     ] {
         let v = v8::Integer::new(scope, val);
-        set_prop(scope, ctor.into(), name, v.into());
+        let nk = v8_str(scope, name);
+        let _ = ctor.define_own_property(
+            scope,
+            nk.into(),
+            v.into(),
+            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
+        );
     }
-    set_prop(scope, global, "WebSocket", ctor.into());
+    let wk = v8_str(scope, "WebSocket");
+    let _ = global.define_own_property(
+        scope,
+        wk.into(),
+        ctor.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
 }

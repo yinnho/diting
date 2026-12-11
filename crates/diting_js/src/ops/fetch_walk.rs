@@ -601,7 +601,7 @@ pub(crate) async fn fetch_url_walk(
         } else {
             page_origin.as_str()
         };
-        if (method_needs_origin || current_is_cross_origin)
+        if (method_needs_origin || current_is_cross_origin || tainted_origin)
             && !header_present(&hop_headers, "origin")
         {
             hop_headers.insert("Origin".into(), effective_origin.to_string());

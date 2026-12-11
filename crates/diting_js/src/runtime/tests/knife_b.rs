@@ -2340,9 +2340,9 @@ async fn knife85_readonly_state_faces() {
     assert_eq!(o["bcName"], serde_json::json!("k85"));
     assert_eq!(
         o["wsInit"],
-        serde_json::json!(["ws://127.0.0.1:1/x", 0, 0, "", "chat"])
+        serde_json::json!(["ws://127.0.0.1:1/x", 0, 0, "", ""])
     );
-    assert_eq!(o["wsClosed"], serde_json::json!(["ws://127.0.0.1:1/x", 3]));
+    assert_eq!(o["wsClosed"], serde_json::json!(["ws://127.0.0.1:1/x", 2]));
     assert_eq!(o["esStates"], serde_json::json!([2, false]));
     assert_eq!(o["frInit"], serde_json::json!([null, null, 0]));
     assert_eq!(o["demoDesc"], serde_json::json!([gf, gf, gf, gf]));

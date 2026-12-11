@@ -547,14 +547,20 @@ unsafe extern "C" fn cb_acc_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let val = args.get(0);
+    let ks = priv_k.to_rust_string_lossy(scope);
+    let ev_name = ks.strip_prefix("_on").filter(|n| !n.is_empty());
+    let stored: Local<v8::Value> = if ev_name.is_some() && !val.is_object() {
+        v8::null(scope).into()
+    } else {
+        val
+    };
     if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        let _ = slot_o.set(scope, priv_k, val);
+        let _ = slot_o.set(scope, priv_k, stored);
     }
-    let ks = priv_k.to_rust_string_lossy(scope);
-    if let Some(ev_name) = ks.strip_prefix("_on").filter(|n| !n.is_empty()) {
-        crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, val);
+    if let Some(ev_name) = ev_name {
+        crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
     }
 }
 

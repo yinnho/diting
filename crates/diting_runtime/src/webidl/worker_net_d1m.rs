@@ -78,15 +78,19 @@ pub(super) fn attach_worker_network_wrappers(
                             }
                         }
                         const next = init ? Object.assign({}, init) : {};
-                        if (wid) {
+                        const wbNow = workerBase();
+                        const isOpaqueDataOrigin = !!(wbNow && /^data:/i.test(String(wbNow)));
+                        if (wid || isOpaqueDataOrigin) {
                             let baseH = (init && init.headers) || (target && typeof target === 'object' && target.headers) || undefined;
                             if (typeof HeadersCtor === 'function') {
                                 const h = new HeadersCtor(baseH);
-                                h.set('__diting_worker_wid', wid);
+                                if (wid) h.set('__diting_worker_wid', wid);
+                                if (isOpaqueDataOrigin) h.set('__diting_worker_origin', 'null');
                                 next.headers = h;
                             } else {
                                 const h = Object.assign({}, baseH || {});
-                                h['__diting_worker_wid'] = wid;
+                                if (wid) h['__diting_worker_wid'] = wid;
+                                if (isOpaqueDataOrigin) h['__diting_worker_origin'] = 'null';
                                 next.headers = h;
                             }
                         }
