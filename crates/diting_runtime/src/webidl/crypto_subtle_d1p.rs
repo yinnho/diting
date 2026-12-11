@@ -293,19 +293,11 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
                 false,
             )?
             .unwrap_or(0);
-            if b == 192 {
+            if !matches!(b, 128 | 192 | 256) {
                 return Err(sc_dom_err(
                     scope,
                     global,
-                    "192-bit AES keys are not supported",
-                    "OperationError",
-                ));
-            }
-            if b != 128 && b != 256 {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "AES key length must be 128 or 256 bits",
+                    "AES key length must be 128, 192, or 256 bits",
                     "OperationError",
                 ));
             }
@@ -840,7 +832,7 @@ fn sup_valid_derived_key(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Va
     if matches!(dname.as_str(), "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW") {
         sup_num(scope, dd, "length").is_some_and(|n| {
             let t = n.trunc();
-            t == 128.0 || t == 256.0
+            t == 128.0 || t == 192.0 || t == 256.0
         })
     } else if dname == "HMAC" {
         sup_valid_hash(scope, dd)
@@ -913,7 +905,7 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
             "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" => sup_num(scope, d, "length")
                 .is_some_and(|n| {
                     let t = n.trunc();
-                    t == 128.0 || t == 256.0
+                    t == 128.0 || t == 192.0 || t == 256.0
                 }),
             "HMAC" => {
                 sup_valid_hash(scope, d)

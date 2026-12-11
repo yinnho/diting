@@ -42,19 +42,11 @@ fn key_algorithm_for<'s>(
             Ok(out)
         }
         "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" => {
-            if bytes.len() == 24 {
+            if !matches!(bytes.len(), 16 | 24 | 32) {
                 return Err(sc_dom_err(
                     scope,
                     global,
-                    "192-bit AES keys are not supported",
-                    "OperationError",
-                ));
-            }
-            if bytes.len() != 16 && bytes.len() != 32 {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "AES key data must be 128 or 256 bits",
+                    "AES key data must be 128, 192, or 256 bits",
                     "DataError",
                 ));
             }

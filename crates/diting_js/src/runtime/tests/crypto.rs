@@ -172,7 +172,7 @@ fn subtle_supports_matches_chrome() {
             "digCase": false,
             "aesStr": false,
             "aesObj": true,
-            "aes192": false,
+            "aes192": true,
             "ml": true,
             "ml512": false,
             "der": false,
@@ -669,28 +669,17 @@ async fn test_webcrypto_aes_kw_wrap_unwrap() {
         e["unwrapBadUsage"],
         serde_json::json!("SyntaxError: Cannot create a key using the specified key usages.")
     );
-    assert_eq!(
-        e["gen192"],
-        serde_json::json!("OperationError: 192-bit AES keys are not supported")
-    );
+    assert_eq!(e["gen192"], serde_json::json!("no-throw"));
     assert_eq!(
         e["gen100"],
-        serde_json::json!("OperationError: AES key length must be 128 or 256 bits")
+        serde_json::json!("OperationError: AES key length must be 128, 192, or 256 bits")
     );
     assert_eq!(
         e["genEncryptUsage"],
         serde_json::json!("SyntaxError: Cannot create a key using the specified key usages.")
     );
-    assert_eq!(
-        e["raw192"],
-        serde_json::json!("OperationError: 192-bit AES keys are not supported")
-    );
-    // Chrome 155 said DataError ("right length") on the jwk path; 157 gives
-    // the raw path's OperationError for this exact input (re-probed).
-    assert_eq!(
-        e["jwk192"],
-        serde_json::json!("OperationError: 192-bit AES keys are not supported")
-    );
+    assert_eq!(e["raw192"], serde_json::json!("no-throw"));
+    assert_eq!(e["jwk192"], serde_json::json!("no-throw"));
     assert_eq!(
         e["emptyUsages"],
         serde_json::json!("SyntaxError: Usages cannot be empty when creating a key.")
@@ -1301,24 +1290,24 @@ async fn webcrypto_hmac_aes_import_like_chrome() {
         .unwrap();
     let expected: serde_json::Value = serde_json::from_str(
         r#"{
- "AES-GCM.raw0": "DataError: AES key data must be 128 or 256 bits",
- "AES-GCM.raw15": "DataError: AES key data must be 128 or 256 bits",
+ "AES-GCM.raw0": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-GCM.raw15": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-GCM.raw16": "secret:AES-GCM:128:encrypt,decrypt",
- "AES-GCM.raw17": "DataError: AES key data must be 128 or 256 bits",
- "AES-GCM.raw24": "OperationError: 192-bit AES keys are not supported",
+ "AES-GCM.raw17": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-GCM.raw24": "secret:AES-GCM:192:encrypt,decrypt",
  "AES-GCM.raw32": "secret:AES-GCM:256:encrypt,decrypt",
- "AES-GCM.raw64": "DataError: AES key data must be 128 or 256 bits",
+ "AES-GCM.raw64": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-GCM.jwk.ok": "secret:AES-GCM:128:encrypt,decrypt",
  "AES-GCM.jwk.alg128": "secret:AES-GCM:128:encrypt,decrypt",
  "AES-GCM.jwk.alg256on16": "DataError: The JWK \"k\" member did not include the right length of key data for the given algorithm.",
  "AES-GCM.jwk.alg256": "secret:AES-GCM:256:encrypt,decrypt",
  "AES-GCM.jwk.algOther": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
  "AES-GCM.jwk.algBogus": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
- "AES-GCM.jwk.len24": "OperationError: 192-bit AES keys are not supported",
- "AES-GCM.jwk.len24alg": "OperationError: 192-bit AES keys are not supported",
+ "AES-GCM.jwk.len24": "secret:AES-GCM:192:encrypt,decrypt",
+ "AES-GCM.jwk.len24alg": "secret:AES-GCM:192:encrypt,decrypt",
  "AES-GCM.jwk.ktyRSA": "DataError: The JWK \"kty\" member was not \"oct\"",
  "AES-GCM.jwk.noK": "DataError: The required JWK member \"k\" was missing",
- "AES-GCM.jwk.kEmpty": "DataError: AES key data must be 128 or 256 bits",
+ "AES-GCM.jwk.kEmpty": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-GCM.jwk.kPadded": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-GCM.jwk.kStd": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-GCM.jwk.useEnc": "secret:AES-GCM:128:encrypt,decrypt",
@@ -1329,24 +1318,24 @@ async fn webcrypto_hmac_aes_import_like_chrome() {
  "AES-GCM.badUsage": "SyntaxError: Cannot create a key using the specified key usages.",
  "AES-GCM.emptyUsage": "SyntaxError: Usages cannot be empty when creating a key.",
  "AES-GCM.export": "[[\"alg\",\"ext\",\"k\",\"key_ops\",\"kty\"],\"A256GCM\",true]:32",
- "AES-CBC.raw0": "DataError: AES key data must be 128 or 256 bits",
- "AES-CBC.raw15": "DataError: AES key data must be 128 or 256 bits",
+ "AES-CBC.raw0": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-CBC.raw15": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-CBC.raw16": "secret:AES-CBC:128:encrypt,decrypt",
- "AES-CBC.raw17": "DataError: AES key data must be 128 or 256 bits",
- "AES-CBC.raw24": "OperationError: 192-bit AES keys are not supported",
+ "AES-CBC.raw17": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-CBC.raw24": "secret:AES-CBC:192:encrypt,decrypt",
  "AES-CBC.raw32": "secret:AES-CBC:256:encrypt,decrypt",
- "AES-CBC.raw64": "DataError: AES key data must be 128 or 256 bits",
+ "AES-CBC.raw64": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-CBC.jwk.ok": "secret:AES-CBC:128:encrypt,decrypt",
  "AES-CBC.jwk.alg128": "secret:AES-CBC:128:encrypt,decrypt",
  "AES-CBC.jwk.alg256on16": "DataError: The JWK \"k\" member did not include the right length of key data for the given algorithm.",
  "AES-CBC.jwk.alg256": "secret:AES-CBC:256:encrypt,decrypt",
  "AES-CBC.jwk.algOther": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
  "AES-CBC.jwk.algBogus": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
- "AES-CBC.jwk.len24": "OperationError: 192-bit AES keys are not supported",
- "AES-CBC.jwk.len24alg": "OperationError: 192-bit AES keys are not supported",
+ "AES-CBC.jwk.len24": "secret:AES-CBC:192:encrypt,decrypt",
+ "AES-CBC.jwk.len24alg": "secret:AES-CBC:192:encrypt,decrypt",
  "AES-CBC.jwk.ktyRSA": "DataError: The JWK \"kty\" member was not \"oct\"",
  "AES-CBC.jwk.noK": "DataError: The required JWK member \"k\" was missing",
- "AES-CBC.jwk.kEmpty": "DataError: AES key data must be 128 or 256 bits",
+ "AES-CBC.jwk.kEmpty": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-CBC.jwk.kPadded": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-CBC.jwk.kStd": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-CBC.jwk.useEnc": "secret:AES-CBC:128:encrypt,decrypt",
@@ -1357,24 +1346,24 @@ async fn webcrypto_hmac_aes_import_like_chrome() {
  "AES-CBC.badUsage": "SyntaxError: Cannot create a key using the specified key usages.",
  "AES-CBC.emptyUsage": "SyntaxError: Usages cannot be empty when creating a key.",
  "AES-CBC.export": "[[\"alg\",\"ext\",\"k\",\"key_ops\",\"kty\"],\"A256CBC\",true]:32",
- "AES-CTR.raw0": "DataError: AES key data must be 128 or 256 bits",
- "AES-CTR.raw15": "DataError: AES key data must be 128 or 256 bits",
+ "AES-CTR.raw0": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-CTR.raw15": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-CTR.raw16": "secret:AES-CTR:128:encrypt,decrypt",
- "AES-CTR.raw17": "DataError: AES key data must be 128 or 256 bits",
- "AES-CTR.raw24": "OperationError: 192-bit AES keys are not supported",
+ "AES-CTR.raw17": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-CTR.raw24": "secret:AES-CTR:192:encrypt,decrypt",
  "AES-CTR.raw32": "secret:AES-CTR:256:encrypt,decrypt",
- "AES-CTR.raw64": "DataError: AES key data must be 128 or 256 bits",
+ "AES-CTR.raw64": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-CTR.jwk.ok": "secret:AES-CTR:128:encrypt,decrypt",
  "AES-CTR.jwk.alg128": "secret:AES-CTR:128:encrypt,decrypt",
  "AES-CTR.jwk.alg256on16": "DataError: The JWK \"k\" member did not include the right length of key data for the given algorithm.",
  "AES-CTR.jwk.alg256": "secret:AES-CTR:256:encrypt,decrypt",
  "AES-CTR.jwk.algOther": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
  "AES-CTR.jwk.algBogus": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
- "AES-CTR.jwk.len24": "OperationError: 192-bit AES keys are not supported",
- "AES-CTR.jwk.len24alg": "OperationError: 192-bit AES keys are not supported",
+ "AES-CTR.jwk.len24": "secret:AES-CTR:192:encrypt,decrypt",
+ "AES-CTR.jwk.len24alg": "secret:AES-CTR:192:encrypt,decrypt",
  "AES-CTR.jwk.ktyRSA": "DataError: The JWK \"kty\" member was not \"oct\"",
  "AES-CTR.jwk.noK": "DataError: The required JWK member \"k\" was missing",
- "AES-CTR.jwk.kEmpty": "DataError: AES key data must be 128 or 256 bits",
+ "AES-CTR.jwk.kEmpty": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-CTR.jwk.kPadded": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-CTR.jwk.kStd": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-CTR.jwk.useEnc": "secret:AES-CTR:128:encrypt,decrypt",
@@ -1385,24 +1374,24 @@ async fn webcrypto_hmac_aes_import_like_chrome() {
  "AES-CTR.badUsage": "SyntaxError: Cannot create a key using the specified key usages.",
  "AES-CTR.emptyUsage": "SyntaxError: Usages cannot be empty when creating a key.",
  "AES-CTR.export": "[[\"alg\",\"ext\",\"k\",\"key_ops\",\"kty\"],\"A256CTR\",true]:32",
- "AES-KW.raw0": "DataError: AES key data must be 128 or 256 bits",
- "AES-KW.raw15": "DataError: AES key data must be 128 or 256 bits",
+ "AES-KW.raw0": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-KW.raw15": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-KW.raw16": "secret:AES-KW:128:wrapKey,unwrapKey",
- "AES-KW.raw17": "DataError: AES key data must be 128 or 256 bits",
- "AES-KW.raw24": "OperationError: 192-bit AES keys are not supported",
+ "AES-KW.raw17": "DataError: AES key data must be 128, 192, or 256 bits",
+ "AES-KW.raw24": "secret:AES-KW:192:wrapKey,unwrapKey",
  "AES-KW.raw32": "secret:AES-KW:256:wrapKey,unwrapKey",
- "AES-KW.raw64": "DataError: AES key data must be 128 or 256 bits",
+ "AES-KW.raw64": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-KW.jwk.ok": "secret:AES-KW:128:wrapKey,unwrapKey",
  "AES-KW.jwk.alg128": "secret:AES-KW:128:wrapKey,unwrapKey",
  "AES-KW.jwk.alg256on16": "DataError: The JWK \"k\" member did not include the right length of key data for the given algorithm.",
  "AES-KW.jwk.alg256": "secret:AES-KW:256:wrapKey,unwrapKey",
  "AES-KW.jwk.algOther": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
  "AES-KW.jwk.algBogus": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
- "AES-KW.jwk.len24": "OperationError: 192-bit AES keys are not supported",
- "AES-KW.jwk.len24alg": "OperationError: 192-bit AES keys are not supported",
+ "AES-KW.jwk.len24": "secret:AES-KW:192:wrapKey,unwrapKey",
+ "AES-KW.jwk.len24alg": "secret:AES-KW:192:wrapKey,unwrapKey",
  "AES-KW.jwk.ktyRSA": "DataError: The JWK \"kty\" member was not \"oct\"",
  "AES-KW.jwk.noK": "DataError: The required JWK member \"k\" was missing",
- "AES-KW.jwk.kEmpty": "DataError: AES key data must be 128 or 256 bits",
+ "AES-KW.jwk.kEmpty": "DataError: AES key data must be 128, 192, or 256 bits",
  "AES-KW.jwk.kPadded": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-KW.jwk.kStd": "DataError: The JWK member \"k\" could not be base64url decoded or contained padding",
  "AES-KW.jwk.useEnc": "secret:AES-KW:128:wrapKey,unwrapKey",
@@ -2711,7 +2700,7 @@ async fn webcrypto_numeric_members_enforce_range_like_chrome() {
  "aesGen.nan": "TypeError: Failed to execute 'generateKey' on 'SubtleCrypto': AesKeyGenParams: length: Is not a number",
  "aesGen.inf": "TypeError: Failed to execute 'generateKey' on 'SubtleCrypto': AesKeyGenParams: length: Outside of numeric range",
  "aesGen.undef": "TypeError: Failed to execute 'generateKey' on 'SubtleCrypto': AesKeyGenParams: length: Is not a number",
- "aesGen.nul": "OperationError: AES key length must be 128 or 256 bits",
+ "aesGen.nul": "OperationError: AES key length must be 128, 192, or 256 bits",
  "aesGen.frac": "ok:256",
  "aesGen.str": "ok:256",
  "aesGen.u16": "TypeError: Failed to execute 'generateKey' on 'SubtleCrypto': AesKeyGenParams: length: Outside of numeric range",
@@ -2775,7 +2764,7 @@ async fn webcrypto_numeric_members_enforce_range_like_chrome() {
  "dkAes.nan": "TypeError: Failed to execute 'deriveKey' on 'SubtleCrypto': AesDerivedKeyParams: length: Is not a number",
  "dkAes.inf": "TypeError: Failed to execute 'deriveKey' on 'SubtleCrypto': AesDerivedKeyParams: length: Outside of numeric range",
  "dkAes.undef": "TypeError: Failed to execute 'deriveKey' on 'SubtleCrypto': AesDerivedKeyParams: length: Is not a number",
- "dkAes.nul": "OperationError: AES key length must be 128 or 256 bits",
+ "dkAes.nul": "OperationError: AES key length must be 128, 192, or 256 bits",
  "dkAes.frac": "ok:256",
  "dkAes.str": "ok:256",
  "dkAes.u16": "TypeError: Failed to execute 'deriveKey' on 'SubtleCrypto': AesDerivedKeyParams: length: Outside of numeric range",
@@ -2792,9 +2781,9 @@ async fn webcrypto_numeric_members_enforce_range_like_chrome() {
  "dkHmac.u16": "ok:65536",
  "dkHmac.u8": "ok:256",
  "dkHmac.u32": "TypeError: Failed to execute 'deriveKey' on 'SubtleCrypto': HmacImportParams: length: Outside of numeric range",
- "dkAes192": "OperationError: 192-bit AES keys are not supported",
- "dkAes100": "OperationError: AES key length must be 128 or 256 bits",
- "dkAes512": "OperationError: AES key length must be 128 or 256 bits",
+ "dkAes192": "ok:192",
+ "dkAes100": "OperationError: AES key length must be 128, 192, or 256 bits",
+ "dkAes512": "OperationError: AES key length must be 128, 192, or 256 bits",
  "rsa256": "OperationError: ",
  "rsa504": "OperationError: "
 }"#,
@@ -3476,7 +3465,7 @@ async fn webcrypto_kdf_params_like_chrome() {
  "hkdf.dk.{\"name\":\"AES-GCM\",\"length\":128}": "{\"name\":\"AES-GCM\",\"length\":128}:e3e9d542ee1f13555ccffbc1a55f2a83",
  "hkdf.dk.{\"name\":\"AES-CBC\",\"length\":256}": "{\"name\":\"AES-CBC\",\"length\":256}:e3e9d542ee1f13555ccffbc1a55f2a830a069c9351b76dd7a5721f4a462524d1",
  "hkdf.dk.{\"name\":\"AES-KW\",\"length\":128}": "{\"name\":\"AES-KW\",\"length\":128}:e3e9d542ee1f13555ccffbc1a55f2a83",
- "hkdf.dk.{\"name\":\"AES-CTR\",\"length\":192}": "OperationError: 192-bit AES keys are not supported",
+ "hkdf.dk.{\"name\":\"AES-CTR\",\"length\":192}": "{\"name\":\"AES-CTR\",\"length\":192}:e3e9d542ee1f13555ccffbc1a55f2a830a069c9351b76dd7",
  "hkdf.dk.{\"name\":\"HMAC\",\"hash\":\"SHA-384\"}": "{\"name\":\"HMAC\",\"hash\":{\"name\":\"SHA-384\"},\"length\":1024}:e3e9d542ee1f13555ccffbc1a55f2a830a069c9351b76dd7a5721f4a462524d104c260b222149cc75693b922f2f1793d8ef6f2075cf32a323a68bc318873d1539c932a4bcf262c31ccc6892141aecb4cb3500434bab361be8adb9032fed6932ae15b08aba326c98f3d1a3e28b0da21b270b37696ea3b43d08b5d8537315130ef",
  "hkdf.dk.{\"name\":\"HMAC\",\"hash\":\"SHA-1\",\"length\":77}": "OperationError: The length provided for HKDF is not a multiple of 8 bits.",
  "hkdf.dk.{\"name\":\"HKDF\"}": "OperationError: No length was specified for the HKDF Derive Bits operation.",
@@ -3774,7 +3763,7 @@ async fn webcrypto_wrap_and_operation_checks_like_chrome() {
  "e.unwrapBadUsageTamper": "OperationError: ",
  "e.unwrapKdfExt": "SyntaxError: KDF keys must set extractable=false",
  "e.unwrapKdf": "{\"name\":\"HKDF\"}false",
- "e.unwrapAesWrongLen": "DataError: AES key data must be 128 or 256 bits",
+ "e.unwrapAesWrongLen": "DataError: AES key data must be 128, 192, or 256 bits",
  "e.unwrapJwkAlgMismatch": "DataError: The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
  "e.unwrapJwkExtFalse": "DataError: The \"ext\" member of the JWK dictionary is inconsistent what that specified by the Web Crypto call",
  "e.unwrapNonExtract": "false[\"encrypt\"]",
@@ -3832,4 +3821,103 @@ async fn webcrypto_wrap_and_operation_checks_like_chrome() {
     )
     .unwrap();
     assert_eq!(result.value.unwrap(), expected);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_webcrypto_aes_192_roundtrips() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"async () => {
+        const S = crypto.subtle;
+        const enc = new TextEncoder(), dec = new TextDecoder();
+        const hex = (u8) => Array.from(new Uint8Array(u8), b => b.toString(16).padStart(2, '0')).join('');
+        const pt = enc.encode('hello aes-192 world');
+
+        // AES-GCM 192 generateKey / exportKey (raw + jwk) / importKey / encrypt / decrypt
+        const gcmKey = await S.generateKey({ name: 'AES-GCM', length: 192 }, true, ['encrypt', 'decrypt']);
+        const gcmRaw = await S.exportKey('raw', gcmKey);
+        const gcmJwk = await S.exportKey('jwk', gcmKey);
+        const gcmImp = await S.importKey('jwk', gcmJwk, 'AES-GCM', true, ['encrypt', 'decrypt']);
+        const gcmIv = new Uint8Array(12);
+        const gcmCt = await S.encrypt({ name: 'AES-GCM', iv: gcmIv }, gcmImp, pt);
+        const gcmPt = dec.decode(await S.decrypt({ name: 'AES-GCM', iv: gcmIv }, gcmKey, gcmCt));
+
+        // AES-CBC 192
+        const cbcKey = await S.generateKey({ name: 'AES-CBC', length: 192 }, true, ['encrypt', 'decrypt']);
+        const cbcJwk = await S.exportKey('jwk', cbcKey);
+        const cbcIv = new Uint8Array(16);
+        const cbcCt = await S.encrypt({ name: 'AES-CBC', iv: cbcIv }, cbcKey, pt);
+        const cbcPt = dec.decode(await S.decrypt({ name: 'AES-CBC', iv: cbcIv }, cbcKey, cbcCt));
+
+        // AES-CTR 192
+        const ctrKey = await S.generateKey({ name: 'AES-CTR', length: 192 }, true, ['encrypt', 'decrypt']);
+        const ctrJwk = await S.exportKey('jwk', ctrKey);
+        const ctrCounter = new Uint8Array(16);
+        const ctrCt = await S.encrypt({ name: 'AES-CTR', counter: ctrCounter, length: 64 }, ctrKey, pt);
+        const ctrPt = dec.decode(await S.decrypt({ name: 'AES-CTR', counter: ctrCounter, length: 64 }, ctrKey, ctrCt));
+
+        // AES-KW 192 (RFC 3394 §4.2: 192-bit KEK wrapping 128-bit key data)
+        const kek192 = await S.importKey('raw', new Uint8Array([...Array(24).keys()]), 'AES-KW', true, ['wrapKey', 'unwrapKey']);
+        const kek192Jwk = await S.exportKey('jwk', kek192);
+        const dat128 = await S.importKey('raw', new Uint8Array([0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff]), 'AES-GCM', true, ['encrypt']);
+        const wrapped = await S.wrapKey('raw', dat128, kek192, 'AES-KW');
+        const unwrapped = await S.unwrapKey('raw', wrapped, kek192, 'AES-KW', 'AES-GCM', true, ['encrypt']);
+        const unwrappedHex = hex(await S.exportKey('raw', unwrapped));
+
+        // SubtleCrypto.supports for 192-bit AES (generateKey + deriveKey)
+        const supports = {
+            genGcm: SubtleCrypto.supports('generateKey', { name: 'AES-GCM', length: 192 }),
+            genCbc: SubtleCrypto.supports('generateKey', { name: 'AES-CBC', length: 192 }),
+            genCtr: SubtleCrypto.supports('generateKey', { name: 'AES-CTR', length: 192 }),
+            genKw: SubtleCrypto.supports('generateKey', { name: 'AES-KW', length: 192 }),
+            dkHkdf: SubtleCrypto.supports('deriveKey', { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) }, { name: 'AES-GCM', length: 192 }),
+            dkPbkdf2: SubtleCrypto.supports('deriveKey', { name: 'PBKDF2', hash: 'SHA-256', salt: new Uint8Array(0), iterations: 1 }, { name: 'AES-KW', length: 192 }),
+        };
+
+        return {
+            gcmLen: gcmRaw.byteLength,
+            gcmAlg: gcmJwk.alg,
+            gcmPt,
+            cbcAlg: cbcJwk.alg,
+            cbcPt,
+            ctrAlg: ctrJwk.alg,
+            ctrPt,
+            kwAlg: kek192Jwk.alg,
+            kwVec: hex(wrapped),
+            unwrappedHex,
+            supports,
+        };
+    }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["gcmLen"], serde_json::json!(24));
+    assert_eq!(v["gcmAlg"], serde_json::json!("A192GCM"));
+    assert_eq!(v["gcmPt"], serde_json::json!("hello aes-192 world"));
+    assert_eq!(v["cbcAlg"], serde_json::json!("A192CBC"));
+    assert_eq!(v["cbcPt"], serde_json::json!("hello aes-192 world"));
+    assert_eq!(v["ctrAlg"], serde_json::json!("A192CTR"));
+    assert_eq!(v["ctrPt"], serde_json::json!("hello aes-192 world"));
+    assert_eq!(v["kwAlg"], serde_json::json!("A192KW"));
+    assert_eq!(
+        v["kwVec"],
+        serde_json::json!("96778b25ae6ca435f92b5b97c050aed2468ab8a17ad84e5d"),
+        "RFC 3394 §4.2 192-bit KEK wrap vector"
+    );
+    assert_eq!(
+        v["unwrappedHex"],
+        serde_json::json!("00112233445566778899aabbccddeeff")
+    );
+    assert_eq!(
+        v["supports"],
+        serde_json::json!({
+            "genGcm": true,
+            "genCbc": true,
+            "genCtr": true,
+            "genKw": true,
+            "dkHkdf": true,
+            "dkPbkdf2": true,
+        })
+    );
 }

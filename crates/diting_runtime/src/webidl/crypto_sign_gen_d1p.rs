@@ -210,19 +210,11 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
                 return Err(sc_dom_err(
                     scope,
                     global,
-                    "AES key length must be 128 or 256 bits",
+                    "AES key length must be 128, 192, or 256 bits",
                     "OperationError",
                 ));
             }
             check_key_usages(scope, global, &usages, allowed, false)?;
-            if len_bits == 192 {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "192-bit AES keys are not supported",
-                    "OperationError",
-                ));
-            }
             let lv = v8::Integer::new_from_unsigned(scope, (len_bits / 8) as u32);
             let bv = call_op_raw(scope, global, "op_random_bytes", &[lv.into()])?;
             let ka = v8::Object::new(scope);

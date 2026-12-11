@@ -260,8 +260,7 @@ pub(crate) fn op_subtle_aes_ctr(
 /// wrapKey/unwrapKey, not encrypt/decrypt (the JS shim enforces that split).
 /// Wrap input (and the plaintext behind an unwrap input) must be a nonempty
 /// multiple of 8 bytes of at least 16 (two 64-bit blocks); the wrapped form
-/// is 8 bytes longer. Chrome 155 dropped 192-bit AES, so only 128/256-bit
-/// KEKs are accepted here (the JS layer rejects 192 before reaching the op).
+/// is 8 bytes longer. Supports 128, 192, and 256-bit KEKs per W3C WebCrypto.
 /// Failures surface as OperationError with an empty message, matching
 /// Chrome's corrupt-unwrap face.
 #[diting_op]
@@ -342,8 +341,9 @@ pub(crate) fn op_subtle_aes_kw(
     }
     Ok(match key.len() {
         16 => kw!(aes::Aes128),
+        24 => kw!(aes::Aes192),
         32 => kw!(aes::Aes256),
-        _ => return Err(crypto_err("AES-KW key must be 128 or 256 bits")),
+        _ => return Err(crypto_err("AES-KW key must be 128, 192, or 256 bits")),
     })
 }
 
