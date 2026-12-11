@@ -68,16 +68,25 @@ fn perf_now(
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
     let mut ms = clock_ms - to;
-    let last = st
-        .get_index(scope, ST_PERF_LAST)
+    let slot_obj = perf_slot(scope, global, this);
+    let last = slot_obj
+        .and_then(|s| get_prop(scope, s, "_lastNow"))
         .and_then(|v| v.number_value(scope))
-        .unwrap_or(f64::NEG_INFINITY);
+        .unwrap_or_else(|| {
+            st.get_index(scope, ST_PERF_LAST)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(f64::NEG_INFINITY)
+        });
     if ms < last {
         ms = last;
     }
     let mv = v8::Number::new(scope, ms);
-    st.set_index(scope, ST_PERF_LAST, mv.into());
-    let slot_noise = perf_slot(scope, global, this)
+    if let Some(s) = slot_obj {
+        set_prop(scope, s, "_lastNow", mv.into());
+    } else {
+        st.set_index(scope, ST_PERF_LAST, mv.into());
+    }
+    let slot_noise = slot_obj
         .and_then(|s| get_prop(scope, s, "_noise"))
         .filter(|v| !v.is_undefined())
         .and_then(|v| v.number_value(scope));
@@ -1001,6 +1010,8 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     let Some(slot) = install_perf_entries(scope, global) else {
         return;
     };
+    let pk = priv_sym(scope, "diting:perf_slot");
+    let _ = global.set_private(scope, pk, slot);
     let Some(st) = read_st(scope, global, slot) else {
         return;
     };
@@ -1111,6 +1122,41 @@ pub(crate) fn has_lifecycle_flag(
     global
         .get_private(scope, sym)
         .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(super) fn create_iframe_performance<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pk = priv_sym(scope, "diting:perf_slot");
+    let slot = global.get_private(scope, pk)?;
+    let st = read_st(scope, global, slot)?;
+    let ctor = get_prop(scope, global, "Performance")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let tv = v8::Boolean::new(scope, true);
+    st.set_index(scope, ST_PERF_INIT, tv.into());
+    let inst = ctor.new_instance(scope, &[]);
+    let fv = v8::Boolean::new(scope, false);
+    st.set_index(scope, ST_PERF_INIT, fv.into());
+    let perf = inst?;
+    let clock_ms = get_prop(scope, global, "_OPS")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or_else(|| now_epoch_ms(scope, global));
+    if let Some(ps) = perf_slot(scope, global, perf) {
+        let to_v = v8::Number::new(scope, clock_ms);
+        let zero = v8::Number::new(scope, 0.0);
+        set_prop(scope, ps, "_timeOrigin", to_v.into());
+        set_prop(scope, ps, "_noise", zero.into());
+        if let Some(timing) =
+            get_prop(scope, ps, "_timing").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            set_prop(scope, timing, "navigationStart", to_v.into());
+        }
+    }
+    Some(perf)
 }
 
 pub(crate) fn take_lifecycle_flag(

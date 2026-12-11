@@ -45,6 +45,7 @@ pub(super) fn op_csp_allows_url(
         "script-dynamic" => csp.allows_dynamic_script(doc_url.as_ref(), &target, nonce_opt),
         "style" => csp.allows_external_style(doc_url.as_ref(), &target, nonce_opt),
         "connect" => csp.allows_connect(doc_url.as_ref(), &target),
+        "worker" => csp.allows_worker(doc_url.as_ref(), &target),
         _ => true,
     }
 }
@@ -68,6 +69,41 @@ pub(super) fn op_csp_allows_inline(
         "style" => csp.allows_inline_style(&source, nonce_opt),
         _ => true,
     }
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_csp_check_policy(
+    #[string] policy_header: String,
+    #[string] base_url: String,
+    #[string] kind: String,
+    #[string] target_url: String,
+) -> String {
+    if policy_header.trim().is_empty() {
+        return String::new();
+    }
+    let Ok(target) = Url::parse(&target_url) else {
+        return String::new();
+    };
+    let doc_url = Url::parse(&base_url).ok();
+    let mut csp = CspPolicyList::default();
+    csp.add_header_value(&policy_header);
+    let violations = csp.check_policy_violations(doc_url.as_ref(), &kind, &target);
+    if violations.is_empty() {
+        return String::new();
+    }
+    let items: Vec<serde_json::Value> = violations
+        .into_iter()
+        .map(|v| {
+            serde_json::json!({
+                "effectiveDirective": v.effective_directive,
+                "violatedDirective": v.violated_directive,
+                "originalPolicy": v.original_policy,
+                "reportTo": v.report_to.unwrap_or_default(),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
 }
 
 #[diting_op]

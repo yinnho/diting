@@ -5,8 +5,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::finalize_window::{make_native_fn, RawCb};
 use super::xhr_d1n::{
     date_now, decode_body_with_charset, fire_xhr_event, fire_xhr_progress_event, header_ci,
-    lift_slot, perf_now, read_wm, set_ready_state, set_xhr_response_value, throw_dom_exception,
-    xhr_bag,
+    lift_slot, perf_now, read_wm, set_ready_state, throw_dom_exception, xhr_bag,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -526,7 +525,19 @@ pub(super) fn apply_local_xhr(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|u| get_prop(scope, u, "buffer"))
         .unwrap_or_else(|| bytes.into());
-    set_xhr_response_value(scope, global, xhr, xs, text, buf, bytes.into());
+    set_xhr_response_value(
+        scope,
+        global,
+        xhr,
+        xs,
+        Some(bag),
+        XhrResponseData {
+            text,
+            buf,
+            blob_part: bytes.into(),
+            content_type: &ctype,
+        },
+    );
     if is_async {
         set_ready_state(scope, global, xhr, 4);
         fire_xhr_event(scope, global, xhr, "load");
@@ -791,7 +802,19 @@ pub(super) fn send_sync_xhr(
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         .and_then(|u| get_prop(tc, u, "buffer"))
                         .unwrap_or_else(|| bo.into());
-                    set_xhr_response_value(tc, global, xhr, xs, text, buf, bo.into());
+                    set_xhr_response_value(
+                        tc,
+                        global,
+                        xhr,
+                        xs,
+                        Some(bag),
+                        XhrResponseData {
+                            text,
+                            buf,
+                            blob_part: bo.into(),
+                            content_type: &ct,
+                        },
+                    );
                     sync_loaded = get_prop(tc, bo, "byteLength")
                         .and_then(|v| v.number_value(tc))
                         .unwrap_or(0.0);
@@ -882,6 +905,8 @@ pub(super) fn attach_xhr_worker_opts(
         }
         set_prop(scope, cloned_hdrs, "__diting_worker_wid", wid);
         set_prop(scope, opts, "headers", cloned_hdrs.into());
+        let tv = v8::Boolean::new(scope, true);
+        set_prop(scope, opts, "__diting_skip_doc_csp", tv.into());
     }
     if let Some(ac_ctor) = get_prop(scope, global, "AbortController")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -1225,6 +1250,83 @@ pub(super) fn format_all_response_headers(
         s.push_str("\r\n");
     }
     s
+}
+
+pub(super) struct XhrResponseData<'s, 'a> {
+    pub(super) text: Local<'s, v8::String>,
+    pub(super) buf: Local<'s, v8::Value>,
+    pub(super) blob_part: Local<'s, v8::Value>,
+    pub(super) content_type: &'a str,
+}
+
+pub(super) fn set_xhr_response_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    xs: Local<'_, v8::Object>,
+    bag: Option<Local<'_, v8::Object>>,
+    data: XhrResponseData<'_, '_>,
+) {
+    let rtype = get_prop(scope, xhr, "responseType")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    match rtype.as_str() {
+        "json" => {
+            let parsed = {
+                v8::tc_scope!(let tc, scope);
+                v8::json::parse(tc, data.text)
+            };
+            let val: Local<v8::Value> = parsed.unwrap_or_else(|| v8::null(scope).into());
+            set_prop(scope, xs, "response", val);
+        }
+        "arraybuffer" => {
+            set_prop(scope, xs, "response", data.buf);
+        }
+        "blob" => {
+            if let Some(b) = make_xhr_response_blob(
+                scope,
+                global,
+                bag,
+                data.blob_part,
+                data.content_type,
+            ) {
+                set_prop(scope, xs, "response", b);
+            } else {
+                set_prop(scope, xs, "response", data.text.into());
+            }
+        }
+        _ => {
+            set_prop(scope, xs, "response", data.text.into());
+        }
+    }
+}
+
+fn make_xhr_response_blob<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    bag: Option<Local<'_, v8::Object>>,
+    blob_part: Local<'_, v8::Value>,
+    content_type: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let ctor =
+        get_prop(scope, global, "Blob").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let arr = v8::Array::new(scope, 1);
+    arr.set_index(scope, 0, blob_part);
+    let override_mime = bag
+        .and_then(|b| get_prop(scope, b, "overrideMime"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.trim().is_empty());
+    let eff_ct = override_mime.as_deref().unwrap_or(content_type).trim();
+    if eff_ct.is_empty() {
+        ctor.new_instance(scope, &[arr.into()]).map(Into::into)
+    } else {
+        let opts = v8::Object::new(scope);
+        let tv = v8_str(scope, eff_ct);
+        set_prop(scope, opts, "type", tv.into());
+        ctor.new_instance(scope, &[arr.into(), opts.into()])
+            .map(Into::into)
+    }
 }
 
 pub(super) fn extract_charset(ct: &str) -> String {

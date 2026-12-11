@@ -742,6 +742,9 @@ unsafe extern "C" fn cb_record_fetch_timing(info: *const FunctionCallbackInfo) {
     } else {
         "fetch".to_string()
     };
+    if init_s == "__skip__" {
+        return;
+    }
     let parsed = Local::<v8::Object>::try_from(args.get(3)).ok();
     let opts = Local::<v8::Object>::try_from(args.get(4)).ok();
     let now = call_method(scope, perf, "now", &[])
@@ -831,6 +834,66 @@ unsafe extern "C" fn cb_record_fetch_timing(info: *const FunctionCallbackInfo) {
         }
     }
     let _ = call_method(scope, perf, "_recordResource", &[o.into()]);
+}
+
+pub(super) fn http_reason_phrase(status: i32) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        418 => "I'm a teapot",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+pub(super) fn resolve_fetch_status_text<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parsed: Local<'_, v8::Object>,
+    is_null_filtered: bool,
+    status: i32,
+) -> Local<'s, v8::Value> {
+    if is_null_filtered || status == 0 {
+        return v8_str(scope, "").into();
+    }
+    if let Some(s) = get_prop(scope, parsed, "status_text")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+    {
+        return v8_str(scope, &s).into();
+    }
+    v8_str(scope, http_reason_phrase(status)).into()
 }
 
 pub fn install_fetch_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

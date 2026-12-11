@@ -727,17 +727,20 @@ pub(super) fn context_partition_key(
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(1)
         } else {
-            let seq = get_prop(scope, global, "__ditingOpaqueCtxSeq")
+            let seq_pk = v8::String::new_from_one_byte(
+                scope,
+                b"diting:opaque_ctx_seq",
+                v8::NewStringType::Internalized,
+            )
+            .unwrap();
+            let seq_priv = v8::Private::for_api(scope, Some(seq_pk));
+            let seq = global
+                .get_private(scope, seq_priv)
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0)
                 + 1;
             let sv = v8::Integer::new(scope, seq);
-            super::dom_shims_d1c::install_hidden_val(
-                scope,
-                global,
-                "__ditingOpaqueCtxSeq",
-                sv.into(),
-            );
+            let _ = global.set_private(scope, seq_priv, sv.into());
             let _ = win.set_private(scope, priv_k, sv.into());
             seq
         };
@@ -877,6 +880,7 @@ fn sw_make_scope<'s>(
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
     set_prop(scope, inst, "_et", et.into());
+    super::worker_csp_d1m::install_worker_csp_checker(scope, global, wscope, inst, Some(et));
     let f_add = mk_fn(scope, cb_sw_scope_add, "addEventListener", 2, et.into());
     let f_rem = mk_fn(
         scope,
@@ -1127,6 +1131,7 @@ unsafe extern "C" fn cb_sw_then_preload(info: *const FunctionCallbackInfo) {
     let Ok(res) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
+    super::worker_csp_d1m::copy_response_policy_meta(scope, res, inst);
     let Some(shim) =
         get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -1415,7 +1420,13 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         set_prop(scope, inst, "credentials", cr_v.into());
         let _ = map.set(scope, key_v.into(), inst.into());
 
-        if let Some(p1) = call_global(scope, global, "_workerSourceFor", &[abs_v.into()])
+        let src_opts = v8::Object::new(scope);
+        let st_v = v8::Boolean::new(scope, true);
+        set_prop(scope, src_opts, "workerType", ty_v.into());
+        set_prop(scope, src_opts, "credentials", cr_v.into());
+        set_prop(scope, src_opts, "skipTiming", st_v.into());
+        if let Some(p1) =
+            call_global(scope, global, "_workerSourceFor", &[abs_v.into(), src_opts.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let f1 = mk_fn(scope, cb_sw_then_preload, "", 1, inst.into());

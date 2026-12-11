@@ -125,10 +125,10 @@ async fn knife56_wrong_prototype_levels_fold_to_chrome() {
 /// M4 刀56 behavior: delivery through the native core — a BroadcastChannel
 /// message reaches BOTH the onmessage handler and an addEventListener
 /// listener exactly once each, as a REAL MessageEvent with the right
-/// target; a MessagePort 'message' listener alone starts the port; a
-/// MediaQueryList change fires its native listener and onchange in one
-/// flush. These pin the event_hooks-registered path (listener-visible
-/// liveness) that replaced the hand-rolled registries.
+/// target; a MessagePort 'message' listener keeps messages buffered until
+/// start() flushes them; a MediaQueryList change fires its native listener
+/// and onchange in one flush. These pin the event_hooks-registered path
+/// (listener-visible liveness) that replaced the hand-rolled registries.
 #[tokio::test(flavor = "current_thread")]
 async fn knife56_native_core_delivery_single_fire() {
     let mut rt = setup_runtime("<html><body></body></html>");
@@ -143,11 +143,12 @@ async fn knife56_native_core_delivery_single_fire() {
   a.postMessage({ v: 7 });
   window.__k56.bcDone = () => [on, ls, isME, data, tgt].join('|');
   const mc = new MessageChannel();
-  let n = 0;
+  let n = 0, beforeStart = -1;
   mc.port1.addEventListener('message', () => n++);
   mc.port2.postMessage(1);
   mc.port2.postMessage(2);
-  window.__k56.portCount = () => n;
+  Promise.resolve().then(() => { beforeStart = n; mc.port1.start(); });
+  window.__k56.portCount = () => beforeStart + '|' + n;
   const mq = matchMedia('(min-width: 500px)');
   let mls = 0, mon = 0;
   mq.addEventListener('change', () => mls++);
@@ -176,9 +177,9 @@ async fn knife56_native_core_delivery_single_fire() {
         "BroadcastChannel delivery changed"
     );
     assert_eq!(
-        v["port"].as_i64().unwrap(),
-        2,
-        "listener-only MessagePort did not start/deliver"
+        v["port"].as_str().unwrap(),
+        "0|2",
+        "MessagePort did not buffer until start() and deliver"
     );
     assert!(
         v["mql"].as_str().unwrap().starts_with("true|true"),

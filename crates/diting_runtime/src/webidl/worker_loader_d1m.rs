@@ -110,17 +110,41 @@ pub(super) fn worker_source_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     url_val: Local<'s, v8::Value>,
+    opts_val: Option<Local<'s, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
     let null_v: Local<v8::Value> = v8::null(scope).into();
     if url_val.is_null_or_undefined() {
         let r = make_source_res(scope, null_v, null_v, null_v);
         return promise_resolve(scope, global, r.into());
     }
+    let opts_obj = opts_val.and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let worker_type = opts_obj
+        .and_then(|o| get_prop(scope, o, "workerType"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "classic".to_string());
+    let credentials = opts_obj
+        .and_then(|o| get_prop(scope, o, "credentials"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "same-origin".to_string());
+    let skip_timing = opts_obj
+        .and_then(|o| get_prop(scope, o, "skipTiming"))
+        .is_some_and(|v| v.boolean_value(scope));
     let url_js = url_val.to_string(scope)?;
     let url = url_js.to_rust_string_lossy(scope);
     let (caller_origin, _) = super::clone_worker_d1h::context_partition_key(scope, global);
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("blob:") {
+        if !super::worker_csp_d1m::check_doc_worker_csp(scope, global, &url) {
+            let msg = v8_str(
+                scope,
+                "Refused to create a worker because it violates Content Security Policy",
+            );
+            let err = v8::Exception::error(scope, msg);
+            let r = make_source_res(scope, null_v, null_v, err);
+            return promise_resolve(scope, global, r.into());
+        }
         let blob_inner = &url[5..];
         let blob_origin = if blob_inner.starts_with("null/") {
             "null".to_string()
@@ -197,6 +221,15 @@ pub(super) fn worker_source_for<'s>(
     };
 
     let abs_low = abs.to_ascii_lowercase();
+    if !super::worker_csp_d1m::check_doc_worker_csp(scope, global, &abs) {
+        let msg = v8_str(
+            scope,
+            "Refused to create a worker because it violates Content Security Policy",
+        );
+        let err = v8::Exception::error(scope, msg);
+        let r = make_source_res(scope, null_v, null_v, err);
+        return promise_resolve(scope, global, r.into());
+    }
     if abs_low.starts_with("data:") {
         let av = v8_str(scope, &abs);
         let decoded = {
@@ -226,13 +259,37 @@ pub(super) fn worker_source_for<'s>(
         let init_o = v8::Object::new(scope);
         let same_orig_s = v8_str(scope, "same-origin");
         set_prop(scope, init_o, "mode", same_orig_s.into());
+        // HTML §10.2.6.4: module workers use WorkerOptions.credentials; classic
+        // worker top-level fetches always use "same-origin".
+        let eff_creds = if worker_type == "module" {
+            credentials.as_str()
+        } else {
+            "same-origin"
+        };
+        let creds_v = v8_str(scope, eff_creds);
+        set_prop(scope, init_o, "credentials", creds_v.into());
+        let tv = v8::Boolean::new(scope, true);
+        set_prop(scope, init_o, "__diting_skip_doc_csp", tv.into());
         let hdrs_o = v8::Object::new(scope);
         let script_rt = v8_str(scope, "Script");
         set_prop(scope, hdrs_o, "__diting_resource_type", script_rt.into());
         set_prop(scope, init_o, "headers", hdrs_o.into());
-        if let Some(fp) = call_global(scope, global, "fetch", &[av.into(), init_o.into()]) {
+        let prev_hint = if skip_timing {
+            let p = get_prop(scope, global, "_initiatorHint")
+                .unwrap_or_else(|| v8::null(scope).into());
+            let sk = v8_str(scope, "__skip__");
+            set_prop(scope, global, "_initiatorHint", sk.into());
+            Some(p)
+        } else {
+            None
+        };
+        let fp_opt = call_global(scope, global, "fetch", &[av.into(), init_o.into()]);
+        if let Some(prev) = prev_hint {
+            set_prop(scope, global, "_initiatorHint", prev);
+        }
+        if let Some(fp) = fp_opt {
             if let Ok(fpo) = Local::<v8::Object>::try_from(fp) {
-                let res_box = v8::Array::new(scope, 2);
+                let res_box = v8::Array::new(scope, 7);
                 res_box.set_index(scope, 0, av.into());
                 let f_text = mk_step_fn(scope, cb_async_step, "", 1, 1, res_box.into());
                 let f_ok = mk_step_fn(scope, cb_async_step, "", 1, 2, res_box.into());
@@ -511,7 +568,8 @@ pub(super) unsafe extern "C" fn cb_worker_helper(info: *const FunctionCallbackIn
 
     match op {
         0 => {
-            if let Some(p) = worker_source_for(scope, global, args.get(0)) {
+            let opts_arg = (args.length() >= 2).then(|| args.get(1));
+            if let Some(p) = worker_source_for(scope, global, args.get(0), opts_arg) {
                 rv.set(p);
             }
         }
@@ -614,8 +672,12 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                     }
                 }
                 if let Ok(res_box) = Local::<v8::Array>::try_from(payload) {
-                    if let Some(r_url) = get_prop(scope, r, "url")
+                    if let Some(r_url) = get_prop(scope, r, "__diting_raw_url")
                         .filter(|v| v.is_string() && v.boolean_value(scope))
+                        .or_else(|| {
+                            get_prop(scope, r, "url")
+                                .filter(|v| v.is_string() && v.boolean_value(scope))
+                        })
                     {
                         let req_u = res_box
                             .get_index(scope, 0)
@@ -631,11 +693,20 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                     if let Some(hdrs) = get_prop(scope, r, "headers")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
-                        let ctk = v8_str(scope, "content-type");
-                        if let Some(ct) =
-                            call_method(scope, hdrs, "get", &[ctk.into()]).filter(|v| v.is_string())
-                        {
-                            res_box.set_index(scope, 1, ct);
+                        for (idx, hname) in [
+                            (1u32, "content-type"),
+                            (2, "content-security-policy"),
+                            (3, "content-security-policy-report-only"),
+                            (4, "reporting-endpoints"),
+                            (5, "report-to"),
+                            (6, "referrer-policy"),
+                        ] {
+                            let hk = v8_str(scope, hname);
+                            if let Some(hv) = call_method(scope, hdrs, "get", &[hk.into()])
+                                .filter(|v| v.is_string())
+                            {
+                                res_box.set_index(scope, idx, hv);
+                            }
                         }
                     }
                 }
@@ -645,17 +716,25 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
             }
         }
         2 => {
-            let (fu, ct_opt) = if let Ok(res_box) = Local::<v8::Array>::try_from(payload) {
-                (
-                    res_box.get_index(scope, 0).unwrap_or(null_v),
-                    res_box.get_index(scope, 1).filter(|v| v.is_string()),
-                )
+            let (fu, res_box_opt) = if let Ok(res_box) = Local::<v8::Array>::try_from(payload) {
+                (res_box.get_index(scope, 0).unwrap_or(null_v), Some(res_box))
             } else {
                 (payload, None)
             };
             let r = make_source_res(scope, args.get(0), fu, null_v);
-            if let Some(ct) = ct_opt {
-                set_prop(scope, r, "contentType", ct);
+            if let Some(rb) = res_box_opt {
+                for (idx, prop_name) in [
+                    (1u32, "contentType"),
+                    (2, "csp"),
+                    (3, "cspReportOnly"),
+                    (4, "reportingEndpoints"),
+                    (5, "reportTo"),
+                    (6, "referrerPolicy"),
+                ] {
+                    if let Some(v) = rb.get_index(scope, idx).filter(|v| v.is_string()) {
+                        set_prop(scope, r, prop_name, v);
+                    }
+                }
             }
             rv.set(r.into());
         }
@@ -865,6 +944,7 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 return;
             };
             if let Ok(res) = Local::<v8::Object>::try_from(args.get(0)) {
+                super::worker_csp_d1m::copy_response_policy_meta(scope, res, worker);
                 if let Some(fu) = get_prop(scope, res, "fetchUrl") {
                     if fu.boolean_value(scope) {
                         set_prop(scope, worker, "_url", fu);

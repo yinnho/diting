@@ -574,9 +574,9 @@ async fn shared_worker_distinct_names_are_distinct_instances() {
     assert_eq!(result.value.unwrap(), serde_json::json!([1, 1]));
 }
 
-// MessagePort was a no-op stub too: a listener registered through
-// addEventListener never heard anything. Delivery starts on start() (or on
-// the first listener), and messages posted before that are buffered.
+// MessagePort queues messages until start() or an onmessage setter enables
+// delivery; addEventListener('message') alone leaves the port unstarted per
+// HTML §9.4.2, and start() flushes buffered messages to listeners.
 #[tokio::test(flavor = "current_thread")]
 async fn message_port_buffers_until_start_and_supports_listeners() {
     let mut rt = setup_runtime("<html><body></body></html>");
@@ -588,11 +588,16 @@ async fn message_port_buffers_until_start_and_supports_listeners() {
                     ch.port2.addEventListener('message', e => got.push(e.data));
                     ch.port1.postMessage('one');
                     ch.port1.postMessage('two');
-                    setTimeout(() => resolve([
-                        got,
-                        ch.port1 instanceof MessagePort,
-                        ch.port2 instanceof MessagePort,
-                    ]), 50);
+                    setTimeout(() => {
+                        const beforeStart = got.slice();
+                        ch.port2.start();
+                        setTimeout(() => resolve([
+                            beforeStart,
+                            got,
+                            ch.port1 instanceof MessagePort,
+                            ch.port2 instanceof MessagePort,
+                        ]), 50);
+                    }, 30);
                 })"#,
             true,
             true,
@@ -601,7 +606,7 @@ async fn message_port_buffers_until_start_and_supports_listeners() {
         .unwrap();
     assert_eq!(
         result.value.unwrap(),
-        serde_json::json!([["one", "two"], true, true])
+        serde_json::json!([[], ["one", "two"], true, true])
     );
 }
 

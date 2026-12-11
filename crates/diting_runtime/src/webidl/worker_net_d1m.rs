@@ -29,6 +29,7 @@ pub(super) fn attach_worker_network_wrappers(
                 const origFetch = surf.fetch || globalThis.fetch;
                 const OrigRequest = surf.Request || globalThis.Request;
                 const OrigXHR = surf.XMLHttpRequest || globalThis.XMLHttpRequest;
+                const OrigWS = surf.WebSocket || globalThis.WebSocket;
                 const OrigWorker = surf.Worker || globalThis.Worker;
                 const OrigMC = surf.MessageChannel || globalThis.MessageChannel;
                 const HeadersCtor = surf.Headers || globalThis.Headers;
@@ -78,6 +79,13 @@ pub(super) fn attach_worker_network_wrappers(
                             }
                         }
                         const next = init ? Object.assign({}, init) : {};
+                        next.__diting_skip_doc_csp = true;
+                        const targetUrlStr = isReq ? String(input.url || '') : String(target || '');
+                        if (typeof surf.__diting_checkWorkerCsp === 'function' && targetUrlStr) {
+                            if (!surf.__diting_checkWorkerCsp('connect', targetUrlStr)) {
+                                return Promise.reject(new TypeError('Failed to fetch: Refused to connect because it violates Content Security Policy'));
+                            }
+                        }
                         const wbNow = workerBase();
                         const isOpaqueDataOrigin = !!(wbNow && /^data:/i.test(String(wbNow)));
                         if (wid || isOpaqueDataOrigin) {
@@ -98,9 +106,105 @@ pub(super) fn attach_worker_network_wrappers(
                     };
                 }
                 if (typeof OrigXHR === 'function') {
+                    const OrigXHRET = surf.XMLHttpRequestEventTarget || globalThis.XMLHttpRequestEventTarget;
+                    const workerXHRProto = Object.create((OrigXHRET && OrigXHRET.prototype) || Object.prototype);
+                    if (OrigXHR.prototype) {
+                        for (const key of Reflect.ownKeys(OrigXHR.prototype)) {
+                            if (key === 'responseXML' || key === 'constructor') continue;
+                            const desc = Object.getOwnPropertyDescriptor(OrigXHR.prototype, key);
+                            if (desc) {
+                                try {
+                                    Object.defineProperty(workerXHRProto, key, Object.assign({}, desc, { configurable: true }));
+                                } catch (_) {}
+                            }
+                        }
+                    }
                     const origOpen = OrigXHR.prototype && OrigXHR.prototype.open;
+                    const origSend = OrigXHR.prototype && OrigXHR.prototype.send;
+                    const origRtDesc = OrigXHR.prototype && Object.getOwnPropertyDescriptor(OrigXHR.prototype, 'responseText');
+                    const origTypeDesc = OrigXHR.prototype && Object.getOwnPropertyDescriptor(OrigXHR.prototype, 'responseType');
+                    if (typeof origOpen === 'function') {
+                        try {
+                            Object.defineProperty(workerXHRProto, 'open', {
+                                configurable: true,
+                                writable: true,
+                                enumerable: true,
+                                value: function open(method, url) {
+                                    const args = Array.prototype.slice.call(arguments);
+                                    if (args.length >= 2) {
+                                        args[1] = resolveAgainstWorker(args[1]);
+                                        this.__diting_xhrUrl = args[1];
+                                        this.__diting_xhrAsync = args.length < 3 ? true : Boolean(args[2]);
+                                    }
+                                    return origOpen.apply(this, args);
+                                },
+                            });
+                        } catch (_) {}
+                    }
+                    if (typeof origSend === 'function') {
+                        try {
+                            Object.defineProperty(workerXHRProto, 'send', {
+                                configurable: true,
+                                writable: true,
+                                enumerable: true,
+                                value: function send(body) {
+                                    const u = this.__diting_xhrUrl;
+                                    if (u && typeof surf.__diting_checkWorkerCsp === 'function') {
+                                        if (!surf.__diting_checkWorkerCsp('connect', u)) {
+                                            if (this.__diting_xhrAsync === false) {
+                                                throw new DOMException('Failed to execute \'send\' on \'XMLHttpRequest\': Refused to connect because it violates Content Security Policy', 'NetworkError');
+                                            }
+                                            const selfXhr = this;
+                                            setTimeout(function () {
+                                                try {
+                                                    selfXhr.dispatchEvent(new Event('error'));
+                                                    selfXhr.dispatchEvent(new Event('loadend'));
+                                                } catch (_) {}
+                                            }, 0);
+                                            return;
+                                        }
+                                    }
+                                    return origSend.apply(this, arguments);
+                                },
+                            });
+                        } catch (_) {}
+                    }
+                    if (origRtDesc && typeof origRtDesc.get === 'function') {
+                        try {
+                            Object.defineProperty(workerXHRProto, 'responseText', {
+                                configurable: true,
+                                enumerable: true,
+                                get: function responseText() {
+                                    const rt = this.responseType;
+                                    if (rt !== '' && rt !== 'text') {
+                                        throw new DOMException(
+                                            "Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text'.",
+                                            'InvalidStateError',
+                                        );
+                                    }
+                                    return origRtDesc.get.call(this);
+                                },
+                            });
+                        } catch (_) {}
+                    }
+                    if (origTypeDesc && typeof origTypeDesc.get === 'function' && typeof origTypeDesc.set === 'function') {
+                        try {
+                            Object.defineProperty(workerXHRProto, 'responseType', {
+                                configurable: true,
+                                enumerable: true,
+                                get: function responseType() {
+                                    return origTypeDesc.get.call(this);
+                                },
+                                set: function responseType(val) {
+                                    if (String(val) === 'document') return;
+                                    origTypeDesc.set.call(this, val);
+                                },
+                            });
+                        } catch (_) {}
+                    }
                     const WorkerXMLHttpRequest = ({ XMLHttpRequest: function() {
-                        const xhr = Reflect.construct(OrigXHR, arguments, new.target || OrigXHR);
+                        if (!new.target) return OrigXHR.apply(this, arguments);
+                        const xhr = Reflect.construct(OrigXHR, arguments, new.target);
                         if (wid) {
                             try {
                                 Object.defineProperty(xhr, '__diting_worker_wid', { value: wid, configurable: true });
@@ -108,26 +212,53 @@ pub(super) fn attach_worker_network_wrappers(
                                 xhr.__diting_worker_wid = wid;
                             }
                         }
-                        if (typeof origOpen === 'function') {
-                            try {
-                                Object.defineProperty(xhr, 'open', {
-                                    configurable: true,
-                                    writable: true,
-                                    value: function open(method, url) {
-                                        const args = Array.prototype.slice.call(arguments);
-                                        if (args.length >= 2) {
-                                            args[1] = resolveAgainstWorker(args[1]);
-                                        }
-                                        return origOpen.apply(this, args);
-                                    },
-                                });
-                            } catch (_) {}
-                        }
                         return xhr;
                     }}).XMLHttpRequest;
-                    Object.defineProperty(WorkerXMLHttpRequest, 'prototype', { value: OrigXHR.prototype, writable: false, enumerable: false, configurable: false });
+                    try {
+                        Object.defineProperty(workerXHRProto, 'constructor', {
+                            value: WorkerXMLHttpRequest,
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        });
+                    } catch (_) {}
+                    Object.defineProperty(WorkerXMLHttpRequest, 'prototype', { value: workerXHRProto, writable: false, enumerable: false, configurable: false });
                     try { Object.setPrototypeOf(WorkerXMLHttpRequest, OrigXHR); } catch (_) {}
                     surf.XMLHttpRequest = WorkerXMLHttpRequest;
+                }
+                if (typeof OrigWS === 'function') {
+                    const WorkerWebSocket = ({ WebSocket: function(url, protocols) {
+                        if (!new.target) return OrigWS.apply(this, arguments);
+                        const args = Array.prototype.slice.call(arguments);
+                        if (args.length >= 1) {
+                            let resolved = resolveAgainstWorker(args[0]);
+                            if (typeof resolved === 'string') {
+                                if (/^http:/i.test(resolved)) resolved = 'ws:' + resolved.slice(5);
+                                else if (/^https:/i.test(resolved)) resolved = 'wss:' + resolved.slice(6);
+                            }
+                            args[0] = resolved;
+                            if (typeof surf.__diting_checkWorkerCsp === 'function') {
+                                if (!surf.__diting_checkWorkerCsp('connect', resolved)) {
+                                    throw new DOMException("Refused to connect to '" + resolved + "' because it violates Content Security Policy.", 'SecurityError');
+                                }
+                            }
+                        }
+                        const ws = Reflect.construct(OrigWS, args, new.target);
+                        try {
+                            Object.defineProperty(ws, '__diting_worker_ws', { value: true, configurable: true });
+                        } catch (_) {
+                            ws.__diting_worker_ws = true;
+                        }
+                        return ws;
+                    }}).WebSocket;
+                    Object.defineProperty(WorkerWebSocket, 'prototype', { value: OrigWS.prototype, writable: false, enumerable: false, configurable: false });
+                    for (const c of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) {
+                        if (c in OrigWS) {
+                            try { Object.defineProperty(WorkerWebSocket, c, { value: OrigWS[c], enumerable: true }); } catch (_) {}
+                        }
+                    }
+                    try { Object.setPrototypeOf(WorkerWebSocket, OrigWS); } catch (_) {}
+                    surf.WebSocket = WorkerWebSocket;
                 }
                 if (typeof OrigWorker === 'function') {
                     const WorkerNested = ({ Worker: function(url, options) {

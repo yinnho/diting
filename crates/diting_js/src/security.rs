@@ -542,11 +542,22 @@ fn directive_allows_external(
 #[derive(Debug, Clone, Default)]
 pub struct CspPolicy {
     directives: HashMap<String, Vec<SourceExpr>>,
+    raw_policy: String,
+    report_to: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CspViolation {
+    pub effective_directive: String,
+    pub violated_directive: String,
+    pub original_policy: String,
+    pub report_to: Option<String>,
 }
 
 impl CspPolicy {
     pub fn parse(serialized: &str, via_meta: bool) -> Option<Self> {
         let mut directives = HashMap::new();
+        let mut report_to = None;
         for raw_dir in serialized.split(';') {
             let trimmed = raw_dir.trim();
             if trimmed.is_empty() {
@@ -571,10 +582,19 @@ impl CspPolicy {
             if directives.contains_key(&name) {
                 continue;
             }
+            if name == "report-to" {
+                report_to = tokens.next().map(|s| s.to_string());
+                directives.insert(name, Vec::new());
+                continue;
+            }
             let exprs: Vec<SourceExpr> = tokens.filter_map(parse_source_expr).collect();
             directives.insert(name, exprs);
         }
-        (!directives.is_empty()).then_some(Self { directives })
+        (!directives.is_empty()).then_some(Self {
+            directives,
+            raw_policy: serialized.trim().to_string(),
+            report_to,
+        })
     }
 
     fn effective(&self, chain: &[&str]) -> Option<&[SourceExpr]> {
@@ -584,6 +604,30 @@ impl CspPolicy {
             }
         }
         None
+    }
+
+    fn effective_named(&self, chain: &[&str]) -> Option<(&'static str, &[SourceExpr])> {
+        for &name in chain {
+            if let Some(v) = self.directives.get(name) {
+                // Return the static name from `chain`? Use matching static slice below.
+                return Some((static_dir_name(name), v.as_slice()));
+            }
+        }
+        None
+    }
+}
+
+fn static_dir_name(name: &str) -> &'static str {
+    match name {
+        "connect-src" => "connect-src",
+        "script-src-elem" => "script-src-elem",
+        "script-src" => "script-src",
+        "worker-src" => "worker-src",
+        "child-src" => "child-src",
+        "style-src-elem" => "style-src-elem",
+        "style-src" => "style-src",
+        "default-src" => "default-src",
+        _ => "default-src",
     }
 }
 
@@ -700,6 +744,48 @@ impl CspPolicyList {
             Some(srcs) => sources_allow_url(srcs, doc_url, target_url),
             None => true,
         })
+    }
+
+    pub fn allows_worker(&self, doc_url: Option<&Url>, worker_url: &Url) -> bool {
+        const CHAIN: &[&str] = &["worker-src", "child-src", "script-src", "default-src"];
+        self.policies.iter().all(|p| match p.effective(CHAIN) {
+            Some(srcs) => sources_allow_url(srcs, doc_url, worker_url),
+            None => true,
+        })
+    }
+
+    pub fn check_policy_violations(
+        &self,
+        doc_url: Option<&Url>,
+        kind: &str,
+        target_url: &Url,
+    ) -> Vec<CspViolation> {
+        let (eff_name, chain): (&str, &[&str]) = match kind {
+            "connect" => ("connect-src", &["connect-src", "default-src"]),
+            "script-elem" => (
+                "script-src-elem",
+                &["script-src-elem", "script-src", "default-src"],
+            ),
+            "worker" => (
+                "worker-src",
+                &["worker-src", "child-src", "script-src", "default-src"],
+            ),
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for p in &self.policies {
+            if let Some((violated_dir, srcs)) = p.effective_named(chain) {
+                if !sources_allow_url(srcs, doc_url, target_url) {
+                    out.push(CspViolation {
+                        effective_directive: eff_name.to_string(),
+                        violated_directive: violated_dir.to_string(),
+                        original_policy: p.raw_policy.clone(),
+                        report_to: p.report_to.clone(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Check `frame-ancestors` (NO fallback to `default-src`).

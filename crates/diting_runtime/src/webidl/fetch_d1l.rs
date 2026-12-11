@@ -985,31 +985,38 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                     .into()
             };
             let rtv = v8_str(scope, resp_type);
-            let final_url: Local<v8::Value> = if resp_type == "opaque" {
-                empty_s.into()
-            } else {
-                let raw_u = if resp_type == "opaqueredirect" {
-                    get_prop(scope, parsed, "url")
-                        .filter(|v| v.boolean_value(scope))
-                        .unwrap_or(uv)
-                        .to_rust_string_lossy(scope)
+            let (final_url, raw_url_opt): (Local<v8::Value>, Option<String>) =
+                if resp_type == "opaque" {
+                    (empty_s.into(), None)
                 } else {
-                    get_prop(scope, parsed, "final_url")
-                        .filter(|v| v.boolean_value(scope))
-                        .or_else(|| {
-                            get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope))
-                        })
-                        .unwrap_or(uv)
-                        .to_rust_string_lossy(scope)
+                    let raw_u = if resp_type == "opaqueredirect" {
+                        get_prop(scope, parsed, "url")
+                            .filter(|v| v.boolean_value(scope))
+                            .unwrap_or(uv)
+                            .to_rust_string_lossy(scope)
+                    } else {
+                        get_prop(scope, parsed, "final_url")
+                            .filter(|v| v.boolean_value(scope))
+                            .or_else(|| {
+                                get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope))
+                            })
+                            .unwrap_or(uv)
+                            .to_rust_string_lossy(scope)
+                    };
+                    let no_frag = raw_u.split('#').next().unwrap_or(&raw_u);
+                    (v8_str(scope, no_frag).into(), Some(raw_u))
                 };
-                let no_frag = raw_u.split('#').next().unwrap_or(&raw_u);
-                v8_str(scope, no_frag).into()
-            };
             let is_redir = !is_null_filtered
                 && get_prop(scope, parsed, "redirected").is_some_and(|v| v.boolean_value(scope));
             let redir = v8::Boolean::new(scope, is_redir);
+            let status_text_v = super::fetch_helpers_d1j::resolve_fetch_status_text(
+                scope,
+                parsed,
+                is_null_filtered,
+                status,
+            );
             set_prop(scope, opts, "status", st_v);
-            set_prop(scope, opts, "statusText", empty_s.into());
+            set_prop(scope, opts, "statusText", status_text_v);
             set_prop(scope, opts, "headers", hdrs);
             set_prop(scope, opts, "type", rtv.into());
             set_prop(scope, opts, "url", final_url);
@@ -1020,6 +1027,10 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 "__diting_mkResponse",
                 &[resp_body, opts.into()],
             ) {
+                if let (Some(raw_u), Ok(ro)) = (raw_url_opt, Local::<v8::Object>::try_from(resp)) {
+                    let ruv = v8_str(scope, &raw_u);
+                    install_hidden_val(scope, ro, "__diting_raw_url", ruv.into());
+                }
                 rv.set(resp);
             }
         }
@@ -1270,28 +1281,33 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let nv = v8::null(scope);
     set_prop(scope, global, "_initiatorHint", nv.into());
 
-    // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`.
-    if let Some(ops) = fetch_ops(scope, global, slot) {
-        let kind_v = v8_str(scope, "connect");
-        let url_v = v8_str(scope, &url);
-        let emp_v = v8_str(scope, "");
-        if call_method(
-            scope,
-            ops,
-            "op_csp_allows_url",
-            &[kind_v.into(), url_v.into(), emp_v.into()],
-        )
-        .is_some_and(|v| !v.boolean_value(scope))
-        {
-            let m = v8_str(
+    // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`
+    // (worker-originated requests enforce the worker's own response CSP instead).
+    let skip_doc_csp = get_prop(scope, init, "__diting_skip_doc_csp")
+        .is_some_and(|v| v.boolean_value(scope));
+    if !skip_doc_csp {
+        if let Some(ops) = fetch_ops(scope, global, slot) {
+            let kind_v = v8_str(scope, "connect");
+            let url_v = v8_str(scope, &url);
+            let emp_v = v8_str(scope, "");
+            if call_method(
                 scope,
-                "Failed to fetch: Refused to connect because it violates Content Security Policy",
-            );
-            let err = v8::Exception::type_error(scope, m);
-            if let Some(p) = p_reject(scope, global, err) {
-                rv.set(p);
+                ops,
+                "op_csp_allows_url",
+                &[kind_v.into(), url_v.into(), emp_v.into()],
+            )
+            .is_some_and(|v| !v.boolean_value(scope))
+            {
+                let m = v8_str(
+                    scope,
+                    "Failed to fetch: Refused to connect because it violates Content Security Policy",
+                );
+                let err = v8::Exception::type_error(scope, m);
+                if let Some(p) = p_reject(scope, global, err) {
+                    rv.set(p);
+                }
+                return;
             }
-            return;
         }
     }
 

@@ -218,6 +218,7 @@ const SURFACE_COPIES: &[&str] = &[
     "CustomEvent",
     "MessageEvent",
     "ErrorEvent",
+    "SecurityPolicyViolationEvent",
     "CloseEvent",
     "ProgressEvent",
     "PromiseRejectionEvent",

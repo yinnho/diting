@@ -14,8 +14,8 @@ use super::value_families::{build_sub_iface, seal_iface};
 use super::xhr_gate_d1n::{
     abort_xhr_controller, abort_xhr_upload_and_clear, apply_local_xhr, attach_xhr_worker_opts,
     cb_signer_gate_hold, cb_xhr_local_apply, clone_headers_with_ct, dispatch_xhr_upload_events,
-    has_xs_header, prepare_xhr_upload_body, send_sync_xhr, signer_gate_hold,
-    xhr_set_with_credentials,
+    has_xs_header, prepare_xhr_upload_body, send_sync_xhr, set_xhr_response_value,
+    signer_gate_hold, xhr_set_with_credentials, XhrResponseData,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -256,50 +256,6 @@ pub(super) fn decode_body_with_charset<'s>(
         }
     }
     v8_str(scope, "")
-}
-
-pub(super) fn set_xhr_response_value(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    xhr: Local<'_, v8::Object>,
-    xs: Local<'_, v8::Object>,
-    text: Local<'_, v8::String>,
-    buf: Local<'_, v8::Value>,
-    blob_part: Local<'_, v8::Value>,
-) {
-    let rtype = get_prop(scope, xhr, "responseType")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    match rtype.as_str() {
-        "json" => {
-            let parsed = {
-                v8::tc_scope!(let tc, scope);
-                v8::json::parse(tc, text)
-            };
-            let val: Local<v8::Value> = parsed.unwrap_or_else(|| v8::null(scope).into());
-            set_prop(scope, xs, "response", val);
-        }
-        "arraybuffer" => {
-            set_prop(scope, xs, "response", buf);
-        }
-        "blob" => {
-            let blob = get_prop(scope, global, "Blob")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|ctor| {
-                    let arr = v8::Array::new(scope, 1);
-                    arr.set_index(scope, 0, blob_part);
-                    ctor.new_instance(scope, &[arr.into()])
-                });
-            if let Some(b) = blob {
-                set_prop(scope, xs, "response", b.into());
-            } else {
-                set_prop(scope, xs, "response", text.into());
-            }
-        }
-        _ => {
-            set_prop(scope, xs, "response", text.into());
-        }
-    }
 }
 
 pub(super) fn xhr_query_in_doc_charset(
@@ -593,7 +549,19 @@ unsafe extern "C" fn cb_xhr_body_then(info: *const FunctionCallbackInfo) {
     set_prop(scope, xs, "responseText", text.into());
     set_ready_state(scope, global, xhr, 3);
     fire_xhr_event(scope, global, xhr, "progress");
-    set_xhr_response_value(scope, global, xhr, xs, text, body_buf, body_buf);
+    set_xhr_response_value(
+        scope,
+        global,
+        xhr,
+        xs,
+        Some(bag),
+        XhrResponseData {
+            text,
+            buf: body_buf,
+            blob_part: body_buf,
+            content_type: &ctype,
+        },
+    );
     set_ready_state(scope, global, xhr, 4);
     clear_timeout_timer(scope, global, bag);
     fire_xhr_event(scope, global, xhr, "load");
@@ -1028,21 +996,24 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let body = args.get(0);
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
             // CSP3 `connect-src` gate for local `data:`/`blob:` and synchronous XHR
-            // (async `http(s)` XHR delegates to `__ditingFetchShim`, which runs the same check).
-            let csp_blocked = get_prop(scope, global, "_OPS")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|ops| {
-                    let kv = v8_str(scope, "connect");
-                    let uv = v8_str(scope, &url);
-                    let ev = v8_str(scope, "");
-                    call_method(
-                        scope,
-                        ops,
-                        "op_csp_allows_url",
-                        &[kv.into(), uv.into(), ev.into()],
-                    )
-                })
-                .is_some_and(|v| !v.boolean_value(scope));
+            // (worker XHRs enforce the worker's own response CSP instead).
+            let is_worker_xhr_csp = get_prop(scope, this, "__diting_worker_wid")
+                .is_some_and(|v| v.is_string());
+            let csp_blocked = !is_worker_xhr_csp
+                && get_prop(scope, global, "_OPS")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|ops| {
+                        let kv = v8_str(scope, "connect");
+                        let uv = v8_str(scope, &url);
+                        let ev = v8_str(scope, "");
+                        call_method(
+                            scope,
+                            ops,
+                            "op_csp_allows_url",
+                            &[kv.into(), uv.into(), ev.into()],
+                        )
+                    })
+                    .is_some_and(|v| !v.boolean_value(scope));
             let cur_seq = get_prop(scope, bag, "seq")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);

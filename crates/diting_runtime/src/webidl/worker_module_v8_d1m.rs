@@ -87,8 +87,10 @@ pub(super) struct WorkerModuleRealm {
     pub(super) context: v8::Global<v8::Context>,
     pub(super) main_context: v8::Global<v8::Context>,
     pub(super) main_global: v8::Global<v8::Object>,
+    pub(super) owner: v8::Global<v8::Object>,
     pub(super) root_url: String,
     pub(super) credentials: String,
+    pub(super) referrer_policy: String,
     pub(super) modules: Vec<WorkerModEntry>,
     pub(super) by_key: HashMap<(String, RequestedModuleType), usize>,
     pub(super) by_handle: HashMap<v8::Global<v8::Module>, usize>,
@@ -432,7 +434,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         .then(|| resource_name.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
 
-    let (referrer, main_ctx_g, main_global_g, cached_mod) = {
+    let (referrer, main_ctx_g, main_global_g, owner_g, cached_mod) = {
         let borrow = reg.borrow();
         let Some(realm) = borrow.realms.get(&realm_id) else {
             let msg = v8_str(scope, "Worker module realm no longer exists");
@@ -452,6 +454,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             resolved_res,
             realm.main_context.clone(),
             realm.main_global.clone(),
+            realm.owner.clone(),
             cached,
         )
     };
@@ -464,6 +467,32 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             return Some(promise);
         }
     };
+
+    // Enforce worker response CSP (`script-src-elem`) on dynamic import BEFORE
+    // returning cached modules or issuing network fetches.
+    let csp_allowed = {
+        v8::scope!(let hs, scope);
+        let main_ctx = Local::new(hs, &main_ctx_g);
+        let mscope = &mut v8::ContextScope::new(hs, main_ctx);
+        let owner_obj = Local::new(mscope, &owner_g);
+        super::worker_csp_d1m::check_worker_csp_rust(
+            mscope,
+            owner_obj,
+            "script-elem",
+            &resolved_url,
+        )
+    };
+    if !csp_allowed {
+        let msg = v8_str(
+            scope,
+            &format!(
+                "Failed to fetch dynamically imported module '{resolved_url}': Refused to load script because it violates Content Security Policy."
+            ),
+        );
+        let err = v8::Exception::type_error(scope, msg);
+        let _ = resolver.reject(scope, err);
+        return Some(promise);
+    }
 
     if let Some((_, mod_g)) = cached_mod {
         let m = Local::new(scope, mod_g);
@@ -500,8 +529,15 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         let main_ctx = Local::new(hs, main_ctx_g);
         let mscope = &mut v8::ContextScope::new(hs, main_ctx);
         let main_global = Local::new(mscope, main_global_g);
-        let graph_p =
-            ensure_module_graph(mscope, main_global, &reg, realm_id, &resolved_url, mod_type);
+        let graph_p = ensure_module_graph_opts(
+            mscope,
+            main_global,
+            &reg,
+            realm_id,
+            &resolved_url,
+            mod_type,
+            true,
+        );
         if let Some(po) = graph_p.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
             let dctx = v8::Array::new(mscope, 4);
             let r_num = v8::Number::new(mscope, realm_id as f64);
@@ -705,7 +741,19 @@ fn ensure_module_graph<'s>(
     req_url: &str,
     mod_type: RequestedModuleType,
 ) -> Option<Local<'s, v8::Value>> {
-    let (already_loaded, existing_in_flight, creds) = {
+    ensure_module_graph_opts(scope, global, reg, realm_id, req_url, mod_type, false)
+}
+
+fn ensure_module_graph_opts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    reg: &WorkerModuleSlot,
+    realm_id: u64,
+    req_url: &str,
+    mod_type: RequestedModuleType,
+    is_dynamic: bool,
+) -> Option<Local<'s, v8::Value>> {
+    let (already_loaded, existing_in_flight, creds, root_url, ref_pol) = {
         let borrow = reg.borrow();
         let realm = borrow.realms.get(&realm_id)?;
         let loaded = realm.by_key.contains_key(&(req_url.to_string(), mod_type));
@@ -713,7 +761,13 @@ fn ensure_module_graph<'s>(
             .in_flight
             .get(&(req_url.to_string(), mod_type))
             .cloned();
-        (loaded, inf, realm.credentials.clone())
+        (
+            loaded,
+            inf,
+            realm.credentials.clone(),
+            realm.root_url.clone(),
+            realm.referrer_policy.clone(),
+        )
     };
     if already_loaded {
         let u = v8::undefined(scope);
@@ -812,13 +866,28 @@ fn ensure_module_graph<'s>(
         return promise_reject(scope, global, err);
     }
 
-    // Async HTTP(S) fetch with CORS mode & worker credentials.
+    // Async HTTP(S) fetch with CORS mode, worker credentials, Referrer-Policy,
+    // and opaque-origin enforcement for dynamic imports from data: workers.
     let uv = v8_str(scope, req_url);
     let init = v8::Object::new(scope);
     let cors_s = v8_str(scope, "cors");
     let creds_s = v8_str(scope, &creds);
+    let tv = v8::Boolean::new(scope, true);
     set_prop(scope, init, "mode", cors_s.into());
     set_prop(scope, init, "credentials", creds_s.into());
+    set_prop(scope, init, "__diting_skip_doc_csp", tv.into());
+    if !ref_pol.is_empty() {
+        let rpv = v8_str(scope, &ref_pol);
+        let rfv = v8_str(scope, &root_url);
+        set_prop(scope, init, "referrerPolicy", rpv.into());
+        set_prop(scope, init, "referrer", rfv.into());
+    }
+    if is_dynamic && root_url.to_ascii_lowercase().starts_with("data:") {
+        let hdrs = v8::Object::new(scope);
+        let null_s = v8_str(scope, "null");
+        set_prop(scope, hdrs, "__diting_worker_origin", null_s.into());
+        set_prop(scope, init, "headers", hdrs.into());
+    }
     let fp = call_global(scope, global, "fetch", &[uv.into(), init.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
 
@@ -942,10 +1011,14 @@ pub(super) fn start_worker_module<'s>(
     let reg = ensure_registry(scope);
     let main_ctx = scope.get_current_context();
     let creds = get_prop(scope, owner, "_credentials")
-        .or_else(|| get_prop(scope, owner, "credentials"))
         .filter(|v| v.is_string())
+        .or_else(|| get_prop(scope, owner, "credentials").filter(|v| v.is_string()))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "same-origin".to_string());
+    let ref_pol = get_prop(scope, owner, "_respReferrerPolicy")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
 
     let realm_id = {
         let mut borrow = reg.borrow_mut();
@@ -976,8 +1049,10 @@ pub(super) fn start_worker_module<'s>(
                 context: wctx_g,
                 main_context: v8::Global::new(scope, main_ctx),
                 main_global: v8::Global::new(scope, global),
+                owner: v8::Global::new(scope, owner),
                 root_url: mod_url.to_string(),
                 credentials: creds,
+                referrer_policy: ref_pol,
                 modules: Vec::new(),
                 by_key: HashMap::new(),
                 by_handle: HashMap::new(),

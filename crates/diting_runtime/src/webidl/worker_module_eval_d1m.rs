@@ -257,8 +257,9 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 scope.throw_exception(v8::Exception::type_error(scope, msg));
                 return;
             }
-            let resp_url = get_prop(scope, r, "url")
+            let resp_url = get_prop(scope, r, "__diting_raw_url")
                 .filter(|v| v.is_string())
+                .or_else(|| get_prop(scope, r, "url").filter(|v| v.is_string()))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             let eff_url = apply_redirect_fragment(&req_url, &resp_url);

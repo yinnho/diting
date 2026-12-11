@@ -490,9 +490,20 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                 }
             }
             if let Some(data) = v8::Uint8ClampedArray::new(scope, dst_ab, 0, dst_len) {
-                let out = v8::Object::new(scope);
                 let wv = v8::Number::new(scope, rw as f64);
                 let hv = v8::Number::new(scope, rh as f64);
+                let global = scope.get_current_context().global(scope);
+                if let Some(id_ctor) = get_prop(scope, global, "ImageData")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    if let Some(inst) =
+                        id_ctor.new_instance(scope, &[data.into(), wv.into(), hv.into()])
+                    {
+                        rv.set(inst.into());
+                        return;
+                    }
+                }
+                let out = v8::Object::new(scope);
                 set_prop(scope, out, "data", data.into());
                 set_prop(scope, out, "width", wv.into());
                 set_prop(scope, out, "height", hv.into());

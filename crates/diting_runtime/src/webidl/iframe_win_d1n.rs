@@ -653,7 +653,6 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         "navigator",
         "screen",
         "devicePixelRatio",
-        "performance",
         "crypto",
         "console",
         "chrome",
@@ -661,6 +660,12 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         if let Some(v) = get_prop(scope, global, k) {
             set_prop(scope, this, k, v);
         }
+    }
+    if let Some(perf) = super::perf_api_d1n::create_iframe_performance(scope, global)
+        .map(Into::into)
+        .or_else(|| get_prop(scope, global, "performance"))
+    {
+        set_prop(scope, this, "performance", perf);
     }
 
     let obj_ctor =

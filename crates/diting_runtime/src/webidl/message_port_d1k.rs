@@ -292,6 +292,24 @@ fn mp_fire(
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()));
     let saved_inc =
         inc_win.map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
+    let sw_inst_for_port =
+        get_prop(scope, port, "__diting_swInst").filter(|v| v.is_object() && !v.is_null());
+    let sw_act_pk = v8::String::new_from_one_byte(
+        scope,
+        b"diting:active_sw_inst",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    let sw_act_priv = v8::Private::for_api(scope, Some(sw_act_pk));
+    let prev_sw_inst = if let Some(sw) = sw_inst_for_port {
+        let prev = global
+            .get_private(scope, sw_act_priv)
+            .unwrap_or_else(|| v8::null(scope).into());
+        let _ = global.set_private(scope, sw_act_priv, sw);
+        Some(prev)
+    } else {
+        None
+    };
     let caught = {
         v8::tc_scope!(let tc, scope);
         if let Some(me_ctor) = get_prop(tc, global, "MessageEvent")
@@ -327,6 +345,9 @@ fn mp_fire(
             None
         }
     };
+    if let Some(prev) = prev_sw_inst {
+        let _ = global.set_private(scope, sw_act_priv, prev);
+    }
     if let Some(saved) = saved_inc {
         super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
     }

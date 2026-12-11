@@ -284,7 +284,10 @@ pub(super) fn resolve_worker_ctor_url(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let base = if base_s.contains(':') {
+    let base = if base_s.contains(':')
+        && !base_s.eq_ignore_ascii_case("about:blank")
+        && !base_s.eq_ignore_ascii_case("about:srcdoc")
+    {
         base_s.as_str()
     } else {
         fallback_base.as_str()
@@ -388,6 +391,13 @@ pub(super) fn boot_worker<'s>(
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
     set_prop(scope, worker, "_workerEt", et_inst.into());
+    super::worker_csp_d1m::install_worker_csp_checker(
+        scope,
+        global,
+        wself_raw,
+        worker,
+        Some(et_inst),
+    );
     set_prop(scope, worker, "_workerRaw", wself_raw.into());
     let wself = worker_self_proxy(scope, wself_raw);
 
@@ -773,7 +783,10 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
     wctx.set_index(scope, 0, sv.into());
     wctx.set_index(scope, 1, worker.into());
 
-    if let Some(p0) = worker_source_for(scope, global, init_url_v.into()) {
+    let src_opts = v8::Object::new(scope);
+    set_prop(scope, src_opts, "workerType", ty_v.into());
+    set_prop(scope, src_opts, "credentials", cr_v.into());
+    if let Some(p0) = worker_source_for(scope, global, init_url_v.into(), Some(src_opts.into())) {
         if let Ok(p0o) = Local::<v8::Object>::try_from(p0) {
             let f1 = mk_step_fn(scope, cb_async_step, "", 1, 20, wctx.into());
             let f2 = mk_step_fn(scope, cb_async_step, "", 1, 21, wctx.into());

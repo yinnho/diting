@@ -815,6 +815,10 @@ pub(super) fn attach_worker_timers(
             let src = r#"
                 const origST = globalThis.setTimeout;
                 const origSI = globalThis.setInterval;
+                const origCT = globalThis.clearTimeout;
+                const origCI = globalThis.clearInterval;
+                let nextTimerId = 0;
+                const timerIdMap = new Map();
                 if (typeof origST === 'function') {
                     surf.setTimeout = function setTimeout(handler, timeout) {
                         if (arguments.length < 1) {
@@ -823,9 +827,13 @@ pub(super) fn attach_worker_timers(
                         const extra = Array.prototype.slice.call(arguments, 2);
                         const isFn = typeof handler === 'function';
                         const code = isFn ? null : String(handler);
-                        return origST.call(globalThis, function() {
+                        const wid = ++nextTimerId;
+                        const hid = origST.call(globalThis, function() {
+                            timerIdMap.delete(wid);
                             runCb(isFn ? handler : code, extra);
                         }, timeout);
+                        timerIdMap.set(wid, hid);
+                        return wid;
                     };
                 }
                 if (typeof origSI === 'function') {
@@ -836,9 +844,30 @@ pub(super) fn attach_worker_timers(
                         const extra = Array.prototype.slice.call(arguments, 2);
                         const isFn = typeof handler === 'function';
                         const code = isFn ? null : String(handler);
-                        return origSI.call(globalThis, function() {
+                        const wid = ++nextTimerId;
+                        const hid = origSI.call(globalThis, function() {
                             runCb(isFn ? handler : code, extra);
                         }, timeout);
+                        timerIdMap.set(wid, hid);
+                        return wid;
+                    };
+                }
+                if (typeof origCT === 'function') {
+                    surf.clearTimeout = function clearTimeout(id) {
+                        const hid = timerIdMap.get(id);
+                        if (hid !== undefined) {
+                            timerIdMap.delete(id);
+                            origCT.call(globalThis, hid);
+                        }
+                    };
+                }
+                if (typeof origCI === 'function') {
+                    surf.clearInterval = function clearInterval(id) {
+                        const hid = timerIdMap.get(id);
+                        if (hid !== undefined) {
+                            timerIdMap.delete(id);
+                            origCI.call(globalThis, hid);
+                        }
                     };
                 }
             "#;

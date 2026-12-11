@@ -186,6 +186,35 @@ unsafe extern "C" fn cb_eh_report(info: *const FunctionCallbackInfo) {
             set_prop(scope, tap, "err", stored);
         }
     }
+    let sw_act_pk = v8::String::new_from_one_byte(
+        scope,
+        b"diting:active_sw_inst",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    let sw_act_priv = v8::Private::for_api(scope, Some(sw_act_pk));
+    if let Some(sw_inst) = global
+        .get_private(scope, sw_act_priv)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let wscope =
+            get_prop(scope, sw_inst, "scope").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let wself = get_prop(scope, sw_inst, "wself")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or(wscope);
+        let et =
+            get_prop(scope, sw_inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let sw_url = get_prop(scope, sw_inst, "shim")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|s| get_prop(scope, s, "_url"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        super::worker_classic_d1m::report_worker_exception(
+            scope, global, wscope, wself, et, None, err, &sw_url,
+        );
+        return;
+    }
     let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
 }
 
@@ -920,19 +949,6 @@ unsafe extern "C" fn cb_eh_registered(info: *const FunctionCallbackInfo) {
             });
         let ts = v8_str(scope, &ty_str);
         let _ = set.add(scope, ts.into());
-    }
-    if ty_str == "message" {
-        if let Some(port_c) = arr
-            .get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if is_instance_of_ctor(scope, target.into(), port_c)
-                && get_prop(scope, target, "start").is_some_and(|v| v.is_function())
-            {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, target, "start", &[]);
-            }
-        }
     }
     if ty_val.is_string() && ty_str.starts_with("animation") {
         let is_node = arr

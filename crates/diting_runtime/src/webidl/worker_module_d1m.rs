@@ -1019,6 +1019,7 @@ const MODULE_WORKER_BINDINGS: &[&str] = &[
     "CustomEvent",
     "MessageEvent",
     "ErrorEvent",
+    "SecurityPolicyViolationEvent",
     "DOMException",
     "structuredClone",
     "queueMicrotask",
