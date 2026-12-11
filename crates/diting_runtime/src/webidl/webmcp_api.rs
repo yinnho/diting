@@ -16,18 +16,10 @@ use super::notification_api::call_event_state_trusted;
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
 use super::webmcp_js::WEBMCP_HELPERS_JS;
 use crate::webmcp::{normalize_secure_origin, validate_tool_name};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue,
-};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
 pub(crate) fn webmcp_external_refs() -> [RawCb; 5] {
-    [
-        cb_mc_ctor,
-        cb_mc_call,
-        cb_name_ok,
-        cb_norm_origin,
-        cb_trust,
-    ]
+    [cb_mc_ctor, cb_mc_call, cb_name_ok, cb_norm_origin, cb_trust]
 }
 
 unsafe extern "C" fn cb_mc_ctor(info: *const FunctionCallbackInfo) {
@@ -135,9 +127,15 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let Some(api) = build_helpers(scope, global) else {
         return;
     };
-    let Some((ctor_obj, proto)) =
-        build_sub_iface(scope, global, "ModelContext", 0, "EventTarget", cb_mc_ctor, None)
-    else {
+    let Some((ctor_obj, proto)) = build_sub_iface(
+        scope,
+        global,
+        "ModelContext",
+        0,
+        "EventTarget",
+        cb_mc_ctor,
+        None,
+    ) else {
         return;
     };
     let ck = v8::String::new(scope, "ctor").unwrap();
@@ -169,9 +167,7 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
                 let fname = format!("{prefix} on{ty}");
                 fns[i] = make_native_fn(scope, cb_mc_call, &fname, len, Some(slot));
             }
-            let key: Local<Name> = v8::String::new(scope, &format!("on{ty}"))
-                .unwrap()
-                .into();
+            let key: Local<Name> = v8::String::new(scope, &format!("on{ty}")).unwrap().into();
             define_accessor(scope, &h, proto, key, fns[0], fns[1], true, true);
         }
     }

@@ -48,7 +48,9 @@ fn is_loopback_host(host: &str) -> bool {
         || h.ends_with(".localhost")
         || h == "127.0.0.1"
         || h == "[::1]"
-        || h.starts_with("127.") && h.split('.').count() == 4 && h.split('.').all(|p| p.parse::<u8>().is_ok())
+        || h.starts_with("127.")
+            && h.split('.').count() == 4
+            && h.split('.').all(|p| p.parse::<u8>().is_ok())
 }
 
 /// Parse an origin string handed to `exposedTo` / `fromOrigins`.
@@ -86,7 +88,11 @@ mod tests {
             Err(ToolNameError::TooLong)
         );
         for bad in ["a b", "a@", "a/", "a:", "\u{e9}", "a\\", "a~"] {
-            assert_eq!(validate_tool_name(bad), Err(ToolNameError::BadChar), "{bad}");
+            assert_eq!(
+                validate_tool_name(bad),
+                Err(ToolNameError::BadChar),
+                "{bad}"
+            );
         }
     }
 
