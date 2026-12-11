@@ -139,7 +139,7 @@ fn hidden_viewport_overflow_shows_no_bars() {
     let r = run(&format!(
         "{HEAD}<style>html{{overflow:hidden}}</style><div style='height:2000px'></div>"
     ));
-    assert!(r.solved.used_scrollbars.get(&r.id("html")).is_none());
+    assert!(!r.solved.used_scrollbars.contains_key(&r.id("html")));
     assert_eq!(r.rects[&r.id("html")].width, 800.0);
 }
 

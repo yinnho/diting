@@ -834,6 +834,7 @@ pub(super) fn op_set_popover_open(state: &OpState, nid: i32, open: bool) {
             gs.drop_iframe_layout();
         }
         dom.set_popover_open(nid, open);
+        dom.note_live_change();
     }
 }
 

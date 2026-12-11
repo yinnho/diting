@@ -274,15 +274,32 @@ unsafe extern "C" fn cb_doc_open(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    if let Some(body) =
-        get_prop(scope, this, "body").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let emp = v8_str(scope, "");
-        let ik: Local<Name> = v8_str(scope, "innerHTML").into();
-        let _ = body.set(scope, ik.into(), emp.into());
+    let emp = v8_str(scope, "");
+    let ik: Local<Name> = v8_str(scope, "innerHTML").into();
+    for slot_name in ["documentElement", "head", "body"] {
+        if let Some(el) =
+            get_prop(scope, this, slot_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc, scope);
+            if let Some(names) = call_method(tc, el, "getAttributeNames", &[])
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let len = names.length();
+                for i in 0..len {
+                    if let Some(name) = names.get_index(tc, i) {
+                        let _ = call_method(tc, el, "removeAttribute", &[name]);
+                    }
+                }
+            }
+            if slot_name != "documentElement" {
+                let _ = el.set(tc, ik.into(), emp.into());
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
     }
     let global = scope.get_current_context().global(scope);
-    let emp = v8_str(scope, "");
     if dom_checked(scope, global, "document_write_reset", emp.into(), None).is_none() {
         return;
     }

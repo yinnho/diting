@@ -948,14 +948,21 @@ pub(crate) fn dom_cmd_scroll_style(
                 .flatten()
                 .unwrap_or(false);
             // The scrolling area never undercuts the client box: the border
-            // box less any classic bars/gutters the box reserves.
+            // box less borders and any classic bars/gutters the box reserves.
+            let [bt, br, bb, bl] = if !is_root {
+                styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
+            } else {
+                [0.0; 4]
+            };
             let reserved = styles
                 .get(&nid)
                 .and_then(|st| st.used_scrollbar)
                 .filter(|_| !is_root)
                 .unwrap_or_default();
-            let mut max_w = ow - reserved.left - reserved.right;
-            let mut max_h = oh - reserved.top - reserved.bottom;
+            let origin_x = ox + bl + reserved.left;
+            let origin_y = oy + bt + reserved.top;
+            let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
+            let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
             let mut stack = dom.children(nid);
             while let Some(cur) = stack.pop() {
                 // blitz#841: a viewport-fixed box never contributes to any
@@ -968,19 +975,8 @@ pub(crate) fn dom_cmd_scroll_style(
                 }
                 stack.extend(dom.children(cur));
                 if let Some(&[x, y, w, h]) = rects.get(&cur) {
-                    max_w = max_w.max((x + w - ox).max(0.0));
-                    max_h = max_h.max((y + h - oy).max(0.0));
-                }
-            }
-            // An rtl box overflows leftwards; this engine lays the overflow
-            // out left-anchored, so mirror it back into a width.
-            if !is_root {
-                if let Some(st) = styles.get(&nid) {
-                    if st.direction == Some(diting_css::TextDirection::Rtl) {
-                        let [_, br, _, bl] = border_sides_px(st);
-                        let u = st.used_scrollbar.unwrap_or_default();
-                        max_w = ow.max(max_w - (bl + u.left) + br + u.right);
-                    }
+                    max_w = max_w.max((x + w - origin_x).max(0.0));
+                    max_h = max_h.max((y + h - origin_y).max(0.0));
                 }
             }
             if is_root {
@@ -1009,35 +1005,6 @@ pub(crate) fn dom_cmd_scroll_style(
                 let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
                 max_w = max_w.max(ink_w);
                 max_h = max_h.max(ink_h);
-            }
-            // Viewport overflow propagation (blitz#880, css-overflow-3
-            // §3.3): hidden/clip carried by the root element — its own or
-            // handed up by the first body child — makes the viewport itself
-            // unscrollable, so the scrolling area collapses to exactly the
-            // viewport (Chrome: scrollingElement.scrollHeight ==
-            // clientHeight there). Only the root-element query collapses;
-            // body keeps its content extent (its used overflow became
-            // `visible`). Same clamp `band_frame` applies, so the JS range
-            // and the pump's stay in agreement.
-            let is_html = dom
-                .with_node(nid, |n| {
-                    n.as_element()
-                        .map(|e| e.local.to_ascii_lowercase().as_str() == "html")
-                })
-                .flatten()
-                .unwrap_or(false);
-            if is_html {
-                let eff = diting_layout::effective_viewport_overflow(dom, styles, nid, |id| {
-                    rects.contains_key(&id)
-                });
-                if matches!(
-                    eff,
-                    diting_css::Overflow::Hidden | diting_css::Overflow::Clip
-                ) {
-                    let (vw, vh) = gs.viewport;
-                    max_w = vw;
-                    max_h = vh;
-                }
             }
             format!("[{},{}]", max_w, max_h)
         }

@@ -406,6 +406,7 @@ fn sync_popover_open(
             let _ = call_method(scope, ops, "op_set_popover_open", &[nid, bv.into()]);
         }
     }
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
 }
 
 pub(crate) fn popover_type_maybe_changed(

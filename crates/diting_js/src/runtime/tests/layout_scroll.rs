@@ -393,10 +393,10 @@ fn test_scroll_height_reports_overflow_extent_not_own_box() {
     );
     assert_eq!(
         parts[2],
-        serde_json::json!(200),
-        "no horizontal overflow -> scrollWidth equals the box width"
+        serde_json::json!(185),
+        "no horizontal overflow -> scrollWidth equals clientWidth (200 - 15px classic vertical bar)"
     );
-    assert_eq!(parts[3], serde_json::json!(200));
+    assert_eq!(parts[3], serde_json::json!(185));
     assert_eq!(
         parts[4],
         serde_json::json!(true),
@@ -469,12 +469,10 @@ fn test_document_scroll_height_tracks_page_extent_with_viewport_floor() {
 #[cfg(feature = "screenshot")]
 #[test]
 fn test_body_overflow_hidden_propagates_to_viewport() {
-    // blitz#880 (css-overflow-3 §3.3): body's overflow hands up to the
-    // viewport when html is visible — the scrolling area collapses to
-    // exactly the viewport (window.scrollTo pins at 0), while body's own
-    // scrollHeight keeps its content extent (its used overflow flipped
-    // back to `visible`). Before the fix the viewport scrolled freely:
-    // the extent walk never consulted overflow at all.
+    // css-overflow-3 §3.3 + Chromium: body's `overflow: hidden` propagates to
+    // the viewport when html is visible — suppressing the classic viewport
+    // scrollbar (`clientWidth === innerWidth`) and user wheel scrolling while
+    // keeping full `scrollHeight` and programmatic `window.scrollTo`.
     let mut rt = setup_runtime(
         "<html><body style=\"overflow:hidden\"><div style=\"height:5000px\"></div></body></html>",
     );
@@ -482,8 +480,9 @@ fn test_body_overflow_hidden_propagates_to_viewport() {
         .evaluate(
             r#"
             window.scrollTo(0, 1000);
-            return [document.documentElement.scrollHeight === innerHeight,
-                    window.scrollY === 0,
+            return [document.documentElement.clientWidth === innerWidth,
+                    document.documentElement.scrollHeight > innerHeight,
+                    window.scrollY === 1000,
                     document.body.scrollHeight > innerHeight];
         "#,
         )
@@ -492,15 +491,20 @@ fn test_body_overflow_hidden_propagates_to_viewport() {
     assert_eq!(
         parts[0],
         serde_json::json!(true),
-        "propagated hidden collapses scrollingElement.scrollHeight to the viewport"
+        "propagated hidden suppresses the classic viewport scrollbar"
     );
     assert_eq!(
         parts[1],
         serde_json::json!(true),
-        "window scrolling is pinned at 0 for a hidden viewport"
+        "scrollingElement.scrollHeight preserves content extent"
     );
     assert_eq!(
         parts[2],
+        serde_json::json!(true),
+        "programmatic window.scrollTo still scrolls a hidden viewport"
+    );
+    assert_eq!(
+        parts[3],
         serde_json::json!(true),
         "body keeps its content extent (used overflow became visible)"
     );
@@ -509,11 +513,9 @@ fn test_body_overflow_hidden_propagates_to_viewport() {
 #[cfg(feature = "screenshot")]
 #[test]
 fn test_html_overflow_hidden_collapses_scroll_range() {
-    // Same propagation rule for html's own overflow: it belongs to the
-    // viewport, so hidden there pins the scroll range at the viewport
-    // instead of leaving html/body clamping up to a 5000px content
-    // extent. A visible body does NOT propagate over it — html's own
-    // non-visible value wins either way.
+    // Same propagation rule for html's own `overflow: hidden`: it applies to
+    // the viewport, suppressing the classic viewport scrollbar while keeping
+    // full `scrollHeight` and programmatic `window.scrollTo`.
     let mut rt = setup_runtime(
         "<html style=\"overflow:hidden\"><body><div style=\"height:5000px\"></div></body></html>",
     );
@@ -521,14 +523,16 @@ fn test_html_overflow_hidden_collapses_scroll_range() {
         .evaluate(
             r#"
             window.scrollTo(0, 1000);
-            return [document.documentElement.scrollHeight === innerHeight,
-                    window.scrollY === 0];
+            return [document.documentElement.clientWidth === innerWidth,
+                    document.documentElement.scrollHeight > innerHeight,
+                    window.scrollY === 1000];
         "#,
         )
         .unwrap();
     let parts = result.as_array().expect("array result");
     assert_eq!(parts[0], serde_json::json!(true));
     assert_eq!(parts[1], serde_json::json!(true));
+    assert_eq!(parts[2], serde_json::json!(true));
 }
 
 #[cfg(feature = "screenshot")]

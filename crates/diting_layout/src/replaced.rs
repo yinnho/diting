@@ -260,7 +260,17 @@ pub(super) fn cb_height_definite(
             Some(diting_css::Length::Percent(_)) | Some(diting_css::Length::Calc { .. }) => {
                 cur = tree.with_node(nid, |n| n.parent).flatten();
             }
-            _ => return false,
+            _ => {
+                // CSS Sizing 4 §5.2: a definite width paired with a positive
+                // aspect-ratio makes the box's block size definite.
+                if styles.get(&nid).is_some_and(|s| {
+                    s.aspect_ratio.is_some_and(|ar| ar.is_finite() && ar > 0.0)
+                        && matches!(s.width, Some(diting_css::Length::Px(_)))
+                }) {
+                    return true;
+                }
+                return false;
+            }
         }
     }
     false

@@ -576,6 +576,25 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     if let Some(ar) = style.aspect_ratio {
         if ar.is_finite() && ar > 0.0 {
             s.aspect_ratio = Some(ar);
+            // CSS Sizing 4 §5.2: a definite width + aspect-ratio on a box with
+            // non-visible overflow (min-height: auto is 0) makes the block size
+            // definite so percentage-height descendants resolve against it.
+            if style.clips_descendants()
+                && matches!(style.height, None | Some(diting_css::Length::Auto))
+            {
+                if let Some(diting_css::Length::Px(w)) = style.width {
+                    let derived_h = if border_box {
+                        w / ar
+                    } else {
+                        w / ar
+                            + side_px(style.padding.top)
+                            + side_px(style.padding.bottom)
+                            + bt
+                            + bb
+                    };
+                    s.size.height = Dimension::length(derived_h);
+                }
+            }
         }
     }
     s

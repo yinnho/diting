@@ -780,6 +780,16 @@ fn solve_pass(
     ) else {
         return SolvedGeometry::aborted();
     };
+    // CSS 2.1 §8.3.1 / §10.6.7: the root element establishes a block
+    // formatting context, so descendant margins never collapse through `<html>`
+    // into the ICB (paint clipping reads `ComputedStyle`, not taffy overflow).
+    if let Ok(mut root_taffy) = taffy_tree.style(root_node).cloned() {
+        root_taffy.overflow = diting_taffy::geometry::Point {
+            x: diting_taffy::style::Overflow::Hidden,
+            y: diting_taffy::style::Overflow::Hidden,
+        };
+        let _ = taffy_tree.set_style(root_node, root_taffy);
+    }
 
     // The initial containing block (obscura#675 lineage fix): CSS anchors a
     // fixed box's insets — and every percentage that bottoms out at the root

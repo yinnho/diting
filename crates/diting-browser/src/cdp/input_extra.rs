@@ -307,7 +307,19 @@ globalThis.__diting_cdpWheel = function(x, y, dx, dy) {
     return;
   }
   if (!inIframe && (window.scrollX || 0) === prevWX && (window.scrollY || 0) === prevWY) {
-    window.scrollBy(dx, dy);
+    var rootEl = document.documentElement;
+    var rootCs = rootEl ? getComputedStyle(rootEl) : null;
+    var bodyEl = document.body;
+    var bodyCs = bodyEl ? getComputedStyle(bodyEl) : null;
+    var useBody = rootCs && rootCs.overflowX === 'visible' && rootCs.overflowY === 'visible'
+      && bodyCs && bodyCs.display !== 'none' && bodyCs.display !== 'contents';
+    var vpOx = useBody ? bodyCs.overflowX : (rootCs ? rootCs.overflowX : 'visible');
+    var vpOy = useBody ? bodyCs.overflowY : (rootCs ? rootCs.overflowY : 'visible');
+    var canX = vpOx !== 'hidden' && vpOx !== 'clip';
+    var canY = vpOy !== 'hidden' && vpOy !== 'clip';
+    if ((canX && dx !== 0) || (canY && dy !== 0)) {
+      window.scrollBy(canX ? dx : 0, canY ? dy : 0);
+    }
   }
 };
 
