@@ -10,17 +10,19 @@
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::convert::illegal_constructor;
 use super::dom_shims_d1c::install_hidden_val;
+use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::notification_api::call_event_state_trusted;
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
+use super::webmcp_form_js::WEBMCP_FORMS_JS;
 use super::webmcp_js::WEBMCP_HELPERS_JS;
 use crate::webmcp::{normalize_secure_origin, validate_tool_name};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-pub(crate) fn webmcp_external_refs() -> [RawCb; 6] {
+pub(crate) fn webmcp_external_refs() -> [RawCb; 7] {
     [
         cb_mc_ctor,
         cb_mc_call,
@@ -28,6 +30,7 @@ pub(crate) fn webmcp_external_refs() -> [RawCb; 6] {
         cb_norm_origin,
         cb_trust,
         cb_emit,
+        cb_set_tool_active,
     ]
 }
 
@@ -112,6 +115,34 @@ unsafe extern "C" fn cb_emit(info: *const FunctionCallbackInfo) {
     let _ = call_method(scope, ops, "op_console_msg", &[level.into(), text.into()]);
 }
 
+/// `setActive(element, submit, on)`: flips the `:tool-form-active` (form) or
+/// `:tool-submit-active` (submit button) state the selector engine reads.
+unsafe extern "C" fn cb_set_tool_active(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Some(el) = Local::<v8::Object>::try_from(args.get(0)).ok() else {
+        return;
+    };
+    let nid = nid_val(scope, el);
+    if !nid.is_number() {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(ops) = ops_obj(scope, global) {
+        let submit = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
+        let on = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
+        let _ = call_method(
+            scope,
+            ops,
+            "op_set_tool_active",
+            &[nid, submit.into(), on.into()],
+        );
+    }
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
+}
+
 fn helper_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<v8::Object>,
@@ -142,6 +173,10 @@ fn build_helpers<'s>(
     let norm = make_native_fn(scope, cb_norm_origin, "normOrigin", 1, None)?;
     let trust = make_native_fn(scope, cb_trust, "trust", 1, None)?;
     let emit = make_native_fn(scope, cb_emit, "emit", 1, None)?;
+    let set_active = make_native_fn(scope, cb_set_tool_active, "setActive", 3, None)?;
+    let forms_src = v8::String::new(scope, WEBMCP_FORMS_JS)?;
+    let forms_script = v8::Script::compile(scope, forms_src, None)?;
+    let forms_factory = forms_script.run(scope)?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let out = factory.call(
         scope,
@@ -152,6 +187,8 @@ fn build_helpers<'s>(
             norm.into(),
             trust.into(),
             emit.into(),
+            set_active.into(),
+            forms_factory,
         ],
     )?;
     Local::<v8::Object>::try_from(out).ok()
@@ -215,6 +252,12 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     }
     seal_iface(scope, ctor_obj, proto);
 
+    // `SubmitEvent` is (re)defined later in the install order; its two members
+    // are attached by `install_webmcp_submit_event` once it exists.
+    if let Some(se) = get_obj(scope, api, "submitEvent") {
+        install_hidden_val(scope, global, "__diting_webmcp_submit", se.into());
+    }
+
     // `Document.prototype.modelContext`.
     let Some((_, doc_proto)) = get_proto(scope, global, "Document") else {
         return;
@@ -225,5 +268,31 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         let getter = make_native_fn(scope, cb_mc_call, "get modelContext", 0, Some(slot));
         let key: Local<Name> = v8::String::new(scope, "modelContext").unwrap().into();
         define_accessor(scope, &h, doc_proto, key, getter, None, true, true);
+    }
+}
+
+/// Adds `SubmitEvent.prototype.agentInvoked` and `respondWith()`; runs after
+/// the install step that defines `SubmitEvent`.
+pub fn install_webmcp_submit_event(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    let Some(h) = obj_helpers(scope, global) else {
+        return;
+    };
+    let Some(se) = get_obj(scope, global, "__diting_webmcp_submit") else {
+        return;
+    };
+    let Some((_, se_proto)) = get_proto(scope, global, "SubmitEvent") else {
+        return;
+    };
+    let get_k = v8::String::new(scope, "agentInvoked").unwrap();
+    if let Some(f) = se.get(scope, get_k.into()) {
+        let slot = helper_slot(scope, global, f);
+        let getter = make_native_fn(scope, cb_mc_call, "get agentInvoked", 0, Some(slot));
+        let key: Local<Name> = v8::String::new(scope, "agentInvoked").unwrap().into();
+        define_accessor(scope, &h, se_proto, key, getter, None, true, true);
+    }
+    let rk = v8::String::new(scope, "respondWith").unwrap();
+    if let Some(f) = se.get(scope, rk.into()) {
+        let slot = helper_slot(scope, global, f);
+        define_method_on(scope, se_proto, "respondWith", 1, cb_mc_call, Some(slot));
     }
 }

@@ -4,7 +4,10 @@
 //! methods call them, and `ModelContext` itself carries no script-visible
 //! members beyond the Web IDL surface.
 //!
-//! The factory receives four natives from the Rust side:
+//! The declarative half (`<form toolname>`) lives in `webmcp_form_js.rs` and
+//! plugs into this registry through the `formsFactory` argument.
+//!
+//! The factory receives its natives from the Rust side:
 //! `nameOk(string) -> bool`, `normOrigin(string) -> string | null` (the pure
 //! algorithms in `crate::webmcp`), `trust(event)` (marks an event trusted) and
 //! `emitNative(json)` (ships one DevTools event through the console drain).
@@ -15,7 +18,7 @@
 //! through `emitNative` — the bridge filters per session.
 
 pub(super) const WEBMCP_HELPERS_JS: &str = r##"
-(function (g, nameOk, normOrigin, trust, emitNative) {
+(function (g, nameOk, normOrigin, trust, emitNative, setActive, formsFactory) {
   'use strict';
   const stringify = g.JSON.stringify, parse = g.JSON.parse;
   const P = g.Promise, WM = g.WeakMap, SetC = g.Set, MapC = g.Map;
@@ -28,6 +31,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const docs = new WM();
   const live = new SetC();
   const api = { ctor: null };
+  let forms = null;
   const cdp = { seq: 0, last: null, inv: new MapC() };
   const emit = (method, params) => {
     try { emitNative(stringify({ method, params })); } catch (e) { /* telemetry only */ }
@@ -99,6 +103,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       states.set(mc, st);
       docs.set(doc, mc);
       live.add(st);
+      if (forms) forms.attach(st);
     }
     return mc;
   };
@@ -259,6 +264,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         }
       }
       if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+      if (forms) forms.discover(st);
       const out = [];
       for (const o of peers(st)) {
         for (const rec of o.tools.values()) {
@@ -309,6 +315,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       try { tdoc = win.document; } catch (e) { throw unknown('the tool window is not accessible.'); }
       const tmc = tdoc && docs.get(tdoc);
       const tst = tmc && states.get(tmc);
+      if (tst && !active(tst.doc)) throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError');
       if (!tst || !sameTree(st.doc, tdoc) || !active(tst.doc)) throw unknown('the tool is not available.');
       const rec = tst.tools.get(name);
       if (!rec || originOf(tst.doc) !== origin || !visible(rec, st, true)) throw unknown('no such tool.');
@@ -374,6 +381,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
 
   api.cdp = {
     tools() {
+      if (forms) for (const o of Array.from(live)) if (active(o.doc)) forms.discover(o);
       const out = [];
       for (const o of live) {
         if (!active(o.doc)) continue;
@@ -402,6 +410,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       return true;
     },
   };
+
+  forms = formsFactory({ g, P, MapC, SetC, WM, forDoc, fire, active, dex, trust, nameOk, setActive, emit,
+    describeTool, peers, visible, topOf });
+  api.submitEvent = forms.submitEvent;
 
   api.docGetter = function () {
     if (!isObj(this)) throw new TypeError('Illegal invocation');

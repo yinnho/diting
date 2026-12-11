@@ -235,6 +235,7 @@ fn main() {
         diting_runtime::webidl::install_animation_api(cs, global);
         diting_runtime::webidl::install_htmlelement_api(cs, global);
         diting_runtime::webidl::install_domsmall_api(cs, global);
+        diting_runtime::webidl::install_webmcp_submit_event(cs, global);
         diting_runtime::webidl::install_htmlmedia_api(cs, global);
         diting_runtime::webidl::install_htmlreflect_api(cs, global, webapi_reflect::PLAN);
         diting_runtime::webidl::install_crypto_subtle(cs, global);

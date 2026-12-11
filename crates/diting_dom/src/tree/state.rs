@@ -216,6 +216,37 @@ impl DomTree {
         self.inner.borrow().open_popovers.contains(&id)
     }
 
+    pub fn is_tool_active(&self, id: NodeId, submit: bool) -> bool {
+        let inner = self.inner.borrow();
+        if submit {
+            inner.tool_submits.contains(&id)
+        } else {
+            inner.tool_forms.contains(&id)
+        }
+    }
+
+    /// WebMCP declarative execution state behind `:tool-form-active` /
+    /// `:tool-submit-active`.
+    pub fn set_tool_active(&self, id: NodeId, submit: bool, on: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let set = if submit {
+                &mut inner.tool_submits
+            } else {
+                &mut inner.tool_forms
+            };
+            let changed = if on { set.insert(id) } else { set.remove(&id) };
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
     pub fn set_popover_open(&self, id: NodeId, open: bool) {
         let changed = {
             let mut inner = self.inner.borrow_mut();

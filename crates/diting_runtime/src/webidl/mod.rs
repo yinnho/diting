@@ -236,6 +236,7 @@ pub mod webgl_d1n;
 pub mod webgl_ext_d1n;
 pub mod webgl_tables_d1n;
 pub mod webmcp_api;
+pub mod webmcp_form_js;
 pub mod webmcp_js;
 pub mod webrtc_media_d1n;
 pub mod webrtc_pc_d1n;
@@ -422,7 +423,7 @@ pub use webapi_takeovers::{
 };
 pub use webgaps_css_cookie_d1n::install_web_api_gaps;
 pub use webgl_d1n::install_webgl;
-pub use webmcp_api::install_webmcp;
+pub use webmcp_api::{install_webmcp, install_webmcp_submit_event};
 pub use webrtc_sats_d1n::install_webrtc;
 pub use websocket_d1k::install_websocket;
 pub use window_console_d1f::{

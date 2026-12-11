@@ -111,6 +111,10 @@ pub enum PseudoClass {
     Open,
     /// HTML Popover API `:popover-open` state pseudo-class.
     PopoverOpen,
+    /// WebMCP declarative tool execution: the form being driven by an agent.
+    ToolFormActive,
+    /// WebMCP declarative tool execution: the submit button being driven.
+    ToolSubmitActive,
     /// HTML Living Standard §4.13.6 `:defined` custom-element state pseudo-class.
     Defined,
     /// #333: `:dir(rtl)` / `:dir(ltr)` — resolved directionality, not the
@@ -176,6 +180,8 @@ impl ToCss for PseudoClass {
             PseudoClass::ReadWrite => dest.write_str(":read-write"),
             PseudoClass::Open => dest.write_str(":open"),
             PseudoClass::PopoverOpen => dest.write_str(":popover-open"),
+            PseudoClass::ToolFormActive => dest.write_str(":tool-form-active"),
+            PseudoClass::ToolSubmitActive => dest.write_str(":tool-submit-active"),
             PseudoClass::Defined => dest.write_str(":defined"),
             PseudoClass::Dir { rtl: true } => dest.write_str(":dir(rtl)"),
             PseudoClass::Dir { rtl: false } => dest.write_str(":dir(ltr)"),
@@ -281,6 +287,8 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             // #333: :open is a bare Selectors-4 state pseudo-class.
             "open" => Ok(PseudoClass::Open),
             "popover-open" => Ok(PseudoClass::PopoverOpen),
+            "tool-form-active" => Ok(PseudoClass::ToolFormActive),
+            "tool-submit-active" => Ok(PseudoClass::ToolSubmitActive),
             "defined" => Ok(PseudoClass::Defined),
             "target" => Ok(PseudoClass::Target),
             "placeholder-shown" => Ok(PseudoClass::PlaceholderShown),
@@ -1171,6 +1179,8 @@ impl<'a> Element for DomElement<'a> {
                     })
                 })
                 .unwrap_or(false),
+            PseudoClass::ToolFormActive => self.tree.is_tool_active(self.node_id, false),
+            PseudoClass::ToolSubmitActive => self.tree.is_tool_active(self.node_id, true),
             PseudoClass::PopoverOpen => self
                 .tree
                 .with_node(self.node_id, |n| {

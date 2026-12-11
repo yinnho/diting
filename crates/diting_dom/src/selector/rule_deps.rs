@@ -186,6 +186,8 @@ impl RuleDeps {
                 | PseudoClass::FocusWithin
                 | PseudoClass::Target
                 | PseudoClass::PopoverOpen
+                | PseudoClass::ToolFormActive
+                | PseudoClass::ToolSubmitActive
                 | PseudoClass::Defined
                 | PseudoClass::State(_)
                 | PseudoClass::Valid

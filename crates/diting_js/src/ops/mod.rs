@@ -42,6 +42,7 @@ mod named_reg;
 mod node_order;
 mod props;
 mod text_geom;
+mod webmcp;
 
 #[cfg(feature = "screenshot")]
 pub use band::BandFrame;
@@ -143,6 +144,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_get_live_indeterminate(),
         dom::op_set_live_indeterminate(),
         dom::op_set_popover_open(),
+        webmcp::op_set_tool_active(),
         dom::op_get_scroll_x(),
         dom::op_get_scroll_y(),
         dom::op_set_scroll_x(),

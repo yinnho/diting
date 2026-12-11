@@ -376,6 +376,8 @@ pub(crate) fn pseudo_known(head: &str) -> bool {
             | "scope"
             | "defined"
             | "popover-open"
+            | "tool-form-active"
+            | "tool-submit-active"
             | "modal"
             | "fullscreen"
             | "host"
