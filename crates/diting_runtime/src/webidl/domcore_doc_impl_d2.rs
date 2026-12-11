@@ -334,6 +334,12 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
             let Some(doc) = doc_ctor.new_instance(scope, &[]) else {
                 return;
             };
+            if let Some(proto) = get_prop(scope, global, "HTMLDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+            {
+                doc.set_prototype(scope, proto);
+            }
             let html_ct = v8_str(scope, "text/html");
             def_own_hidden(scope, doc, "_contentType", html_ct.into());
             if let Some(imp) = get_prop(scope, doc, "implementation")

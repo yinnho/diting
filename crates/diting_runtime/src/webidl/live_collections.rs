@@ -43,13 +43,19 @@ fn parse_array_index(s: &str) -> Option<u32> {
 }
 
 pub(crate) fn is_html_document(scope: &mut v8::PinScope<'_, '_>, doc: Local<v8::Object>) -> bool {
-    if let Some(ct) = get_prop(scope, doc, "_contentType").filter(|v| v.is_string()) {
-        return ct.to_rust_string_lossy(scope) == "text/html";
+    // DOM §4.5: only XML-typed documents (`text/xml`, `application/xml`,
+    // `application/xhtml+xml`, `image/svg+xml`, any `+xml`) are non-HTML; a
+    // `text/plain` navigation document is still an HTML document.
+    let ct = get_prop(scope, doc, "_contentType")
+        .filter(|v| v.is_string())
+        .or_else(|| get_prop(scope, doc, "contentType").filter(|v| v.is_string()));
+    match ct {
+        Some(ct) => {
+            let ct = ct.to_rust_string_lossy(scope).to_ascii_lowercase();
+            !(ct == "text/xml" || ct == "application/xml" || ct.ends_with("+xml"))
+        }
+        None => true,
     }
-    if let Some(ct) = get_prop(scope, doc, "contentType").filter(|v| v.is_string()) {
-        return ct.to_rust_string_lossy(scope) == "text/html";
-    }
-    true
 }
 
 fn owner_node_doc<'s>(
@@ -474,7 +480,7 @@ fn elem_qualified_name(
 }
 
 fn split_ascii_ws(s: &str) -> Vec<&str> {
-    s.split(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
+    s.split(['\t', '\n', '\x0C', '\r', ' '])
         .filter(|t| !t.is_empty())
         .collect()
 }

@@ -763,9 +763,13 @@ fn invoke<'a>(
         None => Vec::new(),
     };
     ev.set_phase(scope, phase, target.into());
-    let has_synced_on_prop = snapshot
-        .iter()
-        .any(|e| flag(scope, *e, E_ON_PROP) && !flag(scope, *e, E_REMOVED));
+    // `error` keeps the legacy hook path: `window.onerror(message, source, line,
+    // col, error)` argument spreading and its no-re-entry guard live in the hook.
+    let legacy_on_handler = ty.to_rust_string_lossy(scope) == "error";
+    let has_synced_on_prop = !legacy_on_handler
+        && snapshot
+            .iter()
+            .any(|e| flag(scope, *e, E_ON_PROP) && !flag(scope, *e, E_REMOVED));
     // Fallback for event handler IDL attributes (`target.onfoo` or inline
     // HTML attributes) that were not registered via `sync_on_handler_listener`.
     if !capture_pass && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
@@ -828,6 +832,9 @@ fn invoke<'a>(
             continue;
         }
         let is_on_prop = flag(scope, e, E_ON_PROP);
+        if is_on_prop && legacy_on_handler {
+            continue;
+        }
         if !is_on_prop && flag(scope, e, E_ONCE) {
             remove_entry_by(scope, target, ty, e);
         }

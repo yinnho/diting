@@ -963,7 +963,7 @@ async fn test_close_event_interface() {
     // doudian's WS wrapper constructs CloseEvent on its reconnect path —
     // the class didn't exist and the ReferenceError killed the socket
     // layer. Chrome shape: code/reason/wasClean with WebIDL defaults, and
-    // createEvent('CloseEvent') maps to the real class.
+    // createEvent('CloseEvent') throws NotSupportedError (not in the DOM legacy list).
     let mut rt = setup_runtime("<html><body></body></html>");
     let script = r#"() => {
             const e1 = new CloseEvent('close', { code: 1005, reason: 'gone', wasClean: true });
@@ -972,7 +972,7 @@ async fn test_close_event_interface() {
                 e1 instanceof CloseEvent, e1 instanceof Event,
                 e1.code, e1.reason, e1.wasClean,
                 e2.code, e2.reason, e2.wasClean,
-                document.createEvent('CloseEvent') instanceof CloseEvent,
+                (() => { try { document.createEvent('CloseEvent'); return 'ok'; } catch (e) { return e.name; } })(),
                 Object.prototype.toString.call(e1),
             ];
         }"#;
@@ -991,7 +991,7 @@ async fn test_close_event_interface() {
             0,
             "",
             false,
-            true,
+            "NotSupportedError",
             "[object CloseEvent]"
         ])
     );

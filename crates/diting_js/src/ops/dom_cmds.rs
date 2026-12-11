@@ -537,7 +537,7 @@ pub(crate) fn dom_cmd_attr_state(
         }
         "attributes_info" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
-            let rows: Vec<(Option<String>, Option<String>, String, String, String)> = dom
+            let rows: Vec<_> = dom
                 .get_node(NodeId::new(nid))
                 .and_then(|n| {
                     n.attrs().map(|a| {

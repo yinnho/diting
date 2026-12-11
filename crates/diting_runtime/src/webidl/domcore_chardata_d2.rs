@@ -257,11 +257,9 @@ unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallbackInfo) {
                 return;
             }
         }
-        10 => {
-            if !props_eq(scope, &["name", "publicId", "systemId"]) {
-                rv.set_bool(false);
-                return;
-            }
+        10 if !props_eq(scope, &["name", "publicId", "systemId"]) => {
+            rv.set_bool(false);
+            return;
         }
         _ => {}
     }
