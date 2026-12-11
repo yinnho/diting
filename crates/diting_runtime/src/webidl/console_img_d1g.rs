@@ -772,10 +772,11 @@ unsafe extern "C" fn cb_oc_get_context(info: *const FunctionCallbackInfo) {
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "2d")
             {
                 if let Ok(ctx_obj) = Local::<v8::Object>::try_from(res) {
-                    if let Some(o2d_proto) = get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|c| get_prop(scope, c, "prototype"))
-                        .filter(|v| v.is_object())
+                    if let Some(o2d_proto) =
+                        get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|c| get_prop(scope, c, "prototype"))
+                            .filter(|v| v.is_object())
                     {
                         let _ = ctx_obj.set_prototype(scope, o2d_proto);
                     }

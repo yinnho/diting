@@ -90,7 +90,12 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
     ) {
         let lk = v8_str(scope, "location");
-        let _ = call_method(scope, oc, "defineProperty", &[this.into(), lk.into(), ldesc]);
+        let _ = call_method(
+            scope,
+            oc,
+            "defineProperty",
+            &[this.into(), lk.into(), ldesc],
+        );
     }
     hide_own_underscore_props(scope, this);
 }
@@ -652,8 +657,8 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| this.instance_of(scope, c))
         .unwrap_or(false);
-    let Some(doc_ctor) = get_prop(scope, global, "Document")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let Some(doc_ctor) =
+        get_prop(scope, global, "Document").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
         rv.set_null();
         return;
@@ -674,8 +679,8 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
     let ctv = v8_str(scope, &ct);
     def_own_hidden(scope, cloned, "_contentType", ctv.into());
     if deep {
-        if let Some(kids) = get_prop(scope, this, "childNodes")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(kids) =
+            get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let len = get_prop(scope, kids, "length")
                 .and_then(|v| v.uint32_value(scope))
@@ -692,14 +697,17 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0);
                 let cloned_child: Option<Local<v8::Value>> = if nt == 10 {
-                    let nm = get_prop(scope, ch, "name").unwrap_or_else(|| v8_str(scope, "").into());
-                    let pb = get_prop(scope, ch, "publicId")
-                        .unwrap_or_else(|| v8_str(scope, "").into());
-                    let sy = get_prop(scope, ch, "systemId")
-                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let nm =
+                        get_prop(scope, ch, "name").unwrap_or_else(|| v8_str(scope, "").into());
+                    let pb =
+                        get_prop(scope, ch, "publicId").unwrap_or_else(|| v8_str(scope, "").into());
+                    let sy =
+                        get_prop(scope, ch, "systemId").unwrap_or_else(|| v8_str(scope, "").into());
                     get_prop(scope, cloned, "implementation")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|imp| call_method(scope, imp, "createDocumentType", &[nm, pb, sy]))
+                        .and_then(|imp| {
+                            call_method(scope, imp, "createDocumentType", &[nm, pb, sy])
+                        })
                 } else {
                     call_method(scope, ch, "cloneNode", &[bt.into()])
                 };

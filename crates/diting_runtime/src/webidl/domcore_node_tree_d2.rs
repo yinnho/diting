@@ -67,7 +67,9 @@ fn check_can_have_children(
     if !matches!(nt, 1 | 9 | 11) {
         svg_throw_dom(
             scope,
-            &format!("Failed to execute '{mth}' on 'Node': This node type does not support this method."),
+            &format!(
+                "Failed to execute '{mth}' on 'Node': This node type does not support this method."
+            ),
             "HierarchyRequestError",
         );
         return false;

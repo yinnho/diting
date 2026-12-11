@@ -716,7 +716,11 @@ unsafe extern "C" fn cb_doc_create_attr_ns(info: *const FunctionCallbackInfo) {
             return;
         };
         let rs = s.to_rust_string_lossy(scope);
-        if rs.is_empty() { None } else { Some(rs) }
+        if rs.is_empty() {
+            None
+        } else {
+            Some(rs)
+        }
     };
     let Some(qs) = args.get(1).to_string(scope) else {
         return;

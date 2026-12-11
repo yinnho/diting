@@ -742,8 +742,7 @@ unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) 
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    if let Some(nl) =
-        super::live_collections::get_or_create_child_nodes(scope, global, args.this())
+    if let Some(nl) = super::live_collections::get_or_create_child_nodes(scope, global, args.this())
     {
         rv.set(nl);
     }

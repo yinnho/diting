@@ -270,7 +270,11 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
             return;
         };
         let rs = s.to_rust_string_lossy(scope);
-        if rs.is_empty() { None } else { Some(rs) }
+        if rs.is_empty() {
+            None
+        } else {
+            Some(rs)
+        }
     };
     let Some(n_s) = args.get(1).to_string(scope) else {
         return;
@@ -279,7 +283,8 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     let Some(v_s) = args.get(2).to_string(scope) else {
         return;
     };
-    let Some((norm_ns, _, _)) = super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn_rust)
+    let Some((norm_ns, _, _)) =
+        super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn_rust)
     else {
         return;
     };

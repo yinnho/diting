@@ -780,7 +780,10 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
 unsafe extern "C" fn cb_touch_list_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     v8::callback_scope!(unsafe scope, info);
-    throw_type_error(scope, "Failed to construct 'TouchList': Illegal constructor");
+    throw_type_error(
+        scope,
+        "Failed to construct 'TouchList': Illegal constructor",
+    );
 }
 
 unsafe extern "C" fn cb_touch_list_length_get(info: *const FunctionCallbackInfo) {

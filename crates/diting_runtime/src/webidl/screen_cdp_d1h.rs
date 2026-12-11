@@ -177,9 +177,9 @@ unsafe extern "C" fn cb_scr_onchange_set(info: *const FunctionCallbackInfo) {
         v8::null(scope).into()
     };
     let k = v8_str(scope, "_onchange");
-    let _ = args
-        .this()
-        .define_own_property(scope, k.into(), coerced, v8::PropertyAttribute::DONT_ENUM);
+    let _ =
+        args.this()
+            .define_own_property(scope, k.into(), coerced, v8::PropertyAttribute::DONT_ENUM);
     crate::native::event_target::sync_on_handler_listener(scope, args.this(), "change", coerced);
 }
 
@@ -275,7 +275,8 @@ unsafe extern "C" fn cb_screen_override(info: *const FunctionCallbackInfo) {
     let t_val = if has_t {
         t_arg
     } else {
-        get_prop(scope, st, "ownOrient").unwrap_or_else(|| v8_str(scope, "landscape-primary").into())
+        get_prop(scope, st, "ownOrient")
+            .unwrap_or_else(|| v8_str(scope, "landscape-primary").into())
     };
     set_prop(scope, store, "orientType", t_val);
     let ang = if has_t {

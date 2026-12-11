@@ -368,11 +368,9 @@ unsafe extern "C" fn cb_dp_doc_getter(info: *const FunctionCallbackInfo) {
         }
         // 18: children ([root?])
         18 => {
-            if let Some(col) = super::live_collections::get_or_create_live_children(
-                scope,
-                global,
-                args.this(),
-            ) {
+            if let Some(col) =
+                super::live_collections::get_or_create_live_children(scope, global, args.this())
+            {
                 rv.set(col);
             }
         }

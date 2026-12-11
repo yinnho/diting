@@ -719,9 +719,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let Some((n, o)) =
-                req_node_off_arg(scope, global, &args, "Failed to execute 'setEnd' on 'Range'")
-            else {
+            let Some((n, o)) = req_node_off_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'setEnd' on 'Range'",
+            ) else {
                 return;
             };
             if !rng_check_offset(scope, n, o as f64) {
@@ -786,9 +789,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             }
         }
         7 => {
-            let Some(n) =
-                req_node_arg(scope, global, &args, "Failed to execute 'selectNode' on 'Range'")
-            else {
+            let Some(n) = req_node_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'selectNode' on 'Range'",
+            ) else {
                 return;
             };
             let Some(p) = get_prop(scope, n, "parentNode")
@@ -1169,9 +1175,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             let _ = rng_contents(scope, global, this, true);
         }
         19 => {
-            let Some(node_o) =
-                req_node_arg(scope, global, &args, "Failed to execute 'insertNode' on 'Range'")
-            else {
+            let Some(node_o) = req_node_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'insertNode' on 'Range'",
+            ) else {
                 return;
             };
             let node: Local<v8::Value> = node_o.into();

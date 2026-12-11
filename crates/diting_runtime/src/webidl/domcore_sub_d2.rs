@@ -273,7 +273,9 @@ unsafe extern "C" fn cb_doctype_get(info: *const FunctionCallbackInfo) {
                 .and_then(|wm| call_method(scope, wm, "get", &[this.into()]))
                 .filter(|v| v.is_object());
             if let Some(od) = wm_hit
-                .or_else(|| get_prop(scope, this, "_ownerDocument").filter(|v| v.boolean_value(scope)))
+                .or_else(|| {
+                    get_prop(scope, this, "_ownerDocument").filter(|v| v.boolean_value(scope))
+                })
                 .or_else(|| get_prop(scope, global, "document"))
             {
                 rv.set(od);

@@ -418,7 +418,9 @@ fn collect_descendant_elements<'s>(
     if nid.is_number() {
         if let Some(ops) = ops_obj(scope, global) {
             let star = v8_str(scope, "*");
-            if let Some(raw_ids) = call_method(scope, ops, "op_query_selector_all", &[nid, star.into()]) {
+            if let Some(raw_ids) =
+                call_method(scope, ops, "op_query_selector_all", &[nid, star.into()])
+            {
                 let raw_arr: Local<v8::Value> = if raw_ids.boolean_value(scope) {
                     raw_ids
                 } else {
@@ -461,10 +463,7 @@ fn collect_descendant_elements<'s>(
     out
 }
 
-fn elem_qualified_name(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-) -> String {
+fn elem_qualified_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
     let ln = get_prop(scope, el, "localName")
         .filter(|v| !v.is_null_or_undefined())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -547,12 +546,12 @@ pub(crate) fn eval_live_spec<'s>(
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope));
                 let el_qn = elem_qualified_name(scope, el);
-                let matched = if is_html_doc && ns.as_deref() == Some("http://www.w3.org/1999/xhtml")
-                {
-                    el_qn == qn_ascii_lower
-                } else {
-                    el_qn == qn
-                };
+                let matched =
+                    if is_html_doc && ns.as_deref() == Some("http://www.w3.org/1999/xhtml") {
+                        el_qn == qn_ascii_lower
+                    } else {
+                        el_qn == qn
+                    };
                 if matched {
                     out.set_index(scope, oi, el.into());
                     oi += 1;

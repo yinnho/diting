@@ -543,7 +543,7 @@ unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
     if cb.is_null() || cb.is_undefined() {
         return;
     } // EventListener? - inert registration
-    // already-aborted signal: do not register
+      // already-aborted signal: do not register
     if let Some(sig) = o.signal {
         if let Ok(so) = Local::<v8::Object>::try_from(sig) {
             let k = s(scope, "aborted");

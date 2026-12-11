@@ -19,15 +19,11 @@ pub(crate) fn is_valid_element_name(name: &str) -> bool {
     };
     if first.is_ascii_alphabetic() {
         chars.all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '.' | '_')
-                || (c as u32) >= 0x80
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_') || (c as u32) >= 0x80
         })
     } else if first == ':' || first == '_' || (first as u32) >= 0x80 {
         chars.all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '.' | '_' | ':')
-                || (c as u32) >= 0x80
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':') || (c as u32) >= 0x80
         })
     } else {
         false
@@ -61,7 +57,9 @@ pub(crate) fn validate_and_extract_element(
                         || matches!(c, '-' | '.' | '_' | ':')
                         || (c as u32) >= 0x80
                 })
-                || l.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '.')
+                || l.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '.')
             {
                 throw_dom_exception(
                     scope,

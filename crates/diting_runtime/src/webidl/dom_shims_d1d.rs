@@ -317,12 +317,8 @@ pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
             for name in ["forEach", "entries", "keys", "values"] {
                 let k = v8::String::new(scope, name).unwrap();
                 if let Some(f) = ap.get(scope, k.into()) {
-                    let _ = proto.define_own_property(
-                        scope,
-                        k.into(),
-                        f,
-                        PropertyAttribute::DONT_ENUM,
-                    );
+                    let _ =
+                        proto.define_own_property(scope, k.into(), f, PropertyAttribute::DONT_ENUM);
                     if name == "values" {
                         let sym = v8::Symbol::get_iterator(scope);
                         let _ = proto.define_own_property(

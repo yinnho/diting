@@ -743,9 +743,15 @@ unsafe extern "C" fn cb_attr_by_name(info: *const FunctionCallbackInfo) {
     };
     let row = find_row_by_name(scope, el, &label);
     if tag == 1 {
-        if let Some(a) =
-            remove_row(scope, ctx, el, row, "NamedNodeMap", "removeNamedItem", &label)
-        {
+        if let Some(a) = remove_row(
+            scope,
+            ctx,
+            el,
+            row,
+            "NamedNodeMap",
+            "removeNamedItem",
+            &label,
+        ) {
             rv.set(a);
         }
     } else {
@@ -1069,9 +1075,8 @@ unsafe extern "C" fn cb_el_toggle_get_has_attr(info: *const FunctionCallbackInfo
             scope.throw_exception(exc);
             return;
         }
-        let force_off = args.length() < 2
-            || args.get(1).is_undefined()
-            || !args.get(1).boolean_value(scope);
+        let force_off =
+            args.length() < 2 || args.get(1).is_undefined() || !args.get(1).boolean_value(scope);
         if force_off {
             if let Some(row) = find_row_by_name(scope, el, &name) {
                 detach_row(scope, ctx, el, &row);

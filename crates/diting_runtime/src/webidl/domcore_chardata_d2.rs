@@ -224,8 +224,8 @@ unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallbackInfo) {
                         rv.set_bool(false);
                         return;
                     };
-                    let ns =
-                        get_prop(scope, ai, "namespaceURI").unwrap_or_else(|| v8::null(scope).into());
+                    let ns = get_prop(scope, ai, "namespaceURI")
+                        .unwrap_or_else(|| v8::null(scope).into());
                     let ln = get_prop(scope, ai, "localName")
                         .unwrap_or_else(|| v8::undefined(scope).into());
                     let av =

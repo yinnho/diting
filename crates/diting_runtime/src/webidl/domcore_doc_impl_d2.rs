@@ -40,9 +40,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
     let cache = get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
     let this_doc = args.this();
     let set_owner = |scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>| {
-        if get_prop(scope, global, "document")
-            .is_none_or(|md| !md.strict_equals(this_doc.into()))
-        {
+        if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this_doc.into())) {
             if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -347,9 +345,12 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
             {
                 let h = v8_str(scope, "html");
                 let e = v8_str(scope, "");
-                if let Some(dt) =
-                    call_method(scope, imp, "createDocumentType", &[h.into(), e.into(), e.into()])
-                {
+                if let Some(dt) = call_method(
+                    scope,
+                    imp,
+                    "createDocumentType",
+                    &[h.into(), e.into(), e.into()],
+                ) {
                     let _ = call_method(scope, doc, "appendChild", &[dt]);
                 }
             }

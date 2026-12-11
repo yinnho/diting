@@ -704,7 +704,8 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             let a_start = args.get(1);
             if a_start.is_object() {
                 if let Ok(opts) = Local::<v8::Object>::try_from(a_start) {
-                    if let Some(dv) = get_prop(scope, opts, "detail").filter(|v| !v.is_undefined()) {
+                    if let Some(dv) = get_prop(scope, opts, "detail").filter(|v| !v.is_undefined())
+                    {
                         detail_v = Some(dv);
                     }
                     let opt_start = get_prop(scope, opts, "start").filter(|v| !v.is_undefined());
