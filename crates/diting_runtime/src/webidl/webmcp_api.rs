@@ -102,7 +102,8 @@ unsafe extern "C" fn cb_emit(info: *const FunctionCallbackInfo) {
         args.get(0).to_rust_string_lossy(scope)
     );
     let global = scope.get_current_context().global(scope);
-    let Some(ops) = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };

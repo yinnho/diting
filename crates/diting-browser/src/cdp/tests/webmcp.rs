@@ -49,9 +49,7 @@ async fn enable_replays_registered_tools_and_follows_changes() {
         )
         .await;
     let _ = present;
-    client
-        .run("WebMCP.enable", json!({}), Some(&session))
-        .await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
     let added = event_named(&mut client, "WebMCP.toolsAdded").await;
     let tool = &added["params"]["tools"][0];
     assert_eq!(tool["name"], "echo");
@@ -80,9 +78,7 @@ async fn enable_replays_registered_tools_and_follows_changes() {
 async fn invoke_tool_reports_invoked_and_responded() {
     let _net = crate::server::test_util::net_env_guard();
     let (mut client, session, _) = tool_page().await;
-    client
-        .run("WebMCP.enable", json!({}), Some(&session))
-        .await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
     client.eval(REGISTER_ECHO, &session).await;
     let added = event_named(&mut client, "WebMCP.toolsAdded").await;
     let frame = added["params"]["tools"][0]["frameId"].clone();
@@ -112,9 +108,7 @@ async fn invoke_tool_reports_invoked_and_responded() {
 async fn page_initiated_and_failing_invocations_are_reported() {
     let _net = crate::server::test_util::net_env_guard();
     let (mut client, session, _) = tool_page().await;
-    client
-        .run("WebMCP.enable", json!({}), Some(&session))
-        .await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
     client
         .eval(
             "document.modelContext.registerTool({ name: 'boom', description: 'd', \
@@ -155,9 +149,7 @@ async fn page_initiated_and_failing_invocations_are_reported() {
 async fn cancel_invocation_aborts_the_tool() {
     let _net = crate::server::test_util::net_env_guard();
     let (mut client, session, _) = tool_page().await;
-    client
-        .run("WebMCP.enable", json!({}), Some(&session))
-        .await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
     client
         .eval(
             "globalThis.aborted = false;\
@@ -215,9 +207,7 @@ async fn events_follow_the_session_enable_flag_and_bad_calls_are_refused() {
     let (mut client, session, _) = tool_page().await;
     // Not enabled: tools register and nobody is told.
     client.eval(REGISTER_ECHO, &session).await;
-    client
-        .run("WebMCP.enable", json!({}), Some(&session))
-        .await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
     event_named(&mut client, "WebMCP.toolsAdded").await;
     client
         .run("WebMCP.disable", json!({}), Some(&session))
@@ -242,9 +232,7 @@ async fn events_follow_the_session_enable_flag_and_bad_calls_are_refused() {
         client.events
     );
 
-    client
-        .run("WebMCP.enable", json!({}), Some(&session))
-        .await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
     // A change the page made while off may still be draining when the
     // domain comes back on; the replay is the event that lists both tools.
     let mut replay = event_named(&mut client, "WebMCP.toolsAdded").await;
@@ -262,7 +250,11 @@ async fn events_follow_the_session_enable_flag_and_bad_calls_are_refused() {
         .await;
     assert!(msg.contains("No tool named echo"), "{msg}");
     client
-        .invalid("WebMCP.invokeTool", json!({ "toolName": "echo" }), Some(&session))
+        .invalid(
+            "WebMCP.invokeTool",
+            json!({ "toolName": "echo" }),
+            Some(&session),
+        )
         .await;
     client
         .invalid("WebMCP.cancelInvocation", json!({}), Some(&session))
