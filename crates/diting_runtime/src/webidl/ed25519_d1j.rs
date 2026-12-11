@@ -36,18 +36,33 @@ const ED_PKCS8: &[u8] = &[
 const ED_SPKI: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
+const ED448_PKCS8: &[u8] = &[
+    0x30, 0x47, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x04, 0x3b, 0x04, 0x39,
+];
+const ED448_SPKI: &[u8] = &[
+    0x30, 0x43, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x03, 0x3a, 0x00,
+];
 const X_PKCS8: &[u8] = &[
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
 ];
 const X_SPKI: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00,
 ];
+const X448_PKCS8: &[u8] = &[
+    0x30, 0x46, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x04, 0x3a, 0x04, 0x38,
+];
+const X448_SPKI: &[u8] = &[
+    0x30, 0x42, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x03, 0x39, 0x00,
+];
 
 struct OkpSpec {
     name: &'static str,
+    key_len: usize,
+    is_ed: bool,
     pkcs8_hdr: &'static [u8],
     spki_hdr: &'static [u8],
     pub_op: &'static str,
+    check_op: &'static str,
     pub_allowed: &'static [&'static str],
     priv_allowed: &'static [&'static str],
     all_allowed: &'static [&'static str],
@@ -57,18 +72,48 @@ fn okp_spec(name: &str) -> Option<OkpSpec> {
     match name {
         "Ed25519" => Some(OkpSpec {
             name: "Ed25519",
+            key_len: 32,
+            is_ed: true,
             pkcs8_hdr: ED_PKCS8,
             spki_hdr: ED_SPKI,
             pub_op: "op_subtle_ed25519_public",
+            check_op: "op_subtle_ed25519_check",
+            pub_allowed: &["verify"],
+            priv_allowed: &["sign"],
+            all_allowed: &["sign", "verify"],
+        }),
+        "Ed448" => Some(OkpSpec {
+            name: "Ed448",
+            key_len: 57,
+            is_ed: true,
+            pkcs8_hdr: ED448_PKCS8,
+            spki_hdr: ED448_SPKI,
+            pub_op: "op_subtle_ed448_public",
+            check_op: "op_subtle_ed448_check",
             pub_allowed: &["verify"],
             priv_allowed: &["sign"],
             all_allowed: &["sign", "verify"],
         }),
         "X25519" => Some(OkpSpec {
             name: "X25519",
+            key_len: 32,
+            is_ed: false,
             pkcs8_hdr: X_PKCS8,
             spki_hdr: X_SPKI,
             pub_op: "op_subtle_x25519_public",
+            check_op: "",
+            pub_allowed: &[],
+            priv_allowed: &["deriveKey", "deriveBits"],
+            all_allowed: &["deriveKey", "deriveBits"],
+        }),
+        "X448" => Some(OkpSpec {
+            name: "X448",
+            key_len: 56,
+            is_ed: false,
+            pkcs8_hdr: X448_PKCS8,
+            spki_hdr: X448_SPKI,
+            pub_op: "op_subtle_x448_public",
+            check_op: "",
             pub_allowed: &[],
             priv_allowed: &["deriveKey", "deriveBits"],
             all_allowed: &["deriveKey", "deriveBits"],
@@ -124,14 +169,14 @@ fn okp_valid_pub_point<'s>(
     spec: &OkpSpec,
     pub_b: &[u8],
 ) -> Result<(), Local<'s, v8::Value>> {
-    if spec.name == "Ed25519" {
+    if spec.is_ed {
         let pub_u8 = vec_to_u8_array(scope, pub_b);
-        let ok = call_op_raw(scope, global, "op_subtle_ed25519_check", &[pub_u8.into()])?;
+        let ok = call_op_raw(scope, global, spec.check_op, &[pub_u8.into()])?;
         if !ok.boolean_value(scope) {
             return Err(sc_dom_err(
                 scope,
                 global,
-                "Invalid Ed25519 public key",
+                &format!("Invalid {} public key", spec.name),
                 "DataError",
             ));
         }
@@ -222,8 +267,8 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     .filter(|u| spec.pub_allowed.contains(&u.as_str()))
                     .cloned()
                     .collect();
-                let n32 = v8::Integer::new(scope, 32);
-                let seed_v = call_op_raw(scope, global, "op_random_bytes", &[n32.into()])?;
+                let n_seed = v8::Integer::new(scope, spec.key_len as i32);
+                let seed_v = call_op_raw(scope, global, "op_random_bytes", &[n_seed.into()])?;
                 let seed_b = read_bytes_from_val(scope, seed_v);
                 let seed_u8 = vec_to_u8_array(scope, &seed_b);
                 let pub_v = call_op_raw(scope, global, spec.pub_op, &[seed_u8.into()])?;
@@ -299,11 +344,11 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     "raw" => {
                         let b = require_buf_arg(scope, kd, "importKey", 2)?;
                         check_key_usages(scope, global, &usages, spec.pub_allowed, true)?;
-                        if b.len() != 32 {
+                        if b.len() != spec.key_len {
                             return Err(sc_dom_err(
                                 scope,
                                 global,
-                                &format!("{} public key must be 32 bytes", spec.name),
+                                &format!("{} public key must be {} bytes", spec.name, spec.key_len),
                                 "DataError",
                             ));
                         }
@@ -316,7 +361,9 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     "spki" => {
                         let b = require_buf_arg(scope, kd, "importKey", 2)?;
                         check_key_usages(scope, global, &usages, spec.pub_allowed, true)?;
-                        if b.len() != spec.spki_hdr.len() + 32 || !b.starts_with(spec.spki_hdr) {
+                        if b.len() != spec.spki_hdr.len() + spec.key_len
+                            || !b.starts_with(spec.spki_hdr)
+                        {
                             return Err(sc_dom_err(
                                 scope,
                                 global,
@@ -334,7 +381,9 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     "pkcs8" => {
                         let b = require_buf_arg(scope, kd, "importKey", 2)?;
                         check_key_usages(scope, global, &usages, spec.priv_allowed, false)?;
-                        if b.len() != spec.pkcs8_hdr.len() + 32 || !b.starts_with(spec.pkcs8_hdr) {
+                        if b.len() != spec.pkcs8_hdr.len() + spec.key_len
+                            || !b.starts_with(spec.pkcs8_hdr)
+                        {
                             return Err(sc_dom_err(
                                 scope,
                                 global,
@@ -386,7 +435,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                         {
                             return Err(sc_dom_err(scope, global, "Invalid OKP JWK", "DataError"));
                         }
-                        if spec.name == "Ed25519" {
+                        if spec.is_ed {
                             if let Some(av) =
                                 get_prop(scope, jwk, "alg").filter(|v| !v.is_undefined())
                             {
@@ -395,11 +444,11 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                                 } else {
                                     String::new()
                                 };
-                                if a != "Ed25519" && a != "EdDSA" {
+                                if a != spec.name && a != "EdDSA" {
                                     return Err(sc_dom_err(
                                         scope,
                                         global,
-                                        "JWK 'alg' does not match Ed25519",
+                                        &format!("JWK 'alg' does not match {}", spec.name),
                                         "DataError",
                                     ));
                                 }
@@ -409,7 +458,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                             if let Some(uv) =
                                 get_prop(scope, jwk, "use").filter(|v| !v.is_undefined())
                             {
-                                let want = if spec.name == "Ed25519" { "sig" } else { "enc" };
+                                let want = if spec.is_ed { "sig" } else { "enc" };
                                 if !uv.is_string() || uv.to_rust_string_lossy(scope) != want {
                                     return Err(sc_dom_err(
                                         scope,
@@ -430,11 +479,11 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                                 "DataError",
                             )
                         })?;
-                        if pub_b.len() != 32 {
+                        if pub_b.len() != spec.key_len {
                             return Err(sc_dom_err(
                                 scope,
                                 global,
-                                "OKP JWK 'x' must be 32 bytes",
+                                &format!("OKP JWK 'x' must be {} bytes", spec.key_len),
                                 "DataError",
                             ));
                         }
@@ -456,11 +505,11 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                                     "DataError",
                                 )
                             })?;
-                            if seed_b.len() != 32 {
+                            if seed_b.len() != spec.key_len {
                                 return Err(sc_dom_err(
                                     scope,
                                     global,
-                                    "OKP JWK 'd' must be 32 bytes",
+                                    &format!("OKP JWK 'd' must be {} bytes", spec.key_len),
                                     "DataError",
                                 ));
                             }
@@ -588,6 +637,9 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     }
                     "jwk" => {
                         let jwk = v8::Object::new(scope);
+                        if spec.name == "Ed25519" || spec.name == "Ed448" {
+                            set_str(scope, jwk, "alg", spec.name);
+                        }
                         set_str(scope, jwk, "crv", spec.name);
                         if kt == "private" {
                             let seed_b = get_prop(scope, m, "seed")
@@ -632,7 +684,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
             let Ok(key) = Local::<v8::Object>::try_from(args.get(1)) else {
                 return;
             };
-            let (alg_name, _) = match normalize_algo(scope, global, args.get(0)) {
+            let (alg_name, alg_obj) = match normalize_algo(scope, global, args.get(0)) {
                 Ok(v) => v,
                 Err(e) => {
                     rv.set(sc_reject(scope, e));
@@ -640,7 +692,9 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 }
             };
             let k_alg = okp_key_alg(scope, key);
-            if alg_name != "Ed25519" && k_alg != "Ed25519" {
+            let is_ed_alg = alg_name == "Ed25519" || alg_name == "Ed448";
+            let is_ed_key = k_alg == "Ed25519" || k_alg == "Ed448";
+            if !is_ed_alg && !is_ed_key {
                 if let Some(r) = orig_call(scope, state, subtle, &args, 5, 3) {
                     rv.set(r);
                 }
@@ -648,7 +702,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
             }
             let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
                 let data = require_buf_arg(scope, args.get(2), "sign", 3)?;
-                if alg_name != "Ed25519" {
+                if !is_ed_alg {
                     if okp_spec(&alg_name).is_some() {
                         return Err(sc_dom_err(
                             scope,
@@ -664,7 +718,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                         "InvalidAccessError",
                     ));
                 }
-                if k_alg != "Ed25519" {
+                if k_alg != alg_name {
                     return Err(sc_dom_err(
                         scope,
                         global,
@@ -696,8 +750,33 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 let seed =
                     get_prop(scope, m, "seed").unwrap_or_else(|| v8::undefined(scope).into());
                 let db = vec_to_u8_array(scope, &data);
-                let sig_v =
-                    call_op_raw(scope, global, "op_subtle_ed25519_sign", &[seed, db.into()])?;
+                let sig_v = if alg_name == "Ed448" {
+                    let ctx_b =
+                        match get_prop(scope, alg_obj, "context").filter(|v| !v.is_undefined()) {
+                            Some(cv) => {
+                                let b = require_buf_arg(scope, cv, "sign", 1)?;
+                                if b.len() > 255 {
+                                    return Err(sc_dom_err(
+                                        scope,
+                                        global,
+                                        "Ed448 context length must be at most 255 bytes",
+                                        "OperationError",
+                                    ));
+                                }
+                                b
+                            }
+                            None => Vec::new(),
+                        };
+                    let cb = vec_to_u8_array(scope, &ctx_b);
+                    call_op_raw(
+                        scope,
+                        global,
+                        "op_subtle_ed448_sign",
+                        &[seed, db.into(), cb.into()],
+                    )?
+                } else {
+                    call_op_raw(scope, global, "op_subtle_ed25519_sign", &[seed, db.into()])?
+                };
                 let sig_b = read_bytes_from_val(scope, sig_v);
                 Ok(bytes_to_ab(scope, &sig_b).into())
             })();
@@ -717,7 +796,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
             let Ok(key) = Local::<v8::Object>::try_from(args.get(1)) else {
                 return;
             };
-            let (alg_name, _) = match normalize_algo(scope, global, args.get(0)) {
+            let (alg_name, alg_obj) = match normalize_algo(scope, global, args.get(0)) {
                 Ok(v) => v,
                 Err(e) => {
                     rv.set(sc_reject(scope, e));
@@ -725,7 +804,9 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 }
             };
             let k_alg = okp_key_alg(scope, key);
-            if alg_name != "Ed25519" && k_alg != "Ed25519" {
+            let is_ed_alg = alg_name == "Ed25519" || alg_name == "Ed448";
+            let is_ed_key = k_alg == "Ed25519" || k_alg == "Ed448";
+            if !is_ed_alg && !is_ed_key {
                 if let Some(r) = orig_call(scope, state, subtle, &args, 6, 4) {
                     rv.set(r);
                 }
@@ -734,7 +815,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
             let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
                 let sig = require_buf_arg(scope, args.get(2), "verify", 3)?;
                 let data = require_buf_arg(scope, args.get(3), "verify", 4)?;
-                if alg_name != "Ed25519" {
+                if !is_ed_alg {
                     if okp_spec(&alg_name).is_some() {
                         return Err(sc_dom_err(
                             scope,
@@ -750,7 +831,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                         "InvalidAccessError",
                     ));
                 }
-                if k_alg != "Ed25519" {
+                if k_alg != alg_name {
                     return Err(sc_dom_err(
                         scope,
                         global,
@@ -783,12 +864,38 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     get_prop(scope, m, "pub").unwrap_or_else(|| v8::undefined(scope).into());
                 let sb = vec_to_u8_array(scope, &sig);
                 let db = vec_to_u8_array(scope, &data);
-                call_op_raw(
-                    scope,
-                    global,
-                    "op_subtle_ed25519_verify",
-                    &[pub_k, sb.into(), db.into()],
-                )
+                if alg_name == "Ed448" {
+                    let ctx_b =
+                        match get_prop(scope, alg_obj, "context").filter(|v| !v.is_undefined()) {
+                            Some(cv) => {
+                                let b = require_buf_arg(scope, cv, "verify", 1)?;
+                                if b.len() > 255 {
+                                    return Err(sc_dom_err(
+                                        scope,
+                                        global,
+                                        "Ed448 context length must be at most 255 bytes",
+                                        "OperationError",
+                                    ));
+                                }
+                                b
+                            }
+                            None => Vec::new(),
+                        };
+                    let cb = vec_to_u8_array(scope, &ctx_b);
+                    call_op_raw(
+                        scope,
+                        global,
+                        "op_subtle_ed448_verify",
+                        &[pub_k, sb.into(), db.into(), cb.into()],
+                    )
+                } else {
+                    call_op_raw(
+                        scope,
+                        global,
+                        "op_subtle_ed25519_verify",
+                        &[pub_k, sb.into(), db.into()],
+                    )
+                }
             })();
             match res {
                 Ok(v) => rv.set(sc_resolve(scope, v)),

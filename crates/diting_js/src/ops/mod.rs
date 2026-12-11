@@ -29,6 +29,7 @@ mod band;
 mod canvas;
 mod compression;
 mod css;
+mod curve448;
 mod ecdsa;
 mod ed25519;
 mod encoding;
@@ -51,6 +52,10 @@ pub use band::{band_frame, band_frame_cut, band_frame_cut_with_text, band_frame_
 pub(crate) use canvas::{op_canvas_jpeg, op_canvas_png};
 #[cfg(feature = "screenshot")]
 pub(crate) use canvas::{op_canvas_store, op_canvas_text};
+pub(crate) use curve448::{
+    op_subtle_ed448_check, op_subtle_ed448_public, op_subtle_ed448_sign, op_subtle_ed448_verify,
+    op_subtle_x448_derive, op_subtle_x448_public,
+};
 pub(crate) use ecdsa::{
     op_subtle_ecdh_derive_bits, op_subtle_ecdsa_generate, op_subtle_ecdsa_import_private,
     op_subtle_ecdsa_import_public, op_subtle_ecdsa_sign, op_subtle_ecdsa_verify,
@@ -231,6 +236,12 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         op_subtle_ed25519_verify(),
         op_subtle_x25519_public(),
         op_subtle_x25519_derive(),
+        op_subtle_ed448_check(),
+        op_subtle_ed448_public(),
+        op_subtle_ed448_sign(),
+        op_subtle_ed448_verify(),
+        op_subtle_x448_public(),
+        op_subtle_x448_derive(),
         op_subtle_mlkem_generate(),
         op_subtle_mlkem_public(),
         op_subtle_mlkem_encap(),

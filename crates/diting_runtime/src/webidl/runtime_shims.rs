@@ -96,7 +96,6 @@ unsafe extern "C" fn cb_is_secure_context(info: *const FunctionCallbackInfo) {
                     || h == "::1"
                     || h == "[::1]"
                     || h.starts_with("127.")
-                    || h == "0.0.0.0"
             }
             _ => false,
         },

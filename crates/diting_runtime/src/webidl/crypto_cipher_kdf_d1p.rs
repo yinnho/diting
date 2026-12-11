@@ -331,13 +331,14 @@ pub(super) fn ecdh_derive_bits<'s>(
 pub(super) fn x25519_derive_bits<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    alg_name: &str,
     alg_obj: Local<'_, v8::Object>,
     base_key: Local<'_, v8::Object>,
     length_opt: Option<Local<'_, v8::Value>>,
     usage: &str,
 ) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
     let pub_o = read_derive_public(scope, global, alg_obj, usage)?;
-    require_base_key(scope, global, base_key, "X25519", usage)?;
+    require_base_key(scope, global, base_key, alg_name, usage)?;
     if !get_prop(scope, base_key, "type")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "private")
     {
@@ -356,11 +357,11 @@ pub(super) fn x25519_derive_bits<'s>(
     let pub_type = get_prop(scope, pub_o, "type")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if pub_alg != "X25519" || pub_type != "public" {
+    if pub_alg != alg_name || pub_type != "public" {
         return Err(sc_dom_err(
             scope,
             global,
-            "The X25519 'public' key is of the wrong type",
+            &format!("The {alg_name} 'public' key is of the wrong type"),
             "InvalidAccessError",
         ));
     }
@@ -374,7 +375,12 @@ pub(super) fn x25519_derive_bits<'s>(
     })?;
     let seed_v = get_prop(scope, bm, "seed").unwrap_or_else(|| v8::undefined(scope).into());
     let peer_v = get_prop(scope, pm, "pub").unwrap_or_else(|| v8::undefined(scope).into());
-    let sec_res = call_op_raw(scope, global, "op_subtle_x25519_derive", &[seed_v, peer_v])?;
+    let derive_op = if alg_name == "X448" {
+        "op_subtle_x448_derive"
+    } else {
+        "op_subtle_x25519_derive"
+    };
+    let sec_res = call_op_raw(scope, global, derive_op, &[seed_v, peer_v])?;
     let secret = read_bytes_from_val(scope, sec_res);
     truncate_derived_bits(scope, global, &secret, length_opt)
 }

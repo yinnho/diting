@@ -357,6 +357,29 @@ impl JsRuntime {
             .expect("init should not fail");
         let init_ms = t_init.elapsed().as_micros();
 
+        // WebCryptoAPI [SecureContext] gate: hide `crypto.subtle`, `SubtleCrypto`,
+        // and `CryptoKey` on explicitly non-trustworthy HTTP/WS origins (e.g.
+        // `http://0.0.0.0:...` or `http://example.com/...`) while preserving them
+        // on `about:blank` (direct test runtimes) and trustworthy origins.
+        if let Ok(u) = url::Url::parse(base_url) {
+            if matches!(u.scheme(), "http" | "ws") {
+                let h = u.host_str().unwrap_or("");
+                let trustworthy = h == "localhost"
+                    || h.ends_with(".localhost")
+                    || h == "::1"
+                    || h == "[::1]"
+                    || h.starts_with("127.");
+                if !trustworthy {
+                    let _ = runtime.execute_script(
+                        "<anonymous>",
+                        "delete globalThis.SubtleCrypto; delete globalThis.CryptoKey; \
+                         if (globalThis.crypto) delete globalThis.crypto.subtle; \
+                         if (globalThis.Crypto && globalThis.Crypto.prototype) delete globalThis.Crypto.prototype.subtle;",
+                    );
+                }
+            }
+        }
+
         // document.all needs a real [[IsHTMLDDA]] object (typeof "undefined"
         // yet indexable/callable); only V8's `%GetUndetectable()` can mint
         // one. Natives syntax is on for exactly this one compile, under the

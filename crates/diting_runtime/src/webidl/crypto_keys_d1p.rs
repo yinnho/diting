@@ -36,7 +36,7 @@ pub(super) const KNOWN_USAGES: [&str; 12] = [
 
 pub(super) const CIPHER_ALGS: [&str; 4] = ["RSA-OAEP", "AES-CTR", "AES-CBC", "AES-GCM"];
 pub(super) const WRAP_ALGS: [&str; 5] = ["RSA-OAEP", "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW"];
-pub(super) const IMPORT_ALGS: [&str; 14] = [
+pub(super) const IMPORT_ALGS: [&str; 16] = [
     "AES-CTR",
     "AES-CBC",
     "AES-GCM",
@@ -50,7 +50,9 @@ pub(super) const IMPORT_ALGS: [&str; 14] = [
     "ECDSA",
     "ECDH",
     "Ed25519",
+    "Ed448",
     "X25519",
+    "X448",
 ];
 
 // ============================================================================
@@ -664,7 +666,9 @@ pub(super) fn canon_algo_name(upper: &str) -> Option<&'static str> {
         "ECDSA" => Some("ECDSA"),
         "ECDH" => Some("ECDH"),
         "ED25519" => Some("Ed25519"),
+        "ED448" => Some("Ed448"),
         "X25519" => Some("X25519"),
+        "X448" => Some("X448"),
         _ => None,
     }
 }

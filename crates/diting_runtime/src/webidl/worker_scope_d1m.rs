@@ -591,8 +591,11 @@ pub(super) fn build_worker_surface<'s>(
         }
     }
     for &k in SURFACE_COPIES {
-        if let Some(v) = get_prop(scope, global, k) {
-            set_prop(scope, surf, k, v);
+        let kv = v8_str(scope, k);
+        if global.has(scope, kv.into()) == Some(true) {
+            if let Some(v) = global.get(scope, kv.into()) {
+                set_prop(scope, surf, k, v);
+            }
         }
     }
 
