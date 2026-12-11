@@ -883,6 +883,38 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         }
     }
 
+    if let (Some(fc), Some(od)) = (
+        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        get_prop(scope, global, "__diting_ownerDocs"),
+    ) {
+        let wrap_doc_ctor = get_prop(scope, global, "__diting_mkIframeDocCtor")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .or_else(|| {
+                let p_c = v8_str(scope, "C");
+                let p_w = v8_str(scope, "w");
+                let p_od = v8_str(scope, "od");
+                let body = v8_str(
+                    scope,
+                    "const p = new Proxy(C, { construct(t, a, nt) { const n = Reflect.construct(t, a, nt === p ? t : nt); od.set(n, w.document); return n; } }); return p;",
+                );
+                let f = fc
+                    .new_instance(scope, &[p_c.into(), p_w.into(), p_od.into(), body.into()])
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+                install_hidden_val(scope, global, "__diting_mkIframeDocCtor", f.into());
+                Some(f)
+            });
+        if let Some(wf) = wrap_doc_ctor {
+            for cname in ["Text", "Comment"] {
+                if let Some(base_c) = get_prop(scope, global, cname) {
+                    if let Some(proxied) = wf.call(scope, global.into(), &[base_c, this.into(), od])
+                    {
+                        set_prop(scope, this, cname, proxied);
+                    }
+                }
+            }
+        }
+    }
+
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
 }

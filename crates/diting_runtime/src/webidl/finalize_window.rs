@@ -404,6 +404,10 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                 let _ = loc.set_prototype(scope, lp.into());
                 for &k_str in ORDER {
                     if let Some(&d) = saved.get(k_str) {
+                        d.set(scope, k_conf.into(), v_false);
+                        if d.has_own_property(scope, k_writ.into()) == Some(true) {
+                            d.set(scope, k_writ.into(), v_false);
+                        }
                         let kn: Local<Name> = v8::String::new(scope, k_str).unwrap().into();
                         v8::tc_scope!(let tc, scope);
                         let _ = h

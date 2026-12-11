@@ -27,11 +27,7 @@ pub(crate) fn scan_insertion(
 ) -> ScanPayload {
     let conn = dom
         .shadow_including_root(parent)
-        .map(|r| {
-            dom.with_node(r, |n| matches!(n.data, NodeData::Document))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
+        .is_some_and(|r| r == dom.document());
     scan_families(dom, root, conn, moved_conn, nd, ce_states)
 }
 
@@ -41,11 +37,7 @@ pub(crate) fn scan_insertion(
 /// disconnect before they reconnect.
 pub(crate) fn shadow_conn(dom: &DomTree, nid: NodeId) -> bool {
     dom.shadow_including_root(nid)
-        .map(|r| {
-            dom.with_node(r, |n| matches!(n.data, NodeData::Document))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
+        .is_some_and(|r| r == dom.document())
 }
 
 /// Shadow-including preorder element candidates for custom-element

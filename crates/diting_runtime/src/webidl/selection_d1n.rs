@@ -1342,3 +1342,80 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         set_prop(scope, global, "getSelection", gs.into());
     }
 }
+
+fn read_static_range_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    init: Option<Local<'_, v8::Object>>,
+    name: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let v = init
+        .and_then(|io| get_prop(scope, io, name))
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    if v.is_undefined() {
+        let msg = format!(
+            "Failed to construct 'StaticRange': Failed to read the '{name}' property from 'StaticRangeInit': Required member is undefined."
+        );
+        super::convert::throw_type_error(scope, &msg);
+        return None;
+    }
+    if !super::value_families::is_instance_of_global(scope, global, v, "Node") {
+        let msg = format!(
+            "Failed to construct 'StaticRange': Failed to read the '{name}' property from 'StaticRangeInit': Failed to convert value to 'Node'."
+        );
+        super::convert::throw_type_error(scope, &msg);
+        return None;
+    }
+    Local::<v8::Object>::try_from(v).ok()
+}
+
+pub(super) unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if args.length() < 1 {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to construct 'StaticRange': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let init = Local::<v8::Object>::try_from(args.get(0)).ok();
+    // Chrome 145 dict ladder: endContainer BEFORE startContainer.
+    let Some(ec) = read_static_range_node(scope, global, init, "endContainer") else {
+        return;
+    };
+    let Some(sc) = read_static_range_node(scope, global, init, "startContainer") else {
+        return;
+    };
+    let et = super::range_d1n::node_type(scope, ec);
+    let st = super::range_d1n::node_type(scope, sc);
+    if et == 10 || et == 2 || st == 10 || st == 2 {
+        super::convert::throw_dom_exception(
+            scope,
+            "Failed to construct 'StaticRange': Neither startContainer nor endContainer can be a DocumentType or Attribute node.",
+            "InvalidNodeTypeError",
+        );
+        return;
+    }
+    let so = init
+        .and_then(|io| get_prop(scope, io, "startOffset"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let eo = init
+        .and_then(|io| get_prop(scope, io, "endOffset"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let this = args.this();
+    let so_v = v8::Integer::new_from_unsigned(scope, so);
+    let eo_v = v8::Integer::new_from_unsigned(scope, eo);
+    set_prop(scope, this, "_sc", sc.into());
+    set_prop(scope, this, "_so", so_v.into());
+    set_prop(scope, this, "_ec", ec.into());
+    set_prop(scope, this, "_eo", eo_v.into());
+    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
+    rv.set(this.into());
+}

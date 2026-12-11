@@ -38,6 +38,18 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
         .unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let cache = get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
+    let this_doc = args.this();
+    let set_owner = |scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>| {
+        if get_prop(scope, global, "document")
+            .is_none_or(|md| !md.strict_equals(this_doc.into()))
+        {
+            if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, od, "set", &[node, this_doc.into()]);
+            }
+        }
+    };
     match mode {
         0 => {
             let Some(ts) = args.get(0).to_string(scope) else {
@@ -45,19 +57,15 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
             };
             if let Some(ops) = ops_obj(scope, global) {
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[ts.into()]) {
-                    rv.set(wrap_node(scope, global, nid));
+                    let w = wrap_node(scope, global, nid);
+                    set_owner(scope, w);
+                    rv.set(w);
                 }
             }
         }
         1 => {
-            let a0 = args.get(0);
-            let ts = if a0.is_null_or_undefined() {
-                v8_str(scope, "")
-            } else {
-                let Some(s) = a0.to_string(scope) else {
-                    return;
-                };
-                s
+            let Some(ts) = args.get(0).to_string(scope) else {
+                return;
             };
             if let (Some(ops), Some(cm_ctor)) = (
                 ops_obj(scope, global),
@@ -74,13 +82,14 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                         if let Some(c) = cache {
                             let _ = c.set(scope, nid, inst.into());
                         }
+                        set_owner(scope, inst.into());
                         rv.set(inst.into());
                     }
                 }
             }
         }
         2 => {
-            let ct = get_prop(scope, args.this(), "contentType")
+            let ct = get_prop(scope, this_doc, "contentType")
                 .filter(|v| v.boolean_value(scope))
                 .and_then(|v| v.to_string(scope))
                 .map(|s| s.to_rust_string_lossy(scope))
@@ -119,6 +128,15 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                         if let Some(c) = cache {
                             let _ = c.set(scope, nid, inst.into());
                         }
+                        let cset = get_prop(scope, global, "__diting_cdataNids")
+                            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                            .unwrap_or_else(|| {
+                                let s = v8::Set::new(scope);
+                                install_hidden_val(scope, global, "__diting_cdataNids", s.into());
+                                s
+                            });
+                        let _ = cset.add(scope, nid);
+                        set_owner(scope, inst.into());
                         rv.set(inst.into());
                     }
                 }
@@ -156,14 +174,19 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                     .and_then(|a| a.get_index(scope, 2))
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
             ) {
-                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[dat_js.into()])
-                {
+                if let Some(nid) = call_method(
+                    scope,
+                    ops,
+                    "op_create_processing_instruction",
+                    &[tgt_js.into(), dat_js.into()],
+                ) {
                     let mint = get_prop(scope, global, "__diting_ctorMint")
                         .unwrap_or_else(|| v8::undefined(scope).into());
                     if let Some(inst) = pi_ctor.new_instance(scope, &[mint, nid, tgt_js.into()]) {
                         if let Some(c) = cache {
                             let _ = c.set(scope, nid, inst.into());
                         }
+                        set_owner(scope, inst.into());
                         rv.set(inst.into());
                     }
                 }
@@ -190,6 +213,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                     if let Some(c) = cache {
                         let _ = c.set(scope, nv.into(), frag.into());
                     }
+                    set_owner(scope, frag.into());
                     rv.set(frag.into());
                 }
             }
@@ -213,24 +237,21 @@ pub(super) unsafe extern "C" fn cb_doc_create_event(info: *const FunctionCallbac
         String::new()
     };
     let cls_name = match ev_type.to_ascii_lowercase().as_str() {
+        "beforeunloadevent" => Some("BeforeUnloadEvent"),
+        "compositionevent" | "textevent" => Some("CompositionEvent"),
+        "customevent" => Some("CustomEvent"),
+        "devicemotionevent" => Some("DeviceMotionEvent"),
+        "deviceorientationevent" => Some("DeviceOrientationEvent"),
+        "dragevent" => Some("DragEvent"),
         "event" | "events" | "htmlevents" | "svgevents" => Some("Event"),
-        "customevent" | "customevents" => Some("CustomEvent"),
-        "mouseevent" | "mouseevents" => Some("MouseEvent"),
-        "keyboardevent" | "keyboardevents" => Some("KeyboardEvent"),
         "focusevent" => Some("FocusEvent"),
         "hashchangeevent" => Some("HashChangeEvent"),
-        "inputevent" => Some("InputEvent"),
+        "keyboardevent" => Some("KeyboardEvent"),
         "messageevent" => Some("MessageEvent"),
-        "closeevent" => Some("CloseEvent"),
-        "uievent" | "uievents" => Some("UIEvent"),
-        "compositionevent" => Some("CompositionEvent"),
-        "wheelevent" => Some("WheelEvent"),
-        "pointerevent" => Some("PointerEvent"),
-        "errorevent" => Some("ErrorEvent"),
-        "popstateevent" => Some("PopStateEvent"),
-        "animationevent" => Some("AnimationEvent"),
-        "transitionevent" => Some("TransitionEvent"),
+        "mouseevent" | "mouseevents" => Some("MouseEvent"),
         "storageevent" => Some("StorageEvent"),
+        "touchevent" => Some("TouchEvent"),
+        "uievent" | "uievents" => Some("UIEvent"),
         _ => None,
     };
     let global = scope.get_current_context().global(scope);
@@ -305,116 +326,161 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
     let global = scope.get_current_context().global(scope);
     match mode {
         0 => {
-            let Some(dp) = get_prop(scope, global, "DOMParser")
+            let Some(doc_ctor) = get_prop(scope, global, "Document")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|c| c.new_instance(scope, &[]))
             else {
                 return;
             };
-            let emp = v8_str(scope, "");
-            let mt = v8_str(scope, "text/html");
-            let Some(doc) = call_method(scope, dp, "parseFromString", &[emp.into(), mt.into()])
+            let Some(doc) = doc_ctor.new_instance(scope, &[]) else {
+                return;
+            };
+            let html_ct = v8_str(scope, "text/html");
+            def_own_hidden(scope, doc, "_contentType", html_ct.into());
+            if let Some(imp) = get_prop(scope, doc, "implementation")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let Some(main_doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let Some(root) = get_prop(scope, doc, "documentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let hk = v8_str(scope, "head");
-            let tk = v8_str(scope, "title");
-            let bk = v8_str(scope, "body");
-            if let (Some(head), Some(tel), Some(body)) = (
-                call_method(scope, main_doc, "createElement", &[hk.into()])
+            {
+                let h = v8_str(scope, "html");
+                let e = v8_str(scope, "");
+                if let Some(dt) =
+                    call_method(scope, imp, "createDocumentType", &[h.into(), e.into(), e.into()])
+                {
+                    let _ = call_method(scope, doc, "appendChild", &[dt]);
+                }
+            }
+            let html_k = v8_str(scope, "html");
+            let head_k = v8_str(scope, "head");
+            let body_k = v8_str(scope, "body");
+            if let (Some(html), Some(head), Some(body)) = (
+                call_method(scope, doc, "createElement", &[html_k.into()])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                call_method(scope, main_doc, "createElement", &[tk.into()])
+                call_method(scope, doc, "createElement", &[head_k.into()])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                call_method(scope, main_doc, "createElement", &[bk.into()]),
+                call_method(scope, doc, "createElement", &[body_k.into()]),
             ) {
-                if !args.get(0).is_null_or_undefined() {
+                if args.length() >= 1 && !args.get(0).is_undefined() {
                     let Some(ts) = args.get(0).to_string(scope) else {
                         return;
                     };
-                    set_prop(scope, tel, "textContent", ts.into());
+                    let tk = v8_str(scope, "title");
+                    if let Some(tel) = call_method(scope, doc, "createElement", &[tk.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        set_prop(scope, tel, "textContent", ts.into());
+                        let _ = call_method(scope, head, "appendChild", &[tel.into()]);
+                    }
                 }
-                let _ = call_method(scope, head, "appendChild", &[tel.into()]);
-                let _ = call_method(scope, root, "appendChild", &[head.into()]);
-                let _ = call_method(scope, root, "appendChild", &[body]);
+                let _ = call_method(scope, html, "appendChild", &[head.into()]);
+                let _ = call_method(scope, html, "appendChild", &[body]);
+                let _ = call_method(scope, doc, "appendChild", &[html.into()]);
             }
             rv.set(doc.into());
         }
         1 => {
+            if !super::value_families::require_args(
+                scope,
+                args.length(),
+                2,
+                "Failed to execute 'createDocument' on 'DOMImplementation'",
+            ) {
+                return;
+            }
             let ns_arg = args.get(0);
-            let ns_s = if ns_arg.is_null_or_undefined() {
+            let ns_opt = if ns_arg.is_null_or_undefined() {
+                None
+            } else {
+                let Some(s) = ns_arg.to_string(scope) else {
+                    return;
+                };
+                let rs = s.to_rust_string_lossy(scope);
+                if rs.is_empty() {
+                    None
+                } else {
+                    Some(rs)
+                }
+            };
+            let qn_arg = args.get(1);
+            let qn_s = if qn_arg.is_null() {
                 String::new()
             } else {
-                ns_arg
-                    .to_string(scope)
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default()
-            };
-            let qn = args.get(1);
-            let has_qn = !qn.is_null_or_undefined() && qn.boolean_value(scope);
-            let name_s = if has_qn {
-                let Some(s) = qn.to_string(scope) else {
+                let Some(s) = qn_arg.to_string(scope) else {
                     return;
                 };
                 s.to_rust_string_lossy(scope)
-            } else {
-                "root".to_string()
             };
-            let safe: String = name_s
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | ':' | '.'))
-                .collect();
-            let xml = if has_qn && !safe.is_empty() {
-                let ns_attr = if !ns_s.is_empty() {
-                    if let Some((pfx, _)) = safe.split_once(':') {
-                        format!(" xmlns:{pfx}=\"{ns_s}\"")
-                    } else {
-                        format!(" xmlns=\"{ns_s}\"")
-                    }
-                } else {
-                    String::new()
-                };
-                format!("<{safe}{ns_attr}></{safe}>")
+            let dt_arg = args.get(2);
+            let dt_obj = if dt_arg.is_null_or_undefined() {
+                None
             } else {
-                String::new()
+                let valid_dt = Local::<v8::Object>::try_from(dt_arg).ok().filter(|o| {
+                    let is_inst = get_prop(scope, global, "DocumentType")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|c| o.instance_of(scope, c))
+                        .unwrap_or(false);
+                    is_inst && get_prop(scope, *o, "_nid").is_some_and(|v| v.is_number())
+                });
+                if valid_dt.is_none() {
+                    super::convert::throw_type_error(
+                        scope,
+                        "Failed to execute 'createDocument' on 'DOMImplementation': parameter 3 is not of type 'DocumentType'.",
+                    );
+                    return;
+                }
+                valid_dt
             };
-            let Some(dp) = get_prop(scope, global, "DOMParser")
+            if !qn_s.is_empty()
+                && super::dom_names::validate_and_extract_element(scope, ns_opt.clone(), &qn_s)
+                    .is_none()
+            {
+                return;
+            }
+            let ct = match ns_opt.as_deref() {
+                Some("http://www.w3.org/1999/xhtml") => "application/xhtml+xml",
+                Some("http://www.w3.org/2000/svg") => "image/svg+xml",
+                _ => "application/xml",
+            };
+            let Some(doc_ctor) = get_prop(scope, global, "Document")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|c| c.new_instance(scope, &[]))
             else {
                 return;
             };
-            let xv = v8_str(scope, &xml);
-            let mt = v8_str(scope, "application/xml");
-            if let Some(doc) = call_method(scope, dp, "parseFromString", &[xv.into(), mt.into()])
+            let Some(doc) = doc_ctor.new_instance(scope, &[]) else {
+                return;
+            };
+            if let Some(xp) = get_prop(scope, global, "XMLDocument")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .filter(|v| v.is_object())
             {
-                let dt = args.get(2);
-                if dt.boolean_value(scope) {
-                    def_own_hidden(scope, doc, "_docType", dt);
-                }
-                rv.set(doc.into());
+                let _ = doc.set_prototype(scope, xp);
             }
+            let ctv = v8_str(scope, ct);
+            def_own_hidden(scope, doc, "_contentType", ctv.into());
+            if let Some(dt) = dt_obj {
+                let _ = super::face_d1q::adopt_node_impl(scope, global, doc, dt.into());
+                let _ = call_method(scope, doc, "appendChild", &[dt.into()]);
+            }
+            if !qn_s.is_empty() {
+                let nsv: Local<v8::Value> = match ns_opt.as_deref() {
+                    Some(s) => v8_str(scope, s).into(),
+                    None => v8::null(scope).into(),
+                };
+                let qnv = v8_str(scope, &qn_s);
+                if let Some(root_el) =
+                    call_method(scope, doc, "createElementNS", &[nsv, qnv.into()])
+                {
+                    let _ = call_method(scope, doc, "appendChild", &[root_el]);
+                }
+            }
+            rv.set(doc.into());
         }
         2 => {
             let Some(ns_js) = args.get(0).to_string(scope) else {
                 return;
             };
             let name = ns_js.to_rust_string_lossy(scope);
-            if name.is_empty()
-                || name
-                    .chars()
-                    .any(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ' | '>'))
+            if name
+                .chars()
+                .any(|c| matches!(c, '\0' | '\t' | '\n' | '\x0c' | '\r' | ' ' | '>'))
             {
                 svg_throw_dom(
                     scope,
@@ -446,14 +512,27 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
                     .or_else(|| get_prop(scope, global, "DocumentType"))
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
             ) {
-                let emp = v8_str(scope, "");
-                if let Some(cnid) = call_method(scope, ops, "op_create_comment_node", &[emp.into()])
-                {
+                if let Some(dnid) = call_method(
+                    scope,
+                    ops,
+                    "op_create_doctype",
+                    &[ns_js.into(), pub_s.into(), sys_s.into()],
+                ) {
                     if let Some(dt) = dt_ctor
-                        .new_instance(scope, &[cnid, ns_js.into(), pub_s.into(), sys_s.into()])
+                        .new_instance(scope, &[dnid, ns_js.into(), pub_s.into(), sys_s.into()])
                     {
+                        if let Some(c) = get_prop(scope, global, "_cache")
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        {
+                            let _ = c.set(scope, dnid, dt.into());
+                        }
                         if let Some(od) = owner_doc {
                             def_own_hidden(scope, dt, "_ownerDocument", od);
+                            if let Some(wm) = get_prop(scope, global, "__diting_ownerDocs")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let _ = call_method(scope, wm, "set", &[dt.into(), od]);
+                            }
                         }
                         rv.set(dt.into());
                     }

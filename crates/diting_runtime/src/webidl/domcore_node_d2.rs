@@ -518,8 +518,16 @@ pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCa
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let nt = get_prop(scope, this, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt == 9 || nt == 10 {
+        rv.set_null();
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
+    let nid = nid_val(scope, this);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
@@ -734,26 +742,9 @@ unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) 
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
-    let wrapped = v8::Array::new(scope, 0);
-    if nid.is_number() {
-        if let Some(ids) = ops_obj(scope, global)
-            .and_then(|ops| call_method(scope, ops, "op_child_nodes", &[nid]))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let mut out_i = 0u32;
-            for i in 0..ids.length() {
-                if let Some(id_v) = ids.get_index(scope, i) {
-                    let w = wrap_node(scope, global, id_v);
-                    if w.boolean_value(scope) {
-                        wrapped.set_index(scope, out_i, w);
-                        out_i += 1;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(nl) = call_global(scope, global, "_nodeList", &[wrapped.into()]) {
+    if let Some(nl) =
+        super::live_collections::get_or_create_child_nodes(scope, global, args.this())
+    {
         rv.set(nl);
     }
 }

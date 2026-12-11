@@ -60,20 +60,33 @@ unsafe extern "C" fn cb_el_tag_name_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
+    let nid = nid_val(scope, this);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
-    let Some(raw) = call_method(scope, ops, "op_tag_name", &[nid]) else {
+    let raw_s = call_method(scope, ops, "op_raw_tag_name", &[nid])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if raw_s.is_empty() {
+        rv.set(v8_str(scope, "").into());
         return;
-    };
-    let v = if raw.boolean_value(scope) {
-        raw
+    }
+    let ns_is_html = get_prop(scope, this, "namespaceURI")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
+    let doc_is_html = get_prop(scope, this, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|d| super::live_collections::is_html_document(scope, d))
+        .unwrap_or(true);
+    let out = if ns_is_html && doc_is_html {
+        raw_s.to_ascii_uppercase()
     } else {
-        v8_str(scope, "").into()
+        raw_s
     };
-    rv.set(v);
+    rv.set(v8_str(scope, &out).into());
 }
 
 unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
@@ -83,39 +96,22 @@ unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    if let Some(cached) = get_prop(scope, this, "_lname").filter(|v| !v.is_undefined()) {
+    if let Some(cached) = get_prop(scope, this, "_lname").filter(|v| v.is_string()) {
         rv.set(cached);
         return;
     }
-    let Some(tv) = get_prop(scope, this, "tagName") else {
-        return;
-    };
-    let tag = if tv.boolean_value(scope) {
-        tv.to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let raw_local = match tag.split_once(':') {
-        Some((_, right)) => right,
-        None => tag.as_str(),
-    };
-    let is_html_ns = get_prop(scope, this, "namespaceURI")
+    let global = scope.get_current_context().global(scope);
+    let nid = nid_val(scope, this);
+    let raw = ops_obj(scope, global)
+        .and_then(|ops| call_method(scope, ops, "op_raw_tag_name", &[nid]))
         .filter(|v| v.is_string())
-        .is_none_or(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
-    let ln = if !is_html_ns {
-        raw_local.to_string()
-    } else if let Some(first) = raw_local.chars().next() {
-        if first.to_lowercase().to_string() == first.to_string() {
-            raw_local.to_string()
-        } else {
-            raw_local.to_lowercase()
-        }
-    } else {
-        String::new()
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let ln = match raw.split_once(':') {
+        Some((_, right)) => right,
+        None => raw.as_str(),
     };
-    let lnv = v8_str(scope, &ln);
+    let lnv = v8_str(scope, ln);
     if !ln.is_empty() {
         def_own_hidden(scope, this, "_lname", lnv.into());
     }
@@ -712,24 +708,9 @@ unsafe extern "C" fn cb_el_children_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
-    let arr = v8::Array::new(scope, 0);
-    if let Some(ids) = ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, "op_element_children", &[nid]))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    if let Some(col) =
+        super::live_collections::get_or_create_live_children(scope, global, args.this())
     {
-        let mut out_i = 0u32;
-        for i in 0..ids.length() {
-            if let Some(id_v) = ids.get_index(scope, i) {
-                let w = wrap_elem(scope, global, id_v);
-                if w.boolean_value(scope) {
-                    arr.set_index(scope, out_i, w);
-                    out_i += 1;
-                }
-            }
-        }
-    }
-    if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[arr.into()]) {
         rv.set(col);
     }
 }

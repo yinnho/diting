@@ -2,10 +2,12 @@
 //! Replaces the Range/StaticRange half of `crates/diting_js/js/range_selection.js`.
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::convert::{throw_dom_exception, throw_type_error};
+use super::convert::{
+    dom_string, req_iface, req_node_arg, req_node_off_arg, throw_dom_exception, unsigned_short,
+};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
-use super::value_families::{build_iface, call_method, is_instance_of_global, seal_iface};
+use super::value_families::{build_iface, call_method, require_args, seal_iface};
 use std::collections::HashSet;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -14,13 +16,13 @@ pub(crate) fn range_d1n_external_refs() -> [RawCb; 6] {
         cb_range_ctor,
         cb_range_getter,
         cb_range_method,
-        cb_static_range_ctor,
+        super::selection_d1n::cb_static_range_ctor,
         cb_rng_cmp,
         cb_rng_node_index,
     ]
 }
 
-fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
+pub(super) fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
     get_prop(scope, n, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0)
@@ -685,12 +687,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
 
     match op {
         0 => {
-            // setStart(n, o)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
-                return;
-            };
-            let o_val = args.get(1);
-            let Some(o) = o_val.uint32_value(scope) else {
+            let Some((n, o)) = req_node_off_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'setStart' on 'Range'",
+            ) else {
                 return;
             };
             if !rng_check_offset(scope, n, o as f64) {
@@ -717,12 +719,9 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            // setEnd(n, o)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
-                return;
-            };
-            let o_val = args.get(1);
-            let Some(o) = o_val.uint32_value(scope) else {
+            let Some((n, o)) =
+                req_node_off_arg(scope, global, &args, "Failed to execute 'setEnd' on 'Range'")
+            else {
                 return;
             };
             if !rng_check_offset(scope, n, o as f64) {
@@ -749,7 +748,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             }
         }
         2..=5 => {
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(n) = req_node_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute boundary setter on 'Range'",
+            ) else {
                 return;
             };
             let Some(p) = get_prop(scope, n, "parentNode")
@@ -782,8 +786,9 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             }
         }
         7 => {
-            // selectNode(n)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(n) =
+                req_node_arg(scope, global, &args, "Failed to execute 'selectNode' on 'Range'")
+            else {
                 return;
             };
             let Some(p) = get_prop(scope, n, "parentNode")
@@ -801,8 +806,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, this, "_eo", i1.into());
         }
         8 => {
-            // selectNodeContents(n)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(n) = req_node_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'selectNodeContents' on 'Range'",
+            ) else {
                 return;
             };
             if node_type(scope, n) == 10 {
@@ -822,11 +831,14 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, this, "_eo", lv.into());
         }
         9 => {
-            // comparePoint(n, o)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some((n, o)) = req_node_off_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'comparePoint' on 'Range'",
+            ) else {
                 return;
             };
-            let o = args.get(1).uint32_value(scope).unwrap_or(0);
             let sc_opt =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let same_root = sc_opt
@@ -866,12 +878,14 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new(scope, 0).into());
         }
         10 => {
-            // isPointInRange(n, o)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
-                rv.set(v8::Boolean::new(scope, false).into());
+            let Some((n, o)) = req_node_off_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'isPointInRange' on 'Range'",
+            ) else {
                 return;
             };
-            let o = args.get(1).uint32_value(scope).unwrap_or(0);
             let Some(sc) =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             else {
@@ -907,11 +921,18 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             rv.set(v8::Boolean::new(scope, inside).into());
         }
         11 => {
-            // compareBoundaryPoints(how, other)
-            let raw = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-            let h_f = if raw.is_finite() { raw.trunc() } else { 0.0 };
-            let h = (((h_f % 65536.0) + 65536.0) % 65536.0) as u32;
-            let other = Local::<v8::Object>::try_from(args.get(1)).ok();
+            let pre = "Failed to execute 'compareBoundaryPoints' on 'Range'";
+            if !require_args(scope, args.length(), 2, pre) {
+                return;
+            }
+            let Some(h_u16) = unsigned_short(scope, args.get(0), pre) else {
+                return;
+            };
+            let h = h_u16 as u32;
+            let Some(o) = req_iface(scope, global, args.get(1), "Range", pre, 2) else {
+                return;
+            };
+            let other = Some(o);
             let (a_node, a_off, b_node, b_off) = match h {
                 0 => (
                     get_prop(scope, this, "_sc"),
@@ -968,9 +989,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new(scope, c).into());
         }
         12 => {
-            // intersectsNode(n)
-            let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
-                rv.set(v8::Boolean::new(scope, false).into());
+            let Some(n) = req_node_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'intersectsNode' on 'Range'",
+            ) else {
                 return;
             };
             let Some(sc) =
@@ -1024,15 +1048,13 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             rv.set(r.into());
         }
         14 => {
-            // createContextualFragment(html)
-            if args.length() < 1 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'createContextualFragment' on 'Range': 1 argument required, but only 0 present.",
-                );
+            let pre = "Failed to execute 'createContextualFragment' on 'Range'";
+            if !require_args(scope, args.length(), 1, pre) {
                 return;
             }
-            let html = args.get(0).to_rust_string_lossy(scope);
+            let Some(html) = dom_string(scope, args.get(0), pre) else {
+                return;
+            };
             let sc =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let owner_doc = sc
@@ -1147,11 +1169,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             let _ = rng_contents(scope, global, this, true);
         }
         19 => {
-            // insertNode(node)
-            let node = args.get(0);
-            if node.is_null() || node.is_undefined() {
+            let Some(node_o) =
+                req_node_arg(scope, global, &args, "Failed to execute 'insertNode' on 'Range'")
+            else {
                 return;
-            }
+            };
+            let node: Local<v8::Value> = node_o.into();
             if let Some(sc) =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -1213,8 +1236,12 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             }
         }
         20 => {
-            // surroundContents(node)
-            let Ok(node) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(node) = req_node_arg(
+                scope,
+                global,
+                &args,
+                "Failed to execute 'surroundContents' on 'Range'",
+            ) else {
                 return;
             };
             if let Some(frag) = call_method(scope, this, "extractContents", &[]) {
@@ -1237,83 +1264,6 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
-
-fn read_static_range_node<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    init: Option<Local<'_, v8::Object>>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let v = init
-        .and_then(|io| get_prop(scope, io, name))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if v.is_undefined() {
-        let msg = format!(
-            "Failed to construct 'StaticRange': Failed to read the '{name}' property from 'StaticRangeInit': Required member is undefined."
-        );
-        throw_type_error(scope, &msg);
-        return None;
-    }
-    if !is_instance_of_global(scope, global, v, "Node") {
-        let msg = format!(
-            "Failed to construct 'StaticRange': Failed to read the '{name}' property from 'StaticRangeInit': Failed to convert value to 'Node'."
-        );
-        throw_type_error(scope, &msg);
-        return None;
-    }
-    Local::<v8::Object>::try_from(v).ok()
-}
-
-unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            "Failed to construct 'StaticRange': 1 argument required, but only 0 present.",
-        );
-        return;
-    }
-    let init = Local::<v8::Object>::try_from(args.get(0)).ok();
-    // Chrome 145 dict ladder: endContainer BEFORE startContainer.
-    let Some(ec) = read_static_range_node(scope, global, init, "endContainer") else {
-        return;
-    };
-    let Some(sc) = read_static_range_node(scope, global, init, "startContainer") else {
-        return;
-    };
-    let et = node_type(scope, ec);
-    let st = node_type(scope, sc);
-    if et == 10 || et == 2 || st == 10 || st == 2 {
-        throw_dom_exception(
-            scope,
-            "Failed to construct 'StaticRange': Neither startContainer nor endContainer can be a DocumentType or Attribute node.",
-            "InvalidNodeTypeError",
-        );
-        return;
-    }
-    let so = init
-        .and_then(|io| get_prop(scope, io, "startOffset"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = init
-        .and_then(|io| get_prop(scope, io, "endOffset"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let this = args.this();
-    let so_v = v8::Integer::new_from_unsigned(scope, so);
-    let eo_v = v8::Integer::new_from_unsigned(scope, eo);
-    set_prop(scope, this, "_sc", sc.into());
-    set_prop(scope, this, "_so", so_v.into());
-    set_prop(scope, this, "_ec", ec.into());
-    set_prop(scope, this, "_eo", eo_v.into());
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
-    rv.set(this.into());
 }
 
 unsafe extern "C" fn cb_rng_cmp(info: *const FunctionCallbackInfo) {
@@ -1465,9 +1415,14 @@ pub(super) fn install_range_and_static_range(
         seal_iface(scope, ctor, proto);
     }
 
-    if let Some((ctor, proto)) =
-        build_iface(scope, global, "StaticRange", 1, cb_static_range_ctor, None)
-    {
+    if let Some((ctor, proto)) = build_iface(
+        scope,
+        global,
+        "StaticRange",
+        1,
+        super::selection_d1n::cb_static_range_ctor,
+        None,
+    ) {
         for (name, op) in [
             ("startContainer", 0),
             ("startOffset", 1),

@@ -128,53 +128,15 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name(info: *const FunctionCallbackI
     let Some(qn_js) = args.get(0).to_string(scope) else {
         return;
     };
-    let qn = qn_js.to_rust_string_lossy(scope);
     let global = scope.get_current_context().global(scope);
-    let star = v8_str(scope, "*");
-    let Some(all_v) = call_method(scope, args.this(), "querySelectorAll", &[star.into()]) else {
-        return;
-    };
-    if qn == "*" {
-        if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[all_v]) {
-            rv.set(col);
-        }
-        return;
-    }
-    let Ok(all_o) = Local::<v8::Object>::try_from(all_v) else {
-        return;
-    };
-    let len = get_prop(scope, all_o, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let out = v8::Array::new(scope, 0);
-    let qn_lower = qn.to_ascii_lowercase();
-    let mut k = 0u32;
-    for i in 0..len {
-        let Some(el) = all_o
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let ns = get_prop(scope, el, "namespaceURI")
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let ln = get_prop(scope, el, "localName")
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let matched = if ns == "http://www.w3.org/1999/xhtml" || ns.is_empty() {
-            ln == qn_lower
-        } else {
-            ln == qn
-        };
-        if matched {
-            out.set_index(scope, k, el.into());
-            k += 1;
-        }
-    }
-    if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[out.into()]) {
+    if let Some(col) = super::live_collections::make_live_html_collection(
+        scope,
+        global,
+        args.this(),
+        "tagName",
+        Some(qn_js.into()),
+        None,
+    ) {
         rv.set(col);
     }
 }
@@ -186,43 +148,26 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name_ns(info: *const FunctionCallba
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let ns_arg = args.get(0);
-    let ln_arg = args.get(1);
-    let star = v8_str(scope, "*");
-    let Some(all_o) = call_method(scope, args.this(), "querySelectorAll", &[star.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let ns_v: Local<v8::Value> = if ns_arg.is_null_or_undefined() {
+        v8::null(scope).into()
+    } else {
+        let Some(s) = ns_arg.to_string(scope) else {
+            return;
+        };
+        s.into()
+    };
+    let Some(ln_js) = args.get(1).to_string(scope) else {
         return;
     };
-    let ns_match = ns_arg.strict_equals(star.into());
-    let tag_match = ln_arg.strict_equals(star.into());
-    let want_ns: Local<v8::Value> = if ns_arg.boolean_value(scope) {
-        ns_arg
-    } else {
-        v8::null(scope).into()
-    };
-    let alen = get_prop(scope, all_o, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let filtered = v8::Array::new(scope, 0);
-    let mut fi = 0u32;
-    for i in 0..alen {
-        let Some(el) = all_o
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let ns_ok = ns_match
-            || get_prop(scope, el, "namespaceURI").is_some_and(|v| v.strict_equals(want_ns));
-        let tag_ok =
-            tag_match || get_prop(scope, el, "localName").is_some_and(|v| v.strict_equals(ln_arg));
-        if ns_ok && tag_ok {
-            filtered.set_index(scope, fi, el.into());
-            fi += 1;
-        }
-    }
     let global = scope.get_current_context().global(scope);
-    if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[filtered.into()]) {
+    if let Some(col) = super::live_collections::make_live_html_collection(
+        scope,
+        global,
+        args.this(),
+        "tagNameNS",
+        Some(ns_v),
+        Some(ln_js.into()),
+    ) {
         rv.set(col);
     }
 }

@@ -350,6 +350,16 @@ pub(super) fn op_tag_name(state: &OpState, nid: i32) -> String {
 
 #[diting_op]
 #[string]
+pub(super) fn op_raw_tag_name(state: &OpState, nid: i32) -> String {
+    tree_node(state, nid, String::new, |_, n| {
+        n.as_element()
+            .map(|name| name.local.as_str().to_string())
+            .unwrap_or_default()
+    })
+}
+
+#[diting_op]
+#[string]
 pub(super) fn op_text_content(state: &OpState, nid: i32) -> String {
     tree_node(state, nid, String::new, |dom, _| {
         dom.text_content(NodeId::new(nid.max(0) as u32))
@@ -460,6 +470,56 @@ pub(super) fn op_create_comment_node(state: &OpState, #[string] data: String) ->
         None => return -1,
     };
     dom.new_node(NodeData::Comment { contents: data }).raw() as i32
+}
+
+#[diting_op]
+pub(super) fn op_create_processing_instruction(
+    state: &OpState,
+    #[string] target: String,
+    #[string] data: String,
+) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.new_node(NodeData::ProcessingInstruction { target, data })
+        .raw() as i32
+}
+
+#[diting_op]
+pub(super) fn op_create_doctype(
+    state: &OpState,
+    #[string] name: String,
+    #[string] public_id: String,
+    #[string] system_id: String,
+) -> i32 {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let dom = match &gs.dom {
+        Some(d) => d,
+        None => return -1,
+    };
+    dom.new_node(NodeData::Doctype {
+        name,
+        public_id,
+        system_id,
+    })
+    .raw() as i32
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_doctype_info(state: &OpState, nid: i32) -> String {
+    tree_node(state, nid, String::new, |_, n| match &n.data {
+        NodeData::Doctype {
+            name,
+            public_id,
+            system_id,
+        } => format!("{name}\x1f{public_id}\x1f{system_id}"),
+        _ => String::new(),
+    })
 }
 
 /// setAttribute in one typed crossing (Phase 5 刀11): the mutation-storm

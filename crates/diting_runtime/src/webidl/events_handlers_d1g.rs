@@ -7,14 +7,14 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::convert::throw_type_error;
+use super::convert::{throw_type_error, unsigned_long};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
-use super::value_families::{push_hide_list, reflect_construct};
+use super::value_families::{push_hide_list, reflect_construct, require_args};
 
-pub(crate) fn events_handlers_d1g_external_refs() -> [RawCb; 12] {
+pub(crate) fn events_handlers_d1g_external_refs() -> [RawCb; 14] {
     [
         cb_on_handlers_deferred,
         cb_on_handler_get,
@@ -27,11 +27,11 @@ pub(crate) fn events_handlers_d1g_external_refs() -> [RawCb; 12] {
         cb_el_has_ptr_cap,
         cb_touch_ctor,
         cb_touch_event_ctor,
-        cb_eh_d1g_unused,
+        cb_touch_list_ctor,
+        cb_touch_list_length_get,
+        cb_touch_list_item,
     ]
 }
-
-unsafe extern "C" fn cb_eh_d1g_unused(_info: *const FunctionCallbackInfo) {}
 
 fn mark_native(
     scope: &mut v8::PinScope<'_, '_>,
@@ -363,7 +363,17 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     };
     let prop_name = format!("on{ev_name}");
     set_prop(scope, store, &prop_name, stored);
-    crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
+    // Chrome 157 (knife93): the four legacy `onwebkit*` attributes are stored
+    // on the object but never fire as event handler listeners.
+    if !matches!(
+        ev_name,
+        "webkitanimationend"
+            | "webkitanimationiteration"
+            | "webkitanimationstart"
+            | "webkittransitionend"
+    ) {
+        crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
+    }
 }
 
 fn install_on_handlers_on(
@@ -767,6 +777,96 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
     rv.set(this.into());
 }
 
+unsafe extern "C" fn cb_touch_list_ctor(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    throw_type_error(scope, "Failed to construct 'TouchList': Illegal constructor");
+}
+
+unsafe extern "C" fn cb_touch_list_length_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let k = v8_str(scope, "diting#touch-list-len");
+    let pk = v8::Private::for_api(scope, Some(k));
+    let Some(v) = args.this().get_private(scope, pk).filter(|v| v.is_number()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    rv.set(v);
+}
+
+unsafe extern "C" fn cb_touch_list_item(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    let k = v8_str(scope, "diting#touch-list-len");
+    let pk = v8::Private::for_api(scope, Some(k));
+    let Some(len_v) = args.this().get_private(scope, pk).filter(|v| v.is_number()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let pre = "Failed to execute 'item' on 'TouchList'";
+    if !require_args(scope, args.length(), 1, pre) {
+        return;
+    }
+    let Some(idx_f) = unsigned_long(scope, args.get(0), pre) else {
+        return;
+    };
+    let idx = idx_f as u32;
+    let len = len_v.uint32_value(scope).unwrap_or(0);
+    if idx < len {
+        if let Some(v) = args.this().get_index(scope, idx) {
+            if !v.is_undefined() {
+                rv.set(v);
+                return;
+            }
+        }
+    }
+    rv.set_null();
+}
+
+fn make_touch_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    raw: Option<Local<'s, v8::Value>>,
+) -> Local<'s, v8::Value> {
+    let obj = v8::Object::new(scope);
+    if let Some(tl_proto) = proto_of(scope, global, "TouchList") {
+        let _ = obj.set_prototype(scope, tl_proto.into());
+    }
+    let mut len: u32 = 0;
+    if let Some(v) = raw.filter(|v| !v.is_null_or_undefined()) {
+        if let Ok(arr) = Local::<v8::Array>::try_from(v) {
+            len = arr.length();
+            for i in 0..len {
+                if let Some(el) = arr.get_index(scope, i) {
+                    obj.set_index(scope, i, el);
+                }
+            }
+        } else if let Ok(src) = Local::<v8::Object>::try_from(v) {
+            let slen = get_prop(scope, src, "length")
+                .and_then(|x| x.uint32_value(scope))
+                .unwrap_or(0);
+            len = slen;
+            for i in 0..len {
+                if let Some(el) = src.get_index(scope, i) {
+                    obj.set_index(scope, i, el);
+                }
+            }
+        }
+    }
+    let k = v8_str(scope, "diting#touch-list-len");
+    let pk = v8::Private::for_api(scope, Some(k));
+    let lv = v8::Integer::new_from_unsigned(scope, len);
+    obj.set_private(scope, pk, lv.into());
+    obj.into()
+}
+
 unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -809,16 +909,12 @@ unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
     let Ok(inst) = Local::<v8::Object>::try_from(inst_v) else {
         return;
     };
-    let touches = get_prop(scope, opts, "touches")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    let target_touches = get_prop(scope, opts, "targetTouches")
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, opts, "touches").filter(|v| v.boolean_value(scope)))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    let changed_touches = get_prop(scope, opts, "changedTouches")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    let raw_touches = get_prop(scope, opts, "touches");
+    let raw_target = get_prop(scope, opts, "targetTouches");
+    let raw_changed = get_prop(scope, opts, "changedTouches");
+    let touches = make_touch_list(scope, global, raw_touches);
+    let target_touches = make_touch_list(scope, global, raw_target);
+    let changed_touches = make_touch_list(scope, global, raw_changed);
 
     let rec = v8::Object::new(scope);
     set_prop(scope, rec, "touches", touches);
@@ -905,9 +1001,25 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         }
     }
 
-    // 3. Touch
+    // 3. Touch & TouchList
     if let Some(t_ctor) = make_ctor(scope, cb_touch_ctor, "Touch", 0, None) {
         set_prop(scope, global, "Touch", t_ctor.into());
+    }
+    if let Some(tl_ctor) = make_ctor(scope, cb_touch_list_ctor, "TouchList", 0, None) {
+        if let Some(tl_proto) = get_prop(scope, tl_ctor.into(), "prototype")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(lg) = make_native_fn(scope, cb_touch_list_length_get, "get length", 0, None)
+            {
+                let lk: Local<Name> = v8_str(scope, "length").into();
+                define_accessor(scope, tl_proto, lk, Some(lg), None);
+            }
+            if let Some(itf) = make_native_fn(scope, cb_touch_list_item, "item", 1, None) {
+                set_prop(scope, tl_proto, "item", itf.into());
+                mark_native(scope, global, itf.into());
+            }
+        }
+        set_prop(scope, global, "TouchList", tl_ctor.into());
     }
 
     // 4. TouchEvent extends UIEvent

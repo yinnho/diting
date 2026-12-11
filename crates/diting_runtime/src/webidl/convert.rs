@@ -38,6 +38,51 @@ pub fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
     scope.throw_exception(e);
 }
 
+pub(crate) fn req_iface<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    v: Local<'s, v8::Value>,
+    iface: &str,
+    pre: &str,
+    param_idx: u32,
+) -> Option<Local<'s, v8::Object>> {
+    if v.is_object() && super::value_families::is_instance_of_global(scope, global, v, iface) {
+        return Local::<v8::Object>::try_from(v).ok();
+    }
+    fail(
+        scope,
+        &format!("parameter {param_idx} is not of type '{iface}'."),
+        Some(pre),
+    );
+    None
+}
+
+pub(crate) fn req_node_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    pre: &str,
+) -> Option<Local<'s, v8::Object>> {
+    if !super::value_families::require_args(scope, args.length(), 1, pre) {
+        return None;
+    }
+    req_iface(scope, global, args.get(0), "Node", pre, 1)
+}
+
+pub(crate) fn req_node_off_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    pre: &str,
+) -> Option<(Local<'s, v8::Object>, u32)> {
+    if !super::value_families::require_args(scope, args.length(), 2, pre) {
+        return None;
+    }
+    let n = req_iface(scope, global, args.get(0), "Node", pre, 1)?;
+    let o = unsigned_long(scope, args.get(1), pre)? as u32;
+    Some((n, o))
+}
+
 pub fn illegal_invocation(scope: &mut v8::PinScope<'_, '_>) {
     fail(scope, "Illegal invocation", None);
 }

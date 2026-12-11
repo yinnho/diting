@@ -247,7 +247,8 @@ impl Node {
                 .iter_mut()
                 .find(|a| a.name.ns.as_str() == ns && a.name.local.as_str() == local)
             {
-                attr.name.prefix = prefix;
+                // WHATWG DOM: replacing an existing attribute by (ns, localName)
+                // preserves its original prefix.
                 attr.value = value;
             } else {
                 attrs.push(Attribute {
@@ -286,6 +287,7 @@ pub(crate) struct DomTreeInner {
     pub(crate) free_list: Vec<u32>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
+    pub(crate) dup_ids: HashSet<String>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
@@ -406,6 +408,7 @@ impl DomTree {
                 free_list: Vec::new(),
                 document: NodeId(0),
                 id_index: HashMap::new(),
+                dup_ids: HashSet::new(),
                 shadow_roots: HashMap::new(),
                 shadow_root_flags: HashMap::new(),
                 manual_slot_assignments: HashMap::new(),
@@ -543,11 +546,20 @@ impl DomTree {
             }
         }
         if let NodeData::Element { ref attrs, .. } = data {
-            if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_str() == "id") {
-                // Keep the FIRST element created with a given id. Parse order is
-                // document order, so getElementById / querySelector('#id') return
-                // the first-in-tree-order element on duplicate ids, per spec.
-                inner.id_index.entry(id_attr.value.clone()).or_insert(id);
+            if let Some(id_attr) = attrs
+                .iter()
+                .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
+            {
+                if !id_attr.value.is_empty() {
+                    if let Some(&existing) = inner.id_index.get(&id_attr.value) {
+                        if existing != id {
+                            inner.id_index.remove(&id_attr.value);
+                            inner.dup_ids.insert(id_attr.value.clone());
+                        }
+                    } else if !inner.dup_ids.contains(&id_attr.value) {
+                        inner.id_index.insert(id_attr.value.clone(), id);
+                    }
+                }
             }
         }
 

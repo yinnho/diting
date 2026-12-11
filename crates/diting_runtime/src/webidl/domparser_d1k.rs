@@ -351,16 +351,30 @@ unsafe extern "C" fn cb_dp_doc_getter(info: *const FunctionCallbackInfo) {
             Some(r) => rv.set(r.into()),
             None => rv.set(v8::null(scope).into()),
         },
-        // 6: [root] (children, childNodes)
+        // 6: [dt?, root?] (childNodes) / [root?] (children)
         6 => {
-            let arr = if let Some(r) = root {
-                let a = v8::Array::new(scope, 1);
-                a.set_index(scope, 0, r.into());
-                a
-            } else {
-                v8::Array::new(scope, 0)
-            };
-            rv.set(arr.into());
+            let arr = v8::Array::new(scope, 0);
+            let mut idx = 0u32;
+            if let Some(dt) = get_prop(scope, args.this(), "_docType").filter(|v| v.is_object()) {
+                arr.set_index(scope, idx, dt);
+                idx += 1;
+            }
+            if let Some(r) = root {
+                arr.set_index(scope, idx, r.into());
+            }
+            let nl = call_global(scope, global, "__diting_mkNodeList", &[arr.into()])
+                .unwrap_or(arr.into());
+            rv.set(nl);
+        }
+        // 18: children ([root?])
+        18 => {
+            if let Some(col) = super::live_collections::get_or_create_live_children(
+                scope,
+                global,
+                args.this(),
+            ) {
+                rv.set(col);
+            }
         }
         // 7: "about:blank"
         7 => rv.set(v8_str(scope, "about:blank").into()),
@@ -713,6 +727,13 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                 call_method(scope, ld, m, &[args.get(0)])
             };
             if let Some(r) = res {
+                if kind != 13 {
+                    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let _ = call_method(scope, od, "set", &[r, args.this().into()]);
+                    }
+                }
                 rv.set(r);
             }
         }
@@ -768,6 +789,16 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                                 s
                             });
                         let _ = cset.add(scope, nid);
+                        if let Some(c) = get_prop(scope, global, "_cache")
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        {
+                            let _ = c.set(scope, nid, cd.into());
+                        }
+                        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let _ = call_method(scope, od, "set", &[cd.into(), args.this().into()]);
+                        }
                         rv.set(cd.into());
                     }
                 }
@@ -806,10 +837,25 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                 ),
             ) {
                 let sv = v8_str(scope, &s);
-                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
+                if let Some(nid) = call_method(
+                    scope,
+                    ops,
+                    "op_create_processing_instruction",
+                    &[tv.into(), sv.into()],
+                ) {
                     let mint = get_prop(scope, global, "__diting_ctorMint")
                         .unwrap_or_else(|| v8::undefined(scope).into());
                     if let Some(pi) = ctor.new_instance(scope, &[mint, nid, tv.into()]) {
+                        if let Some(c) = get_prop(scope, global, "_cache")
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        {
+                            let _ = c.set(scope, nid, pi.into());
+                        }
+                        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let _ = call_method(scope, od, "set", &[pi.into(), args.this().into()]);
+                        }
                         rv.set(pi.into());
                     }
                 }
@@ -953,8 +999,16 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
             {
                 if let Some(dp) = dp_ctor.new_instance(scope, &[]) {
                     let oh = if deep {
-                        root.and_then(|r| get_prop(scope, r, "outerHTML"))
-                            .unwrap_or_else(|| v8_str(scope, "").into())
+                        let body_html = root
+                            .and_then(|r| get_prop(scope, r, "outerHTML"))
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let prefix = get_prop(scope, args.this(), "_docType")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|dt| get_prop(scope, dt, "name"))
+                            .map(|n| format!("<!DOCTYPE {}>", n.to_rust_string_lossy(scope)))
+                            .unwrap_or_default();
+                        v8_str(scope, &format!("{prefix}{body_html}")).into()
                     } else {
                         v8_str(scope, "").into()
                     };
@@ -965,6 +1019,10 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                                     .filter(|v| v.is_object())
                                 {
                                     let _ = call_method(scope, doc_o, "removeChild", &[de]);
+                                }
+                                if !deep {
+                                    let nl = v8::null(scope);
+                                    set_prop(scope, doc_o, "_docType", nl.into());
                                 }
                             }
                         }
@@ -1271,7 +1329,7 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         ("referrerPolicy", 4),
         ("firstChild", 5),
         ("lastChild", 5),
-        ("children", 6),
+        ("children", 18),
         ("childNodes", 6),
         ("URL", 7),
         ("documentURI", 7),

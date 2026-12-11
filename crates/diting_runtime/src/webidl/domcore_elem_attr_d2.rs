@@ -253,22 +253,37 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::value_families::require_args(
+        scope,
+        args.length(),
+        3,
+        "Failed to execute 'setAttributeNS' on 'Element'",
+    ) {
+        return;
+    }
     let this = args.this();
     let ns_arg = args.get(0);
-    let ns_s = if ns_arg.is_null_or_undefined() {
-        v8_str(scope, "")
+    let ns_opt = if ns_arg.is_null_or_undefined() {
+        None
     } else {
         let Some(s) = ns_arg.to_string(scope) else {
             return;
         };
-        s
+        let rs = s.to_rust_string_lossy(scope);
+        if rs.is_empty() { None } else { Some(rs) }
     };
     let Some(n_s) = args.get(1).to_string(scope) else {
         return;
     };
+    let qn_rust = n_s.to_rust_string_lossy(scope);
     let Some(v_s) = args.get(2).to_string(scope) else {
         return;
     };
+    let Some((norm_ns, _, _)) = super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn_rust)
+    else {
+        return;
+    };
+    let ns_s = v8_str(scope, norm_ns.as_deref().unwrap_or(""));
     let global = scope.get_current_context().global(scope);
     bump_mutation_epoch(scope, global);
     let Some(ops) = ops_obj(scope, global) else {
@@ -475,6 +490,15 @@ pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackI
     let Some(ns) = args.get(0).to_string(scope) else {
         return;
     };
+    let raw = ns.to_rust_string_lossy(scope);
+    if !super::dom_names::is_valid_attribute_name(&raw) {
+        super::convert::throw_dom_exception(
+            scope,
+            &format!("Failed to execute 'toggleAttribute' on 'Element': The attribute name provided ('{raw}') contains an invalid character."),
+            "InvalidCharacterError",
+        );
+        return;
+    }
     let Some(pres_v) = call_method(scope, this, "hasAttribute", &[ns.into()]) else {
         return;
     };

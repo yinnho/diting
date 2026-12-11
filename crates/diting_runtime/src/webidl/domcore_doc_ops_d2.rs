@@ -468,11 +468,50 @@ unsafe extern "C" fn cb_doc_import_node(info: *const FunctionCallbackInfo) {
         rv.set_null();
         return;
     };
+    let global = scope.get_current_context().global(scope);
+    let nt = get_prop(scope, no, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt == 9 {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.",
+            "NotSupportedError",
+        );
+        return;
+    }
+    if nt == 2 {
+        let name_v = get_prop(scope, no, "name").unwrap_or_else(|| v8_str(scope, "").into());
+        let val_v = get_prop(scope, no, "value").unwrap_or_else(|| v8_str(scope, "").into());
+        let ns_v = get_prop(scope, no, "namespaceURI").unwrap_or_else(|| v8::null(scope).into());
+        let pfx_v = get_prop(scope, no, "prefix").unwrap_or_else(|| v8::null(scope).into());
+        let ln_v = get_prop(scope, no, "localName").unwrap_or(name_v);
+        if let Some(attr) = call_global(
+            scope,
+            global,
+            "__diting_mkAttr",
+            &[name_v, val_v, ns_v, pfx_v],
+        ) {
+            if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[attr])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                set_prop(scope, slot_o, "localName", ln_v);
+            }
+            if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, od, "set", &[attr, args.this().into()]);
+            }
+            rv.set(attr);
+            return;
+        }
+    }
     let dv = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
     let Some(c) = call_method(scope, no, "cloneNode", &[dv.into()]) else {
         return;
     };
     if c.boolean_value(scope) {
+        let _ = super::face_d1q::adopt_node_impl(scope, global, args.this(), c);
         rv.set(c);
     } else {
         rv.set_null();
@@ -605,36 +644,37 @@ unsafe extern "C" fn cb_doc_elems_from_point(info: *const FunctionCallbackInfo) 
     rv.set(arr.into());
 }
 
-fn is_valid_xml_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'))
-}
-
 unsafe extern "C" fn cb_doc_create_attr(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let a0 = args.get(0);
-    let name = if a0.boolean_value(scope) {
-        let Some(s) = a0.to_string(scope) else {
-            return;
-        };
-        s.to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
-    if !is_valid_xml_name(&name) {
-        svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
+    if !super::value_families::require_args(
+        scope,
+        args.length(),
+        1,
+        "Failed to execute 'createAttribute' on 'Document'",
+    ) {
         return;
     }
+    let Some(s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let raw = s.to_rust_string_lossy(scope);
+    if !super::dom_names::is_valid_attribute_name(&raw) {
+        svg_throw_dom(
+            scope,
+            &format!("The local name provided ('{raw}') contains an invalid character."),
+            "InvalidCharacterError",
+        );
+        return;
+    }
+    let name = if super::live_collections::is_html_document(scope, args.this()) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    };
     let global = scope.get_current_context().global(scope);
     let nv = v8_str(scope, &name);
     let emp = v8_str(scope, "");
@@ -645,6 +685,11 @@ unsafe extern "C" fn cb_doc_create_attr(info: *const FunctionCallbackInfo) {
         "__diting_mkAttr",
         &[nv.into(), emp.into(), nl.into(), nl.into()],
     ) {
+        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, od, "set", &[attr, args.this().into()]);
+        }
         rv.set(attr);
     }
 }
@@ -655,45 +700,41 @@ unsafe extern "C" fn cb_doc_create_attr_ns(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::value_families::require_args(
+        scope,
+        args.length(),
+        2,
+        "Failed to execute 'createAttributeNS' on 'Document'",
+    ) {
+        return;
+    }
     let ns_arg = args.get(0);
-    let ns_v: Local<v8::Value> = if ns_arg.boolean_value(scope) {
+    let ns_opt = if ns_arg.is_null_or_undefined() {
+        None
+    } else {
         let Some(s) = ns_arg.to_string(scope) else {
             return;
         };
-        s.into()
-    } else {
-        v8::null(scope).into()
+        let rs = s.to_rust_string_lossy(scope);
+        if rs.is_empty() { None } else { Some(rs) }
     };
-    let q_arg = args.get(1);
-    let qn = if q_arg.boolean_value(scope) {
-        let Some(s) = q_arg.to_string(scope) else {
-            return;
-        };
-        s.to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
-    if qn.is_empty() {
-        svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
+    let Some(qs) = args.get(1).to_string(scope) else {
         return;
-    }
-    let (prefix_opt, local_name) = if let Some((p, l)) = qn.split_once(':') {
-        if !is_valid_xml_name(p) || !is_valid_xml_name(l) {
-            svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
-            return;
-        }
-        (Some(p), l)
-    } else {
-        if !is_valid_xml_name(&qn) {
-            svg_throw_dom(scope, "Invalid attribute name", "InvalidCharacterError");
-            return;
-        }
-        (None, qn.as_str())
+    };
+    let qn = qs.to_rust_string_lossy(scope);
+    let Some((norm_ns, prefix_opt, local_name)) =
+        super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn)
+    else {
+        return;
     };
     let global = scope.get_current_context().global(scope);
+    let ns_v: Local<v8::Value> = match norm_ns.as_deref() {
+        Some(n) => v8_str(scope, n).into(),
+        None => v8::null(scope).into(),
+    };
     let qnv = v8_str(scope, &qn);
     let emp = v8_str(scope, "");
-    let pv: Local<v8::Value> = match prefix_opt {
+    let pv: Local<v8::Value> = match prefix_opt.as_deref() {
         Some(p) => v8_str(scope, p).into(),
         None => v8::null(scope).into(),
     };
@@ -706,8 +747,13 @@ unsafe extern "C" fn cb_doc_create_attr_ns(info: *const FunctionCallbackInfo) {
         if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[attr])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let lnv = v8_str(scope, local_name);
+            let lnv = v8_str(scope, &local_name);
             set_prop(scope, slot_o, "localName", lnv.into());
+        }
+        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, od, "set", &[attr, args.this().into()]);
         }
         rv.set(attr);
     }

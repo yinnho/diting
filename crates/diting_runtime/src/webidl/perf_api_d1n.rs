@@ -700,8 +700,58 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             let name = args.get(0).to_rust_string_lossy(scope);
             let mut start_t = 0.0_f64;
             let mut end_t = perf_now(scope, global, st, this);
+            let mut detail_v: Option<Local<v8::Value>> = None;
             let a_start = args.get(1);
-            if !a_start.is_null_or_undefined() {
+            if a_start.is_object() {
+                if let Ok(opts) = Local::<v8::Object>::try_from(a_start) {
+                    if let Some(dv) = get_prop(scope, opts, "detail").filter(|v| !v.is_undefined()) {
+                        detail_v = Some(dv);
+                    }
+                    let opt_start = get_prop(scope, opts, "start").filter(|v| !v.is_undefined());
+                    let opt_end = get_prop(scope, opts, "end").filter(|v| !v.is_undefined());
+                    let opt_dur = get_prop(scope, opts, "duration")
+                        .filter(|v| !v.is_undefined())
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|n| n.is_finite());
+                    if let Some(sv) = opt_start {
+                        if sv.is_string() {
+                            let s = sv.to_rust_string_lossy(scope);
+                            let Some(t0) = resolve_time_ref(scope, this, ps, &s) else {
+                                throw_syntax_err(
+                                    scope,
+                                    &format!("Failed to execute 'measure' on 'Performance': The mark '{s}' does not exist."),
+                                );
+                                return;
+                            };
+                            start_t = t0;
+                        } else if let Some(n) = sv.number_value(scope).filter(|n| n.is_finite()) {
+                            start_t = n;
+                        }
+                    }
+                    if let Some(ev) = opt_end {
+                        if ev.is_string() {
+                            let s = ev.to_rust_string_lossy(scope);
+                            let Some(t1) = resolve_time_ref(scope, this, ps, &s) else {
+                                throw_syntax_err(
+                                    scope,
+                                    &format!("Failed to execute 'measure' on 'Performance': The mark '{s}' does not exist."),
+                                );
+                                return;
+                            };
+                            end_t = t1;
+                        } else if let Some(n) = ev.number_value(scope).filter(|n| n.is_finite()) {
+                            end_t = n;
+                        }
+                    } else if let Some(d) = opt_dur {
+                        end_t = start_t + d;
+                    }
+                    if opt_start.is_none() {
+                        if let Some(d) = opt_dur {
+                            start_t = end_t - d;
+                        }
+                    }
+                }
+            } else if !a_start.is_null_or_undefined() {
                 if a_start.is_string() {
                     let s = a_start.to_rust_string_lossy(scope);
                     let Some(t0) = resolve_time_ref(scope, this, ps, &s) else {
@@ -721,7 +771,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 }
             }
             let a_end = args.get(2);
-            if !a_end.is_null_or_undefined() {
+            if !a_start.is_object() && !a_end.is_null_or_undefined() {
                 if a_end.is_string() {
                     let s = a_end.to_rust_string_lossy(scope);
                     let Some(t1) = resolve_time_ref(scope, this, ps, &s) else {
@@ -740,7 +790,9 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-            if let Some(e) = mint_measure(scope, global, st, &name, start_t, end_t - start_t) {
+            if let Some(e) =
+                mint_measure(scope, global, st, &name, start_t, end_t - start_t, detail_v)
+            {
                 if let Some(measures) = get_prop(scope, ps, "_measures")
                     .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 {

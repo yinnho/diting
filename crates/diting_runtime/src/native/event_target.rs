@@ -75,6 +75,17 @@ pub(crate) fn sync_on_handler_listener<'a>(
     ev_name: &str,
     stored: Local<'a, v8::Value>,
 ) {
+    // Chrome 157 (knife93): the four legacy `onwebkit*` attributes are stored
+    // on the object but never fire as event handler listeners.
+    if matches!(
+        ev_name,
+        "webkitanimationend"
+            | "webkitanimationiteration"
+            | "webkitanimationstart"
+            | "webkittransitionend"
+    ) {
+        return;
+    }
     sync_on_handler_inner(scope, this, ev_name, stored);
 }
 
@@ -519,10 +530,7 @@ unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
         return;
     };
     let cb = args.get(1);
-    if cb.is_null() || cb.is_undefined() {
-        return;
-    } // EventListener? - inert registration
-    if !(cb.is_object()) {
+    if !(cb.is_object() || cb.is_null() || cb.is_undefined()) {
         throw_type(
             scope,
             &format!("{prefix}: parameter 2 is not of type 'Object'."),
@@ -532,6 +540,9 @@ unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
     let Some(o) = parse_options(scope, args.get(2), prefix, true) else {
         return;
     };
+    if cb.is_null() || cb.is_undefined() {
+        return;
+    } // EventListener? - inert registration
     // already-aborted signal: do not register
     if let Some(sig) = o.signal {
         if let Ok(so) = Local::<v8::Object>::try_from(sig) {
@@ -653,12 +664,12 @@ unsafe extern "C" fn remove(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    if cb.is_null() || cb.is_undefined() {
-        return;
-    }
     let Some(o) = parse_options(scope, args.get(2), prefix, false) else {
         return;
     };
+    if cb.is_null() || cb.is_undefined() {
+        return;
+    }
     remove_entry(scope, target, ty, cb, o.capture);
 }
 
@@ -752,12 +763,12 @@ fn invoke<'a>(
         None => Vec::new(),
     };
     ev.set_phase(scope, phase, target.into());
-    // Event handler IDL attribute (`target.onfoo`): fires BEFORE the
-    // listeners in the bubble leg — the common page pattern assigns on* in
-    // markup/early script and lets libraries addEventListener later, so
-    // handler-first matches Chrome's registration order for it. A capture
-    // listener's stopImmediatePropagation still suppresses it.
-    if !capture_pass && !ev.truthy(scope, S_IMMEDIATE) {
+    let has_synced_on_prop = snapshot
+        .iter()
+        .any(|e| flag(scope, *e, E_ON_PROP) && !flag(scope, *e, E_REMOVED));
+    // Fallback for event handler IDL attributes (`target.onfoo` or inline
+    // HTML attributes) that were not registered via `sync_on_handler_listener`.
+    if !capture_pass && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
         if let Some(hf) = h.and_then(|h| hook_fn(scope, h, "handler")) {
             let evv: Local<v8::Value> = ev.obj.into();
             if let Some(handler) = hf
@@ -813,13 +824,11 @@ fn invoke<'a>(
         }
     }
     for e in snapshot {
-        if flag(scope, e, E_ON_PROP)
-            || flag(scope, e, E_REMOVED)
-            || flag(scope, e, E_CAPTURE) != capture_pass
-        {
+        if flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass {
             continue;
         }
-        if flag(scope, e, E_ONCE) {
+        let is_on_prop = flag(scope, e, E_ON_PROP);
+        if !is_on_prop && flag(scope, e, E_ONCE) {
             remove_entry_by(scope, target, ty, e);
         }
         let passive = flag(scope, e, E_PASSIVE);
@@ -856,7 +865,18 @@ fn invoke<'a>(
             let evv: Local<v8::Value> = ev.obj.into();
             if let Ok(f) = Local::<v8::Function>::try_from(cb) {
                 maybe_pause_event_listener(tc, target, ty, cb);
-                f.call(tc, recv, &[evv]);
+                let ret = f.call(tc, recv, &[evv]);
+                if is_on_prop {
+                    if let Some(r) = ret {
+                        if r.is_boolean()
+                            && !r.is_true()
+                            && ev.truthy(tc, S_CANCELABLE)
+                            && !ev.truthy(tc, S_PASSIVE)
+                        {
+                            ev.set_bool(tc, S_PREVENTED, true);
+                        }
+                    }
+                }
             } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
                 let k = s(tc, "handleEvent");
                 match o

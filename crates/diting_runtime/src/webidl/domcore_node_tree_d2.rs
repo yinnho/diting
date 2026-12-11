@@ -52,6 +52,57 @@ pub(crate) fn collect_array_like<'s>(
     out
 }
 
+fn check_can_have_children(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    parent_is_elem: bool,
+    mth: &str,
+) -> bool {
+    if parent_is_elem {
+        return true;
+    }
+    let nt = get_prop(scope, parent, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if !matches!(nt, 1 | 9 | 11) {
+        svg_throw_dom(
+            scope,
+            &format!("Failed to execute '{mth}' on 'Node': This node type does not support this method."),
+            "HierarchyRequestError",
+        );
+        return false;
+    }
+    true
+}
+
+fn check_is_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+    mth: &str,
+) -> bool {
+    let same = match get_prop(scope, child, "parentNode") {
+        Some(p) if p.is_object() => {
+            p.strict_equals(parent.into())
+                || Local::<v8::Object>::try_from(p).ok().is_some_and(|po| {
+                    let pn = nid_val(scope, parent);
+                    let cn = nid_val(scope, po);
+                    pn.is_number() && cn.is_number() && pn.strict_equals(cn)
+                })
+        }
+        _ => false,
+    };
+    if !same {
+        svg_throw_dom(
+            scope,
+            &format!("Failed to execute '{mth}' on 'Node': The node is not a child of this node."),
+            "NotFoundError",
+        );
+        return false;
+    }
+    true
+}
+
 fn check_doc_single_element(
     scope: &mut v8::PinScope<'_, '_>,
     parent: Local<'_, v8::Object>,
@@ -180,6 +231,9 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
     let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    if !check_can_have_children(scope, this, this_is_elem, "appendChild") {
+        return;
+    }
     let pnid = nid_val(scope, this);
     let c_is_elem = ep.is_some_and(|p| has_proto_fast(scope, c, p));
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
@@ -239,6 +293,9 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         rv.set(c_v);
         return;
     };
+    if !check_is_child(scope, args.this(), c, "removeChild") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
     let c_is_elem = sr_arr
@@ -310,6 +367,17 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
+    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    if !check_can_have_children(scope, this, this_is_elem, "replaceChild") {
+        return;
+    }
+    if !check_is_child(scope, this, old_c, "replaceChild") {
+        return;
+    }
+    if new_c.strict_equals(old_c.into()) {
+        rv.set(old_v);
+        return;
+    }
     let new_is_elem = ep.is_some_and(|p| has_proto_fast(scope, new_c, p));
     if is_unwrappable_fragment(scope, global, new_c, new_is_elem) {
         let kids = get_prop(scope, new_c, "childNodes")
@@ -430,6 +498,13 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
+    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    if !check_can_have_children(scope, this, this_is_elem, "insertBefore") {
+        return;
+    }
+    if !check_is_child(scope, this, ref_o, "insertBefore") {
+        return;
+    }
     let n_is_elem = ep.is_some_and(|p| has_proto_fast(scope, n_o, p));
     if is_unwrappable_fragment(scope, global, n_o, n_is_elem) {
         let kids = get_prop(scope, n_o, "childNodes")
@@ -453,7 +528,6 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
         rv.set(n_v);
         return;
     }
-    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
     if !check_doc_single_element(scope, this, n_o, this_is_elem, "insertBefore") {
         return;
     }

@@ -83,7 +83,12 @@ fn element_class_for_impl<'s>(
     nid: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
     let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let tag_val = ops.and_then(|o| call_method(scope, o, "op_tag_name", &[nid]));
+    let tag_val = ops.and_then(|o| call_method(scope, o, "op_raw_tag_name", &[nid]));
+    let ns_s = ops
+        .and_then(|o| call_method(scope, o, "op_namespace_uri", &[nid]))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let dom_native = get_prop(scope, global, "__diting_domNative")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let elem_fallback =
@@ -93,62 +98,61 @@ fn element_class_for_impl<'s>(
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or(elem_fallback);
 
-    if let Some(tv) = tag_val {
-        if tv.is_string() {
-            let tag = tv.to_rust_string_lossy(scope);
-            if tag == "FORM" {
-                if let Some(hf) = dom_native
-                    .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
-                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                {
-                    return hf;
-                }
-            }
-            if let Some(first) = tag.chars().next() {
-                if first.to_lowercase().to_string() == first.to_string() {
-                    let ns_k = v8_str(scope, "namespace_uri");
-                    let ns = call_global(scope, global, "_domParse", &[ns_k.into(), nid])
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    if ns == "http://www.w3.org/2000/svg" {
-                        if let Some(svg_map) = get_prop(scope, state, "svgTags")
-                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                        {
-                            if let Some(c) = svg_map
-                                .get(scope, tv)
-                                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                            {
-                                return c;
-                            }
-                        }
-                        return dom_native
-                            .and_then(|dn| get_prop(scope, dn, "SVGElement"))
-                            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                            .unwrap_or(elem_fallback);
-                    }
-                    if ns == "http://www.w3.org/1998/Math/MathML" {
-                        if let Some(mfn) = get_prop(scope, global, "__diting_mathElementClass")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        {
-                            if let Some(res) = mfn.call(scope, global.into(), &[]) {
-                                return res;
-                            }
-                        }
-                    }
-                    return html_elem_fallback;
-                }
-            }
-            let lower = v8_str(scope, &tag.to_lowercase());
-            if let Some(html_map) =
-                get_prop(scope, state, "htmlTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    if ns_s == "http://www.w3.org/2000/svg" {
+        if let Some(tv) = tag_val.filter(|v| v.is_string()) {
+            let raw = tv.to_rust_string_lossy(scope);
+            let ln = raw.split_once(':').map(|(_, r)| r).unwrap_or(&raw);
+            let lnv = v8_str(scope, ln);
+            if let Some(svg_map) =
+                get_prop(scope, state, "svgTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
             {
-                if let Some(c) = html_map
-                    .get(scope, lower.into())
+                if let Some(c) = svg_map
+                    .get(scope, lnv.into())
                     .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 {
                     return c;
                 }
+            }
+        }
+        return dom_native
+            .and_then(|dn| get_prop(scope, dn, "SVGElement"))
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .unwrap_or(elem_fallback);
+    }
+    if ns_s == "http://www.w3.org/1998/Math/MathML" {
+        if let Some(mfn) = get_prop(scope, global, "__diting_mathElementClass")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(res) = mfn.call(scope, global.into(), &[]) {
+                return res;
+            }
+        }
+        return elem_fallback;
+    }
+    if ns_s != "http://www.w3.org/1999/xhtml" {
+        return elem_fallback;
+    }
+
+    if let Some(tv) = tag_val.filter(|v| v.is_string()) {
+        let raw = tv.to_rust_string_lossy(scope);
+        let ln = raw.split_once(':').map(|(_, r)| r).unwrap_or(&raw);
+        if ln == "form" {
+            if let Some(hf) = dom_native
+                .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            {
+                return hf;
+            }
+        }
+        let lnv = v8_str(scope, ln);
+        if let Some(html_map) =
+            get_prop(scope, state, "htmlTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            if let Some(c) = html_map
+                .get(scope, lnv.into())
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            {
+                return c;
             }
         }
     }
@@ -222,9 +226,19 @@ fn wrap_impl<'s>(
         3 => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            intrinsic_dom_ctor(scope, global, 4, "Text")
-                .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                .map(Into::into)
+            let is_cdata = get_prop(scope, global, "__diting_cdataNids")
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .and_then(|s| s.has(scope, nid))
+                .unwrap_or(false);
+            if is_cdata {
+                intrinsic_dom_ctor(scope, global, 1, "CDATASection")
+                    .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                    .map(Into::into)
+            } else {
+                intrinsic_dom_ctor(scope, global, 4, "Text")
+                    .and_then(|c| c.new_instance(scope, &[mint, nid]))
+                    .map(Into::into)
+            }
         }
         8 => {
             let mint = get_prop(scope, global, "__diting_ctorMint")
@@ -320,6 +334,23 @@ fn wrap_impl<'s>(
                     .and_then(|c| c.new_instance(scope, &[mint, nid]))
                     .map(Into::into)
             }
+        }
+        10 => {
+            let info_s = ops
+                .and_then(|o| call_method(scope, o, "op_doctype_info", &[nid]))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let mut parts = info_s.splitn(3, '\x1f');
+            let nm = v8_str(scope, parts.next().unwrap_or(""));
+            let pub_s = v8_str(scope, parts.next().unwrap_or(""));
+            let sys_s = v8_str(scope, parts.next().unwrap_or(""));
+            get_prop(scope, global, "__diting_dtCtorSlot")
+                .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
+                .or_else(|| get_prop(scope, global, "DocumentType"))
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[nid, nm.into(), pub_s.into(), sys_s.into()]))
+                .map(Into::into)
         }
         _ => {
             let mint = get_prop(scope, global, "__diting_ctorMint")

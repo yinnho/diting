@@ -395,12 +395,14 @@ unsafe extern "C" fn cb_dtl_item(info: *const FunctionCallbackInfo) {
         super::convert::illegal_invocation(scope);
         return;
     };
-    let idx = args.get(0).number_value(scope).unwrap_or(-1.0);
-    if !idx.is_finite() || idx < 0.0 {
-        rv.set_null();
+    let pre = "Failed to execute 'item' on 'DOMTokenList'";
+    if !super::value_families::require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let i = idx as usize;
+    let Some(idx_f) = super::convert::unsigned_long(scope, args.get(0), pre) else {
+        return;
+    };
+    let i = idx_f as usize;
     let toks = dtl_read_tokens(scope, st);
     if let Some(t) = toks.get(i) {
         rv.set(v8_str(scope, t).into());
