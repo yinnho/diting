@@ -28,6 +28,8 @@ mod screenshot;
 #[cfg(test)]
 mod session;
 #[cfg(test)]
+mod webmcp;
+#[cfg(test)]
 mod wave6_p0;
 #[cfg(test)]
 mod wave6_p0_debugger;

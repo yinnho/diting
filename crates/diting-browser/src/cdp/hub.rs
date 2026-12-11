@@ -569,6 +569,8 @@ pub(super) struct SessionSlot {
     pub(super) discover: bool,
     pub(super) log_on: bool,
     pub(super) audits_on: bool,
+    /// `WebMCP.enable`: this session hears `WebMCP.*` events.
+    pub(super) webmcp_on: bool,
     pub(super) debugger_on: bool,
     pub(super) profiler_on: bool,
     pub(super) profiler_sampling_interval: Option<i64>,
@@ -656,6 +658,7 @@ impl SessionSlot {
             discover: false,
             log_on: false,
             audits_on: false,
+            webmcp_on: false,
             debugger_on: false,
             profiler_on: false,
             profiler_sampling_interval: None,

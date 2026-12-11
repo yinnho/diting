@@ -264,6 +264,7 @@ pub(super) async fn handle(
             "Security",
             "Storage",
             "Target",
+            "WebMCP",
         ]
         .into_iter()
         .map(|name| json!({ "name": name, "version": "1.3" }))

@@ -225,6 +225,9 @@ fn emit_internal_console(
                             .map(str::to_string)
                             .collect()
                     });
+                if method.starts_with("WebMCP.") {
+                    super::webmcp::name_frames(&mut params, target);
+                }
                 if method == "Page.frameRequestedNavigation" && params.get("frameId").is_none() {
                     params["frameId"] = json!(target);
                 }
@@ -244,6 +247,8 @@ fn emit_internal_console(
                             slot.audits_on
                         } else if method.starts_with("Log.") {
                             slot.log_on
+                        } else if method.starts_with("WebMCP.") {
+                            slot.webmcp_on
                         } else {
                             slot.dom_on
                         };

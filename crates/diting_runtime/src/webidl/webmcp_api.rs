@@ -7,7 +7,9 @@
 //! registry in `webmcp_js.rs`; the pure algorithms (tool-name grammar, origin
 //! trustworthiness) are `crate::webmcp`.
 
+use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::convert::illegal_constructor;
+use super::dom_shims_d1c::install_hidden_val;
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
@@ -18,8 +20,15 @@ use super::webmcp_js::WEBMCP_HELPERS_JS;
 use crate::webmcp::{normalize_secure_origin, validate_tool_name};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-pub(crate) fn webmcp_external_refs() -> [RawCb; 5] {
-    [cb_mc_ctor, cb_mc_call, cb_name_ok, cb_norm_origin, cb_trust]
+pub(crate) fn webmcp_external_refs() -> [RawCb; 6] {
+    [
+        cb_mc_ctor,
+        cb_mc_call,
+        cb_name_ok,
+        cb_norm_origin,
+        cb_trust,
+        cb_emit,
+    ]
 }
 
 unsafe extern "C" fn cb_mc_ctor(info: *const FunctionCallbackInfo) {
@@ -81,6 +90,27 @@ unsafe extern "C" fn cb_trust(info: *const FunctionCallbackInfo) {
     call_event_state_trusted(scope, global, args.get(0));
 }
 
+/// Ships one DevTools event (a JSON `{method, params}` string) to the bridge
+/// through the console drain, the channel every page-raised CDP event rides.
+unsafe extern "C" fn cb_emit(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let body = format!(
+        "\0__diting_cdp_ev__:{}",
+        args.get(0).to_rust_string_lossy(scope)
+    );
+    let global = scope.get_current_context().global(scope);
+    let Some(ops) = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let level = v8_str(scope, "debug");
+    let text = v8_str(scope, &body);
+    let _ = call_method(scope, ops, "op_console_msg", &[level.into(), text.into()]);
+}
+
 fn helper_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<v8::Object>,
@@ -110,11 +140,18 @@ fn build_helpers<'s>(
     let name_ok = make_native_fn(scope, cb_name_ok, "nameOk", 1, None)?;
     let norm = make_native_fn(scope, cb_norm_origin, "normOrigin", 1, None)?;
     let trust = make_native_fn(scope, cb_trust, "trust", 1, None)?;
+    let emit = make_native_fn(scope, cb_emit, "emit", 1, None)?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let out = factory.call(
         scope,
         undef,
-        &[global.into(), name_ok.into(), norm.into(), trust.into()],
+        &[
+            global.into(),
+            name_ok.into(),
+            norm.into(),
+            trust.into(),
+            emit.into(),
+        ],
     )?;
     Local::<v8::Object>::try_from(out).ok()
 }
@@ -138,6 +175,10 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     ) else {
         return;
     };
+    // DevTools face of the registry, parked where only the bridge looks.
+    if let Some(cdp) = api.get(scope, v8::String::new(scope, "cdp").unwrap().into()) {
+        install_hidden_val(scope, global, "__diting_webmcp", cdp);
+    }
     let ck = v8::String::new(scope, "ctor").unwrap();
     api.set(scope, ck.into(), ctor_obj.into());
 

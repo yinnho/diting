@@ -4,12 +4,18 @@
 //! methods call them, and `ModelContext` itself carries no script-visible
 //! members beyond the Web IDL surface.
 //!
-//! The factory receives three natives from the Rust side:
+//! The factory receives four natives from the Rust side:
 //! `nameOk(string) -> bool`, `normOrigin(string) -> string | null` (the pure
-//! algorithms in `crate::webmcp`) and `trust(event)` (marks an event trusted).
+//! algorithms in `crate::webmcp`), `trust(event)` (marks an event trusted) and
+//! `emitNative(json)` (ships one DevTools event through the console drain).
+//!
+//! `api.cdp` is the DevTools face of the registry (`webmcp_api.rs` parks it
+//! behind a hidden global): `tools()` enumerates, `invoke`/`cancel` drive an
+//! invocation, and every registry change or invocation step is announced
+//! through `emitNative` — the bridge filters per session.
 
 pub(super) const WEBMCP_HELPERS_JS: &str = r##"
-(function (g, nameOk, normOrigin, trust) {
+(function (g, nameOk, normOrigin, trust, emitNative) {
   'use strict';
   const stringify = g.JSON.stringify, parse = g.JSON.parse;
   const P = g.Promise, WM = g.WeakMap, SetC = g.Set, MapC = g.Map;
@@ -22,6 +28,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const docs = new WM();
   const live = new SetC();
   const api = { ctor: null };
+  const cdp = { seq: 0, last: null, inv: new MapC() };
+  const emit = (method, params) => {
+    try { emitNative(stringify({ method, params })); } catch (e) { /* telemetry only */ }
+  };
 
   const etProto = () => g.EventTarget.prototype;
   const fire = (st, ctorName, type, init) => {
@@ -112,7 +122,29 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     }
     return out;
   };
-  const notify = (owner, rec) => {
+  // Frame id of a document: '' is the top frame (the bridge names it); a child
+  // frame is the id the frame registry gave its <iframe>.
+  const frameIdOf = (doc) => {
+    try {
+      const w = doc.defaultView;
+      if (!w || w === w.top) return '';
+      if (typeof g.__diting_listFrames !== 'function') return null;
+      for (const f of g.__diting_listFrames()) {
+        const el = g.__diting_findIframeById(f.frameId);
+        if (el && (el._iframeWin || el.contentWindow) === w) return f.frameId;
+      }
+    } catch (e) { /* unknown frame */ }
+    return null;
+  };
+  const describeTool = (rec) => {
+    const d = { name: rec.name, description: rec.description, frameId: frameIdOf(rec.state.doc), origin: originOf(rec.state.doc) };
+    if (rec.title) d.title = rec.title;
+    if (rec.schema !== undefined) d.inputSchema = parse(rec.schema);
+    if (rec.annotations !== undefined) d.annotations = { ...rec.annotations };
+    return d;
+  };
+  const notify = (owner, rec, kind) => {
+    emit(kind === 'removed' ? 'WebMCP.toolsRemoved' : 'WebMCP.toolsAdded', { tools: [describeTool(rec)] });
     for (const o of peers(owner)) {
       if (o === owner || visible(rec, o, true)) fire(o, 'Event', 'toolchange');
     }
@@ -199,10 +231,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
             signal.addEventListener('abort', () => {
               if (st.tools.get(rec.name) !== rec) return;
               st.tools.delete(rec.name);
-              notify(st, rec);
+              notify(st, rec, 'removed');
             }, { once: true });
           }
-          notify(st, rec);
+          notify(st, rec, 'added');
           resolve(undefined);
         });
       });
@@ -282,38 +314,51 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (!rec || originOf(tst.doc) !== origin || !visible(rec, st, true)) throw unknown('no such tool.');
 
       const ctrl = new g.AbortController();
+      const invocationId = `inv-${++cdp.seq}`;
+      const frameId = frameIdOf(tst.doc);
       return new P((resolve, reject) => {
         let settled = false;
-        const done = (fn, v) => {
+        const respond = (status, extra) => {
+          cdp.inv.delete(invocationId);
+          emit('WebMCP.toolResponded', { invocationId, frameId, status, ...extra });
+        };
+        const done = (fn, v, status, extra) => {
           if (settled) return;
           settled = true;
           if (signal) signal.removeEventListener('abort', onAbort);
+          respond(status, extra);
           fn(v);
         };
-        const onAbort = () => {
+        const cancelNow = (reason) => {
           if (settled) return;
           settled = true;
-          reject(signal.reason);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          respond('Canceled', {});
+          reject(reason);
           later(() => {
             ctrl.abort();
             if (active(tst.doc)) fire(tst, 'ToolCancelEvent', 'toolcancel', { toolName: name });
           });
         };
+        const onAbort = () => cancelNow(signal.reason);
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        cdp.inv.set(invocationId, () => cancelNow(dex('The tool invocation was canceled.', 'AbortError')));
+        cdp.last = invocationId;
+        emit('WebMCP.toolInvoked', { invocationId, toolName: name, frameId, input: args });
         let ret;
         try {
           ret = rec.execute(args, { signal: ctrl.signal });
         } catch (e) {
-          done(reject, unknown('the tool threw an exception.'));
+          done(reject, unknown('the tool threw an exception.'), 'Error', { errorText: 'the tool threw an exception' });
           return;
         }
-        if (!active(tst.doc)) { done(reject, unknown('the tool document was detached.')); return; }
+        if (!active(tst.doc)) { done(reject, unknown('the tool document was detached.'), 'Error', { errorText: 'the tool document was detached' }); return; }
         fire(tst, 'ToolActivatedEvent', 'toolactivated', { toolName: name });
         P.resolve(ret).then((v) => {
           let text;
-          try { text = toJsonResult(v); } catch (e) { done(reject, unknown('the tool result is not serializable.')); return; }
-          done(resolve, text);
-        }, () => done(reject, unknown('the tool rejected.')));
+          try { text = toJsonResult(v); } catch (e) { done(reject, unknown('the tool result is not serializable.'), 'Error', { errorText: 'the tool result is not serializable' }); return; }
+          done(resolve, text, 'Completed', { output: text });
+        }, () => done(reject, unknown('the tool rejected.'), 'Error', { errorText: 'the tool rejected' }));
       });
     } catch (e) { return P.reject(e); }
   };
@@ -326,6 +371,37 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     },
   });
   api.handlers = { toolchange: handlerPair('toolchange'), toolactivated: handlerPair('toolactivated'), toolcancel: handlerPair('toolcancel') };
+
+  api.cdp = {
+    tools() {
+      const out = [];
+      for (const o of live) {
+        if (!active(o.doc)) continue;
+        for (const rec of o.tools.values()) out.push(describeTool(rec));
+      }
+      return out;
+    },
+    invoke(frameId, toolName, input) {
+      for (const o of live) {
+        if (!active(o.doc) || frameIdOf(o.doc) !== frameId) continue;
+        const rec = o.tools.get(toolName);
+        if (!rec) continue;
+        cdp.last = null;
+        const win = o.doc.defaultView || g;
+        const p = api.executeTool.call(o.mc, { name: rec.name, description: rec.description, origin: originOf(o.doc), window: win }, input);
+        p.then(undefined, () => {});
+        if (cdp.last === null) throw new Error('The tool could not be invoked');
+        return cdp.last;
+      }
+      throw new Error('No tool named ' + toolName + ' in that frame');
+    },
+    cancel(invocationId) {
+      const c = cdp.inv.get(invocationId);
+      if (!c) return false;
+      c();
+      return true;
+    },
+  };
 
   api.docGetter = function () {
     if (!isObj(this)) throw new TypeError('Illegal invocation');

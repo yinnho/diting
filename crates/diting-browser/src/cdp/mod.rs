@@ -70,6 +70,7 @@ mod screenshot;
 mod target;
 mod text_input;
 mod trace;
+mod webmcp;
 mod workers;
 
 use std::sync::atomic::AtomicU64;
@@ -572,6 +573,7 @@ async fn page_method(
         m if inspector_extra::is_handled(m) => {
             inspector_extra::handle_page(hub, id, session, m, params).await
         }
+        m if webmcp::is_handled(m) => webmcp::handle_page(hub, id, session, m, params).await,
         m if m.starts_with("Tracing.") => {
             let client = hub
                 .lock()
