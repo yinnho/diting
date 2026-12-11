@@ -1225,12 +1225,12 @@ pub(super) fn install_tail_dom_canvas(
             let nv = v8::Integer::new(scope, val);
             if let Some(proto) = p {
                 if !has_own(scope, proto, name) {
-                    let p_attrs = if ctor_cfg {
-                        PropertyAttribute::READ_ONLY
-                    } else {
-                        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE
-                    };
-                    let _ = proto.define_own_property(scope, nk, nv.into(), p_attrs);
+                    let _ = proto.define_own_property(
+                        scope,
+                        nk,
+                        nv.into(),
+                        PropertyAttribute::READ_ONLY,
+                    );
                 }
             }
             if let Some(ctor) = c {

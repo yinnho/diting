@@ -1314,38 +1314,26 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         v8::PropertyAttribute::DONT_ENUM,
     );
 
-    for (name, idx) in [
-        ("url", 0),
-        ("readyState", 1),
-        ("bufferedAmount", 2),
-        ("extensions", 4),
-        ("protocol", 5),
+    for (name, idx, has_set) in [
+        ("url", 0, false),
+        ("readyState", 1, false),
+        ("bufferedAmount", 2, false),
+        ("onopen", 6, true),
+        ("onerror", 8, true),
+        ("onclose", 9, true),
+        ("extensions", 4, false),
+        ("protocol", 5, false),
+        ("onmessage", 7, true),
+        ("binaryType", 3, true),
     ] {
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | idx).into();
-        def_acc_data(scope, proto, name, cb_ws_acc_get, None, Some(d));
+        let setter = if has_set {
+            Some(cb_ws_acc_set as _)
+        } else {
+            None
+        };
+        def_acc_data(scope, proto, name, cb_ws_acc_get, setter, Some(d));
     }
-    for (name, idx) in [
-        ("binaryType", 3),
-        ("onopen", 6),
-        ("onmessage", 7),
-        ("onerror", 8),
-        ("onclose", 9),
-    ] {
-        let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | idx).into();
-        def_acc_data(
-            scope,
-            proto,
-            name,
-            cb_ws_acc_get,
-            Some(cb_ws_acc_set),
-            Some(d),
-        );
-    }
-    let f_send = mk_fn(scope, cb_ws_send, "send", 1, slot_v);
-    let f_close = mk_fn(scope, cb_ws_close, "close", 2, slot_v);
-    set_prop(scope, proto, "send", f_send.into());
-    set_prop(scope, proto, "close", f_close.into());
-
     for (name, val) in [
         ("CONNECTING", 0),
         ("OPEN", 1),
@@ -1361,6 +1349,10 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
         );
     }
+    let f_close = mk_fn(scope, cb_ws_close, "close", 2, slot_v);
+    let f_send = mk_fn(scope, cb_ws_send, "send", 1, slot_v);
+    set_prop(scope, proto, "close", f_close.into());
+    set_prop(scope, proto, "send", f_send.into());
     let wk = v8_str(scope, "WebSocket");
     let _ = global.define_own_property(
         scope,
