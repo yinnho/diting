@@ -875,13 +875,23 @@ fn mint_blob_url<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::String> {
-    let origin = get_prop(scope, global, "location")
+    let worker_origin = get_prop(scope, global, "__ditingWinSlot")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|loc| get_prop(scope, loc, "origin"))
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "null".to_string());
+        .and_then(|ws| get_prop(scope, ws, "self"))
+        .filter(|s| s.is_object() && !s.strict_equals(global.into()))
+        .and_then(|s| Local::<v8::Object>::try_from(s).ok())
+        .and_then(|so| get_prop(scope, so, "origin"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let origin = worker_origin.unwrap_or_else(|| {
+        get_prop(scope, global, "location")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|loc| get_prop(scope, loc, "origin"))
+            .filter(|v| v.boolean_value(scope))
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "null".to_string())
+    });
 
     const HEX: &[u8; 16] = b"0123456789abcdef";
     const VAR: &[u8; 4] = b"89ab";
@@ -964,17 +974,34 @@ unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
         }
     }
 
+    let mut stored_sync = false;
     {
         v8::tc_scope!(let tc, scope);
+        let bytes_val = match get_prop(tc, blob_obj, "_bytes") {
+            Some(b) if b.is_uint8_array() => {
+                if let (Some(td_ctor), Some(store)) = (
+                    get_prop(tc, global, "TextDecoder")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                    get_prop(tc, global, "__blobStore")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                ) {
+                    let utf8 = v8_str(tc, "utf-8");
+                    if let Some(td) = td_ctor.new_instance(tc, &[utf8.into()]) {
+                        if let Some(txt) = call_method(tc, td, "decode", &[b]) {
+                            let _ = store.set(tc, id.into(), txt);
+                            stored_sync = true;
+                        }
+                    }
+                }
+                b
+            }
+            _ => {
+                let ab = v8::ArrayBuffer::new(tc, 0);
+                v8::Uint8Array::new(tc, ab, 0, 0).unwrap().into()
+            }
+        };
         if let Some(ops_v) = get_prop(tc, global, "_OPS") {
             if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
-                let bytes_val = match get_prop(tc, blob_obj, "_bytes") {
-                    Some(b) if b.is_uint8_array() => b,
-                    _ => {
-                        let ab = v8::ArrayBuffer::new(tc, 0);
-                        v8::Uint8Array::new(tc, ab, 0, 0).unwrap().into()
-                    }
-                };
                 let ty_str = get_prop(tc, blob_obj, "type")
                     .filter(|v| v.boolean_value(tc))
                     .and_then(|v| v.to_string(tc))
@@ -992,26 +1019,28 @@ unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
         }
     }
 
-    if let Some(prom_v) = text_fn.call(scope, blob_obj.into(), &[]) {
-        if let Ok(prom_obj) = Local::<v8::Object>::try_from(prom_v) {
-            if let Some(then_cb) = v8::Function::builder(
-                |scope: &mut v8::PinScope<'_, '_>,
-                 args: v8::FunctionCallbackArguments<'_>,
-                 _rv: v8::ReturnValue<'_>| {
-                    let id_val = args.data();
-                    let text_val = args.get(0);
-                    let global = scope.get_current_context().global(scope);
-                    if let Some(store_v) = get_prop(scope, global, "__blobStore") {
-                        if let Ok(store) = Local::<v8::Object>::try_from(store_v) {
-                            let _ = store.set(scope, id_val, text_val);
+    if !stored_sync {
+        if let Some(prom_v) = text_fn.call(scope, blob_obj.into(), &[]) {
+            if let Ok(prom_obj) = Local::<v8::Object>::try_from(prom_v) {
+                if let Some(then_cb) = v8::Function::builder(
+                    |scope: &mut v8::PinScope<'_, '_>,
+                     args: v8::FunctionCallbackArguments<'_>,
+                     _rv: v8::ReturnValue<'_>| {
+                        let id_val = args.data();
+                        let text_val = args.get(0);
+                        let global = scope.get_current_context().global(scope);
+                        if let Some(store_v) = get_prop(scope, global, "__blobStore") {
+                            if let Ok(store) = Local::<v8::Object>::try_from(store_v) {
+                                let _ = store.set(scope, id_val, text_val);
+                            }
                         }
-                    }
-                },
-            )
-            .data(id.into())
-            .build(scope)
-            {
-                let _ = call_method(scope, prom_obj, "then", &[then_cb.into()]);
+                    },
+                )
+                .data(id.into())
+                .build(scope)
+                {
+                    let _ = call_method(scope, prom_obj, "then", &[then_cb.into()]);
+                }
             }
         }
     }

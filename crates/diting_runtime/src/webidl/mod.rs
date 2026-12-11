@@ -240,6 +240,7 @@ pub mod websocket_d1k;
 pub mod window_console_d1f;
 pub mod window_console_scroll_d1f;
 pub mod window_shims_d1d;
+pub mod worker_classic_d1m;
 pub mod worker_d1m;
 pub mod worker_loader_d1m;
 pub mod worker_module_d1m;

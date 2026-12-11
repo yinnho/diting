@@ -38,11 +38,11 @@ pub(super) fn is_worker_js_mime(raw: &str) -> bool {
     )
 }
 
-fn is_ident_char(b: u8) -> bool {
+pub(super) fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+pub(super) fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -97,7 +97,7 @@ fn parse_string_lit(src: &str, i: usize) -> Option<(String, usize)> {
     None
 }
 
-fn match_kw(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
+pub(super) fn match_kw(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
     if i + kw.len() > bytes.len() || &bytes[i..i + kw.len()] != kw {
         return None;
     }
@@ -122,7 +122,7 @@ fn consume_stmt_end(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
-fn parse_ident(src: &str, i: usize) -> Option<(&str, usize)> {
+pub(super) fn parse_ident(src: &str, i: usize) -> Option<(&str, usize)> {
     let bytes = src.as_bytes();
     if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$')
     {
@@ -400,7 +400,7 @@ fn split_top_level_char(s: &str, needle: u8) -> (&str, &str) {
     split_top_level_char_opt(s, needle).unwrap_or((s, ""))
 }
 
-fn extract_var_declarator_names(decl_list: &str) -> Vec<String> {
+pub(super) fn extract_var_declarator_names(decl_list: &str) -> Vec<String> {
     let mut names = Vec::new();
     let bytes = decl_list.as_bytes();
     let mut depth = 0i32;
@@ -474,7 +474,7 @@ fn skip_import_attributes(bytes: &[u8], i: usize) -> usize {
     i
 }
 
-fn can_precede_regex(prev_sig: u8, prev_ident: &str) -> bool {
+pub(super) fn can_precede_regex(prev_sig: u8, prev_ident: &str) -> bool {
     if !prev_ident.is_empty() {
         return matches!(
             prev_ident,
@@ -521,7 +521,7 @@ fn can_precede_regex(prev_sig: u8, prev_ident: &str) -> bool {
     )
 }
 
-fn try_skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn try_skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     if start >= bytes.len() || bytes[start] != b'/' {
         return None;
     }
@@ -561,7 +561,7 @@ fn try_skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn find_stmt_terminator(src: &str, mut i: usize) -> usize {
+pub(super) fn find_stmt_terminator(src: &str, mut i: usize) -> usize {
     let bytes = src.as_bytes();
     let mut depth = 0i32;
     while i < bytes.len() {

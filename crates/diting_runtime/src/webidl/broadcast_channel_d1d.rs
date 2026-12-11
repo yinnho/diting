@@ -601,6 +601,11 @@ fn bc_fire(
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
         ) {
             let init = v8::Object::new(tc);
+            if data.is_undefined() {
+                let raw_k = v8::String::new(tc, "__rawUndefinedData").unwrap();
+                let tv = v8::Boolean::new(tc, true);
+                init.set(tc, raw_k.into(), tv.into());
+            }
             let datak = v8::String::new(tc, "data").unwrap();
             init.set(tc, datak.into(), data);
             if let Some(ov) = origin.filter(|v| v.is_string()) {
@@ -609,6 +614,10 @@ fn bc_fire(
             }
             let mt = v8::String::new(tc, "message").unwrap();
             if let Some(ev) = mc.new_instance(tc, &[mt.into(), init.into()]) {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let tv = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, tv.into());
+                }
                 let _ = df.call(tc, ch.into(), &[ev.into()]);
             }
         }

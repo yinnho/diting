@@ -4,9 +4,9 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::worker_d1m::{
-    boot_worker, call_method, drain_worker_pending_messages, fire_worker_error, log_console_error,
-    mk_step_fn, promise_resolve, resolve_import_url, run_worker_message, unpack_op, unpack_slot,
-    unpack_step_data,
+    boot_worker, call_method, drain_worker_pending_messages, fire_worker_bootstrap_error,
+    fire_worker_error, log_console_error, mk_step_fn, promise_resolve, resolve_import_url,
+    run_worker_message, unpack_op, unpack_slot, unpack_step_data,
 };
 pub(super) use super::worker_module_d1m::is_worker_js_mime;
 use super::worker_module_d1m::{
@@ -118,35 +118,58 @@ pub(super) fn worker_source_for<'s>(
     }
     let url_js = url_val.to_string(scope)?;
     let url = url_js.to_rust_string_lossy(scope);
-    if let Some(bs) =
-        get_prop(scope, global, "__blobStore").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(text) = get_prop(scope, bs, &url) {
-            if !text.is_undefined() {
-                let r = make_source_res(scope, text, null_v, null_v);
-                return promise_resolve(scope, global, r.into());
-            }
+    let (caller_origin, _) = super::clone_worker_d1h::context_partition_key(scope, global);
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("blob:") {
+        let blob_inner = &url[5..];
+        let blob_origin = if blob_inner.starts_with("null/") {
+            "null".to_string()
+        } else {
+            url::Url::parse(blob_inner)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_default()
+        };
+        if !caller_origin.is_empty() && caller_origin != "null" && blob_origin != caller_origin {
+            let r = make_source_res(scope, null_v, null_v, null_v);
+            return promise_resolve(scope, global, r.into());
         }
-    }
-    if let Some(bo) =
-        get_prop(scope, global, "__blobObjs").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(obj) =
-            get_prop(scope, bo, &url).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(bs) = get_prop(scope, global, "__blobStore")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(tp) = call_method(scope, obj, "text", &[]) {
-                if let Ok(tpo) = Local::<v8::Object>::try_from(tp) {
-                    let f = mk_step_fn(scope, cb_async_step, "", 1, 0, null_v);
-                    return call_method(scope, tpo, "then", &[f.into()]);
+            if let Some(text) = get_prop(scope, bs, &url) {
+                if !text.is_undefined() {
+                    let r = make_source_res(scope, text, null_v, null_v);
+                    return promise_resolve(scope, global, r.into());
                 }
             }
         }
+        if let Some(bo) = get_prop(scope, global, "__blobObjs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(obj) =
+                get_prop(scope, bo, &url).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(tp) = call_method(scope, obj, "text", &[]) {
+                    if let Ok(tpo) = Local::<v8::Object>::try_from(tp) {
+                        let f = mk_step_fn(scope, cb_async_step, "", 1, 0, null_v);
+                        return call_method(scope, tpo, "then", &[f.into()]);
+                    }
+                }
+            }
+        }
+        let r = make_source_res(scope, null_v, null_v, null_v);
+        return promise_resolve(scope, global, r.into());
     }
-    let lower = url.to_ascii_lowercase();
     let has_scheme = lower.starts_with("http:")
         || lower.starts_with("https:")
-        || lower.starts_with("blob:")
-        || lower.starts_with("data:");
+        || lower.starts_with("data:")
+        || url.find(':').is_some_and(|idx| {
+            idx > 0
+                && url[..idx]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        });
     let abs = if !has_scheme {
         let base = get_prop(scope, global, "location")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -190,8 +213,19 @@ pub(super) fn worker_source_for<'s>(
         return promise_resolve(scope, global, r.into());
     }
     if abs_low.starts_with("http:") || abs_low.starts_with("https:") {
+        let target_origin = url::Url::parse(&abs)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        if caller_origin == "null" || (!caller_origin.is_empty() && target_origin != caller_origin)
+        {
+            let r = make_source_res(scope, null_v, null_v, null_v);
+            return promise_resolve(scope, global, r.into());
+        }
         let av = v8_str(scope, &abs);
         let init_o = v8::Object::new(scope);
+        let same_orig_s = v8_str(scope, "same-origin");
+        set_prop(scope, init_o, "mode", same_orig_s.into());
         let hdrs_o = v8::Object::new(scope);
         let script_rt = v8_str(scope, "Script");
         set_prop(scope, hdrs_o, "__diting_resource_type", script_rt.into());
@@ -387,11 +421,14 @@ fn preload_wave<'s>(
         if imp_map.has(scope, uk.into()).unwrap_or(false) {
             continue;
         }
-        if u.starts_with("data:") {
-            let decoded = {
+        if u.to_ascii_lowercase().starts_with("data:") {
+            let dmime = super::worker_classic_d1m::extract_data_url_mime(&u);
+            let decoded = if !dmime.is_empty() && is_worker_js_mime(&dmime) {
                 v8::tc_scope!(let tc, scope);
                 let uv = v8_str(tc, &u);
                 call_global(tc, global, "_decodeDataScriptUrl", &[uv.into()])
+            } else {
+                None
             };
             let mut stored_data = false;
             if let Some(text_v) = decoded {
@@ -627,6 +664,41 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 scope.throw_exception(err);
                 return;
             }
+            if get_prop(scope, r, "redirected").is_some_and(|v| v.boolean_value(scope)) {
+                let msg = v8_str(scope, "Defer redirected importScripts to sync loader");
+                let err = v8::Exception::error(scope, msg);
+                scope.throw_exception(err);
+                return;
+            }
+            let hdrs =
+                get_prop(scope, r, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let ct = hdrs
+                .and_then(|h| {
+                    let k = v8_str(scope, "content-type");
+                    call_method(scope, h, "get", &[k.into()])
+                })
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let nosniff = hdrs
+                .and_then(|h| {
+                    let k = v8_str(scope, "x-content-type-options");
+                    call_method(scope, h, "get", &[k.into()])
+                })
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|s| {
+                    s.split(',')
+                        .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
+                });
+            if (!ct.trim().is_empty() && !is_worker_js_mime(&ct))
+                || (nosniff && !is_worker_js_mime(&ct))
+            {
+                let msg = v8_str(scope, "Invalid classic importScripts MIME type");
+                let err = v8::Exception::type_error(scope, msg);
+                scope.throw_exception(err);
+                return;
+            }
             if let Some(tp) = call_method(scope, r, "text", &[]) {
                 rv.set(tp);
             }
@@ -788,24 +860,22 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                         set_prop(scope, worker, "_fetchError", err);
                     }
                 }
-                let is_mod = get_prop(scope, worker, "_type")
-                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
-                if is_mod {
-                    if let Some(ct) = get_prop(scope, res, "contentType")
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !is_worker_js_mime(&ct) {
-                            let ms = v8_str(
-                                scope,
-                                &format!("Failed to load module script: Expected a JavaScript module script but the server responded with a MIME type of \"{ct}\"."),
-                            );
-                            let err = v8::Exception::type_error(scope, ms);
-                            set_prop(scope, worker, "_fetchError", err);
-                            rv.set(null_v);
-                            return;
-                        }
+                if let Some(ct) = get_prop(scope, res, "contentType")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_worker_js_mime(&ct) {
+                        let ms = v8_str(
+                            scope,
+                            &format!(
+                                "Failed to load worker script: unsupported MIME type \"{ct}\"."
+                            ),
+                        );
+                        let err = v8::Exception::type_error(scope, ms);
+                        set_prop(scope, worker, "_fetchError", err);
+                        rv.set(null_v);
+                        return;
                     }
                 }
                 let code = get_prop(scope, res, "code").unwrap_or(null_v);
@@ -869,30 +939,24 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 }
                 drain_worker_pending_messages(scope, global, slot, worker);
                 if !had_pending {
-                    let err = get_prop(scope, worker, "_fetchError")
-                        .filter(|v| v.boolean_value(scope))
-                        .unwrap_or_else(|| {
-                            let ms = v8_str(
-                                scope,
-                                "Worker script failed to load or execute (no message from browser)",
-                            );
-                            v8::Exception::error(scope, ms)
-                        });
-                    fire_worker_error(scope, global, worker, err);
+                    fire_worker_bootstrap_error(scope, global, worker);
                 }
                 return;
             }
-            {
+            let booted = {
                 v8::tc_scope!(let tc, scope);
-                let _ = boot_worker(tc, global, slot, worker);
+                let b = boot_worker(tc, global, slot, worker);
                 if let Some(exc) = tc.exception() {
                     tc.reset();
                     log_console_error(tc, global, exc);
                     fire_worker_error(tc, global, worker, exc);
                 }
-            }
-            if !is_mod
-                || get_prop(scope, worker, "_moduleReady").is_some_and(|v| v.boolean_value(scope))
+                b
+            };
+            if (!is_mod && booted)
+                || (is_mod
+                    && get_prop(scope, worker, "_moduleReady")
+                        .is_some_and(|v| v.boolean_value(scope)))
             {
                 drain_worker_pending_messages(scope, global, slot, worker);
             }
@@ -954,16 +1018,7 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
             if !has_code {
-                let err = get_prop(scope, worker, "_fetchError")
-                    .filter(|v| v.boolean_value(scope))
-                    .unwrap_or_else(|| {
-                        let ms = v8_str(
-                            scope,
-                            "Worker script failed to load or execute (no message from browser)",
-                        );
-                        v8::Exception::error(scope, ms)
-                    });
-                fire_worker_error(scope, global, worker, err);
+                fire_worker_bootstrap_error(scope, global, worker);
                 return;
             }
             let data = get_prop(scope, msg, "data").unwrap_or_else(|| v8::undefined(scope).into());

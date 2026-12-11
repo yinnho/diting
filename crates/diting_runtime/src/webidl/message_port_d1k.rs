@@ -298,12 +298,20 @@ fn mp_fire(
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
             let init = v8::Object::new(tc);
+            if data.is_undefined() {
+                let raw_t = v8::Boolean::new(tc, true);
+                set_prop(tc, init, "__rawUndefinedData", raw_t.into());
+            }
             set_prop(tc, init, "data", data);
             if ports.is_array() {
                 set_prop(tc, init, "ports", ports);
             }
             let ty = v8_str(tc, "message");
             if let Some(ev) = me_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let t = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, t.into());
+                }
                 let _ = call_method(tc, port, "dispatchEvent", &[ev.into()]);
             }
         }
@@ -732,7 +740,7 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
             .unwrap()
             .into()
     };
-    let rec = v8::Array::new(scope, 12);
+    let rec = v8::Array::new(scope, 13);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let q = v8::Array::new(scope, 0);
@@ -753,6 +761,7 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 9, z.into());
     rec.set_index(scope, 10, inc);
     rec.set_index(scope, 11, fv.into());
+    rec.set_index(scope, 12, nv.into());
     if let Some(wm) = st
         .and_then(|s| s.get_index(scope, 0))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -770,9 +779,13 @@ unsafe extern "C" fn cb_mp_on_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, is_err) = (packed >> 1, (packed & 1) != 0);
+    let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
-    let idx = if is_err { 2 } else { 1 };
+    let idx = match kind {
+        1 => 2,
+        2 => 12,
+        _ => 1,
+    };
     if let Some(v) = mp_rec(scope, global, slot, args.this()).and_then(|r| r.get_index(scope, idx))
     {
         rv.set(v);
@@ -787,34 +800,121 @@ unsafe extern "C" fn cb_mp_on_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, is_err) = (packed >> 1, (packed & 1) != 0);
+    let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(rec) = mp_rec(scope, global, slot, this) else {
         return;
     };
     let val = args.get(0);
-    if val.is_function() {
-        crate::native::event_target::stamp_incumbent_on_handler(scope, val);
-        if let Some(inc) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
-            rec.set_index(scope, 10, inc.into());
-        }
-    }
-    if is_err {
-        rec.set_index(scope, 2, val);
-    } else {
-        rec.set_index(scope, 1, val);
+    // WebIDL EventHandler uses [LegacyTreatNonObjectAsNull]: functions and non-null
+    // objects retain their identity, while primitives/null become null.
+    let stored: Local<v8::Value> = if val.is_object() {
         if val.is_function() {
-            mp_start(scope, global, this, rec);
+            crate::native::event_target::stamp_incumbent_on_handler(scope, val);
+            if let Some(inc) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
+                rec.set_index(scope, 10, inc.into());
+            }
         }
-    }
-    let stored: Local<v8::Value> = if val.is_function() {
         val
     } else {
         v8::null(scope).into()
     };
-    let ev_name = if is_err { "messageerror" } else { "message" };
-    crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
+    let (idx, ev_name) = match kind {
+        1 => (2, "messageerror"),
+        2 => (12, "close"),
+        _ => (1, "message"),
+    };
+    rec.set_index(scope, idx, stored);
+    if kind == 0 {
+        mp_start(scope, global, this, rec);
+    }
+    let listener_val: Local<v8::Value> = if stored.is_function() {
+        stored
+    } else {
+        v8::null(scope).into()
+    };
+    crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, listener_val);
+}
+
+pub(super) fn close_port_internal(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+) {
+    let Some(slot) = mp_slot_of(scope, global) else {
+        return;
+    };
+    let Some(rec) = mp_rec(scope, global, slot, port) else {
+        return;
+    };
+    mp_close_rec(scope, global, slot, rec);
+}
+
+fn mp_close_rec(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    rec: Local<'_, v8::Array>,
+) {
+    if rec
+        .get_index(scope, 5)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let tv = v8::Boolean::new(scope, true);
+    let nv = v8::null(scope);
+    let q = v8::Array::new(scope, 0);
+    let peer_opt = rec
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    rec.set_index(scope, 3, nv.into());
+    rec.set_index(scope, 5, tv.into());
+    rec.set_index(scope, 6, q.into());
+    if let Some(pend) = rec
+        .get_index(scope, 7)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let z = v8::Integer::new(scope, 0);
+        set_prop(scope, pend.into(), "length", z.into());
+    }
+    let Some(peer) = peer_opt else {
+        return;
+    };
+    let Some(prec) = mp_rec(scope, global, slot, peer) else {
+        return;
+    };
+    prec.set_index(scope, 3, nv.into());
+    if prec
+        .get_index(scope, 5)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    if let Some(ev_ctor) =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let ty = v8_str(scope, "close");
+        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
+            if let Some(st) = crate::native::event::state_of(scope, ev) {
+                st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+            }
+            if let Some(dis_fn) = get_prop(scope, peer, "dispatchEvent")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(bound) = call_method(scope, dis_fn, "bind", &[peer.into(), ev.into()]) {
+                    if let Some(deliver) = prec
+                        .get_index(scope, 0)
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        let undef: Local<v8::Value> = v8::undefined(scope).into();
+                        let _ = deliver.call(scope, undef, &[bound]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
@@ -864,19 +964,7 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
         // 1: start()
         1 => mp_start(scope, global, this, rec),
         // 2: close()
-        2 => {
-            let tv = v8::Boolean::new(scope, true);
-            let q = v8::Array::new(scope, 0);
-            rec.set_index(scope, 5, tv.into());
-            rec.set_index(scope, 6, q.into());
-            if let Some(pend) = rec
-                .get_index(scope, 7)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let z = v8::Integer::new(scope, 0);
-                set_prop(scope, pend.into(), "length", z.into());
-            }
-        }
+        2 => mp_close_rec(scope, global, slot, rec),
         _ => {}
     }
 }
@@ -1059,8 +1147,9 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap();
 
-    let d_om: Local<v8::Value> = v8::Integer::new(scope, slot << 1).into();
-    let d_ome: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
+    let d_om: Local<v8::Value> = v8::Integer::new(scope, slot << 2).into();
+    let d_ome: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | 1).into();
+    let d_ocl: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | 2).into();
     def_acc_data(
         scope,
         mp_proto,
@@ -1076,6 +1165,14 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
         cb_mp_on_get,
         Some(cb_mp_on_set),
         Some(d_ome),
+    );
+    def_acc_data(
+        scope,
+        mp_proto,
+        "onclose",
+        cb_mp_on_get,
+        Some(cb_mp_on_set),
+        Some(d_ocl),
     );
     for (name, len, k) in [("postMessage", 1, 0), ("start", 0, 1), ("close", 0, 2)] {
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | k).into();

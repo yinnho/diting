@@ -69,12 +69,9 @@ fn collect_transfer_list<'s>(
     raw_opt: Option<Local<'s, v8::Value>>,
     allow_seq: bool,
 ) -> Option<TransferSet<'s>> {
-    let Some(raw) = raw_opt.filter(|v| !v.is_undefined()) else {
+    let Some(raw) = raw_opt.filter(|v| !v.is_null_or_undefined()) else {
         return Some(TransferSet::default());
     };
-    if raw.is_null() && !allow_seq {
-        return Some(TransferSet::default());
-    }
     let Ok(obj) = Local::<v8::Object>::try_from(raw) else {
         super::convert::throw_type_error(
             scope,
@@ -92,7 +89,7 @@ fn collect_transfer_list<'s>(
     } else {
         let tk = v8_str(scope, "transfer");
         let tv = obj.get(scope, tk.into())?;
-        if tv.is_undefined() {
+        if tv.is_null_or_undefined() {
             return Some(TransferSet::default());
         }
         tv
@@ -129,6 +126,13 @@ fn collect_transfer_list<'s>(
             break;
         }
         let item = get_prop(scope, step, "value")?;
+        if !item.is_object() || item.is_null() {
+            super::convert::throw_type_error(
+                scope,
+                "Failed to execute 'structuredClone': Transfer list item is not an object.",
+            );
+            return None;
+        }
         if seen_tx.has(scope, item).unwrap_or(false) {
             throw_dom_exception(
                 scope,
@@ -624,17 +628,17 @@ pub(super) fn parse_worker_options(
             credentials: "same-origin".to_string(),
         });
     };
-    if allow_string_name && (!raw.is_object() || raw.is_null()) {
-        let nm = raw.to_string(scope)?.to_rust_string_lossy(scope);
+    if raw.is_null() {
         return Some(ParsedWorkerOptions {
-            name: nm,
+            name: String::new(),
             worker_type: "classic".to_string(),
             credentials: "same-origin".to_string(),
         });
     }
-    if raw.is_null() {
+    if allow_string_name && !raw.is_object() {
+        let nm = raw.to_string(scope)?.to_rust_string_lossy(scope);
         return Some(ParsedWorkerOptions {
-            name: String::new(),
+            name: nm,
             worker_type: "classic".to_string(),
             credentials: "same-origin".to_string(),
         });
@@ -739,38 +743,6 @@ pub(super) fn context_partition_key(
     ("null".to_string(), "top-local".to_string())
 }
 
-fn sw_resolve_url(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    url_val: Local<'_, v8::Value>,
-) -> Option<String> {
-    let raw = url_val.to_string(scope)?.to_rust_string_lossy(scope);
-    let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
-    let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
-    v8::tc_scope!(let tc, scope);
-    let base = if base_s.contains("://") {
-        v8_str(tc, &base_s).into()
-    } else {
-        get_prop(tc, global, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|l| get_prop(tc, l, "href"))
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
-            .unwrap_or_else(|| v8_str(tc, "https://example.com/").into())
-    };
-    let raw_v = v8_str(tc, &raw);
-    let res = get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|c| c.new_instance(tc, &[raw_v.into(), base]))
-        .and_then(|u| get_prop(tc, u, "href"))
-        .map(|v| v.to_rust_string_lossy(tc));
-    if tc.has_caught() {
-        tc.reset();
-        Some(raw)
-    } else {
-        Some(res.unwrap_or(raw))
-    }
-}
-
 unsafe extern "C" fn cb_sw_scope_add(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -804,9 +776,37 @@ unsafe extern "C" fn cb_sw_scope_close(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if let Ok(shim) = Local::<v8::Object>::try_from(args.data()) {
-        let tr = v8::Boolean::new(scope, true);
+    let global = scope.get_current_context().global(scope);
+    let Ok(inst) = Local::<v8::Object>::try_from(args.data()) else {
+        return;
+    };
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, inst, "closed", tr.into());
+    if let Some(shim) =
+        get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
         set_prop(scope, shim, "_closed", tr.into());
+    }
+    if let (Some(map), Some(key_v)) = (
+        get_prop(scope, global, "__sharedWorkerInstances")
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        get_prop(scope, inst, "mapKey"),
+    ) {
+        let _ = map.delete(scope, key_v);
+    }
+    for arr_key in ["connectedPorts", "pendingPorts"] {
+        if let Some(ports) =
+            get_prop(scope, inst, arr_key).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            for i in 0..ports.length() {
+                if let Some(p) = ports
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    super::message_port_d1k::close_port_internal(scope, global, p);
+                }
+            }
+        }
     }
 }
 
@@ -858,7 +858,7 @@ fn sw_make_scope<'s>(
         2,
         et.into(),
     );
-    let f_close = mk_fn(scope, cb_sw_scope_close, "close", 0, shim.into());
+    let f_close = mk_fn(scope, cb_sw_scope_close, "close", 0, inst.into());
     set_prop(scope, wscope, "addEventListener", f_add.into());
     set_prop(scope, wscope, "removeEventListener", f_rem.into());
     if let Some(dis_fn) =
@@ -869,8 +869,16 @@ fn sw_make_scope<'s>(
         }
     }
     set_prop(scope, wscope, "close", f_close.into());
-    set_prop(scope, wscope, "self", wscope.into());
-    set_prop(scope, wscope, "globalThis", wscope.into());
+    let wself = super::worker_scope_d1m::worker_self_proxy(scope, wscope);
+    let scope_chain = super::worker_scope_d1m::worker_scope_chain(scope, wscope);
+    super::worker_classic_d1m::define_readonly_self(scope, wscope, wself);
+    set_prop(scope, wscope, "globalThis", wself.into());
+    set_prop(scope, shim, "_workerSelf", wself.into());
+    set_prop(scope, shim, "_workerRaw", wscope.into());
+    set_prop(scope, shim, "_workerScopeChain", scope_chain);
+    set_prop(scope, inst, "wself", wself.into());
+    set_prop(scope, inst, "scopeChain", scope_chain);
+    super::worker_classic_d1m::attach_worker_timers(scope, global, wscope, shim, et, None, -1);
     Some(wscope)
 }
 
@@ -920,6 +928,13 @@ pub(super) fn sw_fire_clients_error(
     global: Local<'_, v8::Object>,
     inst: Local<'_, v8::Object>,
 ) {
+    if let (Some(map), Some(key_v)) = (
+        get_prop(scope, global, "__sharedWorkerInstances")
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        get_prop(scope, inst, "mapKey"),
+    ) {
+        let _ = map.delete(scope, key_v);
+    }
     let Some(clients) =
         get_prop(scope, inst, "clients").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -931,12 +946,16 @@ pub(super) fn sw_fire_clients_error(
         return;
     };
     let ty = v8_str(scope, "error");
+    let tr = v8::Boolean::new(scope, true);
     for i in 0..clients.length() {
         if let Some(client) = clients
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
+                if let Some(st) = crate::native::event::state_of(scope, ev) {
+                    st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+                }
                 let _ = call_method(scope, client, "dispatchEvent", &[ev.into()]);
             }
         }
@@ -949,11 +968,26 @@ fn sw_connect_port(
     inst: Local<'_, v8::Object>,
     worker_end: Local<'_, v8::Value>,
 ) {
+    if get_prop(scope, inst, "closed").is_some_and(|v| v.boolean_value(scope)) {
+        if let Ok(po) = Local::<v8::Object>::try_from(worker_end) {
+            super::message_port_d1k::close_port_internal(scope, global, po);
+        }
+        return;
+    }
+    if let Some(cp) =
+        get_prop(scope, inst, "connectedPorts").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let clen = cp.length();
+        cp.set_index(scope, clen, worker_end);
+    }
     let Some(wscope) =
         get_prop(scope, inst, "scope").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
+    let wself = get_prop(scope, inst, "wself")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or(wscope);
     let et = get_prop(scope, inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let ty = v8_str(scope, "connect");
     let ports = v8::Array::new(scope, 1);
@@ -970,6 +1004,12 @@ fn sw_connect_port(
         set_prop(scope, init, "ports", ports.into());
         me_ctor
             .new_instance(scope, &[ty.into(), init.into()])
+            .inspect(|&ev| {
+                if let Some(st) = crate::native::event::state_of(scope, ev) {
+                    let tr = v8::Boolean::new(scope, true);
+                    st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+                }
+            })
             .unwrap_or_else(|| {
                 let o = v8::Object::new(scope);
                 set_prop(scope, o, "type", ty.into());
@@ -985,16 +1025,19 @@ fn sw_connect_port(
 
     let restore = call_global(scope, global, "_maskMainThreadGlobals", &[])
         .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let prev_self = super::worker_d1m::swap_win_slot_self(scope, global, wself.into());
+    let sw_url = get_prop(scope, inst, "shim")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|s| get_prop(scope, s, "_url"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let caught: Option<Local<v8::Value>> = {
         v8::tc_scope!(let tc, scope);
-        let handler = get_prop(tc, wscope, "onconnect")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(tc, wscope, "onmessage")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            });
+        let handler =
+            get_prop(tc, wscope, "onconnect").and_then(|v| Local::<v8::Function>::try_from(v).ok());
         if let Some(h) = handler {
-            let _ = h.call(tc, wscope.into(), &[evt.into()]);
+            let _ = h.call(tc, wself.into(), &[evt.into()]);
         }
         if !tc.has_caught() {
             if let Some(et_obj) = et {
@@ -1003,18 +1046,34 @@ fn sw_connect_port(
         }
         if tc.has_caught() {
             let ex = tc.exception();
+            let msg = tc.message();
+            if let Some(e) = ex {
+                super::worker_classic_d1m::stamp_err_loc(tc, e, msg, Some(&sw_url));
+            }
             tc.reset();
             ex
         } else {
             None
         }
     };
-    if let Some(ex) = caught {
-        sw_log_error(scope, global, ex);
-        sw_fire_clients_error(scope, global, inst);
+    if let Some((ws, prev)) = prev_self {
+        set_prop(scope, ws, "self", prev);
     }
     if let Some(r) = restore {
         let _ = r.call(scope, global.into(), &[]);
+    }
+    if let Some(ex) = caught {
+        sw_log_error(scope, global, ex);
+        super::worker_classic_d1m::report_worker_exception(
+            scope,
+            global,
+            Some(wscope),
+            Some(wself),
+            et,
+            None,
+            ex,
+            &sw_url,
+        );
     }
 }
 
@@ -1055,16 +1114,14 @@ unsafe extern "C" fn cb_sw_then_preload(info: *const FunctionCallbackInfo) {
     }
     let is_mod = get_prop(scope, inst, "workerType")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
-    if is_mod {
-        let ct = get_prop(scope, res, "contentType")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        if let Some(ct_s) = ct.filter(|s| !s.is_empty()) {
-            if !super::worker_loader_d1m::is_worker_js_mime(&ct_s) {
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                ReturnValue::from_function_callback_info(info).set(undef);
-                return;
-            }
+    let ct = get_prop(scope, res, "contentType")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    if let Some(ct_s) = ct.filter(|s| !s.is_empty()) {
+        if !super::worker_loader_d1m::is_worker_js_mime(&ct_s) {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            ReturnValue::from_function_callback_info(info).set(undef);
+            return;
         }
     }
     let code = get_prop(scope, res, "code").unwrap_or_else(|| v8::undefined(scope).into());
@@ -1115,61 +1172,56 @@ unsafe extern "C" fn cb_sw_then_run(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    let caught: Option<Local<v8::Value>> = {
-        v8::tc_scope!(let tc, scope);
-        if let Some(shim) =
-            get_prop(tc, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(wscope) = sw_make_scope(tc, global, inst, shim) {
-                set_prop(tc, inst, "scope", wscope.into());
-                if let Some(fn_ctor) = get_prop(tc, global, "Function")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    let body = format!("with (self) {{\n{code_str}\n}}");
-                    let f_args: [Local<v8::Value>; 7] = [
-                        v8_str(tc, "self").into(),
-                        v8_str(tc, "window").into(),
-                        v8_str(tc, "document").into(),
-                        v8_str(tc, "navigator").into(),
-                        v8_str(tc, "location").into(),
-                        v8_str(tc, "importScripts").into(),
-                        v8_str(tc, &body).into(),
-                    ];
-                    if let Some(fn_obj) = fn_ctor.new_instance(tc, &f_args).and_then(|v| {
-                        Local::<v8::Function>::try_from(Local::<v8::Value>::from(v)).ok()
-                    }) {
-                        let restore = call_global(tc, global, "_maskMainThreadGlobals", &[])
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-                        let chain = call_global(tc, global, "_workerScopeChain", &[wscope.into()])
-                            .unwrap_or(wscope.into());
-                        let undef = v8::undefined(tc);
-                        let nav = get_prop(tc, wscope, "navigator").unwrap_or_else(|| undef.into());
-                        let loc = get_prop(tc, wscope, "location").unwrap_or_else(|| undef.into());
-                        let imp =
-                            get_prop(tc, wscope, "importScripts").unwrap_or_else(|| undef.into());
-                        let _ = fn_obj.call(
-                            tc,
-                            global.into(),
-                            &[chain, undef.into(), undef.into(), nav, loc, imp],
-                        );
-                        if let Some(r) = restore {
-                            let _ = r.call(tc, global.into(), &[]);
-                        }
+    if let Some(shim) =
+        get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let sw_url = get_prop(scope, shim, "_url")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if let Some(wscope) = sw_make_scope(scope, global, inst, shim) {
+            set_prop(scope, inst, "scope", wscope.into());
+            let wself = get_prop(scope, inst, "wself")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .unwrap_or(wscope);
+            let chain = get_prop(scope, inst, "scopeChain").unwrap_or_else(|| wscope.into());
+            let et =
+                get_prop(scope, inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            match super::worker_classic_d1m::eval_classic_worker_script(
+                scope,
+                global,
+                -1,
+                wself,
+                wscope,
+                chain,
+                &code_str,
+                Some(&sw_url),
+                false,
+            ) {
+                super::worker_classic_d1m::ClassicEvalResult::ParseError(ex_opt) => {
+                    if let Some(ex) = ex_opt {
+                        sw_log_error(scope, global, ex);
                     }
+                    sw_fire_clients_error(scope, global, inst);
+                    return;
                 }
+                super::worker_classic_d1m::ClassicEvalResult::RuntimeError(Some(ex)) => {
+                    sw_log_error(scope, global, ex);
+                    set_prop(scope, inst, "error", ex);
+                    super::worker_classic_d1m::report_worker_exception(
+                        scope,
+                        global,
+                        Some(wscope),
+                        Some(wself),
+                        et,
+                        None,
+                        ex,
+                        &sw_url,
+                    );
+                }
+                _ => {}
             }
         }
-        if tc.has_caught() {
-            let ex = tc.exception();
-            tc.reset();
-            ex
-        } else {
-            None
-        }
-    };
-    if let Some(ex) = caught {
-        sw_log_error(scope, global, ex);
-        set_prop(scope, inst, "error", ex);
     }
     sw_drain_pending_ports(scope, global, inst);
 }
@@ -1188,6 +1240,10 @@ fn schedule_async_error_on(
     let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) else {
         return;
     };
+    if let Some(st) = crate::native::event::state_of(scope, ev) {
+        let tr = v8::Boolean::new(scope, true);
+        st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+    }
     let Some(dis_fn) = get_prop(scope, target, "dispatchEvent")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -1219,18 +1275,27 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let url = args.get(0);
-    let Some(abs_url) = sw_resolve_url(scope, global, url) else {
+    let Some(url_js) = args.get(0).to_string(scope) else {
         return;
     };
     let opt_arg = (args.length() >= 2).then(|| args.get(1));
     let Some(opts) = parse_worker_options(scope, opt_arg, true, "SharedWorker") else {
         return;
     };
+    let raw_url = url_js.to_rust_string_lossy(scope);
+    let Some(abs_url) =
+        super::worker_d1m::resolve_worker_ctor_url(scope, global, &raw_url, "SharedWorker")
+    else {
+        return;
+    };
 
     let this = args.this();
     let null_v = v8::null(scope);
     set_prop(scope, this, "onerror", null_v.into());
+    let abs_v = v8_str(scope, &abs_url);
+    let nm_v = v8_str(scope, &opts.name);
+    super::dom_shims_d1c::install_hidden_val(scope, this, "_url", abs_v.into());
+    super::dom_shims_d1c::install_hidden_val(scope, this, "_name", nm_v.into());
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
 
     let (_, part_key) = context_partition_key(scope, global);
@@ -1295,28 +1360,30 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         let fl = v8::Boolean::new(scope, false);
         let shim = v8::Object::new(scope);
         let imported = v8::Object::new(scope);
-        let abs_v = v8_str(scope, &abs_url);
-        let nm_v = v8_str(scope, &opts.name);
         let ty_v = v8_str(scope, &opts.worker_type);
         let cr_v = v8_str(scope, &opts.credentials);
         set_prop(scope, shim, "_url", abs_v.into());
         set_prop(scope, shim, "_imported", imported.into());
         let pending = v8::Array::new(scope, 0);
+        let connected = v8::Array::new(scope, 0);
         let clients = v8::Array::new(scope, 1);
         clients.set_index(scope, 0, this.into());
         set_prop(scope, inst, "code", null_v.into());
         set_prop(scope, inst, "scope", null_v.into());
         set_prop(scope, inst, "ready", fl.into());
+        set_prop(scope, inst, "closed", fl.into());
+        set_prop(scope, inst, "mapKey", key_v.into());
         set_prop(scope, inst, "onerror", null_v.into());
         set_prop(scope, inst, "shim", shim.into());
         set_prop(scope, inst, "pendingPorts", pending.into());
+        set_prop(scope, inst, "connectedPorts", connected.into());
         set_prop(scope, inst, "clients", clients.into());
         set_prop(scope, inst, "workerName", nm_v.into());
         set_prop(scope, inst, "workerType", ty_v.into());
         set_prop(scope, inst, "credentials", cr_v.into());
         let _ = map.set(scope, key_v.into(), inst.into());
 
-        if let Some(p1) = call_global(scope, global, "_workerSourceFor", &[url])
+        if let Some(p1) = call_global(scope, global, "_workerSourceFor", &[abs_v.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let f1 = mk_fn(scope, cb_sw_then_preload, "", 1, inst.into());
@@ -1329,6 +1396,7 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         }
         inst
     };
+    super::dom_shims_d1c::install_hidden_val(scope, this, "_inst", inst.into());
 
     let ready = get_prop(scope, inst, "ready")
         .map(|v| v.boolean_value(scope))

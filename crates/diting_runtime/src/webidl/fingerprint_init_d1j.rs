@@ -1031,8 +1031,8 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
         global.delete(tc, k.into());
     }
 
-    // 5. NavigationTiming & memory seeding
-    let t0 = js_date_now(scope, global) + (call_fp_rand(scope, global, 641) * 100.0).floor() - 50.0;
+    // 5. NavigationTiming & memory seeding (always <= Date.now() so performance.now() > 0)
+    let t0 = js_date_now(scope, global) - (5.0 + (call_fp_rand(scope, global, 641) * 95.0).floor());
     let dcl = 60.0 + (call_fp_rand(scope, global, 642) * 540.0).floor();
     let load = dcl + 40.0 + (call_fp_rand(scope, global, 643) * 760.0).floor();
     if let Some(perf) =

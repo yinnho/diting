@@ -285,76 +285,134 @@ if (typeof HTMLTrackElement === 'function' && HTMLTrackElement.prototype) {
   });
 }
 
-// 2. DedicatedWorker CDP target bridge
+// 2. DedicatedWorker & SharedWorker CDP target bridge (WebIDL-preserving)
 if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
   globalThis.__diting_worker_hooked = true;
   var _OrigWorker = Worker;
+  var _OrigWorkerDesc = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
   var _workerSeq = 0;
   var _workers = Object.create(null);
-  function _WrappedWorker(scriptURL, options) {
-    var w = new _OrigWorker(scriptURL, options);
-    var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('w_' + (++_workerSeq));
-    var resolved = String(scriptURL);
-    try { resolved = new URL(String(scriptURL), location.href).href; } catch (e) {}
-    _workers[wid] = w;
-    if (!w.__diting_wid) {
-      try {
-        Object.defineProperty(w, '__diting_wid', { value: wid, configurable: true });
-      } catch (e) {
-        w.__diting_wid = wid;
+  var _WrappedWorker = ({
+    Worker: function(scriptURL) {
+      if (!new.target) {
+        return _OrigWorker.apply(this, arguments);
       }
+      var w = Reflect.construct(_OrigWorker, arguments, new.target);
+      var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('w_' + (++_workerSeq));
+      var resolved = (w && typeof w._url === 'string' && w._url) ? w._url : '';
+      var wname = (w && typeof w._name === 'string') ? w._name : '';
+      _workers[wid] = w;
+      if (w && !w.__diting_wid) {
+        try {
+          Object.defineProperty(w, '__diting_wid', {
+            value: wid,
+            writable: false,
+            enumerable: false,
+            configurable: true
+          });
+        } catch (e) {}
+      }
+      _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: false });
+      return w;
     }
-    var wname = (options && options.name !== undefined && options.name !== null) ? String(options.name) : '';
-    _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: false });
-    return w;
-  }
-  _WrappedWorker.prototype = _OrigWorker.prototype;
-  try { Object.setPrototypeOf(_WrappedWorker, _OrigWorker); } catch (e) {}
+  }).Worker;
+  Object.defineProperty(_WrappedWorker, 'prototype', {
+    value: _OrigWorker.prototype,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  try { Object.setPrototypeOf(_WrappedWorker, Object.getPrototypeOf(_OrigWorker)); } catch (e) {}
+  try {
+    Object.defineProperty(_OrigWorker.prototype, 'constructor', {
+      value: _WrappedWorker,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
+  } catch (e) {}
   var _origTerminate = _OrigWorker.prototype && _OrigWorker.prototype.terminate;
   if (typeof _origTerminate === 'function') {
-    _OrigWorker.prototype.terminate = function terminate() {
-      var wid = this && this.__diting_wid;
-      var ret = _origTerminate.apply(this, arguments);
-      if (wid && _workers[wid]) {
-        delete _workers[wid];
-        _send('__diting_worker_destroyed', { wid: wid });
+    var _wrappedTerminate = ({
+      terminate: function() {
+        var wid = this && this.__diting_wid;
+        var ret = _origTerminate.apply(this, arguments);
+        if (wid && _workers[wid]) {
+          delete _workers[wid];
+          _send('__diting_worker_destroyed', { wid: wid });
+        }
+        return ret;
       }
-      return ret;
-    };
+    }).terminate;
+    Object.defineProperty(_OrigWorker.prototype, 'terminate', {
+      value: _wrappedTerminate,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    });
   }
-  globalThis.Worker = _WrappedWorker;
+  Object.defineProperty(globalThis, 'Worker', {
+    value: _WrappedWorker,
+    writable: _OrigWorkerDesc ? !!_OrigWorkerDesc.writable : true,
+    enumerable: _OrigWorkerDesc ? !!_OrigWorkerDesc.enumerable : false,
+    configurable: _OrigWorkerDesc ? !!_OrigWorkerDesc.configurable : true
+  });
 
   if (typeof SharedWorker === 'function' && !globalThis.__diting_shared_worker_hooked) {
     globalThis.__diting_shared_worker_hooked = true;
     var _OrigSharedWorker = SharedWorker;
-    function _WrappedSharedWorker(scriptURL, options) {
-      var w = new _OrigSharedWorker(scriptURL, options);
-      var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('sw_' + (++_workerSeq));
-      var resolved = String(scriptURL);
-      try { resolved = new URL(String(scriptURL), location.href).href; } catch (e) {}
-      _workers[wid] = w;
-      if (!w.__diting_wid) {
-        try {
-          Object.defineProperty(w, '__diting_wid', { value: wid, configurable: true });
-        } catch (e) {
-          w.__diting_wid = wid;
+    var _OrigSharedDesc = Object.getOwnPropertyDescriptor(globalThis, 'SharedWorker');
+    var _WrappedSharedWorker = ({
+      SharedWorker: function(scriptURL) {
+        if (!new.target) {
+          return _OrigSharedWorker.apply(this, arguments);
         }
+        var w = Reflect.construct(_OrigSharedWorker, arguments, new.target);
+        var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('sw_' + (++_workerSeq));
+        var resolved = (w && typeof w._url === 'string' && w._url) ? w._url : '';
+        var wname = (w && typeof w._name === 'string') ? w._name : '';
+        _workers[wid] = w;
+        if (w && !w.__diting_wid) {
+          try {
+            Object.defineProperty(w, '__diting_wid', {
+              value: wid,
+              writable: false,
+              enumerable: false,
+              configurable: true
+            });
+          } catch (e) {}
+        }
+        _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: true });
+        return w;
       }
-      var wname = '';
-      if (typeof options === 'string') wname = options;
-      else if (options && options.name !== undefined && options.name !== null) wname = String(options.name);
-      _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: true });
-      return w;
-    }
-    _WrappedSharedWorker.prototype = _OrigSharedWorker.prototype;
-    try { Object.setPrototypeOf(_WrappedSharedWorker, _OrigSharedWorker); } catch (e) {}
-    globalThis.SharedWorker = _WrappedSharedWorker;
+    }).SharedWorker;
+    Object.defineProperty(_WrappedSharedWorker, 'prototype', {
+      value: _OrigSharedWorker.prototype,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+    try { Object.setPrototypeOf(_WrappedSharedWorker, Object.getPrototypeOf(_OrigSharedWorker)); } catch (e) {}
+    try {
+      Object.defineProperty(_OrigSharedWorker.prototype, 'constructor', {
+        value: _WrappedSharedWorker,
+        writable: true,
+        enumerable: false,
+        configurable: true
+      });
+    } catch (e) {}
+    Object.defineProperty(globalThis, 'SharedWorker', {
+      value: _WrappedSharedWorker,
+      writable: _OrigSharedDesc ? !!_OrigSharedDesc.writable : true,
+      enumerable: _OrigSharedDesc ? !!_OrigSharedDesc.enumerable : false,
+      configurable: _OrigSharedDesc ? !!_OrigSharedDesc.configurable : true
+    });
   }
 
   globalThis.__diting_worker_eval = function(wid, expr, isCall, args, awaitPromise) {
     var w = _workers[wid];
     if (!w) return { ok: false, error: 'Worker terminated', logs: [] };
-    var ws = w._workerSelf;
+    var ws = w._workerSelf || (w._inst && w._inst.scope);
     if (!ws) {
       var u;
       try { u = new URL(w._url || '', location.href); } catch (e) { u = location; }

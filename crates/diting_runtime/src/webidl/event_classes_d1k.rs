@@ -562,9 +562,13 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
             set_prop(scope, s, "state", st);
         }
         10 => {
-            let data = o
-                .and_then(|obj| get_prop(scope, obj, "data"))
-                .unwrap_or_else(|| v8::undefined(scope).into());
+            let keep_undef = o
+                .and_then(|obj| get_prop(scope, obj, "__rawUndefinedData"))
+                .is_some_and(|v| v.boolean_value(scope));
+            let data = match o.and_then(|obj| get_prop(scope, obj, "data")) {
+                Some(v) if !v.is_undefined() || keep_undef => v,
+                _ => v8::null(scope).into(),
+            };
             let origin_s = o
                 .and_then(|obj| get_prop(scope, obj, "origin"))
                 .filter(|v| !v.is_undefined())
@@ -579,17 +583,32 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
                 .and_then(|obj| get_prop(scope, obj, "source"))
                 .filter(|v| !v.is_undefined())
                 .unwrap_or_else(|| v8::null(scope).into());
-            let ports = o
+            let ports_arr = if let Some(raw_p) = o
                 .and_then(|obj| get_prop(scope, obj, "ports"))
                 .filter(|v| !v.is_undefined())
-                .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+            {
+                if let Ok(arr) = Local::<v8::Array>::try_from(raw_p) {
+                    let copy = v8::Array::new(scope, arr.length() as i32);
+                    for i in 0..arr.length() {
+                        if let Some(el) = arr.get_index(scope, i) {
+                            copy.set_index(scope, i, el);
+                        }
+                    }
+                    copy
+                } else {
+                    v8::Array::new(scope, 0)
+                }
+            } else {
+                v8::Array::new(scope, 0)
+            };
+            let _ = ports_arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
             let ov = v8_str(scope, &origin_s);
             let lv = v8_str(scope, &leid_s);
             set_prop(scope, s, "data", data);
             set_prop(scope, s, "origin", ov.into());
             set_prop(scope, s, "lastEventId", lv.into());
             set_prop(scope, s, "source", src);
-            set_prop(scope, s, "ports", ports);
+            set_prop(scope, s, "ports", ports_arr.into());
         }
         11 => {
             let wc = opt_bool(scope, o, "wasClean");
