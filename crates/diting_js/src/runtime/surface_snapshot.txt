@@ -2114,7 +2114,7 @@ P StylePropertyMap :: append,clear,constructor,delete,set
 P StylePropertyMapReadOnly :: constructor,entries,forEach,get,getAll,has,keys,size,values
 P StyleSheet :: constructor,disabled,href,media,ownerNode,parentStyleSheet,title,type
 P StyleSheetList :: constructor,item,length
-P SubmitEvent :: constructor,submitter
+P SubmitEvent :: agentInvoked,constructor,respondWith,submitter
 P Subscriber :: active,addTeardown,complete,constructor,error,next,signal
 S SubtleCrypto :: supports
 P SubtleCrypto :: constructor,decapsulateBits,decapsulateKey,decrypt,deriveBits,deriveKey,digest,encapsulateBits,encapsulateKey,encrypt,exportKey,generateKey,getPublicKey,importKey,sign,unwrapKey,verify,wrapKey

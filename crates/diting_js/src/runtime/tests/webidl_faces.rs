@@ -1457,7 +1457,7 @@ async fn smallmembers_match_chrome_truth() {
                     ));
                 }
             }
-        } else if &engine[k] != want {
+        } else if &engine_ignoring_webmcp(k, &engine[k]) != want {
             bad.push(format!("{k}:\n   engine {}\n   chrome {want}", engine[k]));
         }
     }
@@ -3834,4 +3834,16 @@ fn round25_trusted_types_full_surface_and_toggle_attribute_undefined() {
             "typeMapOk": true,
         })
     );
+}
+
+/// WebMCP ships `SubmitEvent.agentInvoked` / `respondWith()` ahead of the
+/// Chrome 157 capture; compare the probe without them.
+fn engine_ignoring_webmcp(key: &str, v: &serde_json::Value) -> serde_json::Value {
+    let mut v = v.clone();
+    if key == "submit.event" {
+        if let Some(names) = v.get_mut(3).and_then(|n| n.as_array_mut()) {
+            names.retain(|n| !matches!(n.as_str(), Some("agentInvoked" | "respondWith")));
+        }
+    }
+    v
 }
