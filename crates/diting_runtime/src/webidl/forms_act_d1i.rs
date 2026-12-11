@@ -796,22 +796,81 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                             &[rv.into(), dv.into(), empty.into()],
                         );
                     }
-                } else if get_prop(scope, global, "__diting_locNav")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    .is_some()
-                {
-                    let fl = v8::Boolean::new(scope, false);
-                    let tr = v8::Boolean::new(scope, true);
-                    let _ = call_global(
-                        scope,
-                        global,
-                        "__diting_locNav",
-                        &[hv.into(), fl.into(), tr.into()],
-                    );
-                } else if let Some(loc) = get_prop(scope, global, "location")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = call_method(scope, loc, "assign", &[hv.into()]);
+                } else {
+                    let target_attr = elem_attr(scope, a, "target").unwrap_or_default();
+                    let target_trim = target_attr.trim();
+                    let mut iframe_target: Option<Local<v8::Object>> = None;
+                    if !target_trim.is_empty() {
+                        let tl = target_trim.to_ascii_lowercase();
+                        if !matches!(tl.as_str(), "_self" | "_top" | "_parent") {
+                            iframe_target =
+                                super::htmlelem_form_iframe_d2::find_named_iframe_element(
+                                    scope,
+                                    global,
+                                    target_trim,
+                                );
+                        }
+                    }
+                    if iframe_target.is_none()
+                        && (target_trim.is_empty() || target_trim.eq_ignore_ascii_case("_self"))
+                    {
+                        iframe_target = get_prop(scope, a, "ownerDocument")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|d| get_prop(scope, d, "defaultView"))
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|w| get_prop(scope, w, "frameElement"))
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    }
+                    if let Some(iframe_el) = iframe_target {
+                        let resolved = {
+                            v8::tc_scope!(let tc, scope);
+                            let base = get_prop(tc, global, "document")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(|d| get_prop(tc, d, "baseURI"))
+                                .filter(|v| v.is_string() && v.boolean_value(tc))
+                                .unwrap_or_else(|| {
+                                    get_prop(tc, global, "location")
+                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                        .and_then(|l| get_prop(tc, l, "href"))
+                                        .unwrap_or_else(|| v8_str(tc, "about:blank").into())
+                                });
+                            let res = get_prop(tc, global, "URL")
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                .and_then(|c| c.new_instance(tc, &[hv.into(), base]))
+                                .and_then(|u| get_prop(tc, u, "href"))
+                                .map(|v| v.to_rust_string_lossy(tc));
+                            if tc.has_caught() {
+                                tc.reset();
+                                href.clone()
+                            } else {
+                                res.unwrap_or_else(|| href.clone())
+                            }
+                        };
+                        let rv = v8_str(scope, &resolved);
+                        let tr = v8::Boolean::new(scope, true);
+                        let _ = call_global(
+                            scope,
+                            global,
+                            "__diting_loadIframeSrc",
+                            &[iframe_el.into(), rv.into(), tr.into()],
+                        );
+                    } else if get_prop(scope, global, "__diting_locNav")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        .is_some()
+                    {
+                        let fl = v8::Boolean::new(scope, false);
+                        let tr = v8::Boolean::new(scope, true);
+                        let _ = call_global(
+                            scope,
+                            global,
+                            "__diting_locNav",
+                            &[hv.into(), fl.into(), tr.into()],
+                        );
+                    } else if let Some(loc) = get_prop(scope, global, "location")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let _ = call_method(scope, loc, "assign", &[hv.into()]);
+                    }
                 }
                 let s = v8_str(scope, "link");
                 ReturnValue::from_function_callback_info(info).set(s.into());

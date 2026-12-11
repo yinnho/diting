@@ -240,7 +240,7 @@ fn read_control_val(
 
 /// Finds the `<iframe name=...>` element registered on this window whose
 /// `name` matches a form `target` (the browsing-context name lookup).
-fn find_named_iframe_element<'s>(
+pub(super) fn find_named_iframe_element<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     want: &str,

@@ -809,6 +809,7 @@ async fn streams_dom_mutators_range_select_css_and_history_specs() {
                 history.pushState(null, '', '#sec2');
                 const hcAfterPush = hcCount;
                 location.hash = '#sec';
+                await new Promise(r => setTimeout(r, 0));
                 const hcAfterLoc = hcCount;
                 window.removeEventListener('hashchange', onHc);
 

@@ -1216,6 +1216,12 @@ pub(super) fn op_dom_inner(state: &OpState, cmd: String, arg1: String, arg2: Str
     if cmd == "history_total" {
         return gs.document.history_total().to_string();
     }
+    if cmd == "nav_activation" {
+        return gs.document.nav_activation();
+    }
+    if cmd == "history_urls" {
+        return gs.document.history_urls();
+    }
     let dom = match &gs.dom {
         Some(d) => d,
         None => return "null".to_string(),

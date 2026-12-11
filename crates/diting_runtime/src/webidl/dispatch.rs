@@ -153,6 +153,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::selection_d1n::selection_d1n_external_refs());
     refs.extend(super::media_source_d1n::media_source_d1n_external_refs());
     refs.extend(super::iframe_doc_d1n::iframe_doc_d1n_external_refs());
+    refs.extend(super::iframe_nav_api::iframe_nav_api_external_refs());
     refs.extend(super::iframe_nav_d1n::iframe_nav_d1n_external_refs());
     refs.extend(super::iframe_win_d1n::iframe_win_d1n_external_refs());
     refs.extend(super::html_controls_d1n::html_controls_d1n_external_refs());

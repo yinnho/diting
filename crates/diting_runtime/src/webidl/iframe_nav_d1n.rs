@@ -321,7 +321,9 @@ fn frame_loc_navigate(
 }
 
 // data: [win, iframeEl, op]
-// op: 0=href, 1=origin, 2=protocol, 3=host, 4=hostname, 5=port, 6=pathname, 7=search, 8=hash, 9=set href
+// op: 0=href, 1=origin, 2=protocol, 3=host, 4=hostname, 5=port, 6=pathname, 7=search, 8=hash,
+//     9=set href, 10=set protocol, 11=set host, 12=set hostname, 13=set port,
+//     14=set pathname, 15=set search, 16=set hash
 unsafe extern "C" fn cb_frame_loc_acc(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -350,6 +352,48 @@ unsafe extern "C" fn cb_frame_loc_acc(info: *const FunctionCallbackInfo) {
     if op == 9 {
         let raw = args.get(0).to_rust_string_lossy(scope);
         frame_loc_navigate(scope, global, win, iframe_el, &raw);
+        return;
+    }
+    if (10..=16).contains(&op) {
+        let part = match op {
+            10 => "protocol",
+            11 => "host",
+            12 => "hostname",
+            13 => "port",
+            14 => "pathname",
+            15 => "search",
+            16 => "hash",
+            _ => return,
+        };
+        let Some(vs) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let raw = vs.to_rust_string_lossy(scope);
+        if part == "protocol" && !super::window_shims_d1d::is_valid_url_scheme_input(&raw) {
+            super::convert::throw_dom_exception(
+                scope,
+                "Failed to set the 'protocol' property on 'Location': The scheme of the URL is invalid.",
+                "SyntaxError",
+            );
+            return;
+        }
+        let cur_href = frame_loc_field(scope, global, win, "href");
+        let next_href = if let Some(u) = parse_url_obj(scope, global, &cur_href, None) {
+            let pk = v8_str(scope, part);
+            let vv = if part == "hash" {
+                let stripped = raw.strip_prefix('#').unwrap_or(&raw);
+                v8_str(scope, &format!("#{stripped}"))
+            } else {
+                v8_str(scope, &raw)
+            };
+            let _ = u.set(scope, pk.into(), vv.into());
+            get_prop(scope, u, "href")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or(cur_href)
+        } else {
+            cur_href
+        };
+        frame_loc_navigate(scope, global, win, iframe_el, &next_href);
         return;
     }
     let field = match op {
@@ -438,29 +482,28 @@ pub(super) fn make_frame_location<'s>(
     else {
         return loc;
     };
-    let fields: [(&str, i32, bool); 9] = [
-        ("href", 0, true),
-        ("origin", 1, false),
-        ("protocol", 2, false),
-        ("host", 3, false),
-        ("hostname", 4, false),
-        ("port", 5, false),
-        ("pathname", 6, false),
-        ("search", 7, false),
-        ("hash", 8, false),
+    let fields: [(&str, i32, Option<i32>); 9] = [
+        ("href", 0, Some(9)),
+        ("origin", 1, None),
+        ("protocol", 2, Some(10)),
+        ("host", 3, Some(11)),
+        ("hostname", 4, Some(12)),
+        ("port", 5, Some(13)),
+        ("pathname", 6, Some(14)),
+        ("search", 7, Some(15)),
+        ("hash", 8, Some(16)),
     ];
-    for (name, op, has_set) in fields {
+    for (name, op, set_op) in fields {
         let slot = mk_loc_cfg_slot(scope, global, win, iframe_el, op);
         let gn = format!("get {name}");
         if let Some(gf) = make_native_fn(scope, cb_frame_loc_acc, &gn, 0, Some(slot)) {
             let desc = v8::Object::new(scope);
             let tr = v8::Boolean::new(scope, true);
             set_prop(scope, desc, "get", gf.into());
-            if has_set {
-                let sslot = mk_loc_cfg_slot(scope, global, win, iframe_el, 9);
-                if let Some(sf) =
-                    make_native_fn(scope, cb_frame_loc_acc, "set href", 1, Some(sslot))
-                {
+            if let Some(sop) = set_op {
+                let sslot = mk_loc_cfg_slot(scope, global, win, iframe_el, sop);
+                let sn = format!("set {name}");
+                if let Some(sf) = make_native_fn(scope, cb_frame_loc_acc, &sn, 1, Some(sslot)) {
                     set_prop(scope, desc, "set", sf.into());
                 }
             }
@@ -525,7 +568,7 @@ pub(super) fn exec_frame_hist_acc(
                 .and_then(|h| get_prop(scope, h, "length"))
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(1);
-            let joint = top_len.saturating_sub(1).saturating_add(own_len);
+            let joint = top_len.max(own_len);
             rv.set(v8::Integer::new_from_unsigned(scope, joint).into());
         }
         1 => {
@@ -683,6 +726,8 @@ pub(super) fn exec_frame_hist_method<'s>(
             let Some(next_url) = hist_resolve_url(scope, global, win, args.get(2)) else {
                 return;
             };
+            let from_entry =
+                super::iframe_nav_api::frame_nav_prepare_history_change(scope, global, win);
             let entry = v8::Object::new(scope);
             let uv = v8_str(scope, &next_url);
             set_prop(scope, entry, "state", st_val);
@@ -697,10 +742,26 @@ pub(super) fn exec_frame_hist_method<'s>(
                 let next_idx =
                     v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
                 set_prop(scope, hst, "idx", next_idx.into());
+                let cur_j = get_prop(scope, global, "__diting_jointHistDelta")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                set_prop(
+                    scope,
+                    global,
+                    "__diting_jointHistDelta",
+                    v8::Integer::new(scope, cur_j + 1).into(),
+                );
             } else {
                 stack.set_index(scope, idx, entry.into());
             }
             hist_sync_url(scope, win, &next_url);
+            super::iframe_nav_api::frame_nav_notify_history_change(
+                scope,
+                global,
+                win,
+                if op == 0 { "push" } else { "replace" },
+                from_entry,
+            );
         }
         2 => {
             let d = v8::Integer::new(scope, -1);
@@ -719,6 +780,8 @@ pub(super) fn exec_frame_hist_method<'s>(
             if target < 0 || target >= stack.length() as i32 || target == idx {
                 return;
             }
+            let from_entry =
+                super::iframe_nav_api::frame_nav_prepare_history_change(scope, global, win);
             let old_url = stack
                 .get_index(scope, idx as u32)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -740,7 +803,7 @@ pub(super) fn exec_frame_hist_method<'s>(
             } else {
                 (String::new(), v8::null(scope).into())
             };
-            let fire_cfg = v8::Array::new(scope, 6);
+            let fire_cfg = v8::Array::new(scope, 7);
             fire_cfg.set_index(scope, 0, hst.into());
             let op5 = v8::Integer::new(scope, 5);
             fire_cfg.set_index(scope, 1, op5.into());
@@ -750,6 +813,7 @@ pub(super) fn exec_frame_hist_method<'s>(
             fire_cfg.set_index(scope, 3, ou.into());
             fire_cfg.set_index(scope, 4, nu.into());
             fire_cfg.set_index(scope, 5, new_state);
+            fire_cfg.set_index(scope, 6, from_entry);
             if let Some(fire_fn) =
                 make_native_fn(scope, cb_frame_hist_method, "", 0, Some(fire_cfg.into()))
             {
@@ -799,7 +863,13 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         let raw_state = cfg
             .get_index(scope, 5)
             .unwrap_or_else(|| v8::null(scope).into());
+        let from_entry = cfg
+            .get_index(scope, 6)
+            .unwrap_or_else(|| v8::null(scope).into());
         let saved_inc = swap_incumbent_window(scope, global, win.into());
+        super::iframe_nav_api::frame_nav_notify_history_change(
+            scope, global, win, "traverse", from_entry,
+        );
         let cloned_state =
             super::clone_worker_d1h::structured_clone_value(scope, global, raw_state)
                 .unwrap_or_else(|| v8::null(scope).into());

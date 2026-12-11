@@ -256,6 +256,9 @@ pub struct Page {
     /// Pushed on every successful navigation; truncated on goBack -> new nav.
     pub history: Vec<String>,
     pub history_index: usize,
+    /// Serialized `NavigationActivation` payload staged by `navigate_single`
+    /// for the next committed realm (`init_js` consumes it).
+    pub(super) pending_nav_activation: Option<String>,
     /// When `Page.resetNavigationHistory` ran, records the JS history stack
     /// length at the time of reset so `sync_virtual_url` doesn't immediately
     /// restore pre-reset entries while the URL has not changed.
@@ -459,6 +462,7 @@ impl Page {
             pending_document: None,
             history: Vec::new(),
             history_index: 0,
+            pending_nav_activation: None,
             history_reset_js_len: None,
             pending_downloads: Vec::new(),
             network_events: Vec::new(),
