@@ -535,15 +535,14 @@ unsafe extern "C" fn cb_scan_op(info: *const FunctionCallbackInfo) {
         2 => args.get(1).boolean_value(scope),
         _ => false,
     };
-    if let Some(scan_val) = super::dom_tokens_life_d1g::run_scan_op(
-        scope,
-        global,
-        kind,
-        args.get(0),
-        args.get(1),
-        batch,
-        None,
-    ) {
+    let a1: Local<v8::Value> = if kind == 2 {
+        v8::Integer::new(scope, -1).into()
+    } else {
+        args.get(1)
+    };
+    if let Some(scan_val) =
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, kind, args.get(0), a1, batch, None)
+    {
         ReturnValue::from_function_callback_info(info).set(scan_val);
     }
 }
