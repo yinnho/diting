@@ -107,14 +107,14 @@ impl SessionActor {
                 .map(|(u, rt)| (u, rt.as_str().to_string()))
                 .collect();
         let title = self.page.inner.title();
-        super::super::super::state::publish_network(
-            &mut self.page,
-            &mut self.net_seen,
-            &mut self.console_subs,
-        );
         super::super::super::state::drain_console_publish(
             &mut self.page,
             &mut self.console_ring,
+            &mut self.console_subs,
+        );
+        super::super::super::state::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
             &mut self.console_subs,
         );
         self.console_subs.retain(|sub| {
