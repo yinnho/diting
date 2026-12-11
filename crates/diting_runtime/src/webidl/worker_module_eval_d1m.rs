@@ -163,7 +163,7 @@ pub(super) fn try_eval_string_in_worker_mod_context<'s>(
             tc.reset();
             out
         } else {
-            let _ = compiled.unwrap().run(tc);
+            let _ = compiled.and_then(|sc| sc.run(tc));
             if tc.has_caught() {
                 let ex = tc.exception();
                 let msg = tc.message();
@@ -378,7 +378,10 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                         tc.reset();
                         Err((false, eg))
                     } else {
-                        Ok(v8::Global::new(tc, ev.unwrap()))
+                        match ev {
+                            Some(v) => Ok(v8::Global::new(tc, v)),
+                            None => Err((false, None)),
+                        }
                     }
                 })
             };
@@ -556,7 +559,9 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                                 });
                                 tc.reset();
                                 DynStep::Err(v8::Global::new(tc, ex))
-                            } else if let Ok(po) = Local::<v8::Object>::try_from(ev.unwrap()) {
+                            } else if let Some(po) =
+                                ev.and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
                                 DynStep::Pending(v8::Global::new(tc, po))
                             } else {
                                 DynStep::Done(v8::Global::new(tc, m.get_module_namespace()))

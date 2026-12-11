@@ -520,6 +520,10 @@ pub(crate) fn try_worker_dynamic_import<'s>(
     Some(promise)
 }
 
+/// `Ok((module_id, [(specifier, type, resolved_url)]))` or `Err((exception, is_syntax))`.
+type RegisterResult =
+    Result<(usize, Vec<(String, RequestedModuleType, String)>), (v8::Global<v8::Value>, bool)>;
+
 pub(super) fn compile_and_register_module(
     scope: &mut v8::PinScope<'_, '_>,
     reg: &WorkerModuleSlot,
@@ -528,7 +532,7 @@ pub(super) fn compile_and_register_module(
     final_url: &str,
     mod_type: RequestedModuleType,
     code: &str,
-) -> Result<(usize, Vec<(String, RequestedModuleType, String)>), (v8::Global<v8::Value>, bool)> {
+) -> RegisterResult {
     let wctx_g = {
         let borrow = reg.borrow();
         let realm = borrow
@@ -583,9 +587,7 @@ pub(super) fn compile_and_register_module(
             requests: Vec::new(),
             json_value: Some(val_g),
         });
-        realm
-            .by_key
-            .insert((final_url.to_string(), mod_type), idx);
+        realm.by_key.insert((final_url.to_string(), mod_type), idx);
         realm.by_key.insert((req_url.to_string(), mod_type), idx);
         realm.by_handle.insert(mod_g, idx);
         return Ok((idx, Vec::new()));
@@ -662,9 +664,7 @@ pub(super) fn compile_and_register_module(
         requests: requests.clone(),
         json_value: None,
     });
-    realm
-        .by_key
-        .insert((final_url.to_string(), mod_type), idx);
+    realm.by_key.insert((final_url.to_string(), mod_type), idx);
     realm.by_key.insert((req_url.to_string(), mod_type), idx);
     realm.by_handle.insert(mod_g, idx);
     Ok((idx, requests))
