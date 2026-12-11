@@ -1058,7 +1058,13 @@ pub(super) fn dispatch_xhr_upload_events(
     let computable = total > 0;
     let total_f = total as f64;
     super::xhr_d1n::fire_xhr_progress_event(
-        scope, global, upload, "loadstart", 0.0, total_f, computable,
+        scope,
+        global,
+        upload,
+        "loadstart",
+        0.0,
+        total_f,
+        computable,
     );
     if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
         return false;
@@ -1108,7 +1114,9 @@ pub(super) fn abort_xhr_upload_and_clear(
             .and_then(|xs| get_prop(scope, xs, "upload"))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            super::xhr_d1n::fire_xhr_progress_event(scope, global, upload, "abort", 0.0, 0.0, false);
+            super::xhr_d1n::fire_xhr_progress_event(
+                scope, global, upload, "abort", 0.0, 0.0, false,
+            );
             super::xhr_d1n::fire_xhr_progress_event(
                 scope, global, upload, "loadend", 0.0, 0.0, false,
             );
@@ -1192,8 +1200,8 @@ pub(super) fn format_all_response_headers(
     bag: Local<'_, v8::Object>,
 ) -> String {
     let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(rh) = get_prop(scope, bag, "responseHeaders")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(rh) =
+        get_prop(scope, bag, "responseHeaders").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         if let Some(keys) = rh.get_own_property_names(scope, Default::default()) {
             for i in 0..keys.length() {

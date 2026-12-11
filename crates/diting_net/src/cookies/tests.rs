@@ -632,7 +632,8 @@ fn test_ip_literal_origin_never_widens_domain() {
         None,
         "a non-matching Domain attribute on an IP host is rejected (RFC 6265 §5.3 step 6)"
     );
-    let (domain, host_only) = resolve_cookie_domain("192.168.1.100", Some("192.168.1.100")).unwrap();
+    let (domain, host_only) =
+        resolve_cookie_domain("192.168.1.100", Some("192.168.1.100")).unwrap();
     assert_eq!(domain, "192.168.1.100");
     assert!(host_only);
 

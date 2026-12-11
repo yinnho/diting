@@ -44,7 +44,10 @@ pub(crate) enum WsOutbound {
 
 /// Wire → JS, delivered in FIFO order through the inbound channel.
 pub(crate) enum WsInbound {
-    Open { protocol: String, extensions: String },
+    Open {
+        protocol: String,
+        extensions: String,
+    },
     Text(String),
     Binary(Vec<u8>),
     Error(String),
@@ -537,12 +540,16 @@ impl WsConnectJob {
                 .filter(|s| !s.is_empty())
                 .collect();
             let negotiated_proto = if proto_vals.len() > 1 {
-                return Err("WebSocket handshake returned multiple Sec-WebSocket-Protocol headers".into());
+                return Err(
+                    "WebSocket handshake returned multiple Sec-WebSocket-Protocol headers".into(),
+                );
             } else if let Some(&p) = proto_vals.first() {
                 if self.requested_protocols.is_empty()
                     || !self.requested_protocols.iter().any(|req| req == p)
                 {
-                    return Err(format!("WebSocket server sent unexpected subprotocol '{p}'"));
+                    return Err(format!(
+                        "WebSocket server sent unexpected subprotocol '{p}'"
+                    ));
                 }
                 p.to_string()
             } else if !self.requested_protocols.is_empty() {

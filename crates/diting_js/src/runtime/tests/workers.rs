@@ -787,8 +787,8 @@ async fn websocket_send_buffers_while_connecting() {
     let mut rt = setup_runtime("<html><body></body></html>");
     rt.set_url(&format!("http://127.0.0.1:{}/page", port));
     let result = rt
-            .call_function_on_remote(
-                r#"async () => {
+        .call_function_on_remote(
+            r#"async () => {
                     const ws = new WebSocket('ws://127.0.0.1:__PORT__/');
                     let sent = 'no-throw';
                     try { ws.send('early-1'); } catch (e) { sent = 'throw:' + e.name; }
@@ -797,15 +797,15 @@ async fn websocket_send_buffers_while_connecting() {
                     ws.send('early-2');
                     return { sent, state: ws.readyState, after: ws.bufferedAmount };
                 }"#
-                    .replace("__PORT__", &port.to_string())
-                    .as_str(),
-                None,
-                &[],
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+            .replace("__PORT__", &port.to_string())
+            .as_str(),
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
 
     let v = result.value.unwrap();
     assert_eq!(
