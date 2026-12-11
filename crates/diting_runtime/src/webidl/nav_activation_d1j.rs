@@ -183,8 +183,8 @@ pub(super) fn nav_ensure_activation<'s>(
     {
         v8::tc_scope!(let tc, scope);
         let k = v8_str(tc, "nav_activation");
-        if let Some(v) = call_global(tc, global, "_domParse", &[k.into()])
-            .filter(|v| !v.is_null_or_undefined())
+        if let Some(v) =
+            call_global(tc, global, "_domParse", &[k.into()]).filter(|v| !v.is_null_or_undefined())
         {
             let parsed_opt = Local::<v8::Object>::try_from(v).ok().or_else(|| {
                 v.is_string()

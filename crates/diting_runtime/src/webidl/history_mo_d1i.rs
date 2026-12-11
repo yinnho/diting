@@ -154,8 +154,14 @@ unsafe extern "C" fn cb_hist_async_event(info: *const FunctionCallbackInfo) {
             hist_queue_hashchange(scope, global, &prev, &next);
         }
         2 => {
-            let slot = ctx.get_index(scope, 1).and_then(|v| v.int32_value(scope)).unwrap_or(-1);
-            let target = ctx.get_index(scope, 2).and_then(|v| v.int32_value(scope)).unwrap_or(0);
+            let slot = ctx
+                .get_index(scope, 1)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            let target = ctx
+                .get_index(scope, 2)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
             if let Some(hst) = read_slot_obj(scope, global, slot) {
                 super::nav_activation_d1j::nav_async_hist_traverse(scope, global, hst, target);
             }

@@ -242,8 +242,8 @@ fn fnav_fire_win_popstate(
     state_v: Local<'_, v8::Value>,
 ) {
     let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
-    if let Some(ps_ctor) =
-        get_prop(scope, global, "PopStateEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    if let Some(ps_ctor) = get_prop(scope, global, "PopStateEvent")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         let ty = v8_str(scope, "popstate");
         let init = v8::Object::new(scope);
@@ -573,8 +573,8 @@ unsafe extern "C" fn cb_fnav_async(info: *const FunctionCallbackInfo) {
                 .unwrap_or_else(|| (String::new(), v8::null(scope).into()));
             let uv = v8_str(scope, &new_url);
             set_prop(scope, win, "_url", uv.into());
-            if let Some(doc) = get_prop(scope, win, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(doc) =
+                get_prop(scope, win, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 set_prop(scope, doc, "_url", uv.into());
             }
@@ -719,7 +719,9 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
             let Some(u) = resolved else {
                 throw_dom_exception(
                     scope,
-                    &format!("Failed to execute 'navigate' on 'Navigation': Invalid URL '{raw_url}'."),
+                    &format!(
+                        "Failed to execute 'navigate' on 'Navigation': Invalid URL '{raw_url}'."
+                    ),
                     "SyntaxError",
                 );
                 return;

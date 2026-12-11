@@ -1036,8 +1036,9 @@ where
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let loc_href = nav_loc_href(scope, global);
-    let same_doc =
-        dest_info.same_document && nav_type != "reload" && url_href.split('#').next() == loc_href.split('#').next();
+    let same_doc = dest_info.same_document
+        && nav_type != "reload"
+        && url_href.split('#').next() == loc_href.split('#').next();
     let url_proto = get_prop(scope, url_obj, "protocol")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -1226,7 +1227,9 @@ where
             if is_hc {
                 let new_href = nav_loc_href(scope, global);
                 if old_href != new_href {
-                    super::history_mo_d1i::hist_queue_hashchange(scope, global, &old_href, &new_href);
+                    super::history_mo_d1i::hist_queue_hashchange(
+                        scope, global, &old_href, &new_href,
+                    );
                 }
             }
         }
