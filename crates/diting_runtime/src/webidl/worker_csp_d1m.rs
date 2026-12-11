@@ -312,7 +312,8 @@ pub(super) fn install_worker_csp_checker(
         .unwrap_or_else(|| v8::null(scope).into());
     if let Some(checker) = factory.call(scope, global.into(), &[surf.into(), owner.into(), et_v]) {
         let k = v8_str(scope, "__diting_checkWorkerCsp");
-        let _ = surf.define_own_property(scope, k.into(), checker, v8::PropertyAttribute::DONT_ENUM);
+        let _ =
+            surf.define_own_property(scope, k.into(), checker, v8::PropertyAttribute::DONT_ENUM);
         let _ =
             owner.define_own_property(scope, k.into(), checker, v8::PropertyAttribute::DONT_ENUM);
     }

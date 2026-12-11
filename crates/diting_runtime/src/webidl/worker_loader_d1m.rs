@@ -275,8 +275,8 @@ pub(super) fn worker_source_for<'s>(
         set_prop(scope, hdrs_o, "__diting_resource_type", script_rt.into());
         set_prop(scope, init_o, "headers", hdrs_o.into());
         let prev_hint = if skip_timing {
-            let p = get_prop(scope, global, "_initiatorHint")
-                .unwrap_or_else(|| v8::null(scope).into());
+            let p =
+                get_prop(scope, global, "_initiatorHint").unwrap_or_else(|| v8::null(scope).into());
             let sk = v8_str(scope, "__skip__");
             set_prop(scope, global, "_initiatorHint", sk.into());
             Some(p)

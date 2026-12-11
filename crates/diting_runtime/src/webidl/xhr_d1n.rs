@@ -997,8 +997,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
             // CSP3 `connect-src` gate for local `data:`/`blob:` and synchronous XHR
             // (worker XHRs enforce the worker's own response CSP instead).
-            let is_worker_xhr_csp = get_prop(scope, this, "__diting_worker_wid")
-                .is_some_and(|v| v.is_string());
+            let is_worker_xhr_csp =
+                get_prop(scope, this, "__diting_worker_wid").is_some_and(|v| v.is_string());
             let csp_blocked = !is_worker_xhr_csp
                 && get_prop(scope, global, "_OPS")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())

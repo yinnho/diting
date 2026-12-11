@@ -1283,8 +1283,8 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
 
     // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`
     // (worker-originated requests enforce the worker's own response CSP instead).
-    let skip_doc_csp = get_prop(scope, init, "__diting_skip_doc_csp")
-        .is_some_and(|v| v.boolean_value(scope));
+    let skip_doc_csp =
+        get_prop(scope, init, "__diting_skip_doc_csp").is_some_and(|v| v.boolean_value(scope));
     if !skip_doc_csp {
         if let Some(ops) = fetch_ops(scope, global, slot) {
             let kind_v = v8_str(scope, "connect");

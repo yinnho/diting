@@ -661,8 +661,8 @@ unsafe extern "C" fn cb_ws_open_kick(info: *const FunctionCallbackInfo) {
     let url = rec
         .get_index(scope, 0)
         .unwrap_or_else(|| v8_str(scope, "").into());
-    let skip_ws_doc_csp = get_prop(scope, ws, "__diting_worker_ws")
-        .is_some_and(|v| v.boolean_value(scope));
+    let skip_ws_doc_csp =
+        get_prop(scope, ws, "__diting_worker_ws").is_some_and(|v| v.boolean_value(scope));
     let kv = v8_str(scope, "connect");
     let ev = v8_str(scope, "");
     if !skip_ws_doc_csp

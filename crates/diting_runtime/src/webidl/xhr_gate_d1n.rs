@@ -1283,13 +1283,9 @@ pub(super) fn set_xhr_response_value(
             set_prop(scope, xs, "response", data.buf);
         }
         "blob" => {
-            if let Some(b) = make_xhr_response_blob(
-                scope,
-                global,
-                bag,
-                data.blob_part,
-                data.content_type,
-            ) {
+            if let Some(b) =
+                make_xhr_response_blob(scope, global, bag, data.blob_part, data.content_type)
+            {
                 set_prop(scope, xs, "response", b);
             } else {
                 set_prop(scope, xs, "response", data.text.into());

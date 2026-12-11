@@ -1425,9 +1425,13 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         set_prop(scope, src_opts, "workerType", ty_v.into());
         set_prop(scope, src_opts, "credentials", cr_v.into());
         set_prop(scope, src_opts, "skipTiming", st_v.into());
-        if let Some(p1) =
-            call_global(scope, global, "_workerSourceFor", &[abs_v.into(), src_opts.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(p1) = call_global(
+            scope,
+            global,
+            "_workerSourceFor",
+            &[abs_v.into(), src_opts.into()],
+        )
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let f1 = mk_fn(scope, cb_sw_then_preload, "", 1, inst.into());
             if let Some(p2) = call_method(scope, p1, "then", &[f1.into()])
