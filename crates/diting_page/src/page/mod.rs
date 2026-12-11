@@ -25,8 +25,8 @@ mod markdown_disclosures;
 mod markdown_live_dom;
 mod markdown_visibility;
 mod navigate;
-mod parser_park;
 mod net;
+mod parser_park;
 mod preload;
 mod pump;
 mod readiness;
@@ -34,8 +34,8 @@ mod realm;
 mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
-pub use parser_park::ParserGate;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
+pub use parser_park::ParserGate;
 pub use readiness::collapse_rendered_whitespace;
 
 /// A document navigation response captured as a download (`Content-Disposition:

@@ -101,10 +101,11 @@ impl SessionActor {
             .evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
             .as_bool()
             .unwrap_or(false);
-        let pending_parser_media: Vec<(String, String)> = std::mem::take(&mut self.page.inner.pending_parser_media)
-            .into_iter()
-            .map(|(u, rt)| (u, rt.as_str().to_string()))
-            .collect();
+        let pending_parser_media: Vec<(String, String)> =
+            std::mem::take(&mut self.page.inner.pending_parser_media)
+                .into_iter()
+                .map(|(u, rt)| (u, rt.as_str().to_string()))
+                .collect();
         let title = self.page.inner.title();
         super::super::super::state::publish_network(
             &mut self.page,

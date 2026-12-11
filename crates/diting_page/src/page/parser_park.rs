@@ -280,7 +280,10 @@ impl Page {
         self.lifecycle = LifecycleState::Loaded;
 
         let t_netidle = std::time::Instant::now();
-        if matches!(wait_until, WaitUntil::NetworkIdle0 | WaitUntil::NetworkIdle2) {
+        if matches!(
+            wait_until,
+            WaitUntil::NetworkIdle0 | WaitUntil::NetworkIdle2
+        ) {
             let threshold = match wait_until {
                 WaitUntil::NetworkIdle0 => 0,
                 WaitUntil::NetworkIdle2 => 2,
@@ -312,7 +315,10 @@ impl Page {
                 }
 
                 if now >= deadline {
-                    tracing::debug!("Network idle timeout reached with {} active requests", active);
+                    tracing::debug!(
+                        "Network idle timeout reached with {} active requests",
+                        active
+                    );
                     break;
                 }
 
