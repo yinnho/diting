@@ -860,7 +860,13 @@ fn sw_make_scope<'s>(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    super::worker_net_d1m::attach_worker_network_wrappers(scope, global, wscope, &wid_s, Some(shim));
+    super::worker_net_d1m::attach_worker_network_wrappers(
+        scope,
+        global,
+        wscope,
+        &wid_s,
+        Some(shim),
+    );
     let null_v = v8::null(scope);
     set_prop(scope, wscope, "onconnect", null_v.into());
     set_prop(scope, wscope, "onerror", null_v.into());

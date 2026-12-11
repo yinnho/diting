@@ -623,9 +623,8 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                             .map(|v| v.to_rust_string_lossy(scope))
                             .unwrap_or_default();
                         let resp_u = r_url.to_rust_string_lossy(scope);
-                        let eff_u = super::worker_module_v8_d1m::apply_redirect_fragment(
-                            &req_u, &resp_u,
-                        );
+                        let eff_u =
+                            super::worker_module_v8_d1m::apply_redirect_fragment(&req_u, &resp_u);
                         let eff_v = v8_str(scope, &eff_u);
                         res_box.set_index(scope, 0, eff_v.into());
                     }

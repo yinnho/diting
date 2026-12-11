@@ -359,8 +359,8 @@ fn mp_fire(
             let wself = get_prop(scope, sw_inst, "wself")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .or(wscope);
-            let et = get_prop(scope, sw_inst, "_et")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let et =
+                get_prop(scope, sw_inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let sw_url = get_prop(scope, sw_inst, "shim")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .and_then(|s| get_prop(scope, s, "_url"))
@@ -976,7 +976,8 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                         get_prop(scope, tx_obj, "transfer")
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     };
-                    if let Some(arr) = check_arr.and_then(|o| Local::<v8::Array>::try_from(o).ok()) {
+                    if let Some(arr) = check_arr.and_then(|o| Local::<v8::Array>::try_from(o).ok())
+                    {
                         for i in 0..arr.length() {
                             if let Some(item) = arr.get_index(scope, i) {
                                 if item.strict_equals(this.into())

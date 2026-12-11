@@ -17,11 +17,11 @@ use super::worker_classic_d1m::{
 use super::worker_loader_d1m::{cb_async_step, cb_worker_helper, worker_source_for};
 use super::worker_module_eval_d1m::cb_worker_mod_step;
 use super::worker_module_v8_d1m::{start_worker_module, WorkerModKind};
-pub(super) use super::worker_scope_d1m::make_module_reject_import_scripts;
 use super::worker_net_d1m::{
     attach_worker_network_wrappers, close_worker_owned_ports, record_worker_owned_ports,
     terminate_child_workers,
 };
+pub(super) use super::worker_scope_d1m::make_module_reject_import_scripts;
 use super::worker_scope_d1m::{
     build_worker_surface, cb_import_scripts_call, cb_mask_toggle, cb_scope_proxy, cb_surface_fn,
     make_import_scripts_fn, mask_main_thread_globals, unmask_main_thread_globals,
@@ -289,8 +289,7 @@ pub(super) fn resolve_worker_ctor_url(
     } else {
         fallback_base.as_str()
     };
-    let has_doc =
-        get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined());
+    let has_doc = get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined());
     let encoded_raw = if has_doc {
         super::xhr_d1n::xhr_query_in_doc_charset(scope, global, raw)
     } else {
