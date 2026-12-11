@@ -57,6 +57,11 @@ fn build_iframe_doc_win(
     };
     let hv = v8_str(scope, html);
     let uv = v8_str(scope, url);
+    if let Some(old_doc) =
+        get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        super::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, false);
+    }
     if let Some(old_win) =
         get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -656,9 +661,8 @@ pub(super) unsafe extern "C" fn cb_iframe_src_set(info: *const FunctionCallbackI
             return;
         };
         let vs = vs_js.to_rust_string_lossy(scope);
-        if vs != "about:blank"
-            && (get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-                || in_iframe_doc(scope, this))
+        if get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+            || in_iframe_doc(scope, this)
         {
             load_iframe_src_impl(scope, global, this, &vs, true);
         }
@@ -702,8 +706,17 @@ fn ensure_lazy_iframe_pair(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) {
+    // While an async navigation is in flight (`_iframeLoadSeq > 0`), the
+    // iframe still hosts its initial `about:blank` document until commit.
+    // When no load was initiated (e.g., offline DOM fixtures), fall back to
+    // the `src` attribute URL so origin checks see the declared frame origin.
+    let load_in_flight = get_prop(scope, this, "_iframeLoadSeq")
+        .and_then(|v| v.number_value(scope))
+        .is_some_and(|n| n > 0.0);
     let lazy_url = if el_has_attr(scope, this, "srcdoc") {
         "about:srcdoc".to_string()
+    } else if load_in_flight {
+        "about:blank".to_string()
     } else {
         get_prop(scope, this, "src")
             .and_then(|v| v.to_string(scope))

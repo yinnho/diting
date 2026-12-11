@@ -687,6 +687,11 @@ unsafe extern "C" fn cb_prune_removed_frames(info: *const FunctionCallbackInfo) 
             let sv = v8::Integer::new(scope, next_seq);
             super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeLoadSeq", sv.into());
             let nv = v8::null(scope);
+            if let Some(old_doc) =
+                get_prop(scope, f, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                super::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, true);
+            }
             if let Some(old_win) =
                 get_prop(scope, f, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {

@@ -296,3 +296,25 @@ pub fn install_webmcp_submit_event(scope: &mut v8::PinScope<'_, '_>, global: Loc
         define_method_on(scope, se_proto, "respondWith", 1, cb_mc_call, Some(slot));
     }
 }
+
+/// Notifies the WebMCP registry that an iframe document is being unloaded
+/// (navigated away or detached) so its tools are cleared and in-flight
+/// invocations are canceled/rejected.
+pub(super) fn on_iframe_doc_unload(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    is_detach: bool,
+) {
+    v8::tc_scope!(let tc, scope);
+    let Some(wm) = get_prop(tc, global, "__diting_webmcp")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let det = v8::Boolean::new(tc, is_detach);
+    let _ = call_method(tc, wm, "onUnload", &[doc.into(), det.into()]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}

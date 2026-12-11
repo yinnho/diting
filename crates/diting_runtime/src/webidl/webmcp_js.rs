@@ -29,6 +29,8 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const isObj = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
   const states = new WM();
   const docs = new WM();
+  const winToState = new WM();
+  const elToLastState = new WM();
   const live = new SetC();
   const api = { ctor: null };
   let forms = null;
@@ -44,23 +46,35 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     etProto().dispatchEvent.call(st.mc, ev);
   };
 
+  const frameElOf = (doc) => {
+    try {
+      if (doc && doc._iframeEl) return doc._iframeEl;
+      const w = doc && doc.defaultView;
+      return (w && (w._frameEl || w.frameElement)) || null;
+    } catch (e) { return null; }
+  };
   const originOf = (doc) => {
     try {
-      const wo = String((doc.defaultView || g).origin);
+      const fe = frameElOf(doc);
+      const w = (fe && fe._iframeWin) || (doc && doc.defaultView) || g;
+      const wo = String(w.origin);
       if (wo === 'null') return 'null';
     } catch (e) { /* fall through to the document URL */ }
     try {
       const u = String(doc.URL);
       if (/^https?:/i.test(u)) return new g.URL(u).origin;
     } catch (e) { /* fall through to the window origin */ }
-    try { return String((doc.defaultView || g).origin); } catch (e) { return 'null'; }
+    try {
+      const fe = frameElOf(doc);
+      const w = (fe && fe._iframeWin) || (doc && doc.defaultView) || g;
+      return String(w.origin);
+    } catch (e) { return 'null'; }
   };
   // Permissions-Policy `tools`: a frame is allowed when it is same-origin with
   // its parent (default allowlist 'self') or its <iframe allow> grants it.
   const policyOk = (doc) => {
     try {
-      const w = doc.defaultView;
-      const fe = w && w.frameElement;
+      const fe = frameElOf(doc);
       if (!fe) return true;
       const parent = fe.ownerDocument;
       if (!policyOk(parent)) return false;
@@ -82,17 +96,71 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     if (!policyOk(st.doc)) throw dex(`${what}: the 'tools' permissions policy is disabled in this frame.`, 'NotAllowedError');
   };
   const topOf = (doc) => {
-    try { return (doc.defaultView || g).top; } catch (e) { return null; }
+    try {
+      const fe = frameElOf(doc);
+      if (fe) {
+        let cur = fe.ownerDocument;
+        while (cur) {
+          const pfe = frameElOf(cur);
+          if (!pfe) return (cur.defaultView || g).top || cur.defaultView || g;
+          cur = pfe.ownerDocument;
+        }
+      }
+      return (doc.defaultView || g).top;
+    } catch (e) { return null; }
   };
   const active = (doc) => {
     try {
+      if (!doc) return false;
+      const mc = docs.get(doc);
+      const st = mc && states.get(mc);
+      if (st && st.unloaded) return false;
+      const fe = frameElOf(doc);
+      if (fe) {
+        if (fe.isConnected === false) return false;
+        if (fe._iframeDoc && fe._iframeDoc !== doc) return false;
+        return true;
+      }
       const w = doc.defaultView;
-      if (!w) return false;
-      const fe = w.frameElement;
-      return !fe || fe.isConnected !== false;
+      if (!w || w.closed) return false;
+      return true;
     } catch (e) { return true; }
   };
   const sameTree = (a, b) => { const t = topOf(a); return t !== null && t === topOf(b); };
+  const recordWindow = (st) => {
+    try {
+      const fe = frameElOf(st.doc);
+      if (fe) {
+        elToLastState.set(fe, st);
+        if (fe._iframeWin) winToState.set(fe._iframeWin, st);
+        if (fe._iframeWinProxy) winToState.set(fe._iframeWinProxy, st);
+      }
+      const w = st.doc.defaultView;
+      if (w) winToState.set(w, st);
+    } catch (e) { /* ignore */ }
+  };
+  const stateForWindow = (win) => {
+    try {
+      const wm = g.__diting_winProxyElWm;
+      if (wm && typeof wm.get === 'function') {
+        const fe = wm.get(win);
+        if (fe) {
+          if (fe.isConnected !== false && fe._iframeDoc) {
+            const tmc = docs.get(fe._iframeDoc);
+            return (tmc && states.get(tmc)) || null;
+          }
+          return elToLastState.get(fe) || winToState.get(win) || null;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    const mapped = winToState.get(win);
+    if (mapped) return mapped;
+    try {
+      const tdoc = win.document;
+      const tmc = tdoc && docs.get(tdoc);
+      return (tmc && states.get(tmc)) || null;
+    } catch (e) { return null; }
+  };
 
   const need = (self) => {
     const st = states.get(self);
@@ -103,9 +171,19 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     let mc = docs.get(doc);
     if (!mc) {
       mc = construct(g.EventTarget, [], api.ctor);
-      const st = { mc, doc, tools: new MapC(), on: { __proto__: null } };
+      const st = {
+        mc,
+        doc,
+        tools: new MapC(),
+        on: { __proto__: null },
+        outgoing: new SetC(),
+        incoming: new SetC(),
+        unloaded: false,
+        detached: false,
+      };
       states.set(mc, st);
       docs.set(doc, mc);
+      recordWindow(st);
       live.add(st);
       if (forms) forms.attach(st);
     }
@@ -155,7 +233,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const notify = (owner, rec, kind) => {
     emit(kind === 'removed' ? 'WebMCP.toolsRemoved' : 'WebMCP.toolsAdded', { tools: [describeTool(rec)] });
     for (const o of peers(owner)) {
-      if (o === owner || visible(rec, o, true)) fire(o, 'Event', 'toolchange');
+      if (o === owner || (policyOk(o.doc) && visible(rec, o, true))) fire(o, 'Event', 'toolchange');
     }
   };
 
@@ -268,21 +346,31 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         }
       }
       if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
-      if (forms) forms.discover(st);
-      const out = [];
-      for (const o of peers(st)) {
-        for (const rec of o.tools.values()) {
-          if (!visible(rec, st, from)) continue;
-          const d = { name: rec.name, title: rec.title, description: rec.description };
-          if (rec.schema !== undefined) d.inputSchema = parse(rec.schema);
-          if (rec.annotations !== undefined) d.annotations = { ...rec.annotations };
-          d.window = o.doc.defaultView || g;
-          d.origin = originOf(o.doc);
-          out.push(d);
+      return P.resolve().then(() => {
+        if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+        if (forms) forms.discover(st);
+        const out = [];
+        for (const o of peers(st)) {
+          for (const rec of o.tools.values()) {
+            if (!visible(rec, st, from)) continue;
+            const d = { name: rec.name, title: rec.title, description: rec.description };
+            if (rec.schema !== undefined) d.inputSchema = parse(rec.schema);
+            if (rec.annotations !== undefined) d.annotations = { ...rec.annotations };
+            recordWindow(o);
+            const fe = frameElOf(o.doc);
+            let w = o.doc.defaultView || g;
+            if (fe && typeof g.__diting_frameWindowFace === 'function') {
+              try { w = g.__diting_frameWindowFace(fe) || w; } catch (e) {}
+            }
+            if (w) winToState.set(w, o);
+            d.window = w;
+            d.origin = originOf(o.doc);
+            out.push(d);
+          }
         }
-      }
-      out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      return P.resolve(out);
+        out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        return out;
+      });
     } catch (e) { return P.reject(e); }
   };
 
@@ -320,12 +408,14 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (signal && signal.aborted) return P.reject(signal.reason);
       if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
       const unknown = (m) => dex(`${what}: ${m}`, 'UnknownError');
-      let tdoc;
-      try { tdoc = win.document; } catch (e) { throw unknown('the tool window is not accessible.'); }
-      const tmc = tdoc && docs.get(tdoc);
-      const tst = tmc && states.get(tmc);
-      if (tst && !active(tst.doc)) throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError');
-      if (!tst || !sameTree(st.doc, tdoc) || !active(tst.doc)) throw unknown('the tool is not available.');
+      const tst = stateForWindow(win);
+      if (tst) {
+        const tfe = frameElOf(tst.doc);
+        if (tst.detached || (tfe && tfe.isConnected === false)) {
+          throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError');
+        }
+      }
+      if (!tst || !sameTree(st.doc, tst.doc) || !active(tst.doc)) throw unknown('the tool is not available.');
       const rec = tst.tools.get(name);
       if (!rec || originOf(tst.doc) !== origin || !visible(rec, st, true)) throw unknown('no such tool.');
 
@@ -334,6 +424,14 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       const frameId = frameIdOf(tst.doc);
       return new P((resolve, reject) => {
         let settled = false;
+        const inv = {
+          onCallerUnload: () => cancelNow(dex('The caller document was unloaded.', 'AbortError')),
+          onTargetUnload: () => done(reject, unknown('the tool document was unloaded.'), 'Error', { errorText: 'the tool document was unloaded' }),
+        };
+        const cleanupInv = () => {
+          st.outgoing.delete(inv);
+          tst.incoming.delete(inv);
+        };
         const respond = (status, extra) => {
           cdp.inv.delete(invocationId);
           emit('WebMCP.toolResponded', { invocationId, frameId, status, ...extra });
@@ -341,6 +439,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         const done = (fn, v, status, extra) => {
           if (settled) return;
           settled = true;
+          cleanupInv();
           if (signal) signal.removeEventListener('abort', onAbort);
           respond(status, extra);
           fn(v);
@@ -348,6 +447,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         const cancelNow = (reason) => {
           if (settled) return;
           settled = true;
+          cleanupInv();
           if (signal) signal.removeEventListener('abort', onAbort);
           respond('Canceled', {});
           reject(reason);
@@ -358,6 +458,8 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         };
         const onAbort = () => cancelNow(signal.reason);
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        st.outgoing.add(inv);
+        tst.incoming.add(inv);
         cdp.inv.set(invocationId, () => cancelNow(dex('The tool invocation was canceled.', 'AbortError')));
         cdp.last = invocationId;
         emit('WebMCP.toolInvoked', { invocationId, toolName: name, frameId, input: args });
@@ -417,6 +519,21 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (!c) return false;
       c();
       return true;
+    },
+    onUnload(doc, isDetach) {
+      const mc = doc && docs.get(doc);
+      const st = mc && states.get(mc);
+      if (!st) return;
+      st.unloaded = true;
+      if (isDetach) st.detached = true;
+      live.delete(st);
+      st.tools.clear();
+      for (const inv of Array.from(st.outgoing)) {
+        try { inv.onCallerUnload(); } catch (e) {}
+      }
+      for (const inv of Array.from(st.incoming)) {
+        try { inv.onTargetUnload(); } catch (e) {}
+      }
     },
   };
 

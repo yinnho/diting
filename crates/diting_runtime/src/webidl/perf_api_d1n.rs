@@ -1327,6 +1327,26 @@ unsafe extern "C" fn cb_popups_wrap_open(info: *const FunctionCallbackInfo) {
                 };
                 h.Array = Array;
                 h.performance = perf;
+                var initialHref = (h.location && h.location.href) || 'about:blank';
+                var isSameOrigin = (initialHref === 'about:blank');
+                if (!isSameOrigin) {
+                    try {
+                        isSameOrigin = new URL(initialHref, location.href).origin === location.origin;
+                    } catch (e) {}
+                }
+                if (isSameOrigin && document && document.implementation && typeof document.implementation.createHTMLDocument === 'function') {
+                    try {
+                        var pdoc = document.implementation.createHTMLDocument('');
+                        Object.defineProperty(pdoc, 'defaultView', { value: h, configurable: true });
+                        Object.defineProperty(pdoc, 'URL', { get: function() { return (h.location && h.location.href) || 'about:blank'; }, configurable: true });
+                        h.document = pdoc;
+                        h.top = h;
+                        h.self = h;
+                        h.window = h;
+                        h.parent = h;
+                        h.origin = location.origin;
+                    } catch (e) {}
+                }
                 var onloadCb = null;
                 var loadStarted = false;
                 function startLoadIfNeeded() {

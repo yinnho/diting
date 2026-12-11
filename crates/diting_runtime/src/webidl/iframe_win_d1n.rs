@@ -11,11 +11,12 @@ use super::iframe_nav_d1n::{make_frame_history, make_frame_location};
 use super::value_families::{build_iface, call_method, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn iframe_win_d1n_external_refs() -> [RawCb; 11] {
+pub(crate) fn iframe_win_d1n_external_refs() -> [RawCb; 12] {
     [
         cb_iframe_win_ctor,
         cb_iframe_win_vp,
         cb_iframe_win_eval,
+        cb_iframe_win_function,
         cb_iframe_win_forced_get,
         cb_iframe_win_on_get,
         cb_iframe_win_on_set,
@@ -405,6 +406,57 @@ unsafe extern "C" fn cb_iframe_win_eval(info: *const FunctionCallbackInfo) {
     }
 }
 
+// data: win — `new iframeWindow.Function(p1, ..., body)` evaluated in the
+// iframe window scope so `window`, `document`, `frameElement`, etc. resolve to
+// the iframe realm rather than the host realm.
+unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(w) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let n = args.length();
+    let src = if n <= 0 {
+        "(function anonymous(\n) {\n\n})".to_string()
+    } else if n == 1 {
+        let Some(body) = args.get(0).to_string(scope) else {
+            return;
+        };
+        format!(
+            "(function anonymous(\n) {{\n{}\n}})",
+            body.to_rust_string_lossy(scope)
+        )
+    } else {
+        let mut params = String::new();
+        for i in 0..(n - 1) {
+            if i > 0 {
+                params.push(',');
+            }
+            let Some(p) = args.get(i).to_string(scope) else {
+                return;
+            };
+            params.push_str(&p.to_rust_string_lossy(scope));
+        }
+        let Some(body) = args.get(n - 1).to_string(scope) else {
+            return;
+        };
+        format!(
+            "(function anonymous({params}\n) {{\n{}\n}})",
+            body.to_rust_string_lossy(scope)
+        )
+    };
+    let code = v8_str(scope, &src);
+    if let Some(res) = eval_code_in_iframe_window(scope, global, w, code.into()) {
+        rv.set(res);
+    }
+}
+
 // data: [orig_getter_fn_or_null, is_secure_bool]
 unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -654,6 +706,21 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
 
     if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(this.into())) {
         set_prop(scope, this, "eval", ef.into());
+    }
+    if let Some(ff) = v8::Function::builder_raw(cb_iframe_win_function)
+        .length(1)
+        .data(this.into())
+        .build(scope)
+    {
+        let fname = v8_str(scope, "Function");
+        ff.set_name(fname);
+        if let Some(fp) = get_prop(scope, global, "Function")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|f| get_prop(scope, f, "prototype"))
+        {
+            set_prop(scope, ff.into(), "prototype", fp);
+        }
+        set_prop(scope, this, "Function", ff.into());
     }
 
     if let Some(oc) = obj_ctor {
