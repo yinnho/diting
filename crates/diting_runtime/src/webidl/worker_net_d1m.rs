@@ -1,0 +1,498 @@
+//! Worker-scoped network & nested-worker constructor wrappers (`fetch`,
+//! `Request`, `XMLHttpRequest`, `Worker`) so relative URLs resolve against
+//! the worker's own post-redirect `self.location.href` and nested child
+//! workers terminate when their parent closes or is terminated.
+
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::dom_shims_d1c::install_hidden_val;
+use super::worker_d1m::call_method;
+use v8::Local;
+
+pub(super) fn attach_worker_network_wrappers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    surf: Local<'_, v8::Object>,
+    wid: &str,
+    owner: Option<Local<'_, v8::Object>>,
+) {
+    let factory = match get_prop(scope, global, "__diting_attachWorkerNet")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        Some(f) => f,
+        None => {
+            let Some(fc) = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let src = r#"
+                const origFetch = surf.fetch || globalThis.fetch;
+                const OrigRequest = surf.Request || globalThis.Request;
+                const OrigXHR = surf.XMLHttpRequest || globalThis.XMLHttpRequest;
+                const OrigWorker = surf.Worker || globalThis.Worker;
+                const OrigMC = surf.MessageChannel || globalThis.MessageChannel;
+                const HeadersCtor = surf.Headers || globalThis.Headers;
+                const URLCtor = surf.URL || globalThis.URL;
+                const workerBase = () => String((surf.location && surf.location.href) || '');
+                const resolveAgainstWorker = (raw) => {
+                    if (typeof URLCtor !== 'function') return String(raw);
+                    const wb = workerBase();
+                    const s = String(raw);
+                    if (!wb) return s;
+                    try {
+                        return new URLCtor(s, wb).href;
+                    } catch (_) {
+                        return s;
+                    }
+                };
+                if (typeof OrigRequest === 'function' && typeof URLCtor === 'function') {
+                    const WorkerRequest = ({ Request: function(input, init) {
+                        if (!new.target) return OrigRequest.apply(this, arguments);
+                        let target = input;
+                        if (arguments.length >= 1 && !(input instanceof OrigRequest)) {
+                            const wb = workerBase();
+                            if (wb) target = new URLCtor(String(input), wb).href;
+                        }
+                        const args = arguments.length >= 2 ? [target, init] : (arguments.length >= 1 ? [target] : []);
+                        return Reflect.construct(OrigRequest, args, new.target);
+                    }}).Request;
+                    Object.defineProperty(WorkerRequest, 'prototype', { value: OrigRequest.prototype, writable: false, enumerable: false, configurable: false });
+                    try { Object.setPrototypeOf(WorkerRequest, OrigRequest); } catch (_) {}
+                    surf.Request = WorkerRequest;
+                }
+                if (typeof origFetch === 'function') {
+                    surf.fetch = function fetch(input, init) {
+                        if (arguments.length < 1) {
+                            return origFetch.apply(globalThis, arguments);
+                        }
+                        let target = input;
+                        const isReq = typeof OrigRequest === 'function' && (input instanceof OrigRequest);
+                        if (!isReq && typeof URLCtor === 'function') {
+                            const wb = workerBase();
+                            if (wb) {
+                                try {
+                                    target = new URLCtor(String(input), wb).href;
+                                } catch (err) {
+                                    return Promise.reject(err);
+                                }
+                            }
+                        }
+                        const next = init ? Object.assign({}, init) : {};
+                        if (wid) {
+                            let baseH = (init && init.headers) || (target && typeof target === 'object' && target.headers) || undefined;
+                            if (typeof HeadersCtor === 'function') {
+                                const h = new HeadersCtor(baseH);
+                                h.set('__diting_worker_wid', wid);
+                                next.headers = h;
+                            } else {
+                                const h = Object.assign({}, baseH || {});
+                                h['__diting_worker_wid'] = wid;
+                                next.headers = h;
+                            }
+                        }
+                        return origFetch.call(globalThis, target, next);
+                    };
+                }
+                if (typeof OrigXHR === 'function') {
+                    const origOpen = OrigXHR.prototype && OrigXHR.prototype.open;
+                    const WorkerXMLHttpRequest = ({ XMLHttpRequest: function() {
+                        const xhr = Reflect.construct(OrigXHR, arguments, new.target || OrigXHR);
+                        if (wid) {
+                            try {
+                                Object.defineProperty(xhr, '__diting_worker_wid', { value: wid, configurable: true });
+                            } catch (_) {
+                                xhr.__diting_worker_wid = wid;
+                            }
+                        }
+                        if (typeof origOpen === 'function') {
+                            try {
+                                Object.defineProperty(xhr, 'open', {
+                                    configurable: true,
+                                    writable: true,
+                                    value: function open(method, url) {
+                                        const args = Array.prototype.slice.call(arguments);
+                                        if (args.length >= 2) {
+                                            args[1] = resolveAgainstWorker(args[1]);
+                                        }
+                                        return origOpen.apply(this, args);
+                                    },
+                                });
+                            } catch (_) {}
+                        }
+                        return xhr;
+                    }}).XMLHttpRequest;
+                    Object.defineProperty(WorkerXMLHttpRequest, 'prototype', { value: OrigXHR.prototype, writable: false, enumerable: false, configurable: false });
+                    try { Object.setPrototypeOf(WorkerXMLHttpRequest, OrigXHR); } catch (_) {}
+                    surf.XMLHttpRequest = WorkerXMLHttpRequest;
+                }
+                if (typeof OrigWorker === 'function') {
+                    const WorkerNested = ({ Worker: function(url, options) {
+                        if (!new.target) return OrigWorker.apply(this, arguments);
+                        const args = Array.prototype.slice.call(arguments);
+                        if (args.length >= 1) {
+                            const wb = workerBase();
+                            const raw = String(args[0]);
+                            if (wb && typeof URLCtor === 'function') {
+                                try {
+                                    args[0] = new URLCtor(raw, wb).href;
+                                } catch (_) {
+                                    args[0] = raw;
+                                }
+                            }
+                        }
+                        const child = Reflect.construct(OrigWorker, args, new.target);
+                        if (owner && typeof owner === 'object') {
+                            if (!Array.isArray(owner._childWorkers)) {
+                                owner._childWorkers = [];
+                            }
+                            owner._childWorkers.push(child);
+                            if (owner._terminated || owner._closed) {
+                                try { child.terminate(); } catch (_) {}
+                            }
+                        }
+                        return child;
+                    }}).Worker;
+                    Object.defineProperty(WorkerNested, 'prototype', { value: OrigWorker.prototype, writable: false, enumerable: false, configurable: false });
+                    try { Object.setPrototypeOf(WorkerNested, OrigWorker); } catch (_) {}
+                    surf.Worker = WorkerNested;
+                }
+                if (typeof OrigMC === 'function' && owner && typeof owner === 'object') {
+                    const WorkerMC = ({ MessageChannel: function() {
+                        const mc = Reflect.construct(OrigMC, arguments, new.target || OrigMC);
+                        if (!Array.isArray(owner._ownedPorts)) owner._ownedPorts = [];
+                        if (mc && mc.port1) owner._ownedPorts.push(mc.port1);
+                        if (mc && mc.port2) owner._ownedPorts.push(mc.port2);
+                        return mc;
+                    }}).MessageChannel;
+                    Object.defineProperty(WorkerMC, 'prototype', { value: OrigMC.prototype, writable: false, enumerable: false, configurable: false });
+                    try { Object.setPrototypeOf(WorkerMC, OrigMC); } catch (_) {}
+                    surf.MessageChannel = WorkerMC;
+                }
+            "#;
+            let params: [Local<v8::Value>; 4] = [
+                v8_str(scope, "surf").into(),
+                v8_str(scope, "wid").into(),
+                v8_str(scope, "owner").into(),
+                v8_str(scope, src).into(),
+            ];
+            let Some(f) = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            else {
+                return;
+            };
+            install_hidden_val(scope, global, "__diting_attachWorkerNet", f.into());
+            f
+        }
+    };
+    let wv = v8_str(scope, wid);
+    let ov: Local<v8::Value> = owner
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let _ = factory.call(scope, global.into(), &[surf.into(), wv.into(), ov]);
+}
+
+/// Recursively terminates any nested child workers owned by `owner`.
+pub(super) fn terminate_child_workers(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+) {
+    let Some(children) =
+        get_prop(scope, owner, "_childWorkers").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let empty = v8::Array::new(scope, 0);
+    set_prop(scope, owner, "_childWorkers", empty.into());
+    for i in 0..children.length() {
+        if let Some(child) = children
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, child, "terminate", &[]);
+        }
+    }
+}
+
+/// Installs worker-only / worker-scoped extra surface APIs:
+/// - `FileReaderSync` (Worker-only interface)
+/// - `requestAnimationFrame` / `cancelAnimationFrame` (DedicatedWorkerGlobalScope)
+/// - Opaque-origin `indexedDB` SecurityError guard (`data:` workers)
+pub(super) fn attach_worker_extra_surface(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    surf: Local<'_, v8::Object>,
+    kind: &str,
+    resolved_origin: &str,
+) {
+    let factory = match get_prop(scope, global, "__diting_attachWorkerExtraSurface")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        Some(f) => f,
+        None => {
+            let Some(fc) = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let src = r#"
+                if (!globalThis.__diting_FileReaderSync) {
+                    const BlobCtor = globalThis.Blob;
+                    const TD = globalThis.TextDecoder;
+                    const btoaFn = globalThis.btoa;
+                    const readBytes = (blob) => {
+                        if (!blob || (typeof BlobCtor === 'function' && !(blob instanceof BlobCtor))) {
+                            throw new TypeError("Failed to execute on 'FileReaderSync': parameter 1 is not of type 'Blob'.");
+                        }
+                        if (blob._bytes instanceof Uint8Array) return blob._bytes;
+                        return new Uint8Array(0);
+                    };
+                    class FileReaderSync {
+                        readAsArrayBuffer(blob) {
+                            const b = readBytes(blob);
+                            return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+                        }
+                        readAsBinaryString(blob) {
+                            const b = readBytes(blob);
+                            let out = '';
+                            for (let i = 0; i < b.length; i++) out += String.fromCharCode(b[i]);
+                            return out;
+                        }
+                        readAsText(blob, encoding) {
+                            const b = readBytes(blob);
+                            const label = encoding === undefined ? 'utf-8' : String(encoding);
+                            if (typeof TD === 'function') return new TD(label).decode(b);
+                            return this.readAsBinaryString(blob);
+                        }
+                        readAsDataURL(blob) {
+                            const b = readBytes(blob);
+                            const mime = (blob && typeof blob.type === 'string' && blob.type) ? blob.type : 'application/octet-stream';
+                            let bin = '';
+                            for (let i = 0; i < b.length; i++) bin += String.fromCharCode(b[i]);
+                            const enc = typeof btoaFn === 'function' ? btoaFn(bin) : '';
+                            return 'data:' + mime + ';base64,' + enc;
+                        }
+                    }
+                    Object.defineProperty(FileReaderSync.prototype, Symbol.toStringTag, {
+                        value: 'FileReaderSync',
+                        configurable: true,
+                    });
+                    Object.defineProperty(globalThis, '__diting_FileReaderSync', {
+                        value: FileReaderSync,
+                        configurable: true,
+                    });
+                }
+                surf.FileReaderSync = globalThis.__diting_FileReaderSync;
+
+                if (kind === 'dedicated') {
+                    let rafSeq = 0;
+                    let lastTs = 0;
+                    const rafMap = new Map();
+                    surf.requestAnimationFrame = function requestAnimationFrame(cb) {
+                        if (typeof cb !== 'function') {
+                            throw new TypeError("Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': parameter 1 is not of type 'Function'.");
+                        }
+                        const id = ++rafSeq;
+                        const st = surf.setTimeout || globalThis.setTimeout;
+                        const tid = st.call(surf, function () {
+                            rafMap.delete(id);
+                            let now = (surf.performance && typeof surf.performance.now === 'function')
+                                ? surf.performance.now()
+                                : Date.now();
+                            if (!(now > lastTs)) now = lastTs + 16;
+                            lastTs = now;
+                            cb.call(surf, now);
+                        }, 16);
+                        rafMap.set(id, tid);
+                        return id;
+                    };
+                    surf.cancelAnimationFrame = function cancelAnimationFrame(id) {
+                        const tid = rafMap.get(id);
+                        if (tid !== undefined) {
+                            rafMap.delete(id);
+                            const ct = surf.clearTimeout || globalThis.clearTimeout;
+                            if (typeof ct === 'function') ct.call(surf, tid);
+                        }
+                    };
+                }
+
+                if (resolvedOrigin === 'null') {
+                    const origIdb = surf.indexedDB || globalThis.indexedDB;
+                    const IDBFactoryCtor = globalThis.IDBFactory;
+                    const opaqueIdb = Object.create(
+                        (IDBFactoryCtor && IDBFactoryCtor.prototype) || Object.prototype
+                    );
+                    const deny = (method) => {
+                        throw new DOMException(
+                            "Failed to execute '" + method + "' on 'IDBFactory': Access to the Indexed Database API is denied in this context.",
+                            'SecurityError',
+                        );
+                    };
+                    opaqueIdb.open = function open() { deny('open'); };
+                    opaqueIdb.deleteDatabase = function deleteDatabase() { deny('deleteDatabase'); };
+                    opaqueIdb.databases = function databases() {
+                        return Promise.reject(new DOMException(
+                            "Failed to execute 'databases' on 'IDBFactory': Access to the Indexed Database API is denied in this context.",
+                            'SecurityError',
+                        ));
+                    };
+                    if (origIdb && typeof origIdb.cmp === 'function') {
+                        opaqueIdb.cmp = origIdb.cmp.bind(origIdb);
+                    }
+                    surf.indexedDB = opaqueIdb;
+                }
+            "#;
+            let params: [Local<v8::Value>; 4] = [
+                v8_str(scope, "surf").into(),
+                v8_str(scope, "kind").into(),
+                v8_str(scope, "resolvedOrigin").into(),
+                v8_str(scope, src).into(),
+            ];
+            let Some(f) = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            else {
+                return;
+            };
+            install_hidden_val(scope, global, "__diting_attachWorkerExtraSurface", f.into());
+            f
+        }
+    };
+    let kv = v8_str(scope, kind);
+    let ov = v8_str(scope, resolved_origin);
+    let _ = factory.call(scope, global.into(), &[surf.into(), kv.into(), ov.into()]);
+}
+
+pub(super) fn record_worker_owned_ports(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+    ports: Local<'_, v8::Array>,
+) {
+    if ports.length() == 0 {
+        return;
+    }
+    let list = get_prop(scope, owner, "_ownedPorts")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .unwrap_or_else(|| {
+            let a = v8::Array::new(scope, 0);
+            set_prop(scope, owner, "_ownedPorts", a.into());
+            a
+        });
+    for i in 0..ports.length() {
+        if let Some(p) = ports.get_index(scope, i) {
+            let len = list.length();
+            list.set_index(scope, len, p);
+        }
+    }
+}
+
+pub(super) fn close_worker_owned_ports(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) {
+    let Some(list) =
+        get_prop(scope, owner, "_ownedPorts").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let empty = v8::Array::new(scope, 0);
+    set_prop(scope, owner, "_ownedPorts", empty.into());
+    for i in 0..list.length() {
+        if let Some(p) = list
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if !super::message_port_d1k::is_port_neutered(scope, global, p) {
+                super::message_port_d1k::close_port_internal(scope, global, p);
+            }
+        }
+    }
+}
+
+/// Clones a WebIDL `ImageData` per HTML StructuredSerialize.
+pub(super) fn try_clone_imagedata<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'s, v8::Object>,
+    value: Local<'s, v8::Value>,
+    seen: Local<'_, v8::Map>,
+) -> Option<Local<'s, v8::Value>> {
+    let id_ctor = get_prop(scope, global, "ImageData")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    if !value.instance_of(scope, id_ctor.into()).unwrap_or(false) {
+        return None;
+    }
+    let data_v = get_prop(scope, obj, "data")?;
+    let w_v = get_prop(scope, obj, "width")?;
+    let h_v = get_prop(scope, obj, "height")?;
+    let u8c_ctor = get_prop(scope, global, "Uint8ClampedArray")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let data_copy = u8c_ctor.new_instance(scope, &[data_v])?;
+    let copy = id_ctor.new_instance(scope, &[data_copy.into(), w_v, h_v])?;
+    let _ = seen.set(scope, value, copy.into());
+    Some(copy.into())
+}
+
+/// Returns true if `obj` is a non-serializable WebIDL platform object
+/// (`FormData`, `WorkerNavigator`, `WorkerLocation`, `Navigator`, `Location`,
+/// `Worker`, `SharedWorker`, `XMLHttpRequest`, `MessageChannel`, `EventTarget`, etc.).
+pub(super) fn is_uncloneable_platform_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    value: Local<'_, v8::Value>,
+) -> bool {
+    for ctor_name in [
+        "FormData",
+        "Navigator",
+        "Location",
+        "Worker",
+        "SharedWorker",
+        "XMLHttpRequest",
+        "MessageChannel",
+        "AbortController",
+        "AbortSignal",
+        "Event",
+        "EventTarget",
+    ] {
+        if let Some(c) =
+            get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if value.instance_of(scope, c).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    let sym_tag = v8::Symbol::get_to_string_tag(scope);
+    if let Some(tag_v) = obj.get(scope, sym_tag.into()).filter(|v| v.is_string()) {
+        let tag = tag_v.to_rust_string_lossy(scope);
+        if matches!(
+            tag.as_str(),
+            "WorkerNavigator"
+                | "WorkerLocation"
+                | "WorkerGlobalScope"
+                | "DedicatedWorkerGlobalScope"
+                | "SharedWorkerGlobalScope"
+                | "ServiceWorkerGlobalScope"
+                | "FormData"
+                | "Navigator"
+                | "Location"
+                | "NavigatorUAData"
+                | "Headers"
+                | "Request"
+                | "Response"
+                | "URL"
+                | "URLSearchParams"
+                | "Performance"
+                | "Crypto"
+                | "SubtleCrypto"
+                | "ReadableStream"
+                | "WritableStream"
+                | "TransformStream"
+        ) {
+            return true;
+        }
+    }
+    false
+}

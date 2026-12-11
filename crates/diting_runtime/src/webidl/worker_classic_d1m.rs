@@ -531,7 +531,15 @@ pub(super) fn stamp_err_loc<'s>(
     }
     let lk = priv_key(scope, "diting#err_line");
     let ck = priv_key(scope, "diting#err_col");
-    if let Some(u) = script_url.filter(|s| !s.is_empty()) {
+    let msg_resource = msg_opt
+        .and_then(|m| m.get_script_resource_name(scope))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
+    let chosen_file = msg_resource
+        .as_deref()
+        .or_else(|| script_url.filter(|s| !s.is_empty()));
+    if let Some(u) = chosen_file {
         let uv = v8_str(scope, u);
         let _ = err_obj.set_private(scope, fk, uv.into());
     }
@@ -550,6 +558,27 @@ pub(super) fn stamp_err_loc<'s>(
         let _ = err_obj.set_private(scope, lk, lv.into());
         let _ = err_obj.set_private(scope, ck, cv.into());
     }
+}
+
+fn starts_with_use_strict_directive(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let pos = skip_ws_and_comments(bytes, 0);
+    let rest = &src[pos..];
+    for lit in ["\"use strict\"", "'use strict'"] {
+        if let Some(after) = rest.strip_prefix(lit) {
+            let trimmed = after.trim_start_matches([' ', '\t']);
+            if trimmed.is_empty()
+                || trimmed.starts_with(';')
+                || trimmed.starts_with('\n')
+                || trimmed.starts_with('\r')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -579,7 +608,16 @@ pub(super) fn eval_classic_worker_script<'s>(
         "location",
         "importScripts",
     ];
-    let raw_body = format!("with (__diting_wscope) {{\n{code}\n}}");
+    let strict_mode = starts_with_use_strict_directive(code);
+    let source_url_comment = script_url
+        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+        .map(|u| format!("\n//# sourceURL={u}"))
+        .unwrap_or_default();
+    let raw_body = if strict_mode {
+        format!("with (__diting_wscope) {{ (function() {{\n{code}\n}}).call(self); }}{source_url_comment}")
+    } else {
+        format!("with (__diting_wscope) {{\n{code}\n}}{source_url_comment}")
+    };
     let mut raw_fn_args: Vec<Local<v8::Value>> =
         params.iter().map(|p| v8_str(scope, p).into()).collect();
     raw_fn_args.push(v8_str(scope, &raw_body).into());
@@ -653,8 +691,12 @@ pub(super) fn eval_classic_worker_script<'s>(
     }
     if !fn_names.is_empty() || !lex_names.is_empty() {
         // Keep all `self.f = f;` bindings on line 1 of body so line numbers match `raw_body`.
-        let mut inst_body = String::with_capacity(code.len() + 128);
-        inst_body.push_str("with (__diting_wscope) {");
+        let mut inst_body = String::with_capacity(code.len() + 160);
+        if strict_mode {
+            inst_body.push_str("with (__diting_wscope) { (function() { \"use strict\";");
+        } else {
+            inst_body.push_str("with (__diting_wscope) {");
+        }
         for f in &fn_names {
             inst_body.push_str(&format!(" self.{f} = {f};"));
         }
@@ -664,7 +706,12 @@ pub(super) fn eval_classic_worker_script<'s>(
         for l in &lex_names {
             inst_body.push_str(&format!(";try {{ self.{l} = {l}; }} catch (_) {{}}\n"));
         }
-        inst_body.push('}');
+        if strict_mode {
+            inst_body.push_str("}).call(self); }");
+        } else {
+            inst_body.push('}');
+        }
+        inst_body.push_str(&source_url_comment);
         let mut inst_args: Vec<Local<v8::Value>> =
             params.iter().map(|p| v8_str(scope, p).into()).collect();
         inst_args.push(v8_str(scope, &inst_body).into());
@@ -829,7 +876,7 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
         .get_index(scope, 0)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(-1);
-    let (Some(wself_raw), Some(shim), Some(et_inst)) = (
+    let (Some(orig_wself_raw), Some(shim), Some(et_inst)) = (
         ctx.get_index(scope, 1)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
         ctx.get_index(scope, 2)
@@ -839,14 +886,19 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
     ) else {
         return;
     };
+    let wself_raw = get_prop(scope, shim, "_workerRaw")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or(orig_wself_raw);
     let outer_worker = ctx
         .get_index(scope, 4)
         .filter(|v| v.is_object() && !v.is_null())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     if get_prop(scope, shim, "_terminated").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, shim, "_closing").is_some_and(|v| v.boolean_value(scope))
         || get_prop(scope, shim, "_closed").is_some_and(|v| v.boolean_value(scope))
         || outer_worker.is_some_and(|w| {
             get_prop(scope, w, "_terminated").is_some_and(|v| v.boolean_value(scope))
+                || get_prop(scope, w, "_closing").is_some_and(|v| v.boolean_value(scope))
         })
     {
         return;
@@ -861,6 +913,23 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
     let handler = args.get(0);
     if handler.is_string() {
         let code_s = handler.to_rust_string_lossy(scope);
+        if let Some(mod_res) = super::worker_module_eval_d1m::try_eval_string_in_worker_mod_context(
+            scope, wself_raw, &code_s, &wurl,
+        ) {
+            if let Err(ex) = mod_res {
+                report_worker_exception(
+                    scope,
+                    global,
+                    Some(wself_raw),
+                    Some(wself),
+                    Some(et_inst),
+                    outer_worker,
+                    ex,
+                    &wurl,
+                );
+            }
+            return;
+        }
         let chain = get_prop(scope, shim, "_workerScopeChain").unwrap_or_else(|| wself_raw.into());
         match eval_classic_worker_script(
             scope,

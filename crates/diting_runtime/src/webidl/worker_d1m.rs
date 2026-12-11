@@ -15,12 +15,17 @@ use super::worker_classic_d1m::{
     eval_classic_worker_script, report_worker_exception, stamp_err_loc, ClassicEvalResult,
 };
 use super::worker_loader_d1m::{cb_async_step, cb_worker_helper, worker_source_for};
-use super::worker_module_d1m::evaluate_worker_module_source;
+use super::worker_module_eval_d1m::cb_worker_mod_step;
+use super::worker_module_v8_d1m::{start_worker_module, WorkerModKind};
 pub(super) use super::worker_scope_d1m::make_module_reject_import_scripts;
+use super::worker_net_d1m::{
+    attach_worker_network_wrappers, close_worker_owned_ports, record_worker_owned_ports,
+    terminate_child_workers,
+};
 use super::worker_scope_d1m::{
-    attach_worker_network_wrappers, build_worker_surface, cb_import_scripts_call, cb_mask_toggle,
-    cb_scope_proxy, cb_surface_fn, make_import_scripts_fn, mask_main_thread_globals,
-    unmask_main_thread_globals, worker_scope_chain, worker_self_proxy,
+    build_worker_surface, cb_import_scripts_call, cb_mask_toggle, cb_scope_proxy, cb_surface_fn,
+    make_import_scripts_fn, mask_main_thread_globals, unmask_main_thread_globals,
+    worker_scope_chain, worker_self_proxy,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -108,7 +113,7 @@ pub(super) fn unpack_op(packed: i32) -> i32 {
     packed & 0x3F
 }
 
-pub(crate) fn worker_d1m_external_refs() -> [RawCb; 11] {
+pub(crate) fn worker_d1m_external_refs() -> [RawCb; 12] {
     [
         cb_worker_ctor,
         cb_worker_method,
@@ -121,6 +126,7 @@ pub(crate) fn worker_d1m_external_refs() -> [RawCb; 11] {
         cb_worker_self_fn,
         cb_worker_proto_get,
         cb_worker_timer_bridge,
+        cb_worker_mod_step,
     ]
 }
 
@@ -283,11 +289,18 @@ pub(super) fn resolve_worker_ctor_url(
     } else {
         fallback_base.as_str()
     };
+    let has_doc =
+        get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined());
+    let encoded_raw = if has_doc {
+        super::xhr_d1n::xhr_query_in_doc_charset(scope, global, raw)
+    } else {
+        raw.to_string()
+    };
     let resolved = {
         v8::tc_scope!(let tc, scope);
         let u_ctor =
             get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok());
-        let rv = v8_str(tc, raw);
+        let rv = v8_str(tc, &encoded_raw);
         let out = u_ctor.and_then(|c| {
             let inst = if base.is_empty() {
                 c.new_instance(tc, &[rv.into()])
@@ -360,12 +373,11 @@ pub(super) fn boot_worker<'s>(
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty());
     let wself_raw = build_worker_surface(scope, global, imp_val, "dedicated", wurl_opt.as_deref());
-    if let Some(wid) = get_prop(scope, worker, "__diting_wid")
+    let wid_s = get_prop(scope, worker, "__diting_wid")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
-    {
-        attach_worker_network_wrappers(scope, global, wself_raw, &wid);
-    }
+        .unwrap_or_default();
+    attach_worker_network_wrappers(scope, global, wself_raw, &wid_s, Some(worker));
     let wname = get_prop(scope, worker, "_name").unwrap_or_else(|| v8_str(scope, "").into());
     set_prop(scope, wself_raw, "name", wname);
     let null_v = v8::null(scope);
@@ -432,19 +444,17 @@ pub(super) fn boot_worker<'s>(
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| resolve_import_url(scope, global, "", worker));
-        let Some(p_val) =
-            evaluate_worker_module_source(scope, global, worker, wself, wself_raw, &mod_url, &code)
-        else {
-            return false;
-        };
-        if let Ok(po) = Local::<v8::Object>::try_from(p_val) {
-            let wctx = v8::Array::new(scope, 2);
-            wctx.set_index(scope, 0, sv.into());
-            wctx.set_index(scope, 1, worker.into());
-            let f_ok = mk_step_fn(scope, cb_async_step, "", 1, 44, wctx.into());
-            let f_er = mk_step_fn(scope, cb_async_step, "", 1, 45, wctx.into());
-            let _ = call_method(scope, po, "then", &[f_ok.into(), f_er.into()]);
-        }
+        start_worker_module(
+            scope,
+            global,
+            WorkerModKind::Dedicated,
+            slot,
+            worker,
+            worker,
+            wself_raw,
+            &mod_url,
+            &code,
+        );
         return true;
     }
 
@@ -490,20 +500,17 @@ pub(super) fn run_shared_module_worker<'s>(
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| resolve_import_url(scope, global, "", shim));
-    let wself = worker_self_proxy(scope, wscope);
-    set_prop(scope, wscope, "self", wself.into());
-    set_prop(scope, wscope, "globalThis", wself.into());
-    if let Some(p_val) =
-        evaluate_worker_module_source(scope, global, shim, wself, wscope, &mod_url, code)
-    {
-        if let Ok(po) = Local::<v8::Object>::try_from(p_val) {
-            let f_ok = mk_step_fn(scope, cb_async_step, "", 1, 46, inst.into());
-            let f_er = mk_step_fn(scope, cb_async_step, "", 1, 47, inst.into());
-            let _ = call_method(scope, po, "then", &[f_ok.into(), f_er.into()]);
-            return;
-        }
-    }
-    super::clone_worker_d1h::sw_fire_clients_error(scope, global, inst);
+    start_worker_module(
+        scope,
+        global,
+        WorkerModKind::Shared,
+        -1,
+        inst,
+        shim,
+        wscope,
+        &mod_url,
+        code,
+    );
 }
 
 pub(super) fn drain_worker_pending_messages<'s>(
@@ -512,6 +519,11 @@ pub(super) fn drain_worker_pending_messages<'s>(
     slot: i32,
     worker: Local<'s, v8::Object>,
 ) {
+    if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, worker, "_closing").is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
     let t = v8::Boolean::new(scope, true);
     let code_ok = get_prop(scope, worker, "_code")
         .map(|v| v.is_string())
@@ -578,6 +590,10 @@ fn dispatch_worker_self_event<'s>(
     };
     let prev_self = swap_win_slot_self(scope, global, wself.into());
     if let Ok(ev_obj) = Local::<v8::Object>::try_from(ev) {
+        if let Some(st) = crate::native::event::state_of(scope, ev_obj) {
+            st.set_index(scope, crate::native::event::S_TARGET, wself.into());
+            st.set_index(scope, crate::native::event::S_CURRENT, wself.into());
+        }
         if let Some(ty) = get_prop(scope, ev_obj, "type")
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -739,6 +755,7 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, worker, "onmessageerror", null_v);
     set_prop(scope, worker, "onerror", null_v);
     set_prop(scope, worker, "_terminated", false_v);
+    set_prop(scope, worker, "_closing", false_v);
     set_prop(scope, worker, "_code", null_v);
     set_prop(scope, worker, "_codeReady", false_v);
     set_prop(scope, worker, "_moduleReady", mod_ready_v);
@@ -792,8 +809,12 @@ unsafe extern "C" fn cb_worker_method(info: *const FunctionCallbackInfo) {
     let worker = args.this();
 
     if op == 1 {
+        let global = scope.get_current_context().global(scope);
         let t = v8::Boolean::new(scope, true);
         set_prop(scope, worker, "_terminated", t.into());
+        set_prop(scope, worker, "_closing", t.into());
+        terminate_child_workers(scope, worker);
+        close_worker_owned_ports(scope, global, worker);
         return;
     }
 
@@ -818,9 +839,13 @@ unsafe extern "C" fn cb_worker_method(info: *const FunctionCallbackInfo) {
     if get_prop(scope, worker, "_terminated")
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
+        || get_prop(scope, worker, "_closing")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
     {
         return;
     }
+    record_worker_owned_ports(scope, worker, tx_ports);
     let msg = v8::Object::new(scope);
     let false_v = v8::Boolean::new(scope, false);
     set_prop(scope, msg, "data", data);
@@ -879,7 +904,6 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
     let Some((op, payload)) = unpack_step_data(scope, args.data()) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     let Ok(ctx) = Local::<v8::Array>::try_from(payload) else {
         return;
     };
@@ -896,6 +920,12 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
     let et_inst = ctx
         .get_index(scope, 3)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let main_ctx = worker
+        .get_creation_context(scope)
+        .unwrap_or_else(|| scope.get_current_context());
+    v8::scope!(let hs, scope);
+    let scope = &mut v8::ContextScope::new(hs, main_ctx);
+    let global = main_ctx.global(scope);
 
     match op {
         0 => {
@@ -947,7 +977,17 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
                                 let t = v8::Boolean::new(scope, true);
                                 st.set_index(scope, crate::native::event::S_TRUSTED, t.into());
                             }
-                            let _ = call_method(scope, worker, "dispatchEvent", &[ev.into()]);
+                            let dctx = v8::Array::new(scope, 2);
+                            dctx.set_index(scope, 0, worker.into());
+                            dctx.set_index(scope, 1, ev.into());
+                            let deliver = mk_step_fn(scope, cb_async_step, "", 0, 31, dctx.into());
+                            let zv = v8::Integer::new(scope, 0);
+                            let _ = call_global(
+                                scope,
+                                global,
+                                "setTimeout",
+                                &[deliver.into(), zv.into()],
+                            );
                         }
                     }
                 }
@@ -976,7 +1016,9 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
         }
         3 => {
             let t = v8::Boolean::new(scope, true);
-            set_prop(scope, worker, "_terminated", t.into());
+            set_prop(scope, worker, "_closing", t.into());
+            terminate_child_workers(scope, worker);
+            close_worker_owned_ports(scope, global, worker);
         }
         4 => {
             if args.length() < 1 {

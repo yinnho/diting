@@ -369,7 +369,14 @@ fn structured_clone_rec<'s>(
         return Some(copy.into());
     }
 
-    // Reject DOM Nodes, Window objects, and un-transferred MessagePorts per HTML StructuredSerialize
+    // ImageData
+    if let Some(cloned_id) =
+        super::worker_net_d1m::try_clone_imagedata(scope, global, obj, value, seen)
+    {
+        return Some(cloned_id);
+    }
+
+    // Reject DOM Nodes, Window objects, un-transferred MessagePorts, and non-serializable platform objects
     if obj.strict_equals(global.into())
         || get_prop(scope, obj, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
         || get_prop(scope, global, "Node")
@@ -378,6 +385,7 @@ fn structured_clone_rec<'s>(
         || get_prop(scope, global, "MessagePort")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .is_some_and(|mc| value.instance_of(scope, mc).unwrap_or(false))
+        || super::worker_net_d1m::is_uncloneable_platform_obj(scope, global, obj, value)
     {
         throw_dom_exception(
             scope,
@@ -749,6 +757,11 @@ unsafe extern "C" fn cb_sw_scope_add(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     if let Ok(et) = Local::<v8::Object>::try_from(args.data()) {
+        let main_ctx = et
+            .get_creation_context(scope)
+            .unwrap_or_else(|| scope.get_current_context());
+        v8::scope!(let hs, scope);
+        let scope = &mut v8::ContextScope::new(hs, main_ctx);
         let mut fwd = Vec::with_capacity(args.length() as usize);
         for i in 0..args.length() {
             fwd.push(args.get(i));
@@ -763,6 +776,11 @@ unsafe extern "C" fn cb_sw_scope_remove(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     if let Ok(et) = Local::<v8::Object>::try_from(args.data()) {
+        let main_ctx = et
+            .get_creation_context(scope)
+            .unwrap_or_else(|| scope.get_current_context());
+        v8::scope!(let hs, scope);
+        let scope = &mut v8::ContextScope::new(hs, main_ctx);
         let mut fwd = Vec::with_capacity(args.length() as usize);
         for i in 0..args.length() {
             fwd.push(args.get(i));
@@ -776,16 +794,22 @@ unsafe extern "C" fn cb_sw_scope_close(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
     let Ok(inst) = Local::<v8::Object>::try_from(args.data()) else {
         return;
     };
+    let main_ctx = inst
+        .get_creation_context(scope)
+        .unwrap_or_else(|| scope.get_current_context());
+    v8::scope!(let hs, scope);
+    let scope = &mut v8::ContextScope::new(hs, main_ctx);
+    let global = main_ctx.global(scope);
     let tr = v8::Boolean::new(scope, true);
     set_prop(scope, inst, "closed", tr.into());
     if let Some(shim) =
         get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         set_prop(scope, shim, "_closed", tr.into());
+        super::worker_net_d1m::terminate_child_workers(scope, shim);
     }
     if let (Some(map), Some(key_v)) = (
         get_prop(scope, global, "__sharedWorkerInstances")
@@ -832,16 +856,13 @@ fn sw_make_scope<'s>(
         &[imp, kind_s.into(), url_v],
     )
     .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if let Some(wid) = get_prop(scope, inst, "wid")
+    let wid_s = get_prop(scope, inst, "wid")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
-    {
-        super::worker_scope_d1m::attach_worker_network_wrappers(scope, global, wscope, &wid);
-    }
+        .unwrap_or_default();
+    super::worker_net_d1m::attach_worker_network_wrappers(scope, global, wscope, &wid_s, Some(shim));
     let null_v = v8::null(scope);
     set_prop(scope, wscope, "onconnect", null_v.into());
-    set_prop(scope, wscope, "onmessage", null_v.into());
-    set_prop(scope, wscope, "onmessageerror", null_v.into());
     set_prop(scope, wscope, "onerror", null_v.into());
     let nm_v = get_prop(scope, inst, "workerName").unwrap_or_else(|| v8_str(scope, "").into());
     set_prop(scope, wscope, "name", nm_v);
@@ -989,6 +1010,9 @@ fn sw_connect_port(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap_or(wscope);
     let et = get_prop(scope, inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Ok(po) = Local::<v8::Object>::try_from(worker_end) {
+        super::dom_shims_d1c::install_hidden_val(scope, po, "__diting_swInst", inst.into());
+    }
     let ty = v8_str(scope, "connect");
     let ports = v8::Array::new(scope, 1);
     ports.set_index(scope, 0, worker_end);
@@ -1125,11 +1149,13 @@ unsafe extern "C" fn cb_sw_then_preload(info: *const FunctionCallbackInfo) {
         }
     }
     let code = get_prop(scope, res, "code").unwrap_or_else(|| v8::undefined(scope).into());
-    let preload_p = if is_mod {
-        super::worker_loader_d1m::preload_worker_module_imports(scope, global, shim, code)
-    } else {
-        call_global(scope, global, "_preloadWorkerImports", &[shim.into(), code])
-    };
+    if is_mod {
+        if let Some(p) = super::worker_d1m::promise_resolve(scope, global, code) {
+            ReturnValue::from_function_callback_info(info).set(p);
+        }
+        return;
+    }
+    let preload_p = call_global(scope, global, "_preloadWorkerImports", &[shim.into(), code]);
     if let Some(p) = preload_p.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
         let cb = mk_fn(scope, cb_sw_then_return_code, "", 0, code);
         if let Some(chained) = call_method(scope, p, "then", &[cb.into()]) {

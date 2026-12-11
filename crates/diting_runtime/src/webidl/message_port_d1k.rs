@@ -317,6 +317,10 @@ fn mp_fire(
         }
         if tc.has_caught() {
             let ex = tc.exception();
+            let msg = tc.message();
+            if let Some(e) = ex {
+                super::worker_classic_d1m::stamp_err_loc(tc, e, msg, None);
+            }
             tc.reset();
             ex
         } else {
@@ -347,7 +351,28 @@ fn mp_fire(
         }
     }
     if let Some(e) = caught {
-        scope.throw_exception(e);
+        if let Some(sw_inst) = get_prop(scope, port, "__diting_swInst")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let wscope = get_prop(scope, sw_inst, "scope")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let wself = get_prop(scope, sw_inst, "wself")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .or(wscope);
+            let et = get_prop(scope, sw_inst, "_et")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let sw_url = get_prop(scope, sw_inst, "shim")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|s| get_prop(scope, s, "_url"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            super::worker_classic_d1m::report_worker_exception(
+                scope, global, wscope, wself, et, None, e, &sw_url,
+            );
+        } else {
+            scope.throw_exception(e);
+        }
     }
 }
 
@@ -940,6 +965,35 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let tx_opt = (args.length() >= 2).then(|| args.get(1));
+            let other_opt = rec
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(raw_tx) = tx_opt.filter(|v| v.is_object() && !v.is_null()) {
+                if let Ok(tx_obj) = Local::<v8::Object>::try_from(raw_tx) {
+                    let check_arr = if tx_obj.is_array() {
+                        Some(tx_obj)
+                    } else {
+                        get_prop(scope, tx_obj, "transfer")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    };
+                    if let Some(arr) = check_arr.and_then(|o| Local::<v8::Array>::try_from(o).ok()) {
+                        for i in 0..arr.length() {
+                            if let Some(item) = arr.get_index(scope, i) {
+                                if item.strict_equals(this.into())
+                                    || other_opt.is_some_and(|o| item.strict_equals(o.into()))
+                                {
+                                    super::convert::throw_dom_exception(
+                                        scope,
+                                        "Failed to execute 'postMessage' on 'MessagePort': Port at index cannot be transferred.",
+                                        "DataCloneError",
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let Some((cloned, tx_ports)) =
                 structured_clone_with_transfer_ports(scope, global, args.get(0), tx_opt, true)
             else {

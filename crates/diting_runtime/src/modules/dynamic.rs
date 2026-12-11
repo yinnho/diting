@@ -44,6 +44,14 @@ pub fn import_module_dynamically<'s, 'i>(
     specifier: v8::Local<'s, v8::String>,
     import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
+    if let Some(p) = crate::webidl::worker_module_v8_d1m::try_worker_dynamic_import(
+        scope,
+        resource_name,
+        specifier,
+        import_attributes,
+    ) {
+        return Some(p);
+    }
     let Some(map) = module_map_from_scope(scope) else {
         let resolver = v8::PromiseResolver::new(scope)?;
         let promise = resolver.get_promise(scope);

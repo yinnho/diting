@@ -316,7 +316,7 @@ pub(super) fn set_xhr_response_value(
     }
 }
 
-fn xhr_query_in_doc_charset(
+pub(super) fn xhr_query_in_doc_charset(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     url: &str,
@@ -811,7 +811,10 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             } else {
                 args.get(2).boolean_value(scope)
             };
+            let is_worker_xhr = get_prop(scope, this, "__diting_worker_wid")
+                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
             if !is_async
+                && !is_worker_xhr
                 && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
             {
                 let rtype = lift_slot(scope, global, this)
@@ -1309,7 +1312,10 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+            let is_worker_xhr = get_prop(scope, this, "__diting_worker_wid")
+                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
             if !is_async
+                && !is_worker_xhr
                 && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
             {
                 throw_dom_exception(
@@ -1342,7 +1348,10 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         12 => {
             // set timeout
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+            let is_worker_xhr = get_prop(scope, this, "__diting_worker_wid")
+                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
             if !is_async
+                && !is_worker_xhr
                 && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
             {
                 throw_dom_exception(

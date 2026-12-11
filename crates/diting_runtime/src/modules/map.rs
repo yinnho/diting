@@ -535,6 +535,11 @@ pub extern "C" fn initialize_import_meta_object_callback(
 ) {
     // SAFETY: CallbackScope can be safely constructed from Local<Context>
     v8::callback_scope!(unsafe scope, context);
+    if crate::webidl::worker_module_v8_d1m::try_init_worker_import_meta(
+        scope, context, module, meta,
+    ) {
+        return;
+    }
     let Some(module_map) = module_map_from(scope) else {
         return;
     };
