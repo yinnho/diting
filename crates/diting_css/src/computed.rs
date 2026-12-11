@@ -211,6 +211,15 @@ pub struct ComputedStyle {
     /// read in [`ComputedStyle::resolved_overflow`].
     pub overflow_x: Option<Overflow>,
     pub overflow_y: Option<Overflow>,
+    /// `scrollbar-width` (non-inherited); `None` = `auto`.
+    pub scrollbar_width: Option<crate::ScrollbarWidth>,
+    /// `scrollbar-gutter` (non-inherited); `None` = `auto`.
+    pub scrollbar_gutter: Option<crate::ScrollbarGutter>,
+    /// `scrollbar-color` (inherited): (thumb, track); `None` = `auto`.
+    pub scrollbar_color: Option<(Color, Color)>,
+    /// Layout's post-solve verdict for this scroll container (never set by
+    /// the cascade; see [`crate::UsedScrollbar`]).
+    pub used_scrollbar: Option<crate::UsedScrollbar>,
     /// `text-align-last` (#214, blitz#998), inherited; None = the initial
     /// `auto` (defer to text-align). Paint consumes it via
     /// [`ComputedStyle::physical_text_align_last`] as a per-run last-line
@@ -663,6 +672,8 @@ impl ComputedStyle {
     /// intact is compared — a new layout input cannot hide inside this
     /// strip. Paint fields forgotten here only cost an extra solve.
     pub fn strip_paint_for_solve_eq(&mut self) {
+        self.scrollbar_color = None;
+        self.used_scrollbar = None;
         self.color = None;
         self.color_modern = None;
         self.color_scheme = None;

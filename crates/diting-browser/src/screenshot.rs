@@ -394,15 +394,18 @@ pub fn render_html_to_png_diting(
     let canvas_ref = (!canvas_images.is_empty()).then_some(&canvas_images);
     // Same pipeline as `layout_dom_with_paint_and_images`, with the canvas
     // bitmaps layered over the fetched `<img>` bytes.
-    let solved = diting::diting_layout::layout_solve(
-        &tree,
-        &styles,
-        &fonts,
-        width as f32,
-        height as f32,
-        net_ref,
-        Some(base_url),
-    );
+    // A static render paints no scrollbars, so none are reserved either.
+    let solved = diting::diting_layout::without_classic_scrollbars(|| {
+        diting::diting_layout::layout_solve(
+            &tree,
+            &styles,
+            &fonts,
+            width as f32,
+            height as f32,
+            net_ref,
+            Some(base_url),
+        )
+    });
     let (rects, items, _order, _local_geom, _sticky, _scroller) =
         diting::diting_layout::layout_collect_with_images(
             &tree,

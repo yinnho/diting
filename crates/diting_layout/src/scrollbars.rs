@@ -1,0 +1,511 @@
+//! Classic (non-overlay) scrollbars in the solve: which boxes reserve a
+//! scrollbar/gutter, how the reservation is expressed to taffy, and the
+//! overflow-driven fixed point for `overflow: auto`.
+//!
+//! The reservation rides in the taffy node's *padding* (the gutter sits
+//! between the border and the padding in CSS, but every sum the box model
+//! takes is the same, and padding is the one slot that already handles every
+//! side, rtl and `both-edges` identically in block, flex and grid). What
+//! was reserved is recorded per element as a [`UsedScrollbar`] so CSSOM
+//! (`clientWidth`, `clientLeft`) and paint read one verdict.
+//!
+//! `overflow: auto` boxes only reserve once their content overflows, which is
+//! only known after a solve: [`detect`] measures every candidate against the
+//! solved tree, [`force`] records the axes that need a bar, and the caller
+//! re-solves until nothing new appears (monotone, so it terminates).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use diting_css::{
+    ComputedStyle, Display as CssDisplay, Length, Overflow, ScrollbarWidth, TextDirection,
+    UsedScrollbar, WritingMode,
+};
+use diting_dom::tree::{DomTree, NodeId};
+use diting_taffy::prelude::{LengthPercentage, Style};
+
+use crate::layout_solve::SolvedGeometry;
+use crate::style_map::side_px;
+
+/// Axes an auto box has been forced to reserve a bar on: (horizontal bar,
+/// vertical bar).
+type Axes = (bool, bool);
+
+#[derive(Default)]
+struct Forced {
+    elems: HashMap<NodeId, Axes>,
+    viewport: Axes,
+}
+
+thread_local! {
+    static FORCED: RefCell<Forced> = RefCell::new(Forced::default());
+    static CLASSIC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Run `f` with classic scrollbars switched off on this thread: no box
+/// reserves a bar or gutter and the viewport keeps its full width. For the
+/// static render paths (full-page PNG, iframe composites) that paint no
+/// bars of their own, where a reserved-but-empty strip would be a defect.
+pub fn without_classic_scrollbars<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLASSIC.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CLASSIC.with(|c| c.replace(false)));
+    f()
+}
+
+/// Drop every forced axis (start of a fresh solve sequence).
+pub(crate) fn reset() {
+    FORCED.with(|f| *f.borrow_mut() = Forced::default());
+}
+
+fn forced_for(id: NodeId) -> Axes {
+    FORCED.with(|f| f.borrow().elems.get(&id).copied().unwrap_or((false, false)))
+}
+
+fn viewport_forced() -> Axes {
+    FORCED.with(|f| f.borrow().viewport)
+}
+
+fn px_or_none(l: &Option<Length>) -> bool {
+    matches!(l, None | Some(Length::Px(_)))
+}
+
+fn padding_px(l: &Option<Length>) -> f32 {
+    match l {
+        Some(Length::Px(v)) => *v,
+        _ => 0.0,
+    }
+}
+
+fn is_vertical_mode(style: &ComputedStyle) -> bool {
+    matches!(
+        style.writing_mode,
+        Some(
+            WritingMode::VerticalRl
+                | WritingMode::VerticalLr
+                | WritingMode::SidewaysRl
+                | WritingMode::SidewaysLr
+        )
+    )
+}
+
+/// Elements that never grow a classic scrollbar through this path: replaced
+/// content and form controls paint their own, and tables/inlines have no
+/// scroll container box.
+fn eligible(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+    style: &ComputedStyle,
+) -> bool {
+    if style.display_contents {
+        return false;
+    }
+    if !matches!(
+        style.display,
+        None | Some(
+            CssDisplay::Block | CssDisplay::Flex | CssDisplay::Grid | CssDisplay::InlineBlock
+        )
+    ) {
+        return false;
+    }
+    let tag = tree
+        .with_node(id, |n| {
+            n.as_element()
+                .map(|e| e.local.to_ascii_lowercase().to_string())
+        })
+        .flatten();
+    // A body whose overflow went to the viewport is not itself a scroller.
+    if tag.as_deref() == Some("body")
+        && crate::layout_collect::body_overflow_propagates(tree, styles, id, |x| has_box(styles, x))
+    {
+        return false;
+    }
+    !matches!(
+        tag.as_deref(),
+        None | Some(
+            "html"
+                | "img"
+                | "video"
+                | "audio"
+                | "canvas"
+                | "iframe"
+                | "embed"
+                | "object"
+                | "svg"
+                | "input"
+                | "textarea"
+                | "select"
+                | "button"
+                | "details"
+                | "table"
+                | "tr"
+                | "td"
+                | "th"
+                | "math"
+        )
+    )
+}
+
+/// The reservation for one box. `forced` carries the auto axes known to
+/// overflow. `rtl_flip` puts the vertical bar on the left in rtl boxes
+/// (true for elements, false for the viewport, which stays on the right).
+fn plan_axes(
+    style: &ComputedStyle,
+    ox: Overflow,
+    oy: Overflow,
+    forced: Axes,
+    rtl_flip: bool,
+) -> Option<UsedScrollbar> {
+    let w = style.scrollbar_width_kw().px();
+    if w <= 0.0
+        || style.scrollbar_width_kw() == ScrollbarWidth::None
+        || !CLASSIC.with(|c| c.get())
+    {
+        return None;
+    }
+    let vertical_mode = is_vertical_mode(style);
+    let bar_v = oy == Overflow::Scroll || (oy == Overflow::Auto && forced.1);
+    let bar_h = ox == Overflow::Scroll || (ox == Overflow::Auto && forced.0);
+    let g = style.scrollbar_gutter_kw();
+    let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    let stable_v = g.stable && !vertical_mode && scrolls(oy);
+    let stable_h = g.stable && vertical_mode && scrolls(ox);
+    let rtl = rtl_flip && style.direction == Some(TextDirection::Rtl);
+    let mut u = UsedScrollbar {
+        thickness: w,
+        vertical: bar_v,
+        horizontal: bar_h,
+        ..UsedScrollbar::default()
+    };
+    if bar_v || stable_v {
+        if rtl {
+            u.left = w;
+        } else {
+            u.right = w;
+        }
+    }
+    if bar_h || stable_h {
+        u.bottom = w;
+    }
+    if g.both_edges {
+        if stable_v {
+            if rtl {
+                u.right = w;
+            } else {
+                u.left = w;
+            }
+        }
+        if stable_h {
+            u.top = w;
+        }
+    }
+    // A percentage/calc padding cannot absorb a px reservation: that side
+    // stays unreserved rather than guessed.
+    if !px_or_none(&style.padding.left) {
+        u.left = 0.0;
+    }
+    if !px_or_none(&style.padding.right) {
+        u.right = 0.0;
+    }
+    if !px_or_none(&style.padding.top) {
+        u.top = 0.0;
+    }
+    if !px_or_none(&style.padding.bottom) {
+        u.bottom = 0.0;
+    }
+    if u.is_empty() {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+fn plan_for(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+    style: &ComputedStyle,
+) -> Option<UsedScrollbar> {
+    if !eligible(tree, styles, id, style) {
+        return None;
+    }
+    let (ox, oy) = style.resolved_overflow();
+    plan_axes(style, ox, oy, forced_for(id), true)
+}
+
+/// Fold an element's reservation into its taffy padding. Called once per
+/// element when its style is built.
+pub(crate) fn apply(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+    style: &ComputedStyle,
+    s: &mut Style,
+) {
+    let Some(u) = plan_for(tree, styles, id, style) else {
+        return;
+    };
+    if u.left > 0.0 {
+        s.padding.left = LengthPercentage::length(padding_px(&style.padding.left) + u.left);
+    }
+    if u.right > 0.0 {
+        s.padding.right = LengthPercentage::length(padding_px(&style.padding.right) + u.right);
+    }
+    if u.top > 0.0 {
+        s.padding.top = LengthPercentage::length(padding_px(&style.padding.top) + u.top);
+    }
+    if u.bottom > 0.0 {
+        s.padding.bottom = LengthPercentage::length(padding_px(&style.padding.bottom) + u.bottom);
+    }
+}
+
+/// The viewport's `(overflow-x, overflow-y)`: the root element's, or the
+/// first body's when the root leaves both visible (css-overflow-3 §3.3).
+/// `visible` on the viewport behaves as `auto`.
+fn viewport_overflow(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+    has_box: impl Fn(NodeId) -> bool,
+) -> (Overflow, Overflow) {
+    let axes = |id: NodeId| {
+        styles
+            .get(&id)
+            .map(|s| s.resolved_overflow())
+            .unwrap_or((Overflow::Visible, Overflow::Visible))
+    };
+    let (mut ox, mut oy) = axes(root);
+    if ox == Overflow::Visible && oy == Overflow::Visible {
+        let body = tree.children(root).into_iter().find(|c| {
+            tree.with_node(*c, |n| {
+                n.as_element()
+                    .is_some_and(|e| (*e.local).eq_ignore_ascii_case("body"))
+            })
+            .unwrap_or(false)
+        });
+        if let Some(b) = body.filter(|b| has_box(*b)) {
+            (ox, oy) = axes(b);
+        }
+    }
+    let norm = |o: Overflow| {
+        if o == Overflow::Visible {
+            Overflow::Auto
+        } else {
+            o
+        }
+    };
+    (norm(ox), norm(oy))
+}
+
+/// The viewport reservation under the current forced axes.
+pub(crate) fn viewport_plan(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> UsedScrollbar {
+    let Some(root_style) = styles.get(&root) else {
+        return UsedScrollbar::default();
+    };
+    let (ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
+    plan_axes(root_style, ox, oy, viewport_forced(), false).unwrap_or_default()
+}
+
+struct Extent {
+    right: f32,
+    bottom: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    solved: &SolvedGeometry,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    node: diting_taffy::tree::NodeId,
+    ox: f32,
+    oy: f32,
+    transparent: &[Option<NodeId>; 2],
+    ext: &mut Extent,
+) {
+    let Ok(children) = solved.taffy_tree.children(node) else {
+        return;
+    };
+    for c in children {
+        let Ok(l) = solved.taffy_tree.layout(c) else {
+            continue;
+        };
+        let dom = solved.node_map.get(&c).copied();
+        let style = dom.and_then(|d| styles.get(&d));
+        if style.is_some_and(|s| s.position == Some(diting_css::PositionMode::Fixed)) {
+            continue;
+        }
+        let (x, y) = (ox + l.location.x, oy + l.location.y);
+        ext.right = ext.right.max(x + l.size.width);
+        ext.bottom = ext.bottom.max(y + l.size.height);
+        let clips = style.is_some_and(|s| s.clips_descendants())
+            && !transparent.iter().any(|t| t.is_some() && *t == dom);
+        if !clips {
+            walk(solved, styles, c, x, y, transparent, ext);
+        }
+    }
+}
+
+fn measure(
+    solved: &SolvedGeometry,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    node: diting_taffy::tree::NodeId,
+    transparent: &[Option<NodeId>; 2],
+) -> Extent {
+    let mut ext = Extent {
+        right: 0.0,
+        bottom: 0.0,
+    };
+    walk(solved, styles, node, 0.0, 0.0, transparent, &mut ext);
+    ext
+}
+
+/// Measure every `overflow: auto` candidate and the viewport against the
+/// solved tree; record the axes that now need a bar. Returns whether
+/// anything new was forced (the caller re-solves when it did).
+pub(crate) fn detect(
+    solved: &SolvedGeometry,
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> bool {
+    const EPS: f32 = 0.01;
+    let mut changed = false;
+    let none = [None, None];
+    let mut adds: Vec<(NodeId, Axes)> = Vec::new();
+    for (&t, &d) in &solved.node_map {
+        let Some(style) = styles.get(&d) else {
+            continue;
+        };
+        let (ox, oy) = style.resolved_overflow();
+        if ox != Overflow::Auto && oy != Overflow::Auto {
+            continue;
+        }
+        if !eligible(tree, styles, d, style) {
+            continue;
+        }
+        let forced = forced_for(d);
+        let Some(u) = plan_axes(style, ox, oy, forced, true).or_else(|| {
+            // Nothing reserved yet: still measure with a zero reservation.
+            (style.scrollbar_width_kw().px() > 0.0 && CLASSIC.with(|c| c.get())).then(|| UsedScrollbar {
+                thickness: style.scrollbar_width_kw().px(),
+                ..UsedScrollbar::default()
+            })
+        }) else {
+            continue;
+        };
+        let Ok(l) = solved.taffy_tree.layout(t) else {
+            continue;
+        };
+        let ext = measure(solved, styles, t, &none);
+        let bline = style.border_style.is_some();
+        let bw = |l: &Option<Length>| if bline { side_px(*l) } else { 0.0 };
+        let (br, bb) = (
+            bw(&style.border_width.right),
+            bw(&style.border_width.bottom),
+        );
+        let limit_b = l.size.height - bb - u.bottom;
+        let need_v = oy == Overflow::Auto
+            && ext.bottom + padding_px(&style.padding.bottom) > limit_b + EPS;
+        // rtl overflows leftwards in CSS, but this engine lays the overflow
+        // out left-anchored, so one rule serves both directions: the content
+        // (which starts after any left reservation) outruns the right edge.
+        let need_h = ox == Overflow::Auto
+            && ext.right + padding_px(&style.padding.right) > l.size.width - br - u.right + EPS;
+        let new = (need_h && !forced.0, need_v && !forced.1);
+        if new.0 || new.1 {
+            adds.push((d, (forced.0 || new.0, forced.1 || new.1)));
+        }
+    }
+    FORCED.with(|f| {
+        let mut f = f.borrow_mut();
+        for (d, axes) in adds {
+            f.elems.insert(d, axes);
+            changed = true;
+        }
+    });
+    // Viewport.
+    if let Some(root_style) = styles.get(&root) {
+        let (ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
+        let forced = viewport_forced();
+        let u = plan_axes(root_style, ox, oy, forced, false).unwrap_or_default();
+        if let Some(icb) = solved.icb_node {
+            if let Ok(l) = solved.taffy_tree.layout(icb) {
+                let body_prop = tree
+                    .children(root)
+                    .into_iter()
+                    .find(|c| {
+                        tree.with_node(*c, |n| {
+                            n.as_element()
+                                .is_some_and(|e| (*e.local).eq_ignore_ascii_case("body"))
+                        })
+                        .unwrap_or(false)
+                    })
+                    .filter(|b| crate::layout_collect::body_overflow_propagates(tree, styles, *b, |x| has_box(styles, x)));
+                let transparent = [Some(root), body_prop];
+                let ext = measure(solved, styles, icb, &transparent);
+                let need_v = oy == Overflow::Auto
+                    && ext.bottom > l.size.height - u.bottom + EPS;
+                let need_h = ox == Overflow::Auto
+                    && ext.right > l.size.width - u.right + EPS;
+                let new = (need_h && !forced.0, need_v && !forced.1);
+                if new.0 || new.1 {
+                    FORCED.with(|f| {
+                        f.borrow_mut().viewport = (forced.0 || new.0, forced.1 || new.1)
+                    });
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn has_box(styles: &HashMap<NodeId, ComputedStyle>, id: NodeId) -> bool {
+    styles
+        .get(&id)
+        .is_some_and(|s| s.display != Some(CssDisplay::None) && !s.display_contents)
+}
+
+/// The settled reservation of every scroll container in a finished solve
+/// (viewport verdict keyed by the root element).
+pub(crate) fn finalize(
+    solved: &SolvedGeometry,
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> HashMap<NodeId, UsedScrollbar> {
+    let mut out = HashMap::new();
+    for &d in solved.node_map.values() {
+        let Some(style) = styles.get(&d) else {
+            continue;
+        };
+        if let Some(u) = plan_for(tree, styles, d, style) {
+            out.insert(d, u);
+        }
+    }
+    let vp = viewport_plan(tree, styles, root);
+    if !vp.is_empty() {
+        out.insert(root, vp);
+    }
+    out
+}
+
+impl SolvedGeometry {
+    /// Copy each scroll container's settled scrollbar reservation onto its
+    /// computed style, where CSSOM geometry and paint read it.
+    pub fn annotate_styles(&self, styles: &mut HashMap<NodeId, ComputedStyle>) {
+        for (id, u) in &self.used_scrollbars {
+            if let Some(s) = styles.get_mut(id) {
+                s.used_scrollbar = Some(*u);
+            }
+        }
+    }
+}

@@ -195,18 +195,32 @@ fn band_frame_inner(
             }
         }
     }
+    // Classic viewport bars take client room: the scroll range ends at
+    // `content - (viewport - bars)`, not `content - viewport`.
+    let (bar_v, bar_h) = if cut {
+        (0.0, 0.0)
+    } else {
+        root.and_then(|r| styles.get(&r))
+            .and_then(|st| st.used_scrollbar)
+            .map_or((0.0, 0.0), |u| {
+                (
+                    u.left + u.right,
+                    u.top + u.bottom,
+                )
+            })
+    };
     let dx = (if scroll_x.is_finite() {
         scroll_x.max(0.0)
     } else {
         0.0
     })
-    .min((content_w - vw).max(0.0));
+    .min((content_w - (vw - bar_v)).max(0.0));
     let dy = (if scroll_y.is_finite() {
         scroll_y.max(0.0)
     } else {
         0.0
     })
-    .min((content_h - vh).max(0.0));
+    .min((content_h - (vh - bar_h)).max(0.0));
 
     // Sticky v2 paint half: resolve each layout-recorded span to the
     // total its items must carry — sticky spans take the node's read
@@ -218,6 +232,32 @@ fn band_frame_inner(
     // memoized: paint-only writes re-collect items without bumping the
     // tree epoch, so a cached shifted copy could go stale mid-animation.
     let sticky_map = sticky_shifts(gs, dom);
+    // Classic scrollbars follow live scroll offsets, so they are spliced in
+    // per paint (never into the cached run). Page cuts (print/PDF) show none.
+    let spliced = if cut || collect_text {
+        None
+    } else {
+        super::scrollbar_items::splice(
+            dom,
+            rects,
+            styles,
+            items,
+            sticky_spans,
+            scroller_spans,
+            root.filter(|r| rects.contains_key(r)),
+            (vw, vh),
+            (content_w, content_h),
+            (dx, dy),
+        )
+    };
+    let (items, sticky_spans, scroller_spans): (
+        &Vec<diting_layout::PaintItem>,
+        &Vec<diting_layout::StickySpan>,
+        &Vec<diting_layout::StickySpan>,
+    ) = match &spliced {
+        Some(s) => (&s.items, &s.sticky, &s.scrollers),
+        None => (items, sticky_spans, scroller_spans),
+    };
     let mut live: Vec<(usize, usize, [f32; 2])> = sticky_spans
         .iter()
         .filter_map(|&(n, s, e)| sticky_map.get(&n).map(|&v| (s, e, v)))
@@ -227,6 +267,9 @@ fn band_frame_inner(
         let base = sticky_map.get(&n).copied().unwrap_or([0.0, 0.0]);
         (s, e, [base[0] - ox, base[1] - oy])
     }));
+    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
+        live.push((s, e, [dx, dy]));
+    }
     // No zero-VALUE filter here: liveness is per-delta inside
     // apply_sticky_to_items (a pinned sticky inside a scroller has total
     // zero yet a nonzero delta over the scroller's base).

@@ -527,6 +527,9 @@ pub struct SolvedGeometry {
     pub(crate) icb_node: Option<diting_taffy::tree::NodeId>,
     /// Which DOM text node(s) each text leaf carries (range / client-rect queries).
     pub(crate) text_src: text_src::SrcMap,
+    /// Settled classic-scrollbar reservation per scroll container (the root
+    /// element carries the viewport's); see `scrollbars`.
+    pub(crate) used_scrollbars: HashMap<NodeId, diting_css::UsedScrollbar>,
 }
 
 impl SolvedGeometry {
@@ -572,6 +575,7 @@ impl SolvedGeometry {
             flattened: HashMap::new(),
             icb_node: None,
             text_src: Default::default(),
+            used_scrollbars: HashMap::new(),
         }
     }
 }
@@ -592,8 +596,6 @@ pub fn layout_solve(
     network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
     base_url: Option<&str>,
 ) -> SolvedGeometry {
-    text_src::reset();
-    float_lines::reset();
     // The document node is not an element; lay out from the first element
     // descendant (the <html> root), like upstream.
     let root = tree
@@ -627,6 +629,54 @@ pub fn layout_solve_rooted(
     base_url: Option<&str>,
     root: Option<NodeId>,
 ) -> SolvedGeometry {
+    // Classic scrollbars: an `overflow: auto` box (or the viewport) only
+    // reserves its bar once its content is seen to overflow, so solve,
+    // measure, and re-solve until no new bar appears. Each round only ever
+    // adds a bar, so this ends; nothing overflows on most pages and the
+    // first solve stands.
+    crate::scrollbars::reset();
+    // A stable gutter reserves from the first solve; bars join as overflow
+    // shows up.
+    let mut vp = root.map_or_else(diting_css::UsedScrollbar::default, |r| {
+        crate::scrollbars::viewport_plan(tree, styles, r)
+    });
+    let mut solved = solve_pass(
+        tree, styles, fonts, viewport_width, viewport_height, network_bytes, base_url, root, vp,
+    );
+    let Some(root_id) = root else {
+        return solved;
+    };
+    for _ in 0..4 {
+        if solved.icb_node.is_none() || !crate::scrollbars::detect(&solved, tree, styles, root_id)
+        {
+            break;
+        }
+        vp = crate::scrollbars::viewport_plan(tree, styles, root_id);
+        solved = solve_pass(
+            tree, styles, fonts, viewport_width, viewport_height, network_bytes, base_url, root, vp,
+        );
+    }
+    if solved.icb_node.is_some() {
+        solved.used_scrollbars = crate::scrollbars::finalize(&solved, tree, styles, root_id);
+    }
+    crate::scrollbars::reset();
+    solved
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pass(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    viewport_width: f32,
+    viewport_height: f32,
+    network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
+    base_url: Option<&str>,
+    root: Option<NodeId>,
+    vp: diting_css::UsedScrollbar,
+) -> SolvedGeometry {
+    text_src::reset();
+    float_lines::reset();
     crate::style_map::reset_track_exprs();
     let mut taffy_tree = TaffyTree::new();
     let mut node_map: HashMap<diting_taffy::tree::NodeId, NodeId> = HashMap::new();
@@ -752,6 +802,16 @@ pub fn layout_solve_rooted(
                 width: diting_taffy::style::Dimension::length(viewport_width),
                 height: diting_taffy::style::Dimension::length(viewport_height),
             },
+            // Viewport scrollbars/gutters inset the initial containing
+            // block: border widths shrink both the content box html lays
+            // out in and the padding box fixed/absolute boxes resolve
+            // their insets against.
+            border: diting_taffy::geometry::Rect {
+                left: diting_taffy::style::LengthPercentage::length(vp.left),
+                right: diting_taffy::style::LengthPercentage::length(vp.right),
+                top: diting_taffy::style::LengthPercentage::length(vp.top),
+                bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+            },
             ..Default::default()
         })
         .expect("synthetic ICB node");
@@ -861,5 +921,6 @@ pub fn layout_solve_rooted(
         flattened,
         icb_node: Some(icb_node),
         text_src: text_src::take(),
+        used_scrollbars: HashMap::new(),
     }
 }

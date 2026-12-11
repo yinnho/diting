@@ -882,6 +882,11 @@ pub(crate) fn stretch_block_children_in_aligned_parent(
         }
         if let Ok(mut st) = taffy_tree.style(n).cloned() {
             st.align_self = Some(AlignSelf::STRETCH);
+            // A block child never shrinks along the block axis: the flex
+            // column stands in for a block container, whose content
+            // overflows a definite height instead (it would otherwise hide
+            // that overflow from scroll extents and scrollbar detection).
+            st.flex_shrink = 0.0;
             let _ = taffy_tree.set_style(n, st);
         }
     }

@@ -23,6 +23,7 @@ mod layers;
 mod nesting;
 pub mod props;
 mod scope;
+mod scrollbar;
 mod supports;
 mod vars;
 #[cfg(test)]
@@ -98,6 +99,10 @@ pub use style_kw::{
     GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle,
     Overflow, OverflowWrap, PositionMode, TableLayout, TextDecorations, TextOverflow, TrackSize,
     VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
+};
+pub use scrollbar::{
+    ScrollbarColors, ScrollbarGutter, ScrollbarWidth, UsedScrollbar, SCROLLBAR_AUTO_PX,
+    SCROLLBAR_THIN_PX,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;

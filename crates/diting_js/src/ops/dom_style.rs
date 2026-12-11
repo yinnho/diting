@@ -821,11 +821,16 @@ pub(crate) fn dom_cmd_geometry(
                 Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
                 Some(st) => {
                     let [bt, br, bb, bl] = border_sides_px(st);
+                    // Classic scrollbars/gutters sit inside the border and
+                    // outside the client box (CSSOM View §7.1).
+                    let [ut, ur, ub, ul] = st
+                        .used_scrollbar
+                        .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
                     (
-                        bt.round() as i32,
-                        bl.round() as i32,
-                        (bw - bl - br).max(0.0).round() as i32,
-                        (bh - bt - bb).max(0.0).round() as i32,
+                        (bt + ut).round() as i32,
+                        (bl + ul).round() as i32,
+                        (bw - bl - br - ul - ur).max(0.0).round() as i32,
+                        (bh - bt - bb - ut - ub).max(0.0).round() as i32,
                     )
                 }
                 None => (0, 0, bw.max(0.0).round() as i32, bh.max(0.0).round() as i32),
@@ -942,8 +947,15 @@ pub(crate) fn dom_cmd_scroll_style(
                 })
                 .flatten()
                 .unwrap_or(false);
-            let mut max_w = ow;
-            let mut max_h = oh;
+            // The scrolling area never undercuts the client box: the border
+            // box less any classic bars/gutters the box reserves.
+            let reserved = styles
+                .get(&nid)
+                .and_then(|st| st.used_scrollbar)
+                .filter(|_| !is_root)
+                .unwrap_or_default();
+            let mut max_w = ow - reserved.left - reserved.right;
+            let mut max_h = oh - reserved.top - reserved.bottom;
             let mut stack = dom.children(nid);
             while let Some(cur) = stack.pop() {
                 // blitz#841: a viewport-fixed box never contributes to any
@@ -960,8 +972,32 @@ pub(crate) fn dom_cmd_scroll_style(
                     max_h = max_h.max((y + h - oy).max(0.0));
                 }
             }
+            // An rtl box overflows leftwards; this engine lays the overflow
+            // out left-anchored, so mirror it back into a width.
+            if !is_root {
+                if let Some(st) = styles.get(&nid) {
+                    if st.direction == Some(diting_css::TextDirection::Rtl) {
+                        let [_, br, _, bl] = border_sides_px(st);
+                        let u = st.used_scrollbar.unwrap_or_default();
+                        max_w = ow.max(max_w - (bl + u.left) + br + u.right);
+                    }
+                }
+            }
             if is_root {
-                let (vw, vh) = gs.viewport;
+                let (mut vw, mut vh) = gs.viewport;
+                // The scrolling area is never smaller than the client box:
+                // the window less whatever the viewport's bars/gutters take.
+                let html = dom
+                    .children(dom.document())
+                    .into_iter()
+                    .find(|c| styles.contains_key(c));
+                if let Some(u) = html
+                    .and_then(|h| styles.get(&h))
+                    .and_then(|st| st.used_scrollbar)
+                {
+                    vw = (vw - u.left - u.right).max(0.0);
+                    vh = (vh - u.top - u.bottom).max(0.0);
+                }
                 max_w = max_w.max(vw);
                 max_h = max_h.max(vh);
                 // The element walk can't see bare text — html/body stretch
@@ -1004,6 +1040,57 @@ pub(crate) fn dom_cmd_scroll_style(
                 }
             }
             format!("[{},{}]", max_w, max_h)
+        }
+        // What the viewport (the `html` root of this document) reserves for
+        // classic scrollbars/gutters, as `[vbar, hbar, left, right, top,
+        // bottom]` px: the bar thicknesses actually showing, then the edge
+        // reservations (bars plus `scrollbar-gutter`). The root's client box
+        // is the window less the bars; its layout box is the window less the
+        // reservations.
+        #[cfg(feature = "screenshot")]
+        "viewport_bars" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
+            };
+            let mut root = nid;
+            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+                root = p;
+            }
+            let fmt = |html: Option<NodeId>, styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+                let u = html
+                    .and_then(|h| styles.get(&h))
+                    .and_then(|s| s.used_scrollbar)
+                    .unwrap_or_default();
+                format!(
+                    "[{},{},{},{},{},{}]",
+                    if u.vertical { u.thickness } else { 0.0 },
+                    if u.horizontal { u.thickness } else { 0.0 },
+                    u.left,
+                    u.right,
+                    u.top,
+                    u.bottom
+                )
+            };
+            let html_of = |styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+                dom.children(root)
+                    .into_iter()
+                    .find(|c| styles.contains_key(c))
+            };
+            if root != dom.document() && !arg2.is_empty() {
+                let (vw, vh) = parse_iframe_viewport(&arg2);
+                let run = iframe_layout_run(gs, dom, root, vw, vh);
+                return Ok(fmt(html_of(&run.2), &run.2));
+            }
+            let epoch = dom.layout_epoch();
+            ensure_layout_run(gs, dom, epoch);
+            let guard = gs.layout_cache.borrow();
+            let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
+                return Ok("null".into());
+            };
+            fmt(html_of(&run.2), &run.2)
         }
         // Sticky v2: gate for the bootstrap's scrollTop/scrollLeft setters —
         // is this element a real scroll container the shift walk will
@@ -1278,6 +1365,8 @@ pub(crate) fn dom_cmd_scroll_style(
         "paint_order" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
         "scroll_extent" => "null".into(),
+        #[cfg(not(feature = "screenshot"))]
+        "viewport_bars" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
         "local_geom" => "null".into(),
         #[cfg(not(feature = "screenshot"))]

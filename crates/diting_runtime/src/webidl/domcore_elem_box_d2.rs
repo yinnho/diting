@@ -179,6 +179,55 @@ fn iframe_vp_arg<'s>(
     v8_str(scope, "").into()
 }
 
+/// What the viewport reserves for classic scrollbars: `[vbar, hbar, left,
+/// right, top, bottom]` px (see the `viewport_bars` op). `None` off the
+/// html/body roots or without a layout verdict.
+fn viewport_reserve(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<[f64; 6]> {
+    let ni = nid_i32(scope, el)?;
+    let a2 = iframe_vp_arg(scope, global, el);
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "viewport_bars");
+    let a1 = v8_str(tc, &ni.to_string());
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2]);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return None;
+    }
+    let raw = raw.filter(|v| v.is_string())?;
+    let rs = raw.to_string(tc)?;
+    let arr = Local::<v8::Array>::try_from(v8::json::parse(tc, rs)?).ok()?;
+    let mut out = [0.0; 6];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = arr
+            .get_index(tc, i as u32)?
+            .number_value(tc)
+            .filter(|v| v.is_finite())?;
+    }
+    Some(out)
+}
+
+/// Classic scrollbar thickness (px) the viewport shows along an axis, for
+/// the `html` root only (the engine's other root-like element keeps its
+/// window-sized client box).
+fn viewport_bar(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    axis_w: bool,
+) -> f64 {
+    let is_html = get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "HTML");
+    if !is_html {
+        return 0.0;
+    }
+    viewport_reserve(scope, global, el).map_or(0.0, |r| if axis_w { r[0] } else { r[1] })
+}
+
 fn el_scroll_extent(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -713,13 +762,14 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                     )
                 }
             } else {
-                el_extent(
+                let base = el_extent(
                     scope,
                     global,
                     this,
                     axis_w,
                     if axis_w { 100.0 } else { 20.0 },
-                )
+                );
+                (base - viewport_bar(scope, global, this, axis_w)).max(0.0)
             };
             rv.set(v8::Number::new(scope, n).into());
         }
@@ -883,7 +933,12 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
         }
     }
 
-    if is_viewport_root(scope, this) {
+    // html/body report the window rect — unless the viewport reserves
+    // classic scrollbar/gutter room, which shrinks (and offsets) their boxes.
+    let reserved = is_viewport_root(scope, this)
+        && viewport_reserve(scope, global, this)
+            .is_some_and(|r| r[2..].iter().any(|v| *v > 0.0));
+    if is_viewport_root(scope, this) && !reserved {
         let ww = win_dim(scope, global, true);
         let wh = win_dim(scope, global, false);
         let (sx, sy) = root_scroll_xy(scope, global);

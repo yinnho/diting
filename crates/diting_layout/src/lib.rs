@@ -74,6 +74,8 @@ mod layout_collect;
 mod layout_solve;
 mod paint_items;
 mod replaced;
+mod scrollbar_paint;
+mod scrollbars;
 mod solve_fixup;
 mod style_map;
 mod style_memo;
@@ -96,6 +98,8 @@ pub use layout_solve::{
     layout_dom, layout_dom_with_paint, layout_dom_with_paint_and_images,
     layout_dom_with_paint_order_and_images, layout_solve, layout_solve_rooted, SolvedGeometry,
 };
+pub use scrollbar_paint::{scrollbar_items, ScrollbarGeom};
+pub use scrollbars::without_classic_scrollbars;
 pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
 pub use style_memo::clear_style_memo;
 #[cfg(test)]
@@ -124,5 +128,7 @@ mod fork_table_deltas;
 // the blitz reference pipeline was deleted 2026-11-06 — diting carries zero
 // blitz references and never did import any; ARCHITECTURE.md §2 rule R2.)
 
+#[cfg(test)]
+mod scrollbar_tests;
 #[cfg(test)]
 mod tests;
