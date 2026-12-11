@@ -428,7 +428,8 @@ fn all_doc_of<'s>(
     this: Local<'_, v8::Value>,
     data: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(arr) = read_patch_slot(scope, data).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    if let Some(arr) =
+        read_patch_slot(scope, data).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         if let Some(wm) = arr
             .get_index(scope, 2)
@@ -663,9 +664,10 @@ unsafe extern "C" fn cb_install_all(info: *const FunctionCallbackInfo) {
         .get(scope, wk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        if let (Some(all_doc_wm), Some(doc_all_wm)) =
-            (wm_ctor.new_instance(scope, &[]), wm_ctor.new_instance(scope, &[]))
-        {
+        if let (Some(all_doc_wm), Some(doc_all_wm)) = (
+            wm_ctor.new_instance(scope, &[]),
+            wm_ctor.new_instance(scope, &[]),
+        ) {
             st.set_index(scope, 2, all_doc_wm.into());
             st.set_index(scope, 3, doc_all_wm.into());
         }

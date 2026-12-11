@@ -286,15 +286,8 @@ fn step_by(
     } else {
         max_n
     };
-    let Some(val) = step_input_calc(
-        val_before,
-        step_base,
-        allowed,
-        eff_min,
-        eff_max,
-        n,
-        is_down,
-    ) else {
+    let Some(val) = step_input_calc(val_before, step_base, allowed, eff_min, eff_max, n, is_down)
+    else {
         return;
     };
     let vv = v8::Number::new(scope, val);

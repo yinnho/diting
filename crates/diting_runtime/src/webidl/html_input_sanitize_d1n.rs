@@ -20,8 +20,8 @@ fn ensure_provenance_wm<'s>(
     {
         return Some(wm);
     }
-    let wm_ctor = get_prop(scope, global, "WeakMap")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let wm_ctor =
+        get_prop(scope, global, "WeakMap").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
     let wm = wm_ctor.new_instance(scope, &[])?;
     install_hidden_val(scope, global, name, wm.into());
     super::htmlelem_core_d2::push_hide_list(scope, global, name);
@@ -40,8 +40,7 @@ pub(super) fn mark_user_edit(
     }
     let is_num = get_prop(scope, el, "localName")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "input")
-        && get_prop(scope, el, "type")
-            .is_some_and(|v| v.to_rust_string_lossy(scope) == "number");
+        && get_prop(scope, el, "type").is_some_and(|v| v.to_rust_string_lossy(scope) == "number");
     if let Some(bwm) = ensure_provenance_wm(scope, global, "__diting_badInputWm") {
         let bad = is_num && !raw_text.is_empty() && parse_html_float(raw_text).is_none();
         let bv = v8::Boolean::new(scope, bad);
@@ -240,11 +239,7 @@ pub(super) fn step_input_calc(
         (q - q.round()).abs() <= 1e-9
     };
     if aligned {
-        let signed = if is_down {
-            -(n as f64)
-        } else {
-            n as f64
-        };
+        let signed = if is_down { -(n as f64) } else { n as f64 };
         val += signed * allowed;
     } else if !is_down {
         let cand = step_base + ((val - step_base) / allowed).ceil() * allowed;
@@ -316,11 +311,32 @@ pub(super) fn length_bad_input_message(
     zh: bool,
 ) -> Option<String> {
     if bad_input {
-        Some(if zh { "请输入有效值。" } else { "Please enter a valid value." }.into())
+        Some(
+            if zh {
+                "请输入有效值。"
+            } else {
+                "Please enter a valid value."
+            }
+            .into(),
+        )
     } else if too_short {
-        Some(if zh { "请延长此文本。" } else { "Please lengthen this text." }.into())
+        Some(
+            if zh {
+                "请延长此文本。"
+            } else {
+                "Please lengthen this text."
+            }
+            .into(),
+        )
     } else if too_long {
-        Some(if zh { "请缩短此文本。" } else { "Please shorten this text." }.into())
+        Some(
+            if zh {
+                "请缩短此文本。"
+            } else {
+                "Please shorten this text."
+            }
+            .into(),
+        )
     } else {
         None
     }

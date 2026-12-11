@@ -219,35 +219,35 @@ pub(crate) fn load_iframe_request_impl(
     let srcdoc = el_get_attr(scope, el, "srcdoc");
     if is_get {
         if let (Some(sd), false) = (srcdoc, force) {
-        let cur_u = get_prop(scope, el, "_iframeLoadUrl")
-            .filter(|v| !v.is_null_or_undefined())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
-            .filter(|v| v.is_number())
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        if cur_u == "about:srcdoc" && cur_seq > 0.0 {
+            let cur_u = get_prop(scope, el, "_iframeLoadUrl")
+                .filter(|v| !v.is_null_or_undefined())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
+                .filter(|v| v.is_number())
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| !n.is_nan())
+                .unwrap_or(0.0);
+            if cur_u == "about:srcdoc" && cur_seq > 0.0 {
+                return;
+            }
+            let seq = cur_seq + 1.0;
+            let seq_num = v8::Number::new(scope, seq);
+            let sd_url = v8_str(scope, "about:srcdoc");
+            def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
+            def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
+            v8::tc_scope!(let tc, scope);
+            build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
+            let pwin = get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
+            let _ = call_global(tc, global, "_registerIframe", &[el.into(), pwin]);
+            let seq_v = v8::Number::new(tc, seq);
+            let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
+            if let Some(ex) = tc.exception() {
+                tc.reset();
+                let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
+            }
             return;
-        }
-        let seq = cur_seq + 1.0;
-        let seq_num = v8::Number::new(scope, seq);
-        let sd_url = v8_str(scope, "about:srcdoc");
-        def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
-        def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
-        v8::tc_scope!(let tc, scope);
-        build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
-        let pwin = get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
-        let _ = call_global(tc, global, "_registerIframe", &[el.into(), pwin]);
-        let seq_v = v8::Number::new(tc, seq);
-        let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
-        if let Some(ex) = tc.exception() {
-            tc.reset();
-            let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
-        }
-        return;
         }
     }
 
@@ -418,9 +418,15 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_start(info: *const FunctionCallb
     else {
         return;
     };
-    let method_v = ctx.get_index(scope, 4).unwrap_or_else(|| v8_str(scope, "GET").into());
-    let hdr_s = ctx.get_index(scope, 5).unwrap_or_else(|| v8_str(scope, "{}").into());
-    let body_v = ctx.get_index(scope, 6).unwrap_or_else(|| v8_str(scope, "").into());
+    let method_v = ctx
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8_str(scope, "GET").into());
+    let hdr_s = ctx
+        .get_index(scope, 5)
+        .unwrap_or_else(|| v8_str(scope, "{}").into());
+    let body_v = ctx
+        .get_index(scope, 6)
+        .unwrap_or_else(|| v8_str(scope, "").into());
     let mode_s = v8_str(scope, "navigate");
     let cred_s = v8_str(scope, "include");
     let ref_s = v8_str(scope, "\0about:client");

@@ -521,12 +521,9 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
         }
         // 2: querySelector(s)
         2 => {
-            if let Some(v) = super::domcore_elem_query_d2::frag_query_selector(
-                scope,
-                global,
-                root,
-                args.get(0),
-            ) {
+            if let Some(v) =
+                super::domcore_elem_query_d2::frag_query_selector(scope, global, root, args.get(0))
+            {
                 rv.set(v);
             }
         }

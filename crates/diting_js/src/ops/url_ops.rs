@@ -105,11 +105,12 @@ pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde
             // Null only when the ORIGINAL value is the empty string; a bare
             // "?" sets an empty query that still serializes its delimiter
             // (href ends in "?").
-            let opaque_trailing_space = if u.cannot_be_a_base() && value.is_empty() && u.path().ends_with(' ') {
-                Some(u.path().to_string())
-            } else {
-                None
-            };
+            let opaque_trailing_space =
+                if u.cannot_be_a_base() && value.is_empty() && u.path().ends_with(' ') {
+                    Some(u.path().to_string())
+                } else {
+                    None
+                };
             let q = value.strip_prefix('?').unwrap_or(value);
             u.set_query(if value.is_empty() { None } else { Some(q) });
             if let Some(p) = opaque_trailing_space {

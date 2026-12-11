@@ -449,7 +449,8 @@ fn navigate_form_submit(
         "DIALOG" => return,
         _ => "GET",
     };
-    let raw_enctype = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formenctype")) {
+    let raw_enctype = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formenctype"))
+    {
         el_get_attr(scope, so, "formenctype").unwrap_or_default()
     } else {
         el_get_attr(scope, el, "enctype").unwrap_or_default()

@@ -213,7 +213,10 @@ pub(super) fn collect_iterable<'s>(
     };
     let iter_v = iter_fn.call(scope, val, &[])?;
     let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
-        throw_type_error(scope, "Result of the Symbol.iterator method is not an object");
+        throw_type_error(
+            scope,
+            "Result of the Symbol.iterator method is not an object",
+        );
         return None;
     };
     let next_v = get_prop(scope, iter_obj, "next")?;

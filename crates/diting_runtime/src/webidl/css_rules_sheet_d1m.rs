@@ -786,7 +786,12 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         Some(1),
     );
     def_acc(scope, global, "CSSStyleRule", "style", slot, 6, None);
-    for cls in ["CSSFontFaceRule", "CSSPageRule", "CSSKeyframeRule", "CSSMarginRule"] {
+    for cls in [
+        "CSSFontFaceRule",
+        "CSSPageRule",
+        "CSSKeyframeRule",
+        "CSSMarginRule",
+    ] {
         def_acc(scope, global, cls, "style", slot, 6, None);
     }
     def_acc(scope, global, "CSSMarginRule", "name", slot, 9, None);

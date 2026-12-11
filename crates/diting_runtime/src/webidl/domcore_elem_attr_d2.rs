@@ -143,7 +143,10 @@ fn normalize_html_attr_name<'s>(
 }
 
 #[inline]
-fn normalized_input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<String> {
+fn normalized_input_type(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<String> {
     if get_prop(scope, el, "localName")
         .map(|v| v.to_rust_string_lossy(scope))
         .as_deref()
@@ -157,9 +160,9 @@ fn normalized_input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
         .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
         .unwrap_or_else(|| "text".to_string());
     let norm = match raw.as_str() {
-        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date"
-        | "month" | "week" | "time" | "datetime-local" | "number" | "range" | "color"
-        | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button" => raw,
+        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
+        | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox"
+        | "radio" | "file" | "submit" | "image" | "reset" | "button" => raw,
         _ => "text".to_string(),
     };
     Some(norm)

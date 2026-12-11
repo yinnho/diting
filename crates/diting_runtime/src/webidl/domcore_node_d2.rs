@@ -486,14 +486,13 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
-    let detached_doc = if get_prop(tc, args.this(), "_detachedDoc")
-        .is_some_and(|v| v.boolean_value(tc))
-    {
-        Some(args.this())
-    } else {
-        resolve_foreign_owner_doc(tc, global, args.this())
-            .filter(|od| get_prop(tc, *od, "_detachedDoc").is_some_and(|v| v.boolean_value(tc)))
-    };
+    let detached_doc =
+        if get_prop(tc, args.this(), "_detachedDoc").is_some_and(|v| v.boolean_value(tc)) {
+            Some(args.this())
+        } else {
+            resolve_foreign_owner_doc(tc, global, args.this())
+                .filter(|od| get_prop(tc, *od, "_detachedDoc").is_some_and(|v| v.boolean_value(tc)))
+        };
     if let Some(dd) = detached_doc {
         let bk = v8_str(tc, "base[href]");
         let base_href = call_method(tc, dd, "querySelector", &[bk.into()])
